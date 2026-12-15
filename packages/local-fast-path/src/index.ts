@@ -284,3 +284,6 @@ export class FastPathPipeline {
     this.cache.clear();
   }
 }
+
+export * from './engine.js';
+export * from './benchmark.js';
