@@ -1,0 +1,55 @@
+name: inframe CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript:
+    name: TypeScript build & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (lockfile-exact)
+        run: npm ci
+
+      - name: Build all packages (tsc -b)
+        run: npm run build
+
+      - name: Run unit tests (node --test)
+        run: npm test
+
+  native-windows:
+    name: Native scaffolds (Rust + CMake)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: cargo check native/win-layer1
+        working-directory: native/win-layer1
+        run: cargo check --verbose
+
+      - name: Configure native/win-hook-driver (header-only INTERFACE target)
+        working-directory: native/win-hook-driver
+        run: cmake -B build -S .

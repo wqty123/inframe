@@ -46,4 +46,4 @@ npm install
 npm test
 ```
 
-> **GitHub Actions CI**: Copy `docs/ci/github-actions-ci.yml` to `.github/workflows/ci.yml` locally and push (kept under `docs/ci/` initially so OAuth proxies without `workflow` scope can push cleanly).
+> **GitHub Actions CI**: `.github/workflows/ci.yml` runs on every push to `main` and every PR — Node 22 `npm ci` → `npm run build` → `npm test`, plus `cargo check` on `native/win-layer1` and a CMake configure of `native/win-hook-driver` on `windows-latest`.
