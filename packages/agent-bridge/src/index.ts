@@ -9,6 +9,7 @@ import type {
 } from '@inframe/core-types';
 
 export * from './acp.js';
+export * from './acp-stdio.js';
 
 /**
  * Legacy simple adapter bridge (kept for P1 quick wiring).

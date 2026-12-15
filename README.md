@@ -15,7 +15,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/anchor-tracker` | 60fps scroll/zoom anchor tracking and fallback hierarchy |
 | `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
 | `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
-| `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
+| `@inframe/agent-bridge` | T3-style `UniversalProviderRouter` with mid-Frame session handoff, ACP v1 stdio client (`AcpStdioClient`: spawn agent → `initialize` → `session/new` MCP injection → streaming `session/prompt` → `session/request_permission` routed to a fail-closed handler), and `OpenAICompatibleAdapter` |
 | `@inframe/mcp-server` | Inbound MCP Tool Server: JSON-RPC 2.0 protocol server (`initialize` / `ping` / `tools/list` / `tools/call`), stdio **and** loopback Streamable HTTP transports, `inframe-mcp` CLI, 6 core tool specs gated by host-enforced `PermissionMode` |
 | `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
 | `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search, single-owner `DataDirLeaseManager`), and `TransactionCoordinator` |
