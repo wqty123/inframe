@@ -7,6 +7,7 @@ import type {
   MultimodalTargetResolution,
   NormalizedIntentCommand,
   PointerAttentionEvidence,
+  SpatialOrderAxis,
   SpatialReferringConstraint,
   VisualEntityCandidate
 } from '@inframe/core-types';
@@ -39,6 +40,25 @@ function distanceToBox(px: number, py: number, box: BoundingBox): number {
 function gaussian(dist: number, sigma: number): number {
   const s = Math.max(sigma, 1);
   return Math.exp(-0.5 * (dist / s) * (dist / s));
+}
+
+function compareAlongAxis(
+  axis: SpatialOrderAxis,
+  a: { cx: number; cy: number },
+  b: { cx: number; cy: number }
+): number {
+  switch (axis) {
+    case 'left_to_right':
+      return a.cx - b.cx;
+    case 'right_to_left':
+      return b.cx - a.cx;
+    case 'top_to_bottom':
+      return a.cy - b.cy;
+    case 'bottom_to_top':
+      return b.cy - a.cy;
+    default:
+      return 0;
+  }
 }
 
 function computePointerLikelihood(
@@ -94,19 +114,11 @@ function computeSpatialLikelihoodMap(
   }
 
   if (spatial.axis && spatial.ordinal !== undefined && spatial.ordinal >= 1) {
+    const axis = spatial.axis;
     const sorted = [...filtered].sort((a, b) => {
       const ca = boxCenter(a.box);
       const cb = boxCenter(b.box);
-      switch (spatial.axis) {
-        case 'left_to_right':
-          return ca.cx - cb.cx;
-        case 'right_to_left':
-          return cb.cx - ca.cx;
-        case 'top_to_bottom':
-          return ca.cy - cb.cy;
-        case 'bottom_to_top':
-          return cb.cy - ca.cy;
-      }
+      return compareAlongAxis(axis, ca, cb);
     });
 
     sorted.forEach((c, idx) => {

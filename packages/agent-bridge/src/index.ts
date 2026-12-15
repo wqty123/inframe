@@ -132,6 +132,7 @@ export class MockProviderAdapter implements AgentProviderAdapter {
       providerId: this.id,
       providerKind: this.kind,
       createdAt: Date.now(),
+      anchorFingerprint,
     };
   }
 
