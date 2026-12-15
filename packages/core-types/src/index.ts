@@ -10,3 +10,4 @@ export * from './agent.js';
 export * from './ipc.js';
 export * from './plugin.js';
 export * from './multimodal.js';
+export * from './scene-transaction.js';
