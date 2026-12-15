@@ -8,5 +8,6 @@ export * from './policy.js';
 export * from './hook.js';
 export * from './agent.js';
 export * from './bridge.js';
+export * from './copilot.js';
 export * from './ipc.js';
 export * from './plugin.js';
