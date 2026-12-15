@@ -16,7 +16,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
 | `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
 | `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
-| `@inframe/mcp-server` | Inbound MCP Tool Server (6 tools + host-enforced `PermissionMode`) |
+| `@inframe/mcp-server` | Inbound MCP Tool Server: JSON-RPC 2.0 protocol server (`initialize` / `ping` / `tools/list` / `tools/call`), newline-delimited stdio transport, `inframe-mcp` CLI, 6 core tool specs gated by host-enforced `PermissionMode` |
 | `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
 | `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search, single-owner `DataDirLeaseManager`), and `TransactionCoordinator` |
 | `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
@@ -47,5 +47,18 @@ npm test
 ```
 
 > **Requirements**: Node.js ≥ 22.5 (`node:sqlite` powers the durable local Ledger; it emits a one-time `ExperimentalWarning` on stderr).
+
+### MCP over stdio
+
+`@inframe/mcp-server` ships a runnable stdio MCP server (`inframe-mcp` bin, protocol revisions `2024-11-05` … `2025-11-25`). `stdout` carries JSON-RPC frames only; every diagnostic goes to `stderr`. The permission mode defaults to `read_only` (write tools are rejected with an `isError` result, code `INFRAME_PERMISSION_DENIED`); raise it explicitly with `--permission-mode confirm_writes|full_access` or `INFRAME_MCP_PERMISSION_MODE`.
+
+```bash
+# after `npm run build`
+node packages/mcp-server/dist/src/bin.js --permission-mode read_only
+# e.g. register with an MCP client
+#   claude mcp add inframe -- node <repo>/packages/mcp-server/dist/src/bin.js --permission-mode read_only
+```
+
+The six `CORE_MCP_TOOL_SPECS` are listed as placeholders and answer `HOST_BRIDGE_NOT_ATTACHED` until the in-host runtime replaces their handlers via `server.registerTool(registration, { replace: true })`.
 
 > **GitHub Actions CI**: `.github/workflows/ci.yml` runs on every push to `main` and every PR — Node 22 `npm ci` → `npm run build` → `npm test`, plus `cargo check` on `native/win-layer1` and a CMake configure of `native/win-hook-driver` on `windows-latest`.

@@ -4,6 +4,9 @@
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "bin": {
+    "inframe-mcp": "./dist/src/bin.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
