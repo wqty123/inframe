@@ -13,6 +13,7 @@ export type PolicyErrorCode =
 export type RuntimeErrorCode =
   | 'CAPABILITY_DENIED'
   | 'LEASE_EXPIRED'
+  | 'PLUGIN_MANIFEST_INVALID'
   | 'AGENT_ADAPTER_NOT_FOUND'
   | 'AGENT_UPSTREAM_ERROR'
   | 'IPC_DISCONNECTED'

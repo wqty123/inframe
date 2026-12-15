@@ -21,7 +21,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search, single-owner `DataDirLeaseManager`), and `TransactionCoordinator` |
 | `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
 | `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay |
-| `@inframe/plugin-entry` | BYOK lifecycle orchestrator (clean startup and complete teardown on agent stop) |
+| `@inframe/plugin-entry` | BYOK lifecycle orchestrator: manifest validation + `CapabilityLease` issuance (fail-closed on missing required capabilities or non-private manifest), `STOPPED → STARTING → ACTIVE ⇄ PAUSED → STOPPED` with complete teardown (frames closed, attention reset, reversible actions rolled back LIFO, closable Ledger closed, lease released), lease-expiry fail-safe, `executeReversible` via `TransactionCoordinator` |
 
 ### Native Windows Scaffolds (`native/*` — 2 Crates)
 | Crate | Stack | Responsibility |

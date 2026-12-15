@@ -5,12 +5,27 @@
     "outDir": "./dist"
   },
   "references": [
-    { "path": "../core-types" },
-    { "path": "../attention-bus" },
-    { "path": "../trigger-router" },
-    { "path": "../surface-renderer" },
-    { "path": "../agent-bridge" },
-    { "path": "../ledger-store" }
+    {
+      "path": "../core-types"
+    },
+    {
+      "path": "../attention-bus"
+    },
+    {
+      "path": "../trigger-router"
+    },
+    {
+      "path": "../surface-renderer"
+    },
+    {
+      "path": "../agent-bridge"
+    },
+    {
+      "path": "../ledger-store"
+    }
   ],
-  "include": ["src/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts"
+  ]
 }
