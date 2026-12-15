@@ -8,6 +8,66 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
+    },
+    "./agent": {
+      "types": "./dist/src/agent.d.ts",
+      "import": "./dist/src/agent.js"
+    },
+    "./anchor": {
+      "types": "./dist/src/anchor.d.ts",
+      "import": "./dist/src/anchor.js"
+    },
+    "./attention": {
+      "types": "./dist/src/attention.d.ts",
+      "import": "./dist/src/attention.js"
+    },
+    "./bridge": {
+      "types": "./dist/src/bridge.d.ts",
+      "import": "./dist/src/bridge.js"
+    },
+    "./errors": {
+      "types": "./dist/src/errors.d.ts",
+      "import": "./dist/src/errors.js"
+    },
+    "./hook": {
+      "types": "./dist/src/hook.d.ts",
+      "import": "./dist/src/hook.js"
+    },
+    "./ipc": {
+      "types": "./dist/src/ipc.d.ts",
+      "import": "./dist/src/ipc.js"
+    },
+    "./lease": {
+      "types": "./dist/src/lease.d.ts",
+      "import": "./dist/src/lease.js"
+    },
+    "./multimodal": {
+      "types": "./dist/src/multimodal.d.ts",
+      "import": "./dist/src/multimodal.js"
+    },
+    "./plugin": {
+      "types": "./dist/src/plugin.d.ts",
+      "import": "./dist/src/plugin.js"
+    },
+    "./policy": {
+      "types": "./dist/src/policy.d.ts",
+      "import": "./dist/src/policy.js"
+    },
+    "./primitives": {
+      "types": "./dist/src/primitives.d.ts",
+      "import": "./dist/src/primitives.js"
+    },
+    "./scene-transaction": {
+      "types": "./dist/src/scene-transaction.d.ts",
+      "import": "./dist/src/scene-transaction.js"
+    },
+    "./surface": {
+      "types": "./dist/src/surface.d.ts",
+      "import": "./dist/src/surface.js"
+    },
+    "./trigger": {
+      "types": "./dist/src/trigger.d.ts",
+      "import": "./dist/src/trigger.js"
     }
   }
 }

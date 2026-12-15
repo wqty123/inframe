@@ -9,7 +9,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 ### TypeScript Monorepo (`packages/*` — 13 Packages)
 | Package | Responsibility |
 |---|---|
-| `@inframe/core-types` | 11 modular domain contract files (Attention, Frame, Policy, Bridge, Copilot, Ledger, IPC) |
+| `@inframe/core-types` | Zero-dependency domain contracts in 15 modules (primitives, errors, attention, anchor, trigger, surface, scene-transaction, multimodal, policy, hook, plugin, agent, bridge, lease, ipc), each importable as a granular subpath (`@inframe/core-types/primitives`, …/attention, …/multimodal, …/scene-transaction, …/bridge) |
 | `@inframe/attention-bus` | Continuous attention signals, Horvitz NEVA utility gate, 1€ Filter, I-DT fixation detector, Fovea deictic timeline |
 | `@inframe/trigger-router` | Declarative trigger predicates (`and(gazeDwell(R), key(Space))`) and reserved hotkey arbitration |
 | `@inframe/anchor-tracker` | 60fps scroll/zoom anchor tracking and fallback hierarchy |
