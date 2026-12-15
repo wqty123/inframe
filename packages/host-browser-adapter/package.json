@@ -1,0 +1,17 @@
+{
+  "name": "@inframe/host-browser-adapter",
+  "version": "0.2.0-draft",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "dependencies": {
+    "@inframe/core-types": "*",
+    "@inframe/surface-renderer": "*"
+  }
+}

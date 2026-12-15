@@ -1,6 +1,11 @@
 import type { Rect, WriteDepth } from '@inframe/core-types';
 
+export * from './lease.js';
+
 export const SQLITE_SCHEMA = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
 CREATE TABLE IF NOT EXISTS ledger_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL,
