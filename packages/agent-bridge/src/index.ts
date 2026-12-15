@@ -1,5 +1,16 @@
-import type { AgentAdapter, ContextBundle, StreamEvent } from '@inframe/core-types';
+import type {
+  AgentAdapter,
+  AgentProviderAdapter,
+  AgentSessionRef,
+  ContextBundle,
+  ProviderHandoffPacket,
+  ProviderKind,
+  StreamEvent,
+} from '@inframe/core-types';
 
+/**
+ * Legacy simple adapter bridge (kept for P1 quick wiring).
+ */
 export class AgentBridge {
   private adapters = new Map<string, AgentAdapter>();
   private activeId: string | null = null;
@@ -25,6 +36,66 @@ export class AgentBridge {
   }
 }
 
+/**
+ * T3-style Universal Provider Router supporting multi-agent sessions
+ * (DSH, Codex, Claude Code, Gemini CLI, OpenCode, ACP, Local) and mid-Frame handoff.
+ */
+export class UniversalProviderRouter {
+  private providers = new Map<string, AgentProviderAdapter>();
+  private sessions = new Map<string, AgentSessionRef>();
+
+  registerProvider(provider: AgentProviderAdapter): void {
+    this.providers.set(provider.id, provider);
+  }
+
+  listProviders(): AgentProviderAdapter[] {
+    return [...this.providers.values()];
+  }
+
+  async startSession(providerId: string, anchorFingerprint: string): Promise<AgentSessionRef> {
+    const provider = this.providers.get(providerId);
+    if (!provider) throw new Error(`AGENT_ADAPTER_NOT_FOUND: ${providerId}`);
+    const session = await provider.startSession(anchorFingerprint);
+    this.sessions.set(session.sessionId, session);
+    return session;
+  }
+
+  async handoffSession(
+    currentSessionId: string,
+    targetProviderId: string,
+    packet: Omit<ProviderHandoffPacket, 'fromProviderId' | 'toProviderId'>,
+  ): Promise<{ newSession: AgentSessionRef; handoff: ProviderHandoffPacket }> {
+    const current = this.sessions.get(currentSessionId);
+    if (!current) throw new Error(`SESSION_NOT_FOUND: ${currentSessionId}`);
+    const target = this.providers.get(targetProviderId);
+    if (!target) throw new Error(`AGENT_ADAPTER_NOT_FOUND: ${targetProviderId}`);
+
+    const newSession = await target.startSession(packet.anchorFingerprint);
+    this.sessions.set(newSession.sessionId, newSession);
+
+    const handoff: ProviderHandoffPacket = {
+      fromProviderId: current.providerId,
+      toProviderId: targetProviderId,
+      ...packet,
+    };
+    return { newSession, handoff };
+  }
+
+  async sendTurn(
+    sessionId: string,
+    ctx: ContextBundle,
+    intent: string,
+    onEvent: (e: StreamEvent) => void,
+    handoff?: ProviderHandoffPacket,
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
+    const provider = this.providers.get(session.providerId);
+    if (!provider) throw new Error(`AGENT_ADAPTER_NOT_FOUND: ${session.providerId}`);
+    await provider.sendTurn(session, ctx, intent, onEvent, handoff);
+  }
+}
+
 export class MockAgentAdapter implements AgentAdapter {
   id = 'mock-local';
   name = 'Mock Local Adapter (P1 Dev)';
@@ -39,6 +110,43 @@ export class MockAgentAdapter implements AgentAdapter {
     });
     onEvent({ type: 'done' });
   }
+}
+
+export class MockProviderAdapter implements AgentProviderAdapter {
+  id: string;
+  kind: ProviderKind;
+  displayName: string;
+  capabilities = { text: true, vision: false, act: false, stream: true, resumableSession: true };
+
+  constructor(id: string, kind: ProviderKind, displayName: string) {
+    this.id = id;
+    this.kind = kind;
+    this.displayName = displayName;
+  }
+
+  async startSession(anchorFingerprint: string): Promise<AgentSessionRef> {
+    return {
+      sessionId: `${this.id}:${anchorFingerprint}:${Date.now()}`,
+      providerId: this.id,
+      providerKind: this.kind,
+      createdAt: Date.now(),
+    };
+  }
+
+  async sendTurn(
+    _session: AgentSessionRef,
+    ctx: ContextBundle,
+    intent: string,
+    onEvent: (e: StreamEvent) => void,
+    handoff?: ProviderHandoffPacket,
+  ): Promise<void> {
+    const prefix = handoff ? `[handoff:${handoff.fromProviderId}->${handoff.toProviderId}] ` : '';
+    onEvent({ type: 'text', delta: `${prefix}[${this.displayName}] ${intent}: ${ctx.text.slice(0, 40)}` });
+    onEvent({ type: 'done' });
+  }
+
+  async cancelTurn(): Promise<void> {}
+  async disposeSession(): Promise<void> {}
 }
 
 export type OpenAIAdapterOptions = {
