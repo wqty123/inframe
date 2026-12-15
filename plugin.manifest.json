@@ -1,0 +1,31 @@
+{
+  "id": "inframe.screen-layer",
+  "version": "0.2.0-draft",
+  "displayName": "inframe",
+  "description": "Agent-agnostic Layer 1 screen companion with first-class attention input, in-place rendering, and persistent visual policies.",
+  "runtime": {
+    "lifecycle": "bound_to_agent",
+    "entry": "dist/plugin-entry.mjs",
+    "nativeDaemon": "native/win-layer1/inframe-daemon.exe"
+  },
+  "capabilities": {
+    "required": [
+      "surface.overlay.transparent",
+      "input.hotkey.non_conflicting",
+      "storage.local.sqlite",
+      "agent.bridge.stream"
+    ],
+    "optional": [
+      "capture.wgc.gpu_texture",
+      "attention.hover_dwell",
+      "attention.gaze_stream",
+      "surface.text.dom_write",
+      "surface.text.process_hook_whitelist"
+    ]
+  },
+  "privacy": {
+    "attentionLocalOnly": true,
+    "indicatorAlwaysVisibleWhenActive": true,
+    "telemetry": "none"
+  }
+}
