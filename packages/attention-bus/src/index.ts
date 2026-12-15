@@ -1,6 +1,7 @@
 import type { AttentionEvent, AttentionState, Rect, Ref, Region } from '@inframe/core-types';
 
 export * from './utility.js';
+export * from './gaze-pipeline.js';
 
 export type AttentionBusConfig = {
   windowMs?: number;
