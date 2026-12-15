@@ -18,7 +18,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
 | `@inframe/mcp-server` | Inbound MCP Tool Server (6 tools + host-enforced `PermissionMode`) |
 | `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
-| `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger, single-owner `DataDirLeaseManager`, and SQLite WAL pragmas |
+| `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search, single-owner `DataDirLeaseManager`), and `TransactionCoordinator` |
 | `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
 | `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay |
 | `@inframe/plugin-entry` | BYOK lifecycle orchestrator (clean startup and complete teardown on agent stop) |
@@ -45,5 +45,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 npm install
 npm test
 ```
+
+> **Requirements**: Node.js ≥ 22.5 (`node:sqlite` powers the durable local Ledger; it emits a one-time `ExperimentalWarning` on stderr).
 
 > **GitHub Actions CI**: `.github/workflows/ci.yml` runs on every push to `main` and every PR — Node 22 `npm ci` → `npm run build` → `npm test`, plus `cargo check` on `native/win-layer1` and a CMake configure of `native/win-hook-driver` on `windows-latest`.
