@@ -7,6 +7,7 @@ import type {
   WriteResult,
 } from '@inframe/core-types';
 import type { FrameState } from '@inframe/surface-renderer';
+import { applyDomSnapshotDelta, type DomSnapshotDelta } from './snapshot-delta.js';
 
 export type DomBlockNode = {
   ref: Ref;
@@ -48,6 +49,44 @@ export class BrowserDomTextSurface implements TextSurface {
 
   updateSnapshot(next: DomSnapshot): void {
     this.snapshot = next;
+  }
+
+  /** Current document generation; bumped by full snapshot replacement and `applyDelta()`. */
+  get generation(): number {
+    return this.snapshot.generation;
+  }
+
+  get url(): string {
+    return this.snapshot.url;
+  }
+
+  /** Read-only view of one block (used by the reversible-action builder). */
+  getBlock(ref: Ref): Readonly<DomBlockNode> | null {
+    return this.snapshot.blocks.find((b) => b.ref === ref) ?? null;
+  }
+
+  /**
+   * Applies an incremental `MutationObserver`-style delta (added/updated/removed
+   * blocks, optional viewport/title/url changes) to the current snapshot.
+   * A delta whose generation is not strictly greater than the current one
+   * throws `DOM_DELTA_STALE_GENERATION` (via `applyDomSnapshotDelta`).
+   *
+   * Rollback bookkeeping follows the new document: on a URL change all captured
+   * originals are dropped (old nodes are gone); otherwise originals of removed
+   * blocks are dropped.
+   */
+  applyDelta(delta: DomSnapshotDelta): DomSnapshot {
+    const prevUrl = this.snapshot.url;
+    const next = applyDomSnapshotDelta(this.snapshot, delta);
+    this.snapshot = next;
+    if (next.url !== prevUrl) {
+      this.originalTextByRef.clear();
+    } else {
+      for (const ref of [...this.originalTextByRef.keys()]) {
+        if (!next.blocks.some((b) => b.ref === ref)) this.originalTextByRef.delete(ref);
+      }
+    }
+    return next;
   }
 
   locate(ref: Ref): Rect | null {
@@ -155,3 +194,7 @@ export function buildShadowOverlayStyle(frame: FrameState): Record<string, strin
     zIndex: '2147483646',
   };
 }
+
+export * from './snapshot-delta.js';
+export * from './scene-provider.js';
+export * from './reversible.js';
