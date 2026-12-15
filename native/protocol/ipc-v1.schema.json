@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://inframe.local/schemas/ipc-v1.schema.json",
+  "title": "inframe Native Daemon IPC v1 Envelope",
+  "type": "object",
+  "required": ["jsonrpc", "method", "params"],
+  "properties": {
+    "jsonrpc": { "const": "2.0" },
+    "id": { "type": "integer" },
+    "method": {
+      "type": "string",
+      "enum": [
+        "attention.event",
+        "anchor.update",
+        "dirty_tiles.batch",
+        "anchor.create",
+        "anchor.release",
+        "surface.render_frame",
+        "hook.attach",
+        "hook.detach"
+      ]
+    },
+    "params": { "type": "object" }
+  }
+}
