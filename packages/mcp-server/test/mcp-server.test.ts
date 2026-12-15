@@ -399,17 +399,36 @@ test('parsePermissionMode fails safe to read_only and rejects unknown modes', ()
 
 test('CLI arg parsing honours flags over INFRAME_MCP_PERMISSION_MODE', () => {
   const binParse = parseCliArgs;
-  assert.deepEqual(binParse([], {}), { help: false, permissionMode: 'read_only' });
-  assert.deepEqual(binParse([], { INFRAME_MCP_PERMISSION_MODE: 'full_access' }), { help: false, permissionMode: 'full_access' });
+  const defaults = { help: false, transport: 'stdio', host: '127.0.0.1', port: 8765 } as const;
+  assert.deepEqual(binParse([], {}), { ...defaults, permissionMode: 'read_only' });
+  assert.deepEqual(binParse([], { INFRAME_MCP_PERMISSION_MODE: 'full_access' }), { ...defaults, permissionMode: 'full_access' });
   assert.deepEqual(binParse(['--permission-mode', 'confirm_writes'], { INFRAME_MCP_PERMISSION_MODE: 'full_access' }), {
-    help: false,
+    ...defaults,
     permissionMode: 'confirm_writes',
   });
-  assert.deepEqual(binParse(['--permission-mode=read_only']), { help: false, permissionMode: 'read_only' });
+  assert.deepEqual(binParse(['--permission-mode=read_only']), { ...defaults, permissionMode: 'read_only' });
   assert.equal(binParse(['--help']).help, true);
   assert.throws(() => binParse(['--permission-mode']), /MISSING_PERMISSION_MODE_VALUE/);
   assert.throws(() => binParse(['--bogus']), /UNKNOWN_ARGUMENT/);
   assert.throws(() => binParse(['--permission-mode', 'yolo']), /INVALID_PERMISSION_MODE/);
+});
+
+test('CLI arg parsing accepts http transport flags and rejects unsafe values', () => {
+  const http = parseCliArgs(['--transport', 'http', '--host', 'localhost', '--port', '0'], {});
+  assert.deepEqual(http, { help: false, permissionMode: 'read_only', transport: 'http', host: 'localhost', port: 0 });
+  const eq = parseCliArgs(['--transport=http', '--host=::1', '--port=9123'], {});
+  assert.equal(eq.transport, 'http');
+  assert.equal(eq.host, '::1');
+  assert.equal(eq.port, 9123);
+  assert.throws(() => parseCliArgs(['--transport', 'ws'], {}), /INVALID_TRANSPORT/);
+  assert.throws(() => parseCliArgs(['--transport'], {}), /MISSING_TRANSPORT_VALUE/);
+  assert.throws(() => parseCliArgs(['--host'], {}), /MISSING_HOST_VALUE/);
+  assert.throws(() => parseCliArgs(['--port'], {}), /MISSING_PORT_VALUE/);
+  assert.throws(() => parseCliArgs(['--port', '70000'], {}), /INVALID_PORT/);
+  assert.throws(() => parseCliArgs(['--port=abc'], {}), /INVALID_PORT/);
+  // Non-loopback binds are refused: the HTTP endpoint is a local bridge.
+  assert.throws(() => parseCliArgs(['--transport', 'http', '--host', '0.0.0.0'], {}), /NON_LOOPBACK_HOST_NOT_ALLOWED/);
+  assert.throws(() => parseCliArgs(['--host', '192.168.1.20'], {}), /NON_LOOPBACK_HOST_NOT_ALLOWED/);
 });
 
 const BIN_PATH = fileURLToPath(new URL('../src/bin.js', import.meta.url));
@@ -433,6 +452,8 @@ test('inframe-mcp --help prints usage and exits 0', async () => {
   assert.equal(res.code, 0);
   assert.match(res.stdout, /^Usage: inframe-mcp \[options\]/);
   assert.match(res.stdout, /--permission-mode/);
+  assert.match(res.stdout, /--transport/);
+  assert.match(res.stdout, /--port/);
 });
 
 test('inframe-mcp rejects an unknown permission mode on stderr with exit code 2', async () => {

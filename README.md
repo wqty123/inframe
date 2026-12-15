@@ -16,7 +16,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
 | `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
 | `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
-| `@inframe/mcp-server` | Inbound MCP Tool Server: JSON-RPC 2.0 protocol server (`initialize` / `ping` / `tools/list` / `tools/call`), newline-delimited stdio transport, `inframe-mcp` CLI, 6 core tool specs gated by host-enforced `PermissionMode` |
+| `@inframe/mcp-server` | Inbound MCP Tool Server: JSON-RPC 2.0 protocol server (`initialize` / `ping` / `tools/list` / `tools/call`), stdio **and** loopback Streamable HTTP transports, `inframe-mcp` CLI, 6 core tool specs gated by host-enforced `PermissionMode` |
 | `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
 | `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search, single-owner `DataDirLeaseManager`), and `TransactionCoordinator` |
 | `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
@@ -60,5 +60,18 @@ node packages/mcp-server/dist/src/bin.js --permission-mode read_only
 ```
 
 The six `CORE_MCP_TOOL_SPECS` are listed as placeholders and answer `HOST_BRIDGE_NOT_ATTACHED` until the in-host runtime replaces their handlers via `server.registerTool(registration, { replace: true })`.
+
+#### Streamable HTTP transport
+
+```bash
+node packages/mcp-server/dist/src/bin.js --transport http --host 127.0.0.1 --port 8765 --permission-mode read_only
+# -> [inframe-mcp] serving MCP over Streamable HTTP at http://127.0.0.1:8765/mcp
+```
+
+- One endpoint (`POST/GET/DELETE /mcp`), JSON response mode (`application/json`, no SSE stream → `GET` returns 405).
+- `POST` accepts one JSON-RPC message; `initialize` answers with an `Mcp-Session-Id` response header that every later request and notification must echo (`400` missing, `404` unknown/expired; sessions expire after 30 min idle). `DELETE` with the header terminates the session.
+- `Origin` is checked against loopback origins (`localhost` / `127.0.0.1` / `::1`) so browser pages cannot drive the bridge; non-loopback `--host` values are refused at startup.
+- `MCP-Protocol-Version` is validated when sent; bodies over 1 MiB are rejected with 413.
+- Programmatic use: `createMcpHttpServer(server, { host, port, path, allowedOrigins, maxBodyBytes, sessionTtlMs })` returns `{ url, port, activeSessionCount(), close() }`.
 
 > **GitHub Actions CI**: `.github/workflows/ci.yml` runs on every push to `main` and every PR — Node 22 `npm ci` → `npm run build` → `npm test`, plus `cargo check` on `native/win-layer1` and a CMake configure of `native/win-hook-driver` on `windows-latest`.
