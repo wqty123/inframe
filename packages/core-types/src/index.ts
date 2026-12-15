@@ -9,3 +9,4 @@ export * from './hook.js';
 export * from './agent.js';
 export * from './ipc.js';
 export * from './plugin.js';
+export * from './multimodal.js';

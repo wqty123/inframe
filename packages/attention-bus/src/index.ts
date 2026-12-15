@@ -2,6 +2,7 @@ import type { AttentionEvent, AttentionState, Rect, Ref, Region } from '@inframe
 
 export * from './utility.js';
 export * from './gaze-pipeline.js';
+export * from './multimodal-resolver.js';
 
 export type AttentionBusConfig = {
   windowMs?: number;
