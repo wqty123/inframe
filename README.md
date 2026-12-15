@@ -1,35 +1,49 @@
 # inframe
 
-> **Agent 一启动，屏幕之上就多一层——指向哪就对哪说话，用什么 agent 都行，结果就地长出来，屏幕永远只有实时画面。**
+Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge** plugin.
 
-**inframe** 是 OS 屏幕层（Layer 0）之上的 Agent 无关伴生交互层（Layer 1），以独立插件形态运行，支持通过统一适配器接入 DSH、Codex、本地模型等任意 BYOK Agent。
+`inframe` sits transparently above any app or desktop surface: it treats continuous **user attention** (hover dwell, scroll regression, webcam/Tobii gaze + ~200ms Eye-Voice Span deictic binding) as a first-class input, renders zero-reflow overlays and safe in-place text replacements, provides Skydive-grade live voice+video copilot actuation with physical human-priority override, and acts as a bidirectional universal bridge (outbound multi-agent router + inbound MCP Tool Server) for any AI agent (DSH, Claude Code, Codex, Gemini CLI, OpenCode, ACP, or local models).
 
-## 核心特性
+## Repository Map
 
-- **注意力作为第一等输入**：连续采集 `hover dwell`、指针轨迹、滚动停顿、回视与可选 `gaze`，驱动指代、上下文加权、打断时机与持续调制输出。
-- **就地透明渲染与 60fps 跟随**：空白区避让、周边样式继承、下层零重排；通过 DOM/UIA + RawInput 滚轮预判 + WGC 显存零拷贝 GPU NCC 实现跨应用稳态跟随。
-- **零额外 API 消耗的持久 Policy**：GPU 脏矩形分块哈希 + SQLite 内容寻址缓存 + 本地快通道（OCR/NMT），支撑“接下来我屏幕上只能有中文”等全屏持久规则。
-- **显式能力与白名单进程级驱动（L1–L4）**：支持从外部透明覆盖（L1）、局部重绘（L2）到引擎/DirectWrite 文本栈与 DXGI 同帧渲染（L3/L4），内置反作弊与 PPL 进程硬隔离围栏。
-- **状态全隐、画面常新**：所有历史与 diff 沉入本地 Ledger，支持空间微光圆点续聊与时间轴召回。
+### TypeScript Monorepo (`packages/*` — 13 Packages)
+| Package | Responsibility |
+|---|---|
+| `@inframe/core-types` | 11 modular domain contract files (Attention, Frame, Policy, Bridge, Copilot, Ledger, IPC) |
+| `@inframe/attention-bus` | Continuous attention signals, Horvitz NEVA utility gate, 1€ Filter, I-DT fixation detector, Fovea deictic timeline |
+| `@inframe/trigger-router` | Declarative trigger predicates (`and(gazeDwell(R), key(Space))`) and reserved hotkey arbitration |
+| `@inframe/anchor-tracker` | 60fps scroll/zoom anchor tracking and fallback hierarchy |
+| `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
+| `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
+| `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
+| `@inframe/mcp-server` | Inbound MCP Tool Server (6 tools + host-enforced `PermissionMode`) |
+| `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
+| `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger, single-owner `DataDirLeaseManager`, and SQLite WAL pragmas |
+| `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
+| `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay |
+| `@inframe/plugin-entry` | BYOK lifecycle orchestrator (clean startup and complete teardown on agent stop) |
 
-## 仓库结构（Draft v0.2）
+### Native Windows Scaffolds (`native/*` — 2 Crates)
+| Crate | Stack | Responsibility |
+|---|---|---|
+| `native/win-layer1` | Rust + HLSL | DirectComposition overlay (`WDA_EXCLUDEFROMCAPTURE` Build 19041+ guarded), WGC capture, 16×16 GPU NCC compute shader, Raw Input override |
+| `native/win-hook-driver` | C++20 / CMake | Optional whitelisted L4 `DirectWrite` shadow-cache & `DXGI Present` hooks behind fail-closed `SafetyInspector` |
 
-```text
-.
-├── README.md
-├── plugin.manifest.json
-├── docs/
-│   ├── design/inframe-design-v0.2.md            # 产品与架构总设计书
-│   └── architecture/plugin-detailed-design.md   # 插件级协议、IPC、算法与 Schema 详设
-└── packages/
-    └── core-types/src/index.ts                  # 零依赖核心 TypeScript 契约
+### Architecture & Design Docs (`docs/*`)
+- `docs/design/inframe-design-v0.2.md` — Product vision, scenarios A–F, and Attention System (§7.5)
+- `docs/architecture/plugin-detailed-design.md` — End-to-end plugin specification
+- `docs/architecture/architecture-contract.md` — Module boundaries, IPC v1 schema (`native/protocol/ipc-v1.schema.json`), and invariants
+- `docs/architecture/universal-bridge-design.md` — Bidirectional T3/ACP/MCP bridge architecture
+- `docs/architecture/live-copilot-design.md` — Real-time copilot actuation & safety guardrails
+- `docs/architecture/deep-dive-systems-engineering.md` — DirectComposition, WGC, DirectWrite immutability, Horvitz NEVA, SQLite WAL
+- `docs/architecture/eye-tracking-and-deictic-fusion.md` — Webcam MediaPipe + Tobii SDK, 1€ Filter, I-DT, and Fovea Eye-Voice Span fusion
+- `docs/roadmap/implementation-backlog.md` — M1–M4 parallel execution board
+
+## Quick Start
+
+```bash
+npm install
+npm test
 ```
 
-## 路线图
-
-- **P0（已验证）**：DSH 内 `selection -> reference capsule`
-- **P1（MVP）**：DSH/浏览器内块级上下文 + `hover dwell` 加权 + 空白区避让 + 就地流式 HTML/SVG + 空间圆点召回
-- **P2**：Windows Layer 1 透明穿透层 + 三级 `AnchorTracker`（含 GPU NCC 跟随）+ 桌面开口
-- **P3**：`PolicyRouter` 本地快通道 + `exclude` 保护集 + 白名单 L3/L4 进程驱动
-- **P4**：眼动/回视全量接入 + 持续调制输出 + 效用校准 System One 主动建议
-- **P5**：多 Agent 生态与跨平台适配
+> **GitHub Actions CI**: Copy `docs/ci/github-actions-ci.yml` to `.github/workflows/ci.yml` locally and push (kept under `docs/ci/` initially so OAuth proxies without `workflow` scope can push cleanly).

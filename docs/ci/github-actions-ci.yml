@@ -1,0 +1,30 @@
+# Copy this file to `.github/workflows/ci.yml` locally (or push with GitHub `workflow` OAuth scope)
+name: inframe CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm test
+
+  native-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust native/win-layer1
+        working-directory: native/win-layer1
+        run: cargo check
+      - name: Configure C++ native/win-hook-driver
+        working-directory: native/win-hook-driver
+        run: cmake -B build
