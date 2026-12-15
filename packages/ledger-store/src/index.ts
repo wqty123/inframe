@@ -1,6 +1,7 @@
 import type { Rect, WriteDepth } from '@inframe/core-types';
 
 export * from './lease.js';
+export * from './transaction.js';
 
 export const SQLITE_SCHEMA = `
 PRAGMA journal_mode = WAL;
