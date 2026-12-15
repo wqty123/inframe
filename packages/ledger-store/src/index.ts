@@ -1,41 +1,10 @@
 import type { Rect, WriteDepth } from '@inframe/core-types';
 
+export * from './schema.js';
 export * from './lease.js';
 export * from './transaction.js';
+export * from './sqlite-ledger.js';
 
-export const SQLITE_SCHEMA = `
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-
-CREATE TABLE IF NOT EXISTS ledger_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts INTEGER NOT NULL,
-  session_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  anchor_fingerprint TEXT,
-  payload_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS spatial_recall_index (
-  anchor_fingerprint TEXT PRIMARY KEY,
-  app_name TEXT NOT NULL,
-  page_url TEXT,
-  last_rect_json TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  last_event_id INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS transform_cache (
-  text_hash TEXT NOT NULL,
-  target_lang TEXT NOT NULL,
-  policy_id TEXT NOT NULL,
-  translated_text TEXT NOT NULL,
-  depth_used INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (text_hash, target_lang, policy_id)
-);
-`;
 
 export type LedgerEventKind =
   | 'attention_snap'
