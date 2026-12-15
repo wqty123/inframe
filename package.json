@@ -7,8 +7,8 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b packages/core-types packages/attention-bus packages/trigger-router packages/anchor-tracker packages/surface-renderer packages/policy-router packages/agent-bridge packages/ledger-store packages/plugin-entry",
-    "clean": "node -e \"for (const p of ['core-types','attention-bus','trigger-router','anchor-tracker','surface-renderer','policy-router','agent-bridge','ledger-store','plugin-entry']) require('fs').rmSync('packages/'+p+'/dist', {recursive:true, force:true})\"",
+    "build": "tsc -b packages/core-types packages/attention-bus packages/trigger-router packages/anchor-tracker packages/surface-renderer packages/policy-router packages/agent-bridge packages/ledger-store packages/mcp-server packages/plugin-entry",
+    "clean": "node -e \"for (const p of ['core-types','attention-bus','trigger-router','anchor-tracker','surface-renderer','policy-router','agent-bridge','ledger-store','mcp-server','plugin-entry']) require('fs').rmSync('packages/'+p+'/dist', {recursive:true, force:true})\"",
     "test": "npm run build && node --test packages/*/dist/test/*.test.js"
   },
   "devDependencies": {
