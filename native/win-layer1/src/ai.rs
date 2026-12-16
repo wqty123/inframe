@@ -194,7 +194,7 @@ impl ImageNormalization {
     }
 }
 
-/// Nearest-neighbor NCHW float32 preprocessing. Color order, resize behavior, and normalization
+/// Bilinear NCHW float32 preprocessing. Color order, resize behavior, and normalization
 /// are explicit because OpenSeeFace/MobileSAM/OmniParser exports do not share one convention.
 pub fn preprocess_image_nchw(
     frame: ImageFrame<'_>,
@@ -209,19 +209,19 @@ pub fn preprocess_image_nchw(
             "model input dimensions must be nonzero".into(),
         ));
     }
-    let bpp = frame.format.bytes_per_pixel();
     let mut out = vec![0.0f32; 3 * input_height as usize * input_width as usize];
     let plane = input_width as usize * input_height as usize;
     for y in 0..input_height as usize {
-        let src_y = y * frame.height as usize / input_height as usize;
+        let src_y = ((y as f32 + 0.5) * frame.height as f32 / input_height as f32 - 0.5)
+            .clamp(0.0, frame.height.saturating_sub(1) as f32);
         for x in 0..input_width as usize {
-            let src_x = x * frame.width as usize / input_width as usize;
-            let src = (src_y * frame.width as usize + src_x) * bpp;
+            let src_x = ((x as f32 + 0.5) * frame.width as f32 / input_width as f32 - 0.5)
+                .clamp(0.0, frame.width.saturating_sub(1) as f32);
             let dst = y * input_width as usize + x;
-            let (r, g, b) = frame.format.rgb_at(frame.pixels, src);
+            let (r, g, b) = sample_bilinear_clamped(frame, src_x, src_y);
             for (channel, value) in [r, g, b].into_iter().enumerate() {
-                out[channel * plane + dst] = (value as f32 / 255.0 - normalization.mean[channel])
-                    / normalization.std[channel];
+                out[channel * plane + dst] =
+                    (value / 255.0 - normalization.mean[channel]) / normalization.std[channel];
             }
         }
     }
@@ -607,6 +607,12 @@ fn frame_rgb_at(frame: ImageFrame<'_>, x: usize, y: usize) -> (u8, u8, u8) {
         + x.min(frame.width as usize - 1))
         * bpp;
     frame.format.rgb_at(frame.pixels, offset)
+}
+
+fn sample_bilinear_clamped(frame: ImageFrame<'_>, x: f32, y: f32) -> (f32, f32, f32) {
+    let x = x.clamp(0.0, frame.width.saturating_sub(1) as f32);
+    let y = y.clamp(0.0, frame.height.saturating_sub(1) as f32);
+    sample_bilinear(frame, x, y)
 }
 
 fn sample_bilinear(frame: ImageFrame<'_>, x: f32, y: f32) -> (f32, f32, f32) {
