@@ -313,6 +313,34 @@ export interface NativeAiAutoload {
   readonly missing: readonly string[];
 }
 
+/** P3 surface anchoring protocol types (issue #35). */
+export interface NativeAnchorRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface NativeSurfaceVisibility {
+  readonly hwnd: number;
+  readonly foreground: boolean;
+  readonly minimized: boolean;
+  readonly anchoredVisible: boolean;
+  readonly visibleRects: readonly NativeAnchorRect[];
+}
+
+export interface NativeAnchorSnapshot {
+  readonly foregroundHwnd: number;
+  readonly windowCount: number;
+  readonly target: NativeSurfaceVisibility;
+  readonly policy: 'on_foreground' | 'follow_surface';
+}
+
+export interface NativeAnchorEvent {
+  readonly kind: 'foreground' | 'minimize_start' | 'minimize_end' | 'location_change';
+  readonly hwnd: number;
+}
+
 export interface NativeAiStatus {
   readonly backend: string;
   readonly onnxDirectmlCompiled: boolean;
@@ -717,6 +745,29 @@ export class NativeLayer1Client {
 
   aiAsrPush(pcmBase64: string, flush = false): Promise<NativeAiAsrResult> {
     return this.request<NativeAiAsrResult>('ai/asr/push', { pcmBase64, flush });
+  }
+
+  // ---- P3 surface anchoring (issue #35) ---------------------------------
+
+  /** Live Z-order / foreground snapshot for one anchored HWND. */
+  anchorSnapshot(
+    hwnd: number,
+    policy?: 'on_foreground' | 'follow_surface',
+  ): Promise<NativeAnchorSnapshot> {
+    return this.request<NativeAnchorSnapshot>('anchor/snapshot', {
+      hwnd,
+      ...(policy ? { policy } : {}),
+    });
+  }
+
+  /** Starts/stops the WinEvent hook (foreground / minimize / location changes). */
+  anchorWatch(enable = true): Promise<{ readonly watching: boolean }> {
+    return this.request('anchor/watch', { enable });
+  }
+
+  /** Drains WinEvent callbacks since the previous poll. */
+  anchorPoll(): Promise<{ readonly events: readonly NativeAnchorEvent[] }> {
+    return this.request('anchor/poll', {});
   }
 
   status(): Promise<Record<string, unknown>> {

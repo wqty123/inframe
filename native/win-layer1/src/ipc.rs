@@ -33,6 +33,9 @@
 //! | `ai/elements` | `{ sourceWidth, sourceHeight, detections: [{ box: [x1,y1,x2,y2], confidence, kind?, label, text? }] }` | `{ count, elements: SceneCandidate[] }` |
 //! | `ai/asr/start` | `{ vocab: string[], speechRmsThreshold? }` | `{ active: true }` |
 //! | `ai/asr/push` | `{ pcmBase64, flush? }` | `{ events, bindableWords, isSpeaking }` |
+//! | `anchor/snapshot` | `{ hwnd, policy?: "on_foreground"\|"follow_surface" }` | `{ foregroundHwnd, windowCount, target: SurfaceVisibility, policy }` (P3 Z-order visible region) |
+//! | `anchor/watch` | `{ enable?: boolean }` | `{ watching: boolean }` — `SetWinEventHook` foreground/minimize/location watcher |
+//! | `anchor/poll` | `{}` | `{ events: [{ kind, hwnd }] }` — drains WinEvent callbacks |
 //! | `shutdown` | `{}` | `{ stopped: true }` — daemon exits after replying |
 //! | `status` | `{}` | `{ initialized, overlay, capabilities, qpc }` (diagnostics) |
 //!
@@ -43,6 +46,7 @@
 
 use crate::act::{ActionEngine, ActionOp, ActError, ExecuteOptions, PermissionMode, RollbackReport};
 use crate::ai::AiError;
+use crate::anchor::{capture_snapshot, snapshot_json, VisibilityPolicy, WinEventWatcher};
 use crate::ai_service::{
     AiService, AsrPushParams, AsrStartParams, ElementsParams, GazeParams, LoadModelParams,
     SegmentParams,
@@ -301,6 +305,7 @@ pub struct Daemon {
     input: Option<InputMonitor>,
     actions: ActionEngine,
     ai: AiService,
+    anchor_events: WinEventWatcher,
     os_build: u32,
 }
 
@@ -322,6 +327,7 @@ impl Daemon {
             input: None,
             actions: ActionEngine::new(),
             ai: AiService::default(),
+            anchor_events: WinEventWatcher::new(),
             os_build: crate::host::os_build_number(),
         }
     }
@@ -462,6 +468,7 @@ impl Daemon {
     }
 
     fn shutdown(&mut self) -> Result<Value, IpcError> {
+        self.anchor_events.stop();
         self.capture.stop();
         if let Some(mut i) = self.input.take() {
             i.stop();
@@ -662,6 +669,37 @@ impl Daemon {
                 let p: AsrPushParams = Self::parse(params)?;
                 Ok(self.ai.asr_push(p)?)
             }
+            "anchor/snapshot" => {
+                #[derive(Deserialize)]
+                struct P {
+                    hwnd: i64,
+                    #[serde(default)]
+                    policy: Option<String>,
+                }
+                let p: P = Self::parse(params)?;
+                let policy = match p.policy.as_deref() {
+                    None | Some("on_foreground") => VisibilityPolicy::OnForeground,
+                    Some("follow_surface") => VisibilityPolicy::FollowSurface,
+                    Some(other) => return Err(IpcError::new("INVALID_PARAMS", format!("unknown anchor policy '{other}'"))),
+                };
+                let snapshot = capture_snapshot().map_err(|e| IpcError::new("ANCHOR_UNAVAILABLE", e))?;
+                Ok(snapshot_json(&snapshot, p.hwnd, policy))
+            }
+            "anchor/watch" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(default)]
+                    enable: Option<bool>,
+                }
+                let p: P = Self::parse(params)?;
+                if p.enable.unwrap_or(true) {
+                    self.anchor_events.start().map_err(|e| IpcError::new("ANCHOR_UNAVAILABLE", e))?;
+                } else {
+                    self.anchor_events.stop();
+                }
+                Ok(json!({ "watching": self.anchor_events.is_running() }))
+            }
+            "anchor/poll" => Ok(json!({ "events": self.anchor_events.drain() })),
             other => Err(IpcError::new("METHOD_NOT_FOUND", format!("unknown method '{other}'"))),
         }
     }
@@ -695,6 +733,43 @@ mod tests {
         assert!(v["id"].is_null());
         assert_eq!(v["error"]["code"], "BAD_REQUEST");
         assert!(v["result"].is_null());
+    }
+
+    #[test]
+    fn anchor_methods_are_wired_into_ipc() {
+        let mut d = Daemon::new();
+        let (l, _) = d.handle_line(
+            r#"{"id":1,"method":"init","params":{"capabilities":{"overlay":false,"capture":false,"uia":false,"hotkey":false,"input":false,"actions":false,"ai":false}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":2,"method":"anchor/watch","params":{"enable":false}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["result"]["watching"], false, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":3,"method":"anchor/poll","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert!(v["result"]["events"].as_array().unwrap().is_empty(), "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":4,"method":"anchor/snapshot","params":{"hwnd":1,"policy":"bogus"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "INVALID_PARAMS", "{v}");
+
+        if let Ok(snapshot) = crate::anchor::capture_snapshot() {
+            let hwnd = snapshot.foreground_hwnd;
+            let req = format!(r#"{{"id":5,"method":"anchor/snapshot","params":{{"hwnd":{hwnd}}}}}"#);
+            let (l, _) = d.handle_line(&req);
+            let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["result"]["foregroundHwnd"], hwnd);
+            assert_eq!(v["result"]["target"]["foreground"], true);
+            assert_eq!(v["result"]["policy"], "on_foreground");
+        } else {
+            let (l, _) = d.handle_line(r#"{"id":5,"method":"anchor/snapshot","params":{"hwnd":1}}"#);
+            let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+            assert_eq!(v["error"]["code"], "ANCHOR_UNAVAILABLE", "{v}");
+        }
     }
 
     #[test]

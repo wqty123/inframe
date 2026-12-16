@@ -88,6 +88,32 @@ export interface ObserveResult {
   readonly recentSignalsCount: number;
 }
 
+/**
+ * P3 surface anchor: binds a paint op to an OS window/document surface instead
+ * of the whole desktop. The daemon re-clips it on foreground / Z-order /
+ * minimize / move events, so annotations never float over unrelated windows.
+ */
+export interface WindowAnchor {
+  readonly hwnd: number;
+  readonly space: 'client_px' | 'client_norm';
+  /** Rect in client pixels, or normalized 0..1 relative to the client area. */
+  readonly rect: Rect;
+  /** Document scroll hint: UIA ScrollPattern percent or a local visual anchor. */
+  readonly scroll?: {
+    readonly uiaScrollPercent?: number;
+    readonly docAnchor?: readonly [number, number];
+  };
+}
+
+/** P3 paper-adaptive rendering hint (see `derivePaperTheme` in surface.ts). */
+export interface PaperAdaptiveHint {
+  readonly adaptive: true;
+  /** Background sampled by `inframe.observe` (RGB 0..255). */
+  readonly background: readonly [number, number, number];
+  readonly margins: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number };
+  readonly textColor?: readonly [number, number, number];
+}
+
 export type PaintOp =
   | {
       readonly op: 'upsert';
@@ -98,6 +124,8 @@ export type PaintOp =
       readonly zIndex?: number;
       readonly ttlMs?: number;
       readonly createdAt?: TimestampMs;
+      readonly anchor?: WindowAnchor;
+      readonly style?: PaperAdaptiveHint;
     }
   | {
       readonly op: 'remove';

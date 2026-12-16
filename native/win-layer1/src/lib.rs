@@ -7,6 +7,7 @@
 
 pub mod act;
 pub mod ai;
+pub mod anchor;
 pub mod ai_service;
 pub mod host;
 pub mod input;

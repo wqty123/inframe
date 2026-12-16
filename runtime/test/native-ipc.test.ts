@@ -465,4 +465,37 @@ describe('NativeLayer1Client process lifecycle', () => {
     assert.deepEqual(seen[6]!.params, { frame, tsMs: 42 });
     await h.client.shutdown();
   });
+
+  it('P3 anchor wrappers emit protocol-shaped requests', async () => {
+    const h = makeHarness();
+    const seen: FakeRequest[] = [];
+    h.setHandler((req, child) => {
+      seen.push(req);
+      if (req.method === 'anchor/snapshot') {
+        child.respond({
+          id: req.id,
+          ok: true,
+          result: {
+            foregroundHwnd: 42,
+            windowCount: 3,
+            target: { hwnd: 42, foreground: true, minimized: false, anchoredVisible: true, visibleRects: [{ x: 10, y: 20, width: 100, height: 50 }] },
+            policy: 'on_foreground',
+          },
+        });
+        return;
+      }
+      child.respond({ id: req.id, ok: true, result: { watching: true, events: [] } });
+    });
+    const snapshot = await h.client.anchorSnapshot(42, 'follow_surface');
+    assert.equal(snapshot.target.anchoredVisible, true);
+    assert.equal(snapshot.target.visibleRects[0]!.width, 100);
+    await h.client.anchorWatch(false);
+    const polled = await h.client.anchorPoll();
+    assert.deepEqual(polled.events, []);
+    assert.deepEqual(seen.map((r) => r.method), ['anchor/snapshot', 'anchor/watch', 'anchor/poll']);
+    assert.deepEqual(seen[0]!.params, { hwnd: 42, policy: 'follow_surface' });
+    assert.deepEqual(seen[1]!.params, { enable: false });
+    assert.deepEqual(seen[2]!.params, {});
+    await h.client.shutdown();
+  });
 });
