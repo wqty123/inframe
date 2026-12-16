@@ -736,6 +736,10 @@ mod platform {
 
     /// ROI-first UIA collection. Instead of walking the desktop tree and filtering
     /// afterwards, resolve the deepest element at the ROI center and walk only its local subtree.
+    fn is_own_overlay_node(node: &UiaNode) -> bool {
+        node.class_name == "inframe.layer1.overlay"
+    }
+
     fn collect_uia_roi(
         depth: usize,
         max_nodes: usize,
@@ -786,6 +790,10 @@ mod platform {
             };
             let mut budget = max_nodes;
             let mut node = element_to_node_cached(&hit);
+            if is_own_overlay_node(&node) {
+                // The companion surface must never perceive itself as the user's target.
+                return Ok(Vec::new());
+            }
             budget = budget.saturating_sub(1);
             collect_cached_children(&hit, depth, &mut budget, &mut node);
             Ok(vec![node])
@@ -891,7 +899,9 @@ mod platform {
                     collect_siblings(walker, child, depth - 1, budget, &mut node.children);
                 }
             }
-            out.push(node);
+            if !is_own_overlay_node(&node) {
+                out.push(node);
+            }
             current = walker.get_next_sibling(&element).ok();
         }
     }
