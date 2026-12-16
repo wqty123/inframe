@@ -7,7 +7,7 @@ description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through ove
 [dependencies]
 libloading = "0.8"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
-  "api-31",
+  "api-24",
   "directml",
   "load-dynamic",
   "std",
