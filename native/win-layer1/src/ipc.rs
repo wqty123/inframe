@@ -225,6 +225,19 @@ impl Layer1Daemon {
                 };
                 match result {
                     Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
+                    Err(err) if err.contains("input.nack") => RpcResponse {
+                        jsonrpc: "2.0".into(),
+                        id,
+                        result: None,
+                        error: Some(crate::protocol::RpcError {
+                            code: -32014,
+                            message: "input.nack".into(),
+                            data: Some(serde_json::json!({
+                                "kind": "target_invalid",
+                                "reason": err,
+                            })),
+                        }),
+                    },
                     Err(err) => RpcResponse::err(id, -32013, err),
                 }
             }

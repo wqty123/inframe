@@ -948,6 +948,29 @@ mod platform {
         }
     }
 
+    fn visible_window_frame_rect(hwnd: HWND) -> Option<Rect> {
+        let mut raw = RECT::default();
+        let dwm_ok = unsafe {
+            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut raw as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut raw) }.is_err() {
+            return None;
+        }
+        let rect = Rect {
+            x: raw.left,
+            y: raw.top,
+            width: raw.right - raw.left,
+            height: raw.bottom - raw.top,
+        };
+        (rect.width > 0 && rect.height > 0).then_some(rect)
+    }
+
     fn top_level_occluders(target: HWND, overlay: HWND) -> Vec<Rect> {
         unsafe {
             let target_root = GetAncestor(target, GA_ROOT);
@@ -961,17 +984,8 @@ mod platform {
                     break;
                 }
                 if current != overlay && IsWindowVisible(current).as_bool() {
-                    let mut rect = RECT::default();
-                    if GetWindowRect(current, &mut rect).is_ok()
-                        && rect.right > rect.left
-                        && rect.bottom > rect.top
-                    {
-                        occluders.push(Rect {
-                            x: rect.left,
-                            y: rect.top,
-                            width: rect.right - rect.left,
-                            height: rect.bottom - rect.top,
-                        });
+                    if let Some(rect) = visible_window_frame_rect(current) {
+                        occluders.push(rect);
                     }
                 }
                 current = GetWindow(current, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()));
@@ -986,19 +1000,19 @@ mod platform {
             if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
                 return Vec::new();
             }
-            // Surface-bound ink belongs to the host document, not to the global topmost layer.
-            // A foreground switch therefore hides it immediately even when the new foreground
-            // window does not geometrically overlap the host; partial overlaps of the active
-            // host are still handled by the top-level occluder subtraction below.
-            let target_root = GetAncestor(target, GA_ROOT);
-            let foreground = GetForegroundWindow();
-            if foreground.0.is_null() || GetAncestor(foreground, GA_ROOT) != target_root {
-                return Vec::new();
-            }
         }
         let Some(base) = host_client_screen_rect(anchor.hwnd) else {
             return Vec::new();
         };
+        // Surface-bound ink belongs to the host document rather than the global topmost
+        // layer. Foreground switches hide it even when the new application does not overlap
+        // the host geometrically; partial occlusion of the still-active host is handled by
+        // the Z-order subtraction below. This is the v2 acceptance behavior for Alt+Tab.
+        let target_root = unsafe { GetAncestor(target, GA_ROOT) };
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.0.is_null() || unsafe { GetAncestor(foreground, GA_ROOT) } != target_root {
+            return Vec::new();
+        }
         let mut visible = vec![base];
         for occluder in top_level_occluders(target, overlay) {
             visible = visible

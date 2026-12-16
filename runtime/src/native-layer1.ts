@@ -543,6 +543,24 @@ export function roiAroundPoint(
 
 const DEICTIC_WORD = /^(this|that|here|there|it|这个|那个|这里|那里|这|那|中间那个)$/i;
 
+/** Derives a reopen-stable semantic host key from a UIA window node.
+ * A raw HWND changes every launch, while the window title normally contains the open
+ * document/name. This is a heuristic fallback only: callers that know a file hash or URL
+ * should still pass `anchor.hostKey`/`documentHash` explicitly.
+ */
+export function inferStableHostKey(node: NativeUiaNode): string | undefined {
+  const clean = (value: string | undefined): string => (value ?? '')
+    .replace(/^[*\u2022\s]+/u, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const title = clean(node.name);
+  const automationId = clean(node.automationId);
+  const className = clean(node.className) || clean(node.controlType) || 'window';
+  const semantic = title || automationId;
+  if (!semantic) return undefined;
+  return `uia-host:${className}:${semantic}`.slice(0, 240);
+}
+
 export interface Layer1RuntimeConnectorOptions {
   readonly pollMs?: number;
   /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
@@ -573,12 +591,53 @@ export class Layer1RuntimeConnector {
   private cognitiveHintExpanded = false;
   private lastTraceFrameSeq: number | null = null;
   private pendingAppResponseAt: number | null = null;
+  private readonly stableHostKeysByHwnd = new Map<number, string>();
 
   constructor(
     readonly runtime: InframeRuntime,
     readonly client: Layer1Rpc,
     private readonly options: Layer1RuntimeConnectorOptions = {},
   ) {}
+
+  private rememberStableHostKeys(native: NativeObserveResult): void {
+    const windowNodes: NativeUiaNode[] = [];
+    const fallbackNodes: NativeUiaNode[] = [];
+    const visit = (node: NativeUiaNode): void => {
+      if (node.nativeWindowHandle) {
+        fallbackNodes.push(node);
+        if (node.controlType.toLowerCase() === 'window') windowNodes.push(node);
+      }
+      node.children.forEach(visit);
+    };
+    native.uia.forEach(visit);
+    for (const node of [...windowNodes, ...fallbackNodes]) {
+      const hwnd = node.nativeWindowHandle;
+      if (!hwnd) continue;
+      const key = inferStableHostKey(node);
+      if (!key) continue;
+      this.stableHostKeysByHwnd.delete(hwnd);
+      this.stableHostKeysByHwnd.set(hwnd, key);
+    }
+    while (this.stableHostKeysByHwnd.size > 128) {
+      const oldest = this.stableHostKeysByHwnd.keys().next().value;
+      if (oldest === undefined) break;
+      this.stableHostKeysByHwnd.delete(oldest);
+    }
+  }
+
+  private withStableHostIdentity(op: PaintOp): PaintOp {
+    if ((op.op !== 'upsert' && op.op !== 'begin') || !op.anchor) return op;
+    if (op.anchor.hostKey || op.anchor.documentHash) return op;
+    const hostKey = this.stableHostKeysByHwnd.get(op.anchor.hwnd);
+    if (!hostKey) return op;
+    return {
+      ...op,
+      anchor: {
+        ...op.anchor,
+        hostKey,
+      },
+    };
+  }
 
   adaptPaintOp(op: PaintOp): PaintOp {
     if ((op.op !== 'upsert' && op.op !== 'begin') || op.style || this.latestVisualSamples.length === 0) return op;
@@ -617,7 +676,7 @@ export class Layer1RuntimeConnector {
   }
 
   async paint(op: PaintOp) {
-    const adapted = this.adaptPaintOp(op);
+    const adapted = this.withStableHostIdentity(this.adaptPaintOp(op));
     const active = this.runtime.paint(adapted);
     await this.paintNativeOnly(adapted);
     return active;
@@ -654,6 +713,7 @@ export class Layer1RuntimeConnector {
       ...this.options.observe,
     });
     const captureMs = performance.now() - captureStart;
+    this.rememberStableHostKeys(native);
     if (native.capture) {
       if (
         this.pendingAppResponseAt !== null &&
@@ -803,6 +863,7 @@ export class Layer1RuntimeConnector {
       roi,
       visualSamples: [{ rect: roi, marginPx: 32 }],
     }), warmTimeout]).then((native) => {
+      this.rememberStableHostKeys(native);
       const candidates = layer1SceneCandidates(native, 128);
       // Warmed ROI candidates are still real local observations. Merge them into the
       // stateful spatial graph so a subsequent trigger can use object ids/topology without

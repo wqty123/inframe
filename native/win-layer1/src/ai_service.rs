@@ -6,14 +6,15 @@
 
 #[cfg(windows)]
 use crate::ai::{
-    crop_image_frame, AiError, AiResult, OpenSeeFaceDetector, OpenSeeFaceGaze, SherpaStreamingAsr,
+    crop_image_frame, AiError, AiResult, OpenSeeFaceDetector, OpenSeeFaceGaze, SherpaSileroVad,
+    SherpaStreamingAsr,
 };
 use crate::ai::{
     fit_affine_gaze_calibration, load_sherpa_api, AsrWordEvent, DesktopElement, GazeCalibration,
     GazeCalibrationPoint, GazeSample, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig,
     OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost, OpenSeeFaceConfig,
     OpenSeeFaceDetectionConfig, PixelFormat, PointPrompt, SegmentationMask, SherpaApi,
-    SherpaAsrConfig,
+    SherpaAsrConfig, SherpaSileroVadConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -44,6 +45,7 @@ pub struct AiServiceConfig {
     pub detection: OpenSeeFaceDetectionConfig,
     pub gaze: OpenSeeFaceConfig,
     pub asr: SherpaAsrConfig,
+    pub vad: SherpaSileroVadConfig,
     pub mobile_sam: MobileSamConfig,
     pub omni_parser: OmniParserConfig,
 }
@@ -107,6 +109,16 @@ impl AiServiceConfig {
                 .unwrap_or_else(|| SherpaAsrConfig::default().provider),
             ..SherpaAsrConfig::default()
         };
+        let vad = SherpaSileroVadConfig {
+            model_path: std::env::var_os("INFRAME_VAD_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "silero_vad.onnx")),
+            provider: std::env::var("INFRAME_ASR_PROVIDER")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| SherpaSileroVadConfig::default().provider),
+            ..SherpaSileroVadConfig::default()
+        };
         let mobile_sam = MobileSamConfig {
             encoder_path: std::env::var_os("INFRAME_MOBILESAM_ENCODER")
                 .map(PathBuf::from)
@@ -156,6 +168,7 @@ impl AiServiceConfig {
             detection,
             gaze,
             asr,
+            vad,
             mobile_sam,
             omni_parser,
         }
@@ -289,6 +302,44 @@ pub fn resample_mono_linear(
     out
 }
 
+fn gaze_calibration_file_path() -> Option<PathBuf> {
+    std::env::var_os("INFRAME_GAZE_CALIBRATION_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|home| {
+                PathBuf::from(home)
+                    .join(".inframe")
+                    .join("gaze-calibration.json")
+            })
+        })
+}
+
+fn load_persisted_gaze_calibration() -> Option<GazeCalibration> {
+    let path = gaze_calibration_file_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<GazeCalibration>(&text).ok()
+}
+
+fn persist_gaze_calibration(calibration: GazeCalibration) {
+    let Some(path) = gaze_calibration_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            tracing::warn!(error = %err, path = %parent.display(), "failed to create gaze calibration directory");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(&calibration) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&path, json) {
+                tracing::warn!(error = %err, path = %path.display(), "failed to persist gaze calibration");
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "failed to serialize gaze calibration"),
+    }
+}
+
 pub struct AiService {
     config: AiServiceConfig,
     runtime: Option<Arc<OnnxRuntimeHost>>,
@@ -303,6 +354,11 @@ pub struct AiService {
 impl AiService {
     pub fn start(config: AiServiceConfig) -> Self {
         let shared = Arc::new(Mutex::new(AiSharedState::default()));
+        if let Some(calibration) = load_persisted_gaze_calibration() {
+            if let Ok(mut state) = shared.lock() {
+                state.calibration = calibration;
+            }
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let needs_onnx = config.enable_gaze || config.enable_vision;
         let runtime = if needs_onnx {
@@ -437,6 +493,7 @@ impl AiService {
             .lock()
             .map_err(|_| "AI state mutex poisoned".to_string())?;
         state.calibration = calibration;
+        persist_gaze_calibration(calibration);
         Ok(())
     }
 
@@ -774,7 +831,7 @@ fn run_gaze_pipeline(
     stop: &Arc<AtomicBool>,
 ) -> AiResult<()> {
     use nokhwa::pixel_format::RgbFormat;
-    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+    use nokhwa::utils::{CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
     use nokhwa::Camera;
 
     tracing::info!("gaze worker loading OpenSeeFace detector/landmark models");
@@ -784,8 +841,59 @@ fn run_gaze_pipeline(
         camera_index = config.camera_index,
         "gaze worker opening webcam"
     );
-    let requested =
-        RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    // Prefer a low webcam resolution. OpenSeeFace crops the face before its expensive
+    // landmark/gaze stages, so 1080p capture only burns JPEG/YUYV decode and memory bandwidth.
+    let camera_width = std::env::var("INFRAME_CAMERA_WIDTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|width| *width >= 320)
+        .unwrap_or(640);
+    let camera_height = std::env::var("INFRAME_CAMERA_HEIGHT")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|height| *height >= 240)
+        .unwrap_or(480);
+    let camera_fps = std::env::var("INFRAME_CAMERA_FPS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|fps| *fps > 0)
+        .unwrap_or(30);
+    // FrameFormat::Closest cannot fall back across compressed/uncompressed source formats:
+    // a webcam which exposes 640x480 only as YUYV would fail outright if we asked for MJPEG.
+    // Probe once, then choose the nearest supported low-resolution format explicitly.
+    let mut probe = Camera::new(
+        CameraIndex::Index(config.camera_index),
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
+    )
+    .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
+    let formats = probe
+        .compatible_camera_formats()
+        .map_err(|err| AiError::InvalidConfig(format!("webcam format query failed: {err}")))?;
+    let desired_area = i64::from(camera_width) * i64::from(camera_height);
+    let camera_format = formats
+        .iter()
+        .copied()
+        .min_by_key(|format| {
+            let area = i64::from(format.width()) * i64::from(format.height());
+            let resolution_distance = (area - desired_area).abs();
+            let fps_distance = i64::from(format.frame_rate().abs_diff(camera_fps));
+            // At 640x480 YUYV conversion is cheaper than JPEG entropy decode; use it as a tie-breaker.
+            let format_rank = if format.format() == FrameFormat::YUYV {
+                0_i64
+            } else {
+                1_i64
+            };
+            (resolution_distance, fps_distance, format_rank)
+        })
+        .ok_or_else(|| AiError::InvalidConfig("webcam exposes no RGB-decodable formats".into()))?;
+    tracing::info!(
+        width = camera_format.width(),
+        height = camera_format.height(),
+        fps = camera_format.frame_rate(),
+        format = ?camera_format.format(),
+        "gaze worker selected webcam format"
+    );
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(camera_format));
     let mut camera = Camera::new(CameraIndex::Index(config.camera_index), requested)
         .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
     camera
@@ -794,7 +902,26 @@ fn run_gaze_pipeline(
     set_worker_error(shared, true, None, true);
     tracing::info!("gaze worker webcam stream running");
 
+    let max_fps = std::env::var("INFRAME_GAZE_MAX_FPS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|fps| *fps > 0)
+        .unwrap_or(15);
+    let frame_period = Duration::from_millis((1_000 / max_fps.max(1)) as u64);
+    let mut tracked_face: Option<crate::ai::FaceDetection> = None;
+    let mut frames_since_detection = 0_u32;
+    let no_face_detect_period = Duration::from_millis(
+        std::env::var("INFRAME_GAZE_IDLE_DETECT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ms| *ms >= 50)
+            .unwrap_or(250),
+    );
+    let mut last_face_detection = std::time::Instant::now()
+        .checked_sub(no_face_detect_period)
+        .unwrap_or_else(std::time::Instant::now);
     while !stop.load(Ordering::SeqCst) {
+        let iteration_started = std::time::Instant::now();
         let buffer = camera
             .frame()
             .map_err(|err| AiError::InvalidInput(format!("webcam frame capture failed: {err}")))?;
@@ -809,12 +936,41 @@ fn run_gaze_pipeline(
             format: PixelFormat::Rgb8,
             pixels: &rgb,
         };
-        let detections = detector.detect(frame, 1)?;
-        let Some(face) = detections.first().copied() else {
-            std::thread::sleep(Duration::from_millis(20));
-            continue;
+        // Full-frame face detection is the costly part of the gaze loop. Once a face is
+        // acquired, track it in a generous crop for several frames and redetect at about 2Hz
+        // (or immediately after losing the face) instead of running the detector every frame.
+        let redetect_interval = (max_fps / 2).max(1);
+        let should_detect = if tracked_face.is_some() {
+            frames_since_detection >= redetect_interval
+        } else {
+            last_face_detection.elapsed() >= no_face_detect_period
         };
-        let crop = crop_image_frame(frame, face.x, face.y, face.width, face.height, 1.25)?;
+        if tracked_face.is_none() && !should_detect {
+            let elapsed = iteration_started.elapsed();
+            if elapsed < frame_period {
+                std::thread::sleep(frame_period - elapsed);
+            }
+            continue;
+        }
+        let face = if should_detect {
+            last_face_detection = std::time::Instant::now();
+            let detections = detector.detect(frame, 1)?;
+            let Some(face) = detections.first().copied() else {
+                tracked_face = None;
+                let elapsed = iteration_started.elapsed();
+                if elapsed < frame_period {
+                    std::thread::sleep(frame_period - elapsed);
+                }
+                continue;
+            };
+            tracked_face = Some(face);
+            frames_since_detection = 0;
+            face
+        } else {
+            frames_since_detection += 1;
+            tracked_face.expect("tracked face checked above")
+        };
+        let crop = crop_image_frame(frame, face.x, face.y, face.width, face.height, 1.6)?;
         let calibration = shared
             .lock()
             .map(|state| state.calibration)
@@ -823,6 +979,10 @@ fn run_gaze_pipeline(
         match sample {
             Ok(sample) => push_gaze_sample(shared, sample),
             Err(err) => set_worker_error(shared, true, Some(err.to_string()), true),
+        }
+        let elapsed = iteration_started.elapsed();
+        if elapsed < frame_period {
+            std::thread::sleep(frame_period - elapsed);
         }
     }
     Ok(())
@@ -863,6 +1023,37 @@ fn asr_worker_loop(
 }
 
 #[cfg(windows)]
+enum AudioChunk {
+    F32(Vec<f32>),
+    I16(Vec<i16>),
+}
+
+#[cfg(windows)]
+fn feed_asr_samples(
+    asr: &mut SherpaStreamingAsr,
+    shared: &Arc<Mutex<AiSharedState>>,
+    stream_base_ts: &mut u64,
+    samples: &[f32],
+) -> AiResult<bool> {
+    let events = asr.push_audio(samples)?;
+    let shifted = events
+        .into_iter()
+        .map(|mut event| {
+            event.start_ms += *stream_base_ts;
+            event.end_ms += *stream_base_ts;
+            event
+        })
+        .collect();
+    push_asr_events(shared, shifted);
+    let endpoint = asr.is_endpoint();
+    if endpoint {
+        asr.reset();
+        *stream_base_ts = now_ms();
+    }
+    Ok(endpoint)
+}
+
+#[cfg(windows)]
 fn run_asr_pipeline(
     config: &AiServiceConfig,
     api: &'static SherpaApi,
@@ -874,6 +1065,21 @@ fn run_asr_pipeline(
     use std::sync::mpsc;
 
     let mut asr = SherpaStreamingAsr::create(api, &config.asr)?;
+    let vad_enabled = env_truthy("INFRAME_VAD_ENABLED").unwrap_or(true);
+    let mut vad = if vad_enabled && config.vad.model_path.is_file() {
+        match SherpaSileroVad::create(api, &config.vad) {
+            Ok(vad) => {
+                tracing::info!(model = %config.vad.model_path.display(), "silero VAD gating enabled");
+                Some(vad)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "silero VAD unavailable; falling back to continuous ASR");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -882,11 +1088,20 @@ fn run_asr_pipeline(
         .default_input_config()
         .map_err(|err| AiError::InvalidConfig(format!("microphone config failed: {err}")))?;
     let sample_format = supported.sample_format();
-    let stream_config: cpal::StreamConfig = supported.clone().into();
+    let mut stream_config: cpal::StreamConfig = supported.clone().into();
+    // WASAPI shared-mode devices often use very small interrupt periods. A modest fixed
+    // input buffer keeps bursty capture rescheduling from dropping audio while staying
+    // around 20ms at common 48kHz microphone rates; deployments can tune it explicitly.
+    let buffer_frames = std::env::var("INFRAME_MIC_BUFFER_FRAMES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|frames| *frames >= 256)
+        .unwrap_or(1_024);
+    stream_config.buffer_size = cpal::BufferSize::Fixed(buffer_frames);
     let channels = usize::from(stream_config.channels);
     let source_rate = stream_config.sample_rate;
     let target_rate = config.asr.sample_rate as u32;
-    let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>();
     let err_fn = |err| {
         tracing::warn!(error = %err, "microphone input stream error");
     };
@@ -896,10 +1111,9 @@ fn run_asr_pipeline(
             device.build_input_stream(
                 stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mono = resample_mono_linear(data, channels, source_rate, target_rate);
-                    if !mono.is_empty() {
-                        let _ = audio_tx.send(mono);
-                    }
+                    // Keep the realtime callback allocation/computation-light: copy the driver
+                    // chunk and let the worker thread perform mono mixing and resampling.
+                    let _ = audio_tx.send(AudioChunk::F32(data.to_vec()));
                 },
                 err_fn,
                 None,
@@ -910,15 +1124,7 @@ fn run_asr_pipeline(
             device.build_input_stream(
                 stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let float_samples = data
-                        .iter()
-                        .map(|sample| *sample as f32 / i16::MAX as f32)
-                        .collect::<Vec<_>>();
-                    let mono =
-                        resample_mono_linear(&float_samples, channels, source_rate, target_rate);
-                    if !mono.is_empty() {
-                        let _ = audio_tx.send(mono);
-                    }
+                    let _ = audio_tx.send(AudioChunk::I16(data.to_vec()));
                 },
                 err_fn,
                 None,
@@ -937,22 +1143,76 @@ fn run_asr_pipeline(
     set_worker_error(shared, false, None, true);
 
     let mut stream_base_ts = now_ms();
+    let pre_roll_capacity = (target_rate as usize / 2).max(1);
+    let trailing_limit = (target_rate as usize * 3) / 2;
+    let mut pre_roll = VecDeque::with_capacity(pre_roll_capacity);
+    let mut vad_speech_active = false;
+    let mut trailing_silence_samples = 0_usize;
     while !stop.load(Ordering::SeqCst) {
         match audio_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(samples) => {
-                let events = asr.push_audio(&samples)?;
-                let shifted = events
-                    .into_iter()
-                    .map(|mut event| {
-                        event.start_ms += stream_base_ts;
-                        event.end_ms += stream_base_ts;
-                        event
-                    })
-                    .collect();
-                push_asr_events(shared, shifted);
-                if asr.is_endpoint() {
-                    asr.reset();
-                    stream_base_ts = now_ms();
+            Ok(chunk) => {
+                let samples = match chunk {
+                    AudioChunk::F32(data) => {
+                        resample_mono_linear(&data, channels, source_rate, target_rate)
+                    }
+                    AudioChunk::I16(data) => {
+                        let float_samples = data
+                            .iter()
+                            .map(|sample| *sample as f32 / i16::MAX as f32)
+                            .collect::<Vec<_>>();
+                        resample_mono_linear(&float_samples, channels, source_rate, target_rate)
+                    }
+                };
+                if samples.is_empty() {
+                    continue;
+                }
+                if let Some(vad) = vad.as_mut() {
+                    // Silero runs continuously because it is orders of magnitude cheaper than
+                    // transducer decoding. The recognizer only sees a small pre-roll plus speech
+                    // and trailing silence, so idle browsing costs no ASR inference or tokens.
+                    if !vad_speech_active {
+                        pre_roll.extend(samples.iter().copied());
+                        while pre_roll.len() > pre_roll_capacity {
+                            pre_roll.pop_front();
+                        }
+                    }
+                    // Drain completed VAD segments to bound sherpa's internal queue. The live
+                    // detected flag plus our pre-roll is what feeds low-latency streaming ASR.
+                    let _ = vad.push_audio(&samples);
+                    if vad.detected() {
+                        trailing_silence_samples = 0;
+                        if !vad_speech_active {
+                            vad_speech_active = true;
+                            asr.reset();
+                            let pre_roll_ms =
+                                ((pre_roll.len() as u64) * 1000) / u64::from(target_rate.max(1));
+                            stream_base_ts = now_ms().saturating_sub(pre_roll_ms);
+                            let pending = pre_roll.drain(..).collect::<Vec<_>>();
+                            if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &pending)? {
+                                vad_speech_active = false;
+                            }
+                        } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)?
+                        {
+                            vad_speech_active = false;
+                            trailing_silence_samples = 0;
+                        }
+                    } else if vad_speech_active {
+                        if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                            vad_speech_active = false;
+                            trailing_silence_samples = 0;
+                        } else {
+                            trailing_silence_samples += samples.len();
+                            if trailing_silence_samples >= trailing_limit {
+                                vad_speech_active = false;
+                                trailing_silence_samples = 0;
+                                asr.reset();
+                                stream_base_ts = now_ms();
+                                pre_roll.clear();
+                            }
+                        }
+                    }
+                } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                    // Continuous fallback preserves previous behavior when the VAD model is absent.
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

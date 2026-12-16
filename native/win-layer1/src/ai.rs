@@ -103,9 +103,25 @@ impl OnnxRuntimeHost {
                 model_path.display()
             )));
         }
-        Session::builder(&self.environment)?
-            .commit_from_file(model_path)
-            .map_err(AiError::from)
+        let intra_threads = std::env::var("INFRAME_ONNX_INTRA_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|threads| *threads > 0)
+            .unwrap_or(2);
+        let builder = Session::builder(&self.environment)?;
+        let builder = builder
+            .with_intra_threads(intra_threads)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        let builder = builder
+            .with_inter_threads(1)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        let builder = builder
+            .with_intra_op_spinning(false)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        let mut builder = builder
+            .with_inter_op_spinning(false)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        builder.commit_from_file(model_path).map_err(AiError::from)
     }
 }
 

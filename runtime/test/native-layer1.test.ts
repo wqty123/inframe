@@ -5,6 +5,7 @@ import {
   InframeRuntime,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
+  inferStableHostKey,
   layer1SceneCandidates,
   type Layer1Rpc,
   type NativeObserveResult,
@@ -129,6 +130,58 @@ describe('Windows Layer 1 IPC runtime client', () => {
     assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1']);
     await runtime.stop();
     assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
+  });
+});
+
+
+describe('stable spatial host identity', () => {
+  it('derives reopen-stable host keys from UIA window metadata and enriches anchors', async () => {
+    const hwnd = 4242;
+    const native: NativeObserveResult = {
+      tsMs: 1,
+      gazeSamples: [], asrWordEvents: [], ocrWords: [], hotkeyEvents: [],
+      uia: [{
+        name: '* paper.pdf - PDF Reader', automationId: '', className: 'PdfFrame', controlType: 'Window', processId: 7,
+        nativeWindowHandle: hwnd,
+        rect: { x: 10, y: 10, width: 800, height: 600 }, enabled: true, offscreen: false, children: [],
+      }],
+    };
+    assert.equal(
+      inferStableHostKey(native.uia[0]!),
+      'uia-host:PdfFrame:paper.pdf - PDF Reader',
+    );
+    let painted: PaintOp | undefined;
+    const rpc: Layer1Rpc = {
+      observe: async () => native,
+      paint: async (op: PaintOp) => { painted = op; },
+      prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
+      aiStatus: async () => ({
+        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+      }),
+      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      segmentPointShared: async () => ({
+        shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
+        predictedIou: 0, foregroundPixels: 1,
+      }),
+      captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
+      detectElements: async () => [], shutdown: async () => {}, close: () => {},
+    };
+    const runtime = new InframeRuntime();
+    await runtime.start();
+    try {
+      const connector = new Layer1RuntimeConnector(runtime, rpc);
+      await connector.syncOnce(false);
+      await connector.paint({
+        op: 'upsert', id: 'note', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'callout', content: 'note',
+        anchor: { hwnd, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 }, coordinateSpace: 'clientNormalized' },
+      });
+      assert.equal(painted?.op === 'upsert' && painted.anchor?.hostKey, 'uia-host:PdfFrame:paper.pdf - PDF Reader');
+    } finally {
+      await runtime.stop();
+    }
   });
 });
 

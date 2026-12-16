@@ -276,7 +276,45 @@ mod platform {
 
             let buffer = frame.buffer()?;
             let mut padded_copy = Vec::new();
-            let bgra = buffer.as_nopadding_buffer(&mut padded_copy).to_vec();
+            let bgra = buffer.as_nopadding_buffer(&mut padded_copy);
+
+            // Keep a persistent full-frame backing store and copy only WGC dirty rows into it.
+            // Copying every 4K/1600p frame wholesale at display refresh rate would consume
+            // hundreds of MB/s of memory bandwidth even when the user is doing nothing; the
+            // reflex path only needs the changed pixels plus a coherent latest snapshot.
+            if let Ok(mut pixels) = self.shared.pixels.lock() {
+                let required_len = width as usize * height as usize * 4;
+                let reusable = pixels.as_mut().is_some_and(|existing| {
+                    existing.width == width
+                        && existing.height == height
+                        && existing.bgra.len() == required_len
+                });
+                if reusable && !dirty_rects.is_empty() {
+                    let existing = pixels.as_mut().expect("checked reusable frame");
+                    let target = Arc::make_mut(&mut existing.bgra);
+                    for rect in &dirty_rects {
+                        let x0 = rect.x.max(0) as u32;
+                        let y0 = rect.y.max(0) as u32;
+                        let x1 = ((rect.x + rect.width).max(0) as u32).min(width);
+                        let y1 = ((rect.y + rect.height).max(0) as u32).min(height);
+                        if x1 <= x0 || y1 <= y0 {
+                            continue;
+                        }
+                        let row_bytes = (x1 - x0) as usize * 4;
+                        for y in y0..y1 {
+                            let offset = (y as usize * width as usize + x0 as usize) * 4;
+                            target[offset..offset + row_bytes]
+                                .copy_from_slice(&bgra[offset..offset + row_bytes]);
+                        }
+                    }
+                } else if !reusable {
+                    *pixels = Some(FramePixels {
+                        width,
+                        height,
+                        bgra: Arc::new(bgra.to_vec()),
+                    });
+                }
+            }
 
             if let Ok(mut meta) = self.shared.meta.lock() {
                 *meta = Some(CaptureFrameMeta {
@@ -285,13 +323,6 @@ mod platform {
                     width,
                     height,
                     dirty_rects,
-                });
-            }
-            if let Ok(mut pixels) = self.shared.pixels.lock() {
-                *pixels = Some(FramePixels {
-                    width,
-                    height,
-                    bgra: Arc::new(bgra),
                 });
             }
             Ok(())
