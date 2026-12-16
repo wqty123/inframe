@@ -50,6 +50,27 @@ fn hash_hex(hash: u64) -> String {
     format!("{hash:016x}")
 }
 
+/// Content signature of a clamped ROI only, so changes elsewhere on the
+/// screen (taskbar clock, other windows) do not invalidate a warm result.
+pub fn roi_hash(pixels: &[u8], width: u32, height: u32, roi: Rect) -> u64 {
+    let r = clamp_roi(roi, width as i32, height as i32);
+    let mut hash = fnv1a64_init();
+    hash = fnv1a64_update(hash, &(r.width as u32).to_le_bytes());
+    hash = fnv1a64_update(hash, &(r.height as u32).to_le_bytes());
+    if r.width <= 0 || r.height <= 0 {
+        return hash;
+    }
+    let row_bytes = width as usize * 4;
+    for y in r.y..r.y + r.height {
+        let start = y as usize * row_bytes + r.x as usize * 4;
+        let len = r.width as usize * 4;
+        if start + len <= pixels.len() {
+            hash = fnv1a64_update(hash, &pixels[start..start + len]);
+        }
+    }
+    hash
+}
+
 /// Clamps `roi` to the frame; returns a zero-sized rect when there is no overlap.
 pub fn clamp_roi(roi: Rect, frame_w: i32, frame_h: i32) -> Rect {
     let x0 = roi.x.max(0).min(frame_w.max(0));
@@ -272,10 +293,201 @@ pub struct RoiPreheat {
     pub frame_hash: String,
     /// `true` when the frame signature matched the previous entry in the ring.
     pub reused_frame: bool,
+    /// `true` when the result came from a previous warm of the same frame + ROI
+    /// (OCR/UIA were skipped entirely).
+    pub from_cache: bool,
     pub ring_size: usize,
     pub elapsed_ms: u64,
     pub budget_ms: u64,
     pub within_budget: bool,
+}
+
+/// Key for reusing a warm result: identical frame signature, clamped ROI and
+/// OCR options. A cache hit skips UIA, OCR and background sampling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreheatKey {
+    hash: String,
+    roi: Rect,
+    include_ocr: bool,
+    max_ocr_lines: usize,
+}
+
+impl PreheatKey {
+    fn new(hash: &str, roi: Rect, options: &WarmRoiOptions) -> Self {
+        Self {
+            hash: hash.to_string(),
+            roi,
+            include_ocr: options.include_ocr,
+            max_ocr_lines: options.max_ocr_lines,
+        }
+    }
+}
+
+/// Last-warm cache with hit/miss counters, so repeated dwell on an unchanged
+/// screen does not re-run `Windows.Media.Ocr` or UIA traversal.
+#[derive(Debug, Clone, Default)]
+pub struct PrewarmCache {
+    key: Option<PreheatKey>,
+    value: Option<RoiPreheat>,
+    hits: u64,
+    misses: u64,
+}
+
+impl PrewarmCache {
+    pub fn lookup(&mut self, hash: &str, roi: Rect, options: &WarmRoiOptions) -> Option<RoiPreheat> {
+        let want = PreheatKey::new(hash, roi, options);
+        if self.key.as_ref() == Some(&want) {
+            if let Some(value) = &self.value {
+                self.hits += 1;
+                return Some(value.clone());
+            }
+        }
+        self.misses += 1;
+        None
+    }
+
+    pub fn store(&mut self, hash: &str, roi: Rect, options: &WarmRoiOptions, value: &RoiPreheat) {
+        self.key = Some(PreheatKey::new(hash, roi, options));
+        self.value = Some(value.clone());
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.value.is_none()
+    }
+
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.value = None;
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
+/// Daemon-owned prewarm state: frame signature ring + steady-state cache.
+#[derive(Debug, Clone, Default)]
+pub struct PrewarmState {
+    ring: FrameRing,
+    cache: PrewarmCache,
+}
+
+impl PrewarmState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ring(&self) -> &FrameRing {
+        &self.ring
+    }
+
+    pub fn cache(&self) -> &PrewarmCache {
+        &self.cache
+    }
+
+    pub fn cache_mut(&mut self) -> &mut PrewarmCache {
+        &mut self.cache
+    }
+
+    pub fn reset(&mut self) {
+        self.ring = FrameRing::default();
+        self.cache.clear();
+    }
+
+    /// Warms `roi` against an already captured frame. The cache key is the
+    /// clamped ROI's pixel hash plus OCR options, so an unchanged region reuses
+    /// the previous UIA/OCR result without calling `uia` at all.
+    pub fn prewarm_frame(
+        &mut self,
+        frame: &CapturedFrame,
+        roi: Rect,
+        options: &WarmRoiOptions,
+        now_ms: u64,
+        uia: impl FnOnce() -> Vec<String>,
+    ) -> RoiPreheat {
+        let started = Instant::now();
+        let frame_w = frame.meta.width as i32;
+        let frame_h = frame.meta.height as i32;
+        let clamped = clamp_roi(roi, frame_w, frame_h);
+        let roi_key = hash_hex(roi_hash(&frame.pixels, frame.meta.width, frame.meta.height, clamped));
+
+        if let Some(mut cached) = self.cache.lookup(&roi_key, clamped, options) {
+            let (entry, _) = self.ring.push(frame, now_ms);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            cached.roi = clamped;
+            cached.frame_seq = entry.frame_seq;
+            cached.frame_hash = entry.hash;
+            cached.reused_frame = true;
+            cached.from_cache = true;
+            cached.ring_size = self.ring.len();
+            cached.elapsed_ms = elapsed_ms;
+            cached.within_budget = elapsed_ms <= PREWARM_BUDGET_MS;
+            return cached;
+        }
+
+        let uia_texts = uia();
+        let mut out = warm_roi(frame, clamped, &uia_texts, &mut self.ring, now_ms, options);
+        out.from_cache = false;
+        self.cache.store(&roi_key, clamped, options, &out);
+        out
+    }
+
+    /// Captures the primary monitor and runs the local prewarm for `roi` (or a
+    /// square around `center`). Reuses the previous warm when the ROI pixels
+    /// and OCR options are unchanged.
+    pub fn prewarm_live(
+        &mut self,
+        capture: &mut sense::CaptureManager,
+        roi: Option<Rect>,
+        center: Option<(f32, f32)>,
+        size: Option<i32>,
+        uia_enabled: bool,
+        ocr_enabled: bool,
+        timeout_ms: u64,
+    ) -> Result<RoiPreheat, sense::SenseError> {
+        let started = Instant::now();
+        let frame: CapturedFrame = capture.frame(CaptureMode::PrimaryMonitor, timeout_ms)?;
+        let frame_w = frame.meta.width as i32;
+        let frame_h = frame.meta.height as i32;
+        let requested = resolve_live_roi(frame_w, frame_h, roi, center, size);
+        let now_ms = crate::overlay::monotonic_ms();
+        let options = WarmRoiOptions { include_ocr: ocr_enabled, ..WarmRoiOptions::default() };
+        let mut out = self.prewarm_frame(&frame, requested, &options, now_ms, || {
+            if uia_enabled { collect_uia_for_roi(requested) } else { Vec::new() }
+        });
+        out.elapsed_ms = started.elapsed().as_millis() as u64;
+        out.within_budget = out.elapsed_ms <= PREWARM_BUDGET_MS;
+        Ok(out)
+    }
+}
+
+fn resolve_live_roi(
+    frame_w: i32,
+    frame_h: i32,
+    roi: Option<Rect>,
+    center: Option<(f32, f32)>,
+    size: Option<i32>,
+) -> Rect {
+    match roi {
+        Some(rect) => clamp_roi(rect, frame_w, frame_h),
+        None => {
+            let (cx, cy) = center.unwrap_or((frame_w as f32 / 2.0, frame_h as f32 / 2.0));
+            centered_roi(frame_w, frame_h, cx, cy, size.unwrap_or(DEFAULT_ROI_SIZE))
+        }
+    }
+}
+
+fn collect_uia_for_roi(roi: Rect) -> Vec<String> {
+    match sense::collect_uia(sense::UiaLimits::default(), None) {
+        Ok(snap) => filter_uia_texts(&snap.candidates, roi),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Local prewarm of `roi` against the latest captured frame. No network, no API.
@@ -324,6 +536,7 @@ pub fn warm_roi(
         frame_seq: entry.frame_seq,
         frame_hash: entry.hash,
         reused_frame: reused,
+        from_cache: false,
         ring_size: ring.len(),
         elapsed_ms,
         budget_ms: PREWARM_BUDGET_MS,
@@ -333,6 +546,7 @@ pub fn warm_roi(
 
 /// Captures the primary monitor once and runs the full local prewarm for `roi`
 /// (or a `DEFAULT_ROI_SIZE` square around `(cx, cy)`, or the frame centre).
+/// Stateless helper; the daemon uses `PrewarmState::prewarm_live` for caching.
 pub fn prewarm_live(
     capture: &mut sense::CaptureManager,
     roi: Option<Rect>,
@@ -346,23 +560,9 @@ pub fn prewarm_live(
     let frame: CapturedFrame = capture.frame(CaptureMode::PrimaryMonitor, timeout_ms)?;
     let frame_w = frame.meta.width as i32;
     let frame_h = frame.meta.height as i32;
-    let roi = match roi {
-        Some(rect) => clamp_roi(rect, frame_w, frame_h),
-        None => {
-            let (cx, cy) = center.unwrap_or((frame_w as f32 / 2.0, frame_h as f32 / 2.0));
-            centered_roi(frame_w, frame_h, cx, cy, size.unwrap_or(DEFAULT_ROI_SIZE))
-        }
-    };
+    let roi = resolve_live_roi(frame_w, frame_h, roi, center, size);
 
-    let mut uia_texts = Vec::new();
-    let mut uia_snapshot_error = None;
-    if uia_enabled {
-        match sense::collect_uia(sense::UiaLimits::default(), None) {
-            Ok(snap) => uia_texts = filter_uia_texts(&snap.candidates, roi),
-            Err(err) => uia_snapshot_error = Some(err.code.clone()),
-        }
-    }
-    let _ = uia_snapshot_error;
+    let uia_texts = if uia_enabled { collect_uia_for_roi(roi) } else { Vec::new() };
 
     let options = WarmRoiOptions { include_ocr: ocr_enabled, ..WarmRoiOptions::default() };
     let now_ms = crate::overlay::monotonic_ms();
@@ -540,6 +740,93 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_cache_hits_only_on_same_frame_roi_and_options() {
+        let f = frame(32, 32, [30, 40, 50, 255], 7);
+        let roi = Rect { x: 0, y: 0, width: 16, height: 16 };
+        let mut ring = FrameRing::default();
+        let opts = WarmRoiOptions { include_ocr: false, max_ocr_lines: 8 };
+        let warm = warm_roi(&f, roi, &["Open".to_string()], &mut ring, 1000, &opts);
+        let hash = warm.frame_hash.clone();
+
+        let mut cache = PrewarmCache::default();
+        assert!(cache.is_empty());
+        assert_eq!(cache.hits(), 0);
+        assert!(cache.lookup(&hash, roi, &opts).is_none(), "empty cache misses");
+        assert_eq!(cache.misses(), 1);
+        cache.store(&hash, roi, &opts, &warm);
+        assert!(!cache.is_empty());
+
+        let hit = cache.lookup(&hash, roi, &opts).expect("identical warm is cached");
+        assert_eq!(hit.frame_hash, hash);
+        assert_eq!(hit.uia, vec!["Open".to_string()]);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+
+        // A different frame signature misses.
+        assert!(cache.lookup("deadbeef", roi, &opts).is_none());
+        // A different ROI on the same frame misses.
+        assert!(cache.lookup(&hash, Rect { x: 16, y: 16, width: 16, height: 16 }, &opts).is_none());
+        // Turning OCR on changes the key and misses.
+        let with_ocr = WarmRoiOptions { include_ocr: true, max_ocr_lines: 8 };
+        assert!(cache.lookup(&hash, roi, &with_ocr).is_none());
+        assert_eq!(cache.misses(), 4);
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn prewarm_state_reuses_cached_roi_without_invoking_uia() {
+        let f = frame(32, 32, [30, 40, 50, 255], 1);
+        let roi = Rect { x: 0, y: 0, width: 16, height: 16 };
+        let opts = WarmRoiOptions { include_ocr: false, max_ocr_lines: 8 };
+        let mut state = PrewarmState::default();
+        let mut uia_calls = 0;
+
+        let first = state.prewarm_frame(&f, roi, &opts, 100, || {
+            uia_calls += 1;
+            vec!["Open".to_string()]
+        });
+        assert!(!first.from_cache);
+        assert_eq!(uia_calls, 1);
+
+        // Identical ROI pixels reuse the result: UIA closure is not called.
+        let second = state.prewarm_frame(&f, roi, &opts, 200, || {
+            uia_calls += 1;
+            vec!["Changed".to_string()]
+        });
+        assert!(second.from_cache);
+        assert!(second.reused_frame);
+        assert_eq!(uia_calls, 1);
+        assert_eq!(second.uia, vec!["Open".to_string()]);
+        assert_eq!(state.cache().hits(), 1);
+
+        // Changing a pixel inside the ROI invalidates the cache.
+        let mut inside = f.clone();
+        inside.pixels[0] = 99;
+        let third = state.prewarm_frame(&inside, roi, &opts, 300, || {
+            uia_calls += 1;
+            vec!["New".to_string()]
+        });
+        assert!(!third.from_cache);
+        assert_eq!(uia_calls, 2);
+        assert_eq!(third.uia, vec!["New".to_string()]);
+
+        // Changing a pixel outside the ROI (bottom-right) keeps the cache.
+        let mut outside = inside.clone();
+        let last = outside.pixels.len() - 4;
+        outside.pixels[last] = 7;
+        let fourth = state.prewarm_frame(&outside, roi, &opts, 400, || {
+            uia_calls += 1;
+            vec!["ShouldNotRun".to_string()]
+        });
+        assert!(fourth.from_cache);
+        assert_eq!(uia_calls, 2);
+        assert_eq!(fourth.uia, vec!["New".to_string()]);
+        assert_eq!(roi_hash(&inside.pixels, 32, 32, roi), roi_hash(&outside.pixels, 32, 32, roi));
+        assert_ne!(roi_hash(&f.pixels, 32, 32, roi), roi_hash(&inside.pixels, 32, 32, roi));
+    }
+
+    #[test]
     #[ignore = "captures the live primary monitor and runs Windows.Media.Ocr + UIA on the centre ROI"]
     fn live_prewarm_center_roi() {
         let mut capture = sense::CaptureManager::new();
@@ -557,6 +844,42 @@ mod tests {
         );
         assert_eq!(result.ring_size, 1);
         assert!(result.roi.width > 0 && result.roi.height > 0);
+        capture.stop();
+    }
+
+    #[test]
+    #[ignore = "captures the live primary monitor twice to prove steady-state cache reuse"]
+    fn live_prewarm_steady_state_cache() {
+        let mut capture = sense::CaptureManager::new();
+        let mut state = PrewarmState::new();
+        let first = state.prewarm_live(&mut capture, None, None, Some(512), true, true, 3000).unwrap();
+        println!("call0 ms={} hash={} cache={}", first.elapsed_ms, first.frame_hash, first.from_cache);
+        let mut second = None;
+        for i in 1..=5 {
+            let out = state.prewarm_live(&mut capture, None, None, Some(512), true, true, 3000).unwrap();
+            println!("call{i} ms={} hash={} cache={}", out.elapsed_ms, out.frame_hash, out.from_cache);
+            if out.from_cache {
+                second = Some(out);
+                break;
+            }
+        }
+        let second = second.expect("unchanged screen should hit the steady-state cache");
+        println!(
+            "first_ms={} cached_ms={} hits={} misses={} hash={}",
+            first.elapsed_ms,
+            second.elapsed_ms,
+            state.cache().hits(),
+            state.cache().misses(),
+            second.frame_hash
+        );
+        assert!(!first.from_cache);
+        assert!(second.from_cache);
+        assert!(second.reused_frame);
+        assert_eq!(second.roi, first.roi);
+        assert_eq!(second.uia, first.uia);
+        assert_eq!(second.ocr, first.ocr);
+        assert_eq!(second.background, first.background);
+        assert!(state.cache().hits() >= 1);
         capture.stop();
     }
 }

@@ -67,7 +67,7 @@ use crate::ai_service::{
 };
 use crate::input::{InputMonitor, SignalRecord};
 use crate::overlay::{ApplyReport, ControlRequest, OverlayConfig, OverlayController, OverlayError, OverlayInfo, PaintOp, Rect};
-use crate::prewarm::{prewarm_live, FrameRing};
+use crate::prewarm::PrewarmState;
 use crate::sense::{
     self, CaptureManager, CaptureMode, HotkeyRegistry, HotkeyRegistration, HotkeySpec, SceneCandidate, SenseError,
     UiaLimits,
@@ -325,7 +325,7 @@ pub struct Daemon {
     anchor_events: WinEventWatcher,
     frames: FrameRegistry,
     hook: GameOverlay,
-    prewarm_ring: FrameRing,
+    prewarm: PrewarmState,
     paint_streams: HashSet<String>,
     last_capture_qpc_ms: u64,
     os_build: u32,
@@ -352,7 +352,7 @@ impl Daemon {
             anchor_events: WinEventWatcher::new(),
             frames: FrameRegistry::default(),
             hook: GameOverlay::from_env(),
-            prewarm_ring: FrameRing::default(),
+            prewarm: PrewarmState::new(),
             paint_streams: HashSet::new(),
             last_capture_qpc_ms: 0,
             os_build: crate::host::os_build_number(),
@@ -512,7 +512,7 @@ impl Daemon {
         self.anchor_events.stop();
         self.paint_streams.clear();
         self.frames = FrameRegistry::default();
-        self.prewarm_ring = FrameRing::default();
+        self.prewarm.reset();
         self.hook.detach();
         self.capture.stop();
         if let Some(mut i) = self.input.take() {
@@ -628,14 +628,13 @@ impl Daemon {
                     (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 };
-                let preheat = prewarm_live(
+                let preheat = self.prewarm.prewarm_live(
                     &mut self.capture,
                     p.roi,
                     center,
                     p.size,
                     self.enabled.uia,
                     ocr_enabled,
-                    &mut self.prewarm_ring,
                     timeout,
                 )?;
                 Ok(serde_json::to_value(preheat).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)

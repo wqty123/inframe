@@ -370,6 +370,8 @@ export interface NativeRoiPreheat {
   readonly frameSeq: number;
   readonly frameHash: string;
   readonly reusedFrame: boolean;
+  /** `true` when the daemon returned a cached warm for the same frame + ROI. */
+  readonly fromCache?: boolean;
   readonly ringSize: number;
   readonly elapsedMs: number;
   readonly budgetMs: number;
