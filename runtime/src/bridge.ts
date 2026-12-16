@@ -4,6 +4,7 @@ import { OverlaySurfaceManager } from './overlay.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import type {
+  ActionResolver,
   ConfirmWriteHandler,
   ObserveRequest,
   ObserveResult,
@@ -47,6 +48,11 @@ export function isAllowedLoopbackOrigin(originHeader: string | undefined): boole
 export interface InframeRuntimeOptions {
   readonly permissionMode?: PermissionMode;
   readonly onConfirmWrite?: ConfirmWriteHandler;
+  /**
+   * Optional resolver turning wire-level `ActionOp` descriptors (e.g. MCP `inframe.act`)
+   * into concrete reversible actions. Without it, MCP writes fail closed before any side effect.
+   */
+  readonly actionResolver?: ActionResolver;
   readonly ledger?: RecallLedger;
   /** If true, `stop()` closes the provided ledger; defaults to false for externally owned ledgers. */
   readonly ownsLedger?: boolean;
@@ -61,6 +67,7 @@ export class InframeRuntime {
   readonly overlay = new OverlaySurfaceManager();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
+  readonly actionResolver: ActionResolver | undefined;
 
   private readonly ownsLedger: boolean;
   private state: RuntimeState = 'STOPPED';
@@ -71,6 +78,7 @@ export class InframeRuntime {
       permissionMode: options.permissionMode ?? 'confirm_writes',
       onConfirmWrite: options.onConfirmWrite,
     });
+    this.actionResolver = options.actionResolver;
     this.ledger = options.ledger ?? new InMemoryRecallLedger();
     this.ownsLedger = options.ownsLedger ?? options.ledger === undefined;
   }

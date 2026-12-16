@@ -124,6 +124,13 @@ export interface ReversibleAction {
   rollback(): Promise<void> | void;
 }
 
+/**
+ * Resolves a serializable {@linkcode ActionOp} descriptor received over a wire protocol (e.g. MCP
+ * `inframe.act`) into a concrete {@linkcode ReversibleAction} with prepare/preview/commit/rollback.
+ * Hosts register resolvers per action `kind`; when no resolver is configured, write primitives fail closed.
+ */
+export type ActionResolver = (op: ActionOp) => ReversibleAction | Promise<ReversibleAction>;
+
 export interface ConfirmWriteContext {
   readonly op: ActionOp;
   readonly reason: string;
