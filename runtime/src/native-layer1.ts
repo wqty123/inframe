@@ -1422,7 +1422,7 @@ export class Layer1RuntimeConnector {
               kind: 'detected_element.icon',
               label: element.label,
               box: { x: element.x, y: element.y, width: element.width, height: element.height },
-              confidence: element.score,
+              prior: element.score,
             }));
             candidates = [...candidates, ...detected];
           }
