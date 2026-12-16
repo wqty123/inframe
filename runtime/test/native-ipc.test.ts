@@ -558,6 +558,53 @@ describe('NativeLayer1Client process lifecycle', () => {
     await h.client.shutdown();
   });
 
+  it('issue #37 prewarm wrapper emits the ROI request and surfaces native errors', async () => {
+    const h = makeHarness();
+    const seen: FakeRequest[] = [];
+    h.setHandler((req, child) => {
+      seen.push(req);
+      if (req.method === 'sense/prewarm' && (req.params as { includeOcr?: boolean }).includeOcr === false) {
+        child.respond({ id: req.id, ok: false, error: { code: 'CAPTURE_DISABLED', message: 'capture disabled' } });
+        return;
+      }
+      if (req.method === 'sense/prewarm') {
+        child.respond({
+          id: req.id,
+          ok: true,
+          result: {
+            roi: { x: 704, y: 284, width: 512, height: 512 },
+            uia: ['Open settings'],
+            ocr: ['Settings'],
+            background: [248, 250, 250],
+            frameSeq: 12,
+            frameHash: '4beff38f30e51d0a',
+            reusedFrame: true,
+            ringSize: 1,
+            elapsedMs: 4,
+            budgetMs: 50,
+            withinBudget: true,
+          },
+        });
+        return;
+      }
+      child.respond({ id: req.id, ok: true, result: {} });
+    });
+
+    const warm = await h.client.sensePrewarm({ x: 960, y: 540, size: 512 });
+    assert.deepEqual(warm.roi, { x: 704, y: 284, width: 512, height: 512 });
+    assert.deepEqual(warm.uia, ['Open settings']);
+    assert.equal(warm.background[2], 250);
+    assert.equal(warm.reusedFrame, true);
+    assert.equal(warm.withinBudget, true);
+
+    await rejectsWith(h.client.sensePrewarm({ includeOcr: false }), 'CAPTURE_DISABLED');
+
+    assert.deepEqual(seen.map((r) => r.method), ['sense/prewarm', 'sense/prewarm']);
+    assert.deepEqual(seen[0]!.params, { x: 960, y: 540, size: 512 });
+    assert.deepEqual(seen[1]!.params, { includeOcr: false });
+    await h.client.shutdown();
+  });
+
   it('issue #37/#40 wrappers emit frame, L0, stream and nack protocol shapes', async () => {
     const h = makeHarness();
     const seen: FakeRequest[] = [];

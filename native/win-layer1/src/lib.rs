@@ -16,4 +16,5 @@ pub mod input;
 pub mod ipc;
 pub mod l0;
 pub mod overlay;
+pub mod prewarm;
 pub mod sense;

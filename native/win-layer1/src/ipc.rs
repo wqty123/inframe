@@ -21,6 +21,7 @@
 //! | `sense/snapshot` | `{ mode?: "primary"\|"monitor"\|"window", monitorIndex?, hwnd?, includePixels?, timeoutMs? }` | `{ frame: FrameMeta, mode, captureQpcMs, pixelsHandle? }` (Base64 only as an explicit opt-in diagnostic) |
 //! | `sense/uia` | `{ maxDepth?, maxNodes?, rootHwnd? }` | `UiaSnapshot` (`{ candidates, nodesVisited, truncated, limits, backend }`) |
 //! | `sense/ocr` | `{ rect?, mode?, monitorIndex?, hwnd?, timeoutMs? }` | `OcrOutput` (`{ words, lines, language?, backend, sourceRect }`) |
+//! | `sense/prewarm` | `{ roi?, x?, y?, size?, includeOcr?, timeoutMs? }` | `RoiPreheat` (`{ roi, uia, ocr, ocrError?, background, frameSeq, frameHash, reusedFrame, ringSize, elapsedMs, budgetMs, withinBudget }`) — zero-API eye-dwell ROI warm (issue #37) |
 //! | `hotkey/register` | `{ hotkeys: [{ id?, key, modifiers?, repeat? }] }` | `{ registered: [{ id, hotkeyId, key, modifiers }] }` |
 //! | `hotkey/poll` | `{}` | `{ events: [{ hotkeyId, id?, state: "pressed"\|"released" }] }` |
 //! | `act/execute` | `{ action: ActionOp, preview?, permissionMode?, confirmed? }` | `ActionResult` (`{ id, kind, state, summary, undoAvailable, previewed }`) |
@@ -66,6 +67,7 @@ use crate::ai_service::{
 };
 use crate::input::{InputMonitor, SignalRecord};
 use crate::overlay::{ApplyReport, ControlRequest, OverlayConfig, OverlayController, OverlayError, OverlayInfo, PaintOp, Rect};
+use crate::prewarm::{prewarm_live, FrameRing};
 use crate::sense::{
     self, CaptureManager, CaptureMode, HotkeyRegistry, HotkeyRegistration, HotkeySpec, SceneCandidate, SenseError,
     UiaLimits,
@@ -323,6 +325,7 @@ pub struct Daemon {
     anchor_events: WinEventWatcher,
     frames: FrameRegistry,
     hook: GameOverlay,
+    prewarm_ring: FrameRing,
     paint_streams: HashSet<String>,
     last_capture_qpc_ms: u64,
     os_build: u32,
@@ -349,6 +352,7 @@ impl Daemon {
             anchor_events: WinEventWatcher::new(),
             frames: FrameRegistry::default(),
             hook: GameOverlay::from_env(),
+            prewarm_ring: FrameRing::default(),
             paint_streams: HashSet::new(),
             last_capture_qpc_ms: 0,
             os_build: crate::host::os_build_number(),
@@ -508,6 +512,7 @@ impl Daemon {
         self.anchor_events.stop();
         self.paint_streams.clear();
         self.frames = FrameRegistry::default();
+        self.prewarm_ring = FrameRing::default();
         self.hook.detach();
         self.capture.stop();
         if let Some(mut i) = self.input.take() {
@@ -601,6 +606,39 @@ impl Daemon {
                 };
                 let snap = sense::collect_uia(limits, p.root_hwnd)?;
                 Ok(serde_json::to_value(snap).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
+            "sense/prewarm" => {
+                if !self.enabled.capture {
+                    return Err(IpcError::new("CAPTURE_DISABLED", "capture capability is not enabled"));
+                }
+                #[derive(Deserialize, Default)]
+                #[serde(rename_all = "camelCase", default)]
+                struct P {
+                    roi: Option<Rect>,
+                    x: Option<f32>,
+                    y: Option<f32>,
+                    size: Option<i32>,
+                    include_ocr: Option<bool>,
+                    timeout_ms: Option<u64>,
+                }
+                let p: P = Self::parse(params)?;
+                let timeout = p.timeout_ms.unwrap_or(3000).min(30_000);
+                let ocr_enabled = self.enabled.ocr && p.include_ocr.unwrap_or(true);
+                let center = match (p.x, p.y) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                };
+                let preheat = prewarm_live(
+                    &mut self.capture,
+                    p.roi,
+                    center,
+                    p.size,
+                    self.enabled.uia,
+                    ocr_enabled,
+                    &mut self.prewarm_ring,
+                    timeout,
+                )?;
+                Ok(serde_json::to_value(preheat).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
             }
             "sense/ocr" => {
                 if !self.enabled.ocr {
@@ -979,6 +1017,25 @@ mod tests {
             let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
             assert_eq!(v["error"]["code"], "ANCHOR_UNAVAILABLE", "{v}");
         }
+    }
+
+    #[test]
+    fn prewarm_method_is_wired_and_gated_by_capture() {
+        let mut d = Daemon::new();
+        let (l, _) = d.handle_line(
+            r#"{"id":1,"method":"init","params":{"capabilities":{"overlay":false,"capture":false,"uia":false,"hotkey":false,"ocr":false,"input":false,"actions":false,"ai":false}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":2,"method":"sense/prewarm","params":{"x":100,"y":100,"size":512}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"]["code"], "CAPTURE_DISABLED", "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":3,"method":"sense/prewarm","params":{"roi":"bad"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "CAPTURE_DISABLED", "{v}");
     }
 
     #[test]

@@ -351,6 +351,31 @@ export interface NativeHookStatus {
   readonly lastError?: string;
 }
 
+export interface NativePrewarmRequest {
+  /** Explicit ROI rect; otherwise a square centred on `(x, y)` or the frame centre. */
+  readonly roi?: NativeRect;
+  readonly x?: number;
+  readonly y?: number;
+  readonly size?: number;
+  readonly includeOcr?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface NativeRoiPreheat {
+  readonly roi: NativeRect;
+  readonly uia: readonly string[];
+  readonly ocr: readonly string[];
+  readonly ocrError?: string;
+  readonly background: readonly [number, number, number];
+  readonly frameSeq: number;
+  readonly frameHash: string;
+  readonly reusedFrame: boolean;
+  readonly ringSize: number;
+  readonly elapsedMs: number;
+  readonly budgetMs: number;
+  readonly withinBudget: boolean;
+}
+
 export interface NativeAiStatus {
   readonly backend: string;
   readonly onnxDirectmlCompiled: boolean;
@@ -747,6 +772,11 @@ export class NativeLayer1Client {
 
   ocr(params: { rect?: NativeRect; mode?: 'primary' | 'monitor' | 'window'; monitorIndex?: number; hwnd?: number; timeoutMs?: number } = {}): Promise<NativeOcrResult> {
     return this.request<NativeOcrResult>('sense/ocr', params);
+  }
+
+  /** Zero-API local eye-dwell ROI warm (issue #37): UIA + Windows OCR + background sample. */
+  sensePrewarm(params: NativePrewarmRequest = {}): Promise<NativeRoiPreheat> {
+    return this.request<NativeRoiPreheat>('sense/prewarm', params);
   }
 
   registerHotkeys(hotkeys: readonly NativeHotkeySpec[]): Promise<{ readonly registered: readonly NativeHotkeyRegistration[] }> {
