@@ -1,3 +1,36 @@
+
+describe('whitespace-aware annotation placement', () => {
+  it('prefers blank margins over covering text content', () => {
+    const anchor = { x: 400, y: 300, width: 100, height: 60 };
+    const size = { width: 160, height: 44 };
+    const screen = { width: 1920, height: 1080 };
+    // Dense content below the anchor; blank space to the right.
+    const content = [
+      { x: 340, y: 370, width: 220, height: 80 },
+      { x: 340, y: 230, width: 220, height: 60 },
+      { x: 200, y: 280, width: 190, height: 100 },
+    ];
+    const rect = chooseWhitespaceRect(anchor, size, content, screen);
+    // Right side (x >= 508) has no overlapping content.
+    assert.equal(rect.x >= anchor.x + anchor.width, true);
+    for (const box of content) {
+      const overlapW = Math.min(rect.x + rect.width, box.x + box.width) - Math.max(rect.x, box.x);
+      const overlapH = Math.min(rect.y + rect.height, box.y + box.height) - Math.max(rect.y, box.y);
+      assert.equal(overlapW > 0 && overlapH > 0, false);
+    }
+  });
+
+  it('clamps placements inside the physical screen', () => {
+    const rect = chooseWhitespaceRect(
+      { x: 1800, y: 1000, width: 100, height: 60 },
+      { width: 160, height: 44 }, [],
+      { width: 1920, height: 1080 },
+    );
+    assert.equal(rect.x + rect.width <= 1920, true);
+    assert.equal(rect.y + rect.height <= 1080, true);
+  });
+});
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
@@ -6,6 +39,7 @@ import {
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
   adaptiveOverlayStyle,
+  chooseWhitespaceRect,
   inferStableHostKey,
   layer1SceneCandidates,
   type Layer1Rpc,

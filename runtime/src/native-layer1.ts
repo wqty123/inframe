@@ -623,6 +623,60 @@ function contrastRatio(a: RgbTuple, b: RgbTuple): number {
  * color. A modest neutral blend preserves paper hue/brightness while making repeated
  * annotations visually consistent; text is then chosen by WCAG contrast against that surface.
  */
+/**
+ * Choose the least content-covered placement around an anchor rect. Content boxes come from
+ * UIA/OCR spatial objects (overlay-source objects are ignored so our own ink does not repel
+ * new annotations). This is the local whitespace heuristic behind paper-style rendering:
+ * annotations prefer blank page margins/gaps over covering text or figures.
+ */
+export function chooseWhitespaceRect(
+  anchor: Rect,
+  size: { readonly width: number; readonly height: number },
+  contentBoxes: readonly Rect[],
+  screen: { readonly width: number; readonly height: number },
+  gap = 8,
+): Rect {
+  const clamp = (rect: Rect): Rect | null => {
+    const x = Math.max(0, Math.min(rect.x, screen.width > 0 ? screen.width - size.width : rect.x));
+    const y = Math.max(0, Math.min(rect.y, screen.height > 0 ? screen.height - size.height : rect.y));
+    if (screen.width > 0 && (x + size.width > screen.width || x < 0)) return null;
+    if (screen.height > 0 && (y + size.height > screen.height || y < 0)) return null;
+    return { x: Math.round(x), y: Math.round(y), width: size.width, height: size.height };
+  };
+  const candidates = [
+    { x: anchor.x + anchor.width + gap, y: anchor.y + anchor.height / 2 - size.height / 2 },
+    { x: anchor.x - size.width - gap, y: anchor.y + anchor.height / 2 - size.height / 2 },
+    { x: anchor.x + anchor.width / 2 - size.width / 2, y: anchor.y + anchor.height + gap },
+    { x: anchor.x + anchor.width / 2 - size.width / 2, y: anchor.y - size.height - gap },
+  ];
+  const overlapArea = (rect: Rect): number => {
+    let total = 0;
+    for (const box of contentBoxes) {
+      const w = Math.min(rect.x + rect.width, box.x + box.width) - Math.max(rect.x, box.x);
+      const h = Math.min(rect.y + rect.height, box.y + box.height) - Math.max(rect.y, box.y);
+      if (w > 0 && h > 0) total += w * h;
+    }
+    return total;
+  };
+  let best: Rect | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const candidate of candidates) {
+    const rect = clamp({ ...candidate, width: size.width, height: size.height });
+    if (!rect) continue;
+    const score = overlapArea(rect);
+    if (score < bestScore) {
+      bestScore = score;
+      best = rect;
+    }
+  }
+  return best ?? clamp({
+    x: anchor.x + anchor.width / 2 - size.width / 2,
+    y: anchor.y + anchor.height + gap,
+    width: size.width,
+    height: size.height,
+  }) ?? { x: Math.round(anchor.x), y: Math.round(anchor.y), width: size.width, height: size.height };
+}
+
 export function adaptiveOverlayStyle(paperRgb: RgbTuple): {
     readonly backgroundRgb: [number, number, number];
     readonly textRgb: [number, number, number];
@@ -1398,12 +1452,16 @@ export class Layer1RuntimeConnector {
             const gap = 8;
             const screenWidth = this.lastCaptureWidth || 0;
             const screenHeight = this.lastCaptureHeight || 0;
-            const belowY = rect.y + rect.height + gap;
-            const aboveY = rect.y - height - gap;
-            const y = screenHeight === 0 || belowY + height <= screenHeight ? belowY : Math.max(0, aboveY);
-            const x = screenWidth > 0
-              ? Math.max(0, Math.min(screenWidth - width, rect.x + rect.width / 2 - width / 2))
-              : Math.round(rect.x + rect.width / 2 - width / 2);
+            void gap;
+            const contentBoxes = this.runtime.spatialObjects.listActive(now)
+              .filter((object) => object.source !== 'overlay')
+              .map((object) => object.box);
+            const placement = chooseWhitespaceRect(
+              rect, { width, height }, contentBoxes,
+              { width: screenWidth, height: screenHeight },
+            );
+            const x = placement.x;
+            const y = placement.y;
             const targetX = rect.x + rect.width / 2;
             const targetY = rect.y + rect.height / 2;
             const op: PaintOp = this.adaptPaintOp({
