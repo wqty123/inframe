@@ -40,3 +40,15 @@
 2. **多指代视觉快照绑定**：每次命中指代，自动截取该时刻的受限屏幕局部快照，并在凝视焦点处叠加**蓝色轮廓环（Gaze Outline Ring）**，附带当时说出的短语作为图注（Caption），打包进有序的 `DeicticAttachment[]`。
 3. **口语思考整理（Thought Cleanup）**：允许用户按住保留键自由“边想边说、随时改口、追加指代”，发送前由本地轻量模型清除口癖与自我纠正的废话，将干净的意图 + 按序编号的带标注快照直接送给任意 BYOK Agent（DSH / Codex / Claude Code / Gemini CLI）。
 4. **就地呈现（超越刘海聊天框）**：Agent 的回答不局限于顶部刘海聊天框，而是直接经 `SurfaceRenderer` 在目标空白区就地长出透明解释/图示或直接触发 `@inframe/live-copilot` 改写/操作。
+
+## 4. 实现映射（`@inframe/attention-bus`）
+
+| 管线步骤 | 代码位置 |
+|---|---|
+| 1. 面部与虹膜定位（478 点输入） | `gaze-calibration.ts`: `FACE_MESH_INDICES`, `extractGazeFeatures`（虹膜中心相对眼角中点偏移 ÷ 双瞳间距） |
+| 2. 头部姿态补偿（>2° 重定基准） | `estimateHeadPose`（yaw/pitch/roll）、`HeadPoseCompensator`（将姿态跳变折入有界特征偏置，保持同一注视点的预测不跳变） |
+| 3. 眨眼/丢帧置信度 | `estimateEyeOpenness`（眼睑开合比 → 0..1 置信度，低于阈值整帧丢弃） |
+| 4. 5/9 点核岭回归校准 + 本地持久化 | `createCalibrationTargets(5|9)`, `KernelRidgeCalibration`（RBF 核 + 自动 gamma 均值启发式 + 高斯消元），`GazeCalibrationRepository` / `FileCalibrationStorage`（按 `deviceId` + `dpiScale` 落盘） |
+| 5. 1€ 滤波 → I-DT → DeicticTimeline → Resolver | `WebcamGazePipeline.processFrame()`；`flush()` 收尾；`bindUtterance()` 做 ~200ms Eye-Voice Span 绑定；`resolveTarget()` 融合指针/空间语言；`ingestIntoBus()` 写入 `AttentionBus` |
+
+MediaPipe FaceLandmarker 的 ONNX/DirectML 推理由本地 worker 负责并输出 478 个 landmark；本包只消费 landmark 做确定性纯计算，因此全链路可在无摄像头环境下单测。
