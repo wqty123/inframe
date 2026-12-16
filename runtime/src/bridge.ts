@@ -12,6 +12,7 @@ import type {
   RecallEntry,
   RecallQuery,
   ReversibleAction,
+  SceneCandidate,
 } from './types.js';
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
@@ -63,6 +64,7 @@ export class InframeRuntime {
   readonly ledger: RecallLedger;
 
   private readonly ownsLedger: boolean;
+  private sceneCandidates: readonly SceneCandidate[] = [];
   private state: RuntimeState = 'STOPPED';
   private sessionToken: string | null = null;
 
@@ -116,6 +118,11 @@ export class InframeRuntime {
     }
   }
 
+  /** Replace the current native scene candidate snapshot used when callers do not pass explicit candidates. */
+  ingestSceneCandidates(candidates: readonly SceneCandidate[]): void {
+    this.sceneCandidates = [...candidates];
+  }
+
   private assertActive(): void {
     if (this.state !== 'ACTIVE') {
       throw new Error(`InframeRuntime is not ACTIVE (current state: ${this.state})`);
@@ -128,7 +135,7 @@ export class InframeRuntime {
     if (req.intent) {
       this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
     }
-    const focus = this.attention.resolveFocus(nowTs, req.candidates ?? []);
+    const focus = this.attention.resolveFocus(nowTs, req.candidates ?? this.sceneCandidates);
     if (req.intent) {
       this.ledger.append({
         ts: nowTs,

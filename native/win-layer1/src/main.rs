@@ -1,23 +1,37 @@
 //! Inframe v2 Windows OS Layer 1 Daemon (`win-layer1`).
 //!
-//! Invariants:
-//! - Full-desktop overlay uses `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
-//!   so normal mouse/keyboard usage is never obstructed and focus is never stolen.
-//! - Zero scenario hardcoding: exposes unified sensing (WGC capture, UIA tree,
-//!   global hotkeys, ONNX DirectML gaze/voice/SAM) and general reversible OS primitives
-//!   over local IPC to `@inframe/runtime`.
+//! Exposes click-through overlay painting, WGC/UIA/OCR/hotkey sensing, and reversible OS
+//! actions over newline-delimited JSON-RPC on `\\.\pipe\inframe-layer1-v2`.
 
-mod overlay {
-    /// Extended Win32 window style bitmask guaranteeing zero-interference pass-through.
-    pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
-        | 0x0008_0000 // WS_EX_LAYERED
-        | 0x0000_0020 // WS_EX_TRANSPARENT
-        | 0x0800_0000; // WS_EX_NOACTIVATE
-}
+use std::sync::Arc;
+use win_layer1::ipc::{run_ipc_server, Layer1Daemon};
+use win_layer1::protocol::PIPE_NAME;
 
-fn main() {
-    println!(
-        "inframe win-layer1 v2 ready (overlay_ex_style=0x{:08x})",
-        overlay::CLICK_THROUGH_EX_STYLE
-    );
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let daemon = match Layer1Daemon::start() {
+        Ok(daemon) => Arc::new(daemon),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to start win-layer1 daemon");
+            std::process::exit(1);
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tracing::info!(pipe = PIPE_NAME, "win-layer1 daemon listening");
+    let result = run_ipc_server(daemon.clone(), shutdown_tx, shutdown_rx).await;
+    Arc::try_unwrap(daemon)
+        .map_err(|_| ())
+        .ok()
+        .map(Layer1Daemon::shutdown);
+    if let Err(err) = result {
+        tracing::error!(error = %err, "win-layer1 daemon stopped with error");
+        std::process::exit(1);
+    }
 }

@@ -1,0 +1,541 @@
+use crate::protocol::ActionOp;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionValidationError {
+    ProtectedTarget(String),
+    MissingPayloadField(&'static str),
+    UnsupportedKind(String),
+    IrreversibleWithoutRollback,
+}
+
+impl std::fmt::Display for ActionValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProtectedTarget(target) => {
+                write!(f, "protected target kind is refused: {target}")
+            }
+            Self::MissingPayloadField(field) => write!(f, "missing action payload field: {field}"),
+            Self::UnsupportedKind(kind) => write!(f, "unsupported action kind: {kind}"),
+            Self::IrreversibleWithoutRollback => write!(f, "action cannot provide rollback"),
+        }
+    }
+}
+
+impl std::error::Error for ActionValidationError {}
+
+pub fn is_protected_target_kind(target_kind: Option<&str>) -> Option<&'static str> {
+    let target = target_kind?.to_ascii_lowercase();
+    if target.contains("password")
+        || target.contains("credential")
+        || target.contains("secure_desktop")
+    {
+        Some("credential or secure desktop")
+    } else if target.contains("payment") || target.contains("bank") || target.contains("card") {
+        Some("payment surface")
+    } else if target.contains("admin") || target.contains("uac") {
+        Some("elevated administrative surface")
+    } else {
+        None
+    }
+}
+
+pub fn validate_action(op: &ActionOp) -> Result<(), ActionValidationError> {
+    if let Some(reason) = is_protected_target_kind(op.target_kind.as_deref()) {
+        return Err(ActionValidationError::ProtectedTarget(reason.into()));
+    }
+    match op.kind.as_str() {
+        "pointer.move" => {
+            payload_i32(op, "x")?;
+            payload_i32(op, "y")?;
+        }
+        "wallpaper.set" => {
+            payload_string(op, "path")?;
+        }
+        "pointer.click" | "keyboard.text" => {}
+        kind => return Err(ActionValidationError::UnsupportedKind(kind.into())),
+    }
+    Ok(())
+}
+
+fn payload_i32(op: &ActionOp, field: &'static str) -> Result<i32, ActionValidationError> {
+    op.payload
+        .get(field)
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or(ActionValidationError::MissingPayloadField(field))
+}
+
+fn payload_string(op: &ActionOp, field: &'static str) -> Result<String, ActionValidationError> {
+    op.payload
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or(ActionValidationError::MissingPayloadField(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn protected_targets_are_refused() {
+        let op = ActionOp {
+            id: "a".into(),
+            kind: "keyboard.text".into(),
+            summary: "type".into(),
+            target_kind: Some("password_field".into()),
+            irreversible: true,
+            payload: Default::default(),
+        };
+        assert!(matches!(
+            validate_action(&op),
+            Err(ActionValidationError::ProtectedTarget(_))
+        ));
+    }
+
+    #[test]
+    fn pointer_move_requires_coordinates() {
+        let op = ActionOp {
+            id: "a".into(),
+            kind: "pointer.move".into(),
+            summary: "move".into(),
+            target_kind: None,
+            irreversible: false,
+            payload: json!({"x": 1}).as_object().unwrap().clone(),
+        };
+        assert_eq!(
+            validate_action(&op),
+            Err(ActionValidationError::MissingPayloadField("y"))
+        );
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{payload_i32, payload_string, validate_action};
+    use crate::protocol::ActionOp;
+    use enigo::Mouse;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
+        DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
+    };
+
+    static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Debug)]
+    enum PreparedState {
+        PointerMove {
+            from_x: i32,
+            from_y: i32,
+            to_x: i32,
+            to_y: i32,
+        },
+        Wallpaper {
+            target: WallpaperTarget,
+            path: String,
+            position: Option<DESKTOP_WALLPAPER_POSITION>,
+            undo: WallpaperUndo,
+        },
+        Irreversible(ActionOp),
+    }
+
+    #[derive(Debug, Clone)]
+    enum WallpaperTarget {
+        Monitor(String),
+        All,
+    }
+
+    #[derive(Debug, Clone)]
+    struct WallpaperUndo {
+        monitor_paths: Vec<(String, String)>,
+        position: DESKTOP_WALLPAPER_POSITION,
+    }
+
+    pub struct PreparedAction {
+        #[allow(dead_code)]
+        pub token: String,
+        state: PreparedState,
+    }
+
+    pub struct ActionExecutor {
+        prepared: Mutex<HashMap<String, PreparedAction>>,
+    }
+
+    impl Default for ActionExecutor {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ActionExecutor {
+        pub fn new() -> Self {
+            Self {
+                prepared: Mutex::new(HashMap::new()),
+            }
+        }
+
+        pub fn prepare(&self, op: &ActionOp) -> Result<String, String> {
+            validate_action(op).map_err(|err| err.to_string())?;
+            let state = match op.kind.as_str() {
+                "pointer.move" => {
+                    let to_x = payload_i32(op, "x").map_err(|err| err.to_string())?;
+                    let to_y = payload_i32(op, "y").map_err(|err| err.to_string())?;
+                    let enigo = new_enigo()?;
+                    let (from_x, from_y) = enigo.location().map_err(|err| err.to_string())?;
+                    PreparedState::PointerMove {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                    }
+                }
+                "wallpaper.set" => {
+                    let path = payload_string(op, "path").map_err(|err| err.to_string())?;
+                    if !std::path::Path::new(&path).is_file() {
+                        return Err(format!("wallpaper file does not exist: {path}"));
+                    }
+                    let target = op
+                        .payload
+                        .get("monitor_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| WallpaperTarget::Monitor(value.to_string()))
+                        .unwrap_or(WallpaperTarget::All);
+                    let position = op
+                        .payload
+                        .get("position")
+                        .and_then(serde_json::Value::as_str)
+                        .map(parse_wallpaper_position)
+                        .transpose()?;
+                    let undo = snapshot_wallpaper(&target)?;
+                    PreparedState::Wallpaper {
+                        target,
+                        path,
+                        position,
+                        undo,
+                    }
+                }
+                "pointer.click" | "keyboard.text" => PreparedState::Irreversible(op.clone()),
+                kind => return Err(format!("unsupported action kind: {kind}")),
+            };
+            let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let seed = format!(
+                "{}:{}:{}:{}",
+                op.id,
+                counter,
+                std::process::id(),
+                crate::overlay::now_ms()
+            );
+            let token = format!("{:x}", stable_hash(seed.as_bytes()));
+            let prepared_action = PreparedAction {
+                token: token.clone(),
+                state,
+            };
+            self.prepared
+                .lock()
+                .map_err(|_| "prepared action mutex poisoned".to_string())?
+                .insert(token.clone(), prepared_action);
+            Ok(token)
+        }
+
+        pub fn preview(&self, token: &str) -> Result<(), String> {
+            if !self
+                .prepared
+                .lock()
+                .map_err(|_| "prepared action mutex poisoned".to_string())?
+                .contains_key(token)
+            {
+                return Err("unknown prepared action token".into());
+            }
+            Ok(())
+        }
+
+        pub fn commit(&self, token: &str) -> Result<(), String> {
+            let state = {
+                let prepared = self
+                    .prepared
+                    .lock()
+                    .map_err(|_| "prepared action mutex poisoned".to_string())?;
+                let action = prepared
+                    .get(token)
+                    .ok_or_else(|| "unknown prepared action token".to_string())?;
+                clone_state(&action.state)
+            };
+            match state {
+                PreparedState::PointerMove { to_x, to_y, .. } => {
+                    let mut enigo = new_enigo()?;
+                    enigo
+                        .move_mouse(to_x, to_y, enigo::Coordinate::Abs)
+                        .map_err(|err| err.to_string())?;
+                }
+                PreparedState::Wallpaper {
+                    target,
+                    path,
+                    position,
+                    ..
+                } => {
+                    apply_wallpaper(&target, &path, position)?;
+                }
+                PreparedState::Irreversible(op) => execute_irreversible(&op)?,
+            }
+            Ok(())
+        }
+
+        pub fn rollback(&self, token: &str) -> Result<(), String> {
+            let action = self
+                .prepared
+                .lock()
+                .map_err(|_| "prepared action mutex poisoned".to_string())?
+                .remove(token)
+                .ok_or_else(|| "unknown prepared action token".to_string())?;
+            match action.state {
+                PreparedState::PointerMove { from_x, from_y, .. } => {
+                    let mut enigo = new_enigo()?;
+                    enigo
+                        .move_mouse(from_x, from_y, enigo::Coordinate::Abs)
+                        .map_err(|err| err.to_string())?;
+                }
+                PreparedState::Wallpaper { undo, .. } => restore_wallpaper(&undo)?,
+                PreparedState::Irreversible(_) => {
+                    return Err("action is irreversible and cannot be rolled back".into())
+                }
+            }
+            Ok(())
+        }
+
+        pub fn discard(&self, token: &str) {
+            if let Ok(mut prepared) = self.prepared.lock() {
+                prepared.remove(token);
+            }
+        }
+    }
+
+    fn clone_state(state: &PreparedState) -> PreparedState {
+        match state {
+            PreparedState::PointerMove {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => PreparedState::PointerMove {
+                from_x: *from_x,
+                from_y: *from_y,
+                to_x: *to_x,
+                to_y: *to_y,
+            },
+            PreparedState::Wallpaper {
+                target,
+                path,
+                position,
+                undo,
+            } => PreparedState::Wallpaper {
+                target: target.clone(),
+                path: path.clone(),
+                position: *position,
+                undo: undo.clone(),
+            },
+            PreparedState::Irreversible(op) => PreparedState::Irreversible(op.clone()),
+        }
+    }
+
+    fn execute_irreversible(op: &ActionOp) -> Result<(), String> {
+        use enigo::{Button, Direction, Keyboard, Mouse};
+        let mut enigo = new_enigo()?;
+        match op.kind.as_str() {
+            "pointer.click" => {
+                if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
+                    enigo
+                        .move_mouse(x, y, enigo::Coordinate::Abs)
+                        .map_err(|err| err.to_string())?;
+                }
+                let button = match op
+                    .payload
+                    .get("button")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("left")
+                {
+                    "left" => Button::Left,
+                    "right" => Button::Right,
+                    "middle" => Button::Middle,
+                    other => return Err(format!("unsupported mouse button: {other}")),
+                };
+                enigo
+                    .button(button, Direction::Click)
+                    .map_err(|err| err.to_string())?;
+            }
+            "keyboard.text" => {
+                let text = payload_string(op, "text").map_err(|err| err.to_string())?;
+                enigo.text(&text).map_err(|err| err.to_string())?;
+            }
+            kind => return Err(format!("unsupported irreversible action kind: {kind}")),
+        }
+        Ok(())
+    }
+
+    fn stable_hash(bytes: &[u8]) -> u128 {
+        let mut hash = 0xcbf29ce484222325u128;
+        for byte in bytes {
+            hash ^= u128::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+
+    fn new_enigo() -> Result<enigo::Enigo, String> {
+        enigo::Enigo::new(&enigo::Settings::default()).map_err(|err| err.to_string())
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn parse_wallpaper_position(value: &str) -> Result<DESKTOP_WALLPAPER_POSITION, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "center" => Ok(DWPOS_CENTER),
+            "tile" => Ok(DWPOS_TILE),
+            "stretch" => Ok(DWPOS_STRETCH),
+            "fit" => Ok(DWPOS_FIT),
+            "fill" => Ok(DWPOS_FILL),
+            "span" => Ok(DWPOS_SPAN),
+            _ => Err(format!("unknown wallpaper position: {value}")),
+        }
+    }
+
+    fn desktop_wallpaper() -> Result<IDesktopWallpaper, String> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(|err| format!("COM initialization failed: {err}"))?;
+            CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)
+                .map_err(|err| format!("IDesktopWallpaper creation failed: {err}"))
+        }
+    }
+
+    fn snapshot_wallpaper(target: &WallpaperTarget) -> Result<WallpaperUndo, String> {
+        unsafe {
+            let wallpaper = desktop_wallpaper()?;
+            let position = wallpaper
+                .GetPosition()
+                .map_err(|err| format!("GetPosition failed: {err}"))?;
+            let monitors = monitor_ids(&wallpaper, target)?;
+            let mut monitor_paths = Vec::new();
+            for monitor in monitors {
+                let monitor_wide = wide(&monitor);
+                let raw = wallpaper
+                    .GetWallpaper(PCWSTR::from_raw(monitor_wide.as_ptr()))
+                    .map_err(|err| format!("GetWallpaper failed: {err}"))?;
+                let path = raw
+                    .to_string()
+                    .map_err(|err| format!("invalid wallpaper path: {err}"))?;
+                CoTaskMemFree(Some(raw.as_ptr().cast()));
+                monitor_paths.push((monitor, path));
+            }
+            Ok(WallpaperUndo {
+                monitor_paths,
+                position,
+            })
+        }
+    }
+
+    fn monitor_ids(
+        wallpaper: &IDesktopWallpaper,
+        target: &WallpaperTarget,
+    ) -> Result<Vec<String>, String> {
+        unsafe {
+            match target {
+                WallpaperTarget::Monitor(monitor) => Ok(vec![monitor.clone()]),
+                WallpaperTarget::All => {
+                    let count = wallpaper
+                        .GetMonitorDevicePathCount()
+                        .map_err(|err| format!("GetMonitorDevicePathCount failed: {err}"))?;
+                    let mut monitors = Vec::new();
+                    for index in 0..count {
+                        let raw = wallpaper
+                            .GetMonitorDevicePathAt(index)
+                            .map_err(|err| format!("GetMonitorDevicePathAt failed: {err}"))?;
+                        monitors.push(
+                            raw.to_string()
+                                .map_err(|err| format!("invalid monitor id: {err}"))?,
+                        );
+                        CoTaskMemFree(Some(raw.as_ptr().cast()));
+                    }
+                    Ok(monitors)
+                }
+            }
+        }
+    }
+
+    fn apply_wallpaper(
+        target: &WallpaperTarget,
+        path: &str,
+        position: Option<DESKTOP_WALLPAPER_POSITION>,
+    ) -> Result<(), String> {
+        unsafe {
+            let wallpaper = desktop_wallpaper()?;
+            let monitors = monitor_ids(&wallpaper, target)?;
+            let path_wide = wide(path);
+            for monitor in monitors {
+                let monitor_wide = wide(&monitor);
+                wallpaper
+                    .SetWallpaper(
+                        PCWSTR::from_raw(monitor_wide.as_ptr()),
+                        PCWSTR::from_raw(path_wide.as_ptr()),
+                    )
+                    .map_err(|err| format!("SetWallpaper failed: {err}"))?;
+            }
+            if let Some(position) = position {
+                wallpaper
+                    .SetPosition(position)
+                    .map_err(|err| format!("SetPosition failed: {err}"))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn restore_wallpaper(undo: &WallpaperUndo) -> Result<(), String> {
+        unsafe {
+            let wallpaper = desktop_wallpaper()?;
+            for (monitor, path) in &undo.monitor_paths {
+                let monitor_wide = wide(monitor);
+                let path_wide = wide(path);
+                wallpaper
+                    .SetWallpaper(
+                        PCWSTR::from_raw(monitor_wide.as_ptr()),
+                        PCWSTR::from_raw(path_wide.as_ptr()),
+                    )
+                    .map_err(|err| format!("wallpaper rollback failed: {err}"))?;
+            }
+            wallpaper
+                .SetPosition(undo.position)
+                .map_err(|err| format!("wallpaper position rollback failed: {err}"))?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use platform::{ActionExecutor, PreparedAction};
+
+#[cfg(not(windows))]
+pub struct ActionExecutor;
+
+#[cfg(not(windows))]
+impl ActionExecutor {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(windows))]
+impl Default for ActionExecutor {
+    fn default() -> Self {
+        Self
+    }
+}
