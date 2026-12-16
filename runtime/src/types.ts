@@ -82,6 +82,16 @@ export interface ObserveRequest {
   readonly includeRecentMs?: number;
   /** Optional local long-poll budget for a new native voice trigger/transcript. */
   readonly waitForVoiceMs?: number;
+  /**
+   * Incremental observe watermark. When set, per-round collections (voice events, input
+   * nacks, latency traces, spatial objects, newly created overlays) are filtered to entries
+   * at/after this timestamp so multi-round model context stays constant-size.
+   */
+  readonly sinceTs?: number;
+  /** Set false to omit the full active overlay set (pull it on demand instead). */
+  readonly includeOverlays?: boolean;
+  /** Set false to omit the spatial object graph (use ROI/speculative context instead). */
+  readonly includeSpatialObjects?: boolean;
 }
 
 export interface VisualSample {

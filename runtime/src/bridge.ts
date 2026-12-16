@@ -418,19 +418,28 @@ export class InframeRuntime {
         ...(focus.resolvedCandidate ? { region: focus.resolvedCandidate.box } : {}),
       });
     }
+    const sinceTs = req.sinceTs;
+    const since = <T>(items: readonly T[], tsOf: (item: T) => number): T[] =>
+      sinceTs === undefined ? [...items] : items.filter((item) => tsOf(item) >= sinceTs);
+    const overlays = sinceTs === undefined
+      ? [...this.overlay.listActive(nowTs)]
+      : this.overlay.listActive(nowTs).filter((op) => (op.createdAt ?? 0) >= sinceTs);
+    const voiceWindow = this.voiceEvents.filter((event) => nowTs - event.endMs <= 10_000);
     return {
       ts: nowTs,
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
-      activeOverlays: this.overlay.listActive(nowTs),
+      activeOverlays: req.includeOverlays === false ? [] : overlays,
       recentSignalsCount: this.attention.recentSignalsCount,
-      inputNacks: this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000),
-      voiceEvents: this.voiceEvents.filter((event) => nowTs - event.endMs <= 10_000),
-      ...(this.voiceEvents.filter((event) => event.kind === 'transcript' && nowTs - event.endMs <= 10_000).at(-1)
-        ? { latestUtterance: this.voiceEvents.filter((event) => event.kind === 'transcript' && nowTs - event.endMs <= 10_000).at(-1) }
+      inputNacks: since(this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000), (event) => event.tsMs),
+      voiceEvents: since(voiceWindow, (event) => event.emittedTsMs ?? event.endMs),
+      ...(since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1)
+        ? { latestUtterance: since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1) }
         : {}),
-      latencyTraces: this.traces.listRecent(8),
-      spatialObjects: this.spatialObjects.listActive(nowTs),
+      latencyTraces: since(this.traces.listRecent(8), (trace) => trace.updatedTs),
+      spatialObjects: req.includeSpatialObjects === false
+        ? []
+        : since(this.spatialObjects.listActive(nowTs), (object) => object.firstSeenTs),
       visualSamples: this.visualSamples,
       spatialWorkspaces: this.spatialLayerFS.listStatuses(),
       gazePronouns: this.resolveGazePronouns(nowTs, candidates),
@@ -681,6 +690,9 @@ const observeInputSchema = z.object({
   candidates: z.array(sceneCandidateSchema).max(512).optional(),
   includeRecentMs: z.number().positive().optional(),
   waitForVoiceMs: z.number().positive().max(30_000).optional(),
+  sinceTs: z.number().nonnegative().optional(),
+  includeOverlays: z.boolean().optional(),
+  includeSpatialObjects: z.boolean().optional(),
 }).strict();
 
 const observeOutputSchema = z.object({
