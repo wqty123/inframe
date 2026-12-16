@@ -32,6 +32,7 @@ import type {
   ReversibleAction,
   SceneCandidate,
   TimestampMs,
+  VoiceEvent,
   GazePronounBinding,
   SpeculativeLocalContext,
 } from './types.js';
@@ -100,6 +101,7 @@ export class InframeRuntime {
   private readonly spatialHostByPaintId = new Map<string, SpatialHostRef>();
   private readonly spatialHwndByHostKey = new Map<string, number>();
   private readonly inputNacks: InputNackEvent[] = [];
+  private readonly voiceEvents: VoiceEvent[] = [];
   private sceneCandidates: readonly SceneCandidate[] = [];
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private speculativeContext: SpeculativeLocalContext | undefined;
@@ -390,6 +392,11 @@ export class InframeRuntime {
     if (this.inputNacks.length > 64) this.inputNacks.splice(0, this.inputNacks.length - 64);
   }
 
+  ingestVoiceEvents(events: readonly VoiceEvent[]): void {
+    this.voiceEvents.push(...events);
+    if (this.voiceEvents.length > 128) this.voiceEvents.splice(0, this.voiceEvents.length - 128);
+  }
+
   /** Primitive 1: `inframe.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
@@ -414,6 +421,10 @@ export class InframeRuntime {
       activeOverlays: this.overlay.listActive(nowTs),
       recentSignalsCount: this.attention.recentSignalsCount,
       inputNacks: this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000),
+      voiceEvents: this.voiceEvents.filter((event) => nowTs - event.endMs <= 10_000),
+      ...(this.voiceEvents.filter((event) => event.kind === 'transcript' && nowTs - event.endMs <= 10_000).at(-1)
+        ? { latestUtterance: this.voiceEvents.filter((event) => event.kind === 'transcript' && nowTs - event.endMs <= 10_000).at(-1) }
+        : {}),
       latencyTraces: this.traces.listRecent(8),
       spatialObjects: this.spatialObjects.listActive(nowTs),
       visualSamples: this.visualSamples,
@@ -691,6 +702,24 @@ const observeOutputSchema = z.object({
     kind: z.string(),
     reason: z.string(),
   }).strict()).optional(),
+  voiceEvents: z.array(z.object({
+    text: z.string(),
+    kind: z.string(),
+    startMs: z.number(),
+    endMs: z.number(),
+    isFinal: z.boolean(),
+    emittedTsMs: z.number().optional(),
+    endToEmitMs: z.number().optional(),
+  }).strict()).optional(),
+  latestUtterance: z.object({
+    text: z.string(),
+    kind: z.string(),
+    startMs: z.number(),
+    endMs: z.number(),
+    isFinal: z.boolean(),
+    emittedTsMs: z.number().optional(),
+    endToEmitMs: z.number().optional(),
+  }).strict().optional(),
   spatialObjects: z.array(z.unknown()).optional(),
   visualSamples: z.array(z.unknown()).optional(),
   spatialWorkspaces: z.array(z.unknown()).optional(),

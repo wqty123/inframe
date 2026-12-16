@@ -89,6 +89,16 @@ export interface VisualSample {
   readonly marginWhitespaceRatio: number;
 }
 
+export interface VoiceEvent {
+  readonly text: string;
+  readonly kind: 'deictic' | 'transcript' | string;
+  readonly startMs: TimestampMs;
+  readonly endMs: TimestampMs;
+  readonly isFinal: boolean;
+  readonly emittedTsMs?: TimestampMs;
+  readonly endToEmitMs?: number;
+}
+
 export interface InputNackEvent {
   readonly seq: number;
   readonly tsMs: number;
@@ -131,6 +141,8 @@ export interface ObserveResult {
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
   readonly inputNacks?: readonly InputNackEvent[];
+  readonly voiceEvents?: readonly VoiceEvent[];
+  readonly latestUtterance?: VoiceEvent;
   readonly latencyTraces?: readonly import('./trace.js').LatencyTrace[];
   readonly spatialObjects?: readonly unknown[];
   readonly visualSamples?: readonly VisualSample[];

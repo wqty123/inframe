@@ -71,7 +71,10 @@ describe('Windows Layer 1 IPC runtime client', () => {
       tsMs: 10,
       capture: { frameSeq: 1, timestampQpcUs: 100, width: 100, height: 100, dirtyRects: [] },
       gazeSamples: [{ tsMs: 9, xNorm: 0.15, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 }],
-      asrWordEvents: [{ text: 'this', startMs: 10, endMs: 12, isFinal: true }],
+      asrWordEvents: [
+        { text: 'this', kind: 'deictic', startMs: 10, endMs: 12, isFinal: true },
+        { text: 'I do not understand this', kind: 'transcript', startMs: 2, endMs: 18, isFinal: true, emittedTsMs: 19, endToEmitMs: 1 },
+      ],
       ocrWords: [{ text: 'Save', rect: { x: 5, y: 6, width: 30, height: 10 } }],
       uia: [{
         name: 'Editor', automationId: 'editor', className: 'Edit', controlType: 'Edit', processId: 42,
@@ -125,6 +128,9 @@ describe('Windows Layer 1 IPC runtime client', () => {
     assert.equal(focus.focus.resolvedCandidate?.label, 'OK');
     assert.equal(focus.focus.deicticRefs.some((ref) => ref.phrase === 'this'), true);
     assert.equal(focus.focus.deicticRefs.find((ref) => ref.phrase === 'this')?.spokenTs, 10);
+    assert.equal(focus.focus.deicticRefs.some((ref) => ref.phrase === 'I do not understand this'), false);
+    assert.equal(focus.latestUtterance?.text, 'I do not understand this');
+    assert.equal(focus.voiceEvents?.length, 2);
     assert.equal(runtime.recall({ text: 'press ok' }).length, 1);
 
     await connector.act({

@@ -1018,6 +1018,10 @@ fn decode_openseeface_gaze(data: &[f32]) -> AiResult<EyeGazeFeatures> {
 #[serde(rename_all = "camelCase")]
 pub struct AsrWordEvent {
     pub text: String,
+    /// `deictic` events are word-level attention triggers; `transcript` carries the final
+    /// utterance text so an external model can understand the command around the deictic word.
+    #[serde(default = "default_asr_event_kind")]
+    pub kind: String,
     pub start_ms: u64,
     pub end_ms: u64,
     pub is_final: bool,
@@ -1030,10 +1034,16 @@ pub struct AsrWordEvent {
     pub end_to_emit_ms: Option<i64>,
 }
 
+fn default_asr_event_kind() -> String {
+    "deictic".into()
+}
+
 pub fn is_deictic_word(text: &str) -> bool {
     matches!(
-        text.trim().to_ascii_lowercase().as_str(),
-        "this" | "that" | "here" | "这个" | "那个" | "这里"
+        text.trim().to_ascii_lowercase().replace(' ', "").as_str(),
+        "this" | "that" | "here" | "there" | "it" | "thisone" | "thatone" | "middleone"
+            | "这个" | "那个" | "这里" | "那里" | "这" | "那" | "中间那个" | "中间这个"
+            | "左边那个" | "右边那个" | "上面那个" | "下面那个"
     )
 }
 
@@ -1091,6 +1101,7 @@ pub fn extract_deictic_events(
             let end_sec = timestamps.get(end + 1).copied().unwrap_or(start_sec + 0.2);
             events.push(AsrWordEvent {
                 text,
+                kind: "deictic".into(),
                 start_ms: (start_sec * 1000.0).max(0.0) as u64,
                 end_ms: (end_sec * 1000.0).max(0.0) as u64,
                 is_final,
@@ -1581,7 +1592,7 @@ pub struct SherpaStreamingAsr {
     stream: *const SysOnlineStream,
     sample_rate: i32,
     emitted_token_cursor: usize,
-    emitted_event_keys: HashSet<(String, u64, u64)>,
+    emitted_event_keys: HashSet<(String, String, u64, u64)>,
 }
 
 impl SherpaStreamingAsr {
@@ -1750,7 +1761,8 @@ impl SherpaStreamingAsr {
         while unsafe { (self.api.is_ready)(self.recognizer, self.stream) } != 0 {
             unsafe { (self.api.decode)(self.recognizer, self.stream) };
         }
-        self.current_events()
+        let utterance_complete = self.is_endpoint();
+        self.current_events(utterance_complete)
     }
 
     pub fn finish_input(&mut self) -> AiResult<Vec<AsrWordEvent>> {
@@ -1758,7 +1770,7 @@ impl SherpaStreamingAsr {
         while unsafe { (self.api.is_ready)(self.recognizer, self.stream) } != 0 {
             unsafe { (self.api.decode)(self.recognizer, self.stream) };
         }
-        self.current_events()
+        self.current_events(true)
     }
 
     pub fn is_endpoint(&self) -> bool {
@@ -1771,7 +1783,7 @@ impl SherpaStreamingAsr {
         self.emitted_event_keys.clear();
     }
 
-    fn current_events(&mut self) -> AiResult<Vec<AsrWordEvent>> {
+    fn current_events(&mut self, utterance_complete: bool) -> AiResult<Vec<AsrWordEvent>> {
         let ptr = unsafe { (self.api.get_result_json)(self.recognizer, self.stream) };
         if ptr.is_null() {
             return Ok(Vec::new());
@@ -1782,26 +1794,49 @@ impl SherpaStreamingAsr {
         unsafe { (self.api.destroy_result_json)(ptr) };
         let result: SherpaResultJson = serde_json::from_str(&json)
             .map_err(|err| AiError::Sherpa(format!("invalid recognizer JSON result: {err}")))?;
-        let _ = result.text;
+        let transcript_text = result.text.trim().to_string();
         let timestamps = result.timestamps.unwrap_or_default();
         let total = result.tokens.len().min(timestamps.len());
-        if total <= self.emitted_token_cursor {
-            return Ok(Vec::new());
+        let mut events = Vec::new();
+        if total > self.emitted_token_cursor {
+            // Keep a small overlap so a phrase split across the previous emission boundary is still detected.
+            let overlap = 3usize.min(self.emitted_token_cursor);
+            let start = self.emitted_token_cursor - overlap;
+            events.extend(extract_deictic_events(
+                &result.tokens[start..total],
+                &timestamps[start..total],
+                result.is_final,
+            ));
+            self.emitted_token_cursor = total;
         }
-        // Keep a small overlap so a phrase split across the previous emission boundary is still detected.
-        let overlap = 3usize.min(self.emitted_token_cursor);
-        let start = self.emitted_token_cursor - overlap;
-        let events = extract_deictic_events(
-            &result.tokens[start..total],
-            &timestamps[start..total],
-            result.is_final,
-        );
-        self.emitted_token_cursor = total;
+        if utterance_complete && !transcript_text.is_empty() {
+            let start_ms = timestamps
+                .first()
+                .map(|ts| (ts * 1000.0).max(0.0) as u64)
+                .unwrap_or(0);
+            let end_ms = timestamps
+                .get(total.saturating_sub(1))
+                .map(|ts| ((ts + 0.2) * 1000.0).max(0.0) as u64)
+                .unwrap_or(start_ms + 200);
+            events.push(AsrWordEvent {
+                text: transcript_text,
+                kind: "transcript".into(),
+                start_ms,
+                end_ms,
+                is_final: true,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
+            });
+        }
         Ok(events
             .into_iter()
             .filter(|event| {
-                self.emitted_event_keys
-                    .insert((event.text.clone(), event.start_ms, event.end_ms))
+                self.emitted_event_keys.insert((
+                    event.kind.clone(),
+                    event.text.clone(),
+                    event.start_ms,
+                    event.end_ms,
+                ))
             })
             .collect())
     }
@@ -2769,6 +2804,8 @@ mod tests {
         assert_eq!(events[0].text, "this");
         assert_eq!(events[1].text, "这个");
         assert_eq!(events[1].end_ms, 500);
+        assert!(is_deictic_word("中间那个"));
+        assert!(is_deictic_word("that one"));
     }
 
     #[test]
@@ -2795,6 +2832,7 @@ mod tests {
         let binding = timeline
             .resolve_word(&AsrWordEvent {
                 text: "这个".into(),
+                kind: "deictic".into(),
                 start_ms: 330,
                 end_ms: 380,
                 is_final: true,
@@ -2813,6 +2851,7 @@ mod tests {
         assert!(timeline
             .resolve_word(&AsrWordEvent {
                 text: "button".into(),
+                kind: "deictic".into(),
                 start_ms: 330,
                 end_ms: 380,
                 is_final: true,

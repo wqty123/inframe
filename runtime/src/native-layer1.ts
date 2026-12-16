@@ -69,6 +69,7 @@ export interface NativeGazeSample {
 
 export interface NativeAsrWordEvent {
   readonly text: string;
+  readonly kind?: 'deictic' | 'transcript' | string;
   readonly startMs: number;
   readonly endMs: number;
   readonly isFinal: boolean;
@@ -949,9 +950,20 @@ export class Layer1RuntimeConnector {
     this.maybePaintCognitiveHint();
     this.latestVisualSamples = native.visualSamples ?? [];
     this.runtime.ingestVisualSamples(this.latestVisualSamples);
+    this.runtime.ingestVoiceEvents(native.asrWordEvents.map((event) => ({
+      text: event.text,
+      kind: event.kind ?? 'deictic',
+      startMs: event.startMs,
+      endMs: event.endMs,
+      isFinal: event.isFinal,
+      ...(event.emittedTsMs !== undefined ? { emittedTsMs: event.emittedTsMs } : {}),
+      ...(event.endToEmitMs !== undefined ? { endToEmitMs: event.endToEmitMs } : {}),
+    })));
     for (const event of native.asrWordEvents) {
-      this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
-      this.maybeSegmentDeicticReference(event);
+      if ((event.kind ?? 'deictic') === 'deictic') {
+        this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
+        this.maybeSegmentDeicticReference(event);
+      }
     }
     if (includeScene) {
       this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
