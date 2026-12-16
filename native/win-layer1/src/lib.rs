@@ -1,3 +1,8 @@
+// The cross-platform fallback implementations intentionally live after cfg(test)
+// modules in their source files so the Windows implementation remains the primary
+// reading order; reordering them would add cfg noise without changing behavior.
+#![allow(clippy::items_after_test_module)]
+
 pub mod act;
 pub mod ai;
 pub mod ai_service;

@@ -200,7 +200,7 @@ mod platform {
     use std::time::Duration;
     use uiautomation::{
         types::ElementMode, types::Handle as UiaHandle, types::Point as UiaPoint, types::TreeScope,
-        types::UIProperty, UIAutomation,
+        types::UIProperty, variants::Value as UiaVariantValue, UIAutomation,
     };
     use windows::core::Interface;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -351,8 +351,11 @@ mod platform {
             .collect()
     }
 
+    type UiaRoiCacheKey = (i32, i32, i32, i32, isize, usize, usize);
+
     pub struct SenseHandle {
         shared: Arc<CaptureShared>,
+        uia_roi_cache: Arc<Mutex<HashMap<UiaRoiCacheKey, (std::time::Instant, Vec<UiaNode>)>>>,
         hotkey_events: Arc<Mutex<Vec<HotkeyEvent>>>,
         hotkey_stop: Arc<AtomicBool>,
         hotkey_thread_id: Arc<AtomicU32>,
@@ -377,6 +380,7 @@ mod platform {
             )?;
             Ok(Self {
                 shared,
+                uia_roi_cache: Arc::new(Mutex::new(HashMap::new())),
                 hotkey_events,
                 hotkey_stop,
                 hotkey_thread_id,
@@ -399,15 +403,56 @@ mod platform {
             }
             if request.include_uia {
                 result.uia = if let Some(roi) = request.roi {
-                    collect_uia_roi(request.uia_depth, request.max_uia_nodes, roi).unwrap_or_else(
-                        |_| {
-                            filter_uia_roi(
-                                &collect_uia(request.uia_depth, request.max_uia_nodes)
-                                    .unwrap_or_default(),
-                                roi,
-                            )
-                        },
-                    )
+                    if request.uia_depth == 0 {
+                        // Depth-zero ROI probes are the reflex path. Cache them for a very
+                        // short freshness window keyed by the hit window and coarse ROI position;
+                        // the first gaze-dwell warm pays the cross-process COM cost off the
+                        // trigger path, while trigger-time repeats are memory-only. Entries
+                        // stay fresh across the connector's roughly 400ms warm refresh cadence.
+                        let center_x = roi.x + roi.width / 2;
+                        let center_y = roi.y + roi.height / 2;
+                        let hwnd = unsafe {
+                            WindowFromPoint(POINT {
+                                x: center_x,
+                                y: center_y,
+                            })
+                        };
+                        let key = (
+                            roi.x.div_euclid(64),
+                            roi.y.div_euclid(64),
+                            roi.width.div_euclid(64),
+                            roi.height.div_euclid(64),
+                            if hwnd.0.is_null() { 0 } else { hwnd.0 as isize },
+                            request.uia_depth,
+                            request.max_uia_nodes,
+                        );
+                        let cached = self.uia_roi_cache.lock().ok().and_then(|cache| {
+                            cache.get(&key).and_then(|(ts, nodes)| {
+                                (ts.elapsed() < Duration::from_millis(750)).then(|| nodes.clone())
+                            })
+                        });
+                        if let Some(nodes) = cached {
+                            nodes
+                        } else {
+                            let nodes =
+                                collect_uia_roi(request.uia_depth, request.max_uia_nodes, roi)
+                                    .unwrap_or_default();
+                            if let Ok(mut cache) = self.uia_roi_cache.lock() {
+                                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(2));
+                                cache.insert(key, (std::time::Instant::now(), nodes.clone()));
+                            }
+                            nodes
+                        }
+                    } else {
+                        collect_uia_roi(request.uia_depth, request.max_uia_nodes, roi)
+                            .unwrap_or_else(|_| {
+                                filter_uia_roi(
+                                    &collect_uia(request.uia_depth, request.max_uia_nodes)
+                                        .unwrap_or_default(),
+                                    roi,
+                                )
+                            })
+                    }
                 } else {
                     collect_uia(request.uia_depth, request.max_uia_nodes)?
                 };
@@ -650,6 +695,7 @@ mod platform {
             .create_cache_request()
             .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
         for property in [
+            UIProperty::RuntimeId,
             UIProperty::Name,
             UIProperty::AutomationId,
             UIProperty::ClassName,
@@ -676,8 +722,14 @@ mod platform {
                 TreeScope::Subtree
             })
             .map_err(|err| format!("UIA cache scope registration failed: {err}"))?;
+        // Depth-zero ROI hits need only cached scalar data. Dropping live element
+        // references avoids extra cross-process provider marshaling in the reflex path.
         request
-            .set_element_mode(ElementMode::Full)
+            .set_element_mode(if depth == 0 {
+                ElementMode::None
+            } else {
+                ElementMode::Full
+            })
             .map_err(|err| format!("UIA cache element mode registration failed: {err}"))?;
         Ok(request)
     }
@@ -801,9 +853,15 @@ mod platform {
                 .get_cached_native_window_handle()
                 .map(isize::from)
                 .unwrap_or_default(),
-            // The crate has no cached RuntimeId convenience getter; this property is cheap
-            // compared with the batch-saving cross-process tree/property reads above.
-            runtime_id: element.get_runtime_id().unwrap_or_default(),
+            runtime_id: element
+                .get_cached_property_value(UIProperty::RuntimeId)
+                .ok()
+                .and_then(|variant| variant.get_value().ok())
+                .and_then(|value| match value {
+                    UiaVariantValue::ArrayI4(values) => Some(values),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             rect: Rect {
                 x: rect.get_left(),
                 y: rect.get_top(),

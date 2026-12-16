@@ -5,7 +5,11 @@ use crate::protocol::{
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
     | 0x0000_0020 // WS_EX_TRANSPARENT
+    | 0x0000_0080 // WS_EX_TOOLWINDOW: no taskbar/Alt+Tab shell chrome
     | 0x0800_0000; // WS_EX_NOACTIVATE
+/// Borderless popup-only window style: intentionally excludes WS_BORDER,
+/// WS_DLGFRAME, WS_CAPTION and WS_THICKFRAME so annotations have no shell chrome.
+pub const OVERLAY_WINDOW_STYLE: u32 = 0x8000_0000; // WS_POPUP
 
 #[allow(clippy::too_many_arguments)]
 pub fn patch_from_upsert(
@@ -259,6 +263,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlay_window_is_popup_only_without_shell_border_bits() {
+        assert_ne!(CLICK_THROUGH_EX_STYLE & 0x0000_0080, 0); // WS_EX_TOOLWINDOW
+        assert_ne!(CLICK_THROUGH_EX_STYLE & 0x0800_0000, 0); // WS_EX_NOACTIVATE
+        assert_ne!(OVERLAY_WINDOW_STYLE & 0x8000_0000, 0); // WS_POPUP
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0080_0000, 0); // WS_BORDER
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0040_0000, 0); // WS_DLGFRAME
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x00c0_0000, 0); // WS_CAPTION
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0004_0000, 0); // WS_THICKFRAME
+    }
+
+    #[test]
     fn upsert_replaces_by_id_and_clear_all_empties() {
         let mut patches = Vec::new();
         let rect = Rect {
@@ -422,8 +437,8 @@ mod platform {
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
         MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-        WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_POPUP,
+        SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW,
     };
 
     use uiautomation::patterns::UIScrollPattern;
@@ -706,7 +721,7 @@ mod platform {
                 WINDOW_EX_STYLE(CLICK_THROUGH_EX_STYLE),
                 PCWSTR::from_raw(class_name.as_ptr()),
                 PCWSTR::from_raw(window_name.as_ptr()),
-                WS_POPUP,
+                WINDOW_STYLE(OVERLAY_WINDOW_STYLE),
                 x,
                 y,
                 width,
@@ -1031,11 +1046,16 @@ mod platform {
         let Some(state) = (unsafe { state_ptr.as_ref() }) else {
             return;
         };
-        let mut patches = match state.patches.lock() {
-            Ok(patches) => patches,
-            Err(_) => return,
+        let patches = {
+            let mut patches = match state.patches.lock() {
+                Ok(patches) => patches,
+                Err(_) => return,
+            };
+            prune_expired(&mut patches, now_ms());
+            // Never hold the patch mutex across UpdateWindow: WM_PAINT is synchronous and
+            // the window procedure needs the same mutex while rasterizing the patches.
+            patches.clone()
         };
-        prune_expired(&mut patches, now_ms());
         let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let mut region: Option<HRGN> = None;

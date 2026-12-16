@@ -581,7 +581,7 @@ export class Layer1RuntimeConnector {
   ) {}
 
   adaptPaintOp(op: PaintOp): PaintOp {
-    if (op.op !== 'upsert' || op.style || this.latestVisualSamples.length === 0) return op;
+    if ((op.op !== 'upsert' && op.op !== 'begin') || op.style || this.latestVisualSamples.length === 0) return op;
     const cx = op.rect.x + op.rect.width / 2;
     const cy = op.rect.y + op.rect.height / 2;
     let best: NativeVisualSample | undefined;
@@ -782,7 +782,7 @@ export class Layer1RuntimeConnector {
     if (!gaze || gaze.dwellMs < 150 || this.speculativeWarmInFlight) return;
     const roi = roiAroundPoint(gaze, screenWidth, screenHeight, 512);
     const key = `${Math.round(roi.x / 64)}:${Math.round(roi.y / 64)}:${roi.width}x${roi.height}`;
-    if (key === this.lastSpeculativeWarmKey && now - this.lastSpeculativeWarmTs < 1_000) return;
+    if (key === this.lastSpeculativeWarmKey && now - this.lastSpeculativeWarmTs < 400) return;
     this.lastSpeculativeWarmKey = key;
     this.lastSpeculativeWarmTs = now;
     this.speculativeWarmInFlight = true;

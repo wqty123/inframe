@@ -26,10 +26,9 @@ async fn main() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tracing::info!(pipe = PIPE_NAME, "win-layer1 daemon listening");
     let result = run_ipc_server(daemon.clone(), shutdown_tx, shutdown_rx).await;
-    Arc::try_unwrap(daemon)
-        .map_err(|_| ())
-        .ok()
-        .map(Layer1Daemon::shutdown);
+    if let Ok(daemon) = Arc::try_unwrap(daemon) {
+        daemon.shutdown();
+    }
     if let Err(err) = result {
         tracing::error!(error = %err, "win-layer1 daemon stopped with error");
         std::process::exit(1);
