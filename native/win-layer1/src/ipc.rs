@@ -7,10 +7,11 @@ use crate::protocol::{
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
     AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult, CaptureRoiRequest,
-    CaptureRoiResult, ObserveRequest, PaintOperation, PointerSample, RpcRequest, RpcResponse,
-    WindowInfo, WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS,
-    METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
-    METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
+    CaptureRoiResult, ImagePayload, ObserveRequest, PaintOperation, PointerSample, RpcRequest,
+    RpcResponse, WindowInfo, WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE,
+    METHOD_AI_DETECT_ELEMENTS, METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT,
+    METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS, METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT,
+    METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
 use serde_json::Value;
 #[cfg(windows)]
@@ -77,6 +78,60 @@ pub struct Layer1Daemon {
     #[cfg(windows)]
     prepared_input_sequences: Mutex<HashMap<String, u64>>,
     last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
+}
+
+fn decode_paint_image_payload(
+    params: &Value,
+    broker: &crate::shared_memory::SharedMemoryBroker,
+) -> Result<Option<ImagePayload>, String> {
+    let Some(image_value) = params.get("image") else {
+        return Ok(None);
+    };
+    let descriptor: crate::shared_memory::SharedMemoryDescriptor =
+        serde_json::from_value(image_value.clone())
+            .map_err(|err| format!("invalid paint image descriptor: {err}"))?;
+    if descriptor.format != "bgra8" {
+        return Err(format!(
+            "unsupported paint image format {}; expected bgra8",
+            descriptor.format
+        ));
+    }
+    let Some(bytes) = broker.read(&descriptor.name)? else {
+        return Err(format!(
+            "paint image shared memory {} is no longer retained",
+            descriptor.name
+        ));
+    };
+    if bytes.len() != descriptor.size_bytes as usize
+        || bytes.len() < crate::shared_memory::SHARED_MEMORY_HEADER_BYTES
+    {
+        return Err("paint image shared memory size mismatch".into());
+    }
+    let header = &bytes[..crate::shared_memory::SHARED_MEMORY_HEADER_BYTES];
+    let magic = u32::from_le_bytes(header[0..4].try_into().expect("fixed header"));
+    let version = u32::from_le_bytes(header[4..8].try_into().expect("fixed header"));
+    if magic != crate::shared_memory::SHARED_MEMORY_MAGIC
+        || version != crate::shared_memory::SHARED_MEMORY_VERSION
+    {
+        return Err("paint image shared memory header mismatch".into());
+    }
+    let width = u32::from_le_bytes(header[8..12].try_into().expect("fixed header"));
+    let height = u32::from_le_bytes(header[12..16].try_into().expect("fixed header"));
+    let payload_bytes = u32::from_le_bytes(header[24..28].try_into().expect("fixed header"));
+    if width != descriptor.width || height != descriptor.height {
+        return Err("paint image shared memory geometry mismatch".into());
+    }
+    let expected = width as usize * height as usize * 4;
+    if expected != payload_bytes as usize
+        || bytes.len() != crate::shared_memory::SHARED_MEMORY_HEADER_BYTES + expected
+    {
+        return Err("paint image bgra payload length mismatch".into());
+    }
+    Ok(Some(ImagePayload {
+        width,
+        height,
+        bgra: bytes[crate::shared_memory::SHARED_MEMORY_HEADER_BYTES..].to_vec(),
+    }))
 }
 
 #[cfg(windows)]
@@ -260,10 +315,14 @@ impl Layer1Daemon {
             }
             METHOD_PAINT => {
                 match serde_json::from_value::<PaintOperation>(request.params.clone()) {
-                    Ok(op) => match self.overlay.apply(op) {
-                        Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
-                        Err(err) => RpcResponse::err(id, -32011, err),
-                    },
+                    Ok(op) => {
+                        match decode_paint_image_payload(&request.params, &self.shared_memory)
+                            .and_then(|image| self.overlay.apply_with_image(op, image))
+                        {
+                            Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
+                            Err(err) => RpcResponse::err(id, -32011, err),
+                        }
+                    }
                     Err(err) => {
                         RpcResponse::err(id, -32602, format!("invalid layer1.paint params: {err}"))
                     }

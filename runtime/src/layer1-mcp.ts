@@ -69,6 +69,11 @@ export async function startLayer1McpRuntime(
         await connector.paintNativeOnly(adapted);
         return adapted;
       },
+      captureRoi: async (roi) => {
+        const image = await client.captureRoi(roi);
+        if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
+        return { ...image, format: 'bgra8' };
+      },
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {

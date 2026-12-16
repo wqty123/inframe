@@ -140,6 +140,19 @@ export interface ObserveResult {
   readonly speculativeContext?: SpeculativeLocalContext;
 }
 
+/** Zero-copy BGRA image source published by native Layer 1 shared memory. */
+export interface PaintImageSource {
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly headerBytes: number;
+  readonly width: number;
+  readonly height: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly format: 'bgra8';
+  readonly frameSeq: number;
+}
+
 export interface OverlayStyle {
   readonly backgroundRgb?: readonly [number, number, number];
   readonly textRgb?: readonly [number, number, number];
@@ -185,6 +198,8 @@ interface PaintUpsertFields {
   readonly anchor?: PaintAnchor;
   readonly style?: OverlayStyle;
   readonly semantics?: SpatialPaintSemantics;
+  /** Shared-memory BGRA pixels for image_patch/semantic portal surfaces. */
+  readonly image?: PaintImageSource;
 }
 
 export type PaintUpsertOp = {
@@ -218,6 +233,7 @@ export type PaintOp =
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
+      readonly image?: PaintImageSource;
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -232,6 +248,7 @@ export type PaintOp =
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
+      readonly image?: PaintImageSource;
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {

@@ -225,6 +225,15 @@ pub enum OverlayPatchKind {
     Glint,
 }
 
+/// Decoded BGRA pixels backing an `image_patch` overlay. Bytes are transported out-of-band
+/// through shared memory; this payload is intentionally never serialized into NDJSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePayload {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayPatch {
@@ -242,6 +251,8 @@ pub struct OverlayPatch {
     pub anchor: Option<PaintAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<OverlayStyle>,
+    #[serde(skip)]
+    pub image_pixels: Option<ImagePayload>,
     /// True only while a streaming paint operation is mutable; physical input removes these
     /// patches synchronously in the daemon before the runtime's next poll.
     #[serde(default, skip_serializing)]

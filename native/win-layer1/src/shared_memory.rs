@@ -94,6 +94,18 @@ mod platform {
             }
         }
 
+        pub fn read(&self) -> Vec<u8> {
+            let mut bytes = vec![0u8; self.size];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.view.Value.cast::<u8>(),
+                    bytes.as_mut_ptr(),
+                    self.size,
+                );
+            }
+            bytes
+        }
+
         pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
             if bytes.len() > self.size {
                 return Err(format!(
@@ -221,6 +233,25 @@ impl SharedMemoryBroker {
         {
             let _ = (descriptor, payload);
             Err("Windows CreateFileMapping shared memory is only available on Windows".into())
+        }
+    }
+
+    /// Copies a retained mapping back into the daemon. This is used only when a portal
+    /// patch needs durable pixels after the short control-plane publication TTL; clients
+    /// still consume the normal zero-copy mapping path directly.
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(windows)]
+        {
+            let entries = self
+                .entries
+                .lock()
+                .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
+            Ok(entries.get(name).map(|entry| entry._memory.read()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Ok(None)
         }
     }
 

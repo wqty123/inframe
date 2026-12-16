@@ -1,5 +1,5 @@
 use crate::protocol::{
-    OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor, PaintOperation, Rect,
+    ImagePayload, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor, PaintOperation, Rect,
 };
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
@@ -33,6 +33,7 @@ pub fn patch_from_upsert(
         created_at: created_at.unwrap_or_else(now_ms),
         anchor,
         style,
+        image_pixels: None,
         ephemeral: false,
     }
 }
@@ -45,6 +46,14 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation) {
+    apply_patch_operation_with_image(patches, op, None);
+}
+
+pub fn apply_patch_operation_with_image(
+    patches: &mut Vec<OverlayPatch>,
+    op: PaintOperation,
+    image_payload: Option<ImagePayload>,
+) {
     match op {
         PaintOperation::Upsert {
             id,
@@ -58,9 +67,11 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
             style,
         } => {
             patches.retain(|patch| patch.id != id);
-            patches.push(patch_from_upsert(
+            let mut patch = patch_from_upsert(
                 id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style,
-            ));
+            );
+            patch.image_pixels = image_payload;
+            patches.push(patch);
             patches.sort_by_key(|patch| patch.z_index);
         }
         PaintOperation::Begin {
@@ -77,6 +88,7 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
             let mut patch = patch_from_upsert(
                 stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style,
             );
+            patch.image_pixels = image_payload;
             patch.ephemeral = true;
             patches.push(patch);
             patches.sort_by_key(|patch| patch.z_index);
@@ -112,6 +124,9 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
                 }
                 if style.is_some() {
                     patch.style = style;
+                }
+                if image_payload.is_some() {
+                    patch.image_pixels = image_payload;
                 }
             }
             patches.sort_by_key(|patch| patch.z_index);
@@ -152,6 +167,9 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
                 }
                 if style.is_some() {
                     patch.style = style;
+                }
+                if image_payload.is_some() {
+                    patch.image_pixels = image_payload;
                 }
                 patch.ephemeral = false;
             }
@@ -380,6 +398,51 @@ mod tests {
     }
 
     #[test]
+    fn image_patch_pixels_are_applied_and_preserved_across_stream_updates() {
+        let mut patches = Vec::new();
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 2,
+            height: 2,
+        };
+        let image = ImagePayload {
+            width: 1,
+            height: 1,
+            bgra: vec![4, 3, 2, 255],
+        };
+        apply_patch_operation_with_image(
+            &mut patches,
+            PaintOperation::Begin {
+                stream_id: "img".into(),
+                rect,
+                kind: OverlayPatchKind::ImagePatch,
+                content: String::new(),
+                z_index: None,
+                ttl_ms: None,
+                anchor: None,
+                style: None,
+            },
+            Some(image.clone()),
+        );
+        assert_eq!(patches[0].image_pixels, Some(image.clone()));
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Delta {
+                stream_id: "img".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("x".into()),
+                z_index: None,
+                anchor: None,
+                style: None,
+            },
+        );
+        assert_eq!(patches[0].image_pixels, Some(image));
+    }
+
+    #[test]
     fn scroll_delta_uses_view_size_to_estimate_content_travel() {
         // 50% view means content is 2x viewport, so the full scrollable range is viewport px.
         assert_eq!(scroll_delta_px(0.25, 0.75, 50.0, 600), 300.0);
@@ -421,8 +484,9 @@ mod platform {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CombineRgn, CreatePen, CreateRectRgn, CreateSolidBrush,
         DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, RoundRect,
-        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TextOutW, UpdateWindow, BLACK_BRUSH,
-        HBRUSH, HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, TRANSPARENT,
+        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TextOutW, UpdateWindow,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HRGN,
+        PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -452,7 +516,11 @@ mod platform {
     }
 
     pub enum OverlayCommand {
-        Apply(PaintOperation, Option<mpsc::Sender<()>>),
+        Apply(
+            PaintOperation,
+            Option<ImagePayload>,
+            Option<mpsc::Sender<()>>,
+        ),
         CancelEphemeral,
         Shutdown,
     }
@@ -508,8 +576,17 @@ mod platform {
         }
 
         pub fn apply(&self, op: PaintOperation) -> Result<(), String> {
+            self.apply_with_image(op, None)
+        }
+
+        pub fn apply_with_image(
+            &self,
+            op: PaintOperation,
+            image_payload: Option<ImagePayload>,
+        ) -> Result<(), String> {
             let (ack_tx, ack_rx) = mpsc::channel();
-            self.sender.send(OverlayCommand::Apply(op, Some(ack_tx)))?;
+            self.sender
+                .send(OverlayCommand::Apply(op, image_payload, Some(ack_tx)))?;
             ack_rx
                 .recv_timeout(Duration::from_millis(200))
                 .map_err(|_| "overlay thread did not apply paint within 200ms".to_string())
@@ -626,13 +703,13 @@ mod platform {
             let mut paint_acks = Vec::new();
             while let Ok(command) = rx.try_recv() {
                 match command {
-                    OverlayCommand::Apply(op, ack) => {
+                    OverlayCommand::Apply(op, image_payload, ack) => {
                         if let Some(state) = unsafe { state_ptr.as_ref() } {
                             let mut patches = state
                                 .patches
                                 .lock()
                                 .map_err(|_| "overlay patch mutex poisoned".to_string())?;
-                            apply_patch_operation(&mut patches, op);
+                            apply_patch_operation_with_image(&mut patches, op, image_payload);
                             prune_expired(&mut patches, now_ms());
                         }
                         if let Some(ack) = ack {
@@ -1096,6 +1173,51 @@ mod platform {
         }
     }
 
+    fn draw_image_payload(
+        hdc: windows::Win32::Graphics::Gdi::HDC,
+        rect: &RECT,
+        pixels: &ImagePayload,
+    ) -> bool {
+        if pixels.width == 0
+            || pixels.height == 0
+            || pixels.bgra.len() != pixels.width as usize * pixels.height as usize * 4
+        {
+            return false;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: pixels.width as i32,
+                // Negative height marks the capture bytes as top-down rather than bottom-up.
+                biHeight: -(pixels.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: pixels.bgra.len() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let written = unsafe {
+            StretchDIBits(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                0,
+                0,
+                pixels.width as i32,
+                pixels.height as i32,
+                Some(pixels.bgra.as_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            )
+        };
+        written != 0
+    }
+
     fn draw_patch(
         hdc: windows::Win32::Graphics::Gdi::HDC,
         patch: &OverlayPatch,
@@ -1109,6 +1231,13 @@ mod platform {
             right: patch_rect.x - origin_x + patch_rect.width,
             bottom: patch_rect.y - origin_y + patch_rect.height,
         };
+        if patch.kind == OverlayPatchKind::ImagePatch {
+            if let Some(pixels) = &patch.image_pixels {
+                if draw_image_payload(hdc, &rect, pixels) {
+                    return;
+                }
+            }
+        }
         unsafe {
             let rgb = |value: [u8; 3]| {
                 COLORREF(
@@ -1203,6 +1332,14 @@ impl OverlayHandle {
     }
 
     pub fn apply(&self, _op: PaintOperation) -> Result<(), String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn apply_with_image(
+        &self,
+        _op: PaintOperation,
+        _image_payload: Option<ImagePayload>,
+    ) -> Result<(), String> {
         Err("win-layer1 overlay is only available on Windows".into())
     }
 

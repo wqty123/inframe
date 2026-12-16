@@ -23,7 +23,10 @@ import type {
   ObserveRequest,
   ObserveResult,
   PaintOp,
+  PaintImageSource,
   PermissionMode,
+  Rect,
+
   RecallEntry,
   RecallQuery,
   ReversibleAction,
@@ -711,6 +714,18 @@ const paintAnchorSchema = z.object({
   documentHash: z.string().min(1).optional(),
 }).strict();
 
+const paintImageSourceSchema = z.object({
+  name: z.string().min(1),
+  sizeBytes: z.number().positive(),
+  headerBytes: z.number().positive(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  originX: z.number(),
+  originY: z.number(),
+  format: z.literal('bgra8'),
+  frameSeq: z.number().nonnegative(),
+}).strict();
+
 const paintSemanticsSchema = z.object({
   role: z.enum(['annotation', 'portal', 'live_surface', 'hint']),
   sourceHostKey: z.string().min(1).optional(),
@@ -734,6 +749,7 @@ const upsertPaintOpSchema = z.object({
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
+  image: paintImageSourceSchema.optional(),
 }).strict();
 
 const streamPaintMutationShape = {
@@ -745,6 +761,7 @@ const streamPaintMutationShape = {
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
+  image: paintImageSourceSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -760,6 +777,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     anchor: paintAnchorSchema.optional(),
     style: overlayStyleSchema.optional(),
     semantics: paintSemanticsSchema.optional(),
+    image: paintImageSourceSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),
@@ -857,6 +875,8 @@ export interface InframeMcpServerOptions {
   readonly actionDriver?: RuntimeActionDriver;
   /** Optional native side-effect sink for paint operations; the in-memory overlay remains the returned active set. */
   readonly paintSink?: (op: PaintOp) => Promise<PaintOp | void> | PaintOp | void;
+  /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
+  readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
   readonly maxToolInputElements?: number;
 }
 
@@ -949,6 +969,14 @@ export function registerInframeMcpTools(
         } else if (op.kind === 'spatial.portal' || op.kind === 'spatial.live_surface') {
           const id = typeof payload.id === 'string' && payload.id ? payload.id : `${op.kind}:${action.id}`;
           const role = op.kind === 'spatial.portal' ? 'portal' : 'live_surface';
+          let image: PaintImageSource | undefined;
+          const sourceObjectId = typeof payload.sourceObjectId === 'string' ? payload.sourceObjectId : undefined;
+          const sourceRectValue = payload.sourceRect
+            ?? (sourceObjectId ? runtime.spatialObjects.get(sourceObjectId)?.box : undefined);
+          const parsedSourceRect = sourceRectValue ? rectSchema.safeParse(sourceRectValue) : undefined;
+          if (role === 'portal' && options.captureRoi && parsedSourceRect?.success) {
+            image = await options.captureRoi(parsedSourceRect.data);
+          }
           const parsed = paintOpSchema.parse({
             op: 'upsert',
             id,
@@ -967,6 +995,7 @@ export function registerInframeMcpTools(
               interaction: payload.interaction ?? (role === 'live_surface' ? 'inspect' : undefined),
               parameters: payload.parameters,
             },
+            ...(image ? { image } : {}),
           });
           const sunk = options.paintSink ? await options.paintSink(parsed as PaintOp) : undefined;
           runtime.paint((sunk ?? parsed) as PaintOp, nowTs);

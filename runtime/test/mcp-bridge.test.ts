@@ -78,7 +78,11 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
   it('exposes all four dotted primitive tools over strict IPv4 Streamable HTTP', async () => {
     const rt = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: async () => true });
     const driver = new RecordingDriver();
-    const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+    const image = {
+      name: 'Local\\inframe-test-image', sizeBytes: 68, headerBytes: 64,
+      width: 1, height: 1, originX: 100, originY: 100, format: 'bgra8' as const, frameSeq: 1,
+    };
+    const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver, captureRoi: () => image });
     try {
       assert.equal(rt.getState(), 'ACTIVE');
       const list = await postMcp(handle.url, mcpRequest(1, 'tools/list'));
@@ -130,12 +134,14 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
               hostKey: 'pdf:sha256:test',
               sourceHostKey: 'pdf:sha256:reference',
               sourceObjectId: 'formula-1',
+              sourceRect: { x: 100, y: 100, width: 180, height: 80 },
             },
           },
         },
       }));
       assert.equal(portal.json.result.structuredContent.ok, true);
-      assert.equal(rt.overlay.listActive(Date.now()).some((entry) => entry.op === 'upsert' && entry.id === 'portal-formula'), true);
+      const portalPaint = rt.overlay.listActive(Date.now()).find((entry) => entry.op === 'upsert' && entry.id === 'portal-formula');
+      assert.equal(portalPaint?.op === 'upsert' && portalPaint.image?.name, image.name);
       const portalStatus = rt.spatialLayerFS.status('pdf:sha256:test');
       assert.equal(portalStatus?.entries.some((entry) => entry.entryId === 'portal-formula'), true);
 
