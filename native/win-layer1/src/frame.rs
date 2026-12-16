@@ -85,6 +85,76 @@ impl SharedFrame {
         &self.meta
     }
 
+    /// Duplicates the section handle into the process `pid` so that peer can
+    /// `MapViewOfFile` the same pixels without any IPC/blob copy. The returned
+    /// handle value is only meaningful inside the target process; the peer
+    /// closes it with `CloseHandle` (or `SharedFrame::attach` drop).
+    pub fn duplicate_handle_to(&self, pid: u32) -> Result<i64, String> {
+        if pid == 0 {
+            return Err("target pid must be non-zero".into());
+        }
+        unsafe {
+            use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+            use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+            let process = OpenProcess(PROCESS_DUP_HANDLE, false, pid)
+                .map_err(|e| format!("OpenProcess(pid={pid}): {e}"))?;
+            let mut out = HANDLE::default();
+            let result = DuplicateHandle(
+                GetCurrentProcess(),
+                self.mapping,
+                process,
+                &mut out,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            );
+            let _ = CloseHandle(process);
+            result.map_err(|e| format!("DuplicateHandle(pid={pid}): {e}"))?;
+            if out.0.is_null() {
+                return Err(format!("DuplicateHandle(pid={pid}) returned a null handle"));
+            }
+            Ok(out.0 as i64)
+        }
+    }
+
+    /// Maps a section handle that was already duplicated into *this* process.
+    /// Dropping the returned view closes the duplicated handle as well.
+    pub fn attach(
+        handle: i64,
+        size: usize,
+        width: u32,
+        height: u32,
+        stride: u32,
+        frame_id: String,
+    ) -> Result<Self, String> {
+        if size == 0 || handle == 0 {
+            return Err("attach requires a non-zero handle and size".into());
+        }
+        unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_ALL_ACCESS};
+            let mapping = HANDLE(handle as *mut std::ffi::c_void);
+            let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            if view.Value.is_null() {
+                return Err("MapViewOfFile on duplicated handle returned a null view".into());
+            }
+            Ok(Self {
+                meta: SharedFrameHandle {
+                    frame_id,
+                    handle,
+                    offset: 0,
+                    size,
+                    width,
+                    height,
+                    stride,
+                    encoding: "bgra8",
+                },
+                mapping,
+                view,
+            })
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.view.Value as *const u8, self.meta.size) }
     }
@@ -119,6 +189,21 @@ impl SharedFrame {
 
     pub fn meta(&self) -> &SharedFrameHandle {
         &self.meta
+    }
+
+    pub fn duplicate_handle_to(&self, _pid: u32) -> Result<i64, String> {
+        Err("shared frame handle duplication requires Windows".into())
+    }
+
+    pub fn attach(
+        _handle: i64,
+        _size: usize,
+        _width: u32,
+        _height: u32,
+        _stride: u32,
+        _frame_id: String,
+    ) -> Result<Self, String> {
+        Err("shared frame handle attachment requires Windows".into())
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -160,6 +245,17 @@ impl FrameRegistry {
         self.frames.remove(frame_id).is_some()
     }
 
+    /// Duplicates a live frame's section handle into `pid` for a peer mapper.
+    pub fn duplicate(&self, frame_id: &str, pid: u32) -> Result<SharedFrameHandle, String> {
+        let frame = self
+            .frames
+            .get(frame_id)
+            .ok_or_else(|| format!("unknown frame: {frame_id}"))?;
+        let mut meta = frame.meta().clone();
+        meta.handle = frame.duplicate_handle_to(pid)?;
+        Ok(meta)
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -199,12 +295,93 @@ mod tests {
         let mut registry = FrameRegistry::default();
         assert!(registry.create(0, 10, None).is_err());
         assert!(registry.create(10, 10, Some(0)).is_err());
+        assert!(registry.duplicate("missing", 1234).is_err());
         if cfg!(windows) {
             let meta = registry.create(4, 4, None).expect("create");
             assert_eq!(registry.len(), 1);
             assert!(registry.get(&meta.frame_id).is_some());
+            assert!(registry.duplicate(&meta.frame_id, 0).is_err());
+            assert!(registry.duplicate(&meta.frame_id, u32::MAX).is_err());
             assert!(registry.close(&meta.frame_id));
             assert!(registry.is_empty());
         }
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn frame_dup_child_helper() {
+        if std::env::var("INFRAME_FRAME_DUP_CHILD").is_err() {
+            return;
+        }
+        use std::io::{BufRead, Write};
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).expect("child read handle line");
+        let parts: Vec<&str> = line.trim().split(':').collect();
+        assert_eq!(parts.len(), 4, "bad handle line: {line:?}");
+        let handle: i64 = parts[0].parse().expect("handle");
+        let size: usize = parts[1].parse().expect("size");
+        let width: u32 = parts[2].parse().expect("width");
+        let height: u32 = parts[3].parse().expect("height");
+        let mut view = SharedFrame::attach(handle, size, width, height, width * 4, "child".into())
+            .expect("attach duplicated handle");
+        view.as_mut_slice()[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        println!("INFRAME_FRAME_DUP_CHILD_ATTACHED");
+        std::io::stdout().flush().expect("flush child stdout");
+        let mut done = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut done);
+        drop(view);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn frame_handle_duplication_is_mappable_in_another_process() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut frame = SharedFrame::create(2, 2, 8, "frame-dup".into()).expect("create");
+        assert_eq!(&frame.as_slice()[0..4], &[0, 0, 0, 0]);
+
+        let mut child = Command::new(std::env::current_exe().expect("current exe"))
+            .args([
+                "--exact",
+                "frame::tests::frame_dup_child_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("INFRAME_FRAME_DUP_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn child test process");
+
+        let handle = frame
+            .duplicate_handle_to(child.id())
+            .expect("DuplicateHandle into child process");
+        assert_ne!(handle, frame.meta().handle, "duplicated handle must be a new handle value");
+        {
+            let stdin = child.stdin.as_mut().expect("child stdin");
+            writeln!(stdin, "{handle}:{}:{}:{}", frame.meta().size, frame.meta().width, frame.meta().height)
+                .expect("write handle to child");
+            stdin.flush().expect("flush handle line");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while frame.as_slice()[0..4] != [0x11, 0x22, 0x33, 0x44] {
+            assert!(Instant::now() < deadline, "child never wrote through the duplicated mapping");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Parent write is visible through the same section in the child.
+        frame.as_mut_slice()[4..8].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+        {
+            let stdin = child.stdin.as_mut().expect("child stdin");
+            writeln!(stdin, "done").expect("release child");
+            stdin.flush().expect("flush release");
+        }
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "child test failed: {status:?}");
     }
 }

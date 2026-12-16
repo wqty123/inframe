@@ -610,7 +610,7 @@ describe('NativeLayer1Client process lifecycle', () => {
     const seen: FakeRequest[] = [];
     h.setHandler((req, child) => {
       seen.push(req);
-      if (req.method === 'frame/create') {
+      if (req.method === 'frame/create' || req.method === 'frame/duplicate') {
         child.respond({
           id: req.id,
           ok: true,
@@ -624,6 +624,9 @@ describe('NativeLayer1Client process lifecycle', () => {
     assert.equal(frame.frameId, 'frame-1');
     assert.equal(frame.handle, 123);
     assert.ok(!JSON.stringify(frame).includes('base64'));
+    const dup = await h.client.frameDuplicate('frame-1', 5678);
+    assert.equal(dup.handle, 123);
+    assert.equal(dup.frameId, 'frame-1');
     await h.client.frameClose('frame-1');
     await h.client.frameCount();
     await h.client.paintL0Glow({ x: 1, y: 2, width: 3, height: 4 }, 99);
@@ -633,6 +636,7 @@ describe('NativeLayer1Client process lifecycle', () => {
     assert.deepEqual(input.nacks, []);
     assert.deepEqual(seen.map((r) => r.method), [
       'frame/create',
+      'frame/duplicate',
       'frame/close',
       'frame/count',
       'paint/l0-glow',
@@ -640,8 +644,9 @@ describe('NativeLayer1Client process lifecycle', () => {
       'paint/stream',
       'input/poll',
     ]);
-    assert.deepEqual(seen[3]!.params, { rect: { x: 1, y: 2, width: 3, height: 4 }, tsMs: 99 });
-    assert.deepEqual(seen[5]!.params, {
+    assert.deepEqual(seen[1]!.params, { frameId: 'frame-1', pid: 5678 });
+    assert.deepEqual(seen[4]!.params, { rect: { x: 1, y: 2, width: 3, height: 4 }, tsMs: 99 });
+    assert.deepEqual(seen[6]!.params, {
       streamId: 's1',
       phase: 'delta',
       op: { op: 'upsert', id: 'g', rect: { x: 0, y: 0, width: 8, height: 8 }, kind: 'outline', content: 'glow' },

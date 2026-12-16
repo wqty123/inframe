@@ -908,6 +908,15 @@ export class NativeLayer1Client {
     });
   }
 
+  /**
+   * Duplicates a live frame's section handle into another process (`pid`)
+   * via `DuplicateHandle`; that peer can `MapViewOfFile` the same pixels
+   * without any Base64 or chunk copy. Fail-closed on unknown frame / bad pid.
+   */
+  frameDuplicate(frameId: string, pid: number): Promise<NativeSharedFrameHandle> {
+    return this.request('frame/duplicate', { frameId, pid });
+  }
+
   frameClose(frameId: string): Promise<{ readonly closed: boolean }> {
     return this.request('frame/close', { frameId });
   }

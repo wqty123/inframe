@@ -39,6 +39,7 @@
 //! | `anchor/watch` | `{ enable?: boolean }` | `{ watching: boolean }` — `SetWinEventHook` foreground/minimize/location watcher |
 //! | `anchor/poll` | `{}` | `{ events: [{ kind, hwnd }] }` — drains WinEvent callbacks |
 //! | `frame/create` | `{ width, height, stride? }` | `{ frameId, handle, offset, size, width, height, stride, encoding }` — shared memory only, no Base64 |
+//! | `frame/duplicate` | `{ frameId, pid }` | same handle shape, `handle` duplicated into process `pid` via `DuplicateHandle` |
 //! | `frame/close` | `{ frameId }` | `{ closed: boolean }` |
 //! | `frame/count` | `{}` | `{ count }` |
 //! | `paint/l0-glow` | `{ rect, tsMs? }` | `{ applied, activeCount, elapsedMs, budgetMs, withinBudget }` — L0 reflection paint |
@@ -829,6 +830,23 @@ impl Daemon {
                 let p: P = Self::parse(params)?;
                 Ok(json!({ "closed": self.frames.close(&p.frame_id) }))
             }
+            "frame/duplicate" => {
+                if !self.enabled.capture {
+                    return Err(IpcError::new("CAPTURE_DISABLED", "capture capability is not enabled"));
+                }
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(rename = "frameId")]
+                    frame_id: String,
+                    pid: u32,
+                }
+                let p: P = Self::parse(params)?;
+                let meta = self
+                    .frames
+                    .duplicate(&p.frame_id, p.pid)
+                    .map_err(|e| IpcError::new("FRAME_UNAVAILABLE", e))?;
+                Ok(serde_json::to_value(meta).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
             "frame/count" => Ok(json!({ "count": self.frames.len() })),
             "paint/l0-glow" => {
                 #[derive(Deserialize)]
@@ -1094,6 +1112,42 @@ mod tests {
         let (l, _) = d.handle_line(r#"{"id":3,"method":"frame/count","params":{}}"#);
         let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
         assert_eq!(v["result"]["count"], 1, "{v}");
+
+        let dup_req = format!(
+            r#"{{"id":30,"method":"frame/duplicate","params":{{"frameId":"frame-1","pid":{}}}}}"#,
+            std::process::id()
+        );
+        let (l, _) = d.handle_line(&dup_req);
+        let dup_line = l.unwrap();
+        let v: Value = serde_json::from_str(&dup_line).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(!dup_line.to_lowercase().contains("base64"));
+        #[cfg(windows)]
+        {
+            // Attaching in-process proves the duplicated handle is mappable; dropping closes it.
+            let mapped = crate::frame::SharedFrame::attach(
+                v["result"]["handle"].as_i64().expect("duplicated handle"),
+                v["result"]["size"].as_u64().expect("size") as usize,
+                v["result"]["width"].as_u64().expect("width") as u32,
+                v["result"]["height"].as_u64().expect("height") as u32,
+                v["result"]["stride"].as_u64().expect("stride") as u32,
+                "dup".into(),
+            )
+            .expect("attach duplicated handle");
+            assert_eq!(mapped.as_slice().len(), 64);
+            drop(mapped);
+        }
+        let (l, _) = d.handle_line(
+            r#"{"id":31,"method":"frame/duplicate","params":{"frameId":"missing","pid":1234}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "FRAME_UNAVAILABLE", "{v}");
+        let (l, _) = d.handle_line(
+            r#"{"id":32,"method":"frame/duplicate","params":{"frameId":"frame-1","pid":0}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "FRAME_UNAVAILABLE", "{v}");
+
         let (l, _) = d.handle_line(r#"{"id":4,"method":"frame/close","params":{"frameId":"frame-1"}}"#);
         let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
         assert_eq!(v["result"]["closed"], true, "{v}");
