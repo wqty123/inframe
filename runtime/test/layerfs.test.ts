@@ -95,6 +95,47 @@ test('Spatial Commit round-trips through SQLite and restores semantic coordinate
   }
 });
 
+test('SQLite commit survives store close/reopen and restores weeks-old branch under 100ms', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inframe-layerfs-reopen-'));
+  const dbPath = join(dir, 'spatial.db');
+  const root = base();
+  try {
+    const ws = new SpatialWorkspace(root);
+    ws.mutate({ kind: 'upsert', object: { ...object('obj-1', '图一'), box: { x: 120, y: 64, width: 100, height: 60 } } });
+    ws.mutate({ kind: 'upsert', object: { ...object('obj-2', '图二'), box: { x: 260, y: 64, width: 100, height: 60 } } });
+    ws.branch('reading', 'main');
+    ws.mutate({ kind: 'recolor', id: 'obj-1', fill: '#ffffff' });
+    const commit = ws.commit('weeks-old reading branch', 1_700_000_000_000);
+
+    const writer = await openSqliteSpatialStore(dbPath);
+    writer.putCommit(commit);
+    writer.close();
+
+    // Simulate closing and reopening the host application against the same PDF.
+    const reader = await openSqliteSpatialStore(dbPath);
+    try {
+      const loaded = reader.getCommit(commit.id);
+      assert.ok(loaded, 'commit must be persisted across SQLite reopen');
+      assert.equal(loaded.baseId, root.baseId);
+      const reopenedBase = immutableBase({ ...root.identity });
+      assert.equal(reopenedBase.baseId, root.baseId, 'same PDF + semantic anchors map to the same immutable base');
+      const reopened = new SpatialWorkspace(reopenedBase);
+      const started = performance.now();
+      reopened.restore(loaded);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 100, `reopen restore took ${elapsed.toFixed(1)}ms`);
+      assert.deepEqual(reopened.snapshot(), commit.objects);
+      const chart = reopened.snapshot().find((o) => o.id === 'obj-1')!;
+      assert.equal(chart.box.x, 120);
+      assert.equal(chart.style.fill, '#ffffff');
+    } finally {
+      reader.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('InMemorySpatialStore mirrors the durable store contract', () => {
   const root = base();
   const ws = new SpatialWorkspace(root);
