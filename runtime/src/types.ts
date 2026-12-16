@@ -97,6 +97,7 @@ export interface VoiceEvent {
   readonly isFinal: boolean;
   readonly emittedTsMs?: TimestampMs;
   readonly endToEmitMs?: number;
+  readonly vadEndToEmitMs?: number;
 }
 
 export interface InputNackEvent {

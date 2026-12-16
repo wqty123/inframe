@@ -710,6 +710,7 @@ const observeOutputSchema = z.object({
     isFinal: z.boolean(),
     emittedTsMs: z.number().optional(),
     endToEmitMs: z.number().optional(),
+    vadEndToEmitMs: z.number().optional(),
   }).strict()).optional(),
   latestUtterance: z.object({
     text: z.string(),
@@ -719,6 +720,7 @@ const observeOutputSchema = z.object({
     isFinal: z.boolean(),
     emittedTsMs: z.number().optional(),
     endToEmitMs: z.number().optional(),
+    vadEndToEmitMs: z.number().optional(),
   }).strict().optional(),
   spatialObjects: z.array(z.unknown()).optional(),
   visualSamples: z.array(z.unknown()).optional(),

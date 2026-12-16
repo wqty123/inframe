@@ -1032,6 +1032,9 @@ pub struct AsrWordEvent {
     pub emitted_ts_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_to_emit_ms: Option<i64>,
+    /// Local decode/finalization overhead measured from the VAD utterance boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_end_to_emit_ms: Option<i64>,
 }
 
 fn default_asr_event_kind() -> String {
@@ -1041,9 +1044,26 @@ fn default_asr_event_kind() -> String {
 pub fn is_deictic_word(text: &str) -> bool {
     matches!(
         text.trim().to_ascii_lowercase().replace(' ', "").as_str(),
-        "this" | "that" | "here" | "there" | "it" | "thisone" | "thatone" | "middleone"
-            | "这个" | "那个" | "这里" | "那里" | "这" | "那" | "中间那个" | "中间这个"
-            | "左边那个" | "右边那个" | "上面那个" | "下面那个"
+        "this"
+            | "that"
+            | "here"
+            | "there"
+            | "it"
+            | "thisone"
+            | "thatone"
+            | "middleone"
+            | "这个"
+            | "那个"
+            | "这里"
+            | "那里"
+            | "这"
+            | "那"
+            | "中间那个"
+            | "中间这个"
+            | "左边那个"
+            | "右边那个"
+            | "上面那个"
+            | "下面那个"
     )
 }
 
@@ -1107,6 +1127,7 @@ pub fn extract_deictic_events(
                 is_final,
                 emitted_ts_ms: None,
                 end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
             });
             occupied_until = end + 1;
         }
@@ -1826,6 +1847,7 @@ impl SherpaStreamingAsr {
                 is_final: true,
                 emitted_ts_ms: None,
                 end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
             });
         }
         Ok(events
@@ -2838,6 +2860,7 @@ mod tests {
                 is_final: true,
                 emitted_ts_ms: None,
                 end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
             })
             .unwrap();
         assert_eq!(
@@ -2857,6 +2880,7 @@ mod tests {
                 is_final: true,
                 emitted_ts_ms: None,
                 end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
             })
             .is_none());
     }

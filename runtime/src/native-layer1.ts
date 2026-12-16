@@ -76,6 +76,7 @@ export interface NativeAsrWordEvent {
   readonly emittedTsMs?: number;
   /** Signed local decode overhead; negative means streaming emission led nominal word end. */
   readonly endToEmitMs?: number;
+  readonly vadEndToEmitMs?: number;
 }
 
 export interface NativeAiStatus {
@@ -958,6 +959,7 @@ export class Layer1RuntimeConnector {
       isFinal: event.isFinal,
       ...(event.emittedTsMs !== undefined ? { emittedTsMs: event.emittedTsMs } : {}),
       ...(event.endToEmitMs !== undefined ? { endToEmitMs: event.endToEmitMs } : {}),
+      ...(event.vadEndToEmitMs !== undefined ? { vadEndToEmitMs: event.vadEndToEmitMs } : {}),
     })));
     for (const event of native.asrWordEvents) {
       if ((event.kind ?? 'deictic') === 'deictic') {

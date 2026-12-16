@@ -1119,6 +1119,29 @@ fn asr_worker_loop(
 }
 
 #[cfg(windows)]
+fn shift_and_push_asr_events(
+    shared: &Arc<Mutex<AiSharedState>>,
+    stream_base_ts: u64,
+    events: Vec<AsrWordEvent>,
+    vad_boundary_ts: Option<u64>,
+) {
+    let shifted = events
+        .into_iter()
+        .map(|mut event| {
+            event.start_ms += stream_base_ts;
+            event.end_ms += stream_base_ts;
+            let emitted = now_ms();
+            event.end_to_emit_ms = Some(emitted as i64 - event.end_ms as i64);
+            event.vad_end_to_emit_ms =
+                vad_boundary_ts.map(|boundary| emitted as i64 - boundary as i64);
+            event.emitted_ts_ms = Some(emitted);
+            event
+        })
+        .collect();
+    push_asr_events(shared, shifted);
+}
+
+#[cfg(windows)]
 fn feed_asr_samples(
     asr: &mut SherpaStreamingAsr,
     shared: &Arc<Mutex<AiSharedState>>,
@@ -1126,18 +1149,7 @@ fn feed_asr_samples(
     samples: &[f32],
 ) -> AiResult<bool> {
     let events = asr.push_audio(samples)?;
-    let shifted = events
-        .into_iter()
-        .map(|mut event| {
-            event.start_ms += *stream_base_ts;
-            event.end_ms += *stream_base_ts;
-            let emitted = now_ms();
-            event.end_to_emit_ms = Some(emitted as i64 - event.end_ms as i64);
-            event.emitted_ts_ms = Some(emitted);
-            event
-        })
-        .collect();
-    push_asr_events(shared, shifted);
+    shift_and_push_asr_events(shared, *stream_base_ts, events, None);
     let endpoint = asr.is_endpoint();
     if endpoint {
         asr.reset();
@@ -1252,7 +1264,7 @@ fn run_asr_pipeline(
 
     let mut stream_base_ts = now_ms();
     let pre_roll_capacity = (target_rate as usize / 2).max(1);
-    let trailing_limit = (target_rate as usize * 3) / 2;
+    let trailing_limit = target_rate as usize / 10;
     let mut pre_roll = VecDeque::with_capacity(pre_roll_capacity);
     let mut vad_speech_active = false;
     let mut trailing_silence_samples = 0_usize;
@@ -1287,7 +1299,8 @@ fn run_asr_pipeline(
                 }
                 // Drain completed VAD segments to bound sherpa's internal queue. The live
                 // detected flag plus our pre-roll is what feeds low-latency streaming ASR.
-                let _ = vad.push_audio(&samples);
+                let completed_segments = vad.push_audio(&samples);
+                let vad_utterance_complete = !completed_segments.is_empty();
                 if vad.detected() {
                     trailing_silence_samples = 0;
                     if !vad_speech_active {
@@ -1305,12 +1318,36 @@ fn run_asr_pipeline(
                         trailing_silence_samples = 0;
                     }
                 } else if vad_speech_active {
-                    if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                    let sherpa_endpoint =
+                        feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)?;
+                    if sherpa_endpoint {
                         vad_speech_active = false;
                         trailing_silence_samples = 0;
+                    } else if vad_utterance_complete {
+                        // Silero has already applied its min-silence hangover before emitting a
+                        // completed segment. Finalize immediately at that VAD boundary rather than
+                        // adding another fixed trailing-silence delay to the model-trigger path.
+                        let vad_boundary_ts = now_ms();
+                        let final_events = asr.finish_input()?;
+                        shift_and_push_asr_events(
+                            shared,
+                            *stream_base_ts,
+                            final_events,
+                            Some(vad_boundary_ts),
+                        );
+                        vad_speech_active = false;
+                        trailing_silence_samples = 0;
+                        asr.reset();
+                        stream_base_ts = now_ms();
+                        pre_roll.clear();
                     } else {
                         trailing_silence_samples += samples.len();
                         if trailing_silence_samples >= trailing_limit {
+                            // Safety net for VAD implementations that expose detected=false but no
+                            // completed segment object. This is intentionally short because the
+                            // configured VAD min-silence interval has already been consumed.
+                            let final_events = asr.finish_input()?;
+                            shift_and_push_asr_events(shared, *stream_base_ts, final_events);
                             vad_speech_active = false;
                             trailing_silence_samples = 0;
                             asr.reset();
