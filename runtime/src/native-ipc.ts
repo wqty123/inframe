@@ -349,6 +349,13 @@ export interface NativeHookStatus {
   readonly whitelist: readonly string[];
   readonly dllPath?: string;
   readonly lastError?: string;
+  /** Backend chosen from the target's loaded graphics modules before injection. */
+  readonly graphicsApi?: string | null;
+  /** Hooked Present passes observed inside the injected process (0 while detached). */
+  readonly renderFrames?: number;
+  /** Hooked passes that rendered a visible overlay state. */
+  readonly visibleFrames?: number;
+  readonly lastTextLen?: number;
 }
 
 export interface NativePrewarmRequest {

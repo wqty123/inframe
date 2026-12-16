@@ -14,7 +14,8 @@ use hudhook::imgui::{Condition, Ui};
 use hudhook::windows::core::PCWSTR;
 use hudhook::windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use hudhook::windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+    MEMORY_MAPPED_VIEW_ADDRESS,
 };
 use hudhook::windows::Win32::System::Threading::{
     OpenEventW, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
@@ -25,6 +26,12 @@ use hudhook::ImguiRenderLoop;
 pub const STATE_MAPPING_NAME: &str = "Local\\InframeOverlayState";
 /// `Local\InframeOverlayStop` — auto-reset event that requests DLL ejection.
 pub const STOP_EVENT_NAME: &str = "Local\\InframeOverlayStop";
+/// `Local\\InframeOverlayHeartbeat` — render-loop counters published by the DLL
+/// so the daemon can prove the hook actually runs inside the host process.
+pub const HEARTBEAT_MAPPING_NAME: &str = "Local\\InframeOverlayHeartbeat";
+/// `Local\\InframeOverlayConfig` — graphics API selected by the daemon before
+/// injection (hudhook 0.9.x can only detour one DXGI Present graph per process).
+pub const CONFIG_MAPPING_NAME: &str = "Local\\InframeOverlayConfig";
 
 /// Must stay byte-identical with `hook::OverlayState` in `native/win-layer1`.
 pub const STATE_MAGIC: u32 = 0x494E_4652; // "INFR"
@@ -32,6 +39,71 @@ pub const STATE_VERSION: u32 = 1;
 pub const TEXT_CAPACITY: usize = 240;
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
+
+pub const CONFIG_MAGIC: u32 = 0x494E_4643; // "INFC"
+pub const CONFIG_VERSION: u32 = 1;
+pub const API_NONE: u32 = 0;
+pub const API_DX11: u32 = 1;
+pub const API_DX12: u32 = 2;
+pub const API_OPENGL3: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OverlayConfig {
+    pub magic: u32,
+    pub version: u32,
+    pub api: u32,
+}
+
+impl OverlayConfig {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+/// Reads the daemon-selected backend from `Local\\InframeOverlayConfig`.
+fn selected_api() -> u32 {
+    unsafe {
+        let name = wide(CONFIG_MAPPING_NAME);
+        let Ok(mapping) = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) else {
+            return API_NONE;
+        };
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, OverlayConfig::SIZE);
+        if view.Value.is_null() {
+            let _ = CloseHandle(mapping);
+            return API_NONE;
+        }
+        let cfg = std::ptr::read_volatile(view.Value as *const OverlayConfig);
+        let _ = UnmapViewOfFile(view);
+        let _ = CloseHandle(mapping);
+        if cfg.magic == CONFIG_MAGIC && cfg.version == CONFIG_VERSION {
+            cfg.api
+        } else {
+            API_NONE
+        }
+    }
+}
+
+/// Heartbeat payload written by the injected DLL on every hooked render pass.
+/// Must stay byte-identical with `hook::OverlayHeartbeat` in `native/win-layer1`.
+pub const HEARTBEAT_MAGIC: u32 = 0x494E_4648; // "INFH"
+pub const HEARTBEAT_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OverlayHeartbeat {
+    pub magic: u32,
+    pub version: u32,
+    pub render_frames: u32,
+    pub visible_frames: u32,
+    pub text_len: u32,
+    pub box_x: i32,
+    pub box_y: i32,
+    pub box_w: i32,
+    pub box_h: i32,
+}
+
+impl OverlayHeartbeat {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+}
 
 /// Shared overlay payload. `repr(C)` so both processes agree on every offset.
 #[repr(C)]
@@ -99,10 +171,54 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Write-side mapping of `Local\\InframeOverlayHeartbeat`, opened lazily so the
+/// DLL can start rendering before the daemon creates the section.
+struct Heartbeat {
+    mapping: usize,
+    view: usize,
+}
+
+impl Heartbeat {
+    fn open() -> Option<Self> {
+        unsafe {
+            let name = wide(HEARTBEAT_MAPPING_NAME);
+            let mapping = OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(name.as_ptr())).ok()?;
+            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, OverlayHeartbeat::SIZE);
+            if view.Value.is_null() {
+                let _ = CloseHandle(mapping);
+                return None;
+            }
+            Some(Self { mapping: mapping.0 as usize, view: view.Value as usize })
+        }
+    }
+
+    fn update(&mut self, f: impl FnOnce(&mut OverlayHeartbeat)) {
+        unsafe {
+            let ptr = self.view as *mut OverlayHeartbeat;
+            let mut hb = std::ptr::read_volatile(ptr);
+            if hb.magic != HEARTBEAT_MAGIC || hb.version != HEARTBEAT_VERSION {
+                return;
+            }
+            f(&mut hb);
+            std::ptr::write_volatile(ptr, hb);
+        }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut _ });
+            let _ = CloseHandle(HANDLE(self.mapping as *mut _));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct OverlayHooks {
     reader: Option<Mapping>,
     stop_event: Option<usize>,
+    heartbeat: Option<Heartbeat>,
 }
 
 impl OverlayHooks {
@@ -135,11 +251,28 @@ impl OverlayHooks {
 
 impl ImguiRenderLoop for OverlayHooks {
     fn render(&mut self, ui: &mut Ui) {
+        if self.heartbeat.is_none() {
+            self.heartbeat = Heartbeat::open();
+        }
+        let state = self.state();
+        if let Some(hb) = self.heartbeat.as_mut() {
+            hb.update(|h| {
+                h.render_frames = h.render_frames.saturating_add(1);
+                if let Some(s) = state {
+                    h.visible_frames = h.visible_frames.saturating_add(1);
+                    h.text_len = s.text_len;
+                    h.box_x = s.box_x;
+                    h.box_y = s.box_y;
+                    h.box_w = s.box_w;
+                    h.box_h = s.box_h;
+                }
+            });
+        }
         if self.stop_requested() {
             hudhook::eject();
             return;
         }
-        let Some(state) = self.state() else { return };
+        let Some(state) = state else { return };
         let Some(text) = state.text() else { return };
 
         if state.box_h != 0 && state.box_w != 0 {
@@ -173,33 +306,47 @@ pub unsafe extern "system" fn DllMain(
     hmodule: hudhook::windows::Win32::Foundation::HINSTANCE,
     reason: u32,
     _: *mut std::ffi::c_void,
-) {
+) -> i32 {
     use hudhook::windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
+    // The loader treats a zero DllMain return as ERROR_DLL_INIT_FAILED even
+    // when the hook thread was spawned correctly, so return TRUE explicitly.
     if reason != DLL_PROCESS_ATTACH {
-        return;
+        return 1;
     }
     let hmodule_raw = hmodule.0 as usize;
     std::thread::spawn(move || {
         let hmodule = hudhook::windows::Win32::Foundation::HINSTANCE(hmodule_raw as *mut _);
+        // hudhook 0.9.x's DX11 and DX12 backends both detour the shared
+        // `IDXGISwapChain::Present` slot, so applying more than one backend in
+        // the same process trips MinHook's MH_ERROR_ALREADY_CREATED. The daemon
+        // inspects the target's loaded modules before injection and selects a
+        // single backend through `Local\\InframeOverlayConfig`.
+        let api = selected_api();
         let mut builder = hudhook::Hudhook::builder().with_hmodule(hmodule);
-        #[cfg(feature = "dx11")]
-        {
-            builder = builder.with::<hudhook::hooks::dx11::ImguiDx11Hooks>(OverlayHooks::default());
-        }
-        #[cfg(feature = "dx12")]
-        {
-            builder = builder.with::<hudhook::hooks::dx12::ImguiDx12Hooks>(OverlayHooks::default());
-        }
-        #[cfg(feature = "opengl3")]
-        {
-            builder = builder.with::<hudhook::hooks::opengl3::ImguiOpenGl3Hooks>(OverlayHooks::default());
+        match api {
+            #[cfg(feature = "dx12")]
+            API_DX12 => {
+                builder = builder.with::<hudhook::hooks::dx12::ImguiDx12Hooks>(OverlayHooks::default());
+            }
+            #[cfg(feature = "dx11")]
+            API_DX11 => {
+                builder = builder.with::<hudhook::hooks::dx11::ImguiDx11Hooks>(OverlayHooks::default());
+            }
+            #[cfg(feature = "opengl3")]
+            API_OPENGL3 => {
+                builder = builder.with::<hudhook::hooks::opengl3::ImguiOpenGl3Hooks>(OverlayHooks::default());
+            }
+            _ => {
+                // No compatible render loop is present in this process: leave it untouched.
+                return;
+            }
         }
         if let Err(err) = builder.build().apply() {
-            // No compatible render loop is present in this process: leave it untouched.
             let _ = err;
         }
     });
+    1
 }
 
 #[cfg(test)]
@@ -212,6 +359,13 @@ mod tests {
         assert_eq!(OverlayState::SIZE, 272);
         assert_eq!(std::mem::offset_of!(OverlayState, text), 16);
         assert_eq!(std::mem::offset_of!(OverlayState, box_x), 256);
+    }
+
+    #[test]
+    fn heartbeat_layout_matches_the_daemon() {
+        assert_eq!(OverlayHeartbeat::SIZE, 36);
+        assert_eq!(std::mem::offset_of!(OverlayHeartbeat, render_frames), 8);
+        assert_eq!(std::mem::offset_of!(OverlayHeartbeat, box_x), 20);
     }
 
     #[test]

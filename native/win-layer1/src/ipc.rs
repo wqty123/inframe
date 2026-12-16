@@ -44,7 +44,7 @@
 //! | `frame/count` | `{}` | `{ count }` |
 //! | `paint/l0-glow` | `{ rect, tsMs? }` | `{ applied, activeCount, elapsedMs, budgetMs, withinBudget }` — L0 reflection paint |
 //! | `paint/stream` | `{ streamId, phase: "begin"\|"delta"\|"ready"\|"cancelled", op?, tsMs? }` | `{ phase, applied, activeCount, active }` — incremental paint stream |
-//! | `hook/status` | `{}` | `HookStatus` (`{ attached, pid?, processName?, whitelist, dllPath?, lastError? }`) — whitelisted game overlay (P3-2) |
+//! | `hook/status` | `{}` | `HookStatus` (`{ attached, pid?, processName?, whitelist, dllPath?, lastError?, graphicsApi?, renderFrames, visibleFrames, lastTextLen }`) — whitelisted game overlay (P3-2) |
 //! | `hook/attach` | `{ processName }` | `HookStatus` — injects `inframe-game-overlay` only into a whitelisted process |
 //! | `hook/overlay` | `{ enabled, text?, box?: [x,y,w,h] }` | `{ enabled, textLength }` — publishes HUD text/highlight through shared memory |
 //! | `hook/detach` | `{}` | `HookStatus` — signals the injected DLL to eject and releases the shared state |

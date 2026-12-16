@@ -21,6 +21,8 @@ pub const STOP_EVENT_NAME: &str = "Local\\InframeOverlayStop";
 pub const WHITELIST_ENV: &str = "INFRAME_GAME_OVERLAY_WHITELIST";
 /// Path to `inframe_game_overlay.dll` (or the game-overlay cdylib build output).
 pub const DLL_ENV: &str = "INFRAME_GAME_OVERLAY_DLL";
+/// Shared mapping where the injected DLL publishes render-loop counters.
+pub const HEARTBEAT_MAPPING_NAME: &str = "Local\\InframeOverlayHeartbeat";
 
 /// Must stay byte-identical with `native/game-overlay/src/lib.rs`.
 pub const STATE_MAGIC: u32 = 0x494E_4652; // "INFR"
@@ -93,6 +95,65 @@ impl OverlayState {
     }
 }
 
+/// Render-loop heartbeat written by the injected overlay DLL. Must stay
+/// byte-identical with `OverlayHeartbeat` in `native/game-overlay`.
+pub const HEARTBEAT_MAGIC: u32 = 0x494E_4648; // "INFH"
+pub const HEARTBEAT_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayHeartbeat {
+    pub magic: u32,
+    pub version: u32,
+    pub render_frames: u32,
+    pub visible_frames: u32,
+    pub text_len: u32,
+    pub box_x: i32,
+    pub box_y: i32,
+    pub box_w: i32,
+    pub box_h: i32,
+}
+
+impl OverlayHeartbeat {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+
+    pub fn initialized() -> Self {
+        Self { magic: HEARTBEAT_MAGIC, version: HEARTBEAT_VERSION, ..Default::default() }
+    }
+}
+
+/// `Local\InframeOverlayConfig` — backend selection published before injection.
+pub const CONFIG_MAPPING_NAME: &str = "Local\\InframeOverlayConfig";
+pub const CONFIG_MAGIC: u32 = 0x494E_4643; // "INFC"
+pub const CONFIG_VERSION: u32 = 1;
+pub const API_NONE: u32 = 0;
+pub const API_DX11: u32 = 1;
+pub const API_DX12: u32 = 2;
+pub const API_OPENGL3: u32 = 3;
+/// Optional env override (`dx11` | `dx12` | `opengl3`) for the backend choice.
+pub const API_ENV: &str = "INFRAME_GAME_OVERLAY_API";
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayConfig {
+    pub magic: u32,
+    pub version: u32,
+    pub api: u32,
+}
+
+impl OverlayConfig {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+pub fn api_name(api: u32) -> &'static str {
+    match api {
+        API_DX11 => "dx11",
+        API_DX12 => "dx12",
+        API_OPENGL3 => "opengl3",
+        _ => "none",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookError {
     NotWhitelisted(String),
@@ -141,6 +202,14 @@ pub struct HookStatus {
     pub whitelist: Vec<String>,
     pub dll_path: Option<String>,
     pub last_error: Option<String>,
+    /// Backend selected for the injected process (dx11 / dx12 / opengl3).
+    pub graphics_api: Option<String>,
+    /// Hooked render passes observed inside the injected process (0 while detached).
+    pub render_frames: u32,
+    /// Render passes that drew a visible overlay state.
+    pub visible_frames: u32,
+    /// Text length read by the DLL on the most recent visible render pass.
+    pub last_text_len: u32,
 }
 
 /// Lowercase, trimmed executable name without a trailing `.exe`.
@@ -170,7 +239,8 @@ mod imp {
     };
     use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+        MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -217,6 +287,58 @@ mod imp {
             }
             let _ = CloseHandle(snapshot);
             found
+        }
+    }
+
+    fn process_module_names(pid: u32) -> Vec<String> {
+        unsafe {
+            let Ok(snapshot) =
+                CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+            else {
+                return Vec::new();
+            };
+            let mut entry = MODULEENTRY32W {
+                dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut names = Vec::new();
+            let mut ok = Module32FirstW(snapshot, &mut entry).is_ok();
+            while ok {
+                let len = entry
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szModule.len());
+                names.push(String::from_utf16_lossy(&entry.szModule[..len]).to_ascii_lowercase());
+                ok = Module32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+            names
+        }
+    }
+
+    /// Picks the single hudhook backend that matches the graphics DLL the
+    /// target process has already loaded, since hudhook 0.9.x DX11 and DX12
+    /// backends share the `IDXGISwapChain::Present` detour address.
+    fn select_overlay_api(pid: u32) -> (u32, &'static str) {
+        if let Ok(override_api) = std::env::var(API_ENV) {
+            match override_api.trim().to_ascii_lowercase().as_str() {
+                "dx11" => return (API_DX11, "dx11"),
+                "dx12" => return (API_DX12, "dx12"),
+                "opengl3" => return (API_OPENGL3, "opengl3"),
+                _ => {}
+            }
+        }
+        let modules = process_module_names(pid);
+        let has = |needle: &str| modules.iter().any(|m| m == needle);
+        if has("d3d12.dll") {
+            (API_DX12, "dx12")
+        } else if has("d3d11.dll") {
+            (API_DX11, "dx11")
+        } else if has("opengl32.dll") {
+            (API_OPENGL3, "opengl3")
+        } else {
+            (API_NONE, "none")
         }
     }
 
@@ -299,27 +421,37 @@ mod imp {
         process_name: String,
         mapping: HANDLE,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
+        heartbeat_mapping: HANDLE,
+        heartbeat_view: MEMORY_MAPPED_VIEW_ADDRESS,
+        config_mapping: HANDLE,
+        config_view: MEMORY_MAPPED_VIEW_ADDRESS,
+        api: u32,
         stop_event: HANDLE,
     }
 
     impl OverlaySession {
-        fn open(pid: u32, process_name: String) -> Result<Self, String> {
+        fn open(pid: u32, process_name: String, api: u32) -> Result<Self, String> {
             unsafe {
-                let mapping_name = wide(STATE_MAPPING_NAME);
-                let mapping = CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    None,
-                    PAGE_READWRITE,
-                    0,
-                    OverlayState::SIZE as u32,
-                    PCWSTR(mapping_name.as_ptr()),
-                )
-                .map_err(|e| format!("CreateFileMappingW: {e}"))?;
-                let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, OverlayState::SIZE);
-                if view.Value.is_null() {
-                    let _ = CloseHandle(mapping);
-                    return Err("MapViewOfFile returned a null view".into());
-                }
+                let create_mapping = |name: &str, size: usize| -> Result<(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS), String> {
+                    let wide_name = wide(name);
+                    let mapping = CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        None,
+                        PAGE_READWRITE,
+                        0,
+                        size as u32,
+                        PCWSTR(wide_name.as_ptr()),
+                    )
+                    .map_err(|e| format!("CreateFileMappingW({name}): {e}"))?;
+                    let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+                    if view.Value.is_null() {
+                        let _ = CloseHandle(mapping);
+                        return Err(format!("MapViewOfFile({name}) returned a null view"));
+                    }
+                    Ok((mapping, view))
+                };
+
+                let (mapping, view) = create_mapping(STATE_MAPPING_NAME, OverlayState::SIZE)?;
                 let stop_name = wide(STOP_EVENT_NAME);
                 let stop_event = match CreateEventW(
                     None,
@@ -334,15 +466,77 @@ mod imp {
                         return Err(format!("CreateEventW: {e}"));
                     }
                 };
-                let session = Self { pid, process_name, mapping, view, stop_event };
+                let (heartbeat_mapping, heartbeat_view) =
+                    match create_mapping(HEARTBEAT_MAPPING_NAME, OverlayHeartbeat::SIZE) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let _ = UnmapViewOfFile(view);
+                            let _ = CloseHandle(mapping);
+                            let _ = CloseHandle(stop_event);
+                            return Err(e);
+                        }
+                    };
+                let (config_mapping, config_view) =
+                    match create_mapping(CONFIG_MAPPING_NAME, OverlayConfig::SIZE) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let _ = UnmapViewOfFile(heartbeat_view);
+                            let _ = CloseHandle(heartbeat_mapping);
+                            let _ = UnmapViewOfFile(view);
+                            let _ = CloseHandle(mapping);
+                            let _ = CloseHandle(stop_event);
+                            return Err(e);
+                        }
+                    };
+                let session = Self {
+                    pid,
+                    process_name,
+                    mapping,
+                    view,
+                    heartbeat_mapping,
+                    heartbeat_view,
+                    config_mapping,
+                    config_view,
+                    api,
+                    stop_event,
+                };
                 session.publish(&OverlayState::hidden());
+                session.reset_heartbeat();
+                session.publish_config();
                 Ok(session)
+            }
+        }
+
+        fn publish_config(&self) {
+            let config = OverlayConfig { magic: CONFIG_MAGIC, version: CONFIG_VERSION, api: self.api };
+            unsafe {
+                std::ptr::write_volatile(self.config_view.Value as *mut OverlayConfig, config);
             }
         }
 
         fn publish(&self, state: &OverlayState) {
             unsafe {
                 std::ptr::write_volatile(self.view.Value as *mut OverlayState, *state);
+            }
+        }
+
+        fn reset_heartbeat(&self) {
+            unsafe {
+                std::ptr::write_volatile(
+                    self.heartbeat_view.Value as *mut OverlayHeartbeat,
+                    OverlayHeartbeat::initialized(),
+                );
+            }
+        }
+
+        fn heartbeat(&self) -> OverlayHeartbeat {
+            let hb = unsafe {
+                std::ptr::read_volatile(self.heartbeat_view.Value as *const OverlayHeartbeat)
+            };
+            if hb.magic == HEARTBEAT_MAGIC && hb.version == HEARTBEAT_VERSION {
+                hb
+            } else {
+                OverlayHeartbeat::default()
             }
         }
     }
@@ -354,6 +548,10 @@ mod imp {
                 let _ = SetEvent(self.stop_event);
                 let _ = UnmapViewOfFile(self.view);
                 let _ = CloseHandle(self.mapping);
+                let _ = UnmapViewOfFile(self.heartbeat_view);
+                let _ = CloseHandle(self.heartbeat_mapping);
+                let _ = UnmapViewOfFile(self.config_view);
+                let _ = CloseHandle(self.config_mapping);
                 let _ = CloseHandle(self.stop_event);
             }
         }
@@ -394,6 +592,11 @@ mod imp {
         }
 
         pub fn status(&self) -> HookStatus {
+            let heartbeat = self
+                .session
+                .as_ref()
+                .map(|s| s.heartbeat())
+                .unwrap_or_default();
             HookStatus {
                 attached: self.session.is_some(),
                 pid: self.session.as_ref().map(|s| s.pid),
@@ -401,6 +604,10 @@ mod imp {
                 whitelist: self.whitelist.clone(),
                 dll_path: self.dll_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 last_error: self.last_error.clone(),
+                graphics_api: self.session.as_ref().map(|s| api_name(s.api).to_string()),
+                render_frames: heartbeat.render_frames,
+                visible_frames: heartbeat.visible_frames,
+                last_text_len: heartbeat.text_len,
             }
         }
 
@@ -436,8 +643,20 @@ mod imp {
             };
             let (pid, actual_name) =
                 find_process(process_name).ok_or_else(|| HookError::ProcessNotFound(process_name.to_string()))?;
-            inject_dll(pid, &dll).map_err(HookError::InjectFailed)?;
-            let session = OverlaySession::open(pid, actual_name.clone()).map_err(HookError::InjectFailed)?;
+            let (api, _) = select_overlay_api(pid);
+            if api == API_NONE {
+                return Err(HookError::InjectFailed(format!(
+                    "no supported graphics module (d3d12.dll/d3d11.dll/opengl32.dll) loaded in `{actual_name}`; set {API_ENV} to override"
+                )));
+            }
+            // Publish state/heartbeat/config before injection so the DLL's
+            // DllMain thread reads the selected backend immediately.
+            let session = OverlaySession::open(pid, actual_name.clone(), api)
+                .map_err(HookError::InjectFailed)?;
+            if let Err(err) = inject_dll(pid, &dll) {
+                drop(session);
+                return Err(HookError::InjectFailed(err));
+            }
             self.session = Some(session);
             Ok(())
         }
@@ -506,6 +725,10 @@ mod imp {
                 whitelist: self.whitelist.clone(),
                 dll_path: self.dll_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 last_error: self.last_error.clone(),
+                graphics_api: None,
+                render_frames: 0,
+                visible_frames: 0,
+                last_text_len: 0,
             }
         }
 
@@ -534,6 +757,22 @@ mod tests {
         assert_eq!(OverlayState::SIZE, 272);
         assert_eq!(std::mem::offset_of!(OverlayState, text), 16);
         assert_eq!(std::mem::offset_of!(OverlayState, box_x), 256);
+    }
+
+    #[test]
+    fn overlay_config_layout_matches_the_overlay_dll() {
+        assert_eq!(OverlayConfig::SIZE, 12);
+        assert_eq!(std::mem::offset_of!(OverlayConfig, api), 8);
+        assert_eq!(api_name(API_DX11), "dx11");
+        assert_eq!(api_name(API_DX12), "dx12");
+        assert_eq!(api_name(API_OPENGL3), "opengl3");
+    }
+
+    #[test]
+    fn heartbeat_layout_matches_the_overlay_dll() {
+        assert_eq!(OverlayHeartbeat::SIZE, 36);
+        assert_eq!(std::mem::offset_of!(OverlayHeartbeat, render_frames), 8);
+        assert_eq!(std::mem::offset_of!(OverlayHeartbeat, box_x), 20);
     }
 
     #[test]
@@ -636,5 +875,162 @@ mod tests {
             let _ = UnmapViewOfFile(view);
             let _ = CloseHandle(mapping);
         }
+    }
+
+    #[cfg(windows)]
+    fn module_loaded_by(pid: u32, needle: &str) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+            TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+        };
+        let needle = needle.to_ascii_lowercase();
+        unsafe {
+            let snapshot = match CreateToolhelp32Snapshot(
+                TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                pid,
+            ) {
+                Ok(h) => h,
+                Err(_) => return false,
+            };
+            let mut entry = MODULEENTRY32W {
+                dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = false;
+            let mut ok = Module32FirstW(snapshot, &mut entry).is_ok();
+            while ok {
+                let len = entry
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szModule.len());
+                let name = String::from_utf16_lossy(&entry.szModule[..len]);
+                if name.to_ascii_lowercase().contains(&needle) {
+                    found = true;
+                    break;
+                }
+                ok = Module32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+            found
+        }
+    }
+
+    /// P3-2 live E2E: inject the `hudhook` overlay DLL into a real D3D11
+    /// swapchain process, prove the hooked Present executes the imgui render
+    /// loop and reads the published state, then request eject and prove the
+    /// DLL unloads while the host process keeps running and presenting.
+    ///
+    /// Requires the fixture binary (`src/bin/dx11_fixture.rs`) and
+    /// `native/game-overlay` DLL to be built first:
+    ///   cargo build --bin inframe-dx11-fixture
+    ///   (cd ../game-overlay && cargo build)
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires built inframe-dx11-fixture.exe and inframe_game_overlay.dll"]
+    fn live_game_overlay_dx11_inject_render_eject() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn find_up(start: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+            start
+                .ancestors()
+                .take(12)
+                .map(|dir| dir.join(rel))
+                .find(|candidate| candidate.is_file())
+        }
+        let current = std::env::current_exe().expect("current_exe");
+        let exe_dir = current.parent().expect("exe dir");
+        let fixture = find_up(exe_dir, "inframe-dx11-fixture.exe")
+            .expect("locate inframe-dx11-fixture.exe under target/debug");
+        let dll = find_up(exe_dir, "game-overlay/target/debug/inframe_game_overlay.dll")
+            .expect("locate game-overlay DLL under native/game-overlay/target/debug");
+        assert!(fixture.is_file(), "build the fixture first: {}", fixture.display());
+        assert!(dll.is_file(), "build the overlay DLL first: {}", dll.display());
+
+        let child = Command::new(&fixture)
+            .env("INFRAME_FIXTURE_MS", "25000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn dx11 fixture");
+        let pid = child.id();
+        let mut guard = ChildGuard(child);
+
+        // Give the fixture time to create its window, D3D11 device and swapchain.
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let mut overlay = GameOverlay::with_config(
+            vec!["inframe-dx11-fixture.exe".into()],
+            Some(dll.clone()),
+        );
+        let status = overlay.attach("inframe-dx11-fixture").expect("attach overlay");
+        assert!(status.attached);
+        assert_eq!(status.pid, Some(pid));
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut frames = 0u32;
+        while Instant::now() < deadline {
+            frames = overlay.status().render_frames;
+            if frames > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(frames > 0, "hooked Present never ran the imgui render loop");
+
+        let text = "inframe overlay probe";
+        let published = overlay
+            .set_overlay(true, text, Some([20, 30, 120, 40]))
+            .expect("publish overlay state");
+        assert_eq!(published, text.len());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut visible = 0u32;
+        let mut last_len = 0u32;
+        while Instant::now() < deadline {
+            let s = overlay.status();
+            visible = s.visible_frames;
+            last_len = s.last_text_len;
+            if visible > 0 && last_len == text.len() as u32 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(visible > 0, "DLL never rendered a visible overlay state");
+        assert_eq!(last_len, text.len() as u32, "DLL read the wrong HUD text length");
+
+        let before_detach = overlay.status();
+        assert!(module_loaded_by(pid, "inframe_game_overlay.dll"));
+        let detached = overlay.detach();
+        assert!(!detached.attached);
+        assert_eq!(detached.render_frames, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut unloaded = false;
+        while Instant::now() < deadline {
+            if !module_loaded_by(pid, "inframe_game_overlay.dll") {
+                unloaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(unloaded, "overlay DLL was not unloaded after hook/detach");
+        std::thread::sleep(Duration::from_millis(300));
+        let still_running = guard.0.try_wait().expect("try_wait").is_none();
+        assert!(still_running, "host process exited after overlay ejection");
+        println!(
+            "INFRAME_GAME_OVERLAY_E2E pid={pid} render_frames={} visible_frames={} last_text_len={} ejected=true host_alive=true",
+            before_detach.render_frames, before_detach.visible_frames, before_detach.last_text_len
+        );
     }
 }

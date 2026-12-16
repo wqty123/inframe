@@ -8,10 +8,11 @@
   - DirectComposition / 分层透明置顶窗体（`WS_EX_LAYERED | WS_EX_TRANSPARENT`）
   - `RawInput` 滚轮预判与无冲突全局快捷键
 - **`native/game-overlay/`**（P3-2）：
-  - `hudhook` 0.9.3 cdylib，单 DLL 同时挂 DirectX 11 / DirectX 12 / OpenGL 3 渲染循环
-  - 读取 `Local\InframeOverlayState` 共享内存（文本 + 高亮框）用 dear imgui 绘制 HUD
+  - `hudhook` 0.9.3 cdylib，单 DLL 支持 DirectX 11 / DirectX 12 / OpenGL 3；因 hudhook 0.9.x 的 DX11/DX12 后端共用同一 `IDXGISwapChain::Present` detour 地址，由 `win-layer1` 注入前检查目标进程模块并经 `Local\InframeOverlayConfig` 下发唯一后端（`INFRAME_GAME_OVERLAY_API` 可覆盖），DLL 只安装该后端
+  - 读取 `Local\InframeOverlayState` 共享内存（文本 + 高亮框）用 dear imgui 绘制 HUD，并通过 `Local\InframeOverlayHeartbeat` 上报 `render_frames` / `visible_frames` / 最近文本长度
   - `Local\InframeOverlayStop` 事件触发 `hudhook::eject()` 卸载
   - 仅由 `win-layer1` 的 `hook/attach` 注入白名单进程（`INFRAME_GAME_OVERLAY_WHITELIST`，默认空=全部拒绝；`INFRAME_GAME_OVERLAY_DLL` 指向本 crate 的 DLL）
+  - `win-layer1` 附带最小 D3D11 swapchain 宿主 `inframe-dx11-fixture`（`src/bin/dx11_fixture.rs`），用于 ignored live probe：`cargo build --bin inframe-dx11-fixture`、`(cd ../game-overlay && cargo build)` 后运行 `cargo test --lib live_game_overlay_dx11_inject_render_eject -- --ignored --nocapture --test-threads=1`，实测注入、渲染心跳、可见帧、卸载且宿主继续运行
 - **`native/win-hook-driver/`**（P3）：
   - `SafetyInspector` 硬安全围栏（内核反作弊与 Windows PPL 进程强隔离）
   - 白名单 DXGI `Present` / Vulkan Implicit Layer 独占全屏同帧渲染

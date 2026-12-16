@@ -522,14 +522,14 @@ describe('NativeLayer1Client process lifecycle', () => {
         child.respond({
           id: req.id,
           ok: true,
-          result: { attached: true, pid: 4321, processName: 'game.exe', whitelist: ['game'], dllPath: 'C:/overlay.dll' },
+          result: { attached: true, pid: 4321, processName: 'game.exe', whitelist: ['game'], dllPath: 'C:/overlay.dll', graphicsApi: 'dx11', renderFrames: 6, visibleFrames: 3, lastTextLen: 5 },
         });
         return;
       }
       child.respond({
         id: req.id,
         ok: true,
-        result: { attached: false, whitelist: ['game'], dllPath: 'C:/overlay.dll' },
+        result: { attached: false, whitelist: ['game'], dllPath: 'C:/overlay.dll', graphicsApi: null, renderFrames: 0, visibleFrames: 0, lastTextLen: 0 },
       });
     });
 
@@ -542,12 +542,18 @@ describe('NativeLayer1Client process lifecycle', () => {
     const attached = await h.client.hookAttach('game.exe');
     assert.equal(attached.attached, true);
     assert.equal(attached.pid, 4321);
+    assert.equal(attached.graphicsApi, 'dx11');
+    assert.equal(attached.renderFrames, 6);
+    assert.equal(attached.visibleFrames, 3);
+    assert.equal(attached.lastTextLen, 5);
 
     const overlay = await h.client.hookOverlay(true, 'hello', [10, 20, 30, 40]);
     assert.equal(overlay.textLength, 5);
 
     const detached = await h.client.hookDetach();
     assert.equal(detached.attached, false);
+    assert.equal(detached.renderFrames, 0);
+    assert.equal(detached.graphicsApi, null);
 
     assert.deepEqual(seen.map((r) => r.method), ['hook/status', 'hook/attach', 'hook/attach', 'hook/overlay', 'hook/detach']);
     assert.deepEqual(seen[0]!.params, {});
