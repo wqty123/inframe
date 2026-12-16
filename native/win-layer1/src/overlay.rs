@@ -419,9 +419,10 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject,
-        EndPaint, FillRect, FrameRect, InvalidateRect, SetBkMode, SetTextColor, SetWindowRgn,
-        TextOutW, UpdateWindow, HRGN, PAINTSTRUCT, RGN_OR, TRANSPARENT,
+        BeginPaint, ClientToScreen, CombineRgn, CreatePen, CreateRectRgn, CreateSolidBrush,
+        DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, RoundRect,
+        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TextOutW, UpdateWindow, BLACK_BRUSH,
+        HBRUSH, HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -436,9 +437,10 @@ mod platform {
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
-        MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW,
+        LWA_COLORKEY, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
+        WM_PAINT, WNDCLASSW,
     };
 
     use uiautomation::patterns::UIScrollPattern;
@@ -733,10 +735,24 @@ mod platform {
             )
             .map_err(|err| format!("CreateWindowExW failed: {err}"))?;
 
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA)
+            // Black is the transparent color key. The window region is already clipped to
+            // active patches; color-keying additionally makes the interior of outline/glint
+            // patches and rounded callout corners truly transparent instead of dimming the
+            // desktop with a translucent black rectangle.
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA | LWA_COLORKEY)
                 .map_err(|err| format!("SetLayeredWindowAttributes failed: {err}"))?;
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-                .map_err(|err| format!("WDA_EXCLUDEFROMCAPTURE failed closed: {err}"))?;
+            let capture_visible = std::env::var("INFRAME_OVERLAY_CAPTURE_VISIBLE")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                });
+            if !capture_visible {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                    .map_err(|err| format!("WDA_EXCLUDEFROMCAPTURE failed closed: {err}"))?;
+            }
             SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -770,6 +786,8 @@ mod platform {
                 if let Some(state) =
                     (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayWindowState).as_ref()
                 {
+                    let transparent = GetStockObject(BLACK_BRUSH);
+                    FillRect(hdc, &paint.rcPaint, HBRUSH(transparent.0));
                     if let Ok(mut patches) = state.patches.lock() {
                         prune_expired(&mut patches, now_ms());
                         let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -1130,19 +1148,53 @@ mod platform {
                 OverlayPatchKind::ImagePatch => [255, 0, 170],
                 OverlayPatchKind::Glint => [255, 235, 80],
             };
-            let color = rgb(patch
-                .style
-                .and_then(|style| style.background_rgb)
-                .unwrap_or(fallback));
-            let brush = CreateSolidBrush(color);
             match patch.kind {
                 OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                    // Lines use the accent channel; background is reserved for filled surfaces.
+                    let accent = rgb(patch
+                        .style
+                        .and_then(|style| style.accent_rgb)
+                        .unwrap_or(fallback));
+                    let brush = CreateSolidBrush(accent);
                     FrameRect(hdc, &rect, brush);
+                    if patch.kind == OverlayPatchKind::Glint
+                        && rect.right - rect.left > 8
+                        && rect.bottom - rect.top > 8
+                    {
+                        let inner = RECT {
+                            left: rect.left + 3,
+                            top: rect.top + 3,
+                            right: rect.right - 3,
+                            bottom: rect.bottom - 3,
+                        };
+                        FrameRect(hdc, &inner, brush);
+                    }
+                    let _ = DeleteObject(brush.into());
                 }
                 OverlayPatchKind::Text
                 | OverlayPatchKind::Callout
                 | OverlayPatchKind::ImagePatch => {
-                    FillRect(hdc, &rect, brush);
+                    let color = rgb(patch
+                        .style
+                        .and_then(|style| style.background_rgb)
+                        .unwrap_or(fallback));
+                    let brush = CreateSolidBrush(color);
+                    let pen = CreatePen(PS_SOLID, 1, color);
+                    let old_brush = SelectObject(hdc, brush.into());
+                    let old_pen = SelectObject(hdc, pen.into());
+                    // Rounded paper-like surfaces avoid the arbitrary rectangular system-card edge.
+                    let radius = ((rect.bottom - rect.top).min(24)).max(8);
+                    let _ = RoundRect(
+                        hdc,
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom,
+                        radius,
+                        radius,
+                    );
+                    SelectObject(hdc, old_brush);
+                    SelectObject(hdc, old_pen);
                     SetBkMode(hdc, TRANSPARENT);
                     let text_color = patch
                         .style
@@ -1152,11 +1204,14 @@ mod platform {
                     SetTextColor(hdc, text_color);
                     let text: Vec<u16> = patch.content.encode_utf16().collect();
                     if !text.is_empty() {
-                        let _ = TextOutW(hdc, rect.left + 4, rect.top + 4, &text);
+                        let inset_x = ((rect.right - rect.left) / 12).clamp(6, 14);
+                        let inset_y = ((rect.bottom - rect.top) / 8).clamp(4, 10);
+                        let _ = TextOutW(hdc, rect.left + inset_x, rect.top + inset_y, &text);
                     }
+                    let _ = DeleteObject(brush.into());
+                    let _ = DeleteObject(pen.into());
                 }
             }
-            let _ = DeleteObject(brush.into());
         }
     }
 }

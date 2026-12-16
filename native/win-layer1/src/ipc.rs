@@ -7,10 +7,10 @@ use crate::protocol::{
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
     AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult, CaptureRoiRequest,
-    CaptureRoiResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse,
-    METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS, METHOD_AI_GET_GAZE_CALIBRATION,
-    METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS, METHOD_CAPTURE_ROI,
-    METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN,
+    CaptureRoiResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse, WindowInfo,
+    WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS,
+    METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
+    METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -76,6 +76,44 @@ pub struct Layer1Daemon {
     pub actions: crate::act::ActionExecutor,
     #[cfg(windows)]
     prepared_input_sequences: Mutex<HashMap<String, u64>>,
+}
+
+#[cfg(windows)]
+fn query_window_info(hwnd_value: isize) -> Result<WindowInfo, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    };
+
+    if hwnd_value == 0 {
+        return Err("hwnd must be non-zero".into());
+    }
+    let hwnd = HWND(hwnd_value as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(format!("window {hwnd_value} is not valid"));
+        }
+        let title_len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut title = vec![0_u16; title_len + 1];
+        let copied = GetWindowTextW(hwnd, &mut title) as usize;
+        title.truncate(copied);
+        let mut class_name = vec![0_u16; 256];
+        let class_len = GetClassNameW(hwnd, &mut class_name) as usize;
+        class_name.truncate(class_len);
+        let mut process_id = 0_u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        Ok(WindowInfo {
+            hwnd: hwnd_value,
+            title: String::from_utf16_lossy(&title),
+            class_name: String::from_utf16_lossy(&class_name),
+            process_id,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn query_window_info(_hwnd_value: isize) -> Result<WindowInfo, String> {
+    Err("layer1.windowInfo is only available on Windows".into())
 }
 
 impl Layer1Daemon {
@@ -160,6 +198,21 @@ impl Layer1Daemon {
                     Err(err) => {
                         RpcResponse::err(id, -32602, format!("invalid layer1.paint params: {err}"))
                     }
+                }
+            }
+            METHOD_WINDOW_INFO => {
+                match serde_json::from_value::<WindowInfoRequest>(request.params.clone()) {
+                    Ok(params) => match query_window_info(params.hwnd) {
+                        Ok(info) => {
+                            RpcResponse::ok(id, serde_json::to_value(info).unwrap_or(Value::Null))
+                        }
+                        Err(err) => RpcResponse::err(id, -32015, err),
+                    },
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid layer1.windowInfo params: {err}"),
+                    ),
                 }
             }
             #[cfg(windows)]

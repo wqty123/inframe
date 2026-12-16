@@ -158,8 +158,16 @@ export interface NativeObserveResult {
   readonly aiStatus?: NativeAiStatus;
 }
 
+export interface NativeWindowInfo {
+  readonly hwnd: number;
+  readonly title: string;
+  readonly className: string;
+  readonly processId: number;
+}
+
 export interface Layer1Rpc {
   observe(req?: NativeObserveRequest): Promise<NativeObserveResult>;
+  windowInfo(hwnd: number): Promise<NativeWindowInfo>;
   paint(op: PaintOp): Promise<void>;
   prepareAction(action: ActionOp): Promise<string>;
   previewAction(token: string): Promise<void>;
@@ -228,6 +236,10 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
 
   async observe(req: NativeObserveRequest = {}): Promise<NativeObserveResult> {
     return (await this.call('layer1.observe', req)) as NativeObserveResult;
+  }
+
+  async windowInfo(hwnd: number): Promise<NativeWindowInfo> {
+    return (await this.call('layer1.windowInfo', { hwnd })) as NativeWindowInfo;
   }
 
   async paint(op: PaintOp): Promise<void> {
@@ -548,7 +560,9 @@ const DEICTIC_WORD = /^(this|that|here|there|it|这个|那个|这里|那里|这|
  * document/name. This is a heuristic fallback only: callers that know a file hash or URL
  * should still pass `anchor.hostKey`/`documentHash` explicitly.
  */
-export function inferStableHostKey(node: NativeUiaNode): string | undefined {
+export function inferStableHostKey(
+  node: Pick<NativeUiaNode, 'name' | 'automationId' | 'className' | 'controlType'>,
+): string | undefined {
   const clean = (value: string | undefined): string => (value ?? '')
     .replace(/^[*\u2022\s]+/u, '')
     .replace(/\s+/gu, ' ')
@@ -625,10 +639,31 @@ export class Layer1RuntimeConnector {
     }
   }
 
-  private withStableHostIdentity(op: PaintOp): PaintOp {
+  private async stableHostKeyForHwnd(hwnd: number): Promise<string | undefined> {
+    const cached = this.stableHostKeysByHwnd.get(hwnd);
+    if (cached) return cached;
+    try {
+      const info = await this.client.windowInfo(hwnd);
+      const key = inferStableHostKey({
+        name: info.title,
+        automationId: '',
+        className: info.className,
+        controlType: 'Window',
+      });
+      if (key) {
+        this.stableHostKeysByHwnd.delete(hwnd);
+        this.stableHostKeysByHwnd.set(hwnd, key);
+      }
+      return key;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async withStableHostIdentity(op: PaintOp): Promise<PaintOp> {
     if ((op.op !== 'upsert' && op.op !== 'begin') || !op.anchor) return op;
     if (op.anchor.hostKey || op.anchor.documentHash) return op;
-    const hostKey = this.stableHostKeysByHwnd.get(op.anchor.hwnd);
+    const hostKey = await this.stableHostKeyForHwnd(op.anchor.hwnd);
     if (!hostKey) return op;
     return {
       ...op,
@@ -676,7 +711,7 @@ export class Layer1RuntimeConnector {
   }
 
   async paint(op: PaintOp) {
-    const adapted = this.withStableHostIdentity(this.adaptPaintOp(op));
+    const adapted = await this.withStableHostIdentity(this.adaptPaintOp(op));
     const active = this.runtime.paint(adapted);
     await this.paintNativeOnly(adapted);
     return active;

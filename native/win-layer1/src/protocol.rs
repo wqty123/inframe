@@ -17,6 +17,7 @@ pub const METHOD_AI_SEGMENT: &str = "layer1.ai.segment";
 pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
 pub const METHOD_CAPTURE_ROI: &str = "layer1.capture.roi";
 pub const METHOD_AI_SEGMENT_SHARED: &str = "layer1.ai.segmentShared";
+pub const METHOD_WINDOW_INFO: &str = "layer1.windowInfo";
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
@@ -312,6 +313,21 @@ pub struct VisualSample {
     pub contrast: f32,
     /// Fraction of surrounding margin pixels close to the dominant margin color.
     pub margin_whitespace_ratio: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfoRequest {
+    pub hwnd: isize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub class_name: String,
+    pub process_id: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

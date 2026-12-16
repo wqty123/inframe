@@ -91,6 +91,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
     const calls: string[] = [];
     const rpc: Layer1Rpc = {
       observe: async () => native,
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '', className: '', processId: 0 }),
       paint: async (op: PaintOp) => { calls.push(`paint:${op.op}`); },
       prepareAction: async (op: ActionOp) => { calls.push(`prepare:${op.id}`); return 'token-1'; },
       previewAction: async (token) => { calls.push(`preview:${token}`); },
@@ -153,6 +154,7 @@ describe('stable spatial host identity', () => {
     let painted: PaintOp | undefined;
     const rpc: Layer1Rpc = {
       observe: async () => native,
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7 }),
       paint: async (op: PaintOp) => { painted = op; },
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
@@ -209,6 +211,7 @@ describe('issue #37 local fast-path behavior', () => {
         observeRequests.push(request as Record<string, unknown>);
         return native;
       },
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '', className: '', processId: 0 }),
       paint: async () => {},
       prepareAction: async () => 'token',
       previewAction: async () => {},
