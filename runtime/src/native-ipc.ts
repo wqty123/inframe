@@ -19,6 +19,7 @@
 
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import type { PaintOp } from './types.js';
 
 export const NATIVE_LAYER1_PROTOCOL = 'inframe-win-layer1/1';
 export const DEFAULT_TIMEOUT_MS = 10_000;
@@ -425,6 +426,40 @@ export type NativeOverrideSignal =
   | { readonly type: 'physical_pointer_takeover'; readonly dx: number; readonly dy: number }
   | { readonly type: 'double_esc_panic_stop'; readonly intervalMs: number };
 
+export interface NativeInputNack {
+  readonly type: 'input.nack';
+  readonly reason: 'physical_pointer_takeover' | 'panic_stop';
+  readonly dx?: number;
+  readonly dy?: number;
+  readonly intervalMs?: number;
+}
+
+export interface NativeSharedFrameHandle {
+  readonly frameId: string;
+  readonly handle: number;
+  readonly offset: number;
+  readonly size: number;
+  readonly width: number;
+  readonly height: number;
+  readonly stride: number;
+  readonly encoding: 'bgra8';
+}
+
+export interface NativeL0GlowResult {
+  readonly applied: number;
+  readonly activeCount: number;
+  readonly elapsedMs: number;
+  readonly budgetMs: number;
+  readonly withinBudget: boolean;
+}
+
+export interface NativePaintStreamResult {
+  readonly phase: 'begin' | 'delta' | 'ready' | 'cancelled';
+  readonly applied: number;
+  readonly activeCount: number;
+  readonly active: boolean;
+}
+
 export interface NativeInitParams {
   readonly capabilities?: Partial<Record<'overlay' | 'capture' | 'uia' | 'hotkey' | 'ocr' | 'input' | 'actions' | 'ai', boolean>>;
   readonly overlay?: { readonly excludeFromCapture?: boolean; readonly visible?: boolean; readonly bounds?: NativeRect };
@@ -711,7 +746,10 @@ export class NativeLayer1Client {
     return this.request<NativeRollbackReport>('act/rollback', id === undefined ? {} : { id });
   }
 
-  pollInput(): Promise<{ readonly signals: readonly NativeOverrideSignal[] }> {
+  pollInput(): Promise<{
+    readonly signals: readonly NativeOverrideSignal[];
+    readonly nacks?: readonly NativeInputNack[];
+  }> {
     return this.request('input/poll', {});
   }
 
@@ -768,6 +806,45 @@ export class NativeLayer1Client {
   /** Drains WinEvent callbacks since the previous poll. */
   anchorPoll(): Promise<{ readonly events: readonly NativeAnchorEvent[] }> {
     return this.request('anchor/poll', {});
+  }
+
+  // ---- issue #37/#40: zero-copy frames, L0 paint, streaming paint --------
+
+  frameCreate(width: number, height: number, stride?: number): Promise<NativeSharedFrameHandle> {
+    return this.request('frame/create', {
+      width,
+      height,
+      ...(stride === undefined ? {} : { stride }),
+    });
+  }
+
+  frameClose(frameId: string): Promise<{ readonly closed: boolean }> {
+    return this.request('frame/close', { frameId });
+  }
+
+  frameCount(): Promise<{ readonly count: number }> {
+    return this.request('frame/count', {});
+  }
+
+  paintL0Glow(rect: NativeRect, tsMs?: number): Promise<NativeL0GlowResult> {
+    return this.request('paint/l0-glow', {
+      rect,
+      ...(tsMs === undefined ? {} : { tsMs }),
+    });
+  }
+
+  paintStream(
+    streamId: string,
+    phase: 'begin' | 'delta' | 'ready' | 'cancelled',
+    op?: PaintOp,
+    tsMs?: number,
+  ): Promise<NativePaintStreamResult> {
+    return this.request('paint/stream', {
+      streamId,
+      phase,
+      ...(op === undefined ? {} : { op }),
+      ...(tsMs === undefined ? {} : { tsMs }),
+    });
   }
 
   status(): Promise<Record<string, unknown>> {

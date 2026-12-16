@@ -111,3 +111,35 @@ test('InMemorySpatialStore mirrors the durable store contract', () => {
   assert.deepEqual(store.getLww('branch'), { value: 'reading', ts: 10 });
   store.close();
 });
+
+test('SQLite state uses optimistic versions and history blobs are paged', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inframe-layerfs-lock-'));
+  const store = await openSqliteSpatialStore(join(dir, 'state.db'));
+  try {
+    const baseId = base().baseId;
+    const first = store.writeState(baseId, { summary: 'v1' }, 0);
+    assert.deepEqual(first, { ok: true, version: 1 });
+    const stale = store.writeState(baseId, { summary: 'stale' }, 0);
+    assert.deepEqual(stale, { ok: false, version: 1 });
+    const second = store.writeState(baseId, { summary: 'v2' }, 1);
+    assert.deepEqual(second, { ok: true, version: 2 });
+    assert.deepEqual(store.readState(baseId), { version: 2, value: { summary: 'v2' } });
+
+    for (let i = 1; i <= 3; i += 1) {
+      store.putHistoryBlob({
+        id: `blob-${i}`,
+        baseId,
+        kind: 'roi',
+        createdAt: i,
+        payload: { i },
+      });
+    }
+    const page1 = store.listHistoryBlobs(baseId, 0, 2);
+    assert.deepEqual(page1.map((blob) => blob.id), ['blob-3', 'blob-2']);
+    assert.deepEqual(store.listHistoryBlobs(baseId, 2, 2).map((blob) => blob.id), ['blob-1']);
+    assert.deepEqual(store.getHistoryBlob('blob-2')?.payload, { i: 2 });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

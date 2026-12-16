@@ -498,4 +498,48 @@ describe('NativeLayer1Client process lifecycle', () => {
     assert.deepEqual(seen[2]!.params, {});
     await h.client.shutdown();
   });
+
+  it('issue #37/#40 wrappers emit frame, L0, stream and nack protocol shapes', async () => {
+    const h = makeHarness();
+    const seen: FakeRequest[] = [];
+    h.setHandler((req, child) => {
+      seen.push(req);
+      if (req.method === 'frame/create') {
+        child.respond({
+          id: req.id,
+          ok: true,
+          result: { frameId: 'frame-1', handle: 123, offset: 0, size: 1024, width: 16, height: 16, stride: 64, encoding: 'bgra8' },
+        });
+        return;
+      }
+      child.respond({ id: req.id, ok: true, result: { ok: true, nacks: [] } });
+    });
+    const frame = await h.client.frameCreate(16, 16, 64);
+    assert.equal(frame.frameId, 'frame-1');
+    assert.equal(frame.handle, 123);
+    assert.ok(!JSON.stringify(frame).includes('base64'));
+    await h.client.frameClose('frame-1');
+    await h.client.frameCount();
+    await h.client.paintL0Glow({ x: 1, y: 2, width: 3, height: 4 }, 99);
+    await h.client.paintStream('s1', 'begin');
+    await h.client.paintStream('s1', 'delta', { op: 'upsert', id: 'g', rect: { x: 0, y: 0, width: 8, height: 8 }, kind: 'outline', content: 'glow' });
+    const input = await h.client.pollInput();
+    assert.deepEqual(input.nacks, []);
+    assert.deepEqual(seen.map((r) => r.method), [
+      'frame/create',
+      'frame/close',
+      'frame/count',
+      'paint/l0-glow',
+      'paint/stream',
+      'paint/stream',
+      'input/poll',
+    ]);
+    assert.deepEqual(seen[3]!.params, { rect: { x: 1, y: 2, width: 3, height: 4 }, tsMs: 99 });
+    assert.deepEqual(seen[5]!.params, {
+      streamId: 's1',
+      phase: 'delta',
+      op: { op: 'upsert', id: 'g', rect: { x: 0, y: 0, width: 8, height: 8 }, kind: 'outline', content: 'glow' },
+    });
+    await h.client.shutdown();
+  });
 });

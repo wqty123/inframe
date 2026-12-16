@@ -6,6 +6,8 @@ export * from './spatial.js';
 export * from './layerfs.js';
 export * from './fastpath.js';
 export * from './gaze-stack.js';
+export * from './stream-paint.js';
+export * from './trace.js';
 export * from './reference.js';
 export * from './executor.js';
 export * from './ledger.js';

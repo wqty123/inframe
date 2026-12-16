@@ -18,14 +18,14 @@
 //! | `overlay/apply` | `{ ops: PaintOp[] }` (`upsert`/`remove`/`clear_all`) | `{ applied, activeCount }` |
 //! | `overlay/bounds` | `{}` | `OverlayInfo` |
 //! | `overlay/control` | `ControlRequest` (`info`,`show`,`hide`,`move`,`resize`,`set_bounds`,`recreate`,`reapply_affinity`,`focus_borrow`,`focus_release`,`focus_key`) | `OverlayInfo` |
-//! | `sense/snapshot` | `{ mode?: "primary"\|"monitor"\|"window", monitorIndex?, hwnd?, includePixels?, timeoutMs? }` | `{ frame: FrameMeta, mode, pixelsBase64?, pixelsEncoding? }` |
+//! | `sense/snapshot` | `{ mode?: "primary"\|"monitor"\|"window", monitorIndex?, hwnd?, includePixels?, timeoutMs? }` | `{ frame: FrameMeta, mode, captureQpcMs, pixelsHandle? }` (Base64 only as an explicit opt-in diagnostic) |
 //! | `sense/uia` | `{ maxDepth?, maxNodes?, rootHwnd? }` | `UiaSnapshot` (`{ candidates, nodesVisited, truncated, limits, backend }`) |
 //! | `sense/ocr` | `{ rect?, mode?, monitorIndex?, hwnd?, timeoutMs? }` | `OcrOutput` (`{ words, lines, language?, backend, sourceRect }`) |
 //! | `hotkey/register` | `{ hotkeys: [{ id?, key, modifiers?, repeat? }] }` | `{ registered: [{ id, hotkeyId, key, modifiers }] }` |
 //! | `hotkey/poll` | `{}` | `{ events: [{ hotkeyId, id?, state: "pressed"\|"released" }] }` |
 //! | `act/execute` | `{ action: ActionOp, preview?, permissionMode?, confirmed? }` | `ActionResult` (`{ id, kind, state, summary, undoAvailable, previewed }`) |
 //! | `act/rollback` | `{ id? }` (omitted → LIFO rollback of everything) | `{ rolledBack: string[], count, skipped? }` |
-//! | `input/poll` | `{}` | `{ signals: [{ type: "physical_pointer_takeover", dx, dy } \| { type: "double_esc_panic_stop", intervalMs }] }` |
+//! | `input/poll` | `{}` | `{ signals: [...], nacks: [{ type: "input.nack", reason, ... }] }` — physical takeover / panic-stop preemption receipts |
 //! | `ai/status` | `{}` | `{ backend: "directml"\|"stub", onnxDirectmlCompiled, deviceId, modelCount, models: [ModelSpec], loadedModels, gazeStreamActive, asrSessionActive }` |
 //! | `ai/load-model` | `{ modelId, modelPath }` | `{ modelId, loadedModels }` |
 //! | `ai/gaze` | `{ frame: { width, height, format?, stride?, dataBase64 }, tsMs? }` | `{ tsMs, sample: ExternalGazeSample \| null, lastTsMs }` |
@@ -33,9 +33,14 @@
 //! | `ai/elements` | `{ sourceWidth, sourceHeight, detections: [{ box: [x1,y1,x2,y2], confidence, kind?, label, text? }] }` | `{ count, elements: SceneCandidate[] }` |
 //! | `ai/asr/start` | `{ vocab: string[], speechRmsThreshold? }` | `{ active: true }` |
 //! | `ai/asr/push` | `{ pcmBase64, flush? }` | `{ events, bindableWords, isSpeaking }` |
-//! | `anchor/snapshot` | `{ hwnd, policy?: "on_foreground"\|"follow_surface" }` | `{ foregroundHwnd, windowCount, target: SurfaceVisibility, policy }` (P3 Z-order visible region) |
+//! | `anchor/snapshot` | `{ hwnd, policy?: "on_foreground"\|"follow_surface" }` | `{ foregroundHwnd, windowCount, target: SurfaceVisibility, policy, captureQpcMs }` (P3 Z-order visible region) |
 //! | `anchor/watch` | `{ enable?: boolean }` | `{ watching: boolean }` — `SetWinEventHook` foreground/minimize/location watcher |
 //! | `anchor/poll` | `{}` | `{ events: [{ kind, hwnd }] }` — drains WinEvent callbacks |
+//! | `frame/create` | `{ width, height, stride? }` | `{ frameId, handle, offset, size, width, height, stride, encoding }` — shared memory only, no Base64 |
+//! | `frame/close` | `{ frameId }` | `{ closed: boolean }` |
+//! | `frame/count` | `{}` | `{ count }` |
+//! | `paint/l0-glow` | `{ rect, tsMs? }` | `{ applied, activeCount, elapsedMs, budgetMs, withinBudget }` — L0 reflection paint |
+//! | `paint/stream` | `{ streamId, phase: "begin"\|"delta"\|"ready"\|"cancelled", op?, tsMs? }` | `{ phase, applied, activeCount, active }` — incremental paint stream |
 //! | `shutdown` | `{}` | `{ stopped: true }` — daemon exits after replying |
 //! | `status` | `{}` | `{ initialized, overlay, capabilities, qpc }` (diagnostics) |
 //!
@@ -47,6 +52,8 @@
 use crate::act::{ActionEngine, ActionOp, ActError, ExecuteOptions, PermissionMode, RollbackReport};
 use crate::ai::AiError;
 use crate::anchor::{capture_snapshot, snapshot_json, VisibilityPolicy, WinEventWatcher};
+use crate::frame::FrameRegistry;
+use crate::l0::{micro_glow_ops, within_l0_budget, L0_BUDGET_MS};
 use crate::ai_service::{
     AiService, AsrPushParams, AsrStartParams, ElementsParams, GazeParams, LoadModelParams,
     SegmentParams,
@@ -59,6 +66,8 @@ use crate::sense::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSION: &str = "inframe-win-layer1/1";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -306,6 +315,9 @@ pub struct Daemon {
     actions: ActionEngine,
     ai: AiService,
     anchor_events: WinEventWatcher,
+    frames: FrameRegistry,
+    paint_streams: HashSet<String>,
+    last_capture_qpc_ms: u64,
     os_build: u32,
 }
 
@@ -328,6 +340,9 @@ impl Daemon {
             actions: ActionEngine::new(),
             ai: AiService::default(),
             anchor_events: WinEventWatcher::new(),
+            frames: FrameRegistry::default(),
+            paint_streams: HashSet::new(),
+            last_capture_qpc_ms: 0,
             os_build: crate::host::os_build_number(),
         }
     }
@@ -381,6 +396,20 @@ impl Daemon {
         } else {
             Err(IpcError::new("NOT_INITIALIZED", "call `init` before using this method"))
         }
+    }
+
+    /// Strictly increasing QPC-derived timestamp carried through every frame
+    /// and context snapshot for the 5-stage latency trace.
+    fn next_capture_qpc_ms(&mut self) -> u64 {
+        let qpc = crate::host::qpc_handshake();
+        let now = (qpc.counter.saturating_mul(1_000) / qpc.frequency.max(1)).max(0) as u64;
+        let monotonic = if now > self.last_capture_qpc_ms {
+            now
+        } else {
+            self.last_capture_qpc_ms.saturating_add(1)
+        };
+        self.last_capture_qpc_ms = monotonic;
+        monotonic
     }
 
     fn resolve_capture_mode(p: &SnapshotParams) -> Result<CaptureMode, IpcError> {
@@ -469,6 +498,8 @@ impl Daemon {
 
     fn shutdown(&mut self) -> Result<Value, IpcError> {
         self.anchor_events.stop();
+        self.paint_streams.clear();
+        self.frames = FrameRegistry::default();
         self.capture.stop();
         if let Some(mut i) = self.input.take() {
             i.stop();
@@ -532,9 +563,11 @@ impl Daemon {
                 let include_pixels = p.include_pixels.unwrap_or(false);
                 let timeout = p.timeout_ms.unwrap_or(3000).min(30_000);
                 let frame = self.capture.frame(mode, timeout)?;
+                let capture_qpc_ms = self.next_capture_qpc_ms();
                 let mut out = json!({
                     "frame": frame.meta,
                     "mode": mode.label(),
+                    "captureQpcMs": capture_qpc_ms,
                 });
                 if include_pixels {
                     if frame.pixels.len() > 32 * 1024 * 1024 {
@@ -619,7 +652,23 @@ impl Daemon {
                     .as_ref()
                     .ok_or_else(|| IpcError::new("INPUT_HOOK_UNAVAILABLE", "input monitoring is not enabled"))?;
                 let signals: Vec<SignalRecord> = monitor.poll().map_err(|(c, m)| IpcError::new(&c, m))?;
-                Ok(json!({ "signals": signals }))
+                let nacks: Vec<Value> = signals
+                    .iter()
+                    .map(|signal| match signal {
+                        SignalRecord::PhysicalPointerTakeover { dx, dy } => json!({
+                            "type": "input.nack",
+                            "reason": "physical_pointer_takeover",
+                            "dx": dx,
+                            "dy": dy,
+                        }),
+                        SignalRecord::DoubleEscPanicStop { interval_ms } => json!({
+                            "type": "input.nack",
+                            "reason": "panic_stop",
+                            "intervalMs": interval_ms,
+                        }),
+                    })
+                    .collect();
+                Ok(json!({ "signals": signals, "nacks": nacks }))
             }
             "ai/status" => {
                 if !self.enabled.ai {
@@ -683,7 +732,9 @@ impl Daemon {
                     Some(other) => return Err(IpcError::new("INVALID_PARAMS", format!("unknown anchor policy '{other}'"))),
                 };
                 let snapshot = capture_snapshot().map_err(|e| IpcError::new("ANCHOR_UNAVAILABLE", e))?;
-                Ok(snapshot_json(&snapshot, p.hwnd, policy))
+                let mut out = snapshot_json(&snapshot, p.hwnd, policy);
+                out["captureQpcMs"] = json!(self.next_capture_qpc_ms());
+                Ok(out)
             }
             "anchor/watch" => {
                 #[derive(Deserialize)]
@@ -700,6 +751,109 @@ impl Daemon {
                 Ok(json!({ "watching": self.anchor_events.is_running() }))
             }
             "anchor/poll" => Ok(json!({ "events": self.anchor_events.drain() })),
+            "frame/create" => {
+                if !self.enabled.capture {
+                    return Err(IpcError::new("CAPTURE_DISABLED", "capture capability is not enabled"));
+                }
+                #[derive(Deserialize)]
+                struct P {
+                    width: u32,
+                    height: u32,
+                    #[serde(default)]
+                    stride: Option<u32>,
+                }
+                let p: P = Self::parse(params)?;
+                let meta = self.frames.create(p.width, p.height, p.stride)
+                    .map_err(|e| IpcError::new("FRAME_UNAVAILABLE", e))?;
+                Ok(serde_json::to_value(meta).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
+            "frame/close" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(rename = "frameId")]
+                    frame_id: String,
+                }
+                let p: P = Self::parse(params)?;
+                Ok(json!({ "closed": self.frames.close(&p.frame_id) }))
+            }
+            "frame/count" => Ok(json!({ "count": self.frames.len() })),
+            "paint/l0-glow" => {
+                #[derive(Deserialize)]
+                struct P {
+                    rect: Rect,
+                    #[serde(default, rename = "tsMs")]
+                    ts_ms: Option<u64>,
+                }
+                let p: P = Self::parse(params)?;
+                let ts_ms = p.ts_ms.unwrap_or_else(|| {
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+                });
+                let ops = micro_glow_ops(p.rect, ts_ms);
+                let overlay = self.overlay_ref()?;
+                let started = Instant::now();
+                let report: ApplyReport = overlay.apply(&ops)?;
+                let elapsed = started.elapsed().as_millis();
+                Ok(json!({
+                    "applied": report.applied,
+                    "activeCount": report.active_count,
+                    "elapsedMs": elapsed,
+                    "budgetMs": L0_BUDGET_MS,
+                    "withinBudget": within_l0_budget(elapsed),
+                }))
+            }
+            "paint/stream" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(rename = "streamId")]
+                    stream_id: String,
+                    phase: String,
+                    #[serde(default)]
+                    op: Option<PaintOp>,
+                    #[serde(default, rename = "tsMs")]
+                    ts_ms: Option<u64>,
+                }
+                let p: P = Self::parse(params)?;
+                let _ = p.ts_ms;
+                let applied = match p.phase.as_str() {
+                    "begin" => {
+                        if p.op.is_some() {
+                            return Err(IpcError::new("INVALID_PARAMS", "begin must not carry an op"));
+                        }
+                        self.paint_streams.insert(p.stream_id.clone());
+                        0
+                    }
+                    "delta" => {
+                        if !self.paint_streams.contains(&p.stream_id) {
+                            return Err(IpcError::new("INVALID_PARAMS", "delta requires a begun stream"));
+                        }
+                        let op = p.op.ok_or_else(|| IpcError::new("INVALID_PARAMS", "delta requires an op"))?;
+                        let report: ApplyReport = self.overlay_ref()?.apply(std::slice::from_ref(&op))?;
+                        report.applied
+                    }
+                    "ready" => {
+                        if !self.paint_streams.remove(&p.stream_id) {
+                            return Err(IpcError::new("INVALID_PARAMS", "ready requires a begun stream"));
+                        }
+                        0
+                    }
+                    "cancelled" => {
+                        self.paint_streams.remove(&p.stream_id);
+                        if let Some(PaintOp::Upsert { id, .. }) = p.op {
+                            let report: ApplyReport = self.overlay_ref()?.apply(&[PaintOp::Remove { id }])?;
+                            report.applied
+                        } else {
+                            0
+                        }
+                    }
+                    other => return Err(IpcError::new("INVALID_PARAMS", format!("unknown paint phase '{other}'"))),
+                };
+                Ok(json!({
+                    "phase": p.phase,
+                    "applied": applied,
+                    "activeCount": self.overlay_ref()?.info()?.active_ops,
+                    "active": self.paint_streams.contains(&p.stream_id),
+                }))
+            }
             other => Err(IpcError::new("METHOD_NOT_FOUND", format!("unknown method '{other}'"))),
         }
     }
@@ -770,6 +924,67 @@ mod tests {
             let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
             assert_eq!(v["error"]["code"], "ANCHOR_UNAVAILABLE", "{v}");
         }
+    }
+
+    #[test]
+    fn issue40_ipc_methods_are_wired() {
+        let mut d = Daemon::new();
+        let (l, _) = d.handle_line(
+            r#"{"id":1,"method":"init","params":{"capabilities":{"overlay":true,"capture":true,"uia":false,"hotkey":false,"ocr":false,"input":true,"actions":false,"ai":false}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":2,"method":"frame/create","params":{"width":4,"height":4}}"#);
+        let line = l.unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["frameId"], "frame-1");
+        assert!(v["result"]["handle"].as_i64().unwrap() != 0);
+        assert!(!line.to_lowercase().contains("base64"), "frame IPC must not inline pixels");
+
+        let (l, _) = d.handle_line(r#"{"id":3,"method":"frame/count","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["result"]["count"], 1, "{v}");
+        let (l, _) = d.handle_line(r#"{"id":4,"method":"frame/close","params":{"frameId":"frame-1"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["result"]["closed"], true, "{v}");
+
+        for (id, phase, op) in [
+            (5, "begin", ""),
+            (6, "delta", r#","op":{"op":"upsert","id":"s-op","rect":{"x":0,"y":0,"width":8,"height":8},"kind":"outline","content":"glow"}"#),
+            (7, "ready", ""),
+        ] {
+            let req = format!(r#"{{"id":{id},"method":"paint/stream","params":{{"streamId":"s1","phase":"{phase}"{op}}}}}"#);
+            let (l, _) = d.handle_line(&req);
+            let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["result"]["phase"], phase);
+            if phase == "delta" {
+                assert_eq!(v["result"]["applied"], 1, "{v}");
+                assert_eq!(v["result"]["active"], true);
+            }
+        }
+
+        let (l, _) = d.handle_line(r#"{"id":8,"method":"paint/l0-glow","params":{"rect":{"x":0,"y":0,"width":16,"height":16},"tsMs":42}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["budgetMs"], 16);
+        assert_eq!(v["result"]["applied"], 1);
+
+        let (l, _) = d.handle_line(r#"{"id":9,"method":"input/poll","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["nacks"].is_array(), "{v}");
+
+        let mut qpc_ms = Vec::new();
+        for id in [10, 11] {
+            let req = format!(r#"{{"id":{id},"method":"anchor/snapshot","params":{{"hwnd":1}}}}"#);
+            let (l, _) = d.handle_line(&req);
+            let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+            qpc_ms.push(v["result"]["captureQpcMs"].as_u64().expect("captureQpcMs"));
+        }
+        assert!(qpc_ms[1] > qpc_ms[0], "QPC timestamps must be strictly monotonic: {qpc_ms:?}");
     }
 
     #[test]

@@ -90,6 +90,25 @@ export interface SpatialLwwValue {
   readonly ts: number;
 }
 
+/** Optimistically locked current-state row (issue #40 §3). */
+export interface SpatialStateRecord {
+  readonly version: number;
+  readonly value: unknown;
+}
+
+export interface SpatialWriteResult {
+  readonly ok: boolean;
+  readonly version: number;
+}
+
+export interface HistoryBlob {
+  readonly id: string;
+  readonly baseId: string;
+  readonly kind: string;
+  readonly createdAt: number;
+  readonly payload: unknown;
+}
+
 export interface SpatialStore {
   putCommit(commit: SpatialCommit): void;
   getCommit(id: string): SpatialCommit | null;
@@ -97,7 +116,17 @@ export interface SpatialStore {
   /** Returns true when the write wins by timestamp. */
   putLww(key: string, value: unknown, ts: number): boolean;
   getLww(key: string): SpatialLwwValue | null;
+  /** Applies only when `expectedVersion` matches, then increments the version. */
+  writeState(baseId: string, value: unknown, expectedVersion: number): SpatialWriteResult;
+  readState(baseId: string): SpatialStateRecord | null;
+  putHistoryBlob(blob: HistoryBlob): void;
+  getHistoryBlob(id: string): HistoryBlob | null;
+  listHistoryBlobs(baseId: string, offset?: number, limit?: number): readonly HistoryBlob[];
   close(): void;
+}
+
+export function historyBlobId(blob: Omit<HistoryBlob, 'id'>): string {
+  return hashCanonical(blob);
 }
 
 function cloneObject(object: SpatialObject): SpatialObject {
@@ -303,6 +332,8 @@ export class SpatialWorkspace {
 export class InMemorySpatialStore implements SpatialStore {
   private readonly commits = new Map<string, SpatialCommit>();
   private readonly lww = new Map<string, SpatialLwwValue>();
+  private readonly states = new Map<string, SpatialStateRecord>();
+  private readonly blobs = new Map<string, HistoryBlob>();
 
   putCommit(commit: SpatialCommit): void {
     this.commits.set(commit.id, commit);
@@ -330,9 +361,39 @@ export class InMemorySpatialStore implements SpatialStore {
     return this.lww.get(key) ?? null;
   }
 
+  writeState(baseId: string, value: unknown, expectedVersion: number): SpatialWriteResult {
+    const current = this.states.get(baseId);
+    const version = current?.version ?? 0;
+    if (version !== expectedVersion) return { ok: false, version };
+    const next = { version: version + 1, value };
+    this.states.set(baseId, next);
+    return { ok: true, version: next.version };
+  }
+
+  readState(baseId: string): SpatialStateRecord | null {
+    return this.states.get(baseId) ?? null;
+  }
+
+  putHistoryBlob(blob: HistoryBlob): void {
+    this.blobs.set(blob.id || historyBlobId(blob), blob);
+  }
+
+  getHistoryBlob(id: string): HistoryBlob | null {
+    return this.blobs.get(id) ?? null;
+  }
+
+  listHistoryBlobs(baseId: string, offset = 0, limit = 20): readonly HistoryBlob[] {
+    return [...this.blobs.values()]
+      .filter((blob) => blob.baseId === baseId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(offset, offset + limit);
+  }
+
   close(): void {
     this.commits.clear();
     this.lww.clear();
+    this.states.clear();
+    this.blobs.clear();
   }
 }
 
@@ -365,6 +426,20 @@ export async function openSqliteSpatialStore(dbPath: string): Promise<SpatialSto
         value_json TEXT NOT NULL,
         ts INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS spatial_state (
+        base_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        value_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS history_blobs (
+        id TEXT PRIMARY KEY,
+        base_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS history_blobs_base_idx
+        ON history_blobs(base_id, created_at DESC);
       COMMIT;
     `);
   } catch (err) {
@@ -377,6 +452,18 @@ export async function openSqliteSpatialStore(dbPath: string): Promise<SpatialSto
     if (closed) throw new Error('SqliteSpatialStore is closed');
   };
   const parseCommit = (row: unknown): SpatialCommit => JSON.parse((row as { payload_json: string }).payload_json) as SpatialCommit;
+  const parseBlob = (row: unknown): HistoryBlob => {
+    const value = row as {
+      id: string; base_id: string; kind: string; created_at: number; payload_json: string;
+    };
+    return {
+      id: value.id,
+      baseId: value.base_id,
+      kind: value.kind,
+      createdAt: value.created_at,
+      payload: JSON.parse(value.payload_json) as unknown,
+    };
+  };
 
   return {
     putCommit(commit) {
@@ -421,6 +508,61 @@ export async function openSqliteSpatialStore(dbPath: string): Promise<SpatialSto
         | { value_json: string; ts: number }
         | undefined;
       return row ? { value: JSON.parse(row.value_json) as unknown, ts: row.ts } : null;
+    },
+    writeState(baseId, value, expectedVersion) {
+      ensureOpen();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db.prepare('SELECT version FROM spatial_state WHERE base_id = ?').get(baseId) as
+          | { version: number }
+          | undefined;
+        const version = row?.version ?? 0;
+        if (version !== expectedVersion) {
+          db.exec('ROLLBACK');
+          return { ok: false, version };
+        }
+        const next = version + 1;
+        db.prepare(`
+          INSERT INTO spatial_state (base_id, version, value_json) VALUES (?, ?, ?)
+          ON CONFLICT(base_id) DO UPDATE SET version = excluded.version, value_json = excluded.value_json
+        `).run(baseId, next, canonicalJson(value));
+        db.exec('COMMIT');
+        return { ok: true, version: next };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    readState(baseId) {
+      ensureOpen();
+      const row = db.prepare('SELECT version, value_json FROM spatial_state WHERE base_id = ?').get(baseId) as
+        | { version: number; value_json: string }
+        | undefined;
+      return row ? { version: row.version, value: JSON.parse(row.value_json) as unknown } : null;
+    },
+    putHistoryBlob(blob) {
+      ensureOpen();
+      const id = blob.id || historyBlobId(blob);
+      db.prepare(`
+        INSERT INTO history_blobs (id, base_id, kind, created_at, payload_json) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          base_id = excluded.base_id,
+          kind = excluded.kind,
+          created_at = excluded.created_at,
+          payload_json = excluded.payload_json
+      `).run(id, blob.baseId, blob.kind, blob.createdAt, canonicalJson(blob.payload));
+    },
+    getHistoryBlob(id) {
+      ensureOpen();
+      const row = db.prepare('SELECT * FROM history_blobs WHERE id = ?').get(id);
+      return row ? parseBlob(row) : null;
+    },
+    listHistoryBlobs(baseId, offset = 0, limit = 20) {
+      ensureOpen();
+      const rows = db.prepare(
+        'SELECT * FROM history_blobs WHERE base_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      ).all(baseId, limit, offset) as unknown[];
+      return rows.map(parseBlob);
     },
     close() {
       if (closed) return;
