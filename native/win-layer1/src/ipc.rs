@@ -13,9 +13,9 @@ use crate::protocol::{
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
 use serde_json::Value;
-use std::sync::Arc;
 #[cfg(windows)]
-use std::{collections::HashMap, sync::Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub fn decode_rle_mask8(mask: &crate::ai_service::SegmentationMaskRle) -> Vec<u8> {
     let total = mask.width as usize * mask.height as usize;
@@ -76,6 +76,7 @@ pub struct Layer1Daemon {
     pub actions: crate::act::ActionExecutor,
     #[cfg(windows)]
     prepared_input_sequences: Mutex<HashMap<String, u64>>,
+    last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
 }
 
 #[cfg(windows)]
@@ -191,7 +192,26 @@ impl Layer1Daemon {
             actions: crate::act::ActionExecutor::new(),
             #[cfg(windows)]
             prepared_input_sequences: Mutex::new(HashMap::new()),
+            last_emitted_pointer: Mutex::new(None),
         })
+    }
+
+    fn throttle_pointer_sample(&self, sample: PointerSample) -> Option<PointerSample> {
+        let mut last = self.last_emitted_pointer.lock().ok()?;
+        let should_emit = match *last {
+            Some((last_x, last_y, last_ts)) => {
+                sample.x != last_x
+                    || sample.y != last_y
+                    || sample.ts_ms.saturating_sub(last_ts) >= 200
+            }
+            None => true,
+        };
+        if should_emit {
+            *last = Some((sample.x, sample.y, sample.ts_ms));
+            Some(sample)
+        } else {
+            None
+        }
     }
 
     pub fn handle_rpc(
@@ -206,7 +226,8 @@ impl Layer1Daemon {
                     Ok(params) => match self.sense.observe(&params) {
                         Ok(mut result) => {
                             result.foreground_window = query_foreground_window_info();
-                            result.pointer = query_pointer_sample();
+                            result.pointer = query_pointer_sample()
+                                .and_then(|sample| self.throttle_pointer_sample(sample));
                             result.gaze_samples = self.ai.drain_gaze_samples();
                             result.asr_word_events = self.ai.drain_asr_events();
                             result.input_nacks = self.input_preemption.drain();

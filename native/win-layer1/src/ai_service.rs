@@ -1023,12 +1023,6 @@ fn asr_worker_loop(
 }
 
 #[cfg(windows)]
-enum AudioChunk {
-    F32(Vec<f32>),
-    I16(Vec<i16>),
-}
-
-#[cfg(windows)]
 fn feed_asr_samples(
     asr: &mut SherpaStreamingAsr,
     shared: &Arc<Mutex<AiSharedState>>,
@@ -1062,7 +1056,7 @@ fn run_asr_pipeline(
 ) -> AiResult<()> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::SampleFormat;
-    use std::sync::mpsc;
+    use ringbuf::traits::{Consumer, Producer, Split};
 
     let mut asr = SherpaStreamingAsr::create(api, &config.asr)?;
     let vad_enabled = env_truthy("INFRAME_VAD_ENABLED").unwrap_or(true);
@@ -1101,30 +1095,37 @@ fn run_asr_pipeline(
     let channels = usize::from(stream_config.channels);
     let source_rate = stream_config.sample_rate;
     let target_rate = config.asr.sample_rate as u32;
-    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>();
+    // Keep two seconds of interleaved input in a preallocated SPSC ring. The realtime
+    // WASAPI callback must never allocate or block on the ASR worker; heap allocation in
+    // that callback was causing input overruns whenever the rest of Layer 1 became busy.
+    let ring_capacity = (source_rate as usize)
+        .saturating_mul(channels)
+        .saturating_mul(2)
+        .max(8_192);
+    let ring = ringbuf::HeapRb::<f32>::new(ring_capacity);
+    let (mut audio_producer, mut audio_consumer) = ring.split();
     let err_fn = |err| {
         tracing::warn!(error = %err, "microphone input stream error");
     };
     let stream = match sample_format {
         SampleFormat::F32 => {
-            let audio_tx = audio_tx.clone();
             device.build_input_stream(
                 stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    // Keep the realtime callback allocation/computation-light: copy the driver
-                    // chunk and let the worker thread perform mono mixing and resampling.
-                    let _ = audio_tx.send(AudioChunk::F32(data.to_vec()));
+                    // Lock-free copy only: no heap allocation or blocking in the realtime callback.
+                    let _ = audio_producer.push_iter(data.iter().copied());
                 },
                 err_fn,
                 None,
             )
         }
         SampleFormat::I16 => {
-            let audio_tx = audio_tx.clone();
             device.build_input_stream(
                 stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let _ = audio_tx.send(AudioChunk::I16(data.to_vec()));
+                    // Integer-to-float conversion is arithmetic-only and stays bounded per sample.
+                    let _ = audio_producer
+                        .push_iter(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 },
                 err_fn,
                 None,
@@ -1148,78 +1149,67 @@ fn run_asr_pipeline(
     let mut pre_roll = VecDeque::with_capacity(pre_roll_capacity);
     let mut vad_speech_active = false;
     let mut trailing_silence_samples = 0_usize;
+    let mut interleaved = Vec::with_capacity((source_rate as usize / 10).max(channels));
     while !stop.load(Ordering::SeqCst) {
-        match audio_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(chunk) => {
-                let samples = match chunk {
-                    AudioChunk::F32(data) => {
-                        resample_mono_linear(&data, channels, source_rate, target_rate)
-                    }
-                    AudioChunk::I16(data) => {
-                        let float_samples = data
-                            .iter()
-                            .map(|sample| *sample as f32 / i16::MAX as f32)
-                            .collect::<Vec<_>>();
-                        resample_mono_linear(&float_samples, channels, source_rate, target_rate)
-                    }
-                };
-                if samples.is_empty() {
-                    continue;
-                }
-                if let Some(vad) = vad.as_mut() {
-                    // Silero runs continuously because it is orders of magnitude cheaper than
-                    // transducer decoding. The recognizer only sees a small pre-roll plus speech
-                    // and trailing silence, so idle browsing costs no ASR inference or tokens.
-                    if !vad_speech_active {
-                        pre_roll.extend(samples.iter().copied());
-                        while pre_roll.len() > pre_roll_capacity {
-                            pre_roll.pop_front();
-                        }
-                    }
-                    // Drain completed VAD segments to bound sherpa's internal queue. The live
-                    // detected flag plus our pre-roll is what feeds low-latency streaming ASR.
-                    let _ = vad.push_audio(&samples);
-                    if vad.detected() {
-                        trailing_silence_samples = 0;
-                        if !vad_speech_active {
-                            vad_speech_active = true;
-                            asr.reset();
-                            let pre_roll_ms =
-                                ((pre_roll.len() as u64) * 1000) / u64::from(target_rate.max(1));
-                            stream_base_ts = now_ms().saturating_sub(pre_roll_ms);
-                            let pending = pre_roll.drain(..).collect::<Vec<_>>();
-                            if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &pending)? {
-                                vad_speech_active = false;
-                            }
-                        } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)?
-                        {
-                            vad_speech_active = false;
-                            trailing_silence_samples = 0;
-                        }
-                    } else if vad_speech_active {
-                        if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
-                            vad_speech_active = false;
-                            trailing_silence_samples = 0;
-                        } else {
-                            trailing_silence_samples += samples.len();
-                            if trailing_silence_samples >= trailing_limit {
-                                vad_speech_active = false;
-                                trailing_silence_samples = 0;
-                                asr.reset();
-                                stream_base_ts = now_ms();
-                                pre_roll.clear();
-                            }
-                        }
-                    }
-                } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
-                    // Continuous fallback preserves previous behavior when the VAD model is absent.
-                }
+        interleaved.clear();
+        while let Some(sample) = audio_consumer.try_pop() {
+            interleaved.push(sample);
+        }
+        if interleaved.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        {
+            let samples = resample_mono_linear(&interleaved, channels, source_rate, target_rate);
+            if samples.is_empty() {
+                continue;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AiError::InvalidInput(
-                    "microphone audio channel disconnected".into(),
-                ));
+            if let Some(vad) = vad.as_mut() {
+                // Silero runs continuously because it is orders of magnitude cheaper than
+                // transducer decoding. The recognizer only sees a small pre-roll plus speech
+                // and trailing silence, so idle browsing costs no ASR inference or tokens.
+                if !vad_speech_active {
+                    pre_roll.extend(samples.iter().copied());
+                    while pre_roll.len() > pre_roll_capacity {
+                        pre_roll.pop_front();
+                    }
+                }
+                // Drain completed VAD segments to bound sherpa's internal queue. The live
+                // detected flag plus our pre-roll is what feeds low-latency streaming ASR.
+                let _ = vad.push_audio(&samples);
+                if vad.detected() {
+                    trailing_silence_samples = 0;
+                    if !vad_speech_active {
+                        vad_speech_active = true;
+                        asr.reset();
+                        let pre_roll_ms =
+                            ((pre_roll.len() as u64) * 1000) / u64::from(target_rate.max(1));
+                        stream_base_ts = now_ms().saturating_sub(pre_roll_ms);
+                        let pending = pre_roll.drain(..).collect::<Vec<_>>();
+                        if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &pending)? {
+                            vad_speech_active = false;
+                        }
+                    } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                        vad_speech_active = false;
+                        trailing_silence_samples = 0;
+                    }
+                } else if vad_speech_active {
+                    if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                        vad_speech_active = false;
+                        trailing_silence_samples = 0;
+                    } else {
+                        trailing_silence_samples += samples.len();
+                        if trailing_silence_samples >= trailing_limit {
+                            vad_speech_active = false;
+                            trailing_silence_samples = 0;
+                            asr.reset();
+                            stream_base_ts = now_ms();
+                            pre_roll.clear();
+                        }
+                    }
+                }
+            } else if feed_asr_samples(&mut asr, shared, &mut stream_base_ts, &samples)? {
+                // Continuous fallback preserves previous behavior when the VAD model is absent.
             }
         }
     }
