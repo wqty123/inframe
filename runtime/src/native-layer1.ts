@@ -938,7 +938,7 @@ export class Layer1RuntimeConnector {
     this.latestVisualSamples = native.visualSamples ?? [];
     this.runtime.ingestVisualSamples(this.latestVisualSamples);
     for (const event of native.asrWordEvents) {
-      this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.endMs });
+      this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
       this.maybeSegmentDeicticReference(event);
     }
     if (includeScene) {

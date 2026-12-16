@@ -124,6 +124,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
     assert.equal(focus.focus.gaze?.y, 25);
     assert.equal(focus.focus.resolvedCandidate?.label, 'OK');
     assert.equal(focus.focus.deicticRefs.some((ref) => ref.phrase === 'this'), true);
+    assert.equal(focus.focus.deicticRefs.find((ref) => ref.phrase === 'this')?.spokenTs, 10);
     assert.equal(runtime.recall({ text: 'press ok' }).length, 1);
 
     await connector.act({
