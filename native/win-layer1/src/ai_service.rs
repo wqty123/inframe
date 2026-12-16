@@ -1131,6 +1131,9 @@ fn feed_asr_samples(
         .map(|mut event| {
             event.start_ms += *stream_base_ts;
             event.end_ms += *stream_base_ts;
+            let emitted = now_ms();
+            event.end_to_emit_ms = Some(emitted as i64 - event.end_ms as i64);
+            event.emitted_ts_ms = Some(emitted);
             event
         })
         .collect();

@@ -531,6 +531,13 @@ mod platform {
                 .map(|meta| meta.clone())
         }
 
+        pub fn has_pending_hotkeys(&self) -> bool {
+            self.hotkey_events
+                .lock()
+                .map(|events| !events.is_empty())
+                .unwrap_or(false)
+        }
+
         pub fn latest_roi_frame(
             &self,
             roi: crate::protocol::Rect,
@@ -1078,6 +1085,10 @@ impl SenseHandle {
 
     pub fn latest_capture_meta(&self) -> Result<Option<CaptureFrameMeta>, String> {
         Ok(None)
+    }
+
+    pub fn has_pending_hotkeys(&self) -> bool {
+        false
     }
 
     pub fn latest_roi_frame(

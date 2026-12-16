@@ -1021,6 +1021,13 @@ pub struct AsrWordEvent {
     pub start_ms: u64,
     pub end_ms: u64,
     pub is_final: bool,
+    /// Wall-clock emission time after local decode. `end_to_emit_ms` is signed because
+    /// streaming decode can emit a word slightly before the conservative next-token onset
+    /// used as its end timestamp; negative means the event led the nominal word end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_to_emit_ms: Option<i64>,
 }
 
 pub fn is_deictic_word(text: &str) -> bool {
@@ -1087,6 +1094,8 @@ pub fn extract_deictic_events(
                 start_ms: (start_sec * 1000.0).max(0.0) as u64,
                 end_ms: (end_sec * 1000.0).max(0.0) as u64,
                 is_final,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
             });
             occupied_until = end + 1;
         }
@@ -2789,6 +2798,8 @@ mod tests {
                 start_ms: 330,
                 end_ms: 380,
                 is_final: true,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
             })
             .unwrap();
         assert_eq!(
@@ -2804,7 +2815,9 @@ mod tests {
                 text: "button".into(),
                 start_ms: 330,
                 end_ms: 380,
-                is_final: true
+                is_final: true,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
             })
             .is_none());
     }

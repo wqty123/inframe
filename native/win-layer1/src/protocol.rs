@@ -393,6 +393,10 @@ pub struct ObserveRequest {
     /// to this ROI so deictic requests avoid full-screen scans whenever possible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roi: Option<Rect>,
+    /// Optional long-poll window used by the runtime reflex loop. The daemon returns as
+    /// soon as a voice/hotkey trigger is pending instead of adding a fixed polling quantum.
+    #[serde(default)]
+    pub wait_events_ms: u64,
 }
 
 impl Default for ObserveRequest {
@@ -405,6 +409,7 @@ impl Default for ObserveRequest {
             max_uia_nodes: default_uia_nodes(),
             visual_samples: Vec::new(),
             roi: None,
+            wait_events_ms: 0,
         }
     }
 }

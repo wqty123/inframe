@@ -311,19 +311,37 @@ impl Layer1Daemon {
         match request.method.as_str() {
             METHOD_OBSERVE => {
                 match serde_json::from_value::<ObserveRequest>(request.params.clone()) {
-                    Ok(params) => match self.sense.observe(&params) {
-                        Ok(mut result) => {
-                            result.foreground_window = query_foreground_window_info();
-                            result.pointer = query_pointer_sample()
-                                .and_then(|sample| self.throttle_pointer_sample(sample));
-                            result.gaze_samples = self.ai.drain_gaze_samples();
-                            result.asr_word_events = self.ai.drain_asr_events();
-                            result.input_nacks = self.input_preemption.drain();
-                            result.ai_status = Some(self.ai.status());
-                            RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
+                    Ok(params) => {
+                        if params.wait_events_ms > 0 {
+                            let started = std::time::Instant::now();
+                            let budget =
+                                std::time::Duration::from_millis(params.wait_events_ms.min(250));
+                            while started.elapsed() < budget {
+                                if self.ai.status().buffered_asr_events > 0
+                                    || self.sense.has_pending_hotkeys()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                         }
-                        Err(err) => RpcResponse::err(id, -32010, err),
-                    },
+                        match self.sense.observe(&params) {
+                            Ok(mut result) => {
+                                result.foreground_window = query_foreground_window_info();
+                                result.pointer = query_pointer_sample()
+                                    .and_then(|sample| self.throttle_pointer_sample(sample));
+                                result.gaze_samples = self.ai.drain_gaze_samples();
+                                result.asr_word_events = self.ai.drain_asr_events();
+                                result.input_nacks = self.input_preemption.drain();
+                                result.ai_status = Some(self.ai.status());
+                                RpcResponse::ok(
+                                    id,
+                                    serde_json::to_value(result).unwrap_or(Value::Null),
+                                )
+                            }
+                            Err(err) => RpcResponse::err(id, -32010, err),
+                        }
+                    }
                     Err(err) => RpcResponse::err(
                         id,
                         -32602,

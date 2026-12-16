@@ -53,6 +53,7 @@ export interface NativeObserveRequest {
   readonly maxUiaNodes?: number;
   readonly visualSamples?: readonly NativeVisualSampleRequest[];
   readonly roi?: Rect;
+  readonly waitEventsMs?: number;
 }
 
 export interface NativeGazeSample {
@@ -71,6 +72,9 @@ export interface NativeAsrWordEvent {
   readonly startMs: number;
   readonly endMs: number;
   readonly isFinal: boolean;
+  readonly emittedTsMs?: number;
+  /** Signed local decode overhead; negative means streaming emission led nominal word end. */
+  readonly endToEmitMs?: number;
 }
 
 export interface NativeAiStatus {
@@ -669,6 +673,8 @@ export interface Layer1RuntimeConnectorOptions {
   readonly pollMs?: number;
   /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
   readonly scenePollMs?: number;
+  /** Long-poll budget for voice/hotkey events; the daemon normally answers before pollMs. */
+  readonly eventWaitMs?: number;
   readonly observe?: NativeObserveRequest;
   readonly maxCandidates?: number;
 }
@@ -894,6 +900,7 @@ export class Layer1RuntimeConnector {
       uiaDepth: 4,
       maxUiaNodes: 512,
       visualSamples: this.visualSampleRequests(),
+      waitEventsMs: this.options.eventWaitMs ?? 40,
       ...this.options.observe,
     });
     const captureMs = performance.now() - captureStart;
@@ -1246,7 +1253,11 @@ export class Layer1RuntimeConnector {
         // The daemon may be restarting; polling remains best-effort while explicit paint/act calls surface errors.
       } finally {
         this.polling = false;
-        this.timer = setTimeout(() => void tick(), pollMs);
+        // With event long-polling the wait already provides the idle cadence. Scheduling
+        // another fixed poll quantum here would reintroduce up to pollMs of voice latency.
+        const longPollMs = this.options.observe?.waitEventsMs ?? this.options.eventWaitMs ?? 40;
+        const nextDelay = longPollMs > 0 ? 0 : pollMs;
+        this.timer = setTimeout(() => void tick(), nextDelay);
         this.timer.unref();
       }
     };
