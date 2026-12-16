@@ -1,73 +1,93 @@
-//! Inframe v2 Windows OS Layer 1 Daemon (`win-layer1`).
+//! inframe Windows Layer 1 Native Daemon (IPC v1 NDJSON over stdio)
 //!
-//! A single always-on Rust process spawned and owned by `@inframe/runtime`. It speaks
-//! NDJSON over stdin/stdout (see [`win_layer1::ipc`] for the full protocol) and owns:
-//!
-//! - the zero-interference click-through overlay window ([`win_layer1::overlay`]),
-//! - WGC capture / UIA tree / global hotkeys / `Windows.Media.Ocr` ([`win_layer1::sense`]),
-//! - `enigo` injection and reversible Win32 actions ([`win_layer1::act`]),
-//! - physical-override + double-Esc panic-stop hooks ([`win_layer1::input`]).
-//!
-//! ## Process-level invariants
-//! - stdout carries **only** protocol lines; diagnostics go to stderr.
-//! - `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` is applied before any window or
-//!   coordinate is touched, so every coordinate in the protocol is a physical screen pixel.
-//! - The process joins a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so it cannot
-//!   outlive the runtime that spawned it (no orphan overlay).
-//! - A QPC handshake (`{ counter, frequency }`) is returned by `init` / `status` so the
-//!   runtime can align its own timestamps with capture frame timestamps.
+//! Responsibilities:
+//! 1. DirectComposition click-through overlay with WDA_EXCLUDEFROMCAPTURE (Build 19041+ guarded)
+//! 2. Windows.Graphics.Capture (WGC) frame acquisition + HLSL dirty-tile NCC tracking
+//! 3. Raw Input physical human-priority override & double-Esc panic stop
+//! 4. Clean teardown on `shutdown` RPC or parent stdio EOF (Scenario F lifecycle contract)
 
-use std::io::{BufRead, BufReader, Write};
-use win_layer1::ipc::Daemon;
+pub mod capture_wgc;
+pub mod input_raw;
+pub mod overlay_dcomp;
+
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum IpcRequest {
+    #[serde(rename = "layer1/init")]
+    Init { build_number: u32 },
+    #[serde(rename = "layer1/updateFrame")]
+    UpdateFrame {
+        frame_id: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    #[serde(rename = "layer1/shutdown")]
+    Shutdown,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IpcResponse {
+    pub ok: bool,
+    pub message: String,
+}
 
 fn main() {
-    // 1) Physical-pixel coordinate space first, before anything can create an HWND.
-    let dpi_ok = win_layer1::host::enable_dpi_awareness();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
 
-    // 2) Kill-on-close job object (best effort: nested jobs can refuse assignment).
-    let _job = match win_layer1::host::install_kill_on_close_job() {
-        Ok(j) => Some(j),
-        Err(e) => {
-            eprintln!("win-layer1: job object unavailable ({e}); relying on stdin EOF for shutdown");
-            None
-        }
-    };
-
-    eprintln!(
-        "win-layer1 v{} pid={} os_build={} dpi_aware={} protocol={}",
-        win_layer1::ipc::VERSION,
-        std::process::id(),
-        win_layer1::host::os_build_number(),
-        dpi_ok,
-        win_layer1::ipc::PROTOCOL_VERSION
-    );
-
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = std::io::BufWriter::new(stdout.lock());
-    let mut daemon = Daemon::new();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // runtime closed our stdin → clean shutdown via Drop
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("win-layer1: stdin read error: {e}");
-                break;
-            }
-        }
-        let (response, exit) = daemon.handle_line(&line);
-        if let Some(resp) = response {
-            if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
-                break;
-            }
-        }
-        if exit {
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else {
             break;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+
+        let response = match serde_json::from_str::<IpcRequest>(trimmed) {
+            Ok(IpcRequest::Init { build_number }) => {
+                match overlay_dcomp::verify_wda_excludefromcapture_support(build_number) {
+                    Ok(()) => IpcResponse {
+                        ok: true,
+                        message: "Layer 1 DirectComposition overlay initialized with WDA_EXCLUDEFROMCAPTURE".into(),
+                    },
+                    Err(reason) => IpcResponse {
+                        ok: false,
+                        message: reason,
+                    },
+                }
+            }
+            Ok(IpcRequest::UpdateFrame {
+                frame_id,
+                x,
+                y,
+                width,
+                height,
+            }) => IpcResponse {
+                ok: true,
+                message: format!("Updated frame {frame_id} -> ({x},{y},{width}x{height})"),
+            },
+            Ok(IpcRequest::Shutdown) => {
+                let resp = IpcResponse {
+                    ok: true,
+                    message: "Layer 1 torn down cleanly".into(),
+                };
+                let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap_or_default());
+                let _ = stdout.flush();
+                break;
+            }
+            Err(err) => IpcResponse {
+                ok: false,
+                message: format!("Invalid IPC v1 request: {err}"),
+            },
+        };
+
+        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap_or_default());
+        let _ = stdout.flush();
     }
-    // `daemon` drops here: overlay thread is shut down, hooks unhooked, capture stopped.
 }

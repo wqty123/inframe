@@ -1,39 +1,43 @@
-# Inframe v2
+# inframe
 
-**Universal OS-Level Spatial Companion & Agent Bridge (Sky Paradigm).**
+Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge** plugin.
 
-Boot your PC, launch any Agent with the Inframe plugin loaded (Claude Code, Codex, Gemini CLI, DSH, or any MCP/ACP agent), and gain universal full-desktop multimodal perception, click-through in-place rendering, and reversible OS actions—without interfering with normal computer use.
+`inframe` sits transparently above any app or desktop surface: it treats continuous **user attention** (hover dwell, scroll regression, webcam/Tobii gaze + ~200ms Eye-Voice Span deictic binding) as a first-class input, renders zero-reflow overlays and safe in-place text replacements, provides Skydive-grade live voice+video copilot actuation with physical human-priority override, and acts as a bidirectional universal bridge (outbound multi-agent router + inbound MCP Tool Server) for any AI agent (DSH, Claude Code, Codex, Gemini CLI, OpenCode, ACP, or local models).
 
-## Architecture (2 Layers, 4 Universal Primitives)
+## Repository Map
 
-Inframe v2 replaces scenario-specific plugins with **one general-purpose Sense → Focus → Agent → Paint/Act loop**:
-
-```text
-User's Agent (MCP / ACP)
-        │
-        ├── runtime/ (@inframe/runtime)
-        │     Unified TypeScript core: multimodal attention & 200ms EVS timeline,
-        │     screen context packer, overlay scheduler, reversible executor with
-        │     confirm_writes + physical preemption, SQLite recall ledger, MCP bridge
-        │
-        └── native/win-layer1/ (Rust)
-              Always-on Windows OS Layer 1 daemon:
-              - Click-through transparent overlay (WS_EX_LAYERED | TRANSPARENT | NOACTIVATE)
-              - Unified sensing (windows-capture, uiautomation, global-hotkey, Windows.Media.Ocr)
-              - Shared ONNX Runtime DirectML (OpenSeeFace gaze, sherpa-onnx voice/VAD, MobileSAM)
-              - General OS actions (enigo, Win32 APIs, optional hudhook for games)
-```
-
-### 4 Universal MCP Primitives
-
-| Tool | Responsibility |
+### TypeScript Monorepo (`packages/*` — 13 Packages)
+| Package | Responsibility |
 |---|---|
-| `inframe.observe` | Returns the unified attention snapshot: pointer/gaze focus, cropped screen capture, OS accessibility tree / OCR text, and spoken/typed intent with 200ms Eye-Voice Span (EVS) deictic references |
-| `inframe.paint` | Renders, updates, or clears non-focus-stealing content (text, translations, callouts, outlines, preview patches) at any screen coordinates on the transparent click-through overlay |
-| `inframe.act` | Executes general reversible OS primitives (pointer/keyboard, UI/file actions, system APIs like wallpaper updates) behind host-enforced `confirm_writes` gating, instant physical-input preemption, and LIFO rollback |
-| `inframe.recall` | Queries local SQLite temporal and spatial memory (`node:sqlite` WAL + FTS5 + `EXCLUSIVE` locking) |
+| `@inframe/core-types` | 11 modular domain contract files (Attention, Frame, Policy, Bridge, Copilot, Ledger, IPC) |
+| `@inframe/attention-bus` | Continuous attention signals, Horvitz NEVA utility gate, 1€ Filter, I-DT fixation detector, Fovea deictic timeline |
+| `@inframe/trigger-router` | Declarative trigger predicates (`and(gazeDwell(R), key(Space))`) and reserved hotkey arbitration |
+| `@inframe/anchor-tracker` | 60fps scroll/zoom anchor tracking and fallback hierarchy |
+| `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
+| `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
+| `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
+| `@inframe/mcp-server` | Inbound MCP Tool Server (6 tools + host-enforced `PermissionMode`) |
+| `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
+| `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger, single-owner `DataDirLeaseManager`, and SQLite WAL pragmas |
+| `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
+| `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay |
+| `@inframe/plugin-entry` | BYOK lifecycle orchestrator (clean startup and complete teardown on agent stop) |
 
-Every scenario—wallpaper in-place editing, hovering an icon + Space to move/delete, gaze + voice questions, in-place translation/explanation across any app or game, and live co-pilot guidance—emerges from the same 4 primitives with zero hardcoded scenario modules.
+### Native Windows Scaffolds (`native/*` — 2 Crates)
+| Crate | Stack | Responsibility |
+|---|---|---|
+| `native/win-layer1` | Rust + HLSL | DirectComposition overlay (`WDA_EXCLUDEFROMCAPTURE` Build 19041+ guarded), WGC capture, 16×16 GPU NCC compute shader, Raw Input override |
+| `native/win-hook-driver` | C++20 / CMake | Optional whitelisted L4 `DirectWrite` shadow-cache & `DXGI Present` hooks behind fail-closed `SafetyInspector` |
+
+### Architecture & Design Docs (`docs/*`)
+- `docs/design/inframe-design-v0.2.md` — Product vision, scenarios A–F, and Attention System (§7.5)
+- `docs/architecture/plugin-detailed-design.md` — End-to-end plugin specification
+- `docs/architecture/architecture-contract.md` — Module boundaries, IPC v1 schema (`native/protocol/ipc-v1.schema.json`), and invariants
+- `docs/architecture/universal-bridge-design.md` — Bidirectional T3/ACP/MCP bridge architecture
+- `docs/architecture/live-copilot-design.md` — Real-time copilot actuation & safety guardrails
+- `docs/architecture/deep-dive-systems-engineering.md` — DirectComposition, WGC, DirectWrite immutability, Horvitz NEVA, SQLite WAL
+- `docs/architecture/eye-tracking-and-deictic-fusion.md` — Webcam MediaPipe + Tobii SDK, 1€ Filter, I-DT, and Fovea Eye-Voice Span fusion
+- `docs/roadmap/implementation-backlog.md` — M1–M4 parallel execution board
 
 ## Quick Start
 
@@ -42,7 +46,4 @@ npm install
 npm test
 ```
 
-## Documentation
-
-- [Architecture (`docs/architecture.md`)](docs/architecture.md)
-- [Roadmap (`docs/roadmap.md`)](docs/roadmap.md)
+> **GitHub Actions CI**: Copy `docs/ci/github-actions-ci.yml` to `.github/workflows/ci.yml` locally and push (kept under `docs/ci/` initially so OAuth proxies without `workflow` scope can push cleanly).
