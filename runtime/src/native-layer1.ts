@@ -1469,10 +1469,8 @@ export class Layer1RuntimeConnector {
             this.cognitiveHintExpanded = true;
             const width = Math.max(168, rect.width + 16);
             const height = 44;
-            const gap = 8;
             const screenWidth = this.lastCaptureWidth || 0;
             const screenHeight = this.lastCaptureHeight || 0;
-            void gap;
             const contentBoxes = this.runtime.spatialObjects.listActive(now)
               .filter((object) => object.source !== 'overlay')
               .map((object) => object.box);
