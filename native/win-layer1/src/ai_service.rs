@@ -19,6 +19,8 @@ use crate::ai::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -1090,7 +1092,7 @@ fn run_asr_pipeline(
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|frames| *frames >= 256)
-        .unwrap_or(1_024);
+        .unwrap_or(2_048);
     stream_config.buffer_size = cpal::BufferSize::Fixed(buffer_frames);
     let channels = usize::from(stream_config.channels);
     let source_rate = stream_config.sample_rate;
@@ -1104,9 +1106,13 @@ fn run_asr_pipeline(
         .max(8_192);
     let ring = ringbuf::HeapRb::<f32>::new(ring_capacity);
     let (mut audio_producer, mut audio_consumer) = ring.split();
-    let err_fn = |err| {
-        tracing::warn!(error = %err, "microphone input stream error");
-    };
+    // cpal invokes this callback from the realtime audio path. Never format/log there:
+    // tracing itself can allocate or contend with the IPC/UIA threads and turn one driver
+    // glitch into a repeating overrun. Count errors here and emit a throttled summary in
+    // the worker loop instead.
+    let input_error_count = Arc::new(AtomicU64::new(0));
+    let err_count_f32 = Arc::clone(&input_error_count);
+    let err_count_i16 = Arc::clone(&input_error_count);
     let stream = match sample_format {
         SampleFormat::F32 => {
             device.build_input_stream(
@@ -1115,7 +1121,9 @@ fn run_asr_pipeline(
                     // Lock-free copy only: no heap allocation or blocking in the realtime callback.
                     let _ = audio_producer.push_iter(data.iter().copied());
                 },
-                err_fn,
+                move |_err| {
+                    err_count_f32.fetch_add(1, Ordering::Relaxed);
+                },
                 None,
             )
         }
@@ -1127,7 +1135,9 @@ fn run_asr_pipeline(
                     let _ = audio_producer
                         .push_iter(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 },
-                err_fn,
+                move |_err| {
+                    err_count_i16.fetch_add(1, Ordering::Relaxed);
+                },
                 None,
             )
         }
@@ -1160,6 +1170,10 @@ fn run_asr_pipeline(
             continue;
         }
         {
+            let input_errors = input_error_count.swap(0, Ordering::Relaxed);
+            if input_errors > 0 {
+                tracing::warn!(count = input_errors, "microphone input stream errors");
+            }
             let samples = resample_mono_linear(&interleaved, channels, source_rate, target_rate);
             if samples.is_empty() {
                 continue;
