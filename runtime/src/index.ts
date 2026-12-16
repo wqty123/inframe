@@ -1,6 +1,7 @@
 export * from './types.js';
 export * from './attention.js';
 export * from './overlay.js';
+export * from './overlay-sync.js';
 export * from './surface.js';
 export * from './spatial.js';
 export * from './layerfs.js';
