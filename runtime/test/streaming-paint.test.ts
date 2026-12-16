@@ -45,12 +45,16 @@ test('latency trace carries capture_qpc_ms and five structured phases', () => {
   const runtime = new InframeRuntime();
   runtime.start();
   runtime.traces.beginCapture(42, 12345.5, 4, 1_000);
+  assert.equal(runtime.traces.beginInteraction(), true);
   runtime.traces.annotateLatestModelTiming({
     t_prefill: 8,
     t_decode: 20,
     fresh_prefill_tokens: 100,
     cached_prefill_tokens: 900,
   });
+  // Polling may legitimately begin a newer native frame while the model is still writing.
+  // Dispatch/app attribution must remain pinned to the frame that started the interaction.
+  runtime.traces.beginCapture(43, 12346.5, 1, 1_050);
   runtime.traces.recordDispatch(3);
   runtime.traces.recordAppResponse(12);
   const trace = runtime.observe({}, 1_100).latencyTraces?.[0];

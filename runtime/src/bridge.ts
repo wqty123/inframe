@@ -913,6 +913,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs, trace }) => {
+      runtime.traces.beginInteraction();
       if (trace) runtime.traces.annotateLatestModelTiming(trace);
       const sunk = options.paintSink ? await options.paintSink(op as PaintOp) : undefined;
       const effectiveOp = (sunk ?? op) as PaintOp;
@@ -931,6 +932,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ action, withPreview, nowTs, trace }) => {
+      runtime.traces.beginInteraction();
       if (trace) runtime.traces.annotateLatestModelTiming(trace);
       const op = action as ActionOp;
       let details: unknown;

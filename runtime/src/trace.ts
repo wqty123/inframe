@@ -30,6 +30,7 @@ export class InteractionTraceRecorder {
   private readonly traces: LatencyTrace[] = [];
   private currentFrameSeq = -1;
   private nextId = 1;
+  private activeInteractionTraceId: string | null = null;
 
   beginCapture(frameSeq: number, capture_qpc_ms: number, captureMs: number, nowTs = Date.now()): LatencyTrace {
     if (frameSeq === this.currentFrameSeq) {
@@ -61,8 +62,27 @@ export class InteractionTraceRecorder {
     return trace;
   }
 
-  annotateLatestModelTiming(hint: ModelTimingHint, nowTs = Date.now()): boolean {
+
+  /**
+   * Pins subsequent dispatch/app-response attribution to the capture frame visible when
+   * an MCP paint/act interaction started. Native polling continues to begin newer frame
+   * traces concurrently; without this pin those newer frames would steal the interaction's
+   * dispatch and model timings.
+   */
+  beginInteraction(): boolean {
     const trace = this.latest();
+    if (!trace) return false;
+    this.activeInteractionTraceId = trace.traceId;
+    return true;
+  }
+
+  private mutableTrace(traceId: string | null): LatencyTrace | undefined {
+    if (!traceId) return undefined;
+    return this.traces.find((trace) => trace.traceId === traceId);
+  }
+
+  annotateLatestModelTiming(hint: ModelTimingHint, nowTs = Date.now()): boolean {
+    const trace = this.mutableTrace(this.activeInteractionTraceId) ?? this.latest();
     if (!trace) return false;
     if (hint.t_prefill !== undefined) trace.t_prefill = hint.t_prefill;
     if (hint.t_decode !== undefined) trace.t_decode = hint.t_decode;
@@ -73,7 +93,7 @@ export class InteractionTraceRecorder {
   }
 
   recordDispatch(ms: number, nowTs = Date.now()): boolean {
-    const trace = this.latest();
+    const trace = this.mutableTrace(this.activeInteractionTraceId) ?? this.latest();
     if (!trace) return false;
     trace.t_dispatch = ms;
     trace.updatedTs = nowTs;
@@ -81,11 +101,14 @@ export class InteractionTraceRecorder {
   }
 
   recordAppResponse(ms: number, nowTs = Date.now()): boolean {
-    const trace = this.latest();
+    const trace = this.mutableTrace(this.activeInteractionTraceId) ?? this.latest();
     if (!trace) return false;
     trace.t_app = ms;
     trace.complete = true;
     trace.updatedTs = nowTs;
+    if (this.activeInteractionTraceId === trace.traceId) {
+      this.activeInteractionTraceId = null;
+    }
     return true;
   }
 
