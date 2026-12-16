@@ -10,6 +10,7 @@ pub mod ai;
 pub mod anchor;
 pub mod ai_service;
 pub mod frame;
+pub mod hook;
 pub mod host;
 pub mod input;
 pub mod ipc;

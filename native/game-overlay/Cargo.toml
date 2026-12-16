@@ -1,0 +1,20 @@
+[package]
+name = "inframe-game-overlay"
+version = "2.0.0"
+edition = "2021"
+description = "Hudhook-based whitelisted in-game overlay DLL for Inframe (DirectX 11/12, OpenGL 3)"
+publish = false
+
+[lib]
+name = "inframe_game_overlay"
+crate-type = ["cdylib"]
+
+[features]
+default = ["dx11", "dx12", "opengl3"]
+dx11 = ["hudhook/dx11"]
+dx12 = ["hudhook/dx12"]
+opengl3 = ["hudhook/opengl3"]
+
+[dependencies]
+# Pinned: the render-loop trait and DllMain contract target hudhook 0.9.x.
+hudhook = { version = "=0.9.3", default-features = false, features = ["dx11", "dx12", "opengl3"] }

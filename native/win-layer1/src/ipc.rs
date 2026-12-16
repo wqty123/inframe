@@ -42,6 +42,10 @@
 //! | `frame/count` | `{}` | `{ count }` |
 //! | `paint/l0-glow` | `{ rect, tsMs? }` | `{ applied, activeCount, elapsedMs, budgetMs, withinBudget }` — L0 reflection paint |
 //! | `paint/stream` | `{ streamId, phase: "begin"\|"delta"\|"ready"\|"cancelled", op?, tsMs? }` | `{ phase, applied, activeCount, active }` — incremental paint stream |
+//! | `hook/status` | `{}` | `HookStatus` (`{ attached, pid?, processName?, whitelist, dllPath?, lastError? }`) — whitelisted game overlay (P3-2) |
+//! | `hook/attach` | `{ processName }` | `HookStatus` — injects `inframe-game-overlay` only into a whitelisted process |
+//! | `hook/overlay` | `{ enabled, text?, box?: [x,y,w,h] }` | `{ enabled, textLength }` — publishes HUD text/highlight through shared memory |
+//! | `hook/detach` | `{}` | `HookStatus` — signals the injected DLL to eject and releases the shared state |
 //! | `shutdown` | `{}` | `{ stopped: true }` — daemon exits after replying |
 //! | `status` | `{}` | `{ initialized, overlay, capabilities, qpc }` (diagnostics) |
 //!
@@ -54,6 +58,7 @@ use crate::act::{ActionEngine, ActionOp, ActError, ExecuteOptions, PermissionMod
 use crate::ai::AiError;
 use crate::anchor::{capture_snapshot, snapshot_json, VisibilityPolicy, WinEventWatcher};
 use crate::frame::FrameRegistry;
+use crate::hook::{GameOverlay, HookError};
 use crate::l0::{micro_glow_ops, within_l0_budget, L0_BUDGET_MS};
 use crate::ai_service::{
     AiService, AsrPushParams, AsrStartParams, ElementsParams, GazeParams, LoadModelParams,
@@ -317,6 +322,7 @@ pub struct Daemon {
     ai: AiService,
     anchor_events: WinEventWatcher,
     frames: FrameRegistry,
+    hook: GameOverlay,
     paint_streams: HashSet<String>,
     last_capture_qpc_ms: u64,
     os_build: u32,
@@ -342,6 +348,7 @@ impl Daemon {
             ai: AiService::default(),
             anchor_events: WinEventWatcher::new(),
             frames: FrameRegistry::default(),
+            hook: GameOverlay::from_env(),
             paint_streams: HashSet::new(),
             last_capture_qpc_ms: 0,
             os_build: crate::host::os_build_number(),
@@ -501,6 +508,7 @@ impl Daemon {
         self.anchor_events.stop();
         self.paint_streams.clear();
         self.frames = FrameRegistry::default();
+        self.hook.detach();
         self.capture.stop();
         if let Some(mut i) = self.input.take() {
             i.stop();
@@ -862,9 +870,48 @@ impl Daemon {
                     "active": self.paint_streams.contains(&p.stream_id),
                 }))
             }
+            "hook/status" => {
+                let status = self.hook.status();
+                Ok(serde_json::to_value(status).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
+            "hook/attach" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    process_name: String,
+                }
+                let p: P = Self::parse(params)?;
+                let status = self.hook.attach(&p.process_name).map_err(hook_ipc_error)?;
+                Ok(serde_json::to_value(status).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
+            "hook/overlay" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    enabled: bool,
+                    #[serde(default)]
+                    text: Option<String>,
+                    #[serde(default, rename = "box")]
+                    highlight: Option<[i32; 4]>,
+                }
+                let p: P = Self::parse(params)?;
+                let text_length = self
+                    .hook
+                    .set_overlay(p.enabled, p.text.as_deref().unwrap_or(""), p.highlight)
+                    .map_err(hook_ipc_error)?;
+                Ok(json!({ "enabled": p.enabled, "textLength": text_length }))
+            }
+            "hook/detach" => {
+                let status = self.hook.detach();
+                Ok(serde_json::to_value(status).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
             other => Err(IpcError::new("METHOD_NOT_FOUND", format!("unknown method '{other}'"))),
         }
     }
+}
+
+fn hook_ipc_error(err: HookError) -> IpcError {
+    IpcError::new(err.code(), err.to_string())
 }
 
 fn serialize_response(resp: &Response) -> Option<String> {
@@ -932,6 +979,43 @@ mod tests {
             let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
             assert_eq!(v["error"]["code"], "ANCHOR_UNAVAILABLE", "{v}");
         }
+    }
+
+    #[test]
+    fn hook_methods_are_wired_and_fail_closed() {
+        let mut d = Daemon::new();
+        let (l, _) = d.handle_line(
+            r#"{"id":1,"method":"init","params":{"capabilities":{"overlay":false,"capture":false,"uia":false,"hotkey":false,"ocr":false,"input":false,"actions":false,"ai":false}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":2,"method":"hook/status","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["attached"], false, "{v}");
+        assert!(v["result"]["whitelist"].is_array(), "{v}");
+        assert!(v["result"]["lastError"].is_null(), "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":3,"method":"hook/attach","params":{"processName":"notepad.exe"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"]["code"], "HOOK_NOT_WHITELISTED", "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":4,"method":"hook/overlay","params":{"enabled":true,"text":"hello"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"]["code"], "HOOK_NOT_ATTACHED", "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":5,"method":"hook/attach","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "INVALID_PARAMS", "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":6,"method":"hook/detach","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["attached"], false, "{v}");
+        assert!(v["result"]["lastError"].is_null(), "{v}");
     }
 
     #[test]

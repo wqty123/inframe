@@ -501,6 +501,63 @@ describe('NativeLayer1Client process lifecycle', () => {
     await h.client.shutdown();
   });
 
+  it('P3-2 hook wrappers emit protocol-shaped requests and surface fail-closed errors', async () => {
+    const h = makeHarness();
+    const seen: FakeRequest[] = [];
+    h.setHandler((req, child) => {
+      seen.push(req);
+      if (req.method === 'hook/attach' && (req.params as { processName?: string }).processName === 'notepad.exe') {
+        child.respond({
+          id: req.id,
+          ok: false,
+          error: { code: 'HOOK_NOT_WHITELISTED', message: 'process not whitelisted' },
+        });
+        return;
+      }
+      if (req.method === 'hook/overlay') {
+        child.respond({ id: req.id, ok: true, result: { enabled: true, textLength: 5 } });
+        return;
+      }
+      if (req.method === 'hook/attach') {
+        child.respond({
+          id: req.id,
+          ok: true,
+          result: { attached: true, pid: 4321, processName: 'game.exe', whitelist: ['game'], dllPath: 'C:/overlay.dll' },
+        });
+        return;
+      }
+      child.respond({
+        id: req.id,
+        ok: true,
+        result: { attached: false, whitelist: ['game'], dllPath: 'C:/overlay.dll' },
+      });
+    });
+
+    const initial = await h.client.hookStatus();
+    assert.equal(initial.attached, false);
+    assert.deepEqual(initial.whitelist, ['game']);
+
+    await rejectsWith(h.client.hookAttach('notepad.exe'), 'HOOK_NOT_WHITELISTED');
+
+    const attached = await h.client.hookAttach('game.exe');
+    assert.equal(attached.attached, true);
+    assert.equal(attached.pid, 4321);
+
+    const overlay = await h.client.hookOverlay(true, 'hello', [10, 20, 30, 40]);
+    assert.equal(overlay.textLength, 5);
+
+    const detached = await h.client.hookDetach();
+    assert.equal(detached.attached, false);
+
+    assert.deepEqual(seen.map((r) => r.method), ['hook/status', 'hook/attach', 'hook/attach', 'hook/overlay', 'hook/detach']);
+    assert.deepEqual(seen[0]!.params, {});
+    assert.deepEqual(seen[1]!.params, { processName: 'notepad.exe' });
+    assert.deepEqual(seen[2]!.params, { processName: 'game.exe' });
+    assert.deepEqual(seen[3]!.params, { enabled: true, text: 'hello', box: [10, 20, 30, 40] });
+    assert.deepEqual(seen[4]!.params, {});
+    await h.client.shutdown();
+  });
+
   it('issue #37/#40 wrappers emit frame, L0, stream and nack protocol shapes', async () => {
     const h = makeHarness();
     const seen: FakeRequest[] = [];

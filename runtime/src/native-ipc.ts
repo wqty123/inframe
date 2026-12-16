@@ -342,6 +342,15 @@ export interface NativeAnchorEvent {
   readonly hwnd: number;
 }
 
+export interface NativeHookStatus {
+  readonly attached: boolean;
+  readonly pid?: number;
+  readonly processName?: string;
+  readonly whitelist: readonly string[];
+  readonly dllPath?: string;
+  readonly lastError?: string;
+}
+
 export interface NativeAiStatus {
   readonly backend: string;
   readonly onnxDirectmlCompiled: boolean;
@@ -825,6 +834,36 @@ export class NativeLayer1Client {
   /** Drains WinEvent callbacks since the previous poll. */
   anchorPoll(): Promise<{ readonly events: readonly NativeAnchorEvent[] }> {
     return this.request('anchor/poll', {});
+  }
+
+  // ---- P3-2: whitelisted in-game overlay (hudhook) ------------------------
+
+  /** Current game-overlay hook state (whitelist, dll path, attach session). */
+  hookStatus(): Promise<NativeHookStatus> {
+    return this.request('hook/status', {});
+  }
+
+  /** Injects the overlay DLL into a whitelisted process; fails closed otherwise. */
+  hookAttach(processName: string): Promise<NativeHookStatus> {
+    return this.request('hook/attach', { processName });
+  }
+
+  /** Publishes HUD content through the shared overlay state mapping. */
+  hookOverlay(
+    enabled: boolean,
+    text?: string,
+    box?: readonly [number, number, number, number],
+  ): Promise<{ readonly enabled: boolean; readonly textLength: number }> {
+    return this.request('hook/overlay', {
+      enabled,
+      ...(text === undefined ? {} : { text }),
+      ...(box === undefined ? {} : { box }),
+    });
+  }
+
+  /** Signals the injected DLL to eject and releases the shared overlay state. */
+  hookDetach(): Promise<NativeHookStatus> {
+    return this.request('hook/detach', {});
   }
 
   // ---- issue #37/#40: zero-copy frames, L0 paint, streaming paint --------
