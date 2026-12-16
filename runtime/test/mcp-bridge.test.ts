@@ -381,7 +381,26 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(moved.json.result.isError, undefined);
     assert.equal(moved.json.result.structuredContent.details.rect.x, 35);
 
-    const hidden = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
+    const renamed = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'rename-1', kind: 'spatial.rename', summary: 'rename chart', payload: { id: objectId, content: '图表甲' } },
+      },
+    }));
+    assert.equal(renamed.json.result.isError, undefined);
+    assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.content, '图表甲');
+
+    const recolored = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'recolor-1', kind: 'spatial.recolor', summary: 'recolor chart', payload: { id: objectId, accentRgb: [255, 255, 255] } },
+      },
+    }));
+    assert.equal(recolored.json.result.isError, undefined);
+    const restyled = runtime.overlay.get('chart-a');
+    assert.equal(restyled?.op === 'upsert' && restyled.style?.accentRgb?.[0], 255);
+
+    const hidden = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
       name: 'inframe.act',
       arguments: {
         action: { id: 'hide-1', kind: 'spatial.hide', summary: 'hide chart', payload: { id: objectId } },

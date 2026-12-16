@@ -979,21 +979,57 @@ export function registerInframeMcpTools(
           if (options.paintSink) await options.paintSink(remove);
           runtime.paint(remove, nowTs);
           details = { removed: id };
-        } else if (op.kind === 'spatial.move') {
+        } else if (
+          op.kind === 'spatial.move'
+          || op.kind === 'spatial.rename'
+          || op.kind === 'spatial.recolor'
+          || op.kind === 'spatial.update'
+        ) {
           const rawId = typeof payload.id === 'string' ? payload.id : '';
           const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
-          if (!id) throw new Error('spatial.move requires payload.id');
+          if (!id) throw new Error(`${op.kind} requires payload.id`);
           const current = runtime.overlay.listActive(nowTs ?? Date.now()).find((entry) => entry.op === 'upsert' && entry.id === id);
-          if (!current || current.op !== 'upsert') throw new Error(`spatial.move target "${id}" is not active`);
-          const dx = typeof payload.dx === 'number' ? payload.dx : 0;
-          const dy = typeof payload.dy === 'number' ? payload.dy : 0;
-          const rect = payload.rect && typeof payload.rect === 'object'
-            ? payload.rect
-            : { x: current.rect.x + dx, y: current.rect.y + dy, width: current.rect.width, height: current.rect.height };
-          const moved = paintOpSchema.parse({ ...current, rect });
-          const sunk = options.paintSink ? await options.paintSink(moved as PaintOp) : undefined;
-          runtime.paint((sunk ?? moved) as PaintOp, nowTs);
-          details = { paintId: id, rect };
+          if (!current || current.op !== 'upsert') throw new Error(`${op.kind} target "${id}" is not active`);
+          const mutation: Record<string, unknown> = {};
+          if (op.kind === 'spatial.move' || op.kind === 'spatial.update') {
+            const dx = typeof payload.dx === 'number' ? payload.dx : 0;
+            const dy = typeof payload.dy === 'number' ? payload.dy : 0;
+            if (payload.rect && typeof payload.rect === 'object') {
+              mutation.rect = payload.rect;
+            } else if (dx !== 0 || dy !== 0 || op.kind === 'spatial.move') {
+              mutation.rect = { x: current.rect.x + dx, y: current.rect.y + dy, width: current.rect.width, height: current.rect.height };
+            }
+          }
+          if (op.kind === 'spatial.rename') {
+            if (typeof payload.content !== 'string' || payload.content.length === 0) {
+              throw new Error('spatial.rename requires payload.content');
+            }
+            mutation.content = payload.content;
+          } else if (op.kind === 'spatial.update' && typeof payload.content === 'string') {
+            mutation.content = payload.content;
+          }
+          if (op.kind === 'spatial.recolor') {
+            const inlineStyle = {
+              ...(typeof payload.backgroundRgb === 'object' ? { backgroundRgb: payload.backgroundRgb } : {}),
+              ...(typeof payload.textRgb === 'object' ? { textRgb: payload.textRgb } : {}),
+              ...(typeof payload.accentRgb === 'object' ? { accentRgb: payload.accentRgb } : {}),
+            };
+            const supplied = payload.style && typeof payload.style === 'object' ? payload.style as Record<string, unknown> : inlineStyle;
+            if (Object.keys(supplied).length === 0) throw new Error('spatial.recolor requires payload.style or RGB fields');
+            mutation.style = { ...(current.style ?? {}), ...supplied };
+          } else if (op.kind === 'spatial.update' && payload.style && typeof payload.style === 'object') {
+            mutation.style = { ...(current.style ?? {}), ...payload.style as Record<string, unknown> };
+          }
+          if (Object.keys(mutation).length === 0) throw new Error(`${op.kind} did not specify a local mutation`);
+          const updated = paintOpSchema.parse({ ...current, ...mutation });
+          const sunk = options.paintSink ? await options.paintSink(updated as PaintOp) : undefined;
+          runtime.paint((sunk ?? updated) as PaintOp, nowTs);
+          details = {
+            paintId: id,
+            ...(mutation.rect ? { rect: mutation.rect } : {}),
+            ...(mutation.content ? { content: mutation.content } : {}),
+            ...(mutation.style ? { style: mutation.style } : {}),
+          };
         } else if (op.kind === 'spatial.undo') {
           const steps = typeof payload.steps === 'number' ? payload.steps : 1;
           const rewound = runtime.rewindSpatialWorkspace(hostKey, branch, steps, nowTs);

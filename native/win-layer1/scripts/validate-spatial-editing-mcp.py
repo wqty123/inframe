@@ -30,18 +30,25 @@ try:
     obs=tool('inframe.observe',{})
     obj=object_for(obs)
     first_id=(obj or {}).get('objectId')
-    for index in range(3):
-        tool('inframe.act',{'action':{'id':f'move-{index}','kind':'spatial.move','summary':'move stable spatial object','irreversible':False,'payload':{'id':first_id or 'edit-target','dx':40,'dy':20}}})
+    actions=[
+        ('spatial.move', {'id': first_id or 'edit-target', 'dx': 40, 'dy': 20}, 'move layout'),
+        ('spatial.rename', {'id': first_id or 'edit-target', 'content': '图表甲'}, 'rename object'),
+        ('spatial.recolor', {'id': first_id or 'edit-target', 'accentRgb': [255, 255, 255]}, 'recolor object'),
+    ]
+    for index, (kind, payload, summary) in enumerate(actions):
+        tool('inframe.act',{'action':{'id':f'edit-{index}','kind':kind,'summary':summary,'irreversible':False,'payload':payload}})
         obs=tool('inframe.observe',{})
         obj=object_for(obs)
         overlay=next((op for op in obs.get('activeOverlays',[]) if op.get('id')=='edit-target'),None)
-        rounds.append({'round':index+1,'objectId':(obj or {}).get('objectId'),'rect':(overlay or {}).get('rect')})
+        rounds.append({'round':index+1,'kind':kind,'objectId':(obj or {}).get('objectId'),'rect':(overlay or {}).get('rect'),'content':(overlay or {}).get('content'),'style':(overlay or {}).get('style')})
     ids=[r['objectId'] for r in rounds]
     rects=[r['rect'] for r in rounds]
     checks={
         'stable_object_found': bool(first_id),
         'three_rounds_same_object_id': all(value==first_id for value in ids),
-        'positions_advanced_each_round': all(rects[i] and rects[i]['x']==300+40*(i+1) and rects[i]['y']==300+20*(i+1) for i in range(3)),
+        'layout_move_applied': bool(rects[0] and rects[0]['x']==340 and rects[0]['y']==320),
+        'rename_applied': rounds[1].get('content')=='图表甲',
+        'recolor_applied': (rounds[2].get('style') or {}).get('accentRgb')==[255,255,255],
     }
     result={'pass':all(checks.values()),'checks':checks,'firstObjectId':first_id,'rounds':rounds}
 finally:
