@@ -117,6 +117,42 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal(acted.json.result.structuredContent.ok, true);
       assert.deepEqual(driver.calls, ['prepare', 'preview', 'commit']);
 
+      const portal = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
+        name: 'inframe.act',
+        arguments: {
+          action: {
+            id: 'portal-1',
+            kind: 'spatial.portal',
+            summary: 'pin reference formula beside current workspace',
+            payload: {
+              id: 'portal-formula',
+              rect: { x: 100, y: 100, width: 180, height: 80 },
+              hostKey: 'pdf:sha256:test',
+              sourceHostKey: 'pdf:sha256:reference',
+              sourceObjectId: 'formula-1',
+            },
+          },
+        },
+      }));
+      assert.equal(portal.json.result.structuredContent.ok, true);
+      assert.equal(rt.overlay.listActive(Date.now()).some((entry) => entry.op === 'upsert' && entry.id === 'portal-formula'), true);
+      const portalStatus = rt.spatialLayerFS.status('pdf:sha256:test');
+      assert.equal(portalStatus?.entries.some((entry) => entry.entryId === 'portal-formula'), true);
+
+      const undo = await postMcp(handle.url, mcpRequest(7, 'tools/call', {
+        name: 'inframe.act',
+        arguments: {
+          action: {
+            id: 'undo-1',
+            kind: 'spatial.undo',
+            summary: 'undo portal placement',
+            payload: { hostKey: 'pdf:sha256:test' },
+          },
+        },
+      }));
+      assert.equal(undo.json.result.structuredContent.ok, true);
+      assert.equal(rt.overlay.listActive(Date.now()).some((entry) => entry.op === 'upsert' && entry.id === 'portal-formula'), false);
+
       const recalled = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
         name: 'inframe.recall',
         arguments: { text: 'remote mutation' },
@@ -224,4 +260,40 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
     }
     assert.equal(rt.getState(), 'STOPPED');
   });
+  it('accepts streaming paint deltas and model timing hints over MCP', async () => {
+    const rt = new InframeRuntime();
+    const handle = await startInframeMcpHttpServer(rt);
+    try {
+      rt.traces.beginCapture(9, 555.25, 2, 100);
+      const begin = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
+        name: 'inframe.paint',
+        arguments: {
+          op: {
+            op: 'begin', streamId: 'stream:mcp', rect: { x: 5, y: 5, width: 100, height: 40 },
+            kind: 'text', content: 'first',
+          },
+        },
+      }));
+      assert.equal(begin.json.result.structuredContent.activeOverlays[0].content, 'first');
+      const delta = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
+        name: 'inframe.paint',
+        arguments: {
+          op: { op: 'delta', streamId: 'stream:mcp', contentDelta: ' token' },
+          trace: { t_prefill: 3, t_decode: 4, fresh_prefill_tokens: 10, cached_prefill_tokens: 90 },
+        },
+      }));
+      assert.equal(delta.json.result.structuredContent.activeOverlays[0].content, 'first token');
+      assert.equal(rt.traces.latest()?.t_prefill, 3);
+      assert.equal(rt.traces.latest()?.cached_prefill_tokens, 90);
+      const ready = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
+        name: 'inframe.paint',
+        arguments: { op: { op: 'ready', streamId: 'stream:mcp', contentDelta: ' done' } },
+      }));
+      assert.equal(ready.json.result.structuredContent.activeOverlays[0].content, 'first token done');
+      assert.equal(rt.spatialLayerFS.status('screen', 'main')?.entries.length, 1);
+    } finally {
+      await handle.close();
+    }
+  });
+
 });

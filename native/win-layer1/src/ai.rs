@@ -2475,9 +2475,9 @@ impl OmniParserDetector {
                 let (cls_shape, cls) = outputs[index].try_extract_tensor::<f32>()?;
                 let (box_shape, boxes) = outputs[index + 1].try_extract_tensor::<f32>()?;
                 detections.extend(decode_omniparser_stride(
-                    &cls_shape,
+                    cls_shape,
                     cls,
-                    &box_shape,
+                    box_shape,
                     boxes,
                     stride,
                     self.config.score_threshold,

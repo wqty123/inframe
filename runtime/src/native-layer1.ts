@@ -1,8 +1,9 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
+import { mask8BoundsFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 
 export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
@@ -51,6 +52,7 @@ export interface NativeObserveRequest {
   readonly uiaDepth?: number;
   readonly maxUiaNodes?: number;
   readonly visualSamples?: readonly NativeVisualSampleRequest[];
+  readonly roi?: Rect;
 }
 
 export interface NativeGazeSample {
@@ -105,6 +107,8 @@ export interface NativeGazeCalibrationPoint {
 export interface NativeSegmentationMaskRle {
   readonly width: number;
   readonly height: number;
+  readonly originX?: number;
+  readonly originY?: number;
   readonly threshold: number;
   readonly predictedIou: number;
   readonly counts: readonly number[];
@@ -129,6 +133,18 @@ export interface NativeVisualSample {
   readonly marginWhitespaceRatio: number;
 }
 
+export interface NativeSharedMemoryDescriptor {
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly headerBytes: number;
+  readonly width: number;
+  readonly height: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly format: string;
+  readonly frameSeq: number;
+}
+
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
@@ -138,6 +154,7 @@ export interface NativeObserveResult {
   readonly visualSamples?: readonly NativeVisualSample[];
   readonly gazeSamples: readonly NativeGazeSample[];
   readonly asrWordEvents: readonly NativeAsrWordEvent[];
+  readonly inputNacks?: readonly InputNackEvent[];
   readonly aiStatus?: NativeAiStatus;
 }
 
@@ -154,8 +171,15 @@ export interface Layer1Rpc {
     readonly points?: readonly NativeGazeCalibrationPoint[];
     readonly calibration?: NativeGazeCalibration;
   }): Promise<NativeGazeCalibration>;
-  segmentPoint(x: number, y: number, threshold?: number): Promise<NativeSegmentationMaskRle>;
-  detectElements(): Promise<readonly NativeDesktopElement[]>;
+  segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle>;
+  segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
+    readonly shared: NativeSharedMemoryDescriptor;
+    readonly predictedIou: number;
+    readonly foregroundPixels: number;
+    readonly bounds?: Rect;
+  }>;
+  captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor>;
+  detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]>;
   shutdown(): Promise<void>;
   close(): void;
 }
@@ -253,18 +277,45 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return result.calibration;
   }
 
-  async segmentPoint(x: number, y: number, threshold?: number): Promise<NativeSegmentationMaskRle> {
+  async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle> {
     const result = (await this.call('layer1.ai.segment', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
+      ...(roi ? { roi } : {}),
     })) as { mask?: NativeSegmentationMaskRle };
     if (!result.mask) throw new Layer1RpcError(-32000, 'layer1.ai.segment returned no mask');
     return result.mask;
   }
 
-  async detectElements(): Promise<readonly NativeDesktopElement[]> {
-    const result = (await this.call('layer1.ai.detectElements', {})) as {
+  async segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
+    readonly shared: NativeSharedMemoryDescriptor;
+    readonly predictedIou: number;
+    readonly foregroundPixels: number;
+    readonly bounds?: Rect;
+  }> {
+    return (await this.call('layer1.ai.segmentShared', {
+      x,
+      y,
+      ...(threshold !== undefined ? { threshold } : {}),
+      ...(roi ? { roi } : {}),
+    })) as {
+      readonly shared: NativeSharedMemoryDescriptor;
+      readonly predictedIou: number;
+      readonly foregroundPixels: number;
+    };
+  }
+
+  async captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor> {
+    const result = (await this.call('layer1.capture.roi', { roi })) as {
+      shared?: NativeSharedMemoryDescriptor;
+    };
+    if (!result.shared) throw new Layer1RpcError(-32000, 'layer1.capture.roi returned no shared-memory descriptor');
+    return result.shared;
+  }
+
+  async detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]> {
+    const result = (await this.call('layer1.ai.detectElements', roi ? { roi } : {})) as {
       elements?: readonly NativeDesktopElement[];
     };
     return result.elements ?? [];
@@ -465,10 +516,28 @@ export function segmentationMaskBounds(mask: NativeSegmentationMaskRle): Rect | 
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
   return {
-    x: minX,
-    y: minY,
+    x: minX + (mask.originX ?? 0),
+    y: minY + (mask.originY ?? 0),
     width: maxX - minX + 1,
     height: maxY - minY + 1,
+  };
+}
+
+export function roiAroundPoint(
+  point: { readonly x: number; readonly y: number },
+  screenWidth = 0,
+  screenHeight = 0,
+  size = 512,
+): Rect {
+  const width = screenWidth > 0 ? Math.min(size, screenWidth) : size;
+  const height = screenHeight > 0 ? Math.min(size, screenHeight) : size;
+  const maxX = screenWidth > width ? screenWidth - width : 0;
+  const maxY = screenHeight > height ? screenHeight - height : 0;
+  return {
+    x: Math.max(0, Math.min(maxX, Math.round(point.x - width / 2))),
+    y: Math.max(0, Math.min(maxY, Math.round(point.y - height / 2))),
+    width,
+    height,
   };
 }
 
@@ -495,6 +564,15 @@ export class Layer1RuntimeConnector {
   private latestVisualSamples: readonly NativeVisualSample[] = [];
   private segmentationInFlight = false;
   private lastSegmentationRefKey = '';
+  private speculativeWarmInFlight = false;
+  private lastSpeculativeWarmKey = '';
+  private lastSpeculativeWarmTs = 0;
+  private cognitiveHintUntilTs = 0;
+  private cognitiveHintRect: Rect | null = null;
+  private cognitiveHintGazeSinceTs = 0;
+  private cognitiveHintExpanded = false;
+  private lastTraceFrameSeq: number | null = null;
+  private pendingAppResponseAt: number | null = null;
 
   constructor(
     readonly runtime: InframeRuntime,
@@ -531,18 +609,41 @@ export class Layer1RuntimeConnector {
     };
   }
 
+  async paintNativeOnly(op: PaintOp): Promise<void> {
+    const dispatchStart = performance.now();
+    await this.client.paint(op);
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.pendingAppResponseAt = performance.now();
+  }
+
   async paint(op: PaintOp) {
     const adapted = this.adaptPaintOp(op);
     const active = this.runtime.paint(adapted);
-    await this.client.paint(adapted);
+    await this.paintNativeOnly(adapted);
     return active;
   }
 
   async act(op: ActionOp, withPreview = false): Promise<void> {
-    await this.runtime.act(createLayer1Action(op, this.client), withPreview);
+    const dispatchStart = performance.now();
+    try {
+      await this.runtime.act(createLayer1Action(op, this.client), withPreview);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('input.nack')) {
+        this.runtime.ingestInputNacks([{
+          seq: Date.now(),
+          tsMs: Date.now(),
+          kind: 'target_invalid',
+          reason: error.message,
+        }]);
+      }
+      throw error;
+    }
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.pendingAppResponseAt = performance.now();
   }
 
   async syncOnce(includeScene = true): Promise<NativeObserveResult> {
+    const captureStart = performance.now();
     const native = await this.client.observe({
       includeUia: includeScene,
       includeOcr: includeScene,
@@ -552,10 +653,38 @@ export class Layer1RuntimeConnector {
       visualSamples: this.visualSampleRequests(),
       ...this.options.observe,
     });
+    const captureMs = performance.now() - captureStart;
+    if (native.capture) {
+      if (
+        this.pendingAppResponseAt !== null &&
+        this.lastTraceFrameSeq !== null &&
+        native.capture.frameSeq !== this.lastTraceFrameSeq
+      ) {
+        this.runtime.traces.recordAppResponse(performance.now() - this.pendingAppResponseAt);
+        this.pendingAppResponseAt = null;
+      }
+      this.runtime.traces.beginCapture(
+        native.capture.frameSeq,
+        native.capture.timestampQpcUs / 1_000,
+        captureMs,
+        native.tsMs,
+      );
+      this.lastTraceFrameSeq = native.capture.frameSeq;
+    }
+    if (native.inputNacks?.length) {
+      this.runtime.ingestInputNacks(native.inputNacks);
+      for (const streamId of this.runtime.overlay.activeStreams()) {
+        const cancel: PaintOp = { op: 'cancelled', streamId };
+        this.runtime.paint(cancel);
+        void this.client.paint(cancel).catch(() => {});
+      }
+    }
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });
     }
     this.ingestGazeSamples(native);
+    this.maybeWarmSpeculativeContext(native.capture?.width ?? 0, native.capture?.height ?? 0);
+    this.maybePaintCognitiveHint();
     this.latestVisualSamples = native.visualSamples ?? [];
     this.runtime.ingestVisualSamples(this.latestVisualSamples);
     for (const event of native.asrWordEvents) {
@@ -568,6 +697,29 @@ export class Layer1RuntimeConnector {
     return native;
   }
 
+  private paintL0Glint(id: string, point: { readonly x: number; readonly y: number }, ttlMs = 600, nowTs = Date.now()): void {
+    const op: PaintOp = {
+      op: 'upsert',
+      id,
+      rect: {
+        x: Math.round(point.x - 56),
+        y: Math.round(point.y - 32),
+        width: 112,
+        height: 64,
+      },
+      kind: 'glint',
+      content: '',
+      ttlMs,
+      zIndex: 10_000,
+    };
+    try {
+      this.runtime.paint(op, nowTs);
+      void this.client.paint(op).catch(() => {});
+    } catch {
+      // L0 reflection is best-effort and must never block the control path.
+    }
+  }
+
   private maybeSegmentDeicticReference(event: NativeAsrWordEvent): void {
     if (!DEICTIC_WORD.test(event.text.trim()) || this.segmentationInFlight) return;
     const ref = this.runtime.attention.latestDeicticRef();
@@ -576,16 +728,35 @@ export class Layer1RuntimeConnector {
     if (key === this.lastSegmentationRefKey) return;
     this.lastSegmentationRefKey = key;
     this.segmentationInFlight = true;
-    void this.client.segmentPoint(ref.targetPoint.x, ref.targetPoint.y)
-      .then((mask) => {
-        const box = segmentationMaskBounds(mask);
-        if (!box) return;
-        this.runtime.spatialObjects.updateFromCandidates([{
-          id: `sam:${Math.round(ref.targetPoint.x)}:${Math.round(ref.targetPoint.y)}`,
-          kind: 'segmentation.object',
-          label: `segmented object at ${Math.round(ref.targetPoint.x)},${Math.round(ref.targetPoint.y)}`,
-          box,
-        }], event.endMs);
+    // L0: local Rust glint is dispatched before any segmentation/model work. The native
+    // overlay thread owns first-frame rasterization; no LLM or cloud wait is in this path.
+    this.paintL0Glint('l0:deictic-focus', ref.targetPoint, 600, event.endMs);
+    const roi = roiAroundPoint(ref.targetPoint);
+    const insertBox = (box: Rect | undefined): void => {
+      if (!box) return;
+      this.runtime.spatialObjects.updateFromCandidates([{
+        id: `sam:${Math.round(ref.targetPoint.x)}:${Math.round(ref.targetPoint.y)}`,
+        kind: 'segmentation.object',
+        label: `segmented object at ${Math.round(ref.targetPoint.x)},${Math.round(ref.targetPoint.y)}`,
+        box,
+      }], event.endMs);
+    };
+    void this.client.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
+      .then(async (result) => {
+        if (result.bounds) {
+          insertBox(result.bounds);
+          return;
+        }
+        const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
+        try {
+          insertBox(mask8BoundsFromSharedPayload(shared));
+        } finally {
+          shared.close();
+        }
+      })
+      .catch(async () => {
+        const mask = await this.client.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
+        insertBox(segmentationMaskBounds(mask) ?? undefined);
       })
       .catch(() => {
         // Segmentation is an optional refinement over UIA/OCR attention candidates.
@@ -593,6 +764,104 @@ export class Layer1RuntimeConnector {
       .finally(() => {
         this.segmentationInFlight = false;
       });
+  }
+
+  /**
+   * Gaze-dwell speculative warming. This performs only local UIA/OCR/background work in
+   * the daemon and stores compact text/metadata in memory; it never calls a cloud model
+   * and therefore consumes zero API tokens before a voice trigger.
+   */
+  private maybeWarmSpeculativeContext(screenWidth: number, screenHeight: number): void {
+    const now = Date.now();
+    const focus = this.runtime.attention.resolveFocus(now);
+    const gaze = focus.gaze;
+    if (!gaze || gaze.dwellMs < 150 || this.speculativeWarmInFlight) return;
+    const roi = roiAroundPoint(gaze, screenWidth, screenHeight, 512);
+    const key = `${Math.round(roi.x / 64)}:${Math.round(roi.y / 64)}:${roi.width}x${roi.height}`;
+    if (key === this.lastSpeculativeWarmKey && now - this.lastSpeculativeWarmTs < 1_000) return;
+    this.lastSpeculativeWarmKey = key;
+    this.lastSpeculativeWarmTs = now;
+    this.speculativeWarmInFlight = true;
+    const started = now;
+    void this.client.observe({
+      includeUia: true,
+      includeOcr: true,
+      includeCaptureMeta: false,
+      uiaDepth: 2,
+      maxUiaNodes: 128,
+      roi,
+      visualSamples: [{ rect: roi, marginPx: 32 }],
+    }).then((native) => {
+      this.runtime.ingestSpeculativeContext({
+        source: 'local_zero_token',
+        roi,
+        warmedTs: Date.now(),
+        gaze: { x: gaze.x, y: gaze.y },
+        candidates: layer1SceneCandidates(native, 128),
+        ocrWords: native.ocrWords.slice(0, 64),
+        visualSamples: native.visualSamples ?? [],
+        latencyMs: Date.now() - started,
+      });
+    }).catch(() => {
+      // Warming is speculative and must never break foreground interaction.
+    }).finally(() => {
+      this.speculativeWarmInFlight = false;
+    });
+  }
+
+  /** L0 deterministic local cognitive hint: cheap native glint, expires within one second. */
+  private maybePaintCognitiveHint(): void {
+    const now = Date.now();
+    if (now < this.cognitiveHintUntilTs) {
+      if (this.cognitiveHintRect && !this.cognitiveHintExpanded) {
+        const focus = this.runtime.attention.resolveFocus(now);
+        const gaze = focus.gaze;
+        const rect = this.cognitiveHintRect;
+        const inside = gaze &&
+          gaze.x >= rect.x && gaze.x <= rect.x + rect.width &&
+          gaze.y >= rect.y && gaze.y <= rect.y + rect.height;
+        if (inside) {
+          if (this.cognitiveHintGazeSinceTs === 0) this.cognitiveHintGazeSinceTs = now;
+          if (now - this.cognitiveHintGazeSinceTs >= 300) {
+            this.cognitiveHintExpanded = true;
+            const op: PaintOp = {
+              op: 'upsert',
+              id: 'l0:cognitive-hint-expanded',
+              rect: { x: rect.x - 8, y: rect.y - 8, width: rect.width + 16, height: rect.height + 44 },
+              kind: 'callout',
+              content: '这里可能需要一点提示',
+              ttlMs: 1_000,
+              zIndex: 9_999,
+            };
+            try {
+              this.runtime.paint(op, now);
+              void this.client.paint(op).catch(() => {});
+            } catch {}
+          }
+        } else {
+          this.cognitiveHintGazeSinceTs = 0;
+        }
+      }
+      return;
+    }
+    this.cognitiveHintRect = null;
+    this.cognitiveHintGazeSinceTs = 0;
+    this.cognitiveHintExpanded = false;
+    const blockage = this.runtime.attention.detectCognitiveBlockage(now);
+    if (!blockage.detected) return;
+    const focus = this.runtime.attention.resolveFocus(now);
+    const point = focus.gaze ?? focus.pointer;
+    if (!point) return;
+    this.cognitiveHintUntilTs = now + 1_000;
+    this.cognitiveHintRect = {
+      x: Math.round(point.x - 56),
+      y: Math.round(point.y - 32),
+      width: 112,
+      height: 64,
+    };
+    this.cognitiveHintGazeSinceTs = 0;
+    this.cognitiveHintExpanded = false;
+    this.paintL0Glint('l0:cognitive-hint', point, 900, now);
   }
 
   private visualSampleRequests(): NativeVisualSampleRequest[] {

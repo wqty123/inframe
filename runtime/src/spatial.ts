@@ -1,4 +1,4 @@
-import type { PaintOp, Rect, SceneCandidate, TimestampMs } from './types.js';
+import type { PaintOp, PaintUpsertOp, Rect, SceneCandidate, TimestampMs } from './types.js';
 
 export interface SpatialObjectRelations {
   readonly insideOf?: string;
@@ -64,7 +64,7 @@ export class SpatialObjectGraph {
     this.recomputeRelations();
   }
 
-  updateFromPaint(op: PaintOp, nowTs = Date.now()): void {
+  updateFromPaint(op: PaintOp, nowTs = Date.now(), materialized?: PaintUpsertOp): void {
     if (op.op === 'clear_all') {
       for (const [id, object] of this.objects) {
         if (object.source === 'overlay') this.objects.delete(id);
@@ -75,14 +75,20 @@ export class SpatialObjectGraph {
       this.objects.delete(`overlay:${op.id}`);
       return;
     }
+    if (op.op === 'cancelled') {
+      this.objects.delete(`overlay:${op.streamId}`);
+      return;
+    }
+    const layer = op.op === 'upsert' ? op : materialized;
+    if (!layer) return;
     this.upsert({
-      objectId: `overlay:${op.id}`,
+      objectId: `overlay:${layer.id}`,
       source: 'overlay',
-      kind: `overlay.${op.kind}`,
-      label: op.content,
-      box: op.rect,
-      text: op.content,
-      ...(op.anchor ? { hwnd: op.anchor.hwnd } : {}),
+      kind: `overlay.${layer.kind}`,
+      label: layer.content,
+      box: layer.rect,
+      text: layer.content,
+      ...(layer.anchor ? { hwnd: layer.anchor.hwnd } : {}),
       firstSeenTs: nowTs,
       lastSeenTs: nowTs,
       relations: {},

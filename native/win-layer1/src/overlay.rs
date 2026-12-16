@@ -7,6 +7,7 @@ pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0000_0020 // WS_EX_TRANSPARENT
     | 0x0800_0000; // WS_EX_NOACTIVATE
 
+#[allow(clippy::too_many_arguments)]
 pub fn patch_from_upsert(
     id: String,
     rect: Rect,
@@ -56,6 +57,100 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
                 id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style,
             ));
             patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Begin {
+            stream_id,
+            rect,
+            kind,
+            content,
+            z_index,
+            ttl_ms,
+            anchor,
+            style,
+        } => {
+            patches.retain(|patch| patch.id != stream_id);
+            patches.push(patch_from_upsert(
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style,
+            ));
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Delta {
+            stream_id,
+            rect,
+            kind,
+            content,
+            content_delta,
+            z_index,
+            anchor,
+            style,
+        } => {
+            if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
+                if let Some(rect) = rect {
+                    patch.rect = rect;
+                }
+                if let Some(kind) = kind {
+                    patch.kind = kind;
+                }
+                if let Some(content) = content {
+                    patch.content = content;
+                }
+                if let Some(delta) = content_delta {
+                    patch.content.push_str(&delta);
+                }
+                if let Some(z_index) = z_index {
+                    patch.z_index = z_index;
+                }
+                if anchor.is_some() {
+                    patch.anchor = anchor;
+                }
+                if style.is_some() {
+                    patch.style = style;
+                }
+            }
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Ready {
+            stream_id,
+            rect,
+            kind,
+            content,
+            content_delta,
+            z_index,
+            ttl_ms,
+            anchor,
+            style,
+        } => {
+            if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
+                if let Some(rect) = rect {
+                    patch.rect = rect;
+                }
+                if let Some(kind) = kind {
+                    patch.kind = kind;
+                }
+                if let Some(content) = content {
+                    patch.content = content;
+                }
+                if let Some(delta) = content_delta {
+                    patch.content.push_str(&delta);
+                }
+                if let Some(z_index) = z_index {
+                    patch.z_index = z_index;
+                }
+                if let Some(ttl_ms) = ttl_ms {
+                    patch.ttl_ms = Some(ttl_ms);
+                    patch.created_at = now_ms();
+                }
+                if anchor.is_some() {
+                    patch.anchor = anchor;
+                }
+                if style.is_some() {
+                    patch.style = style;
+                }
+            }
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Cancelled { stream_id } => {
+            patches.retain(|patch| patch.id != stream_id);
         }
         PaintOperation::Remove { id } => patches.retain(|patch| patch.id != id),
         PaintOperation::ClearAll => patches.clear(),
@@ -203,6 +298,66 @@ mod tests {
     }
 
     #[test]
+    fn streaming_begin_delta_ready_cancel_updates_surface_incrementally() {
+        let mut patches = Vec::new();
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 30,
+            height: 40,
+        };
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Begin {
+                stream_id: "s".into(),
+                rect,
+                kind: OverlayPatchKind::Text,
+                content: "a".into(),
+                z_index: None,
+                ttl_ms: None,
+                anchor: None,
+                style: None,
+            },
+        );
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Delta {
+                stream_id: "s".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("+b".into()),
+                z_index: None,
+                anchor: None,
+                style: None,
+            },
+        );
+        assert_eq!(patches[0].content, "a+b");
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Ready {
+                stream_id: "s".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("+c".into()),
+                z_index: None,
+                ttl_ms: Some(50),
+                anchor: None,
+                style: None,
+            },
+        );
+        assert_eq!(patches[0].content, "a+b+c");
+        assert_eq!(patches[0].ttl_ms, Some(50));
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Cancelled {
+                stream_id: "s".into(),
+            },
+        );
+        assert!(patches.is_empty());
+    }
+
     #[test]
     fn scroll_delta_uses_view_size_to_estimate_content_travel() {
         // 50% view means content is 2x viewport, so the full scrollable range is viewport px.
@@ -862,6 +1017,7 @@ mod platform {
                 OverlayPatchKind::Callout => [255, 170, 0],
                 OverlayPatchKind::Outline => [0, 170, 255],
                 OverlayPatchKind::ImagePatch => [255, 0, 170],
+                OverlayPatchKind::Glint => [255, 235, 80],
             };
             let color = rgb(patch
                 .style
@@ -869,7 +1025,7 @@ mod platform {
                 .unwrap_or(fallback));
             let brush = CreateSolidBrush(color);
             match patch.kind {
-                OverlayPatchKind::Outline => {
+                OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
                     FrameRect(hdc, &rect, brush);
                 }
                 OverlayPatchKind::Text

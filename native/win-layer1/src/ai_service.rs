@@ -206,6 +206,11 @@ impl Default for AiSharedState {
 pub struct SegmentationMaskRle {
     pub width: u32,
     pub height: u32,
+    /// Screen-space origin of ROI-local masks; zero for full-frame masks.
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
     pub threshold: f32,
     pub predicted_iou: f32,
     /// Counts alternating background/foreground runs, always starting with a background run.
@@ -236,6 +241,8 @@ pub fn encode_mask_rle(mask: &SegmentationMask, threshold: f32) -> SegmentationM
     SegmentationMaskRle {
         width: mask.width,
         height: mask.height,
+        origin_x: 0,
+        origin_y: 0,
         threshold,
         predicted_iou: mask.predicted_iou,
         counts,
@@ -455,6 +462,16 @@ impl AiService {
         height: u32,
         bgra: &[u8],
     ) -> Result<Vec<DesktopElement>, String> {
+        self.detect_elements_roi_bgra(width, height, bgra, None)
+    }
+
+    pub fn detect_elements_roi_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        roi: Option<crate::protocol::Rect>,
+    ) -> Result<Vec<DesktopElement>, String> {
         if !self.config.enable_vision {
             return Err("vision AI is disabled or its models are not provisioned".into());
         }
@@ -462,12 +479,40 @@ impl AiService {
             .runtime
             .as_ref()
             .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
-        let frame = ImageFrame {
-            width,
-            height,
-            format: PixelFormat::Bgra8,
-            pixels: bgra,
+        let cropped = if let Some(roi) = roi {
+            Some(
+                crate::ai::crop_image_frame(
+                    ImageFrame {
+                        width,
+                        height,
+                        format: PixelFormat::Bgra8,
+                        pixels: bgra,
+                    },
+                    roi.x as f32,
+                    roi.y as f32,
+                    roi.width as f32,
+                    roi.height as f32,
+                    1.0,
+                )
+                .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
         };
+        let frame = cropped.as_ref().map_or(
+            ImageFrame {
+                width,
+                height,
+                format: PixelFormat::Bgra8,
+                pixels: bgra,
+            },
+            |crop| ImageFrame {
+                width: crop.width,
+                height: crop.height,
+                format: crop.format,
+                pixels: crop.pixels.as_slice(),
+            },
+        );
         let mut guard = self
             .omni_parser
             .lock()
@@ -484,10 +529,17 @@ impl AiService {
         let detector = guard
             .as_mut()
             .ok_or_else(|| "OmniParser session is unavailable".to_string())?;
-        detector.detect(frame).map_err(|err| {
+        let mut elements = detector.detect(frame).map_err(|err| {
             self.record_vision_error(err.to_string());
             err.to_string()
-        })
+        })?;
+        if let Some(roi) = roi {
+            for element in &mut elements {
+                element.x += roi.x as f32;
+                element.y += roi.y as f32;
+            }
+        }
+        Ok(elements)
     }
 
     pub fn segment_point_bgra(
@@ -499,6 +551,22 @@ impl AiService {
         y: f32,
         threshold: Option<f32>,
     ) -> Result<SegmentationMaskRle, String> {
+        self.segment_point_roi_bgra(width, height, bgra, x, y, threshold, None)
+    }
+
+    /// ROI-first point segmentation. Cropping happens before encoder inference, so a
+    /// 512x512 deictic ROI never pays full-screen MobileSAM encoder cost.
+    #[allow(clippy::too_many_arguments)]
+    pub fn segment_point_roi_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        x: f32,
+        y: f32,
+        threshold: Option<f32>,
+        roi: Option<crate::protocol::Rect>,
+    ) -> Result<SegmentationMaskRle, String> {
         if !self.config.enable_vision {
             return Err("vision AI is disabled or its models are not provisioned".into());
         }
@@ -506,12 +574,54 @@ impl AiService {
             .runtime
             .as_ref()
             .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
-        let frame = ImageFrame {
-            width,
-            height,
-            format: PixelFormat::Bgra8,
-            pixels: bgra,
+        let cropped = if let Some(roi) = roi {
+            Some(
+                crate::ai::crop_image_frame(
+                    ImageFrame {
+                        width,
+                        height,
+                        format: PixelFormat::Bgra8,
+                        pixels: bgra,
+                    },
+                    roi.x as f32,
+                    roi.y as f32,
+                    roi.width as f32,
+                    roi.height as f32,
+                    1.0,
+                )
+                .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
         };
+        let (frame, prompt_x, prompt_y, origin_x, origin_y) =
+            if let (Some(crop), Some(roi)) = (cropped.as_ref(), roi) {
+                (
+                    ImageFrame {
+                        width: crop.width,
+                        height: crop.height,
+                        format: crop.format,
+                        pixels: crop.pixels.as_slice(),
+                    },
+                    (x - roi.x as f32).clamp(0.0, crop.width.saturating_sub(1) as f32),
+                    (y - roi.y as f32).clamp(0.0, crop.height.saturating_sub(1) as f32),
+                    roi.x,
+                    roi.y,
+                )
+            } else {
+                (
+                    ImageFrame {
+                        width,
+                        height,
+                        format: PixelFormat::Bgra8,
+                        pixels: bgra,
+                    },
+                    x,
+                    y,
+                    0,
+                    0,
+                )
+            };
         let mut guard = self
             .mobile_sam
             .lock()
@@ -533,12 +643,21 @@ impl AiService {
             err.to_string()
         })?;
         let mask = sam
-            .segment_point(&embedding, PointPrompt { x, y })
+            .segment_point(
+                &embedding,
+                PointPrompt {
+                    x: prompt_x,
+                    y: prompt_y,
+                },
+            )
             .map_err(|err| {
                 self.record_vision_error(err.to_string());
                 err.to_string()
             })?;
-        Ok(encode_mask_rle(&mask, threshold.unwrap_or(0.0)))
+        let mut encoded = encode_mask_rle(&mask, threshold.unwrap_or(0.0));
+        encoded.origin_x = origin_x;
+        encoded.origin_y = origin_y;
+        Ok(encoded)
     }
 
     fn record_vision_error(&self, error: String) {

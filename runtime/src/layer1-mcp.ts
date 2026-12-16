@@ -62,7 +62,7 @@ export async function startLayer1McpRuntime(
       actionDriver,
       paintSink: async (op) => {
         const adapted = connector.adaptPaintOp(op);
-        await client.paint(adapted);
+        await connector.paintNativeOnly(adapted);
         return adapted;
       },
     };

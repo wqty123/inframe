@@ -89,14 +89,55 @@ export interface VisualSample {
   readonly marginWhitespaceRatio: number;
 }
 
+export interface InputNackEvent {
+  readonly seq: number;
+  readonly tsMs: number;
+  readonly kind: 'mouse' | 'key' | 'esc' | 'target_invalid' | string;
+  readonly reason: string;
+}
+
+export interface GazePronounBinding {
+  readonly pronoun: '$1' | '$2' | '$3';
+  readonly candidateId: string;
+  readonly label: string;
+  readonly box: Rect;
+  readonly lastGazeTs: TimestampMs;
+  readonly sampleCount: number;
+}
+
+export interface CognitiveBlockageState {
+  readonly detected: boolean;
+  readonly regressionSaccades: number;
+  readonly dwellMs: number;
+  readonly hint: string;
+  readonly expiresTs: TimestampMs;
+}
+
+export interface SpeculativeLocalContext {
+  readonly source: 'local_zero_token';
+  readonly roi: Rect;
+  readonly warmedTs: TimestampMs;
+  readonly gaze: Point;
+  readonly candidates: readonly SceneCandidate[];
+  readonly ocrWords: readonly { readonly text: string; readonly rect: Rect }[];
+  readonly visualSamples: readonly VisualSample[];
+  readonly latencyMs?: number;
+}
+
 export interface ObserveResult {
   readonly ts: TimestampMs;
   readonly focus: FocusFrame;
   readonly intent?: string;
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
+  readonly inputNacks?: readonly InputNackEvent[];
+  readonly latencyTraces?: readonly import('./trace.js').LatencyTrace[];
   readonly spatialObjects?: readonly unknown[];
   readonly visualSamples?: readonly VisualSample[];
+  readonly spatialWorkspaces?: readonly unknown[];
+  readonly gazePronouns?: readonly GazePronounBinding[];
+  readonly cognitiveBlockage?: CognitiveBlockageState;
+  readonly speculativeContext?: SpeculativeLocalContext;
 }
 
 export interface OverlayStyle {
@@ -119,27 +160,83 @@ export interface PaintAnchor {
   readonly coordinateSpace?: 'clientPixels' | 'clientNormalized';
   readonly scrollXRatio?: number;
   readonly scrollYRatio?: number;
+  /** Stable semantic host identity used by Spatial LayerFS; native Win32 ignores this runtime-only field. */
+  readonly hostKey?: string;
+  /** Optional content fingerprint for immutable host identity (file/page hash). */
+  readonly documentHash?: string;
 }
 
+export interface SpatialPaintSemantics {
+  readonly role: 'annotation' | 'portal' | 'live_surface' | 'hint';
+  readonly sourceHostKey?: string;
+  readonly targetHostKey?: string;
+  readonly sourceObjectId?: string;
+  readonly interaction?: 'drag' | 'slider' | 'reorder' | 'inspect';
+  readonly parameters?: Readonly<Record<string, number | string | boolean>>;
+}
+
+interface PaintUpsertFields {
+  readonly rect: Rect;
+  readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint';
+  readonly content: string;
+  readonly zIndex?: number;
+  readonly ttlMs?: number;
+  readonly createdAt?: TimestampMs;
+  readonly anchor?: PaintAnchor;
+  readonly style?: OverlayStyle;
+  readonly semantics?: SpatialPaintSemantics;
+}
+
+export type PaintUpsertOp = {
+  readonly op: 'upsert';
+  readonly id: string;
+} & PaintUpsertFields;
+
 export type PaintOp =
-  | {
-      readonly op: 'upsert';
-      readonly id: string;
-      readonly rect: Rect;
-      readonly kind: 'text' | 'callout' | 'outline' | 'image_patch';
-      readonly content: string;
-      readonly zIndex?: number;
-      readonly ttlMs?: number;
-      readonly createdAt?: TimestampMs;
-      readonly anchor?: PaintAnchor;
-      readonly style?: OverlayStyle;
-    }
+  | PaintUpsertOp
   | {
       readonly op: 'remove';
       readonly id: string;
     }
   | {
       readonly op: 'clear_all';
+    }
+  /** Begin a streaming paint surface. `streamId` is also the overlay patch id. */
+  | ({
+      readonly op: 'begin';
+      readonly streamId: string;
+    } & PaintUpsertFields)
+  /** Append or replace content incrementally; deltas are visible immediately. */
+  | {
+      readonly op: 'delta';
+      readonly streamId: string;
+      readonly rect?: Rect;
+      readonly kind?: PaintUpsertFields['kind'];
+      readonly content?: string;
+      readonly contentDelta?: string;
+      readonly zIndex?: number;
+      readonly anchor?: PaintAnchor;
+      readonly style?: OverlayStyle;
+      readonly semantics?: SpatialPaintSemantics;
+    }
+  /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
+  | {
+      readonly op: 'ready';
+      readonly streamId: string;
+      readonly rect?: Rect;
+      readonly kind?: PaintUpsertFields['kind'];
+      readonly content?: string;
+      readonly contentDelta?: string;
+      readonly zIndex?: number;
+      readonly ttlMs?: number;
+      readonly anchor?: PaintAnchor;
+      readonly style?: OverlayStyle;
+      readonly semantics?: SpatialPaintSemantics;
+    }
+  /** Cancel and remove an in-progress stream without committing it to spatial memory. */
+  | {
+      readonly op: 'cancelled';
+      readonly streamId: string;
     };
 
 export interface ActionOp {
@@ -181,4 +278,5 @@ export interface RecallQuery {
   readonly sinceTs?: TimestampMs;
   readonly untilTs?: TimestampMs;
   readonly limit?: number;
+  readonly offset?: number;
 }

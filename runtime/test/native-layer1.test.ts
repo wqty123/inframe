@@ -102,6 +102,12 @@ describe('Windows Layer 1 IPC runtime client', () => {
       getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      segmentPointShared: async () => ({
+        shared: { name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
+        predictedIou: 0,
+        foregroundPixels: 1,
+      }),
+      captureRoi: async () => ({ name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
       detectElements: async () => [],
       shutdown: async () => {},
       close: () => {},
@@ -120,8 +126,89 @@ describe('Windows Layer 1 IPC runtime client', () => {
     await connector.act({
       id: 'move-pointer', kind: 'pointer.move', summary: 'move pointer', payload: { x: 100, y: 100 },
     }, true);
-    assert.deepEqual(calls, ['prepare:move-pointer', 'preview:token-1', 'commit:token-1']);
+    assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1']);
     await runtime.stop();
-    assert.deepEqual(calls, ['prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
+    assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
+  });
+});
+
+describe('issue #37 local fast-path behavior', () => {
+  it('warms a 512px local ROI after gaze dwell and exposes gaze pronouns', async () => {
+    const observeRequests: Array<Record<string, unknown>> = [];
+    const now = Date.now();
+    const native: NativeObserveResult = {
+      tsMs: now,
+      capture: { frameSeq: 1, timestampQpcUs: 100, width: 1920, height: 1080, dirtyRects: [] },
+      gazeSamples: [
+        { tsMs: now - 200, xNorm: 0.25, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 },
+        { tsMs: now, xNorm: 0.25, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 },
+      ],
+      asrWordEvents: [],
+      ocrWords: [{ text: 'Figure', rect: { x: 450, y: 240, width: 60, height: 20 } }],
+      uia: [{
+        name: 'Chart', automationId: 'chart', className: 'Image', controlType: 'Image', processId: 1,
+        rect: { x: 430, y: 220, width: 100, height: 80 }, enabled: true, offscreen: false, children: [],
+      }],
+      hotkeyEvents: [],
+    };
+    const rpc: Layer1Rpc = {
+      observe: async (request = {}) => {
+        observeRequests.push(request as Record<string, unknown>);
+        return native;
+      },
+      paint: async () => {},
+      prepareAction: async () => 'token',
+      previewAction: async () => {},
+      commitAction: async () => {},
+      rollbackAction: async () => {},
+      aiStatus: async () => ({
+        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+      }),
+      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      segmentPointShared: async () => ({
+        shared: { name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
+        predictedIou: 0,
+        foregroundPixels: 1,
+        bounds: { x: 430, y: 220, width: 100, height: 80 },
+      }),
+      captureRoi: async () => ({ name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
+      detectElements: async () => [],
+      shutdown: async () => {},
+      close: () => {},
+    };
+    const runtime = new InframeRuntime();
+    await runtime.start();
+    try {
+      const connector = new Layer1RuntimeConnector(runtime, rpc);
+      await connector.syncOnce(true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(observeRequests.length >= 2, true);
+      const warm = observeRequests.at(-1)!;
+      assert.equal(warm.includeCaptureMeta, false);
+      assert.deepEqual(warm.roi, { x: 224, y: 14, width: 512, height: 512 });
+      const observed = runtime.observe({}, now + 100);
+      assert.equal(observed.speculativeContext?.source, 'local_zero_token');
+      assert.equal(observed.speculativeContext?.candidates.some((candidate) => candidate.label === 'Chart'), true);
+      assert.equal(observed.gazePronouns?.[0]?.pronoun, '$1');
+      assert.equal(observed.gazePronouns?.[0]?.label, 'Chart');
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('keeps L0 glints out of durable Spatial LayerFS workspaces', async () => {
+    const runtime = new InframeRuntime();
+    await runtime.start();
+    try {
+      runtime.paint({
+        op: 'upsert', id: 'l0:focus', rect: { x: 1, y: 1, width: 10, height: 10 }, kind: 'glint', content: '', ttlMs: 100,
+      }, 1000);
+      assert.equal(runtime.spatialLayerFS.status('screen'), undefined);
+    } finally {
+      await runtime.stop();
+    }
   });
 });

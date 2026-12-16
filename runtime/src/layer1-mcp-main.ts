@@ -1,4 +1,9 @@
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
+import { openSqliteRecallLedger } from './ledger.js';
+import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 
 function argValue(name: string): string | undefined {
   const prefix = `--${name}=`;
@@ -20,9 +25,20 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error(`invalid MCP port: ${portText}`);
 }
 
+const dataDir = process.env.INFRAME_DATA_DIR ?? path.join(homedir(), '.inframe');
+mkdirSync(dataDir, { recursive: true });
+const ledger = await openSqliteRecallLedger(path.join(dataDir, 'recall.sqlite'));
+const spatialLayerFS = await openSqliteSpatialLayerFS(path.join(dataDir, 'spatial-layerfs.sqlite'));
+
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
-  runtime: { permissionMode },
+  runtime: {
+    permissionMode,
+    ledger,
+    ownsLedger: true,
+    spatialLayerFS,
+    ownsSpatialLayerFS: true,
+  },
   ...(useStdio ? {} : { port }),
 });
 

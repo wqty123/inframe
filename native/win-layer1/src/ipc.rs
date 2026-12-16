@@ -5,20 +5,77 @@ use crate::protocol::{
     METHOD_ACT_ROLLBACK,
 };
 use crate::protocol::{
-    AiDetectElementsResult, AiSegmentRequest, AiSegmentResult, CalibrateGazeRequest,
-    CalibrateGazeResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse,
+    AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
+    AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult, CaptureRoiRequest,
+    CaptureRoiResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse,
     METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS, METHOD_AI_GET_GAZE_CALIBRATION,
-    METHOD_AI_SEGMENT, METHOD_AI_STATUS, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN,
+    METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS, METHOD_CAPTURE_ROI,
+    METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN,
 };
 use serde_json::Value;
 use std::sync::Arc;
+#[cfg(windows)]
+use std::{collections::HashMap, sync::Mutex};
+
+pub fn decode_rle_mask8(mask: &crate::ai_service::SegmentationMaskRle) -> Vec<u8> {
+    let total = mask.width as usize * mask.height as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut foreground = false;
+    for count in &mask.counts {
+        let value = if foreground { 1u8 } else { 0u8 };
+        out.extend(std::iter::repeat_n(value, *count as usize));
+        foreground = !foreground;
+    }
+    out.resize(total, 0);
+    out.truncate(total);
+    out
+}
+
+pub fn rle_mask_bounds(
+    mask: &crate::ai_service::SegmentationMaskRle,
+) -> Option<crate::protocol::Rect> {
+    let mut index = 0usize;
+    let mut foreground = false;
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for count in &mask.counts {
+        if foreground {
+            for position in index..index + *count as usize {
+                let x = (position % mask.width as usize) as i32 + mask.origin_x;
+                let y = (position / mask.width as usize) as i32 + mask.origin_y;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        index += *count as usize;
+        foreground = !foreground;
+    }
+    if min_x == i32::MAX {
+        None
+    } else {
+        Some(crate::protocol::Rect {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x + 1,
+            height: max_y - min_y + 1,
+        })
+    }
+}
 
 pub struct Layer1Daemon {
     pub overlay: crate::overlay::OverlayHandle,
     pub sense: crate::sense::SenseHandle,
     pub ai: AiService,
+    pub shared_memory: crate::shared_memory::SharedMemoryBroker,
+    pub input_preemption: crate::input_preemption::InputPreemptionMonitor,
     #[cfg(windows)]
     pub actions: crate::act::ActionExecutor,
+    #[cfg(windows)]
+    prepared_input_sequences: Mutex<HashMap<String, u64>>,
 }
 
 impl Layer1Daemon {
@@ -31,12 +88,23 @@ impl Layer1Daemon {
                 return Err(err);
             }
         };
+        let input_preemption = match crate::input_preemption::InputPreemptionMonitor::start() {
+            Ok(monitor) => monitor,
+            Err(err) => {
+                let _ = overlay.shutdown();
+                return Err(err);
+            }
+        };
         Ok(Self {
             overlay,
             sense,
             ai: AiService::start_from_env(),
+            shared_memory: crate::shared_memory::SharedMemoryBroker::new(),
+            input_preemption,
             #[cfg(windows)]
             actions: crate::act::ActionExecutor::new(),
+            #[cfg(windows)]
+            prepared_input_sequences: Mutex::new(HashMap::new()),
         })
     }
 
@@ -53,6 +121,7 @@ impl Layer1Daemon {
                         Ok(mut result) => {
                             result.gaze_samples = self.ai.drain_gaze_samples();
                             result.asr_word_events = self.ai.drain_asr_events();
+                            result.input_nacks = self.input_preemption.drain();
                             result.ai_status = Some(self.ai.status());
                             RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
                         }
@@ -80,10 +149,16 @@ impl Layer1Daemon {
             METHOD_ACT_PREPARE => {
                 match serde_json::from_value::<ActionOp>(request.params.clone()) {
                     Ok(op) => match self.actions.prepare(&op) {
-                        Ok(token) => RpcResponse::ok(
-                            id,
-                            serde_json::to_value(ActPrepareResult { token }).unwrap_or(Value::Null),
-                        ),
+                        Ok(token) => {
+                            if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+                                sequences.insert(token.clone(), self.input_preemption.sequence());
+                            }
+                            RpcResponse::ok(
+                                id,
+                                serde_json::to_value(ActPrepareResult { token })
+                                    .unwrap_or(Value::Null),
+                            )
+                        }
                         Err(err) => RpcResponse::err(id, -32012, err),
                     },
                     Err(err) => RpcResponse::err(
@@ -103,6 +178,28 @@ impl Layer1Daemon {
                     .to_string();
                 if token.is_empty() {
                     return RpcResponse::err(id, -32602, "missing token");
+                }
+                let preempted = request.method.as_str() == METHOD_ACT_COMMIT
+                    && self
+                        .prepared_input_sequences
+                        .lock()
+                        .ok()
+                        .and_then(|sequences| sequences.get(&token).copied())
+                        .is_some_and(|baseline| baseline != self.input_preemption.sequence());
+                if preempted {
+                    return RpcResponse {
+                        jsonrpc: "2.0".into(),
+                        id,
+                        result: None,
+                        error: Some(crate::protocol::RpcError {
+                            code: -32014,
+                            message: "input.nack".into(),
+                            data: Some(serde_json::json!({
+                                "kind": "physical_input",
+                                "reason": "physical input preempted prepared action before commit"
+                            })),
+                        }),
+                    };
                 }
                 let result = match request.method.as_str() {
                     METHOD_ACT_PREVIEW => self.actions.preview(&token),
@@ -165,32 +262,51 @@ impl Layer1Daemon {
                     ),
                 }
             }
-            METHOD_AI_DETECT_ELEMENTS => match self.latest_screen_frame() {
-                Ok(Some(frame)) => match self.ai.detect_elements_bgra(
-                    frame.width,
-                    frame.height,
-                    frame.bgra.as_slice(),
-                ) {
-                    Ok(elements) => RpcResponse::ok(
+            METHOD_AI_DETECT_ELEMENTS => {
+                let params = if request.params.is_null() || request.params == serde_json::json!({})
+                {
+                    Ok(AiDetectElementsRequest::default())
+                } else {
+                    serde_json::from_value::<AiDetectElementsRequest>(request.params.clone())
+                };
+                match params {
+                    Ok(params) => match self.latest_screen_frame() {
+                        Ok(Some(frame)) => match self.ai.detect_elements_roi_bgra(
+                            frame.width,
+                            frame.height,
+                            frame.bgra.as_slice(),
+                            params.roi,
+                        ) {
+                            Ok(elements) => RpcResponse::ok(
+                                id,
+                                serde_json::to_value(AiDetectElementsResult { elements })
+                                    .unwrap_or(Value::Null),
+                            ),
+                            Err(err) => RpcResponse::err(id, -32021, err),
+                        },
+                        Ok(None) => {
+                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
+                        }
+                        Err(err) => RpcResponse::err(id, -32023, err),
+                    },
+                    Err(err) => RpcResponse::err(
                         id,
-                        serde_json::to_value(AiDetectElementsResult { elements })
-                            .unwrap_or(Value::Null),
+                        -32602,
+                        format!("invalid layer1.ai.detectElements params: {err}"),
                     ),
-                    Err(err) => RpcResponse::err(id, -32021, err),
-                },
-                Ok(None) => RpcResponse::err(id, -32022, "no WGC screen frame is available yet"),
-                Err(err) => RpcResponse::err(id, -32023, err),
-            },
+                }
+            }
             METHOD_AI_SEGMENT => {
                 match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
                     Ok(params) => match self.latest_screen_frame() {
-                        Ok(Some(frame)) => match self.ai.segment_point_bgra(
+                        Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
                             frame.width,
                             frame.height,
                             frame.bgra.as_slice(),
                             params.x,
                             params.y,
                             params.threshold,
+                            params.roi,
                         ) {
                             Ok(mask) => RpcResponse::ok(
                                 id,
@@ -208,6 +324,98 @@ impl Layer1Daemon {
                         id,
                         -32602,
                         format!("invalid layer1.ai.segment params: {err}"),
+                    ),
+                }
+            }
+            METHOD_CAPTURE_ROI => {
+                match serde_json::from_value::<CaptureRoiRequest>(request.params.clone()) {
+                    Ok(params) => match self.sense.latest_roi_frame(params.roi) {
+                        Ok(Some((frame, origin_x, origin_y))) => {
+                            let frame_seq = self
+                                .sense
+                                .latest_capture_meta()
+                                .ok()
+                                .flatten()
+                                .map(|meta| meta.frame_seq)
+                                .unwrap_or(0);
+                            match self.shared_memory.publish(
+                                "capture-roi",
+                                "bgra8",
+                                frame.width,
+                                frame.height,
+                                origin_x,
+                                origin_y,
+                                frame_seq,
+                                frame.bgra.as_slice(),
+                            ) {
+                                Ok(shared) => RpcResponse::ok(
+                                    id,
+                                    serde_json::to_value(CaptureRoiResult { shared })
+                                        .unwrap_or(Value::Null),
+                                ),
+                                Err(err) => RpcResponse::err(id, -32030, err),
+                            }
+                        }
+                        Ok(None) => {
+                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
+                        }
+                        Err(err) => RpcResponse::err(id, -32023, err),
+                    },
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid layer1.capture.roi params: {err}"),
+                    ),
+                }
+            }
+            METHOD_AI_SEGMENT_SHARED => {
+                match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
+                    Ok(params) => match self.latest_screen_frame() {
+                        Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
+                            frame.width,
+                            frame.height,
+                            frame.bgra.as_slice(),
+                            params.x,
+                            params.y,
+                            params.threshold,
+                            params.roi,
+                        ) {
+                            Ok(mask) => {
+                                let payload = decode_rle_mask8(&mask);
+                                match self.shared_memory.publish(
+                                    "sam-mask",
+                                    "mask8",
+                                    mask.width,
+                                    mask.height,
+                                    mask.origin_x,
+                                    mask.origin_y,
+                                    0,
+                                    &payload,
+                                ) {
+                                    Ok(shared) => RpcResponse::ok(
+                                        id,
+                                        serde_json::to_value(AiSegmentSharedResult {
+                                            shared,
+                                            predicted_iou: mask.predicted_iou,
+                                            foreground_pixels: mask.foreground_pixels,
+                                            bounds: rle_mask_bounds(&mask),
+                                        })
+                                        .unwrap_or(Value::Null),
+                                    ),
+                                    Err(err) => RpcResponse::err(id, -32030, err),
+                                }
+                            }
+                            Err(err) => RpcResponse::err(id, -32024, err),
+                        },
+                        Ok(None) => {
+                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
+                        }
+                        Err(err) => RpcResponse::err(id, -32023, err),
+                    },
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid layer1.ai.segmentShared params: {err}"),
                     ),
                 }
             }

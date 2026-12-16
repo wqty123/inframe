@@ -10,9 +10,16 @@ import { OverlaySurfaceManager } from './overlay.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
+import { InteractionTraceRecorder } from './trace.js';
+import {
+  InMemorySpatialLayerFS,
+  type SpatialHostRef,
+  type SpatialWorkspaceStatus,
+} from './spatial-layerfs.js';
 import type {
   ActionOp,
   ConfirmWriteHandler,
+  InputNackEvent,
   ObserveRequest,
   ObserveResult,
   PaintOp,
@@ -21,6 +28,9 @@ import type {
   RecallQuery,
   ReversibleAction,
   SceneCandidate,
+  TimestampMs,
+  GazePronounBinding,
+  SpeculativeLocalContext,
 } from './types.js';
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
@@ -64,6 +74,8 @@ export interface InframeRuntimeOptions {
   readonly ledger?: RecallLedger;
   /** If true, `stop()` closes the provided ledger; defaults to false for externally owned ledgers. */
   readonly ownsLedger?: boolean;
+  readonly spatialLayerFS?: InMemorySpatialLayerFS;
+  readonly ownsSpatialLayerFS?: boolean;
 }
 
 /**
@@ -76,10 +88,17 @@ export class InframeRuntime {
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
   readonly spatialObjects = new SpatialObjectGraph();
+  readonly spatialLayerFS: InMemorySpatialLayerFS;
+  readonly traces = new InteractionTraceRecorder();
 
   private readonly ownsLedger: boolean;
+  private readonly ownsSpatialLayerFS: boolean;
+  private readonly activeSpatialBranches = new Map<string, string>();
+  private readonly spatialHostByPaintId = new Map<string, SpatialHostRef>();
+  private readonly inputNacks: InputNackEvent[] = [];
   private sceneCandidates: readonly SceneCandidate[] = [];
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
+  private speculativeContext: SpeculativeLocalContext | undefined;
   private state: RuntimeState = 'STOPPED';
   private sessionToken: string | null = null;
 
@@ -90,6 +109,8 @@ export class InframeRuntime {
     });
     this.ledger = options.ledger ?? new InMemoryRecallLedger();
     this.ownsLedger = options.ownsLedger ?? options.ledger === undefined;
+    this.spatialLayerFS = options.spatialLayerFS ?? new InMemorySpatialLayerFS();
+    this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
   }
 
   getState(): RuntimeState {
@@ -127,6 +148,9 @@ export class InframeRuntime {
       if (this.ownsLedger) {
         this.ledger.close();
       }
+      if (this.ownsSpatialLayerFS) {
+        this.spatialLayerFS.close();
+      }
     } finally {
       this.sessionToken = null;
       this.state = 'STOPPED';
@@ -144,10 +168,147 @@ export class InframeRuntime {
     this.visualSamples = [...samples];
   }
 
+
+  /** Cache speculative local-only context warmed after gaze dwell; no model/API tokens are involved. */
+  ingestSpeculativeContext(context: SpeculativeLocalContext): void {
+    this.speculativeContext = context;
+  }
+
+  private resolveGazePronouns(nowTs: TimestampMs, candidates: readonly SceneCandidate[]): readonly GazePronounBinding[] {
+    const trail = this.attention.gazeTrail(5_000, nowTs);
+    if (trail.length === 0) return [];
+    const stats = new Map<string, { candidate: SceneCandidate; lastGazeTs: TimestampMs; sampleCount: number }>();
+    for (const sample of trail) {
+      const hit = candidates.find((candidate) =>
+        sample.x >= candidate.box.x &&
+        sample.x <= candidate.box.x + candidate.box.width &&
+        sample.y >= candidate.box.y &&
+        sample.y <= candidate.box.y + candidate.box.height);
+      if (!hit) continue;
+      const existing = stats.get(hit.id);
+      if (existing) {
+        existing.lastGazeTs = Math.max(existing.lastGazeTs, sample.ts);
+        existing.sampleCount += 1;
+      } else {
+        stats.set(hit.id, { candidate: hit, lastGazeTs: sample.ts, sampleCount: 1 });
+      }
+    }
+    const ranked = [...stats.values()].sort((a, b) => b.lastGazeTs - a.lastGazeTs || b.sampleCount - a.sampleCount).slice(0, 3);
+    return ranked.map((entry, index) => ({
+      pronoun: (index === 0 ? '$1' : index === 1 ? '$2' : '$3') as '$1' | '$2' | '$3',
+      candidateId: entry.candidate.id,
+      label: entry.candidate.label,
+      box: entry.candidate.box,
+      lastGazeTs: entry.lastGazeTs,
+      sampleCount: entry.sampleCount,
+    }));
+  }
+
   private assertActive(): void {
     if (this.state !== 'ACTIVE') {
       throw new Error(`InframeRuntime is not ACTIVE (current state: ${this.state})`);
     }
+  }
+
+  private spatialHostForPaint(op: PaintOp): SpatialHostRef {
+    const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
+    const anchor = (op.op === 'upsert' || op.op === 'begin') ? op.anchor : undefined;
+    if (anchor && targetId) {
+      const hostKey = anchor.hostKey
+        ?? (anchor.documentHash ? `hash:${anchor.documentHash}` : `hwnd:${anchor.hwnd}`);
+      const host = {
+        hostKey,
+        ...(anchor.documentHash ? { fingerprint: anchor.documentHash } : {}),
+        hwnd: anchor.hwnd,
+      };
+      this.spatialHostByPaintId.set(targetId, host);
+      return host;
+    }
+    if (targetId) {
+      const existing = this.spatialHostByPaintId.get(targetId);
+      if (existing) {
+        if (op.op === 'remove' || op.op === 'cancelled') this.spatialHostByPaintId.delete(targetId);
+        return existing;
+      }
+      const targetHostKey = op.op === 'upsert' || op.op === 'begin' || op.op === 'delta' || op.op === 'ready'
+        ? op.semantics?.targetHostKey
+        : undefined;
+      if (targetHostKey) {
+        const host = { hostKey: targetHostKey };
+        this.spatialHostByPaintId.set(targetId, host);
+        return host;
+      }
+    }
+    return { hostKey: 'screen' };
+  }
+
+  private spatialBranch(hostKey: string): string {
+    return this.activeSpatialBranches.get(hostKey) ?? 'main';
+  }
+
+  private applyOverlayUntracked(op: PaintOp, nowTs = Date.now()): void {
+    this.overlay.apply(op, nowTs);
+    const materialized = op.op === 'clear_all'
+      ? undefined
+      : this.overlay.get('id' in op ? op.id : op.streamId);
+    this.spatialObjects.updateFromPaint(op, nowTs, materialized);
+  }
+
+  private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now()): void {
+    for (const entry of status.entries) {
+      this.applyOverlayUntracked(entry.op, nowTs);
+    }
+  }
+
+  mountSpatialWorkspace(host: SpatialHostRef, branch?: string, nowTs = Date.now()): SpatialWorkspaceStatus {
+    const currentBranch = this.spatialBranch(host.hostKey);
+    const selectedBranch = branch ?? currentBranch;
+    if (selectedBranch !== currentBranch) {
+      const previous = this.spatialLayerFS.status(host.hostKey, currentBranch);
+      for (const entry of previous?.entries ?? []) {
+        this.applyOverlayUntracked({ op: 'remove', id: entry.entryId }, nowTs);
+      }
+    }
+    this.activeSpatialBranches.set(host.hostKey, selectedBranch);
+    const status = this.spatialLayerFS.mount(host, selectedBranch, nowTs);
+    this.syncSpatialWorkspace(status, nowTs);
+    return status;
+  }
+
+  commitSpatialWorkspace(hostKey = 'screen', branch?: string, label = 'spatial commit', nowTs = Date.now()) {
+    const selectedBranch = branch ?? this.spatialBranch(hostKey);
+    return this.spatialLayerFS.commit(hostKey, selectedBranch, label, nowTs);
+  }
+
+  rewindSpatialWorkspace(hostKey = 'screen', branch?: string, steps = 1, nowTs = Date.now()): boolean {
+    const selectedBranch = branch ?? this.spatialBranch(hostKey);
+    const before = this.spatialLayerFS.status(hostKey, selectedBranch);
+    const changed = this.spatialLayerFS.rewind(hostKey, selectedBranch, steps);
+    if (!changed) return false;
+    const after = this.spatialLayerFS.status(hostKey, selectedBranch);
+    const afterIds = new Set((after?.entries ?? []).map((entry) => entry.entryId));
+    for (const entry of before?.entries ?? []) {
+      if (!afterIds.has(entry.entryId)) {
+        this.applyOverlayUntracked({ op: 'remove', id: entry.entryId }, nowTs);
+      }
+    }
+    if (after) this.syncSpatialWorkspace(after, nowTs);
+    return true;
+  }
+
+  branchSpatialWorkspace(hostKey = 'screen', fromBranch?: string, toBranch = 'branch'): boolean {
+    const source = fromBranch ?? this.spatialBranch(hostKey);
+    const changed = this.spatialLayerFS.branch(hostKey, source, toBranch);
+    if (changed) {
+      this.activeSpatialBranches.set(hostKey, toBranch);
+      this.mountSpatialWorkspace({ hostKey }, toBranch);
+    }
+    return changed;
+  }
+
+  ingestInputNacks(events: readonly InputNackEvent[]): void {
+    this.inputNacks.push(...events);
+    if (this.inputNacks.length > 64) this.inputNacks.splice(0, this.inputNacks.length - 64);
   }
 
   /** Primitive 1: `inframe.observe` */
@@ -156,7 +317,9 @@ export class InframeRuntime {
     if (req.intent) {
       this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
     }
-    const focus = this.attention.resolveFocus(nowTs, req.candidates ?? this.sceneCandidates);
+    const candidates = req.candidates ?? this.sceneCandidates;
+    const focus = this.attention.resolveFocus(nowTs, candidates);
+    const blockage = this.attention.detectCognitiveBlockage(nowTs);
     if (req.intent) {
       this.ledger.append({
         ts: nowTs,
@@ -171,8 +334,22 @@ export class InframeRuntime {
       ...(req.intent ? { intent: req.intent } : {}),
       activeOverlays: this.overlay.listActive(nowTs),
       recentSignalsCount: this.attention.recentSignalsCount,
+      inputNacks: this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000),
+      latencyTraces: this.traces.listRecent(8),
       spatialObjects: this.spatialObjects.listActive(nowTs),
       visualSamples: this.visualSamples,
+      spatialWorkspaces: this.spatialLayerFS.listStatuses(),
+      gazePronouns: this.resolveGazePronouns(nowTs, candidates),
+      cognitiveBlockage: {
+        detected: blockage.detected,
+        regressionSaccades: blockage.regressionSaccades,
+        dwellMs: blockage.dwellMs,
+        hint: blockage.detected ? '这里可能需要一点提示' : '',
+        expiresTs: nowTs + 1_000,
+      },
+      ...(this.speculativeContext && nowTs - this.speculativeContext.warmedTs <= 2_000
+        ? { speculativeContext: this.speculativeContext }
+        : {}),
     };
   }
 
@@ -180,7 +357,25 @@ export class InframeRuntime {
   paint(op: PaintOp, nowTs = Date.now()): readonly PaintOp[] {
     this.assertActive();
     const active = this.overlay.apply(op, nowTs);
-    this.spatialObjects.updateFromPaint(op, nowTs);
+    const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
+    const materialized = targetId ? this.overlay.get(targetId) : undefined;
+    this.spatialObjects.updateFromPaint(op, nowTs, materialized);
+    const isL0 = targetId?.startsWith('l0:') === true;
+    if (!isL0) {
+      if (op.op === 'clear_all') {
+        for (const status of this.spatialLayerFS.listStatuses()) {
+          this.spatialLayerFS.apply({ hostKey: status.hostKey }, op, status.branch, nowTs);
+        }
+      } else if (op.op === 'upsert' || op.op === 'remove') {
+        const host = this.spatialHostForPaint(op);
+        this.spatialLayerFS.apply(host, op, this.spatialBranch(host.hostKey), nowTs);
+      } else if (op.op === 'ready' && materialized) {
+        // A stream is ephemeral while tokens are arriving; only the ready snapshot
+        // enters durable Spatial LayerFS history.
+        const host = this.spatialHostForPaint(materialized);
+        this.spatialLayerFS.apply(host, materialized, this.spatialBranch(host.hostKey), nowTs);
+      }
+    }
     return active;
   }
 
@@ -198,6 +393,65 @@ export class InframeRuntime {
   /** Primitive 4: `inframe.recall` */
   recall(query: RecallQuery): readonly RecallEntry[] {
     this.assertActive();
+    if (query.kind === 'spatial_workspace' || query.kind === 'spatial_branch') {
+      const needle = query.text?.toLowerCase();
+      return this.spatialLayerFS.listStatuses()
+        .filter((status) => !needle || status.hostKey.toLowerCase().includes(needle) || status.branch.toLowerCase().includes(needle))
+        .slice(0, query.limit ?? 100)
+        .map((status, index) => ({
+          id: index + 1,
+          ts: Date.now(),
+          kind: query.kind!,
+          text: `${status.hostKey}/${status.branch}`,
+          metadata: status as unknown as Record<string, unknown>,
+        }));
+    }
+    if (query.kind === 'spatial_commit') {
+      const needle = query.text?.toLowerCase();
+      return this.spatialLayerFS.listCommits()
+        .filter((commit) => !needle || commit.hostKey.toLowerCase().includes(needle) || commit.branch.toLowerCase().includes(needle) || commit.label.toLowerCase().includes(needle))
+        .slice(0, query.limit ?? 100)
+        .map((commit, index) => ({
+          id: index + 1,
+          ts: commit.createdTs,
+          kind: 'spatial_commit',
+          text: `${commit.hostKey}/${commit.branch}: ${commit.label}`,
+          metadata: commit as unknown as Record<string, unknown>,
+        }));
+    }
+    if (query.kind === 'latency_trace') {
+      return this.traces.listRecent(query.limit ?? 32).map((trace, index) => ({
+        id: index + 1,
+        ts: trace.updatedTs,
+        kind: 'latency_trace',
+        text: `${trace.traceId}: frame ${trace.frameSeq}`,
+        metadata: trace as unknown as Record<string, unknown>,
+      }));
+    }
+    if (query.kind === 'spatial_history') {
+      const page = this.spatialLayerFS.listHistoryBlobs(query.text || undefined, query.offset ?? 0, query.limit ?? 50);
+      return page.entries.map((entry, index) => ({
+        id: (query.offset ?? 0) + index + 1,
+        ts: entry.createdTs,
+        kind: 'spatial_history',
+        text: `${entry.kind}:${entry.blobHash}`,
+        metadata: {
+          ...entry,
+          ...(page.nextOffset !== undefined ? { nextOffset: page.nextOffset } : {}),
+        },
+      }));
+    }
+    if (query.kind === 'spatial_history_blob') {
+      const blobHash = query.text ?? '';
+      const payload = this.spatialLayerFS.getHistoryBlob(blobHash);
+      return payload === undefined ? [] : [{
+        id: 1,
+        ts: Date.now(),
+        kind: 'spatial_history_blob',
+        text: blobHash,
+        metadata: { payload },
+      }];
+    }
     if (query.kind === 'spatial_object') {
       const needle = query.text?.toLowerCase();
       return this.spatialObjects.listActive(query.untilTs ?? Date.now())
@@ -352,8 +606,19 @@ const observeOutputSchema = z.object({
   intent: z.string().optional(),
   activeOverlays: z.array(z.unknown()),
   recentSignalsCount: z.number(),
+  inputNacks: z.array(z.object({
+    seq: z.number(),
+    tsMs: z.number(),
+    kind: z.string(),
+    reason: z.string(),
+  }).strict()).optional(),
   spatialObjects: z.array(z.unknown()).optional(),
   visualSamples: z.array(z.unknown()).optional(),
+  spatialWorkspaces: z.array(z.unknown()).optional(),
+  gazePronouns: z.array(z.unknown()).optional(),
+  cognitiveBlockage: z.unknown().optional(),
+  latencyTraces: z.array(z.unknown()).optional(),
+  speculativeContext: z.unknown().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
@@ -369,20 +634,74 @@ const paintAnchorSchema = z.object({
   coordinateSpace: z.enum(['clientPixels', 'clientNormalized']).optional(),
   scrollXRatio: z.number().min(0).max(1).optional(),
   scrollYRatio: z.number().min(0).max(1).optional(),
+  hostKey: z.string().min(1).optional(),
+  documentHash: z.string().min(1).optional(),
 }).strict();
 
+const paintSemanticsSchema = z.object({
+  role: z.enum(['annotation', 'portal', 'live_surface', 'hint']),
+  sourceHostKey: z.string().min(1).optional(),
+  targetHostKey: z.string().min(1).optional(),
+  sourceObjectId: z.string().min(1).optional(),
+  interaction: z.enum(['drag', 'slider', 'reorder', 'inspect']).optional(),
+  parameters: z.record(z.string(), z.union([z.number(), z.string(), z.boolean()])).optional(),
+}).strict();
+
+const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint']);
+
+const upsertPaintOpSchema = z.object({
+  op: z.literal('upsert'),
+  id: z.string().min(1),
+  rect: rectSchema,
+  kind: paintKindSchema,
+  content: z.string(),
+  zIndex: z.number().optional(),
+  ttlMs: z.number().positive().optional(),
+  createdAt: z.number().optional(),
+  anchor: paintAnchorSchema.optional(),
+  style: overlayStyleSchema.optional(),
+  semantics: paintSemanticsSchema.optional(),
+}).strict();
+
+const streamPaintMutationShape = {
+  rect: rectSchema.optional(),
+  kind: paintKindSchema.optional(),
+  content: z.string().optional(),
+  contentDelta: z.string().optional(),
+  zIndex: z.number().optional(),
+  anchor: paintAnchorSchema.optional(),
+  style: overlayStyleSchema.optional(),
+  semantics: paintSemanticsSchema.optional(),
+};
+
 const paintOpSchema = z.discriminatedUnion('op', [
+  upsertPaintOpSchema,
   z.object({
-    op: z.literal('upsert'),
-    id: z.string().min(1),
+    op: z.literal('begin'),
+    streamId: z.string().min(1),
     rect: rectSchema,
-    kind: z.enum(['text', 'callout', 'outline', 'image_patch']),
+    kind: paintKindSchema,
     content: z.string(),
     zIndex: z.number().optional(),
     ttlMs: z.number().positive().optional(),
-    createdAt: z.number().optional(),
     anchor: paintAnchorSchema.optional(),
     style: overlayStyleSchema.optional(),
+    semantics: paintSemanticsSchema.optional(),
+  }).strict(),
+  z.object({
+    op: z.literal('delta'),
+    streamId: z.string().min(1),
+    ...streamPaintMutationShape,
+  }).strict(),
+  z.object({
+    op: z.literal('ready'),
+    streamId: z.string().min(1),
+    ttlMs: z.number().positive().optional(),
+    ...streamPaintMutationShape,
+  }).strict(),
+  z.object({
+    op: z.literal('cancelled'),
+    streamId: z.string().min(1),
   }).strict(),
   z.object({
     op: z.literal('remove'),
@@ -393,13 +712,21 @@ const paintOpSchema = z.discriminatedUnion('op', [
   }).strict(),
 ]);
 
+const modelTimingHintSchema = z.object({
+  t_prefill: z.number().nonnegative().optional(),
+  t_decode: z.number().nonnegative().optional(),
+  fresh_prefill_tokens: z.number().int().nonnegative().optional(),
+  cached_prefill_tokens: z.number().int().nonnegative().optional(),
+}).strict();
+
 const paintInputSchema = z.object({
   op: paintOpSchema,
   nowTs: z.number().nonnegative().optional(),
+  trace: modelTimingHintSchema.optional(),
 }).strict();
 
 const paintOutputSchema = z.object({
-  activeOverlays: z.array(paintOpSchema),
+  activeOverlays: z.array(upsertPaintOpSchema),
 }).strict();
 
 const actionOpSchema = z.object({
@@ -415,11 +742,13 @@ const actInputSchema = z.object({
   action: actionOpSchema,
   withPreview: z.boolean().optional(),
   nowTs: z.number().nonnegative().optional(),
+  trace: modelTimingHintSchema.optional(),
 }).strict();
 
 const actOutputSchema = z.object({
   ok: z.literal(true),
   actionId: z.string(),
+  details: z.unknown().optional(),
 }).strict();
 
 const recallInputSchema = z.object({
@@ -428,6 +757,7 @@ const recallInputSchema = z.object({
   sinceTs: z.number().optional(),
   untilTs: z.number().optional(),
   limit: z.number().int().positive().max(1000).optional(),
+  offset: z.number().int().nonnegative().optional(),
 }).strict();
 
 const recallOutputSchema = z.object({
@@ -489,7 +819,8 @@ export function registerInframeMcpTools(
       outputSchema: paintOutputSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async ({ op, nowTs }) => {
+    async ({ op, nowTs, trace }) => {
+      if (trace) runtime.traces.annotateLatestModelTiming(trace);
       const sunk = options.paintSink ? await options.paintSink(op as PaintOp) : undefined;
       const effectiveOp = (sunk ?? op) as PaintOp;
       const activeOverlays = runtime.paint(effectiveOp, nowTs);
@@ -506,10 +837,93 @@ export function registerInframeMcpTools(
       outputSchema: actOutputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
-    async ({ action, withPreview, nowTs }) => {
+    async ({ action, withPreview, nowTs, trace }) => {
+      if (trace) runtime.traces.annotateLatestModelTiming(trace);
       const op = action as ActionOp;
-      await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
-      return jsonToolResult({ ok: true, actionId: action.id });
+      let details: unknown;
+      if (op.kind.startsWith('spatial.')) {
+        const payload = op.payload ?? {};
+        const hostKey = typeof payload.hostKey === 'string' ? payload.hostKey : 'screen';
+        const branch = typeof payload.branch === 'string' ? payload.branch : undefined;
+        if (op.kind === 'spatial.commit') {
+          const label = typeof payload.label === 'string' ? payload.label : 'spatial commit';
+          const result = runtime.commitSpatialWorkspace(hostKey, branch, label, nowTs);
+          details = { commitId: result.commit.commitId, alreadyExisted: result.alreadyExisted, entriesHash: result.commit.entriesHash };
+        } else if (op.kind === 'spatial.rewind') {
+          const steps = typeof payload.steps === 'number' ? payload.steps : 1;
+          const rewound = runtime.rewindSpatialWorkspace(hostKey, branch, steps, nowTs);
+          details = { rewound };
+        } else if (op.kind === 'spatial.branch') {
+          const toBranch = typeof payload.toBranch === 'string' ? payload.toBranch : branch;
+          if (!toBranch) throw new Error('spatial.branch requires payload.toBranch');
+          const branched = runtime.branchSpatialWorkspace(hostKey, branch, toBranch);
+          details = { branched, branch: toBranch };
+        } else if (op.kind === 'spatial.mount') {
+          const workspace = runtime.mountSpatialWorkspace({ hostKey }, branch, nowTs);
+          details = workspace;
+        } else if (op.kind === 'spatial.portal' || op.kind === 'spatial.live_surface') {
+          const id = typeof payload.id === 'string' && payload.id ? payload.id : `${op.kind}:${action.id}`;
+          const role = op.kind === 'spatial.portal' ? 'portal' : 'live_surface';
+          const parsed = paintOpSchema.parse({
+            op: 'upsert',
+            id,
+            rect: payload.rect,
+            kind: typeof payload.patchKind === 'string' ? payload.patchKind : role === 'portal' ? 'image_patch' : 'callout',
+            content: typeof payload.content === 'string' ? payload.content : op.summary,
+            ttlMs: payload.ttlMs,
+            zIndex: payload.zIndex,
+            anchor: payload.anchor,
+            style: payload.style,
+            semantics: {
+              role,
+              sourceHostKey: payload.sourceHostKey,
+              targetHostKey: payload.targetHostKey ?? hostKey,
+              sourceObjectId: payload.sourceObjectId,
+              interaction: payload.interaction ?? (role === 'live_surface' ? 'inspect' : undefined),
+              parameters: payload.parameters,
+            },
+          });
+          const sunk = options.paintSink ? await options.paintSink(parsed as PaintOp) : undefined;
+          runtime.paint((sunk ?? parsed) as PaintOp, nowTs);
+          details = { paintId: id, role };
+        } else if (op.kind === 'spatial.hide' || op.kind === 'spatial.close') {
+          const id = typeof payload.id === 'string' ? payload.id : '';
+          if (!id) throw new Error(`${op.kind} requires payload.id`);
+          const remove = { op: 'remove', id } as PaintOp;
+          if (options.paintSink) await options.paintSink(remove);
+          runtime.paint(remove, nowTs);
+          details = { removed: id };
+        } else if (op.kind === 'spatial.move') {
+          const id = typeof payload.id === 'string' ? payload.id : '';
+          if (!id) throw new Error('spatial.move requires payload.id');
+          const current = runtime.overlay.listActive(nowTs ?? Date.now()).find((entry) => entry.op === 'upsert' && entry.id === id);
+          if (!current || current.op !== 'upsert') throw new Error(`spatial.move target "${id}" is not active`);
+          const dx = typeof payload.dx === 'number' ? payload.dx : 0;
+          const dy = typeof payload.dy === 'number' ? payload.dy : 0;
+          const rect = payload.rect && typeof payload.rect === 'object'
+            ? payload.rect
+            : { x: current.rect.x + dx, y: current.rect.y + dy, width: current.rect.width, height: current.rect.height };
+          const moved = paintOpSchema.parse({ ...current, rect });
+          const sunk = options.paintSink ? await options.paintSink(moved as PaintOp) : undefined;
+          runtime.paint((sunk ?? moved) as PaintOp, nowTs);
+          details = { paintId: id, rect };
+        } else if (op.kind === 'spatial.undo') {
+          const steps = typeof payload.steps === 'number' ? payload.steps : 1;
+          const rewound = runtime.rewindSpatialWorkspace(hostKey, branch, steps, nowTs);
+          details = { rewound };
+        } else {
+          throw new Error(`Unsupported spatial action kind "${op.kind}"`);
+        }
+        runtime.ledger.append({
+          ts: nowTs ?? Date.now(),
+          kind: 'spatial_act',
+          text: `${op.kind}: ${op.summary}`,
+          metadata: payload,
+        });
+      } else {
+        await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
+      }
+      return jsonToolResult({ ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) });
     },
   );
 

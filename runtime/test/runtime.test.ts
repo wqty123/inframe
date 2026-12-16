@@ -151,3 +151,21 @@ describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
     await rt.stop();
   });
 });
+
+it('regression saccades expose a one-second cognitive blockage state', async () => {
+  const runtime = new InframeRuntime();
+  await runtime.start();
+  try {
+    const now = Date.now();
+    const xs = [100, 180, 110, 175, 105, 170];
+    xs.forEach((x, index) => runtime.attention.ingest({
+      kind: 'gaze', x, y: 200, confidence: 0.9, sigmaPx: 20, dwellMs: 100, ts: now - 500 + index * 50,
+    }));
+    const observed = runtime.observe({}, now);
+    assert.equal(observed.cognitiveBlockage?.detected, true);
+    assert.equal((observed.cognitiveBlockage?.regressionSaccades ?? 0) >= 2, true);
+    assert.equal((observed.cognitiveBlockage?.expiresTs ?? 0) - now, 1000);
+  } finally {
+    await runtime.stop();
+  }
+});

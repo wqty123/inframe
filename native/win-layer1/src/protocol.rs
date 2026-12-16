@@ -15,6 +15,8 @@ pub const METHOD_AI_CALIBRATE_GAZE: &str = "layer1.ai.calibrateGaze";
 pub const METHOD_AI_GET_GAZE_CALIBRATION: &str = "layer1.ai.getGazeCalibration";
 pub const METHOD_AI_SEGMENT: &str = "layer1.ai.segment";
 pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
+pub const METHOD_CAPTURE_ROI: &str = "layer1.capture.roi";
+pub const METHOD_AI_SEGMENT_SHARED: &str = "layer1.ai.segmentShared";
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
@@ -152,6 +154,59 @@ pub enum PaintOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style: Option<OverlayStyle>,
     },
+    Begin {
+        stream_id: String,
+        rect: Rect,
+        kind: OverlayPatchKind,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_index: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<PaintAnchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<OverlayStyle>,
+    },
+    Delta {
+        stream_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<OverlayPatchKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_delta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_index: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<PaintAnchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<OverlayStyle>,
+    },
+    Ready {
+        stream_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<OverlayPatchKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_delta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_index: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<PaintAnchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<OverlayStyle>,
+    },
+    Cancelled {
+        stream_id: String,
+    },
     Remove {
         id: String,
     },
@@ -165,6 +220,8 @@ pub enum OverlayPatchKind {
     Callout,
     Outline,
     ImagePatch,
+    /// L0 immediate local attention glint; intentionally cheap to rasterize and normally short-lived.
+    Glint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -268,6 +325,10 @@ pub struct ObserveRequest {
     pub max_uia_nodes: usize,
     #[serde(default)]
     pub visual_samples: Vec<VisualSampleRequest>,
+    /// Optional screen-space region of interest. OCR/UIA results are short-circuited
+    /// to this ROI so deictic requests avoid full-screen scans whenever possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<Rect>,
 }
 
 impl Default for ObserveRequest {
@@ -279,6 +340,7 @@ impl Default for ObserveRequest {
             uia_depth: default_uia_depth(),
             max_uia_nodes: default_uia_nodes(),
             visual_samples: Vec::new(),
+            roi: None,
         }
     }
 }
@@ -301,6 +363,16 @@ pub struct HotkeyEvent {
     pub ts_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InputNackEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    /// Physical input family which preempted automation: mouse, key, esc, or target_invalid.
+    pub kind: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObserveResult {
@@ -319,6 +391,8 @@ pub struct ObserveResult {
     pub gaze_samples: Vec<GazeSample>,
     #[serde(default)]
     pub asr_word_events: Vec<AsrWordEvent>,
+    #[serde(default)]
+    pub input_nacks: Vec<InputNackEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_status: Option<AiStatus>,
 }
@@ -345,12 +419,47 @@ pub struct AiSegmentRequest {
     pub y: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f32>,
+    /// Optional 512x512-style local ROI. The returned mask keeps ROI-local pixels
+    /// plus an origin offset; no full-screen image is serialized over JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSegmentResult {
     pub mask: SegmentationMaskRle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDetectElementsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRoiRequest {
+    pub roi: Rect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRoiResult {
+    pub shared: crate::shared_memory::SharedMemoryDescriptor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSegmentSharedResult {
+    pub shared: crate::shared_memory::SharedMemoryDescriptor,
+    pub predicted_iou: f32,
+    pub foreground_pixels: u32,
+    /// Screen-space bounds derived inside the daemon, so control-plane clients can use
+    /// the result without deserializing or copying the mask bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -438,6 +547,37 @@ mod tests {
         assert_eq!(camel_json["createdAt"], 3);
         let roundtrip: PaintOperation = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, op);
+        let mut runtime_only = serde_json::to_value(&camel).unwrap();
+        runtime_only["semantics"] = serde_json::json!({"role":"portal","interaction":"inspect"});
+        runtime_only["kind"] = serde_json::json!("glint");
+        let parsed: PaintOperation = serde_json::from_value(runtime_only).unwrap();
+        assert!(matches!(
+            parsed,
+            PaintOperation::Upsert {
+                kind: OverlayPatchKind::Glint,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn streaming_paint_operation_matches_runtime_wire_shape() {
+        let parsed: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "delta", "streamId": "s", "contentDelta": "abc"
+        }))
+        .unwrap();
+        assert!(matches!(parsed, PaintOperation::Delta { ref stream_id, .. } if stream_id == "s"));
+        let ready: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "ready", "streamId": "s", "ttlMs": 100
+        }))
+        .unwrap();
+        assert!(matches!(
+            ready,
+            PaintOperation::Ready {
+                ttl_ms: Some(100),
+                ..
+            }
+        ));
     }
 
     #[test]

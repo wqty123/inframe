@@ -1,3 +1,5 @@
+#[cfg(not(windows))]
+use crate::protocol::CaptureFrameMeta;
 use crate::protocol::{ObserveRequest, ObserveResult};
 
 pub fn empty_observe(ts_ms: u64) -> ObserveResult {
@@ -10,6 +12,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         visual_samples: Vec::new(),
         gaze_samples: Vec::new(),
         asr_word_events: Vec::new(),
+        input_nacks: Vec::new(),
         ai_status: None,
     }
 }
@@ -76,15 +79,11 @@ pub fn sample_visual_region_bgra(
         return None;
     }
     let avg = |sum: [u64; 3], count: u64| {
-        if count == 0 {
-            [0, 0, 0]
-        } else {
-            [
-                (sum[0] / count) as u8,
-                (sum[1] / count) as u8,
-                (sum[2] / count) as u8,
-            ]
-        }
+        [
+            sum[0].checked_div(count).unwrap_or(0) as u8,
+            sum[1].checked_div(count).unwrap_or(0) as u8,
+            sum[2].checked_div(count).unwrap_or(0) as u8,
+        ]
     };
     let background_rgb = avg(inner_sum, inner_count);
     let margin_rgb = avg(margin_sum, margin_count);
@@ -198,7 +197,7 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
-    use uiautomation::UIAutomation;
+    use uiautomation::{types::Point as UiaPoint, UIAutomation};
     use windows::core::Interface;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
@@ -294,6 +293,59 @@ mod platform {
         }
     }
 
+    fn crop_frame_pixels(frame: &FramePixels, roi: crate::protocol::Rect) -> Option<FramePixels> {
+        let x0 = roi.x.max(0) as u32;
+        let y0 = roi.y.max(0) as u32;
+        let x1 = ((roi.x + roi.width).max(0) as u32).min(frame.width);
+        let y1 = ((roi.y + roi.height).max(0) as u32).min(frame.height);
+        if x1 <= x0
+            || y1 <= y0
+            || frame.bgra.len() < frame.width as usize * frame.height as usize * 4
+        {
+            return None;
+        }
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let stride = width as usize * 4;
+        let mut pixels = vec![0u8; stride * height as usize];
+        for row in 0..height {
+            let src = ((y0 + row) * frame.width + x0) as usize * 4;
+            let dst = row as usize * stride;
+            pixels[dst..dst + stride].copy_from_slice(&frame.bgra[src..src + stride]);
+        }
+        Some(FramePixels {
+            width,
+            height,
+            bgra: Arc::new(pixels),
+        })
+    }
+
+    fn rect_intersects(a: crate::protocol::Rect, b: crate::protocol::Rect) -> bool {
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+    }
+
+    fn filter_uia_node_roi(node: &UiaNode, roi: crate::protocol::Rect) -> Option<UiaNode> {
+        let children = node
+            .children
+            .iter()
+            .filter_map(|child| filter_uia_node_roi(child, roi))
+            .collect::<Vec<_>>();
+        if !rect_intersects(node.rect, roi) && children.is_empty() {
+            return None;
+        }
+        Some(UiaNode {
+            children,
+            ..node.clone()
+        })
+    }
+
+    fn filter_uia_roi(nodes: &[UiaNode], roi: crate::protocol::Rect) -> Vec<UiaNode> {
+        nodes
+            .iter()
+            .filter_map(|node| filter_uia_node_roi(node, roi))
+            .collect()
+    }
+
     pub struct SenseHandle {
         shared: Arc<CaptureShared>,
         hotkey_events: Arc<Mutex<Vec<HotkeyEvent>>>,
@@ -338,10 +390,22 @@ mod platform {
                     .clone();
             }
             if request.include_ocr {
-                result.ocr_words = self.ocr_latest()?;
+                result.ocr_words = self.ocr_latest(request.roi)?;
             }
             if request.include_uia {
-                result.uia = collect_uia(request.uia_depth, request.max_uia_nodes)?;
+                result.uia = if let Some(roi) = request.roi {
+                    collect_uia_roi(request.uia_depth, request.max_uia_nodes, roi).unwrap_or_else(
+                        |_| {
+                            filter_uia_roi(
+                                &collect_uia(request.uia_depth, request.max_uia_nodes)
+                                    .unwrap_or_default(),
+                                roi,
+                            )
+                        },
+                    )
+                } else {
+                    collect_uia(request.uia_depth, request.max_uia_nodes)?
+                };
             }
             if !request.visual_samples.is_empty() {
                 if let Some(frame) = self.latest_frame()? {
@@ -376,7 +440,25 @@ mod platform {
                 .map(|pixels| pixels.clone())
         }
 
-        fn ocr_latest(&self) -> Result<Vec<OcrWord>, String> {
+        pub fn latest_capture_meta(&self) -> Result<Option<CaptureFrameMeta>, String> {
+            self.shared
+                .meta
+                .lock()
+                .map_err(|_| "capture metadata mutex poisoned".to_string())
+                .map(|meta| meta.clone())
+        }
+
+        pub fn latest_roi_frame(
+            &self,
+            roi: crate::protocol::Rect,
+        ) -> Result<Option<(FramePixels, i32, i32)>, String> {
+            let Some(frame) = self.latest_frame()? else {
+                return Ok(None);
+            };
+            Ok(crop_frame_pixels(&frame, roi).map(|cropped| (cropped, roi.x, roi.y)))
+        }
+
+        fn ocr_latest(&self, roi: Option<crate::protocol::Rect>) -> Result<Vec<OcrWord>, String> {
             let pixels = self
                 .shared
                 .pixels
@@ -386,7 +468,19 @@ mod platform {
             let Some(pixels) = pixels else {
                 return Ok(Vec::new());
             };
-            recognize_ocr(&pixels)
+            if let Some(roi) = roi {
+                let Some(cropped) = crop_frame_pixels(&pixels, roi) else {
+                    return Ok(Vec::new());
+                };
+                let mut words = recognize_ocr(&cropped)?;
+                for word in &mut words {
+                    word.rect.x += roi.x;
+                    word.rect.y += roi.y;
+                }
+                Ok(words)
+            } else {
+                recognize_ocr(&pixels)
+            }
         }
 
         pub fn shutdown(&self) {
@@ -521,6 +615,36 @@ mod platform {
             }
             Err(_) => Err("timed out waiting for reserved hotkey registration".into()),
         }
+    }
+
+    /// ROI-first UIA collection. Instead of walking the desktop tree and filtering
+    /// afterwards, resolve the deepest element at the ROI center and walk only its local subtree.
+    fn collect_uia_roi(
+        depth: usize,
+        max_nodes: usize,
+        roi: crate::protocol::Rect,
+    ) -> Result<Vec<UiaNode>, String> {
+        let automation =
+            UIAutomation::new().map_err(|err| format!("UIA initialization failed: {err}"))?;
+        let walker = automation
+            .create_tree_walker()
+            .map_err(|err| format!("UIA tree walker failed: {err}"))?;
+        let center_x = roi.x + roi.width / 2;
+        let center_y = roi.y + roi.height / 2;
+        let hit = automation
+            .element_from_point(UiaPoint::new(center_x, center_y))
+            .map_err(|err| {
+                format!("UIA element at ROI center ({center_x},{center_y}) unavailable: {err}")
+            })?;
+        let mut budget = max_nodes;
+        let mut node = element_to_node(&hit);
+        budget = budget.saturating_sub(1);
+        if depth > 0 && budget > 0 {
+            if let Ok(child) = walker.get_first_child(&hit) {
+                collect_siblings(&walker, child, depth - 1, &mut budget, &mut node.children);
+            }
+        }
+        Ok(vec![node])
     }
 
     fn collect_uia(depth: usize, max_nodes: usize) -> Result<Vec<UiaNode>, String> {
@@ -696,6 +820,17 @@ impl SenseHandle {
     }
 
     pub fn latest_frame(&self) -> Result<Option<FramePixels>, String> {
+        Ok(None)
+    }
+
+    pub fn latest_capture_meta(&self) -> Result<Option<CaptureFrameMeta>, String> {
+        Ok(None)
+    }
+
+    pub fn latest_roi_frame(
+        &self,
+        _roi: crate::protocol::Rect,
+    ) -> Result<Option<(FramePixels, i32, i32)>, String> {
         Ok(None)
     }
 

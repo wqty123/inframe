@@ -339,6 +339,51 @@ export class AttentionEngine {
     };
   }
 
+  /** Recent filtered gaze positions in timestamp order, used for ROI warming and gaze pronouns. */
+  gazeTrail(windowMs: number, nowTs = Date.now()): ReadonlyArray<{ x: number; y: number; confidence: number; ts: TimestampMs }> {
+    return this.signals.toArray()
+      .filter((signal): signal is Extract<AttentionSignal, { kind: 'gaze' }> =>
+        signal.kind === 'gaze' && nowTs - signal.ts <= windowMs)
+      .map((signal) => ({ x: signal.x, y: signal.y, confidence: signal.confidence, ts: signal.ts }));
+  }
+
+  /**
+   * Deterministic local regression-saccade heuristic. It intentionally uses only the
+   * in-memory gaze trail: horizontal direction reversals in a short window indicate
+   * rereading/confusion, while long stable dwell is a weaker blockage signal.
+   */
+  detectCognitiveBlockage(nowTs = Date.now()): {
+    readonly detected: boolean;
+    readonly regressionSaccades: number;
+    readonly dwellMs: number;
+  } {
+    const trail = this.gazeTrail(2_000, nowTs);
+    let reversals = 0;
+    let previousDirection = 0;
+    let previousX: number | undefined;
+    let previousTs: TimestampMs | undefined;
+    for (const sample of trail) {
+      if (previousX !== undefined && previousTs !== undefined) {
+        const dt = Math.max(1, sample.ts - previousTs);
+        const dx = sample.x - previousX;
+        // Ignore tremor/noise; require a meaningful horizontal saccade.
+        if (Math.abs(dx) / dt > 0.12 && Math.abs(dx) > 12) {
+          const direction = Math.sign(dx);
+          if (previousDirection !== 0 && direction !== previousDirection) reversals += 1;
+          previousDirection = direction;
+        }
+      }
+      previousX = sample.x;
+      previousTs = sample.ts;
+    }
+    const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze.dwellMs : 0;
+    return {
+      detected: reversals >= 2 || dwellMs >= 800,
+      regressionSaccades: reversals,
+      dwellMs,
+    };
+  }
+
   latestDeicticRef(): DeicticRef | null {
     return this.deicticRefs.toArray().at(-1) ?? null;
   }
