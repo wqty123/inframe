@@ -1,4 +1,4 @@
-use crate::protocol::{OverlayPatch, OverlayPatchKind, PaintOperation, Rect};
+use crate::protocol::{OverlayPatch, OverlayPatchKind, PaintAnchor, PaintOperation, Rect};
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
@@ -13,6 +13,7 @@ pub fn patch_from_upsert(
     z_index: Option<i32>,
     ttl_ms: Option<u64>,
     created_at: Option<u64>,
+    anchor: Option<PaintAnchor>,
 ) -> OverlayPatch {
     OverlayPatch {
         id,
@@ -22,6 +23,7 @@ pub fn patch_from_upsert(
         z_index: z_index.unwrap_or(0),
         ttl_ms,
         created_at: created_at.unwrap_or_else(now_ms),
+        anchor,
     }
 }
 
@@ -42,10 +44,11 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
             z_index,
             ttl_ms,
             created_at,
+            anchor,
         } => {
             patches.retain(|patch| patch.id != id);
             patches.push(patch_from_upsert(
-                id, rect, kind, content, z_index, ttl_ms, created_at,
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor,
             ));
             patches.sort_by_key(|patch| patch.z_index);
         }
@@ -60,6 +63,68 @@ pub fn prune_expired(patches: &mut Vec<OverlayPatch>, now: u64) {
             .ttl_ms
             .is_none_or(|ttl| now.saturating_sub(patch.created_at) < ttl)
     });
+}
+
+pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    if right > x && bottom > y {
+        Some(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    } else {
+        None
+    }
+}
+
+/// Subtract one rectangle from another, returning up to four non-overlapping rectangles.
+pub fn subtract_rect(base: Rect, cut: Rect) -> Vec<Rect> {
+    let Some(intersection) = intersect_rect(base, cut) else {
+        return vec![base];
+    };
+    let mut out = Vec::with_capacity(4);
+    let base_right = base.x + base.width;
+    let base_bottom = base.y + base.height;
+    let cut_right = intersection.x + intersection.width;
+    let cut_bottom = intersection.y + intersection.height;
+    if intersection.y > base.y {
+        out.push(Rect {
+            x: base.x,
+            y: base.y,
+            width: base.width,
+            height: intersection.y - base.y,
+        });
+    }
+    if cut_bottom < base_bottom {
+        out.push(Rect {
+            x: base.x,
+            y: cut_bottom,
+            width: base.width,
+            height: base_bottom - cut_bottom,
+        });
+    }
+    if intersection.x > base.x {
+        out.push(Rect {
+            x: base.x,
+            y: intersection.y,
+            width: intersection.x - base.x,
+            height: intersection.height,
+        });
+    }
+    if cut_right < base_right {
+        out.push(Rect {
+            x: cut_right,
+            y: intersection.y,
+            width: base_right - cut_right,
+            height: intersection.height,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -85,6 +150,7 @@ mod tests {
                 z_index: None,
                 ttl_ms: None,
                 created_at: Some(1),
+                anchor: None,
             },
         );
         apply_patch_operation(
@@ -97,12 +163,35 @@ mod tests {
                 z_index: None,
                 ttl_ms: None,
                 created_at: Some(2),
+                anchor: None,
             },
         );
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].content, "two");
         apply_patch_operation(&mut patches, PaintOperation::ClearAll);
         assert!(patches.is_empty());
+    }
+
+    #[test]
+    fn rect_subtraction_splits_top_bottom_left_right() {
+        let base = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let cut = Rect {
+            x: 3,
+            y: 2,
+            width: 4,
+            height: 5,
+        };
+        let parts = subtract_rect(base, cut);
+        let area: i32 = parts.iter().map(|rect| rect.width * rect.height).sum();
+        assert_eq!(area, 80);
+        assert!(parts
+            .iter()
+            .all(|rect| intersect_rect(*rect, cut).is_none()));
     }
 }
 
@@ -116,25 +205,31 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
-        SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject,
+        EndPaint, FillRect, FrameRect, InvalidateRect, SetBkMode, SetTextColor, SetWindowRgn,
+        TextOutW, HRGN, PAINTSTRUCT, RGN_OR, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, PostThreadMessageW, RegisterClassW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
+        GetClientRect, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW, RegisterClassW,
         SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-        GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
-        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT,
-        WNDCLASSW, WS_POPUP,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
+        MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
+        WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_POPUP,
     };
 
     const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
+    const WM_INFRAME_REGION: u32 = WM_APP + 42;
+    static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
     struct OverlayWindowState {
         patches: Mutex<Vec<OverlayPatch>>,
@@ -239,18 +334,53 @@ mod platform {
             }
         };
 
-        thread_id.store(
-            unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
-            Ordering::SeqCst,
-        );
+        let current_thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        thread_id.store(current_thread_id, Ordering::SeqCst);
+        OVERLAY_THREAD_ID.store(current_thread_id, Ordering::SeqCst);
+        let event_hooks = unsafe {
+            [
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+            ]
+        };
+        refresh_overlay_region(hwnd, state_ptr);
         let _ = ready_tx.send(Ok(()));
 
         let mut should_quit = false;
+        let mut region_dirty = false;
         let mut message = MSG::default();
         while !should_quit {
             let result = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
             if result <= 0 {
                 break;
+            }
+            if message.message == WM_INFRAME_REGION {
+                region_dirty = true;
             }
             unsafe {
                 let _ = TranslateMessage(&message);
@@ -267,21 +397,46 @@ mod platform {
                             apply_patch_operation(&mut patches, op);
                             prune_expired(&mut patches, now_ms());
                         }
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, true);
-                        }
+                        region_dirty = true;
                     }
                     OverlayCommand::Shutdown => should_quit = true,
                 }
             }
+            if region_dirty {
+                refresh_overlay_region(hwnd, state_ptr);
+                region_dirty = false;
+            }
         }
 
         unsafe {
+            for hook in event_hooks {
+                if !hook.is_invalid() {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
             let _ = DestroyWindow(hwnd);
             drop(Box::from_raw(state_ptr));
         }
         thread_id.store(0, Ordering::SeqCst);
+        OVERLAY_THREAD_ID.store(0, Ordering::SeqCst);
         Ok(())
+    }
+
+    unsafe extern "system" fn overlay_win_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn create_overlay_window(state: *mut OverlayWindowState) -> Result<HWND, String> {
@@ -376,17 +531,204 @@ mod platform {
         }
     }
 
+    fn hwnd_from_isize(value: isize) -> HWND {
+        HWND(value as *mut core::ffi::c_void)
+    }
+
+    fn host_client_screen_rect(hwnd_value: isize) -> Option<Rect> {
+        if hwnd_value == 0 {
+            return None;
+        }
+        let hwnd = hwnd_from_isize(hwnd_value);
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).ok()?;
+            let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return None;
+            }
+            Some(Rect {
+                x: origin.x,
+                y: origin.y,
+                width: client.right - client.left,
+                height: client.bottom - client.top,
+            })
+        }
+    }
+
+    fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
+        let Some(anchor) = patch.anchor else {
+            return patch.rect;
+        };
+        let Some(client) = host_client_screen_rect(anchor.hwnd) else {
+            return Rect {
+                x: patch.rect.x,
+                y: patch.rect.y,
+                width: 0,
+                height: 0,
+            };
+        };
+        let (x, y, width, height) = match anchor.coordinate_space {
+            crate::protocol::AnchorCoordinateSpace::ClientPixels => (
+                anchor.rect.x,
+                anchor.rect.y,
+                anchor.rect.width,
+                anchor.rect.height,
+            ),
+            crate::protocol::AnchorCoordinateSpace::ClientNormalized => (
+                anchor.rect.x * client.width as f32,
+                anchor.rect.y * client.height as f32,
+                anchor.rect.width * client.width as f32,
+                anchor.rect.height * client.height as f32,
+            ),
+        };
+        Rect {
+            x: client.x + x.round() as i32,
+            y: client.y + y.round() as i32,
+            width: width.round().max(0.0) as i32,
+            height: height.round().max(0.0) as i32,
+        }
+    }
+
+    fn top_level_occluders(target: HWND, overlay: HWND) -> Vec<Rect> {
+        unsafe {
+            let target_root = GetAncestor(target, GA_ROOT);
+            if target_root.0.is_null() {
+                return Vec::new();
+            }
+            let mut occluders = Vec::new();
+            let mut current = GetTopWindow(None).unwrap_or(HWND(std::ptr::null_mut()));
+            while !current.0.is_null() {
+                if current == target_root {
+                    break;
+                }
+                if current != overlay && IsWindowVisible(current).as_bool() {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(current, &mut rect).is_ok()
+                        && rect.right > rect.left
+                        && rect.bottom > rect.top
+                    {
+                        occluders.push(Rect {
+                            x: rect.left,
+                            y: rect.top,
+                            width: rect.right - rect.left,
+                            height: rect.bottom - rect.top,
+                        });
+                    }
+                }
+                current = GetWindow(current, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()));
+            }
+            occluders
+        }
+    }
+
+    fn visible_host_rects(anchor: crate::protocol::PaintAnchor, overlay: HWND) -> Vec<Rect> {
+        let target = hwnd_from_isize(anchor.hwnd);
+        unsafe {
+            if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+                return Vec::new();
+            }
+        }
+        let Some(base) = host_client_screen_rect(anchor.hwnd) else {
+            return Vec::new();
+        };
+        let mut visible = vec![base];
+        for occluder in top_level_occluders(target, overlay) {
+            visible = visible
+                .into_iter()
+                .flat_map(|rect| subtract_rect(rect, occluder))
+                .collect();
+            if visible.is_empty() {
+                break;
+            }
+        }
+        visible
+    }
+
+    fn combine_rect_into_region(
+        region: &mut Option<HRGN>,
+        rect: Rect,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        if rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        let part = unsafe {
+            CreateRectRgn(
+                rect.x - origin_x,
+                rect.y - origin_y,
+                rect.x - origin_x + rect.width,
+                rect.y - origin_y + rect.height,
+            )
+        };
+        if part.is_invalid() {
+            return;
+        }
+        if let Some(existing) = *region {
+            unsafe {
+                let _ = CombineRgn(Some(existing), Some(existing), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+            }
+        } else {
+            *region = Some(part);
+        }
+    }
+
+    fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
+        let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+            return;
+        };
+        let mut patches = match state.patches.lock() {
+            Ok(patches) => patches,
+            Err(_) => return,
+        };
+        prune_expired(&mut patches, now_ms());
+        let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let mut region: Option<HRGN> = None;
+        for patch in patches.iter() {
+            let patch_rect = resolved_patch_rect(patch);
+            if patch_rect.width <= 0 || patch_rect.height <= 0 {
+                continue;
+            }
+            if let Some(anchor) = patch.anchor {
+                for host_rect in visible_host_rects(anchor, hwnd) {
+                    if let Some(part) = intersect_rect(patch_rect, host_rect) {
+                        combine_rect_into_region(&mut region, part, origin_x, origin_y);
+                    }
+                }
+            } else {
+                combine_rect_into_region(&mut region, patch_rect, origin_x, origin_y);
+            }
+        }
+        let region = region.unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
+        let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
+        if result == 0 {
+            unsafe {
+                let _ = DeleteObject(region.into());
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+
     fn draw_patch(
         hdc: windows::Win32::Graphics::Gdi::HDC,
         patch: &OverlayPatch,
         origin_x: i32,
         origin_y: i32,
     ) {
+        let patch_rect = resolved_patch_rect(patch);
         let rect = RECT {
-            left: patch.rect.x - origin_x,
-            top: patch.rect.y - origin_y,
-            right: patch.rect.x - origin_x + patch.rect.width,
-            bottom: patch.rect.y - origin_y + patch.rect.height,
+            left: patch_rect.x - origin_x,
+            top: patch_rect.y - origin_y,
+            right: patch_rect.x - origin_x + patch_rect.width,
+            bottom: patch_rect.y - origin_y + patch_rect.height,
         };
         unsafe {
             let color = match patch.kind {

@@ -401,6 +401,11 @@ mod platform {
                 .map(|value| format!("{value:?}"))
                 .unwrap_or_default(),
             process_id: element.get_process_id().unwrap_or_default(),
+            native_window_handle: element
+                .get_native_window_handle()
+                .map(isize::from)
+                .unwrap_or_default(),
+            runtime_id: element.get_runtime_id().unwrap_or_default(),
             rect: Rect {
                 x: rect.get_left(),
                 y: rect.get_top(),

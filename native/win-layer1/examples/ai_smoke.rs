@@ -2,12 +2,13 @@ use std::path::PathBuf;
 
 use win_layer1::ai::{
     load_sherpa_api, GazeCalibration, ImageFrame, OnnxRuntimeConfig, OnnxRuntimeHost,
-    OpenSeeFaceConfig, OpenSeeFaceGaze, PixelFormat, SherpaAsrConfig, SherpaStreamingAsr,
+    OpenSeeFaceConfig, OpenSeeFaceDetectionConfig, OpenSeeFaceDetector, OpenSeeFaceGaze,
+    PixelFormat, SherpaAsrConfig, SherpaStreamingAsr,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt>]"
+        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt>]"
     );
     std::process::exit(2);
 }
@@ -49,6 +50,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     println!("openseeface: sessions created");
+
+    if let Some(detection_model) = path_arg(&args, "--detection-model") {
+        let mut detector = OpenSeeFaceDetector::create(
+            &runtime,
+            OpenSeeFaceDetectionConfig {
+                model_path: detection_model,
+                ..OpenSeeFaceDetectionConfig::default()
+            },
+        )?;
+        let detection_image = image::open(&face_image)?.to_rgb8();
+        let detection_frame = ImageFrame {
+            width: detection_image.width(),
+            height: detection_image.height(),
+            format: PixelFormat::Rgb8,
+            pixels: detection_image.as_raw(),
+        };
+        let detections = detector.detect(detection_frame, 4)?;
+        println!("openseeface-detector: detections={detections:?}");
+    }
 
     let image = image::open(&face_image)?.to_rgb8();
     let frame = ImageFrame {

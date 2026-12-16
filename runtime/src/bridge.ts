@@ -9,6 +9,7 @@ import { AttentionEngine } from './attention.js';
 import { OverlaySurfaceManager } from './overlay.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
+import { SpatialObjectGraph } from './spatial.js';
 import type {
   ActionOp,
   ConfirmWriteHandler,
@@ -74,6 +75,7 @@ export class InframeRuntime {
   readonly overlay = new OverlaySurfaceManager();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
+  readonly spatialObjects = new SpatialObjectGraph();
 
   private readonly ownsLedger: boolean;
   private sceneCandidates: readonly SceneCandidate[] = [];
@@ -133,6 +135,7 @@ export class InframeRuntime {
   /** Replace the current native scene candidate snapshot used when callers do not pass explicit candidates. */
   ingestSceneCandidates(candidates: readonly SceneCandidate[]): void {
     this.sceneCandidates = [...candidates];
+    this.spatialObjects.updateFromCandidates(candidates);
   }
 
   private assertActive(): void {
@@ -162,13 +165,16 @@ export class InframeRuntime {
       ...(req.intent ? { intent: req.intent } : {}),
       activeOverlays: this.overlay.listActive(nowTs),
       recentSignalsCount: this.attention.recentSignalsCount,
+      spatialObjects: this.spatialObjects.listActive(nowTs),
     };
   }
 
   /** Primitive 2: `inframe.paint` */
   paint(op: PaintOp, nowTs = Date.now()): readonly PaintOp[] {
     this.assertActive();
-    return this.overlay.apply(op, nowTs);
+    const active = this.overlay.apply(op, nowTs);
+    this.spatialObjects.updateFromPaint(op, nowTs);
+    return active;
   }
 
   /** Primitive 3: `inframe.act` */
@@ -320,6 +326,15 @@ const observeOutputSchema = z.object({
   intent: z.string().optional(),
   activeOverlays: z.array(z.unknown()),
   recentSignalsCount: z.number(),
+  spatialObjects: z.array(z.unknown()).optional(),
+}).strict();
+
+const paintAnchorSchema = z.object({
+  hwnd: z.number().int().positive(),
+  rect: rectSchema,
+  coordinateSpace: z.enum(['clientPixels', 'clientNormalized']).optional(),
+  scrollXRatio: z.number().min(0).max(1).optional(),
+  scrollYRatio: z.number().min(0).max(1).optional(),
 }).strict();
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -332,6 +347,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     zIndex: z.number().optional(),
     ttlMs: z.number().positive().optional(),
     createdAt: z.number().optional(),
+    anchor: paintAnchorSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('remove'),

@@ -6,3 +6,5 @@ export * from './ledger.js';
 export * from './bridge.js';
 export * from './native-layer1.js';
 export * from './layer1-mcp.js';
+
+export * from './spatial.js';

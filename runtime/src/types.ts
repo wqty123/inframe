@@ -86,6 +86,23 @@ export interface ObserveResult {
   readonly intent?: string;
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
+  readonly spatialObjects?: readonly unknown[];
+}
+
+export interface AnchoredRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** Host-window surface binding for spatial overlays. Rect units are client pixels by default, or 0..1 normalized client ratios. */
+export interface PaintAnchor {
+  readonly hwnd: number;
+  readonly rect: AnchoredRect;
+  readonly coordinateSpace?: 'clientPixels' | 'clientNormalized';
+  readonly scrollXRatio?: number;
+  readonly scrollYRatio?: number;
 }
 
 export type PaintOp =
@@ -98,6 +115,7 @@ export type PaintOp =
       readonly zIndex?: number;
       readonly ttlMs?: number;
       readonly createdAt?: TimestampMs;
+      readonly anchor?: PaintAnchor;
     }
   | {
       readonly op: 'remove';

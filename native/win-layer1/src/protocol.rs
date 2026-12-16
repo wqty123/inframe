@@ -89,6 +89,39 @@ pub struct Rect {
     pub height: i32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchoredRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AnchorCoordinateSpace {
+    #[default]
+    ClientPixels,
+    ClientNormalized,
+}
+
+/// Binds an overlay patch to a host window surface. `rect` is interpreted in the
+/// host client coordinate space; normalized coordinates are scaled by the live
+/// client size every time the host moves or resizes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PaintAnchor {
+    pub hwnd: isize,
+    pub rect: AnchoredRect,
+    #[serde(default)]
+    pub coordinate_space: AnchorCoordinateSpace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_x_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y_ratio: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum PaintOperation {
@@ -103,6 +136,8 @@ pub enum PaintOperation {
         ttl_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<PaintAnchor>,
     },
     Remove {
         id: String,
@@ -132,6 +167,8 @@ pub struct OverlayPatch {
     pub ttl_ms: Option<u64>,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<PaintAnchor>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +203,10 @@ pub struct UiaNode {
     pub class_name: String,
     pub control_type: String,
     pub process_id: u32,
+    #[serde(default)]
+    pub native_window_handle: isize,
+    #[serde(default)]
+    pub runtime_id: Vec<i32>,
     pub rect: Rect,
     pub enabled: bool,
     pub offscreen: bool,
@@ -324,6 +365,7 @@ mod tests {
             z_index: None,
             ttl_ms: None,
             created_at: None,
+            anchor: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -341,6 +383,7 @@ mod tests {
             z_index: Some(1),
             ttl_ms: Some(2),
             created_at: Some(3),
+            anchor: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);

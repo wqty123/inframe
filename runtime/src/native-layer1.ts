@@ -25,6 +25,8 @@ export interface NativeUiaNode {
   readonly className: string;
   readonly controlType: string;
   readonly processId: number;
+  readonly nativeWindowHandle?: number;
+  readonly runtimeId?: readonly number[];
   readonly rect: Rect;
   readonly enabled: boolean;
   readonly offscreen: boolean;
@@ -398,8 +400,9 @@ export function layer1SceneCandidates(native: NativeObserveResult, maxCandidates
     if (candidates.length >= maxCandidates) return;
     const label = node.name || node.automationId || node.className || node.controlType;
     if (!node.offscreen && node.rect.width > 0 && node.rect.height > 0 && label) {
+      const runtimeKey = node.runtimeId?.length ? node.runtimeId.join('.') : path;
       candidates.push({
-        id: `uia:${path}`,
+        id: `uia:${node.processId}:${runtimeKey}`,
         kind: `uia.${node.controlType || 'element'}`,
         label,
         box: node.rect,
@@ -409,10 +412,10 @@ export function layer1SceneCandidates(native: NativeObserveResult, maxCandidates
     node.children.forEach((child, index) => pushUia(child, `${path}.${index}`));
   };
   native.uia.forEach((node, index) => pushUia(node, `${node.processId}:${index}`));
-  native.ocrWords.forEach((word, index) => {
+  native.ocrWords.forEach((word) => {
     if (candidates.length >= maxCandidates || !word.text.trim()) return;
     candidates.push({
-      id: `ocr:${index}`,
+      id: `ocr:${word.text}:${Math.round((word.rect.x + word.rect.width / 2) / 16)}:${Math.round((word.rect.y + word.rect.height / 2) / 16)}`,
       kind: 'ocr.word',
       label: word.text,
       box: word.rect,
