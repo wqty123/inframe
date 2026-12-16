@@ -6,7 +6,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 
 ## Repository Map
 
-### TypeScript Monorepo (`packages/*` — 13 Packages)
+### TypeScript Monorepo (`packages/*` — 14 Packages)
 | Package | Responsibility |
 |---|---|
 | `@inframe/core-types` | Zero-dependency domain contracts in 15 modules (primitives, errors, attention, anchor, trigger, surface, scene-transaction, multimodal, policy, hook, plugin, agent, bridge, lease, ipc), each importable as a granular subpath (`@inframe/core-types/primitives`, …/attention, …/multimodal, …/scene-transaction, …/bridge) |
@@ -21,6 +21,7 @@ Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge*
 | `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger (`InMemoryLedgerStore` + durable `SqliteLedgerStore` on `node:sqlite` with WAL, FTS5 search), `DataDirLeaseManager` with in-process + cross-process `.inframe-lease.json` lock file (atomic create, live-PID conflict, dead-PID/corrupt stale reclaim), and `TransactionCoordinator` |
 | `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation; pluggable `LocalTranslationEngine` adapters (`ProcessWorkerTranslationEngine` newline-JSON stdio worker, loopback-only `HttpTranslationEngine`), `ja/en -> zh-CN` pair gate, and `runLocalTranslationBenchmark` (< 40ms/batch budget) |
 | `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay; incremental `DomSnapshotDelta` application (`DomSnapshotState`), `BrowserDomSceneProvider` (`ISceneGraphProvider`, `dom_a11y`), and generation-guarded `createDomTextReplaceAction` (`IReversibleAction`) for `TransactionCoordinator` |
+| `@inframe/host-desktop-adapter` | Windows desktop L3 host adapter: `WinUiaSceneProvider` (UIA tree → `ISceneGraphProvider`, `win_uia` source, runtimeId native refs, focus prior), `PixelSegmentationProvider` (segmentation backend → NMS-suppressed `ISceneGraphProvider`, deterministic open-vocabulary label → `VisualEntityKind` rules), `createDesktopWallpaperReplaceAction` (reversible `wallpaper_replace` action with previous-wallpaper restore), `LocalMediaStreamBridge` (pluggable video/audio `MediaEncoderPort`, drop-oldest bounded queue, monotonic timestamps) and `CopilotMediaSession` (transcript → `LiveCopilotController` plan/act loop) |
 | `@inframe/plugin-entry` | BYOK lifecycle orchestrator: manifest validation + `CapabilityLease` issuance (fail-closed on missing required capabilities or non-private manifest), `STOPPED → STARTING → ACTIVE ⇄ PAUSED → STOPPED` with complete teardown (frames closed, attention reset, reversible actions rolled back LIFO, closable Ledger closed, lease released), lease-expiry fail-safe, `executeReversible` via `TransactionCoordinator` |
 
 ### Native Windows Scaffolds (`native/*` — 2 Crates)
