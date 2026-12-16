@@ -4,6 +4,8 @@ export * from './overlay.js';
 export * from './surface.js';
 export * from './spatial.js';
 export * from './layerfs.js';
+export * from './fastpath.js';
+export * from './gaze-stack.js';
 export * from './reference.js';
 export * from './executor.js';
 export * from './ledger.js';
