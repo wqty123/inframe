@@ -169,3 +169,29 @@ it('regression saccades expose a one-second cognitive blockage state', async () 
     await runtime.stop();
   }
 });
+
+
+  it('pages recall entries deterministically with offset in memory and SQLite', async () => {
+    const memory = new InMemoryRecallLedger();
+    for (let i = 1; i <= 5; i += 1) {
+      memory.append({ ts: i * 100, kind: 'test', text: `entry-${i}` });
+    }
+    assert.deepEqual(memory.query({ limit: 2, offset: 1 }).map((entry) => entry.text), ['entry-4', 'entry-3']);
+    memory.close();
+
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { openSqliteRecallLedger } = await import('../src/ledger.js');
+    const dir = mkdtempSync(path.join(tmpdir(), 'inframe-recall-'));
+    try {
+      const sqlite = await openSqliteRecallLedger(path.join(dir, 'recall.sqlite'));
+      for (let i = 1; i <= 5; i += 1) {
+        sqlite.append({ ts: i * 100, kind: 'test', text: `entry-${i}` });
+      }
+      assert.deepEqual(sqlite.query({ limit: 2, offset: 1 }).map((entry) => entry.text), ['entry-4', 'entry-3']);
+      sqlite.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
