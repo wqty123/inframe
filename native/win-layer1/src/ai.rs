@@ -547,12 +547,17 @@ impl OpenSeeFaceGaze {
         let features = self.infer_eye_features(frame, &face.points)?;
         let (feature_x, feature_y) = features.mean_xy();
         let (x, y) = calibration.apply(feature_x, feature_y);
+        let confidence = (face.confidence * features.confidence).clamp(0.0, 1.0);
+        // OpenSeeFace's pupil heatmap peak is a relative quality measure rather than a
+        // calibrated probability. Reflect lower-quality/live-lighting frames in positional
+        // uncertainty instead of pretending every accepted sample is equally precise.
+        let sigma_px = 24.0 + (1.0 - confidence) * 72.0;
         Ok(GazeSample {
             ts_ms,
             x_norm: x.clamp(0.0, 1.0),
             y_norm: y.clamp(0.0, 1.0),
-            confidence: (face.confidence * features.confidence).clamp(0.0, 1.0),
-            sigma_px: 24.0,
+            confidence,
+            sigma_px,
         })
     }
 }

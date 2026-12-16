@@ -429,7 +429,11 @@ export class ExternalGazeStreamAdapter {
     if (!(options.screen.width > 0) || !(options.screen.height > 0)) {
       throw new Error('ExternalGazeStreamAdapter requires positive screen dimensions in pixels');
     }
-    this.minConfidence = options.minConfidence ?? 0.65;
+    // OpenSeeFace pupil-heatmap peaks are quality scores, not calibrated correctness
+    // probabilities. Real webcam frames commonly track coherently around 0.2–0.4 in
+    // ordinary lighting; reject only near-loss/blink samples and let sigmaPx carry the
+    // remaining uncertainty into candidate scoring.
+    this.minConfidence = options.minConfidence ?? 0.18;
     this.defaultSigmaPx = options.defaultSigmaPx ?? 65;
     this.dwellRadiusPx = options.dwellRadiusPx ?? 45;
   }
