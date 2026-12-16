@@ -504,10 +504,10 @@ mod platform {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CombineRgn, CreatePen, CreateRectRgn, CreateSolidBrush,
-        DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, RoundRect,
-        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TextOutW, UpdateWindow,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HRGN,
-        PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+        DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, LineTo,
+        MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits,
+        TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS,
+        HBRUSH, HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -538,7 +538,7 @@ mod platform {
 
     pub enum OverlayCommand {
         Apply(
-            PaintOperation,
+            Box<PaintOperation>,
             Option<ImagePayload>,
             Option<mpsc::Sender<()>>,
         ),
@@ -606,8 +606,11 @@ mod platform {
             image_payload: Option<ImagePayload>,
         ) -> Result<(), String> {
             let (ack_tx, ack_rx) = mpsc::channel();
-            self.sender
-                .send(OverlayCommand::Apply(op, image_payload, Some(ack_tx)))?;
+            self.sender.send(OverlayCommand::Apply(
+                Box::new(op),
+                image_payload,
+                Some(ack_tx),
+            ))?;
             ack_rx
                 .recv_timeout(Duration::from_millis(200))
                 .map_err(|_| "overlay thread did not apply paint within 200ms".to_string())
@@ -730,7 +733,7 @@ mod platform {
                                 .patches
                                 .lock()
                                 .map_err(|_| "overlay patch mutex poisoned".to_string())?;
-                            apply_patch_operation_with_image(&mut patches, op, image_payload);
+                            apply_patch_operation_with_image(&mut patches, *op, image_payload);
                             prune_expired(&mut patches, now_ms());
                         }
                         if let Some(ack) = ack {
@@ -954,9 +957,8 @@ mod platform {
         if anchor.scroll_x_ratio.is_some() && anchor.scroll_y_ratio.is_some() {
             return (anchor.scroll_x_ratio, anchor.scroll_y_ratio);
         }
-        static BASELINES: std::sync::OnceLock<
-            Mutex<std::collections::HashMap<String, (Option<f32>, Option<f32>)>>,
-        > = std::sync::OnceLock::new();
+        type ScrollBaselines = Mutex<std::collections::HashMap<String, (Option<f32>, Option<f32>)>>;
+        static BASELINES: std::sync::OnceLock<ScrollBaselines> = std::sync::OnceLock::new();
         let cache = BASELINES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut cache) = cache.lock() {
             if cache.len() > 512 {
@@ -1273,7 +1275,7 @@ mod platform {
         {
             return false;
         }
-        let mut info = BITMAPINFO {
+        let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: pixels.width as i32,
@@ -1299,7 +1301,7 @@ mod platform {
                 pixels.width as i32,
                 pixels.height as i32,
                 Some(pixels.bgra.as_ptr().cast()),
-                &mut info,
+                &info,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             )
@@ -1391,7 +1393,7 @@ mod platform {
                     let old_brush = SelectObject(hdc, brush.into());
                     let old_pen = SelectObject(hdc, pen.into());
                     // Rounded paper-like surfaces avoid the arbitrary rectangular system-card edge.
-                    let radius = ((rect.bottom - rect.top).min(24)).max(8);
+                    let radius = (rect.bottom - rect.top).clamp(8, 24);
                     let _ = RoundRect(
                         hdc,
                         rect.left,

@@ -1193,7 +1193,7 @@ fn run_asr_pipeline(
         .default_input_config()
         .map_err(|err| AiError::InvalidConfig(format!("microphone config failed: {err}")))?;
     let sample_format = supported.sample_format();
-    let mut stream_config: cpal::StreamConfig = supported.clone().into();
+    let mut stream_config: cpal::StreamConfig = supported.into();
     // WASAPI shared-mode devices often use very small interrupt periods. A modest fixed
     // input buffer keeps bursty capture rescheduling from dropping audio while staying
     // around 20ms at common 48kHz microphone rates; deployments can tune it explicitly.
@@ -1331,7 +1331,7 @@ fn run_asr_pipeline(
                         let final_events = asr.finish_input()?;
                         shift_and_push_asr_events(
                             shared,
-                            *stream_base_ts,
+                            stream_base_ts,
                             final_events,
                             Some(vad_boundary_ts),
                         );
@@ -1347,7 +1347,13 @@ fn run_asr_pipeline(
                             // completed segment object. This is intentionally short because the
                             // configured VAD min-silence interval has already been consumed.
                             let final_events = asr.finish_input()?;
-                            shift_and_push_asr_events(shared, *stream_base_ts, final_events);
+                            let vad_boundary_ts = now_ms();
+                            shift_and_push_asr_events(
+                                shared,
+                                stream_base_ts,
+                                final_events,
+                                Some(vad_boundary_ts),
+                            );
                             vad_speech_active = false;
                             trailing_silence_samples = 0;
                             asr.reset();

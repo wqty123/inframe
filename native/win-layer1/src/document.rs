@@ -52,7 +52,7 @@ fn sha256_file_fingerprint(path: &str) -> Option<String> {
     // UIA sometimes presents a file:// URL rather than a native drive path.
     let local = if path.to_ascii_lowercase().starts_with("file:///") {
         let encoded = path.get(8..)?;
-        let mut bytes = encoded.as_bytes().to_vec();
+        let bytes = encoded.as_bytes().to_vec();
         let mut decoded = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
@@ -185,6 +185,7 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
     let cached = if let Ok(mut cache) = cache.lock() {
         let cached = cache.entries.get(&hwnd_value).cloned();
         let stale = cached
+            .as_ref()
             .map(|(ts, _)| ts.elapsed() >= Duration::from_secs(5))
             .unwrap_or(true);
         if stale && cache.pending.insert(hwnd_value) {

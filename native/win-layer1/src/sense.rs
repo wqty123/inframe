@@ -385,10 +385,11 @@ mod platform {
     }
 
     type UiaRoiCacheKey = (i32, i32, i32, i32, isize, usize, usize);
+    type UiaRoiCache = Mutex<HashMap<UiaRoiCacheKey, (std::time::Instant, Vec<UiaNode>)>>;
 
     pub struct SenseHandle {
         shared: Arc<CaptureShared>,
-        uia_roi_cache: Arc<Mutex<HashMap<UiaRoiCacheKey, (std::time::Instant, Vec<UiaNode>)>>>,
+        uia_roi_cache: Arc<UiaRoiCache>,
         hotkey_events: Arc<Mutex<Vec<HotkeyEvent>>>,
         hotkey_stop: Arc<AtomicBool>,
         hotkey_thread_id: Arc<AtomicU32>,

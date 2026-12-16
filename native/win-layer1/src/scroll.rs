@@ -25,7 +25,7 @@ fn query_win32_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
         };
         unsafe { GetScrollInfo(hwnd, bar, &mut info) }.ok()?;
         let content_range = info.nMax - info.nMin + 1;
-        if content_range <= 1 || info.nPage <= 0 || info.nPage as i32 >= content_range {
+        if content_range <= 1 || info.nPage == 0 || info.nPage as i32 >= content_range {
             return None;
         }
         let scrollable = (content_range - info.nPage as i32).max(1);
