@@ -2,8 +2,16 @@ import type { AttentionEvent, AttentionState, Rect, Ref, Region } from '@inframe
 
 export * from './utility.js';
 export * from './gaze-pipeline.js';
+export * from './external-gaze-adapter.js';
 export * from './multimodal-resolver.js';
 export * from './scene-chain.js';
+
+/** Compact the history buffer once the dead prefix reaches this many entries. */
+const HISTORY_COMPACT_MIN_DEAD = 64;
+
+function eventTimestamp(event: AttentionEvent): number {
+  return event.t === 'hover' ? event.leaveTs : event.ts;
+}
 
 export type AttentionBusConfig = {
   windowMs?: number;
@@ -41,6 +49,8 @@ export class AttentionBus {
   private readonly awayFadeOutMs: number;
 
   private history: AttentionEvent[] = [];
+  /** Index of the first live entry in `history` (dead prefix is not rescanned). */
+  private historyHead = 0;
   private refStats = new Map<Ref, RefStats>();
   private lastPointer: { x: number; y: number; ts: number } | null = null;
   private currentRegion: Region = { x: 0, y: 0, width: 0, height: 0 };
@@ -61,7 +71,7 @@ export class AttentionBus {
   }
 
   ingest(event: AttentionEvent): void {
-    const ts = event.t === 'hover' ? event.leaveTs : event.ts;
+    const ts = eventTimestamp(event);
 
     if (event.t === 'pointer') {
       if (this.lastPointer && event.ts > this.lastPointer.ts) {
@@ -162,7 +172,7 @@ export class AttentionBus {
       dwell,
       gaze,
       heat: [],
-      history: [...this.history],
+      history: this.history.slice(this.historyHead),
       confidence,
     };
   }
@@ -213,6 +223,7 @@ export class AttentionBus {
 
   reset(): void {
     this.history = [];
+    this.historyHead = 0;
     this.refStats.clear();
     this.lastPointer = null;
     this.lastGaze = null;
@@ -220,9 +231,26 @@ export class AttentionBus {
     this.focusedNode = null;
   }
 
+  /**
+   * Head-pointer trim (no per-frame `Array.filter()`): events arrive in
+   * non-decreasing timestamp order, so expired entries only ever form a dead prefix.
+   * Advancing the head costs O(newly expired) — amortised O(1) per event — so a
+   * 120–250Hz gaze stream never re-scans or reallocates the whole window per frame.
+   * The dead prefix is compacted once it is >= 64 entries or at least half the buffer,
+   * keeping retained memory within ~2x the live window.
+   */
   private prune(nowTs: number): void {
     const cutoff = nowTs - this.windowMs;
-    this.history = this.history.filter((e) => (e.t === 'hover' ? e.leaveTs : e.ts) >= cutoff);
+    const history = this.history;
+    let head = this.historyHead;
+    while (head < history.length && eventTimestamp(history[head]) < cutoff) {
+      head += 1;
+    }
+    this.historyHead = head;
+    if (head > 0 && (head >= HISTORY_COMPACT_MIN_DEAD || head * 2 >= history.length)) {
+      this.history = history.slice(head);
+      this.historyHead = 0;
+    }
     for (const [ref, stat] of this.refStats.entries()) {
       if (stat.lastTs < cutoff) {
         this.refStats.delete(ref);

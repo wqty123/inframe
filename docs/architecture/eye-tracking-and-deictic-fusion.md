@@ -4,25 +4,27 @@
 
 相比 Fovea（macOS 独占、刘海聊天栏呈现、无持久 Policy 与 L3/L4 改写），`inframe` 吸收其**“连续眼动/圈选 + 边说边指代 + 语音整理”**的自然交互范式，并将其升级为**开源、Windows 优先、本地零留存、就地透明渲染、适配所有 BYOK Agent** 的第一等系统管线。
 
-## 1. 双轨眼动采集架构（Webcam 本地零硬件 + 硬件眼动仪）
+## 1. 眼动采集架构（复用成熟开源项目，不在 TS 层自研 CV / 校准数学）
 
-`native/win-layer1` 对外统一输出标准化 `AttentionEvent { t: 'gaze' }`，底层支持两级采集源无缝切换：
+`@inframe/attention-bus` **不再实现**任何人脸网格推理、核岭回归校准（`KernelRidgeCalibration`）、头部姿态补偿（`HeadPoseCompensator`）或独立的 `TobiiHardwareAdapter`；这些底层眼动 CV / 校准数学直接复用成熟开源项目，并统一收敛到 `native/win-layer1` 原生底座：
 
-| 维度 | Tier A：普通摄像头本地管线（默认零成本） | Tier B：专用硬件眼动仪（Tobii Streams SDK） |
+| 维度 | 桌面原生主路径（唯一主路径） | 可选快速验证 |
 |---|---|---|
-| **硬件要求** | 任意笔记本/外接摄像头 | Tobii Eye Tracker 5 / 5L / Pro 系列 |
-| **本地推理栈** | MediaPipe FaceLandmarker（468 面部点 + 10 虹膜点，ONNX/DirectML 本地运行） | Tobii Streams SDK（C/C++ 直连） |
-| **采样率 / 延迟** | 15–30Hz，~30–60ms | 120–250Hz，`< 15ms` |
-| **空间精度** | 1.5°–3°（块级/段落级足够，配合 `hover ∩ gaze` 求交提精度） | `< 1°`（词级/按钮级） |
-| **隐私边界** | 视频帧仅在内存即时推理后丢弃，绝不落盘、绝不上传 | 原始坐标仅本地滑动窗口消费 |
+| **推理引擎** | **OpenSeeFace**（BSD-2-Clause）：ONNX 模型后续直接集成进 `native/win-layer1`，由 Rust + **ONNX Runtime DirectML** 进程内推理（低延迟、零视频帧跨进程拷贝） | 短期可搬 **EyeTrax**（MIT）或 **EyeGestures** 跑通 |
+| **输入源** | 任意摄像头 / 专用硬件眼动仪（Tobii 等经各自原生桥） | 同左 |
+| **统一输出** | 标准化 `ExternalGazeSample { tsMs, xNorm, yNorm, confidence, sigmaPx }` | 同左 |
+| **采样率 / 延迟** | 摄像头 15–60Hz；硬件眼动仪 120–250Hz，`< 15ms` | — |
+| **隐私边界** | 视频帧仅在内存即时推理后丢弃，绝不落盘、绝不上传 | 同左 |
 
-### 摄像头眼动五步工程管线（Tier A）
+> 架构决策：不再以浏览器插件为主宿主入口，因此不引入浏览器端 EyeGestures (JS) / WebGazer.js；所有眼动来源统一走原生底座 + `ExternalGazeStreamAdapter`。
 
-1. **面部与虹膜定位**：提取双眼内外眼角、上下眼睑（用于眨眼检测与丢帧过滤）及左右虹膜中心。
-2. **头部姿态补偿（Head-Pose Compensation）**：校准阶段记录基准头姿（yaw/pitch）；运行期若头姿偏离超过 $2^\circ$，先计算头部指向位移并更新基准特征，避免用户自然歪头/换坐姿导致漂移。
-3. **尺度不变特征提取**：计算虹膜中心相对眼角的偏移向量，除以双瞳间距（Inter-Ocular Distance）实现距离无关归一化。
-4. **快速校准（5 点 / 9 点 + 可选平滑追踪）**：采集 5–9 个屏幕靶点特征，用核岭回归（Kernel Ridge Regression）或轻量 MLP 在本地拟合“眼部特征 → 归一化屏幕坐标 $(x, y)$”，按显示器 DPI 与设备 ID 持久化本地校准参数。
-5. **1€ Filter（One-Euro Filter）自适应滤波**：在凝视（低速）时强平滑消除摄像头微抖动，在扫视（高速）时自动放宽截止频率实现零滞后跟随。
+### 唯一 TS 接入层：`ExternalGazeStreamAdapter`（`@inframe/attention-bus`）
+
+- **只消费标准化数据流**：`{ tsMs, xNorm, yNorm, confidence, sigmaPx }`（`xNorm/yNorm ∈ [0,1]`，`sigmaPx` 为屏幕像素标准差）。
+- **强制要求 `screen: { width, height }` 像素尺寸**（缺省或非法直接抛 `GAZE_ADAPTER_INVALID_SCREEN`），负责归一化坐标 → 屏幕像素换算与 `sigmaPx` 判读。
+- **生命周期状态机**：`idle → starting → running → stopping → stopped`，带 epoch 守卫：并发 `start()` 合并到同一在途 Promise（不重复 connect/subscribe）；`starting` 期间调用 `stop()` 会中止在途启动（`GAZE_ADAPTER_START_ABORTED`）且晚到的 connect/subscribe 永远不接入；停止后的旧回调被 epoch 丢弃；`stopping` 期间 `start()` 以 `GAZE_ADAPTER_STOPPING` 拒绝；`reset()` 在过渡期以 `GAZE_ADAPTER_BUSY` 拒绝。
+- **Fail-closed 样本门控**：畸形样本（`invalid_sample`）、非单调时间戳（`non_monotonic_timestamp`）、低置信（`low_confidence`）、超大 `sigmaPx`（`high_sigma`）按类型丢弃并计数，绝不进入滤波管线。
+- **统一管线**：通过门控的样本按 `OneEuroFilter2D（像素空间）→ IdtFixationDetector（归一化空间）→ DeicticTimeline（≈200ms Eye-Voice Span）` 处理，`bindUtterance()` / `getAttachments()` 直接暴露多指代绑定结果。
 
 ## 2. 注视点（Fixation）、扫视与回视（Regression）检测
 
