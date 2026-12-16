@@ -1,0 +1,490 @@
+use crate::protocol::{ObserveRequest, ObserveResult};
+
+pub fn empty_observe(ts_ms: u64) -> ObserveResult {
+    ObserveResult {
+        ts_ms,
+        capture: None,
+        ocr_words: Vec::new(),
+        uia: Vec::new(),
+        hotkey_events: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ObserveRequest;
+
+    #[test]
+    fn observe_request_defaults_are_bounded() {
+        let request = ObserveRequest::default();
+        assert!(request.include_uia);
+        assert!(request.uia_depth <= 8);
+        assert!(request.max_uia_nodes <= 1024);
+        assert!(empty_observe(1).hotkey_events.is_empty());
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use crate::overlay::now_ms;
+    use crate::protocol::{CaptureFrameMeta, DirtyRect, HotkeyEvent, OcrWord, Rect, UiaNode};
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use uiautomation::UIAutomation;
+    use windows::core::Interface;
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::Buffer;
+    use windows::Win32::System::WinRT::{
+        IMemoryBufferByteAccess, RoInitialize, RO_INIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG, PM_REMOVE,
+        WM_QUIT,
+    };
+    use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+    use windows_capture::frame::Frame;
+    use windows_capture::graphics_capture_api::InternalCaptureControl;
+    use windows_capture::monitor::Monitor;
+    use windows_capture::settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    };
+
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+    #[derive(Clone)]
+    pub struct FramePixels {
+        pub width: u32,
+        pub height: u32,
+        pub bgra: Arc<Vec<u8>>,
+    }
+
+    pub struct CaptureShared {
+        pub meta: Mutex<Option<CaptureFrameMeta>>,
+        pub pixels: Mutex<Option<FramePixels>>,
+        pub frame_seq: AtomicU64,
+    }
+
+    struct CaptureHandler {
+        shared: Arc<CaptureShared>,
+    }
+
+    impl GraphicsCaptureApiHandler for CaptureHandler {
+        type Flags = Arc<CaptureShared>;
+        type Error = BoxError;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            Ok(Self { shared: ctx.flags })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            _capture_control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let dirty_rects = frame
+                .dirty_regions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|rect| DirtyRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                })
+                .collect::<Vec<_>>();
+            let width = frame.width();
+            let height = frame.height();
+            let timestamp_qpc_us = frame
+                .timestamp()
+                .map(|ts| (ts.Duration / 10).max(0) as u64)
+                .unwrap_or_default();
+            let frame_seq = self.shared.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+
+            let buffer = frame.buffer()?;
+            let mut padded_copy = Vec::new();
+            let bgra = buffer.as_nopadding_buffer(&mut padded_copy).to_vec();
+
+            if let Ok(mut meta) = self.shared.meta.lock() {
+                *meta = Some(CaptureFrameMeta {
+                    frame_seq,
+                    timestamp_qpc_us,
+                    width,
+                    height,
+                    dirty_rects,
+                });
+            }
+            if let Ok(mut pixels) = self.shared.pixels.lock() {
+                *pixels = Some(FramePixels {
+                    width,
+                    height,
+                    bgra: Arc::new(bgra),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    pub struct SenseHandle {
+        shared: Arc<CaptureShared>,
+        hotkey_events: Arc<Mutex<Vec<HotkeyEvent>>>,
+        hotkey_stop: Arc<AtomicBool>,
+        hotkey_thread_id: Arc<AtomicU32>,
+        hotkey_join: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl SenseHandle {
+        pub fn start() -> Result<Self, String> {
+            let shared = Arc::new(CaptureShared {
+                meta: Mutex::new(None),
+                pixels: Mutex::new(None),
+                frame_seq: AtomicU64::new(0),
+            });
+            start_capture(shared.clone())?;
+            let hotkey_events = Arc::new(Mutex::new(Vec::new()));
+            let hotkey_stop = Arc::new(AtomicBool::new(false));
+            let hotkey_thread_id = Arc::new(AtomicU32::new(0));
+            let hotkey_join = start_hotkeys(
+                hotkey_events.clone(),
+                hotkey_stop.clone(),
+                hotkey_thread_id.clone(),
+            )?;
+            Ok(Self {
+                shared,
+                hotkey_events,
+                hotkey_stop,
+                hotkey_thread_id,
+                hotkey_join: Mutex::new(Some(hotkey_join)),
+            })
+        }
+
+        pub fn observe(&self, request: &ObserveRequest) -> Result<ObserveResult, String> {
+            let mut result = empty_observe(now_ms());
+            if request.include_capture_meta {
+                result.capture = self
+                    .shared
+                    .meta
+                    .lock()
+                    .map_err(|_| "capture metadata mutex poisoned".to_string())?
+                    .clone();
+            }
+            if request.include_ocr {
+                result.ocr_words = self.ocr_latest()?;
+            }
+            if request.include_uia {
+                result.uia = collect_uia(request.uia_depth, request.max_uia_nodes)?;
+            }
+            result.hotkey_events = self
+                .hotkey_events
+                .lock()
+                .map_err(|_| "hotkey event mutex poisoned".to_string())?
+                .drain(..)
+                .collect();
+            Ok(result)
+        }
+
+        fn ocr_latest(&self) -> Result<Vec<OcrWord>, String> {
+            let pixels = self
+                .shared
+                .pixels
+                .lock()
+                .map_err(|_| "capture pixel mutex poisoned".to_string())?
+                .clone();
+            let Some(pixels) = pixels else {
+                return Ok(Vec::new());
+            };
+            recognize_ocr(&pixels)
+        }
+
+        pub fn shutdown(&self) {
+            self.hotkey_stop.store(true, Ordering::SeqCst);
+            let tid = self.hotkey_thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ =
+                        PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
+                }
+            }
+            if let Ok(mut join) = self.hotkey_join.lock() {
+                if let Some(join) = join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    impl Drop for SenseHandle {
+        fn drop(&mut self) {
+            self.hotkey_stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn start_capture(shared: Arc<CaptureShared>) -> Result<(), String> {
+        let monitor =
+            Monitor::primary().map_err(|err| format!("primary monitor unavailable: {err}"))?;
+        let width = monitor
+            .width()
+            .map_err(|err| format!("monitor width unavailable: {err}"))?;
+        let height = monitor
+            .height()
+            .map_err(|err| format!("monitor height unavailable: {err}"))?;
+        let settings = Settings::new(
+            monitor,
+            CursorCaptureSettings::WithoutCursor,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Include,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::ReportOnly,
+            ColorFormat::Bgra8,
+            shared,
+        );
+        let control = CaptureHandler::start_free_threaded(settings).map_err(|err| {
+            format!("Windows Graphics Capture failed to start ({width}x{height}): {err}")
+        })?;
+        std::mem::forget(control.into_thread_handle());
+        Ok(())
+    }
+
+    fn start_hotkeys(
+        events: Arc<Mutex<Vec<HotkeyEvent>>>,
+        stop: Arc<AtomicBool>,
+        thread_id_out: Arc<AtomicU32>,
+    ) -> Result<JoinHandle<()>, String> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let join = thread::spawn(move || {
+            let manager = match GlobalHotKeyManager::new() {
+                Ok(manager) => manager,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("global-hotkey manager failed: {err}")));
+                    return;
+                }
+            };
+            let trigger = HotKey::new(Some(Modifiers::ALT), Code::Space);
+            let fallback_trigger =
+                HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), Code::Space);
+            if let Err(err) = manager.register(trigger) {
+                let _ = ready_tx.send(Err(format!(
+                    "reserved Alt+Space registration failed: {err}"
+                )));
+                return;
+            }
+            if let Err(err) = manager.register(fallback_trigger) {
+                let _ = ready_tx.send(Err(format!(
+                    "reserved Ctrl+Alt+Space registration failed: {err}"
+                )));
+                return;
+            }
+            let labels = HashMap::from([
+                (trigger.id(), "Alt+Space"),
+                (fallback_trigger.id(), "Ctrl+Alt+Space"),
+            ]);
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                if let Ok(mut queue) = events.lock() {
+                    queue.push(HotkeyEvent {
+                        key: labels
+                            .get(&event.id)
+                            .copied()
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        pressed: event.state == HotKeyState::Pressed,
+                        ts_ms: now_ms(),
+                    });
+                }
+            }));
+
+            thread_id_out.store(
+                unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+                Ordering::SeqCst,
+            );
+            let _ = ready_tx.send(Ok(()));
+            let mut message = MSG::default();
+            while !stop.load(Ordering::SeqCst) {
+                unsafe {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            thread_id_out.store(0, Ordering::SeqCst);
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(join),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => Err("timed out waiting for reserved hotkey registration".into()),
+        }
+    }
+
+    fn collect_uia(depth: usize, max_nodes: usize) -> Result<Vec<UiaNode>, String> {
+        let automation =
+            UIAutomation::new().map_err(|err| format!("UIA initialization failed: {err}"))?;
+        let root = automation
+            .get_root_element()
+            .map_err(|err| format!("UIA root unavailable: {err}"))?;
+        let walker = automation
+            .create_tree_walker()
+            .map_err(|err| format!("UIA tree walker failed: {err}"))?;
+        let mut budget = max_nodes;
+        let mut nodes = Vec::new();
+        if let Ok(first) = walker.get_first_child(&root) {
+            collect_siblings(&walker, first, depth, &mut budget, &mut nodes);
+        }
+        Ok(nodes)
+    }
+
+    fn collect_siblings(
+        walker: &uiautomation::UITreeWalker,
+        first: uiautomation::UIElement,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut Vec<UiaNode>,
+    ) {
+        let mut current = Some(first);
+        while *budget > 0 {
+            let Some(element) = current else { break };
+            *budget -= 1;
+            let mut node = element_to_node(&element);
+            if depth > 0 {
+                if let Ok(child) = walker.get_first_child(&element) {
+                    collect_siblings(walker, child, depth - 1, budget, &mut node.children);
+                }
+            }
+            out.push(node);
+            current = walker.get_next_sibling(&element).ok();
+        }
+    }
+
+    fn element_to_node(element: &uiautomation::UIElement) -> UiaNode {
+        let rect = element
+            .get_bounding_rectangle()
+            .unwrap_or_else(|_| uiautomation::types::Rect::new(0, 0, 0, 0));
+        UiaNode {
+            name: element.get_name().unwrap_or_default(),
+            automation_id: element.get_automation_id().unwrap_or_default(),
+            class_name: element.get_classname().unwrap_or_default(),
+            control_type: element
+                .get_control_type()
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_default(),
+            process_id: element.get_process_id().unwrap_or_default(),
+            rect: Rect {
+                x: rect.get_left(),
+                y: rect.get_top(),
+                width: rect.get_width(),
+                height: rect.get_height(),
+            },
+            enabled: element.is_enabled().unwrap_or(false),
+            offscreen: element.is_offscreen().unwrap_or(true),
+            children: Vec::new(),
+        }
+    }
+
+    fn recognize_ocr(pixels: &FramePixels) -> Result<Vec<OcrWord>, String> {
+        unsafe {
+            if let Err(err) = RoInitialize(RO_INIT_MULTITHREADED) {
+                if err.code() != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+                    return Err(format!("WinRT initialization failed: {err}"));
+                }
+            }
+        }
+        if pixels.width == 0
+            || pixels.height == 0
+            || pixels.bgra.len() < pixels.width as usize * pixels.height as usize * 4
+        {
+            return Err("capture pixel buffer has invalid dimensions".into());
+        }
+        let buffer = Buffer::Create(pixels.bgra.len() as u32)
+            .map_err(|err| format!("OCR buffer allocation failed: {err}"))?;
+        buffer
+            .SetLength(pixels.bgra.len() as u32)
+            .map_err(|err| format!("OCR buffer length failed: {err}"))?;
+        let access: IMemoryBufferByteAccess = buffer
+            .cast()
+            .map_err(|err| format!("OCR byte access failed: {err}"))?;
+        unsafe {
+            let mut target = std::ptr::null_mut::<u8>();
+            let mut capacity = 0u32;
+            access
+                .GetBuffer(&mut target, &mut capacity)
+                .map_err(|err| format!("OCR memory access failed: {err}"))?;
+            if target.is_null() || (capacity as usize) < pixels.bgra.len() {
+                return Err("OCR memory buffer capacity is too small".into());
+            }
+            std::ptr::copy_nonoverlapping(pixels.bgra.as_ptr(), target, pixels.bgra.len());
+        }
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            pixels.width as i32,
+            pixels.height as i32,
+            BitmapAlphaMode::Ignore,
+        )
+        .map_err(|err| format!("OCR SoftwareBitmap conversion failed: {err}"))?;
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|err| format!("Windows.Media.Ocr unavailable for profile languages: {err}"))?;
+        let operation = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|err| format!("OCR RecognizeAsync failed: {err}"))?;
+        let result = operation
+            .join()
+            .map_err(|err| format!("OCR recognition failed: {err}"))?;
+        let mut words = Vec::new();
+        let lines = result
+            .Lines()
+            .map_err(|err| format!("OCR lines unavailable: {err}"))?;
+        for line in lines {
+            let line_words = line
+                .Words()
+                .map_err(|err| format!("OCR words unavailable: {err}"))?;
+            for word in line_words {
+                let bounds = word
+                    .BoundingRect()
+                    .map_err(|err| format!("OCR bounds unavailable: {err}"))?;
+                words.push(OcrWord {
+                    text: word
+                        .Text()
+                        .map_err(|err| format!("OCR text unavailable: {err}"))?
+                        .to_string_lossy(),
+                    rect: Rect {
+                        x: bounds.X.round() as i32,
+                        y: bounds.Y.round() as i32,
+                        width: bounds.Width.round() as i32,
+                        height: bounds.Height.round() as i32,
+                    },
+                });
+            }
+        }
+        Ok(words)
+    }
+}
+
+#[cfg(windows)]
+pub use platform::SenseHandle;
+
+#[cfg(not(windows))]
+pub struct SenseHandle;
+
+#[cfg(not(windows))]
+impl SenseHandle {
+    pub fn start() -> Result<Self, String> {
+        Err("win-layer1 sensing is only available on Windows".into())
+    }
+
+    pub fn observe(&self, _request: &ObserveRequest) -> Result<ObserveResult, String> {
+        Ok(empty_observe(crate::overlay::now_ms()))
+    }
+
+    pub fn shutdown(&self) {}
+}

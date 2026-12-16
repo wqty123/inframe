@@ -2,14 +2,42 @@
 name = "win-layer1"
 version = "2.0.0"
 edition = "2021"
-description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, ONNX DirectML, general OS actions)"
+description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, general OS actions)"
 
 [dependencies]
-# P1-3 & P2 crates to enable as native bindings are wired:
-# windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
-# windows-capture = "1"
-# uiautomation = "0.16"
-# global-hotkey = "0.6"
-# enigo = "0.3"
-# ort = { version = "2.0.0-rc.9", features = ["directml"] }
-# hudhook = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.54", features = ["io-util", "net", "rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_WinRT",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-future = "0.101.0"
+windows-capture = "2.0.1"
+uiautomation = { version = "0.26.0", features = ["control"] }
+global-hotkey = "0.11.0"
+enigo = { version = "0.6.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

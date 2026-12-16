@@ -1,0 +1,311 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const METHOD_OBSERVE: &str = "layer1.observe";
+pub const METHOD_PAINT: &str = "layer1.paint";
+pub const METHOD_ACT_PREPARE: &str = "layer1.act.prepare";
+pub const METHOD_ACT_PREVIEW: &str = "layer1.act.preview";
+pub const METHOD_ACT_COMMIT: &str = "layer1.act.commit";
+pub const METHOD_ACT_ROLLBACK: &str = "layer1.act.rollback";
+pub const METHOD_SHUTDOWN: &str = "layer1.shutdown";
+
+pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl RpcRequest {
+    pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id: Some(id),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: u64, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: u64, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum PaintOperation {
+    Upsert {
+        id: String,
+        rect: Rect,
+        kind: OverlayPatchKind,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        z_index: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<u64>,
+    },
+    Remove {
+        id: String,
+    },
+    ClearAll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPatchKind {
+    Text,
+    Callout,
+    Outline,
+    ImagePatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayPatch {
+    pub id: String,
+    pub rect: Rect,
+    pub kind: OverlayPatchKind,
+    pub content: String,
+    #[serde(default)]
+    pub z_index: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureFrameMeta {
+    pub frame_seq: u64,
+    pub timestamp_qpc_us: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dirty_rects: Vec<DirtyRect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrWord {
+    pub text: String,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaNode {
+    pub name: String,
+    pub automation_id: String,
+    pub class_name: String,
+    pub control_type: String,
+    pub process_id: u32,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub offscreen: bool,
+    pub children: Vec<UiaNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObserveRequest {
+    #[serde(default = "default_true")]
+    pub include_uia: bool,
+    #[serde(default = "default_true")]
+    pub include_ocr: bool,
+    #[serde(default = "default_true")]
+    pub include_capture_meta: bool,
+    #[serde(default = "default_uia_depth")]
+    pub uia_depth: usize,
+    #[serde(default = "default_uia_nodes")]
+    pub max_uia_nodes: usize,
+}
+
+impl Default for ObserveRequest {
+    fn default() -> Self {
+        Self {
+            include_uia: true,
+            include_ocr: true,
+            include_capture_meta: true,
+            uia_depth: default_uia_depth(),
+            max_uia_nodes: default_uia_nodes(),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+const fn default_uia_depth() -> usize {
+    4
+}
+const fn default_uia_nodes() -> usize {
+    512
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyEvent {
+    pub key: String,
+    pub pressed: bool,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObserveResult {
+    pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureFrameMeta>,
+    #[serde(default)]
+    pub ocr_words: Vec<OcrWord>,
+    #[serde(default)]
+    pub uia: Vec<UiaNode>,
+    #[serde(default)]
+    pub hotkey_events: Vec<HotkeyEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionOp {
+    pub id: String,
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default)]
+    pub irreversible: bool,
+    #[serde(default)]
+    pub payload: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActPrepareRequest {
+    pub action: ActionOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActTokenRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActPrepareResult {
+    pub token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_operation_matches_runtime_wire_shape() {
+        let op = PaintOperation::Upsert {
+            id: "p".into(),
+            rect: Rect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            kind: OverlayPatchKind::Outline,
+            content: "x".into(),
+            z_index: None,
+            ttl_ms: None,
+            created_at: None,
+        };
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["op"], "upsert");
+        assert_eq!(json["kind"], "outline");
+        let camel = PaintOperation::Upsert {
+            id: "p".into(),
+            rect: Rect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            kind: OverlayPatchKind::Outline,
+            content: "x".into(),
+            z_index: Some(1),
+            ttl_ms: Some(2),
+            created_at: Some(3),
+        };
+        let camel_json = serde_json::to_value(&camel).unwrap();
+        assert_eq!(camel_json["zIndex"], 1);
+        assert_eq!(camel_json["ttlMs"], 2);
+        assert_eq!(camel_json["createdAt"], 3);
+        let roundtrip: PaintOperation = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, op);
+    }
+
+    #[test]
+    fn rpc_response_omits_error_on_success() {
+        let response = RpcResponse::ok(7, serde_json::json!({"ok": true}));
+        let text = serde_json::to_string(&response).unwrap();
+        assert!(!text.contains("error"));
+        assert!(text.contains("\"id\":7"));
+    }
+}
