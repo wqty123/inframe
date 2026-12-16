@@ -1,21 +1,15 @@
 [package]
-name = "inframe-win-layer1"
-version = "0.2.0-draft"
+name = "win-layer1"
+version = "2.0.0"
 edition = "2021"
-description = "Windows Layer 1 native daemon for inframe (DirectComposition overlay, WGC capture, Raw Input override)"
+description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, ONNX DirectML, general OS actions)"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
-  "Win32_Foundation",
-  "Win32_Graphics_Direct3D11",
-  "Win32_Graphics_DirectComposition",
-  "Win32_Graphics_Dxgi",
-  "Win32_System_SystemInformation",
-  "Win32_UI_Input",
-  "Win32_UI_WindowsAndMessaging",
-  "Graphics_Capture"
-] }
+# P1-3 & P2 crates to enable as native bindings are wired:
+# windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+# windows-capture = "1"
+# uiautomation = "0.16"
+# global-hotkey = "0.6"
+# enigo = "0.3"
+# ort = { version = "2.0.0-rc.9", features = ["directml"] }
+# hudhook = "0.9"
