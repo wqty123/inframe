@@ -648,7 +648,7 @@ fn run_gaze_pipeline(
     let mut detector = OpenSeeFaceDetector::create(runtime, config.detection.clone())?;
     let mut gaze = OpenSeeFaceGaze::create(runtime, config.gaze.clone())?;
     let requested =
-        RequestedFormat::<RgbFormat>::new(RequestedFormatType::AbsoluteHighestFrameRate);
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
     let mut camera = Camera::new(CameraIndex::Index(config.camera_index), requested)
         .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
     camera
