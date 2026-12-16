@@ -17,18 +17,19 @@ Single cohesive Node 22+ package containing:
 - `overlay.ts`: Transparent click-through surface scheduler (`OverlaySurfaceManager`) supporting create/update/clear patches with TTL and z-order.
 - `executor.ts`: `ReversibleExecutor` owning the full `prepare → preview → confirm_writes → commit → rollback` lifecycle, hard-protected target blocking (`password_field`, `secure_input`), and instant physical-input preemption with LIFO rollback.
 - `ledger.ts`: Local temporal & spatial recall store (`SqliteRecallLedger` using `node:sqlite` WAL + FTS5 + OS-enforced `PRAGMA locking_mode = EXCLUSIVE`, plus `InMemoryRecallLedger` for tests).
+- `spatial.ts`: Stateful spatial object graph with stable object IDs, bounding boxes, text/style attributes, and topology (`insideOf`, `nearest`, directional relations) for multi-round object-directed edits.
 - `bridge.ts`: `InframeRuntime` lifecycle (`STOPPED → STARTING → ACTIVE ⇄ PAUSED → STOPPING → STOPPED`) and the 4 universal MCP tool handlers, designed to mount directly onto the official `@modelcontextprotocol/server` + `@modelcontextprotocol/node` SDK.
 
 ### Layer B — `native/win-layer1/` (Rust)
 Single lightweight Windows daemon spawned and managed by the Agent plugin:
-- **Overlay (`overlay.rs`)**: Full-desktop click-through transparent composition surface.
+- **Overlay (`overlay.rs`)**: Full-desktop click-through transparent composition surface with optional host-window anchors, WinEvent-driven tracking, and Z-order aware visible-region clipping.
 - **Sensing (`sense.rs`)**: `windows-capture` (WGC 60fps capture), `uiautomation` (Windows UIA tree), `global-hotkey` (reserved trigger keys), `Windows.Media.Ocr` (zero-dep OS OCR).
 - **Local AI (`ai.rs`)**: Unified ONNX Runtime DirectML host running open-source models in-process with zero video-frame copies:
   - Gaze: **OpenSeeFace** (BSD-2-Clause ONNX) or external **EyeTrax** / **EyeGestures** stream.
   - Voice + word-level timestamps: **sherpa-onnx** (streaming ASR + Silero VAD).
   - Visual segmentation: **MobileSAM / SAM 2** (ONNX) + **OmniParser v2** for point-prompt masks and UI icon detection.
 - **Actions (`act.rs`)**: `enigo` (pointer/keyboard injection) + Win32 Shell / `IDesktopWallpaper` reversible primitives.
-- **Game Overlay (`hook.rs`, optional P3)**: `hudhook` (DX9/DX11/DX12/OpenGL3 Dear ImGui overlay).
+- **Surface-aware rendering**: OCR/UIA visual samples expose host background, contrast, and whitespace so `runtime/` can choose paper-like light or dark overlay styles before painting.
 
 ## 3. Security & Safety Invariants
 

@@ -8,7 +8,7 @@ use win_layer1::ai::{
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt>]"
+        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt> [--asr-provider <cpu|directml>]]"
     );
     std::process::exit(2);
 }
@@ -117,6 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     decoder_path: required_path(&args, "--asr-decoder"),
                     joiner_path: required_path(&args, "--asr-joiner"),
                     tokens_path: required_path(&args, "--asr-tokens"),
+                    provider: path_arg(&args, "--asr-provider")
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| SherpaAsrConfig::default().provider),
                     ..SherpaAsrConfig::default()
                 },
             )?;

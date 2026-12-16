@@ -29,7 +29,7 @@ User's Agent (MCP / ACP)
 | Tool | Responsibility |
 |---|---|
 | `inframe.observe` | Returns the unified attention snapshot: pointer/gaze focus, cropped screen capture, OS accessibility tree / OCR text, and spoken/typed intent with 200ms Eye-Voice Span (EVS) deictic references |
-| `inframe.paint` | Renders, updates, or clears non-focus-stealing content (text, translations, callouts, outlines, preview patches) at any screen coordinates on the transparent click-through overlay |
+| `inframe.paint` | Renders, updates, or clears non-focus-stealing content at screen coordinates or anchored to a host window/client surface; clipping follows foreground, occlusion, movement, and minimize events |
 | `inframe.act` | Executes general reversible OS primitives (pointer/keyboard, UI/file actions, system APIs like wallpaper updates) behind host-enforced `confirm_writes` gating, instant physical-input preemption, and LIFO rollback |
 | `inframe.recall` | Queries local SQLite temporal and spatial memory (`node:sqlite` WAL + FTS5 + `EXCLUSIVE` locking) |
 

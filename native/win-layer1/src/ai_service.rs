@@ -101,6 +101,10 @@ impl AiServiceConfig {
             tokens_path: std::env::var_os("INFRAME_ASR_TOKENS")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "tokens.txt")),
+            provider: std::env::var("INFRAME_ASR_PROVIDER")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| SherpaAsrConfig::default().provider),
             ..SherpaAsrConfig::default()
         };
         let mobile_sam = MobileSamConfig {

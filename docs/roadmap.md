@@ -10,6 +10,9 @@
 - [x] **P2-2 (`native/win-layer1/src/ai.rs`)**: Embed **sherpa-onnx** streaming ASR + Silero VAD with word-level timestamps feeding `DeicticTimeline` (~200ms Eye-Voice Span).
 - [x] **P2-3 (`native/win-layer1/src/ai.rs`)**: Add **MobileSAM / OmniParser v2** ONNX for point-prompt segmentation masks (enabling arbitrary wallpaper/screen-object selection without app-specific hooks).
 
-## P3 — Low-Latency Local Acceleration & Game Overlays
-- [ ] **P3-1 (Local Fast-Path Cache)**: Optional local NMT (**Bergamot** / `llama.cpp`) acceleration behind `inframe.paint` with SHA-256 content-addressed caching (`< 40ms/batch`).
-- [ ] **P3-2 (`native/win-layer1/src/hook.rs`)**: Whitelisted DX11/DX12/OpenGL3 in-game overlay via Rust **`hudhook`**.
+## P3 — Spatial Surface Anchoring & Immersive Fusion
+- [x] **P3-1 (`inframe.paint` surface anchors)**: Overlay patches can bind to a host `hwnd` using client-pixel or client-normalized coordinates, with optional scroll ratios reserved for document-level anchoring.
+- [x] **P3-2 (WinEvent + Z-order visible clipping)**: `native/win-layer1` listens to foreground/location/minimize WinEvents, recomputes the host window's visible region by subtracting higher top-level windows, and applies a real `SetWindowRgn` clip so annotations disappear or clip instead of floating over other apps.
+- [x] **P3-3 (Paper-adaptive rendering)**: `observe` can sample background color, contrast, and surrounding whitespace; the runtime adapts overlay text/background/accent colors to the host surface before calling `paint`.
+- [x] **P3-4 (Stateful spatial objects + deictic fusion)**: UIA/OCR/overlay/segmentation observations maintain stable `object_id`s and spatial relations in `runtime/src/spatial.ts`; deictic ASR timing (`t_word - 200ms`) + gaze can trigger point-prompt segmentation and become recallable spatial objects.
+- [ ] **P3-5 (Acceptance hardening)**: Finish physical-desktop validation for Alt+Tab hide/restore, partial-occlusion clipping, smooth move/resize following, document scroll compensation, and repeated object-directed edit rounds.

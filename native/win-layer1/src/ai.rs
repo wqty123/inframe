@@ -1170,7 +1170,26 @@ struct SysKaldiModelConfig {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct SysOnlineModelConfig {
+struct SysOnlineModelConfigV1 {
+    transducer: SysOnlineTransducerModelConfig,
+    paraformer: SysOnlineParaformerModelConfig,
+    zipformer2_ctc: SysOnlineZipformer2CtcModelConfig,
+    tokens: *const c_char,
+    num_threads: c_int,
+    provider: *const c_char,
+    debug: c_int,
+    model_type: *const c_char,
+    modeling_unit: *const c_char,
+    bpe_vocab: *const c_char,
+    tokens_buf: *const u8,
+    tokens_buf_size: c_int,
+    nemo_ctc: SysOnlineNemoCtcModelConfig,
+    t_one_ctc: SysOnlineToneCtcModelConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineModelConfigV2 {
     transducer: SysOnlineTransducerModelConfig,
     paraformer: SysOnlineParaformerModelConfig,
     zipformer2_ctc: SysOnlineZipformer2CtcModelConfig,
@@ -1212,9 +1231,31 @@ struct SysHomophoneReplacerConfig {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-struct SysOnlineRecognizerConfig {
+struct SysOnlineRecognizerConfigV1 {
     feat_config: SysFeatureConfig,
-    model_config: SysOnlineModelConfig,
+    model_config: SysOnlineModelConfigV1,
+    decoding_method: *const c_char,
+    max_active_paths: c_int,
+    enable_endpoint: c_int,
+    rule1_min_trailing_silence: c_float,
+    rule2_min_trailing_silence: c_float,
+    rule3_min_utterance_length: c_float,
+    hotwords_file: *const c_char,
+    hotwords_score: c_float,
+    ctc_fst_decoder_config: SysOnlineCtcFstDecoderConfig,
+    rule_fsts: *const c_char,
+    rule_fars: *const c_char,
+    blank_penalty: c_float,
+    hotwords_buf: *const u8,
+    hotwords_buf_size: c_int,
+    hr: SysHomophoneReplacerConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineRecognizerConfigV2 {
+    feat_config: SysFeatureConfig,
+    model_config: SysOnlineModelConfigV2,
     decoding_method: *const c_char,
     max_active_paths: c_int,
     enable_endpoint: c_int,
@@ -1277,8 +1318,7 @@ enum SysOnlineRecognizer {}
 enum SysOnlineStream {}
 enum SysVoiceActivityDetector {}
 
-type CreateRecognizer =
-    unsafe extern "C" fn(*const SysOnlineRecognizerConfig) -> *const SysOnlineRecognizer;
+type CreateRecognizer = unsafe extern "C" fn(*const std::ffi::c_void) -> *const SysOnlineRecognizer;
 type DestroyRecognizer = unsafe extern "C" fn(*const SysOnlineRecognizer);
 type CreateStream = unsafe extern "C" fn(*const SysOnlineRecognizer) -> *const SysOnlineStream;
 type DestroyStream = unsafe extern "C" fn(*const SysOnlineStream);
@@ -1536,59 +1576,108 @@ impl SherpaStreamingAsr {
         let provider = c(&config.provider, &mut strings)?;
         let decoding_method = c("greedy_search", &mut strings)?;
         let null = std::ptr::null();
-        let sys_config = SysOnlineRecognizerConfig {
-            feat_config: SysFeatureConfig {
-                sample_rate: config.sample_rate,
-                feature_dim: 80,
-            },
-            model_config: SysOnlineModelConfig {
-                transducer: SysOnlineTransducerModelConfig {
-                    encoder,
-                    decoder,
-                    joiner,
-                },
-                paraformer: SysOnlineParaformerModelConfig {
-                    encoder: null,
-                    decoder: null,
-                },
-                zipformer2_ctc: SysOnlineZipformer2CtcModelConfig { model: null },
-                tokens,
-                num_threads: 1,
-                provider,
-                debug: 0,
-                model_type: null,
-                modeling_unit: null,
-                bpe_vocab: null,
-                tokens_buf: std::ptr::null(),
-                tokens_buf_size: 0,
-                nemo_ctc: SysOnlineNemoCtcModelConfig { model: null },
-                t_one_ctc: SysOnlineToneCtcModelConfig { model: null },
-                kaldi: SysKaldiModelConfig { model_dir: null },
-            },
-            decoding_method,
-            max_active_paths: 0,
-            enable_endpoint: config.enable_endpoint as c_int,
-            rule1_min_trailing_silence: 2.4,
-            rule2_min_trailing_silence: 1.2,
-            rule3_min_utterance_length: 20.0,
-            hotwords_file: null,
-            hotwords_score: 0.0,
-            ctc_fst_decoder_config: SysOnlineCtcFstDecoderConfig {
-                graph: null,
-                max_active: 4,
-            },
-            rule_fsts: null,
-            rule_fars: null,
-            blank_penalty: 0.0,
-            hotwords_buf: std::ptr::null(),
-            hotwords_buf_size: 0,
-            hr: SysHomophoneReplacerConfig {
-                dict_dir: null,
-                lexicon: null,
-                rule_fsts: null,
-            },
+        let feat_config = SysFeatureConfig {
+            sample_rate: config.sample_rate,
+            feature_dim: 80,
         };
-        let recognizer = unsafe { (api.create_recognizer)(&sys_config) };
+        let ctc_fst_decoder_config = SysOnlineCtcFstDecoderConfig {
+            graph: null,
+            max_active: 4,
+        };
+        let hr = SysHomophoneReplacerConfig {
+            dict_dir: null,
+            lexicon: null,
+            rule_fsts: null,
+        };
+        let transducer = SysOnlineTransducerModelConfig {
+            encoder,
+            decoder,
+            joiner,
+        };
+        let paraformer = SysOnlineParaformerModelConfig {
+            encoder: null,
+            decoder: null,
+        };
+        let zipformer2_ctc = SysOnlineZipformer2CtcModelConfig { model: null };
+        let nemo_ctc = SysOnlineNemoCtcModelConfig { model: null };
+        let t_one_ctc = SysOnlineToneCtcModelConfig { model: null };
+        let major_version = api
+            .version()
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+        let recognizer = if major_version == Some(1) {
+            let sys_config = SysOnlineRecognizerConfigV1 {
+                feat_config,
+                model_config: SysOnlineModelConfigV1 {
+                    transducer,
+                    paraformer,
+                    zipformer2_ctc,
+                    tokens,
+                    num_threads: 1,
+                    provider,
+                    debug: 0,
+                    model_type: null,
+                    modeling_unit: null,
+                    bpe_vocab: null,
+                    tokens_buf: std::ptr::null(),
+                    tokens_buf_size: 0,
+                    nemo_ctc,
+                    t_one_ctc,
+                },
+                decoding_method,
+                max_active_paths: 0,
+                enable_endpoint: config.enable_endpoint as c_int,
+                rule1_min_trailing_silence: 2.4,
+                rule2_min_trailing_silence: 1.2,
+                rule3_min_utterance_length: 20.0,
+                hotwords_file: null,
+                hotwords_score: 0.0,
+                ctc_fst_decoder_config,
+                rule_fsts: null,
+                rule_fars: null,
+                blank_penalty: 0.0,
+                hotwords_buf: std::ptr::null(),
+                hotwords_buf_size: 0,
+                hr,
+            };
+            unsafe { (api.create_recognizer)(&sys_config as *const _ as *const std::ffi::c_void) }
+        } else {
+            let sys_config = SysOnlineRecognizerConfigV2 {
+                feat_config,
+                model_config: SysOnlineModelConfigV2 {
+                    transducer,
+                    paraformer,
+                    zipformer2_ctc,
+                    tokens,
+                    num_threads: 1,
+                    provider,
+                    debug: 0,
+                    model_type: null,
+                    modeling_unit: null,
+                    bpe_vocab: null,
+                    tokens_buf: std::ptr::null(),
+                    tokens_buf_size: 0,
+                    nemo_ctc,
+                    t_one_ctc,
+                    kaldi: SysKaldiModelConfig { model_dir: null },
+                },
+                decoding_method,
+                max_active_paths: 0,
+                enable_endpoint: config.enable_endpoint as c_int,
+                rule1_min_trailing_silence: 2.4,
+                rule2_min_trailing_silence: 1.2,
+                rule3_min_utterance_length: 20.0,
+                hotwords_file: null,
+                hotwords_score: 0.0,
+                ctc_fst_decoder_config,
+                rule_fsts: null,
+                rule_fars: null,
+                blank_penalty: 0.0,
+                hotwords_buf: std::ptr::null(),
+                hotwords_buf_size: 0,
+                hr,
+            };
+            unsafe { (api.create_recognizer)(&sys_config as *const _ as *const std::ffi::c_void) }
+        };
         if recognizer.is_null() {
             return Err(AiError::Sherpa(
                 "SherpaOnnxCreateOnlineRecognizer returned null".into(),
