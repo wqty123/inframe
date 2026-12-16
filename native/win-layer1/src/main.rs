@@ -9,6 +9,18 @@ use win_layer1::protocol::PIPE_NAME;
 
 #[tokio::main]
 async fn main() {
+    // DPI awareness must be process-wide before any coordinate query. The overlay thread
+    // repeats this defensively, but capture/UIA/hotkey threads can start racing it, so the
+    // binary entrypoint establishes PerMonitorV2 first: every Win32 rect, UIA bounding box
+    // and WGC pixel then share one physical-pixel coordinate space on mixed-DPI desktops.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
