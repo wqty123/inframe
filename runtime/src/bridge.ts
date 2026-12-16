@@ -198,6 +198,25 @@ export class InframeRuntime {
   /** Primitive 4: `inframe.recall` */
   recall(query: RecallQuery): readonly RecallEntry[] {
     this.assertActive();
+    if (query.kind === 'spatial_object') {
+      const needle = query.text?.toLowerCase();
+      return this.spatialObjects.listActive(query.untilTs ?? Date.now())
+        .filter((object) => !needle || object.label.toLowerCase().includes(needle) || object.objectId.toLowerCase().includes(needle))
+        .filter((object) => (query.sinceTs ?? 0) <= object.lastSeenTs)
+        .slice(0, query.limit ?? 100)
+        .map((object) => {
+          let numericId = 0;
+          for (const char of object.objectId) numericId = (numericId * 31 + char.charCodeAt(0)) | 0;
+          return {
+            id: Math.abs(numericId),
+            ts: object.lastSeenTs,
+            kind: object.kind,
+            text: object.label,
+            region: object.box,
+            metadata: object as unknown as Record<string, unknown>,
+          };
+        });
+    }
     return this.ledger.query(query);
   }
 }

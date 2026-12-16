@@ -339,6 +339,10 @@ export class AttentionEngine {
     };
   }
 
+  latestDeicticRef(): DeicticRef | null {
+    return this.deicticRefs.toArray().at(-1) ?? null;
+  }
+
   get recentSignalsCount(): number {
     return this.signals.size;
   }

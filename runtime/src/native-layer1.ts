@@ -441,6 +441,39 @@ export function layer1SceneCandidates(native: NativeObserveResult, maxCandidates
   return candidates;
 }
 
+export function segmentationMaskBounds(mask: NativeSegmentationMaskRle): Rect | null {
+  let index = 0;
+  let foreground = false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const count of mask.counts) {
+    if (foreground) {
+      for (let n = 0; n < count; n += 1) {
+        const position = index + n;
+        const x = position % mask.width;
+        const y = Math.floor(position / mask.width);
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+    index += count;
+    foreground = !foreground;
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX + 1,
+    height: maxY - minY + 1,
+  };
+}
+
+const DEICTIC_WORD = /^(this|that|here|there|it|这个|那个|这里|那里|这|那|中间那个)$/i;
+
 export interface Layer1RuntimeConnectorOptions {
   readonly pollMs?: number;
   /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
@@ -460,6 +493,8 @@ export class Layer1RuntimeConnector {
   private gazeAdapter: ExternalGazeStreamAdapter | null = null;
   private gazeScreenKey: string | null = null;
   private latestVisualSamples: readonly NativeVisualSample[] = [];
+  private segmentationInFlight = false;
+  private lastSegmentationRefKey = '';
 
   constructor(
     readonly runtime: InframeRuntime,
@@ -525,11 +560,39 @@ export class Layer1RuntimeConnector {
     this.runtime.ingestVisualSamples(this.latestVisualSamples);
     for (const event of native.asrWordEvents) {
       this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.endMs });
+      this.maybeSegmentDeicticReference(event);
     }
     if (includeScene) {
       this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
     }
     return native;
+  }
+
+  private maybeSegmentDeicticReference(event: NativeAsrWordEvent): void {
+    if (!DEICTIC_WORD.test(event.text.trim()) || this.segmentationInFlight) return;
+    const ref = this.runtime.attention.latestDeicticRef();
+    if (!ref) return;
+    const key = `${ref.phrase}:${ref.spokenTs}`;
+    if (key === this.lastSegmentationRefKey) return;
+    this.lastSegmentationRefKey = key;
+    this.segmentationInFlight = true;
+    void this.client.segmentPoint(ref.targetPoint.x, ref.targetPoint.y)
+      .then((mask) => {
+        const box = segmentationMaskBounds(mask);
+        if (!box) return;
+        this.runtime.spatialObjects.updateFromCandidates([{
+          id: `sam:${Math.round(ref.targetPoint.x)}:${Math.round(ref.targetPoint.y)}`,
+          kind: 'segmentation.object',
+          label: `segmented object at ${Math.round(ref.targetPoint.x)},${Math.round(ref.targetPoint.y)}`,
+          box,
+        }], event.endMs);
+      })
+      .catch(() => {
+        // Segmentation is an optional refinement over UIA/OCR attention candidates.
+      })
+      .finally(() => {
+        this.segmentationInFlight = false;
+      });
   }
 
   private visualSampleRequests(): NativeVisualSampleRequest[] {

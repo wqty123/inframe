@@ -45,7 +45,6 @@ pub fn sample_visual_region_bgra(
     let mut inner_count = 0u64;
     let mut inner_sum = [0u64; 3];
     let mut inner_lum_sum = 0f32;
-    let mut inner_lum_spread = 0f32;
     let mut margin_count = 0u64;
     let mut margin_sum = [0u64; 3];
     for y in outer_y0..outer_y1 {
@@ -65,7 +64,6 @@ pub fn sample_visual_region_bgra(
                     + 0.7152 * f32::from(rgb[1])
                     + 0.0722 * f32::from(rgb[2]);
                 inner_lum_sum += lum;
-                inner_lum_spread += lum.abs();
             } else {
                 margin_count += 1;
                 for channel in 0..3 {
