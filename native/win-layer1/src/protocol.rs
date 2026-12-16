@@ -1,3 +1,5 @@
+use crate::ai::{AsrWordEvent, GazeCalibration, GazeCalibrationPoint, GazeSample};
+use crate::ai_service::{AiStatus, SegmentationMaskRle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -8,6 +10,11 @@ pub const METHOD_ACT_PREVIEW: &str = "layer1.act.preview";
 pub const METHOD_ACT_COMMIT: &str = "layer1.act.commit";
 pub const METHOD_ACT_ROLLBACK: &str = "layer1.act.rollback";
 pub const METHOD_SHUTDOWN: &str = "layer1.shutdown";
+pub const METHOD_AI_STATUS: &str = "layer1.ai.status";
+pub const METHOD_AI_CALIBRATE_GAZE: &str = "layer1.ai.calibrateGaze";
+pub const METHOD_AI_GET_GAZE_CALIBRATION: &str = "layer1.ai.getGazeCalibration";
+pub const METHOD_AI_SEGMENT: &str = "layer1.ai.segment";
+pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
@@ -222,6 +229,48 @@ pub struct ObserveResult {
     pub uia: Vec<UiaNode>,
     #[serde(default)]
     pub hotkey_events: Vec<HotkeyEvent>,
+    #[serde(default)]
+    pub gaze_samples: Vec<GazeSample>,
+    #[serde(default)]
+    pub asr_word_events: Vec<AsrWordEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_status: Option<AiStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrateGazeRequest {
+    #[serde(default)]
+    pub points: Vec<GazeCalibrationPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<GazeCalibration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrateGazeResult {
+    pub calibration: GazeCalibration,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSegmentRequest {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSegmentResult {
+    pub mask: SegmentationMaskRle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDetectElementsResult {
+    pub elements: Vec<crate::ai::DesktopElement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

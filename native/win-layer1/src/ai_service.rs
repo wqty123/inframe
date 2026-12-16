@@ -1,0 +1,857 @@
+//! Runtime-facing multimodal AI service.
+//!
+//! The heavy inference primitives live in `ai.rs`; this module owns their lifecycle inside
+//! the Windows daemon: webcam capture for OpenSeeFace gaze, microphone capture for
+//! sherpa-onnx deictic timing, bounded event queues, and lazy screen-understanding sessions.
+
+#[cfg(windows)]
+use crate::ai::{
+    crop_image_frame, AiError, AiResult, OpenSeeFaceDetector, OpenSeeFaceGaze, SherpaStreamingAsr,
+};
+use crate::ai::{
+    fit_affine_gaze_calibration, load_sherpa_api, AsrWordEvent, DesktopElement, GazeCalibration,
+    GazeCalibrationPoint, GazeSample, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig,
+    OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost, OpenSeeFaceConfig,
+    OpenSeeFaceDetectionConfig, PixelFormat, PointPrompt, SegmentationMask, SherpaApi,
+    SherpaAsrConfig,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+#[cfg(windows)]
+use std::time::Duration;
+
+#[cfg(windows)]
+use crate::overlay::now_ms;
+
+#[cfg(windows)]
+const MAX_BUFFERED_GAZE_SAMPLES: usize = 512;
+#[cfg(windows)]
+const MAX_BUFFERED_ASR_EVENTS: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiServiceConfig {
+    pub onnx: OnnxRuntimeConfig,
+    pub model_dir: Option<PathBuf>,
+    pub enable_gaze: bool,
+    pub enable_asr: bool,
+    pub enable_vision: bool,
+    pub camera_index: u32,
+    pub detection: OpenSeeFaceDetectionConfig,
+    pub gaze: OpenSeeFaceConfig,
+    pub asr: SherpaAsrConfig,
+    pub mobile_sam: MobileSamConfig,
+    pub omni_parser: OmniParserConfig,
+}
+
+fn env_truthy(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn model_path(model_dir: Option<&PathBuf>, file_name: &str) -> PathBuf {
+    model_dir
+        .map(|dir| dir.join(file_name))
+        .unwrap_or_else(|| PathBuf::from(file_name))
+}
+
+impl AiServiceConfig {
+    /// Reads model paths and feature switches from the daemon environment. Feature switches
+    /// default to enabled when their required model files exist; explicit `*_ENABLED=0/1`
+    /// values always win. This keeps a model-less daemon useful for overlay/UIA/OCR while
+    /// making a provisioned Windows host end-to-end without code changes.
+    pub fn from_env() -> Self {
+        let model_dir = std::env::var_os("INFRAME_MODEL_DIR").map(PathBuf::from);
+        let detection = OpenSeeFaceDetectionConfig {
+            model_path: std::env::var_os("INFRAME_OSF_DETECTION_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mnv3_detection_opt.onnx")),
+            ..OpenSeeFaceDetectionConfig::default()
+        };
+        let gaze = OpenSeeFaceConfig {
+            landmark_model_path: std::env::var_os("INFRAME_OSF_LANDMARK_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "lm_model3_opt.onnx")),
+            gaze_model_path: std::env::var_os("INFRAME_OSF_GAZE_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mnv3_gaze32_split_opt.onnx")),
+            ..OpenSeeFaceConfig::default()
+        };
+        let asr = SherpaAsrConfig {
+            library_path: std::env::var_os(crate::ai::SHERPA_LIBRARY_ENV)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "sherpa-onnx-c-api.dll")),
+            encoder_path: std::env::var_os("INFRAME_ASR_ENCODER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "encoder.onnx")),
+            decoder_path: std::env::var_os("INFRAME_ASR_DECODER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "decoder.onnx")),
+            joiner_path: std::env::var_os("INFRAME_ASR_JOINER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "joiner.onnx")),
+            tokens_path: std::env::var_os("INFRAME_ASR_TOKENS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "tokens.txt")),
+            ..SherpaAsrConfig::default()
+        };
+        let mobile_sam = MobileSamConfig {
+            encoder_path: std::env::var_os("INFRAME_MOBILESAM_ENCODER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.encoder.onnx")),
+            decoder_path: std::env::var_os("INFRAME_MOBILESAM_DECODER")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.decoder.onnx")),
+            ..MobileSamConfig::default()
+        };
+        let omni_parser = OmniParserConfig {
+            model_path: std::env::var_os("INFRAME_OMNIPARSER_MODEL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), "omniparser-v2.onnx")),
+            ..OmniParserConfig::default()
+        };
+
+        let gaze_models_present = detection.model_path.is_file()
+            && gaze.landmark_model_path.is_file()
+            && gaze.gaze_model_path.is_file();
+        let asr_models_present = asr.library_path.is_file()
+            && asr.encoder_path.is_file()
+            && asr.decoder_path.is_file()
+            && asr.joiner_path.is_file()
+            && asr.tokens_path.is_file();
+        let vision_models_present = mobile_sam.encoder_path.is_file()
+            && mobile_sam.decoder_path.is_file()
+            && omni_parser.model_path.is_file();
+        Self {
+            onnx: crate::ai::onnx_runtime_config_from_env(),
+            model_dir,
+            enable_gaze: env_truthy("INFRAME_GAZE_ENABLED").unwrap_or(gaze_models_present),
+            enable_asr: env_truthy("INFRAME_ASR_ENABLED").unwrap_or(asr_models_present),
+            enable_vision: env_truthy("INFRAME_VISION_ENABLED").unwrap_or(vision_models_present),
+            camera_index: std::env::var("INFRAME_CAMERA_INDEX")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            detection,
+            gaze,
+            asr,
+            mobile_sam,
+            omni_parser,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStatus {
+    pub onnx_loaded: bool,
+    pub gaze_enabled: bool,
+    pub gaze_running: bool,
+    pub asr_enabled: bool,
+    pub asr_running: bool,
+    pub vision_enabled: bool,
+    pub camera_index: u32,
+    pub buffered_gaze_samples: usize,
+    pub buffered_asr_events: usize,
+    pub last_gaze_ts_ms: Option<u64>,
+    pub last_asr_ts_ms: Option<u64>,
+    pub last_onnx_error: Option<String>,
+    pub last_gaze_error: Option<String>,
+    pub last_asr_error: Option<String>,
+    pub last_vision_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct AiSharedState {
+    status: AiStatus,
+    calibration: GazeCalibration,
+    gaze_samples: VecDeque<GazeSample>,
+    asr_events: VecDeque<AsrWordEvent>,
+}
+
+impl Default for AiSharedState {
+    fn default() -> Self {
+        Self {
+            status: AiStatus::default(),
+            calibration: GazeCalibration::normalized_identity(),
+            gaze_samples: VecDeque::new(),
+            asr_events: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentationMaskRle {
+    pub width: u32,
+    pub height: u32,
+    pub threshold: f32,
+    pub predicted_iou: f32,
+    /// Counts alternating background/foreground runs, always starting with a background run.
+    pub counts: Vec<u32>,
+    pub foreground_pixels: u32,
+}
+
+/// Compact binary-mask representation suitable for newline-delimited JSON IPC.
+pub fn encode_mask_rle(mask: &SegmentationMask, threshold: f32) -> SegmentationMaskRle {
+    let mut counts = Vec::new();
+    let mut current = false;
+    let mut run = 0u32;
+    let mut foreground_pixels = 0u32;
+    for value in &mask.probabilities {
+        let bit = *value >= threshold;
+        if bit {
+            foreground_pixels += 1;
+        }
+        if bit == current {
+            run += 1;
+        } else {
+            counts.push(run);
+            run = 1;
+            current = bit;
+        }
+    }
+    counts.push(run);
+    SegmentationMaskRle {
+        width: mask.width,
+        height: mask.height,
+        threshold,
+        predicted_iou: mask.predicted_iou,
+        counts,
+        foreground_pixels,
+    }
+}
+
+/// Downmix interleaved audio to mono and linearly resample it. The ASR model expects
+/// exactly 16kHz f32; using a small deterministic software path avoids an external audio service.
+pub fn resample_mono_linear(
+    interleaved: &[f32],
+    channels: usize,
+    source_rate: u32,
+    target_rate: u32,
+) -> Vec<f32> {
+    if channels == 0 || source_rate == 0 || target_rate == 0 {
+        return Vec::new();
+    }
+    let frame_count = interleaved.len() / channels;
+    if frame_count == 0 {
+        return Vec::new();
+    }
+    let mut mono = Vec::with_capacity(frame_count);
+    for frame in 0..frame_count {
+        let mut sum = 0.0f32;
+        for channel in 0..channels {
+            sum += interleaved[frame * channels + channel];
+        }
+        mono.push(sum / channels as f32);
+    }
+    if source_rate == target_rate || mono.len() == 1 {
+        return mono;
+    }
+    let ratio = source_rate as f64 / target_rate as f64;
+    let out_len = ((mono.len() - 1) as f64 / ratio).floor().max(0.0) as usize + 1;
+    let mut out = Vec::with_capacity(out_len);
+    for index in 0..out_len {
+        let source_pos = index as f64 * ratio;
+        let left = source_pos.floor() as usize;
+        let right = (left + 1).min(mono.len() - 1);
+        let frac = (source_pos - left as f64) as f32;
+        out.push(mono[left] * (1.0 - frac) + mono[right] * frac);
+    }
+    out
+}
+
+pub struct AiService {
+    config: AiServiceConfig,
+    runtime: Option<Arc<OnnxRuntimeHost>>,
+    sherpa_api: Option<&'static SherpaApi>,
+    shared: Arc<Mutex<AiSharedState>>,
+    stop: Arc<AtomicBool>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    mobile_sam: Mutex<Option<MobileSam>>,
+    omni_parser: Mutex<Option<OmniParserDetector>>,
+}
+
+impl AiService {
+    pub fn start(config: AiServiceConfig) -> Self {
+        let shared = Arc::new(Mutex::new(AiSharedState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let needs_onnx = config.enable_gaze || config.enable_vision;
+        let runtime = if needs_onnx {
+            match OnnxRuntimeHost::create(&config.onnx) {
+                Ok(runtime) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.status.onnx_loaded = true;
+                    }
+                    Some(Arc::new(runtime))
+                }
+                Err(err) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.status.last_onnx_error = Some(err.to_string());
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let sherpa_api = if config.enable_asr {
+            match load_sherpa_api(&config.asr.library_path) {
+                Ok(api) => Some(api),
+                Err(err) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.status.last_asr_error = Some(err.to_string());
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Ok(mut state) = shared.lock() {
+            state.status.gaze_enabled = config.enable_gaze;
+            state.status.asr_enabled = config.enable_asr;
+            state.status.vision_enabled = config.enable_vision;
+            state.status.camera_index = config.camera_index;
+        }
+
+        let service = Self {
+            config: config.clone(),
+            runtime,
+            sherpa_api,
+            shared,
+            stop,
+            workers: Mutex::new(Vec::new()),
+            mobile_sam: Mutex::new(None),
+            omni_parser: Mutex::new(None),
+        };
+        service.spawn_workers();
+        service
+    }
+
+    pub fn start_from_env() -> Self {
+        Self::start(AiServiceConfig::from_env())
+    }
+
+    fn spawn_workers(&self) {
+        let mut workers = match self.workers.lock() {
+            Ok(workers) => workers,
+            Err(_) => return,
+        };
+        if self.config.enable_gaze {
+            if let Some(runtime) = self.runtime.clone() {
+                let config = self.config.clone();
+                let shared = self.shared.clone();
+                let stop = self.stop.clone();
+                workers.push(std::thread::spawn(move || {
+                    gaze_worker_loop(config, runtime, shared, stop);
+                }));
+            } else if let Ok(mut state) = self.shared.lock() {
+                state.status.last_gaze_error =
+                    Some("gaze is enabled but the shared ONNX Runtime host did not load".into());
+            }
+        }
+        if self.config.enable_asr {
+            if let Some(api) = self.sherpa_api {
+                let config = self.config.clone();
+                let shared = self.shared.clone();
+                let stop = self.stop.clone();
+                workers.push(std::thread::spawn(move || {
+                    asr_worker_loop(config, api, shared, stop);
+                }));
+            } else if let Ok(mut state) = self.shared.lock() {
+                state
+                    .status
+                    .last_asr_error
+                    .get_or_insert_with(|| "ASR is enabled but sherpa-onnx did not load".into());
+            }
+        }
+    }
+
+    pub fn status(&self) -> AiStatus {
+        self.shared
+            .lock()
+            .map(|state| state.status.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn drain_gaze_samples(&self) -> Vec<GazeSample> {
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => return Vec::new(),
+        };
+        let out = state.gaze_samples.drain(..).collect::<Vec<_>>();
+        state.status.buffered_gaze_samples = 0;
+        out
+    }
+
+    pub fn drain_asr_events(&self) -> Vec<AsrWordEvent> {
+        let mut state = match self.shared.lock() {
+            Ok(state) => state,
+            Err(_) => return Vec::new(),
+        };
+        let out = state.asr_events.drain(..).collect::<Vec<_>>();
+        state.status.buffered_asr_events = 0;
+        out
+    }
+
+    pub fn latest_gaze_sample(&self) -> Option<GazeSample> {
+        // If samples are waiting, inspect the tail without consuming the queue.
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|state| state.gaze_samples.back().copied())
+    }
+
+    pub fn set_gaze_calibration(&self, calibration: GazeCalibration) -> Result<(), String> {
+        let mut state = self
+            .shared
+            .lock()
+            .map_err(|_| "AI state mutex poisoned".to_string())?;
+        state.calibration = calibration;
+        Ok(())
+    }
+
+    pub fn fit_gaze_calibration(
+        &self,
+        points: &[GazeCalibrationPoint],
+    ) -> Result<GazeCalibration, String> {
+        let calibration = fit_affine_gaze_calibration(points).map_err(|err| err.to_string())?;
+        self.set_gaze_calibration(calibration)?;
+        Ok(calibration)
+    }
+
+    pub fn gaze_calibration(&self) -> GazeCalibration {
+        self.shared
+            .lock()
+            .map(|state| state.calibration)
+            .unwrap_or_else(|_| GazeCalibration::normalized_identity())
+    }
+
+    pub fn detect_elements_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<Vec<DesktopElement>, String> {
+        if !self.config.enable_vision {
+            return Err("vision AI is disabled or its models are not provisioned".into());
+        }
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
+        let frame = ImageFrame {
+            width,
+            height,
+            format: PixelFormat::Bgra8,
+            pixels: bgra,
+        };
+        let mut guard = self
+            .omni_parser
+            .lock()
+            .map_err(|_| "OmniParser mutex poisoned".to_string())?;
+        if guard.is_none() {
+            match OmniParserDetector::create(runtime, self.config.omni_parser.clone()) {
+                Ok(detector) => *guard = Some(detector),
+                Err(err) => {
+                    self.record_vision_error(err.to_string());
+                    return Err(err.to_string());
+                }
+            }
+        }
+        let detector = guard
+            .as_mut()
+            .ok_or_else(|| "OmniParser session is unavailable".to_string())?;
+        detector.detect(frame).map_err(|err| {
+            self.record_vision_error(err.to_string());
+            err.to_string()
+        })
+    }
+
+    pub fn segment_point_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        x: f32,
+        y: f32,
+        threshold: Option<f32>,
+    ) -> Result<SegmentationMaskRle, String> {
+        if !self.config.enable_vision {
+            return Err("vision AI is disabled or its models are not provisioned".into());
+        }
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
+        let frame = ImageFrame {
+            width,
+            height,
+            format: PixelFormat::Bgra8,
+            pixels: bgra,
+        };
+        let mut guard = self
+            .mobile_sam
+            .lock()
+            .map_err(|_| "MobileSAM mutex poisoned".to_string())?;
+        if guard.is_none() {
+            match MobileSam::create(runtime, self.config.mobile_sam.clone()) {
+                Ok(sam) => *guard = Some(sam),
+                Err(err) => {
+                    self.record_vision_error(err.to_string());
+                    return Err(err.to_string());
+                }
+            }
+        }
+        let sam = guard
+            .as_mut()
+            .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
+        let embedding = sam.encode_image(frame).map_err(|err| {
+            self.record_vision_error(err.to_string());
+            err.to_string()
+        })?;
+        let mask = sam
+            .segment_point(&embedding, PointPrompt { x, y })
+            .map_err(|err| {
+                self.record_vision_error(err.to_string());
+                err.to_string()
+            })?;
+        Ok(encode_mask_rle(&mask, threshold.unwrap_or(0.0)))
+    }
+
+    fn record_vision_error(&self, error: String) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.status.last_vision_error = Some(error);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut workers) = self.workers.lock() {
+            for worker in workers.drain(..) {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    pub fn config(&self) -> &AiServiceConfig {
+        &self.config
+    }
+}
+
+impl Drop for AiService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn push_gaze_sample(shared: &Arc<Mutex<AiSharedState>>, sample: GazeSample) {
+    if let Ok(mut state) = shared.lock() {
+        if state.gaze_samples.len() == MAX_BUFFERED_GAZE_SAMPLES {
+            state.gaze_samples.pop_front();
+        }
+        state.status.last_gaze_ts_ms = Some(sample.ts_ms);
+        state.gaze_samples.push_back(sample);
+        state.status.buffered_gaze_samples = state.gaze_samples.len();
+    }
+}
+
+#[cfg(windows)]
+fn push_asr_events(shared: &Arc<Mutex<AiSharedState>>, events: Vec<AsrWordEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    if let Ok(mut state) = shared.lock() {
+        for event in events {
+            if state.asr_events.len() == MAX_BUFFERED_ASR_EVENTS {
+                state.asr_events.pop_front();
+            }
+            state.status.last_asr_ts_ms = Some(event.end_ms);
+            state.asr_events.push_back(event);
+        }
+        state.status.buffered_asr_events = state.asr_events.len();
+    }
+}
+
+fn set_worker_error(
+    shared: &Arc<Mutex<AiSharedState>>,
+    gaze: bool,
+    error: Option<String>,
+    running: bool,
+) {
+    if let Ok(mut state) = shared.lock() {
+        if gaze {
+            state.status.last_gaze_error = error;
+            state.status.gaze_running = running;
+        } else {
+            state.status.last_asr_error = error;
+            state.status.asr_running = running;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn gaze_worker_loop(
+    config: AiServiceConfig,
+    runtime: Arc<OnnxRuntimeHost>,
+    shared: Arc<Mutex<AiSharedState>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match run_gaze_pipeline(&config, &runtime, &shared, &stop) {
+            Ok(()) => break,
+            Err(err) => {
+                set_worker_error(&shared, true, Some(err.to_string()), false);
+                std::thread::sleep(Duration::from_millis(2_000));
+            }
+        }
+    }
+    set_worker_error(&shared, true, None, false);
+}
+
+#[cfg(not(windows))]
+fn gaze_worker_loop(
+    _config: AiServiceConfig,
+    _runtime: Arc<OnnxRuntimeHost>,
+    shared: Arc<Mutex<AiSharedState>>,
+    _stop: Arc<AtomicBool>,
+) {
+    set_worker_error(
+        &shared,
+        true,
+        Some("webcam gaze capture is only available on Windows".into()),
+        false,
+    );
+}
+
+#[cfg(windows)]
+fn run_gaze_pipeline(
+    config: &AiServiceConfig,
+    runtime: &OnnxRuntimeHost,
+    shared: &Arc<Mutex<AiSharedState>>,
+    stop: &Arc<AtomicBool>,
+) -> AiResult<()> {
+    use nokhwa::pixel_format::RgbFormat;
+    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+    use nokhwa::Camera;
+
+    let mut detector = OpenSeeFaceDetector::create(runtime, config.detection.clone())?;
+    let mut gaze = OpenSeeFaceGaze::create(runtime, config.gaze.clone())?;
+    let requested =
+        RequestedFormat::<RgbFormat>::new(RequestedFormatType::AbsoluteHighestFrameRate);
+    let mut camera = Camera::new(CameraIndex::Index(config.camera_index), requested)
+        .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
+    camera
+        .open_stream()
+        .map_err(|err| AiError::InvalidConfig(format!("webcam stream failed: {err}")))?;
+    set_worker_error(shared, true, None, true);
+
+    while !stop.load(Ordering::SeqCst) {
+        let buffer = camera
+            .frame()
+            .map_err(|err| AiError::InvalidInput(format!("webcam frame capture failed: {err}")))?;
+        let resolution = buffer.resolution();
+        let rgb = buffer
+            .decode_image::<RgbFormat>()
+            .map_err(|err| AiError::InvalidInput(format!("webcam frame decode failed: {err}")))?
+            .into_raw();
+        let frame = ImageFrame {
+            width: resolution.width_x,
+            height: resolution.height_y,
+            format: PixelFormat::Rgb8,
+            pixels: &rgb,
+        };
+        let detections = detector.detect(frame, 1)?;
+        let Some(face) = detections.first().copied() else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let crop = crop_image_frame(frame, face.x, face.y, face.width, face.height, 1.25)?;
+        let calibration = shared
+            .lock()
+            .map(|state| state.calibration)
+            .unwrap_or_else(|_| GazeCalibration::normalized_identity());
+        let sample = gaze.infer_gaze(crop.as_frame(), calibration, now_ms());
+        match sample {
+            Ok(sample) => push_gaze_sample(shared, sample),
+            Err(err) => set_worker_error(shared, true, Some(err.to_string()), true),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn asr_worker_loop(
+    config: AiServiceConfig,
+    api: &'static SherpaApi,
+    shared: Arc<Mutex<AiSharedState>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match run_asr_pipeline(&config, api, &shared, &stop) {
+            Ok(()) => break,
+            Err(err) => {
+                set_worker_error(&shared, false, Some(err.to_string()), false);
+                std::thread::sleep(Duration::from_millis(2_000));
+            }
+        }
+    }
+    set_worker_error(&shared, false, None, false);
+}
+
+#[cfg(not(windows))]
+fn asr_worker_loop(
+    _config: AiServiceConfig,
+    _api: &'static SherpaApi,
+    shared: Arc<Mutex<AiSharedState>>,
+    _stop: Arc<AtomicBool>,
+) {
+    set_worker_error(
+        &shared,
+        false,
+        Some("microphone ASR capture is only available on Windows".into()),
+        false,
+    );
+}
+
+#[cfg(windows)]
+fn run_asr_pipeline(
+    config: &AiServiceConfig,
+    api: &'static SherpaApi,
+    shared: &Arc<Mutex<AiSharedState>>,
+    stop: &Arc<AtomicBool>,
+) -> AiResult<()> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::SampleFormat;
+    use std::sync::mpsc;
+
+    let mut asr = SherpaStreamingAsr::create(api, &config.asr)?;
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| AiError::InvalidConfig("no default microphone input device".into()))?;
+    let supported = device
+        .default_input_config()
+        .map_err(|err| AiError::InvalidConfig(format!("microphone config failed: {err}")))?;
+    let sample_format = supported.sample_format();
+    let stream_config: cpal::StreamConfig = supported.clone().into();
+    let channels = usize::from(stream_config.channels);
+    let source_rate = stream_config.sample_rate;
+    let target_rate = config.asr.sample_rate as u32;
+    let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>();
+    let err_fn = |err| {
+        tracing::warn!(error = %err, "microphone input stream error");
+    };
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let audio_tx = audio_tx.clone();
+            device.build_input_stream(
+                stream_config,
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mono = resample_mono_linear(data, channels, source_rate, target_rate);
+                    if !mono.is_empty() {
+                        let _ = audio_tx.send(mono);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let audio_tx = audio_tx.clone();
+            device.build_input_stream(
+                stream_config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    let float_samples = data
+                        .iter()
+                        .map(|sample| *sample as f32 / i16::MAX as f32)
+                        .collect::<Vec<_>>();
+                    let mono =
+                        resample_mono_linear(&float_samples, channels, source_rate, target_rate);
+                    if !mono.is_empty() {
+                        let _ = audio_tx.send(mono);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            return Err(AiError::InvalidConfig(format!(
+                "unsupported microphone sample format: {other:?}"
+            )))
+        }
+    }
+    .map_err(|err| AiError::InvalidConfig(format!("microphone stream creation failed: {err}")))?;
+    stream
+        .play()
+        .map_err(|err| AiError::InvalidConfig(format!("microphone stream start failed: {err}")))?;
+    set_worker_error(shared, false, None, true);
+
+    let mut stream_base_ts = now_ms();
+    while !stop.load(Ordering::SeqCst) {
+        match audio_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(samples) => {
+                let events = asr.push_audio(&samples)?;
+                let shifted = events
+                    .into_iter()
+                    .map(|mut event| {
+                        event.start_ms += stream_base_ts;
+                        event.end_ms += stream_base_ts;
+                        event
+                    })
+                    .collect();
+                push_asr_events(shared, shifted);
+                if asr.is_endpoint() {
+                    asr.reset();
+                    stream_base_ts = now_ms();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AiError::InvalidInput(
+                    "microphone audio channel disconnected".into(),
+                ));
+            }
+        }
+    }
+    drop(stream);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rle_roundtrip_shape_and_counts() {
+        let mask = SegmentationMask {
+            width: 4,
+            height: 1,
+            probabilities: vec![0.0, 1.0, 1.0, 0.0],
+            predicted_iou: 0.8,
+        };
+        let rle = encode_mask_rle(&mask, 0.5);
+        assert_eq!(rle.counts, vec![1, 2, 1]);
+        assert_eq!(rle.foreground_pixels, 2);
+    }
+
+    #[test]
+    fn resampler_downmixes_and_downsamples() {
+        let out = resample_mono_linear(&[1.0, -1.0, 1.0, -1.0], 2, 48_000, 16_000);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.0).abs() < 1e-6);
+        let impulse = resample_mono_linear(&[0.0, 1.0, 0.0, 0.0], 1, 4, 2);
+        assert_eq!(impulse.len(), 2);
+    }
+}

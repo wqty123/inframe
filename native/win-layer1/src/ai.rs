@@ -246,7 +246,7 @@ pub struct GazeSample {
     pub sigma_px: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GazeCalibration {
     /// Affine projection from normalized eye-center features to normalized screen coordinates:
@@ -541,6 +541,248 @@ impl OpenSeeFaceGaze {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSeeFaceDetectionConfig {
+    /// Official OpenSeeFace face detector, normally `mnv3_detection_opt.onnx`.
+    pub model_path: PathBuf,
+    pub input_width: u32,
+    pub input_height: u32,
+    pub normalization: ImageNormalization,
+    pub score_threshold: f32,
+}
+
+impl Default for OpenSeeFaceDetectionConfig {
+    fn default() -> Self {
+        Self {
+            model_path: PathBuf::from("mnv3_detection_opt.onnx"),
+            input_width: 224,
+            input_height: 224,
+            normalization: ImageNormalization::imagenet(),
+            score_threshold: 0.35,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceDetection {
+    /// Pixel-space bounding box in the source webcam frame.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence: f32,
+}
+
+/// OpenSeeFace's small fully-convolutional face detector. Its output is a confidence
+/// heatmap plus a radius heatmap; only local maxima surviving the model's maxpool output
+/// are considered, matching upstream `Tracker.detect_faces`.
+pub struct OpenSeeFaceDetector {
+    session: Session,
+    config: OpenSeeFaceDetectionConfig,
+}
+
+impl OpenSeeFaceDetector {
+    pub fn create(runtime: &OnnxRuntimeHost, config: OpenSeeFaceDetectionConfig) -> AiResult<Self> {
+        if config.input_width == 0 || config.input_height == 0 {
+            return Err(AiError::InvalidConfig(
+                "OpenSeeFace detection input dimensions must be positive".into(),
+            ));
+        }
+        let session = runtime.create_session(&config.model_path)?;
+        Ok(Self { session, config })
+    }
+
+    pub fn detect(
+        &mut self,
+        frame: ImageFrame<'_>,
+        max_faces: usize,
+    ) -> AiResult<Vec<FaceDetection>> {
+        let pixels = preprocess_image_nchw(
+            frame,
+            self.config.input_width,
+            self.config.input_height,
+            self.config.normalization,
+        )?;
+        let input = Tensor::from_array((
+            vec![
+                1_i64,
+                3,
+                self.config.input_height as i64,
+                self.config.input_width as i64,
+            ],
+            pixels,
+        ))?;
+        let outputs = self.session.run(ort::inputs![input])?;
+        if outputs.len() == 0 {
+            return Err(AiError::ModelOutput(
+                "OpenSeeFace detector returned no outputs".into(),
+            ));
+        }
+        let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        if shape.len() != 4 || shape[0] != 1 || shape[1] < 2 {
+            return Err(AiError::ModelOutput(format!(
+                "OpenSeeFace detector output shape must be [1,2,H,W], got {shape:?}"
+            )));
+        }
+        let heatmap_height = usize::try_from(shape[2])
+            .map_err(|_| AiError::ModelOutput("negative detector heatmap height".into()))?;
+        let heatmap_width = usize::try_from(shape[3])
+            .map_err(|_| AiError::ModelOutput("negative detector heatmap width".into()))?;
+        let plane = heatmap_width * heatmap_height;
+        if plane == 0 || data.len() < plane * 2 {
+            return Err(AiError::ModelOutput(format!(
+                "OpenSeeFace detector output shape {shape:?} does not match {} values",
+                data.len()
+            )));
+        }
+        let maxpool_data = if outputs.len() > 1 {
+            let (_maxpool_shape, maxpool) = outputs[1].try_extract_tensor::<f32>()?;
+            Some(maxpool)
+        } else {
+            None
+        };
+        let mut detections = Vec::new();
+        for y in 0..heatmap_height {
+            for x in 0..heatmap_width {
+                let index = y * heatmap_width + x;
+                let confidence = data[index];
+                if confidence < self.config.score_threshold {
+                    continue;
+                }
+                if let Some(maxpool) = maxpool_data {
+                    if maxpool.len() > index && maxpool[index] != confidence {
+                        continue;
+                    }
+                } else {
+                    let mut is_local_max = true;
+                    for dy in -1_i32..=1 {
+                        for dx in -1_i32..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = x as i32 + dx;
+                            let ny = y as i32 + dy;
+                            if nx < 0
+                                || ny < 0
+                                || nx >= heatmap_width as i32
+                                || ny >= heatmap_height as i32
+                            {
+                                continue;
+                            }
+                            if data[ny as usize * heatmap_width + nx as usize] > confidence {
+                                is_local_max = false;
+                            }
+                        }
+                    }
+                    if !is_local_max {
+                        continue;
+                    }
+                }
+                let radius = data[plane + index] * self.config.input_width as f32 * 0.5;
+                if !radius.is_finite() || radius <= 0.0 {
+                    continue;
+                }
+                let cell_x = x as f32 * self.config.input_width as f32 / heatmap_width as f32;
+                let cell_y = y as f32 * self.config.input_height as f32 / heatmap_height as f32;
+                let scale_x = frame.width as f32 / self.config.input_width as f32;
+                let scale_y = frame.height as f32 / self.config.input_height as f32;
+                detections.push(FaceDetection {
+                    x: (cell_x - radius) * scale_x,
+                    y: (cell_y - radius) * scale_y,
+                    width: radius * 2.0 * scale_x,
+                    height: radius * 2.0 * scale_y,
+                    confidence,
+                });
+            }
+        }
+        detections.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        detections.truncate(max_faces.max(1));
+        Ok(detections)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: Vec<u8>,
+}
+
+impl OwnedImageFrame {
+    pub fn as_frame(&self) -> ImageFrame<'_> {
+        ImageFrame {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            pixels: &self.pixels,
+        }
+    }
+}
+
+/// Crop a frame in source pixel coordinates with clamped borders. The crop is expanded
+/// around its center by `scale` (1.0 = exact box) and clamped to the valid image area.
+pub fn crop_image_frame(
+    frame: ImageFrame<'_>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> AiResult<OwnedImageFrame> {
+    frame.validate()?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return Err(AiError::InvalidInput(
+            "crop rectangle must be finite and positive".into(),
+        ));
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let cx = x + width * 0.5;
+    let cy = y + height * 0.5;
+    let scaled_width = width * scale;
+    let scaled_height = height * scale;
+    let left = (cx - scaled_width * 0.5)
+        .floor()
+        .clamp(0.0, frame.width.saturating_sub(1) as f32) as usize;
+    let top = (cy - scaled_height * 0.5)
+        .floor()
+        .clamp(0.0, frame.height.saturating_sub(1) as f32) as usize;
+    let right = (cx + scaled_width * 0.5)
+        .ceil()
+        .clamp((left + 1) as f32, frame.width as f32) as usize;
+    let bottom = (cy + scaled_height * 0.5)
+        .ceil()
+        .clamp((top + 1) as f32, frame.height as f32) as usize;
+    let out_width = right - left;
+    let out_height = bottom - top;
+    let bpp = frame.format.bytes_per_pixel();
+    let mut pixels = vec![0u8; out_width * out_height * bpp];
+    for row in 0..out_height {
+        let src = ((top + row) * frame.width as usize + left) * bpp;
+        let dst = row * out_width * bpp;
+        pixels[dst..dst + out_width * bpp]
+            .copy_from_slice(&frame.pixels[src..src + out_width * bpp]);
+    }
+    Ok(OwnedImageFrame {
+        width: out_width as u32,
+        height: out_height as u32,
+        format: frame.format,
+        pixels,
+    })
+}
+
 fn logit_clamped(value: f32, factor: f32) -> f32 {
     let p = value.clamp(0.000_000_1, 0.999_999_9);
     (p / (1.0 - p)).ln() / factor
@@ -697,7 +939,9 @@ fn prepare_openseeface_eye(
             let src_x = center_x + local_x * cos - local_y * sin;
             let src_y = center_y + local_x * sin + local_y * cos;
             let (r, g, b) = sample_bilinear(frame, src_x, src_y);
-            let dst = y * 32 + x;
+            // OpenSeeFace transposes the square eye tensor before inference
+            // (`np.transpose(im, (0, 3, 2, 1))`), so NCHW memory is x-major here.
+            let dst = x * 32 + y;
             for (channel, value) in [r, g, b].into_iter().enumerate() {
                 out[channel * plane + dst] =
                     (value / 255.0 - normalization.mean[channel]) / normalization.std[channel];

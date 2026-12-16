@@ -1,11 +1,14 @@
+use crate::ai_service::AiService;
 #[cfg(windows)]
 use crate::protocol::{
     ActPrepareResult, ActionOp, METHOD_ACT_COMMIT, METHOD_ACT_PREPARE, METHOD_ACT_PREVIEW,
     METHOD_ACT_ROLLBACK,
 };
 use crate::protocol::{
-    ObserveRequest, PaintOperation, RpcRequest, RpcResponse, METHOD_OBSERVE, METHOD_PAINT,
-    METHOD_SHUTDOWN,
+    AiDetectElementsResult, AiSegmentRequest, AiSegmentResult, CalibrateGazeRequest,
+    CalibrateGazeResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse,
+    METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS, METHOD_AI_GET_GAZE_CALIBRATION,
+    METHOD_AI_SEGMENT, METHOD_AI_STATUS, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -13,6 +16,7 @@ use std::sync::Arc;
 pub struct Layer1Daemon {
     pub overlay: crate::overlay::OverlayHandle,
     pub sense: crate::sense::SenseHandle,
+    pub ai: AiService,
     #[cfg(windows)]
     pub actions: crate::act::ActionExecutor,
 }
@@ -30,6 +34,7 @@ impl Layer1Daemon {
         Ok(Self {
             overlay,
             sense,
+            ai: AiService::start_from_env(),
             #[cfg(windows)]
             actions: crate::act::ActionExecutor::new(),
         })
@@ -45,7 +50,10 @@ impl Layer1Daemon {
             METHOD_OBSERVE => {
                 match serde_json::from_value::<ObserveRequest>(request.params.clone()) {
                     Ok(params) => match self.sense.observe(&params) {
-                        Ok(result) => {
+                        Ok(mut result) => {
+                            result.gaze_samples = self.ai.drain_gaze_samples();
+                            result.asr_word_events = self.ai.drain_asr_events();
+                            result.ai_status = Some(self.ai.status());
                             RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
                         }
                         Err(err) => RpcResponse::err(id, -32010, err),
@@ -106,6 +114,103 @@ impl Layer1Daemon {
                     Err(err) => RpcResponse::err(id, -32013, err),
                 }
             }
+            METHOD_AI_STATUS => RpcResponse::ok(
+                id,
+                serde_json::to_value(self.ai.status()).unwrap_or(Value::Null),
+            ),
+            METHOD_AI_GET_GAZE_CALIBRATION => RpcResponse::ok(
+                id,
+                serde_json::to_value(CalibrateGazeResult {
+                    calibration: self.ai.gaze_calibration(),
+                })
+                .unwrap_or(Value::Null),
+            ),
+            METHOD_AI_CALIBRATE_GAZE => {
+                match serde_json::from_value::<CalibrateGazeRequest>(request.params.clone()) {
+                    Ok(params) => {
+                        let result = if let Some(calibration) = params.calibration {
+                            if [
+                                calibration.a,
+                                calibration.b,
+                                calibration.tx,
+                                calibration.c,
+                                calibration.d,
+                                calibration.ty,
+                            ]
+                            .into_iter()
+                            .all(f32::is_finite)
+                            {
+                                self.ai
+                                    .set_gaze_calibration(calibration)
+                                    .map(|()| calibration)
+                            } else {
+                                Err("gaze calibration coefficients must be finite".into())
+                            }
+                        } else {
+                            self.ai.fit_gaze_calibration(&params.points)
+                        };
+                        match result {
+                            Ok(calibration) => RpcResponse::ok(
+                                id,
+                                serde_json::to_value(CalibrateGazeResult { calibration })
+                                    .unwrap_or(Value::Null),
+                            ),
+                            Err(err) => RpcResponse::err(id, -32020, err),
+                        }
+                    }
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid layer1.ai.calibrateGaze params: {err}"),
+                    ),
+                }
+            }
+            METHOD_AI_DETECT_ELEMENTS => match self.latest_screen_frame() {
+                Ok(Some(frame)) => match self.ai.detect_elements_bgra(
+                    frame.width,
+                    frame.height,
+                    frame.bgra.as_slice(),
+                ) {
+                    Ok(elements) => RpcResponse::ok(
+                        id,
+                        serde_json::to_value(AiDetectElementsResult { elements })
+                            .unwrap_or(Value::Null),
+                    ),
+                    Err(err) => RpcResponse::err(id, -32021, err),
+                },
+                Ok(None) => RpcResponse::err(id, -32022, "no WGC screen frame is available yet"),
+                Err(err) => RpcResponse::err(id, -32023, err),
+            },
+            METHOD_AI_SEGMENT => {
+                match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
+                    Ok(params) => match self.latest_screen_frame() {
+                        Ok(Some(frame)) => match self.ai.segment_point_bgra(
+                            frame.width,
+                            frame.height,
+                            frame.bgra.as_slice(),
+                            params.x,
+                            params.y,
+                            params.threshold,
+                        ) {
+                            Ok(mask) => RpcResponse::ok(
+                                id,
+                                serde_json::to_value(AiSegmentResult { mask })
+                                    .unwrap_or(Value::Null),
+                            ),
+                            Err(err) => RpcResponse::err(id, -32024, err),
+                        },
+                        Ok(None) => {
+                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
+                        }
+                        Err(err) => RpcResponse::err(id, -32023, err),
+                    },
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid layer1.ai.segment params: {err}"),
+                    ),
+                }
+            }
             METHOD_SHUTDOWN => {
                 let _ = shutdown.send(true);
                 RpcResponse::ok(id, serde_json::json!({"ok": true}))
@@ -114,7 +219,12 @@ impl Layer1Daemon {
         }
     }
 
+    fn latest_screen_frame(&self) -> Result<Option<crate::sense::FramePixels>, String> {
+        self.sense.latest_frame()
+    }
+
     pub fn shutdown(self) {
+        self.ai.shutdown();
         self.sense.shutdown();
         if let Err(err) = self.overlay.shutdown() {
             tracing::warn!(error = %err, "overlay shutdown failed");

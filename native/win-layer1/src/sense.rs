@@ -7,6 +7,9 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         ocr_words: Vec::new(),
         uia: Vec::new(),
         hotkey_events: Vec::new(),
+        gaze_samples: Vec::new(),
+        asr_word_events: Vec::new(),
+        ai_status: None,
     }
 }
 
@@ -189,6 +192,14 @@ mod platform {
                 .drain(..)
                 .collect();
             Ok(result)
+        }
+
+        pub fn latest_frame(&self) -> Result<Option<FramePixels>, String> {
+            self.shared
+                .pixels
+                .lock()
+                .map_err(|_| "capture pixel mutex poisoned".to_string())
+                .map(|pixels| pixels.clone())
         }
 
         fn ocr_latest(&self) -> Result<Vec<OcrWord>, String> {
@@ -471,7 +482,15 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::SenseHandle;
+pub use platform::{FramePixels, SenseHandle};
+
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct FramePixels {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: std::sync::Arc<Vec<u8>>,
+}
 
 #[cfg(not(windows))]
 pub struct SenseHandle;
@@ -484,6 +503,10 @@ impl SenseHandle {
 
     pub fn observe(&self, _request: &ObserveRequest) -> Result<ObserveResult, String> {
         Ok(empty_observe(crate::overlay::now_ms()))
+    }
+
+    pub fn latest_frame(&self) -> Result<Option<FramePixels>, String> {
+        Ok(None)
     }
 
     pub fn shutdown(&self) {}
