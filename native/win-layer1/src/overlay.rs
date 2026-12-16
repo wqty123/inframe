@@ -418,7 +418,7 @@ mod platform {
         GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateWindow, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
         MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -1063,6 +1063,10 @@ mod platform {
         }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, true);
+            // Force the pending WM_PAINT synchronously before acknowledging a streaming delta.
+            // Otherwise the IPC ack could complete while the ink is only queued for a later
+            // message-loop turn, violating the first-delta-visible-within-one-frame contract.
+            let _ = UpdateWindow(hwnd);
         }
     }
 
