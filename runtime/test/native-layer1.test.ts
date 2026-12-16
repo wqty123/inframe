@@ -155,7 +155,7 @@ describe('stable spatial host identity', () => {
     let painted: PaintOp | undefined;
     const rpc: Layer1Rpc = {
       observe: async () => native,
-      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7 }),
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7, scrollYRatio: 0.42 }),
       paint: async (op: PaintOp) => { painted = op; },
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
@@ -182,6 +182,7 @@ describe('stable spatial host identity', () => {
         anchor: { hwnd, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 }, coordinateSpace: 'clientNormalized' },
       });
       assert.equal(painted?.op === 'upsert' && painted.anchor?.hostKey, 'uia-host:PdfFrame:paper.pdf - PDF Reader');
+      assert.equal(painted?.op === 'upsert' && painted.anchor?.scrollYRatio, 0.42);
     } finally {
       await runtime.stop();
     }

@@ -80,7 +80,12 @@ pub struct Layer1Daemon {
 }
 
 #[cfg(windows)]
-fn query_window_info(hwnd_value: isize) -> Result<WindowInfo, String> {
+fn query_uia_scroll_state(hwnd_value: isize) -> Option<crate::scroll::ScrollState> {
+    crate::scroll::scroll_state_async(hwnd_value)
+}
+
+#[cfg(windows)]
+fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<WindowInfo, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
@@ -103,11 +108,18 @@ fn query_window_info(hwnd_value: isize) -> Result<WindowInfo, String> {
         class_name.truncate(class_len);
         let mut process_id = 0_u32;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        let scroll = include_scroll_state
+            .then(|| query_uia_scroll_state(hwnd_value))
+            .flatten();
         Ok(WindowInfo {
             hwnd: hwnd_value,
             title: String::from_utf16_lossy(&title),
             class_name: String::from_utf16_lossy(&class_name),
             process_id,
+            scroll_x_ratio: scroll.and_then(|state| state.x_ratio),
+            scroll_y_ratio: scroll.and_then(|state| state.y_ratio),
+            scroll_x_view_percent: scroll.map(|state| state.x_view_percent),
+            scroll_y_view_percent: scroll.map(|state| state.y_view_percent),
         })
     }
 }
@@ -134,7 +146,7 @@ fn query_foreground_window_info() -> Option<WindowInfo> {
     if foreground.0.is_null() {
         None
     } else {
-        query_window_info(foreground.0 as isize).ok()
+        query_window_info(foreground.0 as isize, false).ok()
     }
 }
 
@@ -144,7 +156,10 @@ fn query_foreground_window_info() -> Option<WindowInfo> {
 }
 
 #[cfg(not(windows))]
-fn query_window_info(_hwnd_value: isize) -> Result<WindowInfo, String> {
+fn query_window_info(
+    _hwnd_value: isize,
+    _include_scroll_state: bool,
+) -> Result<WindowInfo, String> {
     Err("layer1.windowInfo is only available on Windows".into())
 }
 
@@ -256,7 +271,7 @@ impl Layer1Daemon {
             }
             METHOD_WINDOW_INFO => {
                 match serde_json::from_value::<WindowInfoRequest>(request.params.clone()) {
-                    Ok(params) => match query_window_info(params.hwnd) {
+                    Ok(params) => match query_window_info(params.hwnd, true) {
                         Ok(info) => {
                             RpcResponse::ok(id, serde_json::to_value(info).unwrap_or(Value::Null))
                         }

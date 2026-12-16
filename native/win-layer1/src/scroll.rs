@@ -1,0 +1,166 @@
+//! Host scroll-position probing shared by the overlay and IPC control plane.
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollState {
+    pub x_ratio: Option<f32>,
+    pub y_ratio: Option<f32>,
+    pub x_view_percent: f32,
+    pub y_view_percent: f32,
+}
+
+#[cfg(windows)]
+fn query_win32_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetScrollInfo, SB_HORZ, SB_VERT, SCROLLINFO, SIF_ALL,
+    };
+
+    let hwnd = HWND(hwnd_value as *mut core::ffi::c_void);
+    let query_axis = |bar: windows::Win32::UI::WindowsAndMessaging::SCROLLBAR_CONSTANTS| {
+        let mut info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_ALL,
+            ..Default::default()
+        };
+        unsafe { GetScrollInfo(hwnd, bar, &mut info) }.ok()?;
+        let content_range = info.nMax - info.nMin + 1;
+        if content_range <= 1 || info.nPage <= 0 || info.nPage as i32 >= content_range {
+            return None;
+        }
+        let scrollable = (content_range - info.nPage as i32).max(1);
+        let ratio = ((info.nPos - info.nMin) as f32 / scrollable as f32).clamp(0.0, 1.0);
+        let view_percent = (info.nPage as f32 / content_range as f32 * 100.0).clamp(0.0, 100.0);
+        Some((ratio, view_percent))
+    };
+    let x = query_axis(SB_HORZ);
+    let y = query_axis(SB_VERT);
+    if x.is_none() && y.is_none() {
+        return None;
+    }
+    Some(ScrollState {
+        x_ratio: x.map(|state| state.0),
+        y_ratio: y.map(|state| state.0),
+        x_view_percent: x.map(|state| state.1).unwrap_or(100.0),
+        y_view_percent: y.map(|state| state.1).unwrap_or(100.0),
+    })
+}
+
+#[cfg(windows)]
+fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::{Handle as UiaHandle, TreeScope, UIProperty};
+    use uiautomation::UIAutomation;
+
+    let automation = UIAutomation::new().ok()?;
+    let element = automation
+        .element_from_handle(UiaHandle::from(hwnd_value))
+        .ok()?;
+    // Browser/PDF top-level HWNDs often do not expose ScrollPattern themselves; the
+    // scrollable document is a descendant pane. There may also be several scrollable panes
+    // (for example browser sidebars plus the main document), so select the largest genuinely
+    // scrollable provider rather than merely the first element advertising pattern support.
+    let mut candidates = Vec::new();
+    if element.get_pattern::<UIScrollPattern>().is_ok() {
+        candidates.push(element.clone());
+    }
+    let condition = automation
+        .create_property_condition(UIProperty::IsScrollPatternAvailable, true.into(), None)
+        .ok()?;
+    if let Ok(mut descendants) = element.find_all(TreeScope::Subtree, &condition) {
+        candidates.append(&mut descendants);
+    }
+    let mut best: Option<(i64, ScrollState)> = None;
+    for candidate in candidates {
+        let Ok(pattern) = candidate.get_pattern::<UIScrollPattern>() else {
+            continue;
+        };
+        let vertically_scrollable = pattern.is_vertically_scrollable().unwrap_or(false);
+        let horizontally_scrollable = pattern.is_horizontally_scrollable().unwrap_or(false);
+        if !vertically_scrollable && !horizontally_scrollable {
+            continue;
+        }
+        let ratio = |percent: f64| {
+            (percent.is_finite() && percent >= 0.0).then_some((percent / 100.0) as f32)
+        };
+        let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
+        let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
+        if x_ratio.is_none() && y_ratio.is_none() {
+            continue;
+        }
+        let state = ScrollState {
+            x_ratio,
+            y_ratio,
+            x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
+            y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
+        };
+        let area = candidate
+            .get_bounding_rectangle()
+            .map(|rect| i64::from(rect.get_width().max(0)) * i64::from(rect.get_height().max(0)))
+            .unwrap_or(0);
+        if best
+            .as_ref()
+            .map(|(best_area, _)| area > *best_area)
+            .unwrap_or(true)
+        {
+            best = Some((area, state));
+        }
+    }
+    let (_, state) = best?;
+    Some(state)
+}
+
+/// Fast Win32 scrollbar probe first, then the richer UIA provider search as fallback.
+/// Callers must treat this as potentially blocking and isolate it from realtime threads.
+#[cfg(windows)]
+pub fn query_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
+    query_win32_scroll_state(hwnd_value).or_else(|| query_uia_scroll_state(hwnd_value))
+}
+
+#[cfg(not(windows))]
+pub fn query_scroll_state(_hwnd_value: isize) -> Option<()> {
+    None
+}
+
+#[cfg(windows)]
+/// Non-blocking last-known scroll state. A missing/stale entry refreshes on a worker so
+/// neither IPC nor overlay rendering ever waits on a cross-process UIA tree scan.
+pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct ScrollCache {
+        entries: HashMap<isize, (Instant, Option<ScrollState>)>,
+        pending: HashSet<isize>,
+    }
+
+    static CACHE: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(ScrollCache::default()));
+    let mut should_refresh = false;
+    let cached = if let Ok(mut cache) = cache.lock() {
+        let cached = cache.entries.get(&hwnd_value).copied();
+        let stale = cached
+            .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(100))
+            .unwrap_or(true);
+        if stale && cache.pending.insert(hwnd_value) {
+            should_refresh = true;
+        }
+        cached.and_then(|(_, state)| state)
+    } else {
+        None
+    };
+    if should_refresh {
+        std::thread::spawn(move || {
+            let state = query_scroll_state(hwnd_value);
+            if let Some(cache) = CACHE.get() {
+                if let Ok(mut cache) = cache.lock() {
+                    cache.entries.insert(hwnd_value, (Instant::now(), state));
+                    cache.pending.remove(&hwnd_value);
+                }
+            }
+        });
+    }
+    cached
+}

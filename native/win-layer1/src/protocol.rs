@@ -328,6 +328,14 @@ pub struct WindowInfo {
     pub title: String,
     pub class_name: String,
     pub process_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_x_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_x_view_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y_view_percent: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

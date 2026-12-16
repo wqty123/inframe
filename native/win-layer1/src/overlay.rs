@@ -415,7 +415,7 @@ mod platform {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -442,10 +442,6 @@ mod platform {
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
         WM_PAINT, WNDCLASSW,
     };
-
-    use uiautomation::patterns::UIScrollPattern;
-    use uiautomation::types::Handle as UiaHandle;
-    use uiautomation::UIAutomation;
 
     const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
     const WM_INFRAME_REGION: u32 = WM_APP + 42;
@@ -841,69 +837,45 @@ mod platform {
         y_view_percent: f32,
     }
 
-    fn query_uia_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
-        let automation = UIAutomation::new().ok()?;
-        let element = automation
-            .element_from_handle(UiaHandle::from(hwnd_value))
-            .ok()?;
-        let pattern = element.get_pattern::<UIScrollPattern>().ok()?;
-        let ratio = |percent: f64| {
-            if percent.is_finite() && percent >= 0.0 {
-                Some((percent / 100.0) as f32)
-            } else {
-                None
-            }
-        };
-        let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
-        let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
-        if x_ratio.is_none() && y_ratio.is_none() {
-            return None;
-        }
-        Some(LiveScrollState {
-            x_ratio,
-            y_ratio,
-            x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
-            y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
+    fn live_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
+        crate::scroll::scroll_state_async(hwnd_value).map(|state| LiveScrollState {
+            x_ratio: state.x_ratio,
+            y_ratio: state.y_ratio,
+            x_view_percent: state.x_view_percent,
+            y_view_percent: state.y_view_percent,
         })
     }
 
-    fn live_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
-        #[derive(Default)]
-        struct ScrollCache {
-            entries: std::collections::HashMap<isize, (Instant, Option<LiveScrollState>)>,
-            pending: std::collections::HashSet<isize>,
+    fn scroll_baseline_ratios(
+        patch: &OverlayPatch,
+        scroll: LiveScrollState,
+    ) -> (Option<f32>, Option<f32>) {
+        let anchor = patch
+            .anchor
+            .expect("scroll baseline requires an anchored patch");
+        if anchor.scroll_x_ratio.is_some() && anchor.scroll_y_ratio.is_some() {
+            return (anchor.scroll_x_ratio, anchor.scroll_y_ratio);
         }
-
-        static CACHE: std::sync::OnceLock<Mutex<ScrollCache>> = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(ScrollCache::default()));
-        let mut should_refresh = false;
-        let cached = if let Ok(mut cache) = cache.lock() {
-            let cached = cache.entries.get(&hwnd_value).copied();
-            let stale = cached
-                .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(100))
-                .unwrap_or(true);
-            if stale && cache.pending.insert(hwnd_value) {
-                should_refresh = true;
+        static BASELINES: std::sync::OnceLock<
+            Mutex<std::collections::HashMap<String, (Option<f32>, Option<f32>)>>,
+        > = std::sync::OnceLock::new();
+        let cache = BASELINES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut cache) = cache.lock() {
+            if cache.len() > 512 {
+                cache.clear();
             }
-            cached.and_then(|(_, state)| state)
+            let key = format!("{}:{}", patch.id, anchor.hwnd);
+            let entry = cache.entry(key).or_insert((scroll.x_ratio, scroll.y_ratio));
+            (
+                anchor.scroll_x_ratio.or(entry.0),
+                anchor.scroll_y_ratio.or(entry.1),
+            )
         } else {
-            None
-        };
-        if should_refresh {
-            // UIA scroll-pattern lookup crosses into the host process and may block on an
-            // unresponsive app. Never run it on the overlay render thread; use the last
-            // known value until the worker publishes a fresh one.
-            thread::spawn(move || {
-                let state = query_uia_scroll_state(hwnd_value);
-                if let Some(cache) = CACHE.get() {
-                    if let Ok(mut cache) = cache.lock() {
-                        cache.entries.insert(hwnd_value, (Instant::now(), state));
-                        cache.pending.remove(&hwnd_value);
-                    }
-                }
-            });
+            (
+                anchor.scroll_x_ratio.or(scroll.x_ratio),
+                anchor.scroll_y_ratio.or(scroll.y_ratio),
+            )
         }
-        cached
     }
 
     fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
@@ -934,10 +906,13 @@ mod platform {
         };
         let mut x = x;
         let mut y = y;
-        if anchor.scroll_x_ratio.is_some() || anchor.scroll_y_ratio.is_some() {
+        // Even when the caller did not know the host's initial scroll position, treat the
+        // first asynchronously observed position as the baseline. This keeps first paint fast
+        // while still making document ink track subsequent scrolling without model refreshes.
+        {
             if let Some(scroll) = live_scroll_state(anchor.hwnd) {
-                if let (Some(anchor_ratio), Some(current_ratio)) =
-                    (anchor.scroll_x_ratio, scroll.x_ratio)
+                let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
+                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio)
                 {
                     x -= scroll_delta_px(
                         anchor_ratio,
@@ -946,8 +921,7 @@ mod platform {
                         client.width.max(0) as u32,
                     );
                 }
-                if let (Some(anchor_ratio), Some(current_ratio)) =
-                    (anchor.scroll_y_ratio, scroll.y_ratio)
+                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio)
                 {
                     y -= scroll_delta_px(
                         anchor_ratio,
