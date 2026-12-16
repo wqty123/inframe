@@ -1406,10 +1406,30 @@ export class Layer1RuntimeConnector {
       maxUiaNodes: 8,
       roi,
       visualSamples: [{ rect: roi, marginPx: 32 }],
-    }), warmTimeout]).then((native) => {
+    }), warmTimeout]).then(async (native) => {
       this.rememberStableHostKeys(native);
-      const candidates = layer1SceneCandidates(native, 128);
+      let candidates = layer1SceneCandidates(native, 128);
       this.ingestTextSelection(native, candidates);
+      // ROI short-circuit ladder: UIA/OCR text first; when the text layer finds almost
+      // nothing (images, diagrams, custom-rendered canvases), fall back to local DirectML
+      // OmniParser element detection inside the same ROI before any full-screen scan.
+      if (candidates.length < 3) {
+        try {
+          const elements = await this.client.detectElements(roi);
+          if (elements.length > 0) {
+            const detected = elements.slice(0, 32).map((element, index) => ({
+              id: `omniparser:${Math.round(element.x)}:${Math.round(element.y)}:${index}`,
+              kind: 'detected_element.icon',
+              label: element.label,
+              box: { x: element.x, y: element.y, width: element.width, height: element.height },
+              confidence: element.score,
+            }));
+            candidates = [...candidates, ...detected];
+          }
+        } catch {
+          // OmniParser is an optional local fallback tier.
+        }
+      }
       // Warmed ROI candidates are still real local observations. Merge them into the
       // stateful spatial graph so a subsequent trigger can use object ids/topology without
       // paying another UIA/OCR round trip; full scans remain optional global orchestration.
