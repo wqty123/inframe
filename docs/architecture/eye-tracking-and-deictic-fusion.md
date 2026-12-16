@@ -52,3 +52,6 @@
 | 5. 1€ 滤波 → I-DT → DeicticTimeline → Resolver | `WebcamGazePipeline.processFrame()`；`flush()` 收尾；`bindUtterance()` 做 ~200ms Eye-Voice Span 绑定；`resolveTarget()` 融合指针/空间语言；`ingestIntoBus()` 写入 `AttentionBus` |
 
 MediaPipe FaceLandmarker 的 ONNX/DirectML 推理由本地 worker 负责并输出 478 个 landmark；本包只消费 landmark 做确定性纯计算，因此全链路可在无摄像头环境下单测。
+
+Tier B（Tobii 硬件眼动仪）：`tobii-adapter.ts` 的 `TobiiStreamsBridgePort` 封装 Tobii Streams SDK 原生桥，`TobiiHardwareAdapter` 校验 120–250Hz 采样率（越界拒绝）、把 validity 映射为置信度（valid=1、low_confidence=0.5、其余丢弃并计数）、维护注视驻留时间与 1s 滑动测量帧率、断连时自动摘除订阅并可重启；输出与 Webcam 管线同形的 `GazeAttentionEvidence`（默认 `sigmaPx=20`）与 `AttentionEvent { t: 'gaze' }`。
+
