@@ -6,6 +6,7 @@ export * from './spatial.js';
 export * from './layerfs.js';
 export * from './fastpath.js';
 export * from './prewarm-bridge.js';
+export * from './gaze-pipeline.js';
 export * from './local-cache.js';
 export * from './local-engine.js';
 export * from './local-benchmark.js';

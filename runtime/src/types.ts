@@ -80,10 +80,21 @@ export interface ObserveRequest {
   readonly includeRecentMs?: number;
 }
 
+/** Local, zero-API context warmed while gaze dwelled on a 512x512 ROI. */
+export interface PrewarmedObserveContext {
+  readonly roi: Rect;
+  readonly warmedAt: TimestampMs;
+  readonly uia: readonly string[];
+  readonly ocr: readonly string[];
+  readonly background: readonly [number, number, number];
+}
+
 export interface ObserveResult {
   readonly ts: TimestampMs;
   readonly focus: FocusFrame;
   readonly intent?: string;
+  /** Present when a local prewarm provider resolved the intent's deictic ROI. */
+  readonly prewarmed?: PrewarmedObserveContext;
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
 }

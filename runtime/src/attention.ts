@@ -359,6 +359,19 @@ export interface ExternalGazeStreamAdapterOptions {
   readonly minConfidence?: number;
   readonly defaultSigmaPx?: number;
   readonly dwellRadiusPx?: number;
+  /**
+   * Optional tap receiving the filtered pixel-space gaze sample for every
+   * accepted (above-confidence) sample, e.g. to drive local ROI prewarming.
+   */
+  readonly onGaze?: (sample: {
+    readonly ts: number;
+    readonly x: number;
+    readonly y: number;
+    readonly confidence: number;
+    readonly sigmaPx: number;
+  }) => void;
+  /** Optional tap for confidence-loss/blink frames so dwell tracking can reset. */
+  readonly onBlink?: (ts: number) => void;
 }
 
 /**
@@ -409,6 +422,7 @@ export class ExternalGazeStreamAdapter {
       if (flushed) this.options.engine.recordFixation(flushed);
       this.dwellAnchor = null;
       this.dwellStartTs = null;
+      this.options.onBlink?.(sample.tsMs);
       return false;
     }
 
@@ -439,6 +453,13 @@ export class ExternalGazeStreamAdapter {
       sigmaPx: sample.sourceSigmaPx ?? this.defaultSigmaPx,
       dwellMs,
       ts: sample.tsMs,
+    });
+    this.options.onGaze?.({
+      ts: sample.tsMs,
+      x: filtered.x,
+      y: filtered.y,
+      confidence: sample.confidence,
+      sigmaPx: sample.sourceSigmaPx ?? this.defaultSigmaPx,
     });
     return true;
   }

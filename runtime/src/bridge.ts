@@ -10,10 +10,20 @@ import type {
   ObserveResult,
   PaintOp,
   PermissionMode,
+  PrewarmedObserveContext,
   RecallEntry,
   RecallQuery,
   ReversibleAction,
 } from './types.js';
+
+/** Resolves a spoken phrase to context warmed by a preceding gaze dwell (zero API). */
+export interface ObservePrewarmProvider {
+  resolveWord(word: {
+    readonly word: string;
+    readonly startMs: number;
+    readonly endMs: number;
+  }): PrewarmedObserveContext | null;
+}
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
 
@@ -56,6 +66,13 @@ export interface InframeRuntimeOptions {
   readonly ledger?: RecallLedger;
   /** If true, `stop()` closes the provided ledger; defaults to false for externally owned ledgers. */
   readonly ownsLedger?: boolean;
+  /** Optional shared attention engine (e.g. also fed by a gaze prewarm pipeline). */
+  readonly attention?: AttentionEngine;
+  /**
+   * Optional local prewarm provider (e.g. `GazePrewarmPipeline`) resolving
+   * `t_word - 200ms` gaze-dwell context into `observe().prewarmed`.
+   */
+  readonly prewarm?: ObservePrewarmProvider;
 }
 
 /**
@@ -63,22 +80,25 @@ export interface InframeRuntimeOptions {
  * `act`, `recall`) to any Agent via MCP / ACP.
  */
 export class InframeRuntime {
-  readonly attention = new AttentionEngine();
+  readonly attention: AttentionEngine;
   readonly overlay = new OverlaySurfaceManager();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
   readonly actionResolver: ActionResolver | undefined;
+  readonly prewarm: ObservePrewarmProvider | undefined;
 
   private readonly ownsLedger: boolean;
   private state: RuntimeState = 'STOPPED';
   private sessionToken: string | null = null;
 
   constructor(options: InframeRuntimeOptions = {}) {
+    this.attention = options.attention ?? new AttentionEngine();
     this.executor = new ReversibleExecutor({
       permissionMode: options.permissionMode ?? 'confirm_writes',
       onConfirmWrite: options.onConfirmWrite,
     });
     this.actionResolver = options.actionResolver;
+    this.prewarm = options.prewarm;
     this.ledger = options.ledger ?? new InMemoryRecallLedger();
     this.ownsLedger = options.ownsLedger ?? options.ledger === undefined;
   }
@@ -133,10 +153,15 @@ export class InframeRuntime {
   /** Primitive 1: `inframe.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
+    const spokenTs = req.spokenTs ?? nowTs;
     if (req.intent) {
-      this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
+      this.attention.bindUtterance(req.intent, spokenTs);
     }
     const focus = this.attention.resolveFocus(nowTs, req.candidates ?? []);
+    const prewarmed =
+      req.intent && this.prewarm
+        ? this.prewarm.resolveWord({ word: req.intent, startMs: spokenTs - 200, endMs: spokenTs })
+        : null;
     if (req.intent) {
       this.ledger.append({
         ts: nowTs,
@@ -149,6 +174,7 @@ export class InframeRuntime {
       ts: nowTs,
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
+      ...(prewarmed ? { prewarmed } : {}),
       activeOverlays: this.overlay.listActive(nowTs),
       recentSignalsCount: this.attention.recentSignalsCount,
     };
