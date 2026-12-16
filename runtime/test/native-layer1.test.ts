@@ -136,9 +136,12 @@ describe('Windows Layer 1 IPC runtime client', () => {
     await connector.act({
       id: 'move-pointer', kind: 'pointer.move', summary: 'move pointer', payload: { x: 100, y: 100 },
     }, true);
-    assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1']);
+    // Voice events paint transient L0 glints before any model work; assert the executor
+    // lifecycle independently of how many local glint frames were emitted.
+    assert.deepEqual(calls.filter((call) => !call.startsWith('paint:')), ['prepare:move-pointer', 'preview:token-1', 'commit:token-1']);
+    assert.equal(calls.some((call) => call === 'paint:upsert'), true);
     await runtime.stop();
-    assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
+    assert.deepEqual(calls.filter((call) => !call.startsWith('paint:')), ['prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
   });
 
 

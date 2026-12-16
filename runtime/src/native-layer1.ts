@@ -1228,6 +1228,17 @@ export class Layer1RuntimeConnector {
           this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
           this.maybeSegmentDeicticReference(event);
         }
+      } else if (event.isFinal) {
+        // L0 listening feedback for ordinary voice commands: a brief focus glint confirms
+        // the trigger locally within one frame, long before any model round trip.
+        const focus = this.runtime.attention.resolveFocus(event.endMs);
+        const point = focus.resolvedCandidate
+          ? {
+            x: focus.resolvedCandidate.box.x + focus.resolvedCandidate.box.width / 2,
+            y: focus.resolvedCandidate.box.y + focus.resolvedCandidate.box.height / 2,
+          }
+          : focus.gaze ?? focus.pointer;
+        if (point) this.paintL0Glint('l0:voice-trigger', point, 420, event.endMs);
       }
     }
     if (includeScene) {
