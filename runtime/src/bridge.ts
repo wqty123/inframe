@@ -220,8 +220,11 @@ export class InframeRuntime {
     const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
     const anchor = (op.op === 'upsert' || op.op === 'begin') ? op.anchor : undefined;
     if (anchor && targetId) {
-      const hostKey = anchor.hostKey
-        ?? (anchor.documentHash ? `hash:${anchor.documentHash}` : `hwnd:${anchor.hwnd}`);
+      // A caller/native-supplied content or URL fingerprint is more immutable than a
+      // title-derived host key and therefore takes precedence for Spatial LayerFS identity.
+      const hostKey = anchor.documentHash
+        ? `hash:${anchor.documentHash}`
+        : anchor.hostKey ?? `hwnd:${anchor.hwnd}`;
       const host = {
         hostKey,
         ...(anchor.documentHash ? { fingerprint: anchor.documentHash } : {}),

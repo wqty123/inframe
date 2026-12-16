@@ -156,7 +156,7 @@ describe('stable spatial host identity', () => {
     let painted: PaintOp | undefined;
     const rpc: Layer1Rpc = {
       observe: async () => native,
-      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7, clientWidth: 1000, clientHeight: 500, scrollYRatio: 0.42 }),
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7, clientWidth: 1000, clientHeight: 500, documentHash: 'sha256:paper', scrollYRatio: 0.42 }),
       paint: async (op: PaintOp) => { painted = op; },
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
@@ -182,7 +182,8 @@ describe('stable spatial host identity', () => {
         op: 'upsert', id: 'note', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'callout', content: 'note',
         anchor: { hwnd, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 }, coordinateSpace: 'clientNormalized' },
       });
-      assert.equal(painted?.op === 'upsert' && painted.anchor?.hostKey, 'uia-host:PdfFrame:paper.pdf - PDF Reader');
+      assert.equal(painted?.op === 'upsert' && painted.anchor?.documentHash, 'sha256:paper');
+      assert.equal(painted?.op === 'upsert' && painted.anchor?.hostKey, undefined);
       assert.equal(painted?.op === 'upsert' && painted.anchor?.scrollYRatio, 0.42);
 
       const current = runtime.overlay.get('note');
@@ -205,13 +206,13 @@ describe('stable spatial host identity', () => {
   });
 
   it('auto-mounts a committed semantic host and rebinds reopened window handles', async () => {
-    const hostKey = 'uia-host:PdfFrame:reopen.pdf - PDF Reader';
+    const hostKey = 'hash:sha256:reopen';
     const oldHwnd = 111;
     const newHwnd = 222;
     const native: NativeObserveResult = {
       tsMs: 1,
       gazeSamples: [], asrWordEvents: [], ocrWords: [], hotkeyEvents: [], uia: [],
-      foregroundWindow: { hwnd: newHwnd, title: 'reopen.pdf - PDF Reader', className: 'PdfFrame', processId: 7 },
+      foregroundWindow: { hwnd: newHwnd, title: 'reopen.pdf - PDF Reader', className: 'PdfFrame', processId: 7, documentHash: 'sha256:reopen' },
     };
     const rpc: Layer1Rpc = {
       observe: async () => native,

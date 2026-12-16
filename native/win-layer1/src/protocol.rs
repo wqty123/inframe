@@ -361,6 +361,10 @@ pub struct WindowInfo {
     pub client_width: i32,
     pub client_height: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_x_ratio: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_y_ratio: Option<f32>,

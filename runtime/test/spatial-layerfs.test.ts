@@ -179,3 +179,25 @@ test('SQLite LayerFS enforces optimistic state versions and paginates deduped hi
   assert.deepEqual(reopened.getHistoryBlob(refA.blobHash), payload);
   reopened.close();
 });
+
+
+test('document fingerprints take precedence over title-derived host keys', async () => {
+  const { InframeRuntime } = await import('../src/bridge.js');
+  const runtime = new InframeRuntime();
+  await runtime.start();
+  try {
+    runtime.paint({
+      ...patch,
+      anchor: {
+        hwnd: 42,
+        rect: { x: 10, y: 20, width: 100, height: 40 },
+        hostKey: 'uia-host:PdfFrame:paper.pdf',
+        documentHash: 'sha256:paper',
+      },
+    }, 1000);
+    assert.equal(runtime.spatialLayerFS.status('hash:sha256:paper')?.entries.length, 1);
+    assert.equal(runtime.spatialLayerFS.status('uia-host:PdfFrame:paper.pdf'), undefined);
+  } finally {
+    await runtime.stop();
+  }
+});

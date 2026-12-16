@@ -176,6 +176,8 @@ export interface NativeWindowInfo {
   readonly processId: number;
   readonly clientWidth?: number;
   readonly clientHeight?: number;
+  readonly documentUri?: string;
+  readonly documentHash?: string;
   readonly scrollXRatio?: number;
   readonly scrollYRatio?: number;
   readonly scrollXViewPercent?: number;
@@ -784,8 +786,9 @@ export class Layer1RuntimeConnector {
       }
     }
 
+    const documentHash = op.anchor.documentHash ?? info?.documentHash;
     let hostKey = op.anchor.hostKey;
-    if (!hostKey && !op.anchor.documentHash) {
+    if (!hostKey && !documentHash) {
       hostKey = this.stableHostKeysByHwnd.get(op.anchor.hwnd);
       if (!hostKey && info) {
         hostKey = inferStableHostKey({
@@ -806,6 +809,7 @@ export class Layer1RuntimeConnector {
     const anchorChanged = (hostKey && hostKey !== op.anchor.hostKey)
       || scrollXRatio !== op.anchor.scrollXRatio
       || scrollYRatio !== op.anchor.scrollYRatio
+      || documentHash !== op.anchor.documentHash
       || anchorRect !== op.anchor.rect;
     if (!anchorChanged) return op;
     return {
@@ -814,6 +818,7 @@ export class Layer1RuntimeConnector {
         ...op.anchor,
         rect: anchorRect,
         ...(hostKey ? { hostKey } : {}),
+        ...(documentHash ? { documentHash } : {}),
         ...(scrollXRatio !== undefined ? { scrollXRatio } : {}),
         ...(scrollYRatio !== undefined ? { scrollYRatio } : {}),
       },
@@ -1149,12 +1154,14 @@ export class Layer1RuntimeConnector {
   private maybeAutoMountSpatialHost(native: NativeObserveResult): void {
     const info = native.foregroundWindow;
     if (!info) return;
-    const hostKey = inferStableHostKey({
-      name: info.title,
-      automationId: '',
-      className: info.className,
-      controlType: 'Window',
-    });
+    const hostKey = info.documentHash
+      ? `hash:${info.documentHash}`
+      : inferStableHostKey({
+        name: info.title,
+        automationId: '',
+        className: info.className,
+        controlType: 'Window',
+      });
     if (!hostKey) return;
     this.stableHostKeysByHwnd.delete(info.hwnd);
     this.stableHostKeysByHwnd.set(info.hwnd, hostKey);

@@ -177,6 +177,9 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
         let scroll = include_scroll_state
             .then(|| query_uia_scroll_state(hwnd_value))
             .flatten();
+        let document = include_scroll_state
+            .then(|| crate::document::document_identity_async(hwnd_value))
+            .flatten();
         Ok(WindowInfo {
             hwnd: hwnd_value,
             title: String::from_utf16_lossy(&title),
@@ -184,6 +187,8 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
             process_id,
             client_width: client_size.0,
             client_height: client_size.1,
+            document_uri: document.as_ref().and_then(|identity| identity.uri.clone()),
+            document_hash: document.as_ref().and_then(|identity| identity.hash.clone()),
             scroll_x_ratio: scroll.and_then(|state| state.x_ratio),
             scroll_y_ratio: scroll.and_then(|state| state.y_ratio),
             scroll_x_view_percent: scroll.map(|state| state.x_view_percent),
@@ -214,7 +219,7 @@ fn query_foreground_window_info() -> Option<WindowInfo> {
     if foreground.0.is_null() {
         None
     } else {
-        query_window_info(foreground.0 as isize, false).ok()
+        query_window_info(foreground.0 as isize, true).ok()
     }
 }
 
