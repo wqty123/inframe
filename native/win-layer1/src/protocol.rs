@@ -120,6 +120,14 @@ pub struct OverlayStyle {
     pub accent_rgb: Option<[u8; 3]>,
 }
 
+/// Thin callout leader endpoint. Anchored patches interpret this in the same host-client
+/// coordinate space as the anchor; unanchored patches use absolute physical screen pixels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct LeaderPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
 /// Binds an overlay patch to a host window surface. `rect` is interpreted in the
 /// host client coordinate space; normalized coordinates are scaled by the live
 /// client size every time the host moves or resizes.
@@ -154,6 +162,8 @@ pub enum PaintOperation {
         anchor: Option<PaintAnchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style: Option<OverlayStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_to: Option<LeaderPoint>,
     },
     Begin {
         stream_id: String,
@@ -168,6 +178,8 @@ pub enum PaintOperation {
         anchor: Option<PaintAnchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style: Option<OverlayStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_to: Option<LeaderPoint>,
     },
     Delta {
         stream_id: String,
@@ -185,6 +197,8 @@ pub enum PaintOperation {
         anchor: Option<PaintAnchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style: Option<OverlayStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_to: Option<LeaderPoint>,
     },
     Ready {
         stream_id: String,
@@ -204,6 +218,8 @@ pub enum PaintOperation {
         anchor: Option<PaintAnchor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style: Option<OverlayStyle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_to: Option<LeaderPoint>,
     },
     Cancelled {
         stream_id: String,
@@ -251,6 +267,8 @@ pub struct OverlayPatch {
     pub anchor: Option<PaintAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<OverlayStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_to: Option<LeaderPoint>,
     #[serde(skip)]
     pub image_pixels: Option<ImagePayload>,
     /// True only while a streaming paint operation is mutable; physical input removes these
@@ -572,6 +590,7 @@ mod tests {
             created_at: None,
             anchor: None,
             style: None,
+            leader_to: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -591,11 +610,13 @@ mod tests {
             created_at: Some(3),
             anchor: None,
             style: None,
+            leader_to: Some(LeaderPoint { x: 5.0, y: 6.0 }),
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);
         assert_eq!(camel_json["ttlMs"], 2);
         assert_eq!(camel_json["createdAt"], 3);
+        assert_eq!(camel_json["leaderTo"]["x"], 5.0);
         let roundtrip: PaintOperation = serde_json::from_value(json).unwrap();
         assert_eq!(roundtrip, op);
         let mut runtime_only = serde_json::to_value(&camel).unwrap();

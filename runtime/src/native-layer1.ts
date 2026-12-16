@@ -663,6 +663,8 @@ export class Layer1RuntimeConnector {
   private cognitiveHintExpanded = false;
   private lastTraceFrameSeq: number | null = null;
   private pendingAppResponseAt: number | null = null;
+  private lastCaptureWidth = 0;
+  private lastCaptureHeight = 0;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
   private lastForegroundHostKey: string | null = null;
 
@@ -827,6 +829,8 @@ export class Layer1RuntimeConnector {
         this.runtime.traces.recordAppResponse(performance.now() - this.pendingAppResponseAt);
         this.pendingAppResponseAt = null;
       }
+      this.lastCaptureWidth = native.capture.width;
+      this.lastCaptureHeight = native.capture.height;
       this.runtime.traces.beginCapture(
         native.capture.frameSeq,
         native.capture.timestampQpcUs / 1_000,
@@ -1014,15 +1018,29 @@ export class Layer1RuntimeConnector {
           if (this.cognitiveHintGazeSinceTs === 0) this.cognitiveHintGazeSinceTs = now;
           if (now - this.cognitiveHintGazeSinceTs >= 300) {
             this.cognitiveHintExpanded = true;
-            const op: PaintOp = {
+            const width = Math.max(168, rect.width + 16);
+            const height = 44;
+            const gap = 8;
+            const screenWidth = this.lastCaptureWidth || 0;
+            const screenHeight = this.lastCaptureHeight || 0;
+            const belowY = rect.y + rect.height + gap;
+            const aboveY = rect.y - height - gap;
+            const y = screenHeight === 0 || belowY + height <= screenHeight ? belowY : Math.max(0, aboveY);
+            const x = screenWidth > 0
+              ? Math.max(0, Math.min(screenWidth - width, rect.x + rect.width / 2 - width / 2))
+              : Math.round(rect.x + rect.width / 2 - width / 2);
+            const targetX = rect.x + rect.width / 2;
+            const targetY = rect.y + rect.height / 2;
+            const op: PaintOp = this.adaptPaintOp({
               op: 'upsert',
               id: 'l0:cognitive-hint-expanded',
-              rect: { x: rect.x - 8, y: rect.y - 8, width: rect.width + 16, height: rect.height + 44 },
+              rect: { x: Math.round(x), y: Math.round(y), width, height },
               kind: 'callout',
               content: '这里可能需要一点提示',
               ttlMs: 1_000,
               zIndex: 9_999,
-            };
+              leaderTo: { x: targetX, y: targetY },
+            });
             try {
               this.runtime.paint(op, now);
               void this.client.paint(op).catch(() => {});

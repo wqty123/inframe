@@ -48,7 +48,7 @@ class Pipe:
 X,Y=320,300
 CALLOUT={'x':X,'y':Y,'width':170,'height':82}
 GLINT={'x':X,'y':Y+130,'width':170,'height':82}
-BBOX=(X-40,Y-40,X+220,Y+130+130)
+BBOX=(X-110,Y-40,X+220,Y+130+330)
 
 def px(img,x,y): return img.getpixel((x-BBOX[0],y-BBOX[1]))[:3]
 def delta(a,b): return max(abs(a[i]-b[i]) for i in range(3))
@@ -68,10 +68,26 @@ try:
         'rect':GLINT,'ttlMs':5000,
         'style':{'accentRgb':[255,235,80]}
     })
+    leader_rect={'x':X,'y':Y+260,'width':170,'height':44}
+    leader_target=(X-70,Y+230)
+    pipe.rpc('layer1.paint',{
+        'op':'upsert','id':'visual-blend-leader','kind':'callout','content':'leader test',
+        'rect':leader_rect,'ttlMs':5000,'leaderTo':{'x':leader_target[0],'y':leader_target[1]},
+        'style':{'backgroundRgb':[242,238,226],'textRgb':[30,30,28],'accentRgb':[220,20,20]}
+    })
     time.sleep(0.2)
     after=ImageGrab.grab(BBOX)
+    def count_near(rgb,box):
+        found=0
+        for yy in range(box[1],box[3]):
+            for xx in range(box[0],box[2]):
+                if delta(px(after,xx,yy),rgb) <= 35:
+                    found+=1
+        return found
+    leader_hits=count_near((220,20,20),(X-80,Y+220,X+180,Y+590))
     checks={
         'outside_patch_unchanged': delta(px(before,X-25,Y-25),px(after,X-25,Y-25)) <= 3,
+        'thin_leader_line_visible_outside_callout': leader_hits >= 3,
         'callout_center_visible_surface': delta(px(before,X+85,Y+41),px(after,X+85,Y+41)) >= 8,
         'callout_rounded_corner_transparent': delta(px(before,X+2,Y+2),px(after,X+2,Y+2)) <= 3,
         'glint_border_visible': delta(px(before,X+5,GLINT['y']),px(after,X+5,GLINT['y'])) >= 8,
@@ -87,4 +103,4 @@ try:
 finally:
     try: pipe.rpc('layer1.paint',{'op':'clear_all'})
     finally: pipe.close()
-print(json.dumps({'pass':all(checks.values()),'checks':checks,'samples':samples},indent=2))
+print(json.dumps({'pass':all(checks.values()),'checks':checks,'samples':samples,'leaderHits':leader_hits},indent=2))

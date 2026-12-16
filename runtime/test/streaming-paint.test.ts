@@ -7,14 +7,16 @@ test('streaming paint renders first delta incrementally and commits only at read
   runtime.start();
   runtime.paint({
     op: 'begin', streamId: 'stream:diagram', rect: { x: 10, y: 10, width: 200, height: 80 },
-    kind: 'text', content: 'step 1',
+    kind: 'text', content: 'step 1', leaderTo: { x: 15, y: 5 },
   }, 100);
   runtime.paint({ op: 'delta', streamId: 'stream:diagram', contentDelta: ' → step 2' }, 120);
   const visible = runtime.overlay.get('stream:diagram');
   assert.equal(visible?.content, 'step 1 → step 2');
+  assert.deepEqual(visible?.leaderTo, { x: 15, y: 5 });
   assert.equal(runtime.spatialLayerFS.status('screen', 'main'), undefined);
   runtime.paint({ op: 'ready', streamId: 'stream:diagram', contentDelta: ' done', ttlMs: 5_000 }, 150);
   assert.equal(runtime.overlay.get('stream:diagram')?.content, 'step 1 → step 2 done');
+  assert.deepEqual(runtime.overlay.get('stream:diagram')?.leaderTo, { x: 15, y: 5 });
   const status = runtime.spatialLayerFS.status('screen', 'main');
   assert.equal(status?.entries.length, 1);
   assert.equal(status?.entries[0]?.op.op, 'upsert');

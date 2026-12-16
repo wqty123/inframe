@@ -714,6 +714,11 @@ const paintAnchorSchema = z.object({
   documentHash: z.string().min(1).optional(),
 }).strict();
 
+const paintPointSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+}).strict();
+
 const paintImageSourceSchema = z.object({
   name: z.string().min(1),
   sizeBytes: z.number().positive(),
@@ -750,6 +755,7 @@ const upsertPaintOpSchema = z.object({
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
   image: paintImageSourceSchema.optional(),
+  leaderTo: paintPointSchema.optional(),
 }).strict();
 
 const streamPaintMutationShape = {
@@ -762,6 +768,7 @@ const streamPaintMutationShape = {
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
   image: paintImageSourceSchema.optional(),
+  leaderTo: paintPointSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -778,6 +785,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     style: overlayStyleSchema.optional(),
     semantics: paintSemanticsSchema.optional(),
     image: paintImageSourceSchema.optional(),
+    leaderTo: paintPointSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),

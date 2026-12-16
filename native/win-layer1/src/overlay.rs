@@ -1,5 +1,6 @@
 use crate::protocol::{
-    ImagePayload, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor, PaintOperation, Rect,
+    ImagePayload, LeaderPoint, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor,
+    PaintOperation, Rect,
 };
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
@@ -22,6 +23,7 @@ pub fn patch_from_upsert(
     created_at: Option<u64>,
     anchor: Option<PaintAnchor>,
     style: Option<OverlayStyle>,
+    leader_to: Option<LeaderPoint>,
 ) -> OverlayPatch {
     OverlayPatch {
         id,
@@ -33,6 +35,7 @@ pub fn patch_from_upsert(
         created_at: created_at.unwrap_or_else(now_ms),
         anchor,
         style,
+        leader_to,
         image_pixels: None,
         ephemeral: false,
     }
@@ -65,10 +68,11 @@ pub fn apply_patch_operation_with_image(
             created_at,
             anchor,
             style,
+            leader_to,
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
-                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style,
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to,
             );
             patch.image_pixels = image_payload;
             patches.push(patch);
@@ -83,10 +87,11 @@ pub fn apply_patch_operation_with_image(
             ttl_ms,
             anchor,
             style,
+            leader_to,
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
-                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style,
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to,
             );
             patch.image_pixels = image_payload;
             patch.ephemeral = true;
@@ -102,6 +107,7 @@ pub fn apply_patch_operation_with_image(
             z_index,
             anchor,
             style,
+            leader_to,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -125,6 +131,9 @@ pub fn apply_patch_operation_with_image(
                 if style.is_some() {
                     patch.style = style;
                 }
+                if leader_to.is_some() {
+                    patch.leader_to = leader_to;
+                }
                 if image_payload.is_some() {
                     patch.image_pixels = image_payload;
                 }
@@ -141,6 +150,7 @@ pub fn apply_patch_operation_with_image(
             ttl_ms,
             anchor,
             style,
+            leader_to,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -167,6 +177,9 @@ pub fn apply_patch_operation_with_image(
                 }
                 if style.is_some() {
                     patch.style = style;
+                }
+                if leader_to.is_some() {
+                    patch.leader_to = leader_to;
                 }
                 if image_payload.is_some() {
                     patch.image_pixels = image_payload;
@@ -312,6 +325,7 @@ mod tests {
                 created_at: Some(1),
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
         );
         apply_patch_operation(
@@ -326,6 +340,7 @@ mod tests {
                 created_at: Some(2),
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -354,8 +369,10 @@ mod tests {
                 ttl_ms: None,
                 anchor: None,
                 style: None,
+                leader_to: Some(LeaderPoint { x: 40.0, y: 2.0 }),
             },
         );
+        assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
         apply_patch_operation(
             &mut patches,
             PaintOperation::Delta {
@@ -367,6 +384,7 @@ mod tests {
                 z_index: None,
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
         );
         assert_eq!(patches[0].content, "a+b");
@@ -383,6 +401,7 @@ mod tests {
                 ttl_ms: Some(50),
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
         );
         assert_eq!(patches[0].content, "a+b+c");
@@ -422,6 +441,7 @@ mod tests {
                 ttl_ms: None,
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
             Some(image.clone()),
         );
@@ -437,6 +457,7 @@ mod tests {
                 z_index: None,
                 anchor: None,
                 style: None,
+                leader_to: None,
             },
         );
         assert_eq!(patches[0].image_pixels, Some(image));
@@ -1017,6 +1038,74 @@ mod platform {
         }
     }
 
+    fn resolved_leader_point(patch: &OverlayPatch, target: LeaderPoint) -> Option<(i32, i32)> {
+        let Some(anchor) = patch.anchor else {
+            return Some((target.x.round() as i32, target.y.round() as i32));
+        };
+        let client = host_client_screen_rect(anchor.hwnd)?;
+        let (mut x, mut y) = match anchor.coordinate_space {
+            crate::protocol::AnchorCoordinateSpace::ClientPixels => (target.x, target.y),
+            crate::protocol::AnchorCoordinateSpace::ClientNormalized => (
+                target.x * client.width as f32,
+                target.y * client.height as f32,
+            ),
+        };
+        if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+            let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
+                x -= scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.x_view_percent,
+                    client.width.max(0) as u32,
+                );
+            }
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio) {
+                y -= scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.y_view_percent,
+                    client.height.max(0) as u32,
+                );
+            }
+        }
+        Some((client.x + x.round() as i32, client.y + y.round() as i32))
+    }
+
+    fn union_rect(a: Rect, b: Rect) -> Rect {
+        let left = a.x.min(b.x);
+        let top = a.y.min(b.y);
+        let right = (a.x + a.width).max(b.x + b.width);
+        let bottom = (a.y + a.height).max(b.y + b.height);
+        Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    fn leader_aware_patch_bounds(patch: &OverlayPatch) -> Rect {
+        let patch_rect = resolved_patch_rect(patch);
+        let Some(target) = patch.leader_to else {
+            return patch_rect;
+        };
+        let Some((target_x, target_y)) = resolved_leader_point(patch, target) else {
+            return patch_rect;
+        };
+        // A diagonal leader needs its conservative bounding box inside the window region.
+        // The empty pixels remain black/color-keyed transparent, while the 1px stroke is visible.
+        let start_x = patch_rect.x + patch_rect.width / 2;
+        let start_y = patch_rect.y + patch_rect.height / 2;
+        let line_bounds = Rect {
+            x: start_x.min(target_x),
+            y: start_y.min(target_y),
+            width: (start_x - target_x).abs() + 2,
+            height: (start_y - target_y).abs() + 2,
+        };
+        union_rect(patch_rect, line_bounds)
+    }
+
     fn visible_window_frame_rect(hwnd: HWND) -> Option<Rect> {
         let mut raw = RECT::default();
         let dwm_ok = unsafe {
@@ -1143,7 +1232,7 @@ mod platform {
         let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let mut region: Option<HRGN> = None;
         for patch in patches.iter() {
-            let patch_rect = resolved_patch_rect(patch);
+            let patch_rect = leader_aware_patch_bounds(patch);
             if patch_rect.width <= 0 || patch_rect.height <= 0 {
                 continue;
             }
@@ -1251,6 +1340,22 @@ mod platform {
                 OverlayPatchKind::ImagePatch => [255, 0, 170],
                 OverlayPatchKind::Glint => [255, 235, 80],
             };
+            if let Some(target) = patch.leader_to {
+                if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                    let accent = rgb(patch
+                        .style
+                        .and_then(|style| style.accent_rgb)
+                        .unwrap_or(fallback));
+                    let leader_pen = CreatePen(PS_SOLID, 1, accent);
+                    let old_leader_pen = SelectObject(hdc, leader_pen.into());
+                    let start_x = patch_rect.x + patch_rect.width / 2 - origin_x;
+                    let start_y = patch_rect.y + patch_rect.height / 2 - origin_y;
+                    let _ = MoveToEx(hdc, start_x, start_y, None);
+                    let _ = LineTo(hdc, target_x - origin_x, target_y - origin_y);
+                    SelectObject(hdc, old_leader_pen);
+                    let _ = DeleteObject(leader_pen.into());
+                }
+            }
             match patch.kind {
                 OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
                     // Lines use the accent channel; background is reserved for filled surfaces.

@@ -166,6 +166,12 @@ export interface AnchoredRect {
   readonly height: number;
 }
 
+/** Thin callout leader endpoint. For anchored paint this uses the same host-client coordinate space as the anchor; otherwise it is an absolute physical-screen point. */
+export interface PaintPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
 /** Host-window surface binding for spatial overlays. Rect units are client pixels by default, or 0..1 normalized client ratios. */
 export interface PaintAnchor {
   readonly hwnd: number;
@@ -200,6 +206,8 @@ interface PaintUpsertFields {
   readonly semantics?: SpatialPaintSemantics;
   /** Shared-memory BGRA pixels for image_patch/semantic portal surfaces. */
   readonly image?: PaintImageSource;
+  /** Optional thin line from the annotation surface to the referenced content. */
+  readonly leaderTo?: PaintPoint;
 }
 
 export type PaintUpsertOp = {
@@ -234,6 +242,7 @@ export type PaintOp =
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
+      readonly leaderTo?: PaintPoint;
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -249,6 +258,7 @@ export type PaintOp =
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
+      readonly leaderTo?: PaintPoint;
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {
