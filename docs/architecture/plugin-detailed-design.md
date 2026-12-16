@@ -1,3 +1,5 @@
+> **Historical note (pre-v2):** This document describes the original multi-package (`packages/*`) design. Since the v2 Sky-paradigm reshape (PR #26), `packages/*` has been removed and its responsibilities live in `runtime/` (`@inframe/runtime`) and `native/win-layer1/`. The `packages/...` paths below are kept for design rationale only and no longer exist in the repository.
+
 # inframe 插件详细工程设计（v0.2）
 
 **定位**：以独立、Agent 无关的全新插件形态实现 `inframe`（OS 屏幕层之上的 Layer 1 伴生交互层），支持通过统一适配器接入 DSH、Codex、本地模型等任意 BYOK Agent。
