@@ -406,7 +406,7 @@ mod platform {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject,
         EndPaint, FillRect, FrameRect, InvalidateRect, SetBkMode, SetTextColor, SetWindowRgn,
-        TextOutW, HRGN, PAINTSTRUCT, RGN_OR, TRANSPARENT,
+        TextOutW, UpdateWindow, HRGN, PAINTSTRUCT, RGN_OR, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -418,7 +418,7 @@ mod platform {
         GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateWindow, CREATESTRUCTW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
         MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
