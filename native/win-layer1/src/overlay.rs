@@ -1,4 +1,6 @@
-use crate::protocol::{OverlayPatch, OverlayPatchKind, PaintAnchor, PaintOperation, Rect};
+use crate::protocol::{
+    OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor, PaintOperation, Rect,
+};
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
@@ -14,6 +16,7 @@ pub fn patch_from_upsert(
     ttl_ms: Option<u64>,
     created_at: Option<u64>,
     anchor: Option<PaintAnchor>,
+    style: Option<OverlayStyle>,
 ) -> OverlayPatch {
     OverlayPatch {
         id,
@@ -24,6 +27,7 @@ pub fn patch_from_upsert(
         ttl_ms,
         created_at: created_at.unwrap_or_else(now_ms),
         anchor,
+        style,
     }
 }
 
@@ -45,10 +49,11 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
             ttl_ms,
             created_at,
             anchor,
+            style,
         } => {
             patches.retain(|patch| patch.id != id);
             patches.push(patch_from_upsert(
-                id, rect, kind, content, z_index, ttl_ms, created_at, anchor,
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style,
             ));
             patches.sort_by_key(|patch| patch.z_index);
         }
@@ -151,6 +156,7 @@ mod tests {
                 ttl_ms: None,
                 created_at: Some(1),
                 anchor: None,
+                style: None,
             },
         );
         apply_patch_operation(
@@ -164,6 +170,7 @@ mod tests {
                 ttl_ms: None,
                 created_at: Some(2),
                 anchor: None,
+                style: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -731,12 +738,21 @@ mod platform {
             bottom: patch_rect.y - origin_y + patch_rect.height,
         };
         unsafe {
-            let color = match patch.kind {
-                OverlayPatchKind::Text => COLORREF(0x0000_00ff),
-                OverlayPatchKind::Callout => COLORREF(0x0000_aaff),
-                OverlayPatchKind::Outline => COLORREF(0x00ff_aa00),
-                OverlayPatchKind::ImagePatch => COLORREF(0x00aa00ff),
+            let rgb = |value: [u8; 3]| {
+                COLORREF(
+                    u32::from(value[0]) | (u32::from(value[1]) << 8) | (u32::from(value[2]) << 16),
+                )
             };
+            let fallback = match patch.kind {
+                OverlayPatchKind::Text => [255, 0, 0],
+                OverlayPatchKind::Callout => [255, 170, 0],
+                OverlayPatchKind::Outline => [0, 170, 255],
+                OverlayPatchKind::ImagePatch => [255, 0, 170],
+            };
+            let color = rgb(patch
+                .style
+                .and_then(|style| style.background_rgb)
+                .unwrap_or(fallback));
             let brush = CreateSolidBrush(color);
             match patch.kind {
                 OverlayPatchKind::Outline => {
@@ -747,7 +763,12 @@ mod platform {
                 | OverlayPatchKind::ImagePatch => {
                     FillRect(hdc, &rect, brush);
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(0x00ff_ffff));
+                    let text_color = patch
+                        .style
+                        .and_then(|style| style.text_rgb)
+                        .map(rgb)
+                        .unwrap_or(COLORREF(0x00ff_ffff));
+                    SetTextColor(hdc, text_color);
                     let text: Vec<u16> = patch.content.encode_utf16().collect();
                     if !text.is_empty() {
                         let _ = TextOutW(hdc, rect.left + 4, rect.top + 4, &text);

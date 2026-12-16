@@ -39,12 +39,18 @@ export interface NativeHotkeyEvent {
   readonly tsMs: number;
 }
 
+export interface NativeVisualSampleRequest {
+  readonly rect: Rect;
+  readonly marginPx?: number;
+}
+
 export interface NativeObserveRequest {
   readonly includeUia?: boolean;
   readonly includeOcr?: boolean;
   readonly includeCaptureMeta?: boolean;
   readonly uiaDepth?: number;
   readonly maxUiaNodes?: number;
+  readonly visualSamples?: readonly NativeVisualSampleRequest[];
 }
 
 export interface NativeGazeSample {
@@ -114,12 +120,22 @@ export interface NativeDesktopElement {
   readonly height: number;
 }
 
+export interface NativeVisualSample {
+  readonly rect: Rect;
+  readonly marginPx: number;
+  readonly backgroundRgb: readonly [number, number, number];
+  readonly marginRgb: readonly [number, number, number];
+  readonly contrast: number;
+  readonly marginWhitespaceRatio: number;
+}
+
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
   readonly ocrWords: readonly NativeOcrWord[];
   readonly uia: readonly NativeUiaNode[];
   readonly hotkeyEvents: readonly NativeHotkeyEvent[];
+  readonly visualSamples?: readonly NativeVisualSample[];
   readonly gazeSamples: readonly NativeGazeSample[];
   readonly asrWordEvents: readonly NativeAsrWordEvent[];
   readonly aiStatus?: NativeAiStatus;
@@ -443,6 +459,7 @@ export class Layer1RuntimeConnector {
   private polling = false;
   private gazeAdapter: ExternalGazeStreamAdapter | null = null;
   private gazeScreenKey: string | null = null;
+  private latestVisualSamples: readonly NativeVisualSample[] = [];
 
   constructor(
     readonly runtime: InframeRuntime,
@@ -450,9 +467,39 @@ export class Layer1RuntimeConnector {
     private readonly options: Layer1RuntimeConnectorOptions = {},
   ) {}
 
+  adaptPaintOp(op: PaintOp): PaintOp {
+    if (op.op !== 'upsert' || op.style || this.latestVisualSamples.length === 0) return op;
+    const cx = op.rect.x + op.rect.width / 2;
+    const cy = op.rect.y + op.rect.height / 2;
+    let best: NativeVisualSample | undefined;
+    let bestDistance = Infinity;
+    for (const sample of this.latestVisualSamples) {
+      const sx = sample.rect.x + sample.rect.width / 2;
+      const sy = sample.rect.y + sample.rect.height / 2;
+      const distance = Math.hypot(cx - sx, cy - sy);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = sample;
+      }
+    }
+    if (!best || bestDistance > 512) return op;
+    const paper = best.marginWhitespaceRatio > 0.35 ? best.marginRgb : best.backgroundRgb;
+    const luminance = 0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2];
+    const lightSurface = luminance >= 140;
+    return {
+      ...op,
+      style: {
+        backgroundRgb: lightSurface ? [252, 250, 242] : [24, 30, 36],
+        textRgb: lightSurface ? [28, 32, 36] : [242, 244, 238],
+        accentRgb: lightSurface ? [38, 96, 164] : [118, 184, 255],
+      },
+    };
+  }
+
   async paint(op: PaintOp) {
-    const active = this.runtime.paint(op);
-    await this.client.paint(op);
+    const adapted = this.adaptPaintOp(op);
+    const active = this.runtime.paint(adapted);
+    await this.client.paint(adapted);
     return active;
   }
 
@@ -467,12 +514,15 @@ export class Layer1RuntimeConnector {
       includeCaptureMeta: true,
       uiaDepth: 4,
       maxUiaNodes: 512,
+      visualSamples: this.visualSampleRequests(),
       ...this.options.observe,
     });
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });
     }
     this.ingestGazeSamples(native);
+    this.latestVisualSamples = native.visualSamples ?? [];
+    this.runtime.ingestVisualSamples(this.latestVisualSamples);
     for (const event of native.asrWordEvents) {
       this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.endMs });
     }
@@ -480,6 +530,25 @@ export class Layer1RuntimeConnector {
       this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
     }
     return native;
+  }
+
+  private visualSampleRequests(): NativeVisualSampleRequest[] {
+    const focus = this.runtime.attention.resolveFocus(Date.now());
+    const candidateBox = focus.resolvedCandidate?.box;
+    if (candidateBox && candidateBox.width > 0 && candidateBox.height > 0) {
+      return [{ rect: candidateBox, marginPx: 64 }];
+    }
+    const point = focus.gaze ?? focus.pointer ?? focus.deicticRefs.at(-1)?.targetPoint;
+    if (!point) return [];
+    return [{
+      rect: {
+        x: Math.max(0, Math.round(point.x - 96)),
+        y: Math.max(0, Math.round(point.y - 60)),
+        width: 192,
+        height: 120,
+      },
+      marginPx: 64,
+    }];
   }
 
   private ingestGazeSamples(native: NativeObserveResult): void {

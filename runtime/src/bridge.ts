@@ -79,6 +79,7 @@ export class InframeRuntime {
 
   private readonly ownsLedger: boolean;
   private sceneCandidates: readonly SceneCandidate[] = [];
+  private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private state: RuntimeState = 'STOPPED';
   private sessionToken: string | null = null;
 
@@ -138,6 +139,11 @@ export class InframeRuntime {
     this.spatialObjects.updateFromCandidates(candidates);
   }
 
+  /** Cache daemon-side paper/background measurements for adaptive rendering decisions. */
+  ingestVisualSamples(samples: readonly import('./types.js').VisualSample[]): void {
+    this.visualSamples = [...samples];
+  }
+
   private assertActive(): void {
     if (this.state !== 'ACTIVE') {
       throw new Error(`InframeRuntime is not ACTIVE (current state: ${this.state})`);
@@ -166,6 +172,7 @@ export class InframeRuntime {
       activeOverlays: this.overlay.listActive(nowTs),
       recentSignalsCount: this.attention.recentSignalsCount,
       spatialObjects: this.spatialObjects.listActive(nowTs),
+      visualSamples: this.visualSamples,
     };
   }
 
@@ -327,6 +334,14 @@ const observeOutputSchema = z.object({
   activeOverlays: z.array(z.unknown()),
   recentSignalsCount: z.number(),
   spatialObjects: z.array(z.unknown()).optional(),
+  visualSamples: z.array(z.unknown()).optional(),
+}).strict();
+
+const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
+const overlayStyleSchema = z.object({
+  backgroundRgb: rgbSchema.optional(),
+  textRgb: rgbSchema.optional(),
+  accentRgb: rgbSchema.optional(),
 }).strict();
 
 const paintAnchorSchema = z.object({
@@ -348,6 +363,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     ttlMs: z.number().positive().optional(),
     createdAt: z.number().optional(),
     anchor: paintAnchorSchema.optional(),
+    style: overlayStyleSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('remove'),
@@ -418,7 +434,7 @@ export interface InframeMcpServerOptions {
   readonly serverVersion?: string;
   readonly actionDriver?: RuntimeActionDriver;
   /** Optional native side-effect sink for paint operations; the in-memory overlay remains the returned active set. */
-  readonly paintSink?: (op: PaintOp) => Promise<void> | void;
+  readonly paintSink?: (op: PaintOp) => Promise<PaintOp | void> | PaintOp | void;
   readonly maxToolInputElements?: number;
 }
 
@@ -455,8 +471,9 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs }) => {
-      if (options.paintSink) await options.paintSink(op as PaintOp);
-      const activeOverlays = runtime.paint(op as PaintOp, nowTs);
+      const sunk = options.paintSink ? await options.paintSink(op as PaintOp) : undefined;
+      const effectiveOp = (sunk ?? op) as PaintOp;
+      const activeOverlays = runtime.paint(effectiveOp, nowTs);
       return jsonToolResult({ activeOverlays: [...activeOverlays] });
     },
   );

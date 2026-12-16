@@ -80,6 +80,15 @@ export interface ObserveRequest {
   readonly includeRecentMs?: number;
 }
 
+export interface VisualSample {
+  readonly rect: Rect;
+  readonly marginPx: number;
+  readonly backgroundRgb: readonly [number, number, number];
+  readonly marginRgb: readonly [number, number, number];
+  readonly contrast: number;
+  readonly marginWhitespaceRatio: number;
+}
+
 export interface ObserveResult {
   readonly ts: TimestampMs;
   readonly focus: FocusFrame;
@@ -87,6 +96,13 @@ export interface ObserveResult {
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
   readonly spatialObjects?: readonly unknown[];
+  readonly visualSamples?: readonly VisualSample[];
+}
+
+export interface OverlayStyle {
+  readonly backgroundRgb?: readonly [number, number, number];
+  readonly textRgb?: readonly [number, number, number];
+  readonly accentRgb?: readonly [number, number, number];
 }
 
 export interface AnchoredRect {
@@ -116,6 +132,7 @@ export type PaintOp =
       readonly ttlMs?: number;
       readonly createdAt?: TimestampMs;
       readonly anchor?: PaintAnchor;
+      readonly style?: OverlayStyle;
     }
   | {
       readonly op: 'remove';

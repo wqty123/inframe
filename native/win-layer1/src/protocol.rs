@@ -106,6 +106,17 @@ pub enum AnchorCoordinateSpace {
     ClientNormalized,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_rgb: Option<[u8; 3]>,
+}
+
 /// Binds an overlay patch to a host window surface. `rect` is interpreted in the
 /// host client coordinate space; normalized coordinates are scaled by the live
 /// client size every time the host moves or resizes.
@@ -138,6 +149,8 @@ pub enum PaintOperation {
         created_at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<PaintAnchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<OverlayStyle>,
     },
     Remove {
         id: String,
@@ -169,6 +182,8 @@ pub struct OverlayPatch {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<PaintAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<OverlayStyle>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -213,6 +228,31 @@ pub struct UiaNode {
     pub children: Vec<UiaNode>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualSampleRequest {
+    pub rect: Rect,
+    #[serde(default = "default_visual_margin")]
+    pub margin_px: i32,
+}
+
+const fn default_visual_margin() -> i32 {
+    48
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualSample {
+    pub rect: Rect,
+    pub margin_px: i32,
+    pub background_rgb: [u8; 3],
+    pub margin_rgb: [u8; 3],
+    /// Mean absolute luminance spread inside the target rect, 0..255.
+    pub contrast: f32,
+    /// Fraction of surrounding margin pixels close to the dominant margin color.
+    pub margin_whitespace_ratio: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObserveRequest {
@@ -226,6 +266,8 @@ pub struct ObserveRequest {
     pub uia_depth: usize,
     #[serde(default = "default_uia_nodes")]
     pub max_uia_nodes: usize,
+    #[serde(default)]
+    pub visual_samples: Vec<VisualSampleRequest>,
 }
 
 impl Default for ObserveRequest {
@@ -236,6 +278,7 @@ impl Default for ObserveRequest {
             include_capture_meta: true,
             uia_depth: default_uia_depth(),
             max_uia_nodes: default_uia_nodes(),
+            visual_samples: Vec::new(),
         }
     }
 }
@@ -270,6 +313,8 @@ pub struct ObserveResult {
     pub uia: Vec<UiaNode>,
     #[serde(default)]
     pub hotkey_events: Vec<HotkeyEvent>,
+    #[serde(default)]
+    pub visual_samples: Vec<VisualSample>,
     #[serde(default)]
     pub gaze_samples: Vec<GazeSample>,
     #[serde(default)]
@@ -366,6 +411,7 @@ mod tests {
             ttl_ms: None,
             created_at: None,
             anchor: None,
+            style: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -384,6 +430,7 @@ mod tests {
             ttl_ms: Some(2),
             created_at: Some(3),
             anchor: None,
+            style: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);

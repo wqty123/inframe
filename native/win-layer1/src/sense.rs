@@ -7,10 +7,138 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         ocr_words: Vec::new(),
         uia: Vec::new(),
         hotkey_events: Vec::new(),
+        visual_samples: Vec::new(),
         gaze_samples: Vec::new(),
         asr_word_events: Vec::new(),
         ai_status: None,
     }
+}
+
+pub fn sample_visual_region_bgra(
+    frame_width: u32,
+    frame_height: u32,
+    bgra: &[u8],
+    request: crate::protocol::VisualSampleRequest,
+) -> Option<crate::protocol::VisualSample> {
+    use crate::protocol::VisualSample;
+    if frame_width == 0
+        || frame_height == 0
+        || bgra.len() < frame_width as usize * frame_height as usize * 4
+    {
+        return None;
+    }
+    let x0 = request.rect.x.max(0) as u32;
+    let y0 = request.rect.y.max(0) as u32;
+    let x1 = (request.rect.x + request.rect.width).max(0) as u32;
+    let y1 = (request.rect.y + request.rect.height).max(0) as u32;
+    let x1 = x1.min(frame_width);
+    let y1 = y1.min(frame_height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let margin = request.margin_px.max(0) as u32;
+    let outer_x0 = x0.saturating_sub(margin);
+    let outer_y0 = y0.saturating_sub(margin);
+    let outer_x1 = (x1 + margin).min(frame_width);
+    let outer_y1 = (y1 + margin).min(frame_height);
+
+    let mut inner_count = 0u64;
+    let mut inner_sum = [0u64; 3];
+    let mut inner_lum_sum = 0f32;
+    let mut inner_lum_spread = 0f32;
+    let mut margin_count = 0u64;
+    let mut margin_sum = [0u64; 3];
+    for y in outer_y0..outer_y1 {
+        for x in outer_x0..outer_x1 {
+            let index = ((y * frame_width + x) * 4) as usize;
+            if index + 2 >= bgra.len() {
+                continue;
+            }
+            let rgb = [bgra[index + 2], bgra[index + 1], bgra[index]];
+            let in_inner = x >= x0 && x < x1 && y >= y0 && y < y1;
+            if in_inner {
+                inner_count += 1;
+                for channel in 0..3 {
+                    inner_sum[channel] += u64::from(rgb[channel]);
+                }
+                let lum = 0.2126 * f32::from(rgb[0])
+                    + 0.7152 * f32::from(rgb[1])
+                    + 0.0722 * f32::from(rgb[2]);
+                inner_lum_sum += lum;
+                inner_lum_spread += lum.abs();
+            } else {
+                margin_count += 1;
+                for channel in 0..3 {
+                    margin_sum[channel] += u64::from(rgb[channel]);
+                }
+            }
+        }
+    }
+    if inner_count == 0 {
+        return None;
+    }
+    let avg = |sum: [u64; 3], count: u64| {
+        if count == 0 {
+            [0, 0, 0]
+        } else {
+            [
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+            ]
+        }
+    };
+    let background_rgb = avg(inner_sum, inner_count);
+    let margin_rgb = avg(margin_sum, margin_count);
+    let mean_lum = inner_lum_sum / inner_count as f32;
+    // Second pass for mean absolute luminance deviation. Kept simple and bounded by caller rect size.
+    let mut deviation_sum = 0f32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let index = ((y * frame_width + x) * 4) as usize;
+            if index + 2 >= bgra.len() {
+                continue;
+            }
+            let lum = 0.2126 * f32::from(bgra[index + 2])
+                + 0.7152 * f32::from(bgra[index + 1])
+                + 0.0722 * f32::from(bgra[index]);
+            deviation_sum += (lum - mean_lum).abs();
+        }
+    }
+    let contrast = deviation_sum / inner_count as f32;
+    let mut whitespace = 0u64;
+    if margin_count > 0 {
+        for y in outer_y0..outer_y1 {
+            for x in outer_x0..outer_x1 {
+                let in_inner = x >= x0 && x < x1 && y >= y0 && y < y1;
+                if in_inner {
+                    continue;
+                }
+                let index = ((y * frame_width + x) * 4) as usize;
+                if index + 2 >= bgra.len() {
+                    continue;
+                }
+                let dr = i32::from(bgra[index + 2]) - i32::from(margin_rgb[0]);
+                let dg = i32::from(bgra[index + 1]) - i32::from(margin_rgb[1]);
+                let db = i32::from(bgra[index]) - i32::from(margin_rgb[2]);
+                if dr.abs() + dg.abs() + db.abs() <= 36 {
+                    whitespace += 1;
+                }
+            }
+        }
+    }
+    Some(VisualSample {
+        rect: request.rect,
+        margin_px: request.margin_px,
+        background_rgb,
+        margin_rgb,
+        contrast,
+        margin_whitespace_ratio: if margin_count == 0 {
+            0.0
+        } else {
+            whitespace as f32 / margin_count as f32
+        },
+    })
 }
 
 #[cfg(test)]
@@ -25,6 +153,38 @@ mod tests {
         assert!(request.uia_depth <= 8);
         assert!(request.max_uia_nodes <= 1024);
         assert!(empty_observe(1).hotkey_events.is_empty());
+    }
+
+    #[test]
+    fn visual_sampler_reports_background_and_margin_uniformity() {
+        let mut pixels = vec![255u8; 20 * 20 * 4];
+        for y in 5..10 {
+            for x in 5..10 {
+                let index = (y * 20 + x) * 4;
+                pixels[index] = 0;
+                pixels[index + 1] = 0;
+                pixels[index + 2] = 0;
+                pixels[index + 3] = 255;
+            }
+        }
+        let sample = sample_visual_region_bgra(
+            20,
+            20,
+            &pixels,
+            crate::protocol::VisualSampleRequest {
+                rect: crate::protocol::Rect {
+                    x: 5,
+                    y: 5,
+                    width: 5,
+                    height: 5,
+                },
+                margin_px: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(sample.background_rgb, [0, 0, 0]);
+        assert_eq!(sample.margin_rgb, [255, 255, 255]);
+        assert!(sample.margin_whitespace_ratio > 0.99);
     }
 }
 
@@ -184,6 +344,22 @@ mod platform {
             }
             if request.include_uia {
                 result.uia = collect_uia(request.uia_depth, request.max_uia_nodes)?;
+            }
+            if !request.visual_samples.is_empty() {
+                if let Some(frame) = self.latest_frame()? {
+                    result.visual_samples = request
+                        .visual_samples
+                        .iter()
+                        .filter_map(|sample| {
+                            sample_visual_region_bgra(
+                                frame.width,
+                                frame.height,
+                                frame.bgra.as_slice(),
+                                *sample,
+                            )
+                        })
+                        .collect();
+                }
             }
             result.hotkey_events = self
                 .hotkey_events
