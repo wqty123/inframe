@@ -4,12 +4,31 @@ version = "2.0.0"
 edition = "2021"
 description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, ONNX DirectML, general OS actions)"
 
+[lib]
+name = "win_layer1"
+path = "src/lib.rs"
+
 [dependencies]
-# P1-3 & P2 crates to enable as native bindings are wired:
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Optional `ort` (ONNX Runtime) backend for the local AI host. The default build
+# compiles a fail-closed stub instead; enable with `--features onnx-directml`
+# on Windows (the ort-sys build script downloads the ORT DirectML natives from GitHub).
+# Pinned exactly: the adapter code targets the rc.9 `ort` API (a caret
+# requirement silently resolves to newer 2.0.0-rc.x releases with breaking changes).
+ort = { version = "=2.0.0-rc.9", features = ["directml"], optional = true }
+# Direct pin only to keep ort-sys on the rc.9 line (ort rc.9 + ort-sys rc.15 do
+# not compile together: rc.15 requires an explicit TLS feature for downloads).
+ort-sys = { version = "=2.0.0-rc.9", optional = true }
+
+[features]
+default = []
+onnx-directml = ["dep:ort", "dep:ort-sys"]
+
+# P1-3 crates to enable as native bindings are wired:
 # windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 # windows-capture = "1"
 # uiautomation = "0.16"
 # global-hotkey = "0.6"
 # enigo = "0.3"
-# ort = { version = "2.0.0-rc.9", features = ["directml"] }
 # hudhook = "0.9"
