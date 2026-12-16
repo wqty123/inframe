@@ -645,7 +645,7 @@ mod platform {
     fn create_uia_cache_request(
         automation: &UIAutomation,
         depth: usize,
-    ) -> Result<uiautomation::UICacheRequest, String> {
+    ) -> Result<uiautomation::core::UICacheRequest, String> {
         let request = automation
             .create_cache_request()
             .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
@@ -667,10 +667,11 @@ mod platform {
         // A zero-depth ROI hit needs only one cross-process batch. Deeper explicit scans use
         // the subtree cache so child/property reads do not become one COM round trip per node.
         request
+            // UIA cache scopes are a bitmask in COM. Children alone does not include the
+            // root element, which would leave the ROI hit's own cached properties empty;
+            // use the complete subtree for explicit deep scans and Element for the fast ROI path.
             .set_tree_scope(if depth == 0 {
                 TreeScope::Element
-            } else if depth == 1 {
-                TreeScope::Children
             } else {
                 TreeScope::Subtree
             })

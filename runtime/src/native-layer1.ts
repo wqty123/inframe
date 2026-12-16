@@ -798,8 +798,8 @@ export class Layer1RuntimeConnector {
       includeUia: true,
       includeOcr: true,
       includeCaptureMeta: false,
-      uiaDepth: 1,
-      maxUiaNodes: 96,
+      uiaDepth: 0,
+      maxUiaNodes: 8,
       roi,
       visualSamples: [{ rect: roi, marginPx: 32 }],
     }), warmTimeout]).then((native) => {
