@@ -16,6 +16,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         ai_status: None,
         foreground_window: None,
         pointer: None,
+        text_selection: None,
     }
 }
 

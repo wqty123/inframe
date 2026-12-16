@@ -30,6 +30,7 @@ export type AttentionSignal =
   | { readonly kind: 'pointer'; readonly x: number; readonly y: number; readonly ts: TimestampMs }
   | { readonly kind: 'gaze'; readonly x: number; readonly y: number; readonly confidence: number; readonly sigmaPx: number; readonly dwellMs: number; readonly ts: TimestampMs }
   | { readonly kind: 'hotkey'; readonly key: string; readonly pressed: boolean; readonly ts: TimestampMs }
+  | { readonly kind: 'selection'; readonly x: number; readonly y: number; readonly ts: TimestampMs }
   | { readonly kind: 'utterance'; readonly phrase: string; readonly spokenTs: TimestampMs };
 
 export interface ExternalGazeSample {
@@ -68,6 +69,7 @@ export interface SceneCandidate {
 export interface FocusFrame {
   readonly ts: TimestampMs;
   readonly pointer: Point | null;
+  readonly selection: Point | null;
   readonly gaze: { readonly x: number; readonly y: number; readonly confidence: number; readonly sigmaPx: number; readonly dwellMs: number } | null;
   readonly resolvedCandidate: SceneCandidate | null;
   readonly deicticRefs: readonly DeicticRef[];

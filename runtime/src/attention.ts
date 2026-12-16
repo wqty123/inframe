@@ -216,6 +216,7 @@ export class AttentionEngine {
   private readonly deicticRefs = new RingBuffer<DeicticRef>(32);
 
   private lastPointer: { x: number; y: number; ts: TimestampMs } | null = null;
+  private lastSelection: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastGaze: { x: number; y: number; confidence: number; sigmaPx: number; dwellMs: number; ts: TimestampMs } | null = null;
 
   constructor(options: AttentionEngineOptions = {}) {
@@ -229,6 +230,8 @@ export class AttentionEngine {
     const ts = signal.kind === 'utterance' ? signal.spokenTs : signal.ts;
     if (signal.kind === 'pointer') {
       this.lastPointer = { x: signal.x, y: signal.y, ts };
+    } else if (signal.kind === 'selection') {
+      this.lastSelection = { x: signal.x, y: signal.y, ts };
     } else if (signal.kind === 'gaze') {
       if (signal.confidence < this.minGazeConfidence) return;
       this.lastGaze = {
@@ -268,11 +271,13 @@ export class AttentionEngine {
 
     const point = bestFix
       ? { x: bestFix.cx, y: bestFix.cy }
-      : this.lastPointer
-        ? { x: this.lastPointer.x, y: this.lastPointer.y }
-        : this.lastGaze
-          ? { x: this.lastGaze.x, y: this.lastGaze.y }
-          : null;
+      : this.lastSelection
+        ? { x: this.lastSelection.x, y: this.lastSelection.y }
+        : this.lastPointer
+          ? { x: this.lastPointer.x, y: this.lastPointer.y }
+          : this.lastGaze
+            ? { x: this.lastGaze.x, y: this.lastGaze.y }
+            : null;
     if (!point) return null;
 
     const ref: DeicticRef = {
@@ -291,6 +296,7 @@ export class AttentionEngine {
 
     const activeGaze = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze : null;
     const activePointer = this.lastPointer && nowTs - this.lastPointer.ts <= 10_000 ? { x: this.lastPointer.x, y: this.lastPointer.y } : null;
+    const activeSelection = this.lastSelection && nowTs - this.lastSelection.ts <= 10_000 ? { x: this.lastSelection.x, y: this.lastSelection.y } : null;
 
     let bestCandidate: SceneCandidate | null = null;
     let bestScore = -Infinity;
@@ -310,6 +316,16 @@ export class AttentionEngine {
         const dist = Math.hypot(activePointer.x - cx, activePointer.y - cy);
         score += inside ? 4.0 : -(dist * dist) / (2 * 60 * 60);
       }
+      if (activeSelection) {
+        hasEvidence = true;
+        const inside =
+          activeSelection.x >= cand.box.x &&
+          activeSelection.x <= cand.box.x + cand.box.width &&
+          activeSelection.y >= cand.box.y &&
+          activeSelection.y <= cand.box.y + cand.box.height;
+        const dist = Math.hypot(activeSelection.x - cx, activeSelection.y - cy);
+        score += inside ? 5.0 : -(dist * dist) / (2 * 45 * 45);
+      }
       if (activeGaze) {
         hasEvidence = true;
         const dist = Math.hypot(activeGaze.x - cx, activeGaze.y - cy);
@@ -325,6 +341,7 @@ export class AttentionEngine {
     return {
       ts: nowTs,
       pointer: activePointer,
+      selection: activeSelection,
       gaze: activeGaze
         ? {
             x: activeGaze.x,
@@ -397,6 +414,7 @@ export class AttentionEngine {
     this.fixations.clear();
     this.deicticRefs.clear();
     this.lastPointer = null;
+    this.lastSelection = null;
     this.lastGaze = null;
   }
 }

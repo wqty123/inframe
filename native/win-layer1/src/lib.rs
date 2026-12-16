@@ -12,5 +12,6 @@ pub mod ipc;
 pub mod overlay;
 pub mod protocol;
 pub mod scroll;
+pub mod selection;
 pub mod sense;
 pub mod shared_memory;

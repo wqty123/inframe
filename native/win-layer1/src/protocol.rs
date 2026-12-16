@@ -456,6 +456,13 @@ pub struct PointerSample {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct TextSelectionInfo {
+    pub text: String,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ObserveResult {
     pub ts_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +487,8 @@ pub struct ObserveResult {
     pub foreground_window: Option<WindowInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<PointerSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_selection: Option<TextSelectionInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

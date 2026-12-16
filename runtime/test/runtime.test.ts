@@ -75,6 +75,23 @@ describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
     assert.ok(Math.abs(ref.targetPoint.x - 960) < 30);
     assert.ok(Math.abs(ref.targetPoint.y - 540) < 30);
   });
+
+
+  it('uses text selection as a high-precision deictic assist before pointer fallback', () => {
+    const engine = new AttentionEngine({ eyeVoiceLeadMs: 200 });
+    engine.ingest({ kind: 'pointer', x: 20, y: 20, ts: 900 });
+    engine.ingest({ kind: 'selection', x: 400, y: 300, ts: 950 });
+    const ref = engine.bindUtterance('这里没看懂', 1100);
+    assert.deepEqual(ref?.targetPoint, { x: 400, y: 300 });
+    const focus = engine.resolveFocus(1000, [{
+      id: 'selected', kind: 'ocr.word', label: 'formula', box: { x: 380, y: 280, width: 50, height: 40 },
+    }, {
+      id: 'pointer', kind: 'ocr.word', label: 'other', box: { x: 10, y: 10, width: 30, height: 20 },
+    }]);
+    assert.equal(focus.selection?.x, 400);
+    assert.equal(focus.resolvedCandidate?.id, 'selected');
+  });
+
 });
 
 describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {

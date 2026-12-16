@@ -688,6 +688,7 @@ const observeOutputSchema = z.object({
   focus: z.object({
     ts: z.number(),
     pointer: pointSchema.nullable(),
+    selection: pointSchema.nullable(),
     gaze: z.object({
       x: z.number(),
       y: z.number(),

@@ -161,6 +161,11 @@ export interface NativePointerSample {
   readonly leftDown?: boolean;
 }
 
+export interface NativeTextSelectionInfo {
+  readonly text: string;
+  readonly tsMs: number;
+}
+
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
@@ -174,6 +179,7 @@ export interface NativeObserveResult {
   readonly aiStatus?: NativeAiStatus;
   readonly foregroundWindow?: NativeWindowInfo;
   readonly pointer?: NativePointerSample;
+  readonly textSelection?: NativeTextSelectionInfo;
 }
 
 export interface NativeWindowInfo {
@@ -763,6 +769,29 @@ export class Layer1RuntimeConnector {
     };
   }
 
+  private ingestTextSelection(native: NativeObserveResult, candidates: readonly SceneCandidate[]): void {
+    const selection = native.textSelection?.text.trim();
+    if (!selection) return;
+    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const needle = normalize(selection);
+    if (!needle) return;
+    const matches = candidates.filter((candidate) => {
+      const text = normalize(candidate.text ?? candidate.label);
+      return text.length >= 2 && (needle.includes(text) || text.includes(needle));
+    });
+    if (matches.length === 0) return;
+    const left = Math.min(...matches.map((candidate) => candidate.box.x));
+    const top = Math.min(...matches.map((candidate) => candidate.box.y));
+    const right = Math.max(...matches.map((candidate) => candidate.box.x + candidate.box.width));
+    const bottom = Math.max(...matches.map((candidate) => candidate.box.y + candidate.box.height));
+    this.runtime.attention.ingest({
+      kind: 'selection',
+      x: (left + right) / 2,
+      y: (top + bottom) / 2,
+      ts: native.textSelection?.tsMs ?? native.tsMs,
+    });
+  }
+
   /**
    * Deterministic direct manipulation for live surfaces. Movement updates only the
    * ephemeral visual overlay; the final release commits one durable spatial mutation.
@@ -1112,6 +1141,7 @@ export class Layer1RuntimeConnector {
       });
     }
     this.maybeDriveLiveSurfacePointer(native.pointer);
+    this.ingestTextSelection(native, layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });
     }
@@ -1261,6 +1291,7 @@ export class Layer1RuntimeConnector {
     }), warmTimeout]).then((native) => {
       this.rememberStableHostKeys(native);
       const candidates = layer1SceneCandidates(native, 128);
+      this.ingestTextSelection(native, candidates);
       // Warmed ROI candidates are still real local observations. Merge them into the
       // stateful spatial graph so a subsequent trigger can use object ids/topology without
       // paying another UIA/OCR round trip; full scans remain optional global orchestration.
