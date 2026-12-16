@@ -366,7 +366,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
       arguments: {
         op: {
           op: 'upsert', id: 'chart-a', rect: { x: 10, y: 10, width: 80, height: 40 },
-          kind: 'callout', content: 'Chart A',
+          kind: 'callout', content: 'Chart A', semantics: { role: 'live_surface', interaction: 'drag', parameters: { min: 0, max: 1, value: 0.2 } },
         },
       },
     }));
@@ -406,7 +406,36 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     const restyled = runtime.overlay.get('chart-a');
     assert.equal(restyled?.op === 'upsert' && restyled.style?.accentRgb?.[0], 255);
 
-    const hidden = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
+    const dragged = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'drag-1', kind: 'spatial.drag', summary: 'drag live surface', payload: { id: objectId, dx: -5, dy: 4 } },
+      },
+    }));
+    assert.equal(dragged.json.result.isError, undefined);
+    assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.rect.x, 30);
+
+    const slid = await postMcp(handle.url, mcpRequest(7, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'slider-1', kind: 'spatial.slider', summary: 'set local slider', payload: { id: objectId, value: 1.4 } },
+      },
+    }));
+    assert.equal(slid.json.result.isError, undefined);
+    const live = runtime.overlay.get('chart-a');
+    assert.equal(live?.op === 'upsert' && live.semantics?.interaction, 'slider');
+    assert.equal(live?.op === 'upsert' && live.semantics?.parameters?.value, 1);
+
+    const reordered = await postMcp(handle.url, mcpRequest(8, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'order-1', kind: 'spatial.reorder', summary: 'bring live surface forward', payload: { id: objectId, direction: 'forward' } },
+      },
+    }));
+    assert.equal(reordered.json.result.isError, undefined);
+    assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.zIndex, 1);
+
+    const hidden = await postMcp(handle.url, mcpRequest(9, 'tools/call', {
       name: 'inframe.act',
       arguments: {
         action: { id: 'hide-1', kind: 'spatial.hide', summary: 'hide chart', payload: { id: objectId } },

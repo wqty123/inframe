@@ -1020,6 +1020,9 @@ export function registerInframeMcpTools(
           details = { removed: id };
         } else if (
           op.kind === 'spatial.move'
+          || op.kind === 'spatial.drag'
+          || op.kind === 'spatial.slider'
+          || op.kind === 'spatial.reorder'
           || op.kind === 'spatial.rename'
           || op.kind === 'spatial.recolor'
           || op.kind === 'spatial.update'
@@ -1030,14 +1033,49 @@ export function registerInframeMcpTools(
           const current = runtime.overlay.listActive(nowTs ?? Date.now()).find((entry) => entry.op === 'upsert' && entry.id === id);
           if (!current || current.op !== 'upsert') throw new Error(`${op.kind} target "${id}" is not active`);
           const mutation: Record<string, unknown> = {};
-          if (op.kind === 'spatial.move' || op.kind === 'spatial.update') {
+          if (op.kind === 'spatial.move' || op.kind === 'spatial.drag' || op.kind === 'spatial.update') {
             const dx = typeof payload.dx === 'number' ? payload.dx : 0;
             const dy = typeof payload.dy === 'number' ? payload.dy : 0;
             if (payload.rect && typeof payload.rect === 'object') {
               mutation.rect = payload.rect;
-            } else if (dx !== 0 || dy !== 0 || op.kind === 'spatial.move') {
+            } else if (dx !== 0 || dy !== 0 || op.kind === 'spatial.move' || op.kind === 'spatial.drag') {
               mutation.rect = { x: current.rect.x + dx, y: current.rect.y + dy, width: current.rect.width, height: current.rect.height };
             }
+          }
+          if (op.kind === 'spatial.slider') {
+            if (typeof payload.value !== 'number' || !Number.isFinite(payload.value)) {
+              throw new Error('spatial.slider requires finite payload.value');
+            }
+            const existingParameters = current.semantics?.parameters ?? {};
+            const min = typeof payload.min === 'number' ? payload.min : typeof existingParameters.min === 'number' ? existingParameters.min : 0;
+            const max = typeof payload.max === 'number' ? payload.max : typeof existingParameters.max === 'number' ? existingParameters.max : 1;
+            if (!(max > min)) throw new Error('spatial.slider max must be greater than min');
+            const value = Math.max(min, Math.min(max, payload.value));
+            mutation.semantics = {
+              ...(current.semantics ?? { role: 'live_surface' }),
+              interaction: 'slider',
+              parameters: { ...existingParameters, min, max, value },
+            };
+            if (typeof payload.content === 'string') mutation.content = payload.content;
+          }
+          if (op.kind === 'spatial.reorder') {
+            if (typeof payload.zIndex === 'number' && Number.isFinite(payload.zIndex)) {
+              mutation.zIndex = payload.zIndex;
+            } else {
+              const direction = typeof payload.direction === 'string' ? payload.direction : 'forward';
+              const delta = direction === 'front' ? 1_000 : direction === 'back' ? -1_000 : direction === 'backward' ? -1 : 1;
+              mutation.zIndex = (current.zIndex ?? 0) + delta;
+            }
+          }
+          if ((op.kind === 'spatial.update' || op.kind === 'spatial.drag') && typeof payload.zIndex === 'number' && Number.isFinite(payload.zIndex)) {
+            mutation.zIndex = payload.zIndex;
+          }
+          if (op.kind === 'spatial.update' && payload.parameters && typeof payload.parameters === 'object') {
+            mutation.semantics = {
+              ...(current.semantics ?? { role: 'live_surface' }),
+              ...(typeof payload.interaction === 'string' ? { interaction: payload.interaction } : {}),
+              parameters: { ...(current.semantics?.parameters ?? {}), ...payload.parameters as Record<string, number | string | boolean> },
+            };
           }
           if (op.kind === 'spatial.rename') {
             if (typeof payload.content !== 'string' || payload.content.length === 0) {
@@ -1068,6 +1106,8 @@ export function registerInframeMcpTools(
             ...(mutation.rect ? { rect: mutation.rect } : {}),
             ...(mutation.content ? { content: mutation.content } : {}),
             ...(mutation.style ? { style: mutation.style } : {}),
+            ...(mutation.zIndex !== undefined ? { zIndex: mutation.zIndex } : {}),
+            ...(mutation.semantics ? { semantics: mutation.semantics } : {}),
           };
         } else if (op.kind === 'spatial.undo') {
           const steps = typeof payload.steps === 'number' ? payload.steps : 1;
