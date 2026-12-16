@@ -78,6 +78,8 @@ export interface ObserveRequest {
   readonly spokenTs?: TimestampMs;
   readonly candidates?: readonly SceneCandidate[];
   readonly includeRecentMs?: number;
+  /** Optional local long-poll budget for a new native voice trigger/transcript. */
+  readonly waitForVoiceMs?: number;
 }
 
 export interface VisualSample {

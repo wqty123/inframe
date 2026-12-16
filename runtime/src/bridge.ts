@@ -397,6 +397,10 @@ export class InframeRuntime {
     if (this.voiceEvents.length > 128) this.voiceEvents.splice(0, this.voiceEvents.length - 128);
   }
 
+  latestVoiceEventStamp(): number {
+    return this.voiceEvents.reduce((latest, event) => Math.max(latest, event.emittedTsMs ?? event.endMs), 0);
+  }
+
   /** Primitive 1: `inframe.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
@@ -676,6 +680,7 @@ const observeInputSchema = z.object({
   spokenTs: z.number().nonnegative().optional(),
   candidates: z.array(sceneCandidateSchema).max(512).optional(),
   includeRecentMs: z.number().positive().optional(),
+  waitForVoiceMs: z.number().positive().max(30_000).optional(),
 }).strict();
 
 const observeOutputSchema = z.object({
@@ -953,7 +958,19 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: true },
     },
     async (args) => {
-      const result = runtime.observe(args);
+      // MCP is request/response, so the voice trigger itself is exposed as an explicit
+      // local long-poll. The native connector has already long-polled Layer 1; this wait
+      // only bridges the final runtime→agent handoff without any cloud/API cost.
+      const waitMs = args.waitForVoiceMs ?? 0;
+      const baseline = runtime.latestVoiceEventStamp();
+      if (waitMs > 0) {
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline && runtime.latestVoiceEventStamp() <= baseline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+      const { waitForVoiceMs: _waitForVoiceMs, ...request } = args;
+      const result = runtime.observe(request);
       return jsonToolResult(result as unknown as Record<string, unknown>);
     },
   );
