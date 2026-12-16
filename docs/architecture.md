@@ -17,7 +17,9 @@ Single cohesive Node 22+ package containing:
 - `overlay.ts`: Transparent click-through surface scheduler (`OverlaySurfaceManager`) supporting create/update/clear patches with TTL and z-order.
 - `executor.ts`: `ReversibleExecutor` owning the full `prepare → preview → confirm_writes → commit → rollback` lifecycle, hard-protected target blocking (`password_field`, `secure_input`), and instant physical-input preemption with LIFO rollback.
 - `ledger.ts`: Local temporal & spatial recall store (`SqliteRecallLedger` using `node:sqlite` WAL + FTS5 + OS-enforced `PRAGMA locking_mode = EXCLUSIVE`, plus `InMemoryRecallLedger` for tests).
-- `bridge.ts`: `InframeRuntime` lifecycle (`STOPPED → STARTING → ACTIVE ⇄ PAUSED → STOPPING → STOPPED`) and the 4 universal MCP tool handlers, designed to mount directly onto the official `@modelcontextprotocol/server` + `@modelcontextprotocol/node` SDK.
+- `bridge.ts`: `InframeRuntime` lifecycle (`STOPPED → STARTING → ACTIVE ⇄ PAUSED → STOPPING → STOPPED`) and the 4 universal primitives (`observe`, `paint`, `act`, `recall`).
+- `mcp.ts`: Mounts the 4 primitives onto the official `@modelcontextprotocol/server` + `@modelcontextprotocol/node` SDK — in-process `McpServer` factory, `serveStdio` stdio entry (`inframe-mcp` CLI), and strict IPv4 loopback Streamable HTTP (`127.0.0.0/8` bind only, Host/Origin guard → HTTP 403, `toNodeHandler` + `node:http`). Tool errors use the `{ ok: false, error: { code, message } }` envelope; `inframe.act` resolves `ActionOp` descriptors through the host's `actionResolver` and keeps `confirm_writes` fail-closed.
+- `acp.ts`: ACP v1 client handoff — newline-delimited JSON-RPC over agent stdio (`initialize` → `session/new` with Inframe's MCP server injected into `mcpServers` → `session/prompt` / `session/update` / `session/cancel`), agent→client FS/permission requests with fail-closed default deny.
 
 ### Layer B — `native/win-layer1/` (Rust)
 Single lightweight Windows daemon spawned and managed by the Agent plugin:
