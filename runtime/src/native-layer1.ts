@@ -543,7 +543,53 @@ export function segmentationMaskBounds(mask: NativeSegmentationMaskRle): Rect | 
   };
 }
 
-export function roiAroundPoint(
+export type RgbTuple = readonly [number, number, number];
+
+function mixRgb(from: RgbTuple, toward: RgbTuple, amount: number): [number, number, number] {
+    return [
+        Math.round(from[0] * (1 - amount) + toward[0] * amount),
+        Math.round(from[1] * (1 - amount) + toward[1] * amount),
+        Math.round(from[2] * (1 - amount) + toward[2] * amount),
+    ];
+}
+
+function relativeLuminance(rgb: RgbTuple): number {
+    const channel = (value: number) => {
+        const linear = value / 255;
+        return linear <= 0.03928 ? linear / 12.92 : ((linear + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2]);
+}
+
+function contrastRatio(a: RgbTuple, b: RgbTuple): number {
+    const first = relativeLuminance(a);
+    const second = relativeLuminance(b);
+    return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+}
+
+/**
+ * Derive an ink surface from the measured host page rather than using a fixed floating-card
+ * color. A modest neutral blend preserves paper hue/brightness while making repeated
+ * annotations visually consistent; text is then chosen by WCAG contrast against that surface.
+ */
+export function adaptiveOverlayStyle(paperRgb: RgbTuple): {
+    readonly backgroundRgb: [number, number, number];
+    readonly textRgb: [number, number, number];
+    readonly accentRgb: [number, number, number];
+} {
+    const paperLuminance = 0.2126 * paperRgb[0] + 0.7152 * paperRgb[1] + 0.0722 * paperRgb[2];
+    const lightSurface = paperLuminance >= 140;
+    const backgroundRgb = lightSurface
+        ? mixRgb(paperRgb, [248, 246, 238], 0.22)
+        : mixRgb(paperRgb, [22, 28, 34], 0.32);
+    const darkInk: [number, number, number] = [28, 32, 36];
+    const lightInk: [number, number, number] = [242, 244, 238];
+    const textRgb = contrastRatio(backgroundRgb, darkInk) >= contrastRatio(backgroundRgb, lightInk) ? darkInk : lightInk;
+    const accentRgb: [number, number, number] = lightSurface ? [38, 96, 164] : [118, 184, 255];
+    return { backgroundRgb, textRgb, accentRgb };
+}
+
+function roiAroundPoint(
   point: { readonly x: number; readonly y: number },
   screenWidth = 0,
   screenHeight = 0,
@@ -700,15 +746,9 @@ export class Layer1RuntimeConnector {
     }
     if (!best || bestDistance > 512) return op;
     const paper = best.marginWhitespaceRatio > 0.35 ? best.marginRgb : best.backgroundRgb;
-    const luminance = 0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2];
-    const lightSurface = luminance >= 140;
     return {
       ...op,
-      style: {
-        backgroundRgb: lightSurface ? [252, 250, 242] : [24, 30, 36],
-        textRgb: lightSurface ? [28, 32, 36] : [242, 244, 238],
-        accentRgb: lightSurface ? [38, 96, 164] : [118, 184, 255],
-      },
+      style: adaptiveOverlayStyle(paper),
     };
   }
 

@@ -5,6 +5,7 @@ import {
   InframeRuntime,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
+  adaptiveOverlayStyle,
   inferStableHostKey,
   layer1SceneCandidates,
   type Layer1Rpc,
@@ -313,5 +314,18 @@ describe('issue #37 local fast-path behavior', () => {
     } finally {
       await runtime.stop();
     }
+  });
+});
+
+
+describe('adaptiveOverlayStyle', () => {
+  it('preserves paper hue while choosing contrasting ink', () => {
+    const sepia = adaptiveOverlayStyle([240, 220, 180]);
+    assert.equal(sepia.backgroundRgb[0] > sepia.backgroundRgb[1] && sepia.backgroundRgb[1] > sepia.backgroundRgb[2], true);
+    assert.equal(Math.max(...sepia.textRgb) < 100, true);
+
+    const navy = adaptiveOverlayStyle([10, 20, 40]);
+    assert.equal(navy.backgroundRgb[2] > navy.backgroundRgb[0], true);
+    assert.equal(Math.min(...navy.textRgb) > 200, true);
   });
 });

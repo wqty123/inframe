@@ -25,6 +25,9 @@ def tool(name,args,timeout=5):
     if isinstance(result,dict) and result.get('isError'): raise RuntimeError(result)
     return (result or {}).get('structuredContent',result)
 
+def lum(rgb):
+    return 0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2]
+
 def paint_at(pid,x,y):
     return tool('inframe.paint',{'op':{'op':'upsert','id':pid,'kind':'callout','content':pid,'rect':{'x':x-60,'y':y-24,'width':120,'height':48},'ttlMs':10000}})
 
@@ -66,12 +69,19 @@ try:
     paint_at('adaptive-dark',cx+1,cy)
     obs=tool('inframe.observe',{})
     dark_style=style_of(obs,'adaptive-dark')
+    root.configure(bg='#f0dcb4')
+    foreground(hwnd); win32api.SetCursorPos((cx+2,cy)); root.update(); time.sleep(.28)
+    paint_at('adaptive-sepia',cx+2,cy)
+    obs=tool('inframe.observe',{})
+    sepia_style=style_of(obs,'adaptive-sepia')
     checks={
-        'white_surface_adapted': white_style is not None and white_style.get('backgroundRgb')==[252,250,242] and white_style.get('textRgb')==[28,32,36],
-        'dark_surface_adapted': dark_style is not None and dark_style.get('backgroundRgb')==[24,30,36] and dark_style.get('textRgb')==[242,244,238],
+        'white_surface_adapted': white_style is not None and lum(white_style.get('backgroundRgb'))>180 and lum(white_style.get('textRgb'))<100,
+        'dark_surface_adapted': dark_style is not None and lum(dark_style.get('backgroundRgb'))<100 and lum(dark_style.get('textRgb'))>180,
+        'sepia_hue_preserved': sepia_style is not None and sepia_style.get('backgroundRgb')[0]>sepia_style.get('backgroundRgb')[1]>sepia_style.get('backgroundRgb')[2],
+        'sepia_text_contrasts': sepia_style is not None and lum(sepia_style.get('textRgb'))<100,
         'visual_samples_present': len(obs.get('visualSamples',[])) > 0,
     }
-    result={'pass':all(checks.values()),'checks':checks,'whiteStyle':white_style,'darkStyle':dark_style,'visualSamples':obs.get('visualSamples',[])[:2]}
+    result={'pass':all(checks.values()),'checks':checks,'whiteStyle':white_style,'darkStyle':dark_style,'sepiaStyle':sepia_style,'visualSamples':obs.get('visualSamples',[])[:2]}
 finally:
     try: tool('inframe.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
