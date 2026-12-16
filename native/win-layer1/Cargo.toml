@@ -32,6 +32,14 @@ path = "src/bin/gl3_fixture.rs"
 test = false
 bench = false
 
+# Two controlled top-level windows for the live issue #35 desktop E2E
+# (`runtime/test/overlay-live-e2e.test.ts`).
+[[bin]]
+name = "inframe-anchor-fixture"
+path = "src/bin/anchor_fixture.rs"
+test = false
+bench = false
+
 [features]
 default = ["uia"]
 # UIA control-tree sensing via the `uiautomation` crate. Kept as an explicit

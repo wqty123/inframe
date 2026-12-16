@@ -498,7 +498,11 @@ describe('NativeLayer1Client process lifecycle', () => {
           ok: true,
           result: {
             foregroundHwnd: 42,
-            windowCount: 3,
+            windowCount: 2,
+            windows: [
+              { hwnd: 42, zOrder: 0, visible: true, minimized: false, clientRect: { x: 0, y: 0, width: 800, height: 600 } },
+              { hwnd: 7, zOrder: 1, visible: true, minimized: false, clientRect: { x: 900, y: 0, width: 300, height: 200 } },
+            ],
             target: { hwnd: 42, foreground: true, minimized: false, anchoredVisible: true, visibleRects: [{ x: 10, y: 20, width: 100, height: 50 }] },
             policy: 'on_foreground',
           },
@@ -510,6 +514,8 @@ describe('NativeLayer1Client process lifecycle', () => {
     const snapshot = await h.client.anchorSnapshot(42, 'follow_surface');
     assert.equal(snapshot.target.anchoredVisible, true);
     assert.equal(snapshot.target.visibleRects[0]!.width, 100);
+    assert.equal(snapshot.windows.length, 2);
+    assert.equal(snapshot.windows[0]!.zOrder, 0);
     await h.client.anchorWatch(false);
     const polled = await h.client.anchorPoll();
     assert.deepEqual(polled.events, []);

@@ -7,11 +7,32 @@
  * one `overlay/apply` batch, so an Alt+Tab or partial occlusion hides/clips
  * bound annotations within a single frame while untouched ops are not redrawn.
  */
-import type { NativeLayer1Client, NativePaintOp } from './native-ipc.js';
+import type { NativeAnchorSnapshot, NativeLayer1Client, NativePaintOp } from './native-ipc.js';
 import { projectAnchoredPaintOps, type SurfaceSnapshot } from './surface.js';
 import type { PaintOp } from './types.js';
 
 type Upsert = Extract<PaintOp, { op: 'upsert' }>;
+
+/**
+ * Adapts the daemon `anchor/snapshot` wire response (full live Z-order list,
+ * own overlay excluded) into the pure `SurfaceSnapshot` used by projection.
+ */
+export function surfaceSnapshotFromNative(
+  snapshot: NativeAnchorSnapshot,
+  policy?: 'on_foreground' | 'follow_surface',
+): SurfaceSnapshot {
+  return {
+    foregroundHwnd: snapshot.foregroundHwnd,
+    windows: snapshot.windows.map((w) => ({
+      hwnd: w.hwnd,
+      zOrder: w.zOrder,
+      visible: w.visible,
+      minimized: w.minimized,
+      clientRect: w.clientRect,
+    })),
+    policy: policy ?? snapshot.policy,
+  };
+}
 
 /** Converts a runtime paint op to the daemon wire shape, dropping `anchor` and keeping `style`. */
 export function toNativePaintOp(op: PaintOp): NativePaintOp {

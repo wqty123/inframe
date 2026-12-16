@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { NativeOverlaySyncer, toNativePaintOp } from '../src/overlay-sync.js';
+import { NativeOverlaySyncer, surfaceSnapshotFromNative, toNativePaintOp } from '../src/overlay-sync.js';
 import type { NativePaintOp } from '../src/native-ipc.js';
 import type { PaintOp, PaperAdaptiveHint, WindowAnchor } from '../src/index.js';
 import type { SurfaceSnapshot } from '../src/surface.js';
@@ -54,6 +54,28 @@ class FakeOverlayClient {
 }
 
 describe('P3 overlay sync — runtime ops to daemon with anchor clipping and paper style', () => {
+  it('adapts the daemon anchor/snapshot wire shape into a SurfaceSnapshot', () => {
+    const adapted = surfaceSnapshotFromNative({
+      foregroundHwnd: 700,
+      windowCount: 2,
+      windows: [
+        { hwnd: 700, zOrder: 0, visible: true, minimized: false, clientRect: { x: 100, y: 50, width: 800, height: 600 } },
+        { hwnd: 900, zOrder: 1, visible: true, minimized: false, clientRect: { x: 1000, y: 600, width: 300, height: 200 } },
+      ],
+      target: { hwnd: 700, foreground: true, minimized: false, anchoredVisible: true, visibleRects: [] },
+      policy: 'follow_surface',
+    });
+    assert.deepEqual(adapted, {
+      foregroundHwnd: 700,
+      windows: [
+        { hwnd: 700, zOrder: 0, visible: true, minimized: false, clientRect: { x: 100, y: 50, width: 800, height: 600 } },
+        { hwnd: 900, zOrder: 1, visible: true, minimized: false, clientRect: { x: 1000, y: 600, width: 300, height: 200 } },
+      ],
+      policy: 'follow_surface',
+    });
+    assert.equal(surfaceSnapshotFromNative({ ...adapted, windows: adapted.windows, target: { hwnd: 700, foreground: true, minimized: false, anchoredVisible: true, visibleRects: [] }, policy: 'on_foreground', windowCount: 2 }, 'follow_surface').policy, 'follow_surface');
+  });
+
   it('converts runtime upserts to daemon ops preserving style and dropping anchor', () => {
     const native = toNativePaintOp(note);
     assert.deepEqual(native, {

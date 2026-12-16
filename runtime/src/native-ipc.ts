@@ -350,11 +350,24 @@ export interface NativeSurfaceVisibility {
   readonly visibleRects: readonly NativeAnchorRect[];
 }
 
+export interface NativeWindowSurface {
+  readonly hwnd: number;
+  /** 0 = topmost visible top-level window in Z-order enumeration. */
+  readonly zOrder: number;
+  readonly visible: boolean;
+  readonly minimized: boolean;
+  /** Screen-space rectangle of the window (client area for popup overlays). */
+  readonly clientRect: NativeRect;
+}
+
 export interface NativeAnchorSnapshot {
   readonly foregroundHwnd: number;
   readonly windowCount: number;
+  /** Full top-level Z-order list, excluding the daemon's own overlay window. */
+  readonly windows: readonly NativeWindowSurface[];
   readonly target: NativeSurfaceVisibility;
   readonly policy: 'on_foreground' | 'follow_surface';
+  readonly captureQpcMs?: number;
 }
 
 export interface NativeAnchorEvent {

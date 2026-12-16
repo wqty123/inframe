@@ -308,6 +308,7 @@ impl WinEventWatcher {
 #[cfg(windows)]
 pub fn capture_snapshot() -> Result<SurfaceSnapshot, String> {
     use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
     };
@@ -318,6 +319,21 @@ pub fn capture_snapshot() -> Result<SurfaceSnapshot, String> {
     ) -> windows::Win32::Foundation::BOOL {
         let list = &mut *(lparam.0 as *mut Vec<WindowSurface>);
         if IsWindowVisible(hwnd).as_bool() {
+            // DWM-cloaked windows (suspended UWP apps, shell/input helper
+            // windows) are enumerated as visible but paint nothing and must
+            // never count as occluders of the host surface.
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                4,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return true.into();
+            }
             let mut rect = windows::Win32::Foundation::RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() {
                 let z_order = list.len();
@@ -350,11 +366,46 @@ pub fn capture_snapshot() -> Result<SurfaceSnapshot, String> {
     Err("anchor snapshot requires Windows".into())
 }
 
+/// Returns a copy of the live snapshot with `excluded` HWNDs removed and
+/// `z_order` re-indexed densely from 0. The daemon excludes its own topmost
+/// click-through overlay so it never counts as an occluder of the host surface.
+pub fn exclude_windows(snapshot: &SurfaceSnapshot, excluded: &[i64]) -> SurfaceSnapshot {
+    let mut windows = Vec::with_capacity(snapshot.windows.len());
+    for window in &snapshot.windows {
+        if excluded.contains(&window.hwnd) {
+            continue;
+        }
+        let mut copy = window.clone();
+        copy.z_order = windows.len();
+        windows.push(copy);
+    }
+    SurfaceSnapshot { foreground_hwnd: snapshot.foreground_hwnd, windows }
+}
+
 pub fn snapshot_json(snapshot: &SurfaceSnapshot, hwnd: i64, policy: VisibilityPolicy) -> Value {
     let visibility = surface_visibility(hwnd, snapshot, policy);
+    let windows: Vec<Value> = snapshot
+        .windows
+        .iter()
+        .map(|w| {
+            json!({
+                "hwnd": w.hwnd,
+                "zOrder": w.z_order,
+                "visible": w.visible,
+                "minimized": w.minimized,
+                "clientRect": {
+                    "x": w.client_rect.x,
+                    "y": w.client_rect.y,
+                    "width": w.client_rect.width,
+                    "height": w.client_rect.height,
+                },
+            })
+        })
+        .collect();
     json!({
         "foregroundHwnd": snapshot.foreground_hwnd,
         "windowCount": snapshot.windows.len(),
+        "windows": windows,
         "target": visibility,
         "policy": match policy { VisibilityPolicy::OnForeground => "on_foreground", VisibilityPolicy::FollowSurface => "follow_surface" },
     })
@@ -420,6 +471,25 @@ mod tests {
         assert_eq!(json["foregroundHwnd"], 1);
         assert_eq!(json["target"]["anchoredVisible"], true);
         assert_eq!(json["target"]["visibleRects"][0]["width"], 200);
+        assert_eq!(json["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(json["windows"][0]["hwnd"], 1);
+        assert_eq!(json["windows"][0]["zOrder"], 0);
+        assert_eq!(json["windows"][0]["clientRect"]["x"], 100);
+    }
+
+    #[test]
+    fn overlay_self_window_is_excluded_from_snapshot_and_z_order_compacted() {
+        let snapshot = SurfaceSnapshot {
+            foreground_hwnd: 1,
+            windows: vec![win(900, 0, 0, false), win(1, 1, 100, false), win(2, 2, 300, false)],
+        };
+        let filtered = exclude_windows(&snapshot, &[900]);
+        assert_eq!(filtered.windows.iter().map(|w| w.hwnd).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(filtered.windows[0].z_order, 0);
+        assert_eq!(filtered.windows[1].z_order, 1);
+        let json = snapshot_json(&filtered, 1, VisibilityPolicy::OnForeground);
+        assert_eq!(json["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(json["target"]["anchoredVisible"], true);
     }
 
     /// Live probe: installs real `SetWinEventHook`s, focuses an owned probe

@@ -787,6 +787,12 @@ impl Daemon {
                     Some(other) => return Err(IpcError::new("INVALID_PARAMS", format!("unknown anchor policy '{other}'"))),
                 };
                 let snapshot = capture_snapshot().map_err(|e| IpcError::new("ANCHOR_UNAVAILABLE", e))?;
+                // Our own topmost click-through overlay must never be treated as
+                // an occluder of the host surface it annotates.
+                let snapshot = match self.overlay.as_ref().and_then(|o| o.info().ok()) {
+                    Some(info) => crate::anchor::exclude_windows(&snapshot, &[info.hwnd]),
+                    None => snapshot,
+                };
                 let mut out = snapshot_json(&snapshot, p.hwnd, policy);
                 out["captureQpcMs"] = json!(self.next_capture_qpc_ms());
                 Ok(out)
