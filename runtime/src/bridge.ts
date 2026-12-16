@@ -101,6 +101,8 @@ export class InframeRuntime {
   private speculativeContext: SpeculativeLocalContext | undefined;
   private state: RuntimeState = 'STOPPED';
   private sessionToken: string | null = null;
+  private spatialOverlayListener: ((op: PaintOp) => void | Promise<void>) | null = null;
+  private spatialOverlaySyncChain: Promise<void> = Promise.resolve();
 
   constructor(options: InframeRuntimeOptions = {}) {
     this.executor = new ReversibleExecutor({
@@ -246,12 +248,35 @@ export class InframeRuntime {
     return this.activeSpatialBranches.get(hostKey) ?? 'main';
   }
 
+  /** Registers the platform overlay sink used only for runtime-initiated Spatial LayerFS
+   * restoration/rewind operations. Ordinary model paints already flow through the MCP paintSink;
+   * this listener closes the gap for branch mounts and rewinds, which mutate overlay state inside
+   * the runtime rather than arriving as new external paint calls.
+   */
+  setSpatialOverlayListener(listener: ((op: PaintOp) => void | Promise<void>) | null): void {
+    this.spatialOverlayListener = listener;
+  }
+
+  /** Waits for Spatial LayerFS overlay restoration ops queued so far to reach the native sink. */
+  async flushSpatialOverlaySync(): Promise<void> {
+    await this.spatialOverlaySyncChain;
+  }
+
+  private queueSpatialOverlayOp(op: PaintOp): void {
+    const listener = this.spatialOverlayListener;
+    if (!listener) return;
+    this.spatialOverlaySyncChain = this.spatialOverlaySyncChain
+      .then(() => listener(op))
+      .catch(() => {});
+  }
+
   private applyOverlayUntracked(op: PaintOp, nowTs = Date.now()): void {
     this.overlay.apply(op, nowTs);
     const materialized = op.op === 'clear_all'
       ? undefined
       : this.overlay.get('id' in op ? op.id : op.streamId);
     this.spatialObjects.updateFromPaint(op, nowTs, materialized);
+    this.queueSpatialOverlayOp(op);
   }
 
   private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now()): void {
@@ -948,6 +973,7 @@ export function registerInframeMcpTools(
         } else {
           throw new Error(`Unsupported spatial action kind "${op.kind}"`);
         }
+        await runtime.flushSpatialOverlaySync();
         runtime.ledger.append({
           ts: nowTs ?? Date.now(),
           kind: 'spatial_act',

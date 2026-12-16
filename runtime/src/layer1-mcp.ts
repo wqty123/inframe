@@ -50,6 +50,10 @@ export async function startLayer1McpRuntime(
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.observe !== undefined ? { observe: options.observe } : {}),
   });
+  runtime.setSpatialOverlayListener(async (op) => {
+    const prepared = await connector.preparePaintOp(op);
+    await connector.paintNativeOnly(prepared);
+  });
   let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
   try {
     if (options.validateConnection ?? true) {
@@ -61,7 +65,7 @@ export async function startLayer1McpRuntime(
       ...options.server,
       actionDriver,
       paintSink: async (op) => {
-        const adapted = connector.adaptPaintOp(op);
+        const adapted = await connector.preparePaintOp(op);
         await connector.paintNativeOnly(adapted);
         return adapted;
       },

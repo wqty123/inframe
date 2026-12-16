@@ -124,6 +124,36 @@ test('InframeRuntime tracks paint in Spatial LayerFS and rewinds visible overlay
   }
 });
 
+test('Spatial LayerFS restoration notifies the platform overlay sink in order', async () => {
+  const { InframeRuntime } = await import('../src/bridge.js');
+  const runtime = new InframeRuntime();
+  const forwarded: PaintOp[] = [];
+  runtime.setSpatialOverlayListener(async (op) => {
+    forwarded.push(op);
+  });
+  await runtime.start();
+  try {
+    runtime.paint({
+      ...patch,
+      semantics: { role: 'annotation', targetHostKey: host.hostKey },
+    }, 1000);
+    runtime.commitSpatialWorkspace(host.hostKey, 'main', 'note', 1100);
+    runtime.paint({
+      ...patch,
+      content: 'second note',
+      semantics: { role: 'annotation', targetHostKey: host.hostKey },
+    }, 1200);
+    assert.equal(runtime.rewindSpatialWorkspace(host.hostKey, 'main', 1, 1300), true);
+    await runtime.flushSpatialOverlaySync();
+    const restored = forwarded.at(-1);
+    assert.equal(restored?.op, 'upsert');
+    assert.equal(restored?.op === 'upsert' && restored.id, patch.id);
+    assert.equal(restored?.op === 'upsert' && restored.content, 'first note');
+  } finally {
+    await runtime.stop();
+  }
+});
+
 test('SQLite LayerFS enforces optimistic state versions and paginates deduped history blobs', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-state-'));
   const dbPath = path.join(dir, 'spatial.sqlite');

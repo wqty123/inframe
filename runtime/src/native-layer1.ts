@@ -710,8 +710,12 @@ export class Layer1RuntimeConnector {
     this.pendingAppResponseAt = performance.now();
   }
 
+  async preparePaintOp(op: PaintOp): Promise<PaintOp> {
+    return this.withStableHostIdentity(this.adaptPaintOp(op));
+  }
+
   async paint(op: PaintOp) {
-    const adapted = await this.withStableHostIdentity(this.adaptPaintOp(op));
+    const adapted = await this.preparePaintOp(op);
     const active = this.runtime.paint(adapted);
     await this.paintNativeOnly(adapted);
     return active;
