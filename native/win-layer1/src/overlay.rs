@@ -132,6 +132,29 @@ pub fn subtract_rect(base: Rect, cut: Rect) -> Vec<Rect> {
     out
 }
 
+/// Convert an anchor/current scroll ratio pair into approximate content pixels moved.
+/// UIA exposes the scroll position as a 0..100 percentage of the scrollable range and
+/// the view size as a percentage of the full content extent.
+pub fn scroll_delta_px(
+    anchor_ratio: f32,
+    current_ratio: f32,
+    view_size_percent: f32,
+    viewport_px: u32,
+) -> f32 {
+    if !anchor_ratio.is_finite()
+        || !current_ratio.is_finite()
+        || !view_size_percent.is_finite()
+        || view_size_percent <= 0.0
+        || view_size_percent >= 100.0
+    {
+        return 0.0;
+    }
+    let viewport = viewport_px as f32;
+    let content_px = viewport * 100.0 / view_size_percent;
+    let scrollable_px = (content_px - viewport).max(0.0);
+    (current_ratio - anchor_ratio) * scrollable_px
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +203,14 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn scroll_delta_uses_view_size_to_estimate_content_travel() {
+        // 50% view means content is 2x viewport, so the full scrollable range is viewport px.
+        assert_eq!(scroll_delta_px(0.25, 0.75, 50.0, 600), 300.0);
+        assert_eq!(scroll_delta_px(0.0, 1.0, 100.0, 600), 0.0);
+    }
+
+    #[test]
     fn rect_subtraction_splits_top_bottom_left_right() {
         let base = Rect {
             x: 0,
@@ -208,7 +239,7 @@ mod platform {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -233,6 +264,10 @@ mod platform {
         SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
         WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_POPUP,
     };
+
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::Handle as UiaHandle;
+    use uiautomation::UIAutomation;
 
     const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
     const WM_INFRAME_REGION: u32 = WM_APP + 42;
@@ -566,6 +601,59 @@ mod platform {
         }
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct LiveScrollState {
+        x_ratio: Option<f32>,
+        y_ratio: Option<f32>,
+        x_view_percent: f32,
+        y_view_percent: f32,
+    }
+
+    fn query_uia_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
+        let automation = UIAutomation::new().ok()?;
+        let element = automation
+            .element_from_handle(UiaHandle::from(hwnd_value))
+            .ok()?;
+        let pattern = element.get_pattern::<UIScrollPattern>().ok()?;
+        let ratio = |percent: f64| {
+            if percent.is_finite() && percent >= 0.0 {
+                Some((percent / 100.0) as f32)
+            } else {
+                None
+            }
+        };
+        let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
+        let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
+        if x_ratio.is_none() && y_ratio.is_none() {
+            return None;
+        }
+        Some(LiveScrollState {
+            x_ratio,
+            y_ratio,
+            x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
+            y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
+        })
+    }
+
+    fn live_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
+        static CACHE: std::sync::OnceLock<
+            Mutex<std::collections::HashMap<isize, (Instant, Option<LiveScrollState>)>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(cache) = cache.lock() {
+            if let Some((ts, state)) = cache.get(&hwnd_value) {
+                if ts.elapsed() < Duration::from_millis(100) {
+                    return *state;
+                }
+            }
+        }
+        let state = query_uia_scroll_state(hwnd_value);
+        if let Ok(mut cache) = cache.lock() {
+            cache.insert(hwnd_value, (Instant::now(), state));
+        }
+        state
+    }
+
     fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
         let Some(anchor) = patch.anchor else {
             return patch.rect;
@@ -592,6 +680,32 @@ mod platform {
                 anchor.rect.height * client.height as f32,
             ),
         };
+        let mut x = x;
+        let mut y = y;
+        if anchor.scroll_x_ratio.is_some() || anchor.scroll_y_ratio.is_some() {
+            if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+                if let (Some(anchor_ratio), Some(current_ratio)) =
+                    (anchor.scroll_x_ratio, scroll.x_ratio)
+                {
+                    x -= scroll_delta_px(
+                        anchor_ratio,
+                        current_ratio,
+                        scroll.x_view_percent,
+                        client.width.max(0) as u32,
+                    );
+                }
+                if let (Some(anchor_ratio), Some(current_ratio)) =
+                    (anchor.scroll_y_ratio, scroll.y_ratio)
+                {
+                    y -= scroll_delta_px(
+                        anchor_ratio,
+                        current_ratio,
+                        scroll.y_view_percent,
+                        client.height.max(0) as u32,
+                    );
+                }
+            }
+        }
         Rect {
             x: client.x + x.round() as i32,
             y: client.y + y.round() as i32,

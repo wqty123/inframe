@@ -2005,24 +2005,58 @@ impl Drop for SherpaSileroVad {
     }
 }
 
+pub fn sam_resized_dimensions(width: u32, height: u32, longest_side: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || longest_side == 0 {
+        return (0, 0);
+    }
+    let longest = width.max(height) as f32;
+    let scale = longest_side as f32 / longest;
+    (
+        (width as f32 * scale).round().max(1.0) as u32,
+        (height as f32 * scale).round().max(1.0) as u32,
+    )
+}
+
+fn preprocess_sam_hwc(frame: ImageFrame<'_>, longest_side: u32) -> AiResult<(u32, u32, Vec<f32>)> {
+    frame.validate()?;
+    let (out_width, out_height) = sam_resized_dimensions(frame.width, frame.height, longest_side);
+    if out_width == 0 || out_height == 0 {
+        return Err(AiError::InvalidConfig(
+            "MobileSAM longest_side must be positive".into(),
+        ));
+    }
+    let mut out = vec![0.0f32; out_width as usize * out_height as usize * 3];
+    for y in 0..out_height as usize {
+        let src_y = ((y as f32 + 0.5) * frame.height as f32 / out_height as f32 - 0.5)
+            .clamp(0.0, frame.height.saturating_sub(1) as f32);
+        for x in 0..out_width as usize {
+            let src_x = ((x as f32 + 0.5) * frame.width as f32 / out_width as f32 - 0.5)
+                .clamp(0.0, frame.width.saturating_sub(1) as f32);
+            let dst = (y * out_width as usize + x) * 3;
+            let (r, g, b) = sample_bilinear_clamped(frame, src_x, src_y);
+            out[dst] = r;
+            out[dst + 1] = g;
+            out[dst + 2] = b;
+        }
+    }
+    Ok((out_width, out_height, out))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileSamConfig {
     pub encoder_path: PathBuf,
     pub decoder_path: PathBuf,
-    pub input_width: u32,
-    pub input_height: u32,
-    pub normalization: ImageNormalization,
+    /// SAM's longest-side resize before the exported encoder pads to its square ViT input.
+    pub longest_side: u32,
 }
 
 impl Default for MobileSamConfig {
     fn default() -> Self {
         Self {
-            encoder_path: PathBuf::from("mobilesam.encoder.onnx"),
-            decoder_path: PathBuf::from("mobilesam.decoder.onnx"),
-            input_width: 1024,
-            input_height: 1024,
-            normalization: ImageNormalization::imagenet(),
+            encoder_path: PathBuf::from("mobile_sam_image_encoder.onnx"),
+            decoder_path: PathBuf::from("sam_mask_decoder_single.onnx"),
+            longest_side: 1024,
         }
     }
 }
@@ -2032,6 +2066,8 @@ pub struct SamImageEmbedding {
     data: Vec<f32>,
     original_width: u32,
     original_height: u32,
+    resized_width: u32,
+    resized_height: u32,
 }
 
 /// MobileSAM image encoder + prompt decoder hosted on the shared DirectML runtime.
@@ -2053,21 +2089,10 @@ impl MobileSam {
     }
 
     pub fn encode_image(&mut self, frame: ImageFrame<'_>) -> AiResult<SamImageEmbedding> {
-        let pixels = preprocess_image_nchw(
-            frame,
-            self.config.input_width,
-            self.config.input_height,
-            self.config.normalization,
-        )?;
-        let input = Tensor::from_array((
-            vec![
-                1_i64,
-                3,
-                self.config.input_height as i64,
-                self.config.input_width as i64,
-            ],
-            pixels,
-        ))?;
+        let (resized_width, resized_height, pixels) =
+            preprocess_sam_hwc(frame, self.config.longest_side)?;
+        let input =
+            Tensor::from_array((vec![resized_height as i64, resized_width as i64, 3], pixels))?;
         let outputs = self.encoder.run(ort::inputs![input])?;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         Ok(SamImageEmbedding {
@@ -2075,6 +2100,8 @@ impl MobileSam {
             data: data.to_vec(),
             original_width: frame.width,
             original_height: frame.height,
+            resized_width,
+            resized_height,
         })
     }
 
@@ -2083,8 +2110,8 @@ impl MobileSam {
         embedding: &SamImageEmbedding,
         point: PointPrompt,
     ) -> AiResult<SegmentationMask> {
-        let scale_x = self.config.input_width as f32 / embedding.original_width.max(1) as f32;
-        let scale_y = self.config.input_height as f32 / embedding.original_height.max(1) as f32;
+        let scale_x = embedding.resized_width as f32 / embedding.original_width.max(1) as f32;
+        let scale_y = embedding.resized_height as f32 / embedding.original_height.max(1) as f32;
         let embedding_tensor =
             Tensor::from_array((embedding.shape.clone(), embedding.data.clone()))?;
         let point_coords = Tensor::from_array((
@@ -2189,6 +2216,183 @@ pub fn resize_mask_nearest(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LetterboxTransform {
+    scale: f32,
+    pad_x: f32,
+    pad_y: f32,
+    input_width: u32,
+    input_height: u32,
+}
+
+fn round_up_to_multiple(value: u32, multiple: u32) -> u32 {
+    if multiple == 0 {
+        return value;
+    }
+    value.div_ceil(multiple) * multiple
+}
+
+fn omniparser_letterbox(
+    frame_width: u32,
+    frame_height: u32,
+    long_side_scale: f32,
+    min_long_side: u32,
+    max_long_side: u32,
+) -> Option<LetterboxTransform> {
+    if frame_width == 0 || frame_height == 0 || min_long_side == 0 || max_long_side == 0 {
+        return None;
+    }
+    let long_side = frame_width.max(frame_height) as f32;
+    let target_long = (long_side * long_side_scale.max(0.01))
+        .round()
+        .clamp(min_long_side as f32, max_long_side as f32);
+    let scale = target_long / long_side;
+    let resized_width = (frame_width as f32 * scale).round().max(1.0) as u32;
+    let resized_height = (frame_height as f32 * scale).round().max(1.0) as u32;
+    let input_width = round_up_to_multiple(resized_width, 32);
+    let input_height = round_up_to_multiple(resized_height, 32);
+    Some(LetterboxTransform {
+        scale,
+        pad_x: (input_width.saturating_sub(resized_width)) as f32 * 0.5,
+        pad_y: (input_height.saturating_sub(resized_height)) as f32 * 0.5,
+        input_width,
+        input_height,
+    })
+}
+
+fn preprocess_omniparser_letterbox(
+    frame: ImageFrame<'_>,
+    transform: LetterboxTransform,
+) -> AiResult<Vec<f32>> {
+    frame.validate()?;
+    let width = transform.input_width as usize;
+    let height = transform.input_height as usize;
+    let plane = width * height;
+    let mut out = vec![114.0 / 255.0; 3 * plane];
+    for y in 0..height {
+        for x in 0..width {
+            let resized_x = x as f32 - transform.pad_x;
+            let resized_y = y as f32 - transform.pad_y;
+            let src_x = resized_x / transform.scale;
+            let src_y = resized_y / transform.scale;
+            if src_x < 0.0
+                || src_y < 0.0
+                || src_x > frame.width.saturating_sub(1) as f32
+                || src_y > frame.height.saturating_sub(1) as f32
+            {
+                continue;
+            }
+            let dst = y * width + x;
+            let (r, g, b) = sample_bilinear_clamped(frame, src_x, src_y);
+            for (channel, value) in [r, g, b].into_iter().enumerate() {
+                out[channel * plane + dst] = value / 255.0;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RawDetection {
+    score: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+}
+
+fn sigmoid(value: f32) -> f32 {
+    1.0 / (1.0 + (-value).exp())
+}
+
+fn decode_omniparser_stride(
+    cls_shape: &[i64],
+    cls: &[f32],
+    box_shape: &[i64],
+    boxes: &[f32],
+    stride: f32,
+    threshold: f32,
+    transform: LetterboxTransform,
+) -> Vec<RawDetection> {
+    if cls_shape.len() != 4 || box_shape.len() != 4 {
+        return Vec::new();
+    }
+    let height = usize::try_from(cls_shape[2]).unwrap_or(0);
+    let width = usize::try_from(cls_shape[3]).unwrap_or(0);
+    if height == 0 || width == 0 || box_shape[1] != 4 {
+        return Vec::new();
+    }
+    let cells = height * width;
+    if cls.len() < cells || boxes.len() < cells * 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let cell = y * width + x;
+            let score = sigmoid(cls[cell]);
+            if score < threshold {
+                continue;
+            }
+            let l = boxes[cell] * stride;
+            let t = boxes[cells + cell] * stride;
+            let r = boxes[cells * 2 + cell] * stride;
+            let b = boxes[cells * 3 + cell] * stride;
+            let cx = x as f32 + 0.5;
+            let cy = y as f32 + 0.5;
+            let x1 = (cx * stride - l - transform.pad_x) / transform.scale;
+            let y1 = (cy * stride - t - transform.pad_y) / transform.scale;
+            let x2 = (cx * stride + r - transform.pad_x) / transform.scale;
+            let y2 = (cy * stride + b - transform.pad_y) / transform.scale;
+            if x2 > x1 && y2 > y1 {
+                out.push(RawDetection {
+                    score,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn detection_iou(a: RawDetection, b: RawDetection) -> f32 {
+    let x1 = a.x1.max(b.x1);
+    let y1 = a.y1.max(b.y1);
+    let x2 = a.x2.min(b.x2);
+    let y2 = a.y2.min(b.y2);
+    let intersection = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    if intersection <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
+    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
+    intersection / (area_a + area_b - intersection).max(f32::EPSILON)
+}
+
+fn nms_detections(
+    mut detections: Vec<RawDetection>,
+    iou_threshold: f32,
+    max_boxes: usize,
+) -> Vec<RawDetection> {
+    detections.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<RawDetection> = Vec::new();
+    'outer: for detection in detections {
+        for existing in &kept {
+            if detection_iou(detection, *existing) > iou_threshold {
+                continue 'outer;
+            }
+        }
+        kept.push(detection);
+        if kept.len() >= max_boxes {
+            break;
+        }
+    }
+    kept
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopElement {
@@ -2208,16 +2412,26 @@ pub struct OmniParserConfig {
     pub input_height: u32,
     pub normalization: ImageNormalization,
     pub score_threshold: f32,
+    pub long_side_scale: f32,
+    pub min_long_side: u32,
+    pub max_long_side: u32,
+    pub nms_iou: f32,
+    pub max_boxes: usize,
 }
 
 impl Default for OmniParserConfig {
     fn default() -> Self {
         Self {
-            model_path: PathBuf::from("omniparser-v2.onnx"),
+            model_path: PathBuf::from("omniparser_icon_detect.onnx"),
             input_width: 1024,
             input_height: 1024,
-            normalization: ImageNormalization::imagenet(),
-            score_threshold: 0.35,
+            normalization: ImageNormalization::zero_to_one(),
+            score_threshold: 0.05,
+            long_side_scale: 0.6667,
+            min_long_side: 640,
+            max_long_side: 2560,
+            nms_iou: 0.1,
+            max_boxes: 300,
         }
     }
 }
@@ -2236,24 +2450,58 @@ impl OmniParserDetector {
     }
 
     pub fn detect(&mut self, frame: ImageFrame<'_>) -> AiResult<Vec<DesktopElement>> {
-        let pixels = preprocess_image_nchw(
-            frame,
-            self.config.input_width,
-            self.config.input_height,
-            self.config.normalization,
-        )?;
+        let transform = omniparser_letterbox(
+            frame.width,
+            frame.height,
+            self.config.long_side_scale,
+            self.config.min_long_side,
+            self.config.max_long_side,
+        )
+        .ok_or_else(|| AiError::InvalidInput("empty OmniParser input frame".into()))?;
+        let pixels = preprocess_omniparser_letterbox(frame, transform)?;
         let input = Tensor::from_array((
             vec![
                 1_i64,
                 3,
-                self.config.input_height as i64,
-                self.config.input_width as i64,
+                transform.input_height as i64,
+                transform.input_width as i64,
             ],
             pixels,
         ))?;
         let outputs = self.session.run(ort::inputs![input])?;
-        let scale_x = frame.width as f32 / self.config.input_width as f32;
-        let scale_y = frame.height as f32 / self.config.input_height as f32;
+        if outputs.len() >= 6 {
+            let mut detections = Vec::new();
+            for (index, stride) in [(0usize, 8.0f32), (2, 16.0), (4, 32.0)] {
+                let (cls_shape, cls) = outputs[index].try_extract_tensor::<f32>()?;
+                let (box_shape, boxes) = outputs[index + 1].try_extract_tensor::<f32>()?;
+                detections.extend(decode_omniparser_stride(
+                    &cls_shape,
+                    cls,
+                    &box_shape,
+                    boxes,
+                    stride,
+                    self.config.score_threshold,
+                    transform,
+                ));
+            }
+            return Ok(
+                nms_detections(detections, self.config.nms_iou, self.config.max_boxes)
+                    .into_iter()
+                    .map(|detection| DesktopElement {
+                        label: "interactable_region".into(),
+                        score: detection.score,
+                        x: detection.x1.max(0.0),
+                        y: detection.y1.max(0.0),
+                        width: (detection.x2 - detection.x1).max(0.0),
+                        height: (detection.y2 - detection.y1).max(0.0),
+                    })
+                    .collect(),
+            );
+        }
+
+        // Compatibility path for older detector exports with postprocessing baked into the graph.
+        let scale_x = frame.width as f32 / transform.input_width as f32;
+        let scale_y = frame.height as f32 / transform.input_height as f32;
         if outputs.len() >= 3 {
             let (_box_shape, boxes) = outputs[0].try_extract_tensor::<f32>()?;
             let (_score_shape, scores) = outputs[1].try_extract_tensor::<f32>()?;
@@ -2354,6 +2602,69 @@ fn parse_row_detections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sam_resize_preserves_aspect_ratio() {
+        assert_eq!(sam_resized_dimensions(1920, 1080, 1024), (1024, 576));
+        assert_eq!(sam_resized_dimensions(640, 1280, 1024), (512, 1024));
+    }
+
+    #[test]
+    fn omniparser_stride_decoder_applies_sigmoid_ltrb_and_inverse_letterbox() {
+        let transform = LetterboxTransform {
+            scale: 0.5,
+            pad_x: 0.0,
+            pad_y: 8.0,
+            input_width: 64,
+            input_height: 64,
+        };
+        let cls_shape = [1, 1, 8, 8];
+        let box_shape = [1, 4, 8, 8];
+        let mut cls = vec![-20.0f32; 64];
+        cls[2 * 8 + 3] = 20.0;
+        let mut boxes = vec![0.0f32; 4 * 64];
+        let cell = 2 * 8 + 3;
+        boxes[cell] = 1.0;
+        boxes[64 + cell] = 1.0;
+        boxes[128 + cell] = 1.0;
+        boxes[192 + cell] = 1.0;
+        let detections =
+            decode_omniparser_stride(&cls_shape, &cls, &box_shape, &boxes, 8.0, 0.5, transform);
+        assert_eq!(detections.len(), 1);
+        let detection = detections[0];
+        assert!((detection.x1 - 40.0).abs() < 0.01);
+        assert!((detection.y1 - 8.0).abs() < 0.01);
+        assert!((detection.x2 - 72.0).abs() < 0.01);
+        assert!((detection.y2 - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn nms_keeps_highest_scoring_non_overlapping_box() {
+        let a = RawDetection {
+            score: 0.9,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+        };
+        let duplicate = RawDetection {
+            score: 0.8,
+            x1: 1.0,
+            y1: 1.0,
+            x2: 11.0,
+            y2: 11.0,
+        };
+        let separate = RawDetection {
+            score: 0.7,
+            x1: 30.0,
+            y1: 30.0,
+            x2: 40.0,
+            y2: 40.0,
+        };
+        let kept = nms_detections(vec![duplicate, separate, a], 0.1, 10);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].score, 0.9);
+    }
 
     #[test]
     fn rgb_preprocessing_uses_nchw_plane_order() {

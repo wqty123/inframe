@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
 use win_layer1::ai::{
-    load_sherpa_api, GazeCalibration, ImageFrame, OnnxRuntimeConfig, OnnxRuntimeHost,
-    OpenSeeFaceConfig, OpenSeeFaceDetectionConfig, OpenSeeFaceDetector, OpenSeeFaceGaze,
-    PixelFormat, SherpaAsrConfig, SherpaStreamingAsr,
+    load_sherpa_api, GazeCalibration, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig,
+    OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost, OpenSeeFaceConfig,
+    OpenSeeFaceDetectionConfig, OpenSeeFaceDetector, OpenSeeFaceGaze, PixelFormat, PointPrompt,
+    SherpaAsrConfig, SherpaStreamingAsr,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt> [--asr-provider <cpu|directml>]]"
+        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--mobilesam-encoder <mobile_sam_image_encoder.onnx> --mobilesam-decoder <sam_mask_decoder_single.onnx>] [--omniparser-model <omniparser_icon_detect.onnx>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt> [--asr-provider <cpu|directml>]]"
     );
     std::process::exit(2);
 }
@@ -94,6 +95,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sample.y_norm,
         sample.confidence,
     );
+
+    if let (Some(encoder_path), Some(decoder_path)) = (
+        path_arg(&args, "--mobilesam-encoder"),
+        path_arg(&args, "--mobilesam-decoder"),
+    ) {
+        let mut sam = MobileSam::create(
+            &runtime,
+            MobileSamConfig {
+                encoder_path,
+                decoder_path,
+                ..MobileSamConfig::default()
+            },
+        )?;
+        let embedding = sam.encode_image(frame)?;
+        let mask = sam.segment_point(
+            &embedding,
+            PointPrompt {
+                x: image.width() as f32 * 0.5,
+                y: image.height() as f32 * 0.5,
+            },
+        )?;
+        let positive = mask
+            .probabilities
+            .iter()
+            .filter(|value| **value >= 0.0)
+            .count();
+        println!(
+            "mobilesam: mask={}x{} positive_ratio={:.4} predicted_iou={:.4}",
+            mask.width,
+            mask.height,
+            positive as f32 / mask.probabilities.len().max(1) as f32,
+            mask.predicted_iou,
+        );
+    }
+
+    if let Some(model_path) = path_arg(&args, "--omniparser-model") {
+        let mut detector = OmniParserDetector::create(
+            &runtime,
+            OmniParserConfig {
+                model_path,
+                ..OmniParserConfig::default()
+            },
+        )?;
+        let elements = detector.detect(frame)?;
+        println!(
+            "omniparser: elements={} top={:?}",
+            elements.len(),
+            elements.iter().take(3).collect::<Vec<_>>()
+        );
+    }
 
     if let Some(library) = path_arg(&args, "--sherpa-library") {
         let api = load_sherpa_api(library)?;
