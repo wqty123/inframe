@@ -260,6 +260,9 @@ pub struct GazeSample {
     pub y_norm: f32,
     pub confidence: f32,
     pub sigma_px: f32,
+    /// Uncalibrated mean eye-feature coordinates used for affine screen calibration.
+    pub raw_eye_x_norm: f32,
+    pub raw_eye_y_norm: f32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -558,6 +561,8 @@ impl OpenSeeFaceGaze {
             y_norm: y.clamp(0.0, 1.0),
             confidence,
             sigma_px,
+            raw_eye_x_norm: feature_x,
+            raw_eye_y_norm: feature_y,
         })
     }
 }
@@ -2766,6 +2771,8 @@ mod tests {
             y_norm: 0.2,
             confidence: 0.9,
             sigma_px: 20.0,
+            raw_eye_x_norm: 0.0,
+            raw_eye_y_norm: 0.0,
         });
         timeline.push_gaze(GazeSample {
             ts_ms: 180,
@@ -2773,6 +2780,8 @@ mod tests {
             y_norm: 0.9,
             confidence: 0.9,
             sigma_px: 20.0,
+            raw_eye_x_norm: 0.0,
+            raw_eye_y_norm: 0.0,
         });
         let binding = timeline
             .resolve_word(&AsrWordEvent {

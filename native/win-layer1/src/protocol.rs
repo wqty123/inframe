@@ -12,6 +12,7 @@ pub const METHOD_ACT_ROLLBACK: &str = "layer1.act.rollback";
 pub const METHOD_SHUTDOWN: &str = "layer1.shutdown";
 pub const METHOD_AI_STATUS: &str = "layer1.ai.status";
 pub const METHOD_AI_CALIBRATE_GAZE: &str = "layer1.ai.calibrateGaze";
+pub const METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT: &str = "layer1.ai.captureGazeCalibrationPoint";
 pub const METHOD_AI_GET_GAZE_CALIBRATION: &str = "layer1.ai.getGazeCalibration";
 pub const METHOD_AI_SEGMENT: &str = "layer1.ai.segment";
 pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
@@ -479,6 +480,23 @@ pub struct CalibrateGazeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CalibrateGazeResult {
     pub calibration: GazeCalibration,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureGazeCalibrationPointRequest {
+    pub screen_x_norm: f32,
+    pub screen_y_norm: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureGazeCalibrationPointResult {
+    pub point: GazeCalibrationPoint,
+    pub sample_ts_ms: u64,
+    pub confidence: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

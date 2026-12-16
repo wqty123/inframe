@@ -201,6 +201,8 @@ pub struct AiStatus {
 struct AiSharedState {
     status: AiStatus,
     calibration: GazeCalibration,
+    latest_gaze_sample: Option<GazeSample>,
+    recent_gaze_samples: VecDeque<GazeSample>,
     gaze_samples: VecDeque<GazeSample>,
     asr_events: VecDeque<AsrWordEvent>,
 }
@@ -210,6 +212,8 @@ impl Default for AiSharedState {
         Self {
             status: AiStatus::default(),
             calibration: GazeCalibration::normalized_identity(),
+            latest_gaze_sample: None,
+            recent_gaze_samples: VecDeque::new(),
             gaze_samples: VecDeque::new(),
             asr_events: VecDeque::new(),
         }
@@ -482,11 +486,96 @@ impl AiService {
     }
 
     pub fn latest_gaze_sample(&self) -> Option<GazeSample> {
-        // If samples are waiting, inspect the tail without consuming the queue.
+        // Keep a non-draining copy for calibration and diagnostics: observe intentionally
+        // consumes the event queue, but calibration must still see the freshest raw feature.
         self.shared
             .lock()
             .ok()
-            .and_then(|state| state.gaze_samples.back().copied())
+            .and_then(|state| state.latest_gaze_sample)
+    }
+
+    pub fn capture_gaze_calibration_point(
+        &self,
+        screen_x_norm: f32,
+        screen_y_norm: f32,
+        max_age_ms: Option<u64>,
+    ) -> Result<(GazeCalibrationPoint, GazeSample), String> {
+        if !screen_x_norm.is_finite()
+            || !screen_y_norm.is_finite()
+            || !(0.0..=1.0).contains(&screen_x_norm)
+            || !(0.0..=1.0).contains(&screen_y_norm)
+        {
+            return Err("screen calibration coordinates must be finite normalized values".into());
+        }
+        let sample = self
+            .latest_gaze_sample()
+            .ok_or_else(|| "no live gaze sample is available".to_string())?;
+        let age = crate::overlay::now_ms().saturating_sub(sample.ts_ms);
+        let max_age = max_age_ms.unwrap_or(500);
+        if age > max_age {
+            return Err(format!(
+                "latest gaze sample is stale ({age}ms old; max {max_age}ms)"
+            ));
+        }
+        if sample.confidence < 0.2 {
+            return Err(format!(
+                "latest gaze sample confidence {:.2} is too low for calibration",
+                sample.confidence
+            ));
+        }
+        let (eye_x_norm, eye_y_norm, confidence) = self
+            .shared
+            .lock()
+            .map(|state| {
+                // Average the freshest 300ms of non-draining samples. A single noisy pupil
+                // frame should not become a persistent affine calibration control point.
+                let window_start = sample.ts_ms.saturating_sub(300);
+                let mut count = 0_u32;
+                let mut sum_x = 0_f32;
+                let mut sum_y = 0_f32;
+                let mut sum_confidence = 0_f32;
+                for item in state.recent_gaze_samples.iter().filter(|item| {
+                    item.ts_ms >= window_start
+                        && item.ts_ms <= sample.ts_ms
+                        && item.confidence >= 0.2
+                }) {
+                    count += 1;
+                    sum_x += item.raw_eye_x_norm;
+                    sum_y += item.raw_eye_y_norm;
+                    sum_confidence += item.confidence;
+                }
+                if count == 0 {
+                    (
+                        sample.raw_eye_x_norm,
+                        sample.raw_eye_y_norm,
+                        sample.confidence,
+                    )
+                } else {
+                    (
+                        sum_x / count as f32,
+                        sum_y / count as f32,
+                        sum_confidence / count as f32,
+                    )
+                }
+            })
+            .unwrap_or((
+                sample.raw_eye_x_norm,
+                sample.raw_eye_y_norm,
+                sample.confidence,
+            ));
+        let averaged = GazeSample {
+            confidence,
+            ..sample
+        };
+        Ok((
+            GazeCalibrationPoint {
+                eye_x_norm,
+                eye_y_norm,
+                screen_x_norm,
+                screen_y_norm,
+            },
+            averaged,
+        ))
     }
 
     pub fn set_gaze_calibration(&self, calibration: GazeCalibration) -> Result<(), String> {
@@ -752,6 +841,11 @@ fn push_gaze_sample(shared: &Arc<Mutex<AiSharedState>>, sample: GazeSample) {
             state.gaze_samples.pop_front();
         }
         state.status.last_gaze_ts_ms = Some(sample.ts_ms);
+        state.latest_gaze_sample = Some(sample);
+        if state.recent_gaze_samples.len() >= 32 {
+            state.recent_gaze_samples.pop_front();
+        }
+        state.recent_gaze_samples.push_back(sample);
         state.gaze_samples.push_back(sample);
         state.status.buffered_gaze_samples = state.gaze_samples.len();
     }

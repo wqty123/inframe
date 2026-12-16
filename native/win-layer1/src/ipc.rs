@@ -6,12 +6,13 @@ use crate::protocol::{
 };
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
-    AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult, CaptureRoiRequest,
+    AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult,
+    CaptureGazeCalibrationPointRequest, CaptureGazeCalibrationPointResult, CaptureRoiRequest,
     CaptureRoiResult, ImagePayload, ObserveRequest, PaintOperation, PointerSample, RpcRequest,
     RpcResponse, WindowInfo, WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE,
-    METHOD_AI_DETECT_ELEMENTS, METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT,
-    METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS, METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT,
-    METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
+    METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT, METHOD_AI_DETECT_ELEMENTS,
+    METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
+    METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
 use serde_json::Value;
 #[cfg(windows)]
@@ -433,6 +434,33 @@ impl Layer1Daemon {
                 })
                 .unwrap_or(Value::Null),
             ),
+            METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT => {
+                match serde_json::from_value::<CaptureGazeCalibrationPointRequest>(
+                    request.params.clone(),
+                ) {
+                    Ok(params) => match self.ai.capture_gaze_calibration_point(
+                        params.screen_x_norm,
+                        params.screen_y_norm,
+                        params.max_age_ms,
+                    ) {
+                        Ok((point, sample)) => RpcResponse::ok(
+                            id,
+                            serde_json::to_value(CaptureGazeCalibrationPointResult {
+                                point,
+                                sample_ts_ms: sample.ts_ms,
+                                confidence: sample.confidence,
+                            })
+                            .unwrap_or(Value::Null),
+                        ),
+                        Err(err) => RpcResponse::err(id, -32021, err),
+                    },
+                    Err(err) => RpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid gaze calibration capture params: {err}"),
+                    ),
+                }
+            }
             METHOD_AI_CALIBRATE_GAZE => {
                 match serde_json::from_value::<CalibrateGazeRequest>(request.params.clone()) {
                     Ok(params) => {

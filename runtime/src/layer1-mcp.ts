@@ -74,6 +74,8 @@ export async function startLayer1McpRuntime(
         if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
         return { ...image, format: 'bgra8' };
       },
+      captureGazeCalibrationPoint: (request) => client.captureGazeCalibrationPoint(request),
+      fitGazeCalibration: (points) => client.calibrateGaze({ points }),
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {

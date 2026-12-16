@@ -61,6 +61,9 @@ export interface NativeGazeSample {
   readonly yNorm: number;
   readonly confidence: number;
   readonly sigmaPx: number;
+  /** Uncalibrated eye-feature coordinates used only for guided affine calibration. */
+  readonly rawEyeXNorm?: number;
+  readonly rawEyeYNorm?: number;
 }
 
 export interface NativeAsrWordEvent {
@@ -191,6 +194,15 @@ export interface Layer1Rpc {
     readonly points?: readonly NativeGazeCalibrationPoint[];
     readonly calibration?: NativeGazeCalibration;
   }): Promise<NativeGazeCalibration>;
+  captureGazeCalibrationPoint?(request: {
+    readonly screenXNorm: number;
+    readonly screenYNorm: number;
+    readonly maxAgeMs?: number;
+  }): Promise<{
+    readonly point: NativeGazeCalibrationPoint;
+    readonly sampleTsMs: number;
+    readonly confidence: number;
+  }>;
   segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle>;
   segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
     readonly shared: NativeSharedMemoryDescriptor;
@@ -299,6 +311,22 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     };
     if (!result.calibration) throw new Layer1RpcError(-32000, 'layer1.ai.calibrateGaze returned no calibration');
     return result.calibration;
+  }
+
+  async captureGazeCalibrationPoint(request: {
+    readonly screenXNorm: number;
+    readonly screenYNorm: number;
+    readonly maxAgeMs?: number;
+  }): Promise<{
+    readonly point: NativeGazeCalibrationPoint;
+    readonly sampleTsMs: number;
+    readonly confidence: number;
+  }> {
+    return (await this.call('layer1.ai.captureGazeCalibrationPoint', request)) as {
+      readonly point: NativeGazeCalibrationPoint;
+      readonly sampleTsMs: number;
+      readonly confidence: number;
+    };
   }
 
   async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle> {
