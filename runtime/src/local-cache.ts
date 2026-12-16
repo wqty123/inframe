@@ -34,6 +34,8 @@ export interface LocalTranslationRequest {
   readonly sourceLanguage: string;
   readonly targetLanguage: string;
   readonly text: string;
+  /** Optional fast-path domain hint; part of the cache key when present. */
+  readonly domainHint?: string;
 }
 
 export interface CachedTranslation {
@@ -228,6 +230,7 @@ export class LocalTranslationCache {
       request.engineId,
       request.sourceLanguage,
       request.targetLanguage,
+      request.domainHint ?? '',
       request.text,
     ]);
   }
