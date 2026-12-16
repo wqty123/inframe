@@ -1,0 +1,831 @@
+/**
+ * Typed Node client for the `win-layer1` Rust daemon (NDJSON over stdio).
+ *
+ * Protocol (see `native/win-layer1/src/ipc.rs`):
+ *   request  -> {"id": <number|string>, "method": "<name>", "params": {...}}\n
+ *   response <- {"id": <same>, "ok": true, "result": {...}}\n
+ *            |  {"id": <same>, "ok": false, "error": {"code": "...", "message": "..."}}\n
+ *
+ * Guarantees:
+ * - Every request is correlated by a unique numeric id; responses may arrive in any order.
+ * - Every request has a strict timeout (default {@link DEFAULT_TIMEOUT_MS}); timed-out ids are
+ *   remembered briefly so a late response is dropped instead of corrupting the stream.
+ * - Fail-closed: malformed JSON lines, non-object frames, unknown response ids and oversized
+ *   lines reject every in-flight request with `PROTOCOL_ERROR` and terminate the child.
+ * - Child exit / spawn error rejects every in-flight request with `PROCESS_EXITED` /
+ *   `SPAWN_FAILED`; subsequent requests fail fast with the same typed error.
+ * - `spawn` and stdio are injectable for deterministic tests without a real daemon.
+ */
+
+import { spawn, type SpawnOptions } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+
+export const NATIVE_LAYER1_PROTOCOL = 'inframe-win-layer1/1';
+export const DEFAULT_TIMEOUT_MS = 10_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
+export const DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_PENDING = 256;
+
+export type NativeRequestId = number;
+
+/** Typed error for every client-side or daemon-side failure. `code` is UPPER_SNAKE_CASE. */
+export class NativeLayer1Error extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly id: NativeRequestId | null = null,
+  ) {
+    super(message);
+    this.name = 'NativeLayer1Error';
+  }
+}
+
+export type NativeLayer1ClientState = 'idle' | 'ready' | 'closing' | 'closed' | 'failed';
+
+/** Minimal structural subset of `ChildProcess` the client relies on (injectable in tests). */
+export interface NativeChildProcess {
+  readonly pid?: number | undefined;
+  readonly stdin: { write(chunk: string | Uint8Array): boolean; end?(): void } | null;
+  readonly stdout: { on(event: 'data', listener: (chunk: Buffer | string) => void): unknown } | null;
+  readonly stderr?: { on(event: 'data', listener: (chunk: Buffer | string) => void): unknown } | null;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export type NativeSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => NativeChildProcess;
+
+export interface NativeExitInfo {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly expected: boolean;
+}
+
+export interface NativeLayer1ClientOptions {
+  /** Path to the `win-layer1` daemon binary. Defaults to `INFRAME_LAYER1_BIN` or the release build path. */
+  readonly binaryPath?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  /** Default per-request timeout in milliseconds. */
+  readonly defaultTimeoutMs?: number;
+  /** Maximum buffered bytes for a single NDJSON line before failing closed. */
+  readonly maxLineBytes?: number;
+  /** Maximum concurrent in-flight requests. */
+  readonly maxPending?: number;
+  /** Injectable spawn implementation (tests). */
+  readonly spawnFn?: NativeSpawnFn;
+  /** Called for every stderr line of the daemon (human diagnostics only). */
+  readonly onDiagnostic?: (line: string) => void;
+  /** Called once when the child process exits. */
+  readonly onExit?: (info: NativeExitInfo) => void;
+}
+
+export interface NativeRequestOptions {
+  readonly timeoutMs?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Protocol payload shapes (structural mirrors of the Rust side)
+// ---------------------------------------------------------------------------
+
+export interface NativeRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type NativePaintOp =
+  | {
+      readonly op: 'upsert';
+      readonly id: string;
+      readonly rect: NativeRect;
+      readonly kind: 'text' | 'callout' | 'outline' | 'image_patch';
+      readonly content: string;
+      readonly zIndex?: number;
+      readonly ttlMs?: number;
+      readonly createdAt?: number;
+    }
+  | { readonly op: 'remove'; readonly id: string }
+  | { readonly op: 'clear_all' };
+
+export interface NativeOverlayInfo {
+  readonly hwnd: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly dpi: number;
+  readonly visible: boolean;
+  readonly exStyle: number;
+  readonly baseStyle: number;
+  readonly affinityApplied: boolean;
+  readonly displayAffinity: number;
+  readonly osBuild: number;
+  readonly focusState: { readonly state: 'rest' } | { readonly state: 'borrowed'; readonly sinceMs: number; readonly reason: string };
+  readonly activeOps: number;
+}
+
+export interface NativeCapabilities {
+  readonly overlay: boolean;
+  readonly capture: boolean;
+  readonly uia: boolean;
+  readonly hotkey: boolean;
+  readonly ocr: boolean;
+  readonly input: boolean;
+  readonly actions: boolean;
+  readonly inputHookActive: boolean;
+  readonly inputHookError?: string;
+  readonly uiaFeatureCompiled: boolean;
+}
+
+export interface NativeInitResult {
+  readonly version: string;
+  readonly protocol: string;
+  readonly pid: number;
+  readonly osBuild: number;
+  readonly initializedAtMs: number;
+  readonly overlay: NativeOverlayInfo | null;
+  readonly capabilities: NativeCapabilities;
+  readonly qpc: { readonly counter: number; readonly frequency: number };
+}
+
+export interface NativeDirtyRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface NativeFrameMeta {
+  readonly frameSeq: number;
+  readonly timestampQpcUs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly stride: number;
+  readonly pixelFormat: string;
+  readonly backend: string;
+  readonly dirtyRects: readonly NativeDirtyRect[];
+  readonly dirtyRegionSource: 'wgc_dirty_regions' | 'none_reported' | string;
+  readonly bytes: number;
+}
+
+export interface NativeSnapshotResult {
+  readonly frame: NativeFrameMeta;
+  readonly mode: string;
+  readonly pixelsBase64?: string;
+  readonly pixelsEncoding?: 'base64';
+}
+
+export interface NativeSnapshotParams {
+  readonly mode?: 'primary' | 'monitor' | 'window';
+  readonly monitorIndex?: number;
+  readonly hwnd?: number;
+  readonly includePixels?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export interface NativeSceneCandidate {
+  readonly id: string;
+  readonly kind: string;
+  readonly label: string;
+  readonly box: NativeRect;
+  readonly text?: string;
+  readonly prior?: number;
+  readonly hardProtected: boolean;
+  readonly actionable: boolean;
+  readonly depth: number;
+  readonly automationId?: string;
+  readonly className?: string;
+  readonly processId?: number;
+  readonly enabled: boolean;
+}
+
+export interface NativeUiaResult {
+  readonly candidates: readonly NativeSceneCandidate[];
+  readonly nodesVisited: number;
+  readonly truncated: boolean;
+  readonly limits: { readonly maxDepth: number; readonly maxNodes: number };
+  readonly backend: string;
+}
+
+export interface NativeOcrWord {
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly lineIndex: number;
+}
+
+export interface NativeOcrResult {
+  readonly words: readonly NativeOcrWord[];
+  readonly lines: readonly { readonly text: string; readonly x: number; readonly y: number; readonly width: number; readonly height: number; readonly lineIndex: number }[];
+  readonly language?: string;
+  readonly backend: string;
+  readonly sourceRect: NativeRect;
+}
+
+export interface NativeHotkeySpec {
+  readonly id?: string;
+  readonly key: string;
+  readonly modifiers?: readonly string[];
+  readonly repeat?: boolean;
+}
+
+export interface NativeHotkeyRegistration {
+  readonly id: string;
+  readonly hotkeyId: number;
+  readonly key: string;
+  readonly modifiers: readonly string[];
+}
+
+export interface NativeHotkeyEvent {
+  readonly hotkeyId: number;
+  readonly id?: string;
+  readonly state: 'pressed' | 'released';
+}
+
+export interface NativeActionOp {
+  readonly id: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly targetKind?: string;
+  readonly irreversible?: boolean;
+  readonly payload?: Readonly<Record<string, unknown>>;
+}
+
+export interface NativeActionExecOptions {
+  readonly preview?: boolean;
+  readonly permissionMode?: 'read_only' | 'confirm_writes' | 'full_access';
+  readonly confirmed?: boolean;
+}
+
+export interface NativeActionResult {
+  readonly id: string;
+  readonly kind: string;
+  readonly state: 'prepared' | 'previewed' | 'committed' | 'rolled_back' | 'failed';
+  readonly summary: string;
+  readonly undoAvailable: boolean;
+  readonly previewed: boolean;
+}
+
+export interface NativeRollbackReport {
+  readonly rolledBack: readonly string[];
+  readonly count: number;
+  readonly skipped?: readonly string[];
+}
+
+export type NativeOverrideSignal =
+  | { readonly type: 'physical_pointer_takeover'; readonly dx: number; readonly dy: number }
+  | { readonly type: 'double_esc_panic_stop'; readonly intervalMs: number };
+
+export interface NativeInitParams {
+  readonly capabilities?: Partial<Record<'overlay' | 'capture' | 'uia' | 'hotkey' | 'ocr' | 'input' | 'actions', boolean>>;
+  readonly overlay?: { readonly excludeFromCapture?: boolean; readonly visible?: boolean; readonly bounds?: NativeRect };
+}
+
+export type NativeOverlayControlRequest =
+  | { readonly action: 'info' | 'show' | 'hide' | 'recreate' | 'reapply_affinity' | 'focus_release' }
+  | { readonly action: 'move'; readonly x: number; readonly y: number }
+  | { readonly action: 'resize'; readonly width: number; readonly height: number }
+  | { readonly action: 'set_bounds'; readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  | { readonly action: 'focus_borrow'; readonly reason: string }
+  | { readonly action: 'focus_key'; readonly key: string; readonly force?: boolean };
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+interface PendingRequest {
+  readonly id: NativeRequestId;
+  readonly method: string;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function defaultBinaryPath(): string {
+  const fromEnv = process.env['INFRAME_LAYER1_BIN'];
+  if (fromEnv && fromEnv.trim().length > 0) return fromEnv;
+  return 'win-layer1';
+}
+
+const defaultSpawn: NativeSpawnFn = (command, args, options) =>
+  spawn(command, [...args], options) as unknown as NativeChildProcess;
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+export class NativeLayer1Client {
+  private readonly binaryPath: string;
+  private readonly args: readonly string[];
+  private readonly cwd: string | undefined;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly defaultTimeoutMs: number;
+  private readonly maxLineBytes: number;
+  private readonly maxPending: number;
+  private readonly spawnFn: NativeSpawnFn;
+  private readonly onDiagnostic: ((line: string) => void) | undefined;
+  private readonly onExitCb: ((info: NativeExitInfo) => void) | undefined;
+
+  private child: NativeChildProcess | null = null;
+  private _state: NativeLayer1ClientState = 'idle';
+  private nextId: NativeRequestId = 1;
+  private readonly pending = new Map<NativeRequestId, PendingRequest>();
+  /** Ids that already timed out — a late response for them is dropped silently. */
+  private readonly expiredIds = new Set<NativeRequestId>();
+  private readonly maxExpiredIds = 512;
+
+  private stdoutDecoder = new StringDecoder('utf8');
+  private stderrDecoder = new StringDecoder('utf8');
+  private stdoutBuffer = '';
+  private stderrBuffer = '';
+  private exitInfo: NativeExitInfo | null = null;
+  private expectedExit = false;
+  private exitWaiters: Array<(info: NativeExitInfo) => void> = [];
+  private exitError: NativeLayer1Error | null = null;
+
+  constructor(options: NativeLayer1ClientOptions = {}) {
+    this.binaryPath = options.binaryPath ?? defaultBinaryPath();
+    this.args = options.args ?? [];
+    this.cwd = options.cwd;
+    this.env = options.env ?? process.env;
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+    this.maxPending = options.maxPending ?? DEFAULT_MAX_PENDING;
+    this.spawnFn = options.spawnFn ?? defaultSpawn;
+    this.onDiagnostic = options.onDiagnostic;
+    this.onExitCb = options.onExit;
+  }
+
+  get state(): NativeLayer1ClientState {
+    return this._state;
+  }
+
+  get isRunning(): boolean {
+    return this._state === 'ready' && this.child !== null && this.exitInfo === null;
+  }
+
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  get lastExit(): NativeExitInfo | null {
+    return this.exitInfo;
+  }
+
+  /** Spawns the daemon. Idempotent while already running. */
+  start(): void {
+    if (this._state === 'ready') return;
+    if (this._state !== 'idle') {
+      throw new NativeLayer1Error(
+        'CLIENT_NOT_RESTARTABLE',
+        `native client cannot start from state "${this._state}"; create a new client`,
+      );
+    }
+    this.expectedExit = false;
+    this.exitInfo = null;
+    this.exitError = null;
+    this.stdoutDecoder = new StringDecoder('utf8');
+    this.stderrDecoder = new StringDecoder('utf8');
+    this.stdoutBuffer = '';
+    this.stderrBuffer = '';
+
+    let child: NativeChildProcess;
+    try {
+      child = this.spawnFn(this.binaryPath, this.args, {
+        cwd: this.cwd,
+        env: this.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      const e = new NativeLayer1Error('SPAWN_FAILED', `failed to spawn "${this.binaryPath}": ${(err as Error).message}`);
+      this.failClosed(e);
+      throw e;
+    }
+    if (!child || !child.stdin || !child.stdout) {
+      const e = new NativeLayer1Error('SPAWN_FAILED', 'spawned child has no stdin/stdout pipes');
+      this.failClosed(e);
+      throw e;
+    }
+    this.child = child;
+    this._state = 'ready';
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      if (this.child !== child) return;
+      this.onStdoutChunk(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (this.child !== child) return;
+      this.onStderrChunk(chunk);
+    });
+    child.on('error', (err: Error) => {
+      if (this.child !== child) return;
+      this.handleExit(null, null, new NativeLayer1Error('SPAWN_FAILED', `native process error: ${err.message}`));
+    });
+    child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.child !== child) return;
+      this.handleExit(code, signal, null);
+    });
+  }
+
+  /** Sends a request and resolves with the daemon's `result`. */
+  request<T = unknown>(method: string, params?: unknown, options: NativeRequestOptions = {}): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this._state === 'closing' && method !== 'shutdown') {
+        reject(new NativeLayer1Error('CLIENT_CLOSING', 'native client is shutting down'));
+        return;
+      }
+      if ((this._state !== 'ready' && this._state !== 'closing') || this.child === null) {
+        const cause = this.exitError;
+        if (cause) {
+          reject(new NativeLayer1Error(cause.code, cause.message));
+        } else {
+          reject(new NativeLayer1Error('CLIENT_NOT_RUNNING', `native client is not running (state "${this._state}")`));
+        }
+        return;
+      }
+      if (typeof method !== 'string' || method.length === 0) {
+        reject(new NativeLayer1Error('INVALID_REQUEST', 'method must be a non-empty string'));
+        return;
+      }
+      if (this.pending.size >= this.maxPending) {
+        reject(new NativeLayer1Error('TOO_MANY_PENDING', `more than ${this.maxPending} requests are in flight`));
+        return;
+      }
+      const id = this.nextId++;
+      const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        reject(new NativeLayer1Error('INVALID_REQUEST', `invalid timeoutMs ${String(timeoutMs)}`, id));
+        return;
+      }
+      const timer = setTimeout(() => {
+        const p = this.pending.get(id);
+        if (!p) return;
+        this.pending.delete(id);
+        this.rememberExpired(id);
+        reject(
+          new NativeLayer1Error('TIMEOUT', `native request "${method}" (id ${id}) timed out after ${timeoutMs}ms`, id),
+        );
+      }, timeoutMs);
+      // NOTE: the timer is intentionally *not* unref'd: a pending request is a real pending
+      // operation and should keep the event loop alive until it settles (timer is cleared on
+      // every settle path, so it can never leak).
+      this.pending.set(id, {
+        id,
+        method,
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+      });
+
+      const frame: { id: number; method: string; params?: unknown } = { id, method };
+      if (params !== undefined) frame.params = params;
+      let line: string;
+      try {
+        line = `${JSON.stringify(frame)}\n`;
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(new NativeLayer1Error('INVALID_REQUEST', `params are not JSON-serialisable: ${(err as Error).message}`, id));
+        return;
+      }
+      try {
+        const stdin = this.child.stdin;
+        if (!stdin) throw new Error('stdin is not writable');
+        const ok = stdin.write(line);
+        if (ok === false) {
+          // Backpressure is acceptable: Node buffers the write; nothing else to do.
+        }
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(new NativeLayer1Error('WRITE_FAILED', `failed to write request "${method}": ${(err as Error).message}`, id));
+      }
+    });
+  }
+
+  // ---- typed convenience wrappers -----------------------------------------
+
+  init(params: NativeInitParams = {}): Promise<NativeInitResult> {
+    return this.request<NativeInitResult>('init', params, { timeoutMs: Math.max(this.defaultTimeoutMs, 15_000) });
+  }
+
+  applyOverlay(ops: readonly NativePaintOp[]): Promise<{ readonly applied: number; readonly activeCount: number }> {
+    return this.request('overlay/apply', { ops });
+  }
+
+  overlayBounds(): Promise<NativeOverlayInfo> {
+    return this.request<NativeOverlayInfo>('overlay/bounds', {});
+  }
+
+  overlayControl(req: NativeOverlayControlRequest): Promise<NativeOverlayInfo> {
+    return this.request<NativeOverlayInfo>('overlay/control', req);
+  }
+
+  snapshot(params: NativeSnapshotParams = {}): Promise<NativeSnapshotResult> {
+    return this.request<NativeSnapshotResult>('sense/snapshot', params);
+  }
+
+  uia(params: { maxDepth?: number; maxNodes?: number; rootHwnd?: number } = {}): Promise<NativeUiaResult> {
+    return this.request<NativeUiaResult>('sense/uia', params);
+  }
+
+  ocr(params: { rect?: NativeRect; mode?: 'primary' | 'monitor' | 'window'; monitorIndex?: number; hwnd?: number; timeoutMs?: number } = {}): Promise<NativeOcrResult> {
+    return this.request<NativeOcrResult>('sense/ocr', params);
+  }
+
+  registerHotkeys(hotkeys: readonly NativeHotkeySpec[]): Promise<{ readonly registered: readonly NativeHotkeyRegistration[] }> {
+    return this.request('hotkey/register', { hotkeys });
+  }
+
+  pollHotkeys(): Promise<{ readonly events: readonly NativeHotkeyEvent[] }> {
+    return this.request('hotkey/poll', {});
+  }
+
+  executeAction(action: NativeActionOp, options: NativeActionExecOptions = {}): Promise<NativeActionResult> {
+    const params: Record<string, unknown> = { action };
+    if (options.preview !== undefined) params['preview'] = options.preview;
+    if (options.permissionMode !== undefined) params['permissionMode'] = options.permissionMode;
+    if (options.confirmed !== undefined) params['confirmed'] = options.confirmed;
+    return this.request<NativeActionResult>('act/execute', params);
+  }
+
+  rollback(id?: string): Promise<NativeRollbackReport> {
+    return this.request<NativeRollbackReport>('act/rollback', id === undefined ? {} : { id });
+  }
+
+  pollInput(): Promise<{ readonly signals: readonly NativeOverrideSignal[] }> {
+    return this.request('input/poll', {});
+  }
+
+  status(): Promise<Record<string, unknown>> {
+    return this.request('status', {});
+  }
+
+  // ---- shutdown / teardown ------------------------------------------------
+
+  /**
+   * Graceful shutdown: sends `shutdown`, waits for the reply, then for the child to exit;
+   * kills the child if it does not exit within `timeoutMs`. Never rejects.
+   */
+  async shutdown(timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS): Promise<NativeExitInfo | null> {
+    if (this._state === 'closed' || this._state === 'failed') return this.exitInfo;
+    if (this._state === 'idle' || this.child === null) {
+      this._state = 'closed';
+      return null;
+    }
+    const child = this.child;
+    this._state = 'closing';
+    this.expectedExit = true;
+    const exitPromise = this.waitForExit(timeoutMs);
+    try {
+      await this.request<{ stopped: boolean }>('shutdown', {}, { timeoutMs });
+    } catch {
+      // The daemon may close stdout before/without replying; teardown continues regardless.
+    }
+    try {
+      child.stdin?.end?.();
+    } catch {
+      // ignore
+    }
+    let info = await exitPromise;
+    if (info === null && this.exitInfo === null) {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      info = await this.waitForExit(Math.min(timeoutMs, 1_000));
+    }
+    const finalInfo = info ?? this.exitInfo;
+    this.finishClosed(finalInfo);
+    return finalInfo;
+  }
+
+  /** Forceful teardown without waiting for the daemon. Rejects in-flight requests. */
+  close(reason = 'client closed'): void {
+    if (this._state === 'closed' || this._state === 'idle') {
+      this._state = 'closed';
+      return;
+    }
+    const err = new NativeLayer1Error('CLIENT_CLOSED', reason);
+    if (this.exitError === null) this.exitError = err;
+    this.expectedExit = true;
+    const child = this.child;
+    this.failAllPending(err);
+    try {
+      child?.stdin?.end?.();
+      child?.kill();
+    } catch {
+      // ignore
+    }
+    if (this.exitInfo === null) this.exitInfo = { code: null, signal: null, expected: true };
+    this._state = 'closed';
+    this.resolveExitWaiters(this.exitInfo);
+  }
+
+  // ---- internals ----------------------------------------------------------
+
+  private waitForExit(timeoutMs: number): Promise<NativeExitInfo | null> {
+    if (this.exitInfo !== null) return Promise.resolve(this.exitInfo);
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(null);
+      }, timeoutMs);
+      this.exitWaiters.push((info) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(info);
+      });
+    });
+  }
+
+  private resolveExitWaiters(info: NativeExitInfo): void {
+    const waiters = this.exitWaiters;
+    this.exitWaiters = [];
+    for (const w of waiters) w(info);
+  }
+
+  private finishClosed(info: NativeExitInfo | null): void {
+    if (this._state === 'closed' || this._state === 'failed') return;
+    this._state = 'closed';
+    this.exitInfo = info ?? this.exitInfo ?? { code: null, signal: null, expected: true };
+    this.failAllPending(
+      new NativeLayer1Error('PROCESS_EXITED', `native process exited during shutdown (code ${String(this.exitInfo.code)})`),
+    );
+    this.resolveExitWaiters(this.exitInfo);
+  }
+
+  private rememberExpired(id: NativeRequestId): void {
+    this.expiredIds.add(id);
+    if (this.expiredIds.size > this.maxExpiredIds) {
+      const oldest = this.expiredIds.values().next().value;
+      if (oldest !== undefined) this.expiredIds.delete(oldest);
+    }
+  }
+
+  private onStdoutChunk(chunk: Buffer | string): void {
+    if (typeof chunk === 'string') {
+      this.stdoutBuffer += chunk;
+    } else {
+      this.stdoutBuffer += this.stdoutDecoder.write(chunk);
+    }
+    let idx: number;
+    while ((idx = this.stdoutBuffer.indexOf('\n')) !== -1) {
+      const line = this.stdoutBuffer.slice(0, idx);
+      this.stdoutBuffer = this.stdoutBuffer.slice(idx + 1);
+      if (this._state === 'ready' || this._state === 'closing') this.onLine(line);
+      if (this._state === 'closed' || this._state === 'failed') return;
+    }
+    if (this.stdoutBuffer.length > this.maxLineBytes) {
+      this.protocolFailure(
+        new NativeLayer1Error('PROTOCOL_ERROR', `stdout line exceeded ${this.maxLineBytes} bytes without a newline`),
+      );
+    }
+  }
+
+  private onStderrChunk(chunk: Buffer | string): void {
+    this.stderrBuffer += typeof chunk === 'string' ? chunk : this.stderrDecoder.write(chunk);
+    let idx: number;
+    while ((idx = this.stderrBuffer.indexOf('\n')) !== -1) {
+      const line = this.stderrBuffer.slice(0, idx).replace(/\r$/, '');
+      this.stderrBuffer = this.stderrBuffer.slice(idx + 1);
+      if (line.length > 0) this.onDiagnostic?.(line);
+    }
+  }
+
+  /** Handles one complete NDJSON response line. Fail-closed on anything unexpected. */
+  private onLine(rawLine: string): void {
+    const line = rawLine.trim();
+    if (line.length === 0) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      this.protocolFailure(
+        new NativeLayer1Error('PROTOCOL_ERROR', `malformed JSON from native daemon: ${(err as Error).message}`),
+      );
+      return;
+    }
+    if (!isRecord(parsed)) {
+      this.protocolFailure(new NativeLayer1Error('PROTOCOL_ERROR', 'native response is not a JSON object'));
+      return;
+    }
+    const id = parsed['id'];
+    if (typeof id !== 'number' || !Number.isInteger(id)) {
+      this.protocolFailure(new NativeLayer1Error('PROTOCOL_ERROR', `native response has invalid id ${JSON.stringify(id)}`));
+      return;
+    }
+    if (!this.pending.has(id)) {
+      // Unknown id: either a late reply to an already-timed-out request (dropped), or corruption.
+      if (this.expiredIds.has(id)) {
+        this.expiredIds.delete(id);
+        return;
+      }
+      this.protocolFailure(new NativeLayer1Error('PROTOCOL_ERROR', `native response has unknown id ${id}`, id));
+      return;
+    }
+    const p = this.pending.get(id);
+    if (!p) return;
+    const ok = parsed['ok'];
+    if (typeof ok !== 'boolean') {
+      this.protocolFailure(new NativeLayer1Error('PROTOCOL_ERROR', `native response ${id} is missing boolean "ok"`, id));
+      return;
+    }
+    if (!ok) {
+      const error = parsed['error'];
+      let code = 'NATIVE_ERROR';
+      let message = 'native daemon reported an unspecified error';
+      if (isRecord(error)) {
+        if (typeof error['code'] === 'string' && error['code'].length > 0) code = error['code'];
+        if (typeof error['message'] === 'string') message = error['message'];
+      }
+      this.pending.delete(id);
+      clearTimeout(p.timer);
+      p.reject(new NativeLayer1Error(code, message, id));
+      return;
+    }
+    this.pending.delete(id);
+    clearTimeout(p.timer);
+    p.resolve(parsed['result']);
+  }
+
+  private protocolFailure(err: NativeLayer1Error): void {
+    if (this._state === 'failed' || this._state === 'closed') return;
+    this._state = 'failed';
+    this.exitError = err;
+    this.failAllPending(err);
+    const child = this.child;
+    this.child = null;
+    this.expectedExit = true;
+    try {
+      child?.kill();
+    } catch {
+      // ignore
+    }
+    this.exitInfo = { code: null, signal: null, expected: false };
+    this.resolveExitWaiters(this.exitInfo);
+  }
+
+  private failClosed(err: NativeLayer1Error): void {
+    this._state = 'failed';
+    this.exitError = err;
+    this.exitInfo = { code: null, signal: null, expected: false };
+    this.failAllPending(err);
+    this.resolveExitWaiters(this.exitInfo);
+  }
+
+  private failAllPending(err: NativeLayer1Error): void {
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of entries) {
+      clearTimeout(p.timer);
+      p.reject(new NativeLayer1Error(err.code, err.message, p.id));
+    }
+  }
+
+  private handleExit(code: number | null, signal: NodeJS.Signals | null, errorOverride: NativeLayer1Error | null): void {
+    this.child = null;
+    const expected = this.expectedExit;
+    this.exitInfo = { code, signal, expected };
+    const wasClosing = this._state === 'closing';
+    if (this._state === 'failed') {
+      this.resolveExitWaiters(this.exitInfo);
+      return;
+    }
+    this._state = 'closed';
+    const err =
+      errorOverride ??
+      new NativeLayer1Error(
+        'PROCESS_EXITED',
+        expected
+          ? `native daemon is not running (exited with code ${String(code)}${wasClosing ? ' during shutdown' : ''})`
+          : `native daemon exited unexpectedly (code ${String(code)}, signal ${String(signal)})`,
+      );
+    if (this.exitError === null) this.exitError = err;
+    this.failAllPending(err);
+    this.resolveExitWaiters(this.exitInfo);
+    this.onExitCb?.(this.exitInfo);
+  }
+}
