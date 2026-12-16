@@ -101,6 +101,22 @@ export interface NativeRect {
   readonly height: number;
 }
 
+/** P3 paper-adaptive rendering hint forwarded to the daemon overlay (issue #35). */
+export interface NativePaperAdaptiveStyle {
+  /** Defaults to true when omitted; false keeps the legacy dark card styling. */
+  readonly adaptive?: boolean;
+  /** Sampled host page background in RGB 0..255. */
+  readonly background?: readonly [number, number, number];
+  readonly margins?: {
+    readonly left: number;
+    readonly right: number;
+    readonly top: number;
+    readonly bottom: number;
+  };
+  /** Optional host-supplied text color; otherwise derived by WCAG-AA contrast. */
+  readonly textColor?: readonly [number, number, number];
+}
+
 export type NativePaintOp =
   | {
       readonly op: 'upsert';
@@ -111,6 +127,8 @@ export type NativePaintOp =
       readonly zIndex?: number;
       readonly ttlMs?: number;
       readonly createdAt?: number;
+      /** Paper-adaptive style; the daemon blends the plate into the host page with no OS border. */
+      readonly style?: NativePaperAdaptiveStyle;
     }
   | { readonly op: 'remove'; readonly id: string }
   | { readonly op: 'clear_all' };
@@ -125,6 +143,8 @@ export interface NativeOverlayInfo {
   readonly visible: boolean;
   readonly exStyle: number;
   readonly baseStyle: number;
+  /** True once DWM chrome-free attributes were applied (no OS border/corners/backdrop). */
+  readonly chromeFree: boolean;
   readonly affinityApplied: boolean;
   readonly displayAffinity: number;
   readonly osBuild: number;

@@ -6,7 +6,8 @@
 - **`native/win-layer1/`**（P2）：
   - `Windows.Graphics.Capture`（WGC）显存零拷贝捕获（`ID3D11Texture2D`）
   - Compute Shader 64×64 脏矩形哈希与局部 NCC 60fps 锚定对齐
-  - DirectComposition / 分层透明置顶窗体（`WS_EX_LAYERED | WS_EX_TRANSPARENT`）
+  - DirectComposition / 分层透明置顶窗体（`WS_EX_LAYERED | WS_EX_TRANSPARENT`）；基础样式仅 `WS_POPUP`（无标题栏/边框/菜单），并在创建及每次 recreate 后调用 `DwmSetWindowAttribute` 应用去系统边框策略（`DWMWA_NCRENDERING_POLICY`、`DWMWA_TRANSITIONS_FORCEDISABLED`、`DWMWA_DISALLOW_PEEK`、`DWMWA_EXCLUDED_FROM_PEEK`，Win11 加 `DWMWA_WINDOW_CORNER_PREFERENCE=DWMWCP_DONOTROUND`、`DWMWA_BORDER_COLOR/CAPTION_COLOR/TEXT_COLOR=DWMWA_COLOR_NONE`、`DWMWA_SYSTEMBACKDROP_TYPE=DWMSBT_NONE`，其中 Win11 属性 best-effort），结果经 `OverlayInfo.chrome_free` 暴露
+  - 纸面自适应渲染：`PaintOp::Upsert` 可携带 `style`（`PaperAdaptiveStyle`，字段与 runtime `PaperAdaptiveHint` 同形），按 WCAG-AA 推导 `PaperPalette`（底色 6% 混色底板、28% 细线色、≥4.5:1 前景回退），Text/Callout/ImagePatch 无边框融入宿主页面、Outline 用极淡底板 + 2px 细线；ignored live probe `live_overlay_paper_adaptive_chrome_free` 实测无系统边框（DWM 扩展边框 == 窗口矩形 == 目标 bounds）且屏幕像素等于推导底板色；`live_overlay_render_and_screen_capture` / `live_overlay_is_excluded_from_capture` 继续覆盖旧深色样式与 `WDA_EXCLUDEFROMCAPTURE`
   - `RawInput` 滚轮预判与无冲突全局快捷键
 - **`native/game-overlay/`**（P3-2）：
   - `hudhook` 0.9.3 cdylib，单 DLL 支持 DirectX 11 / DirectX 12 / OpenGL 3；因 hudhook 0.9.x 的 DX11/DX12 后端共用同一 `IDXGISwapChain::Present` detour 地址，由 `win-layer1` 注入前检查目标进程模块并经 `Local\InframeOverlayConfig` 下发唯一后端（`INFRAME_GAME_OVERLAY_API` 可覆盖），DLL 只安装该后端

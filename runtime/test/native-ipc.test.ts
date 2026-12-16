@@ -394,6 +394,16 @@ describe('NativeLayer1Client process lifecycle', () => {
     });
     await h.client.init({ capabilities: { overlay: false } });
     await h.client.applyOverlay([{ op: 'upsert', id: 'a', rect: { x: 1, y: 2, width: 3, height: 4 }, kind: 'text', content: 'hi', zIndex: 1 }]);
+    await h.client.applyOverlay([
+      {
+        op: 'upsert',
+        id: 'paper',
+        rect: { x: 1, y: 2, width: 30, height: 12 },
+        kind: 'callout',
+        content: 'note',
+        style: { adaptive: true, background: [250, 246, 238], margins: { left: 8, right: 8, top: 4, bottom: 4 }, textColor: [17, 24, 39] },
+      },
+    ]);
     await h.client.applyOverlay([{ op: 'clear_all' }]);
     await h.client.overlayBounds();
     await h.client.overlayControl({ action: 'move', x: 5, y: 6 });
@@ -412,6 +422,7 @@ describe('NativeLayer1Client process lifecycle', () => {
         'init',
         'overlay/apply',
         'overlay/apply',
+        'overlay/apply',
         'overlay/bounds',
         'overlay/control',
         'sense/snapshot',
@@ -425,11 +436,19 @@ describe('NativeLayer1Client process lifecycle', () => {
         'input/poll',
       ],
     );
-    assert.deepEqual(seen[3]!.params, {});
-    assert.deepEqual(seen[8]!.params, { hotkeys: [{ id: 'trigger', key: 'space', modifiers: ['ctrl', 'alt'] }] });
-    assert.deepEqual(seen[10]!.params, { action: { id: 'a1', kind: 'pointer.move', summary: 'move' }, preview: true, confirmed: true });
-    assert.deepEqual(seen[11]!.params, { id: 'a1' });
-    assert.deepEqual(seen[12]!.params, {});
+    assert.deepEqual(seen[4]!.params, {});
+    assert.deepEqual((seen[2]!.params as { ops: unknown[] }).ops[0], {
+      op: 'upsert',
+      id: 'paper',
+      rect: { x: 1, y: 2, width: 30, height: 12 },
+      kind: 'callout',
+      content: 'note',
+      style: { adaptive: true, background: [250, 246, 238], margins: { left: 8, right: 8, top: 4, bottom: 4 }, textColor: [17, 24, 39] },
+    });
+    assert.deepEqual(seen[9]!.params, { hotkeys: [{ id: 'trigger', key: 'space', modifiers: ['ctrl', 'alt'] }] });
+    assert.deepEqual(seen[11]!.params, { action: { id: 'a1', kind: 'pointer.move', summary: 'move' }, preview: true, confirmed: true });
+    assert.deepEqual(seen[12]!.params, { id: 'a1' });
+    assert.deepEqual(seen[13]!.params, {});
     await h.client.shutdown();
   });
 

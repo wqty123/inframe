@@ -23,6 +23,7 @@ pub fn micro_glow_ops(rect: Rect, ts_ms: u64) -> Vec<PaintOp> {
         z_index: Some(1000),
         ttl_ms: Some(L0_TTL_MS),
         created_at: Some(ts_ms as f64),
+        style: None,
     }]
 }
 

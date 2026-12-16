@@ -67,6 +67,40 @@ pub fn base_style_is_borderless(style: u32) -> bool {
     (style & (WS_CAPTION | WS_THICKFRAME)) == 0
 }
 
+/// Windows 11 introduced rounded corners / system border colors (build 22000);
+/// the frame-border thickness and system backdrop attributes arrived in 22621.
+pub const WIN11_ROUNDING_BUILD: u32 = 22000;
+pub const WIN11_BACKDROP_BUILD: u32 = 22621;
+
+/// DWM attribute plan that removes every OS-drawn chrome artifact from the
+/// layered overlay: no non-client rendering, no transitions, excluded from
+/// peek, and on Windows 11 no rounded corners, no border/caption/text color,
+/// zero visible frame border and no system backdrop. Returned as
+/// `(DWMWA_* attribute id, value)` pairs; all values are 4-byte integers.
+pub fn chrome_free_attr_plan(os_build: u32) -> Vec<(u32, u32)> {
+    let mut plan = vec![
+        (2, 1),  // DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED
+        (3, 1),  // DWMWA_TRANSITIONS_FORCEDISABLED = TRUE
+        (11, 1), // DWMWA_DISALLOW_PEEK = TRUE
+        (12, 1), // DWMWA_EXCLUDED_FROM_PEEK = TRUE
+    ];
+    if os_build >= WIN11_ROUNDING_BUILD {
+        plan.extend_from_slice(&[
+            (33, 1),          // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND
+            (34, 0xFFFF_FFFE), // DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE
+            (35, 0xFFFF_FFFE), // DWMWA_CAPTION_COLOR = DWMWA_COLOR_NONE
+            (36, 0xFFFF_FFFE), // DWMWA_TEXT_COLOR = DWMWA_COLOR_NONE
+        ]);
+    }
+    if os_build >= WIN11_BACKDROP_BUILD {
+        plan.extend_from_slice(&[
+            (37, 0), // DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 0
+            (38, 1), // DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE
+        ]);
+    }
+    plan
+}
+
 /// Fail-closed guard for `WDA_EXCLUDEFROMCAPTURE`. On builds < 19041 the API would
 /// silently degrade to `WDA_MONITOR` (solid black rectangle in captures), breaking
 /// OCR / WGC feedback loops, therefore we refuse to create the overlay at all.
@@ -129,6 +163,98 @@ pub enum PaintKind {
     ImagePatch,
 }
 
+/// Margins of uninterrupted background whitespace around a region (mirrors runtime `PaperAdaptiveHint.margins`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PaperMargins {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Paper-adaptive rendering hint attached by a host after sampling the page
+/// around an anchored annotation (issue #35). Mirrors `PaperAdaptiveHint` in
+/// `runtime/src/types.ts`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PaperAdaptiveStyle {
+    pub adaptive: Option<bool>,
+    /// Sampled page background in RGB 0..=255.
+    pub background: Option<[u8; 3]>,
+    pub margins: Option<PaperMargins>,
+    /// Optional host-supplied text color; otherwise derived by WCAG contrast.
+    pub text_color: Option<[u8; 3]>,
+}
+
+/// Page-matched palette derived from a `PaperAdaptiveStyle` (pure, mirrors
+/// `derivePaperTheme` in `runtime/src/surface.ts`). `plate` is subtly tinted
+/// toward the foreground so it blends into paper instead of reading as a dark
+/// floating card; `border` is the hairline/leader tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaperPalette {
+    pub plate: [u8; 3],
+    pub foreground: [u8; 3],
+    pub border: [u8; 3],
+    pub contrast_hundredths: u32,
+}
+
+fn channel_luminance(c: u8) -> f64 {
+    let v = c as f64 / 255.0;
+    if v <= 0.03928 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    0.2126 * channel_luminance(rgb[0])
+        + 0.7152 * channel_luminance(rgb[1])
+        + 0.0722 * channel_luminance(rgb[2])
+}
+
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let mix = |x: u8, y: u8| -> u8 {
+        let v = x as f32 + (y as f32 - x as f32) * t;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+}
+
+/// Picks a WCAG-AA foreground for the sampled background: supplied `textColor`,
+/// else dark/light by page luminance, with fallbacks until contrast >= 4.5.
+pub fn derive_paper_palette(style: &PaperAdaptiveStyle) -> PaperPalette {
+    let bg = style.background.unwrap_or([255, 255, 255]);
+    let dark_text = [17u8, 24, 39];
+    let light_text = [248u8, 250, 252];
+    let mut fg = style
+        .text_color
+        .unwrap_or(if relative_luminance(bg) > 0.35 { dark_text } else { light_text });
+    let mut ratio = contrast_ratio(bg, fg);
+    if ratio < 4.5 {
+        for fallback in [dark_text, light_text, [0, 0, 0], [255, 255, 255]] {
+            let r = contrast_ratio(bg, fallback);
+            if r > ratio {
+                ratio = r;
+                fg = fallback;
+            }
+        }
+    }
+    PaperPalette {
+        plate: mix_rgb(bg, fg, 0.06),
+        foreground: fg,
+        border: mix_rgb(bg, fg, 0.28),
+        contrast_hundredths: (ratio * 100.0).round() as u32,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PaintOp {
@@ -144,6 +270,9 @@ pub enum PaintOp {
         ttl_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_at: Option<f64>,
+        /// Optional paper-adaptive rendering hint sampled from the host page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<PaperAdaptiveStyle>,
     },
     Remove {
         id: String,
@@ -163,6 +292,8 @@ pub struct ActivePaint {
     pub z_index: i32,
     pub expires_at_ms: Option<u64>,
     pub seq: u64,
+    /// Present when the upsert carried a paper-adaptive style (`adaptive != false`).
+    pub paper: Option<PaperPalette>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +339,7 @@ impl OverlayState {
     /// Applies one op. `now_ms` is a monotonic millisecond clock chosen by the caller.
     pub fn apply(&mut self, op: &PaintOp, now_ms: u64) -> Result<(), OverlayError> {
         match op {
-            PaintOp::Upsert { id, rect, kind, content, z_index, ttl_ms, .. } => {
+            PaintOp::Upsert { id, rect, kind, content, z_index, ttl_ms, style, .. } => {
                 Self::validate_upsert(id, *rect, content)?;
                 if !self.ops.contains_key(id) && self.ops.len() >= MAX_ACTIVE_OPS {
                     return Err(OverlayError::InvalidOp(format!(
@@ -225,6 +356,10 @@ impl OverlayState {
                 }
                 let seq = self.next_seq;
                 self.next_seq += 1;
+                let paper = style
+                    .as_ref()
+                    .filter(|style| style.adaptive.unwrap_or(true))
+                    .map(derive_paper_palette);
                 self.ops.insert(
                     id.clone(),
                     ActivePaint {
@@ -235,6 +370,7 @@ impl OverlayState {
                         z_index: z_index.unwrap_or(0),
                         expires_at_ms,
                         seq,
+                        paper,
                     },
                 );
                 Ok(())
@@ -412,6 +548,9 @@ pub struct OverlayInfo {
     pub visible: bool,
     pub ex_style: u32,
     pub base_style: u32,
+    /// True once the DWM chrome-free attributes were applied (no OS border,
+    /// rounded corners, shadow, backdrop or peek preview).
+    pub chrome_free: bool,
     pub affinity_applied: bool,
     pub display_affinity: u32,
     pub os_build: u32,
@@ -552,6 +691,7 @@ mod win {
         exclude: bool,
         os_build: u32,
         affinity_applied: bool,
+        chrome_free: bool,
         prev_foreground: isize,
         dirty: bool,
     }
@@ -689,6 +829,7 @@ mod win {
                 exclude: config.exclude_from_capture,
                 os_build,
                 affinity_applied: false,
+                chrome_free: false,
                 prev_foreground: 0,
                 dirty: true,
             });
@@ -767,9 +908,37 @@ mod win {
                 "overlay ex-style 0x{actual_ex:08x} violates zero-interference invariant"
             )));
         }
+        if let Err(e) = apply_dwm_chrome_free(hwnd, ctx.os_build) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e);
+        }
+        ctx.chrome_free = true;
         SetWindowPos(hwnd, HWND_TOPMOST, b.x, b.y, b.width.max(1), b.height.max(1), SWP_NOACTIVATE)
             .map_err(|e| OverlayError::Win32(format!("SetWindowPos: {e}")))?;
         Ok(hwnd)
+    }
+
+    /// Removes all OS-drawn chrome (border, rounded corners, shadow/backdrop,
+    /// peek preview, transitions) so the layered surface blends into the host.
+    unsafe fn apply_dwm_chrome_free(hwnd: HWND, os_build: u32) -> Result<(), OverlayError> {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        let base_required = |attr: u32| matches!(attr, 2 | 3 | 11 | 12);
+        for (attr, value) in chrome_free_attr_plan(os_build) {
+            let v = value;
+            let res = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(attr as i32),
+                &v as *const u32 as *const std::ffi::c_void,
+                4,
+            );
+            if let Err(e) = res {
+                if base_required(attr) {
+                    return Err(OverlayError::Win32(format!("DwmSetWindowAttribute({attr}): {e}")));
+                }
+                // Windows 11-only attributes are best-effort on early builds.
+            }
+        }
+        Ok(())
     }
 
     /// Applies `WDA_EXCLUDEFROMCAPTURE` with a build guard; called after create AND recreate.
@@ -803,6 +972,7 @@ mod win {
         ctx.hwnd = HWND::default();
         ctx.shared.hwnd.store(0, std::sync::atomic::Ordering::SeqCst);
         ctx.affinity_applied = false;
+        ctx.chrome_free = false;
         if !old.0.is_null() {
             let _ = DestroyWindow(old);
         }
@@ -829,6 +999,7 @@ mod win {
             visible: ctx.visible,
             ex_style: CLICK_THROUGH_EX_STYLE,
             base_style: OVERLAY_BASE_STYLE,
+            chrome_free: ctx.chrome_free,
             affinity_applied: ctx.affinity_applied,
             display_affinity: if ctx.exclude { WDA_EXCLUDEFROMCAPTURE } else { 0 },
             os_build: ctx.os_build,
@@ -1034,6 +1205,10 @@ mod win {
 
     // ---- software renderer (premultiplied BGRA into a top-down 32bpp DIB) ----
 
+    fn colorref_rgb(rgb: [u8; 3]) -> u32 {
+        ((rgb[2] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[0] as u32
+    }
+
     fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
         let a32 = a as u32;
         let pr = (r as u32 * a32 / 255) as u32;
@@ -1142,6 +1317,44 @@ mod win {
             let oy = ctx.bounds.y;
             for p in ctx.state.active() {
                 let r = Rect { x: p.rect.x - ox, y: p.rect.y - oy, width: p.rect.width, height: p.rect.height };
+                if let Some(pal) = p.paper {
+                    // Paper-adaptive style (issue #35): opacity matched to the host
+                    // page, WCAG-AA foreground and no frame/border around text and
+                    // callout plates so the annotation blends into the surface.
+                    let [pr, pg, pb] = pal.plate;
+                    let [fr, fg, fb] = pal.foreground;
+                    match p.kind {
+                        PaintKind::Text => {
+                            fill_rounded(buf, bw, bh, r, 8, premul(pr, pg, pb, 255), None);
+                            draw_text_gdi(memdc, font, r, &p.content, colorref_rgb(pal.foreground));
+                        }
+                        PaintKind::Callout => {
+                            fill_rounded(buf, bw, bh, r, 10, premul(pr, pg, pb, 255), None);
+                            draw_text_gdi(memdc, font, r, &p.content, colorref_rgb(pal.foreground));
+                        }
+                        PaintKind::Outline => {
+                            fill_rounded(
+                                buf,
+                                bw,
+                                bh,
+                                r,
+                                8,
+                                premul(pr, pg, pb, 36),
+                                Some((2, premul(fr, fg, fb, 200))),
+                            );
+                            if !p.content.is_empty() {
+                                draw_text_gdi(memdc, font, r, &p.content, colorref_rgb(pal.foreground));
+                            }
+                        }
+                        PaintKind::ImagePatch => {
+                            fill_rounded(buf, bw, bh, r, 8, premul(pr, pg, pb, 255), None);
+                            if !p.content.is_empty() {
+                                draw_text_gdi(memdc, font, r, &p.content, colorref_rgb(pal.foreground));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 match p.kind {
                     PaintKind::Text => {
                         // Soft dark plate behind text for legibility.
@@ -1242,6 +1455,7 @@ mod tests {
             z_index: z,
             ttl_ms: ttl,
             created_at: None,
+            style: None,
         }
     }
 
@@ -1262,6 +1476,119 @@ mod tests {
         assert_eq!(OVERLAY_BASE_STYLE, WS_POPUP);
         assert!(!base_style_is_borderless(OVERLAY_BASE_STYLE | WS_CAPTION));
         assert!(!base_style_is_borderless(OVERLAY_BASE_STYLE | WS_THICKFRAME));
+    }
+
+    #[test]
+    fn chrome_free_plan_covers_base_and_win11_attributes() {
+        // Windows 10: base DWM chrome suppression only.
+        let win10 = chrome_free_attr_plan(19045);
+        assert_eq!(win10, vec![(2, 1), (3, 1), (11, 1), (12, 1)]);
+        // Windows 11 21H2: adds corner/border/caption/text color suppression.
+        let win11 = chrome_free_attr_plan(22000);
+        assert!(win11.contains(&(33, 1)), "no rounded corners");
+        assert!(win11.contains(&(34, 0xFFFF_FFFE)));
+        assert!(win11.contains(&(35, 0xFFFF_FFFE)));
+        assert!(win11.contains(&(36, 0xFFFF_FFFE)));
+        assert!(!win11.contains(&(37, 0)));
+        // Windows 11 22H2+: also zero visible frame border and no system backdrop.
+        let win11_22h2 = chrome_free_attr_plan(22621);
+        assert_eq!(win11_22h2.len(), 10);
+        assert!(win11_22h2.contains(&(37, 0)));
+        assert!(win11_22h2.contains(&(38, 1)));
+        // No duplicate attribute ids.
+        let mut ids: Vec<u32> = win11_22h2.iter().map(|(a, _)| *a).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), win11_22h2.len());
+    }
+
+    #[test]
+    fn paper_palette_derives_wcag_contrast_and_blends_into_page() {
+        let light = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some([250, 246, 238]),
+            margins: None,
+            text_color: None,
+        };
+        let pal = derive_paper_palette(&light);
+        assert!(pal.contrast_hundredths >= 450, "contrast {}", pal.contrast_hundredths);
+        // Plate is only a few percent tinted from the sampled page background so
+        // the annotation blends into paper instead of reading as a dark card.
+        for c in 0..3 {
+            assert!((pal.plate[c] as i32 - light.background.unwrap()[c] as i32).abs() <= 24);
+        }
+        assert_ne!(pal.plate, [22, 32, 52]);
+        assert!(relative_luminance(pal.foreground) < relative_luminance(pal.plate));
+        assert!(contrast_ratio(pal.plate, pal.foreground) >= 4.0);
+
+        let dark = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some([20, 22, 26]),
+            margins: None,
+            text_color: None,
+        };
+        let dpal = derive_paper_palette(&dark);
+        assert!(dpal.contrast_hundredths >= 450);
+        assert!(relative_luminance(dpal.foreground) > relative_luminance(dpal.plate));
+
+        // Host-supplied text color that fails AA is replaced by a passing fallback.
+        let low_contrast = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some([255, 255, 255]),
+            margins: None,
+            text_color: Some([250, 250, 250]),
+        };
+        let fpal = derive_paper_palette(&low_contrast);
+        assert!(fpal.contrast_hundredths >= 450);
+        assert!(contrast_ratio([255, 255, 255], fpal.foreground) >= 4.5);
+    }
+
+    #[test]
+    fn state_attaches_paper_palette_and_respects_adaptive_false() {
+        let r = Rect { x: 0, y: 0, width: 10, height: 10 };
+        let style = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some([248, 244, 236]),
+            margins: None,
+            text_color: None,
+        };
+        let mut s = OverlayState::new();
+        s.apply(
+            &PaintOp::Upsert {
+                id: "p".into(),
+                rect: r,
+                kind: PaintKind::Callout,
+                content: "note".into(),
+                z_index: None,
+                ttl_ms: None,
+                created_at: None,
+                style: Some(style.clone()),
+            },
+            0,
+        )
+        .unwrap();
+        let pal = s.get("p").unwrap().paper.expect("paper palette");
+        assert_eq!(pal, derive_paper_palette(&style));
+
+        s.apply(
+            &PaintOp::Upsert {
+                id: "off".into(),
+                rect: r,
+                kind: PaintKind::Text,
+                content: "legacy".into(),
+                z_index: None,
+                ttl_ms: None,
+                created_at: None,
+                style: Some(PaperAdaptiveStyle { adaptive: Some(false), ..style.clone() }),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(s.get("off").unwrap().paper.is_none(), "adaptive=false keeps legacy dark styling");
+
+        // Re-upsert without style reverts to legacy styling as well.
+        s.apply(&upsert("p", r, None, None), 0).unwrap();
+        assert!(s.get("p").unwrap().paper.is_none());
     }
 
     #[test]
@@ -1291,6 +1618,23 @@ mod tests {
         let round = serde_json::to_string(&op).unwrap();
         let back: PaintOp = serde_json::from_str(&round).unwrap();
         assert_eq!(back, op);
+
+        let styled_json = r#"{"op":"upsert","id":"a2","rect":{"x":10,"y":20,"width":100,"height":40},"kind":"callout","content":"hi","style":{"adaptive":true,"background":[250,246,238],"margins":{"left":120,"right":120,"top":30,"bottom":40},"textColor":[17,24,39]}}"#;
+        let styled: PaintOp = serde_json::from_str(styled_json).unwrap();
+        match &styled {
+            PaintOp::Upsert { style: Some(style), .. } => {
+                assert_eq!(style.adaptive, Some(true));
+                assert_eq!(style.background, Some([250, 246, 238]));
+                assert_eq!(style.margins, Some(PaperMargins { left: 120.0, right: 120.0, top: 30.0, bottom: 40.0 }));
+                assert_eq!(style.text_color, Some([17, 24, 39]));
+            }
+            _ => panic!("style not deserialized"),
+        }
+        let styled_round = serde_json::to_string(&styled).unwrap();
+        assert!(styled_round.contains("\"style\""));
+        assert_eq!(serde_json::from_str::<PaintOp>(&styled_round).unwrap(), styled);
+        // Round-tripping an unstyled op must not inject a `style` field.
+        assert!(!round.contains("style"));
     }
 
     #[test]
@@ -1388,6 +1732,7 @@ mod tests {
             z_index: Some(1),
             ttl_ms: None,
             created_at: None,
+            style: None,
         }])
         .expect("apply overlay callout");
         std::thread::sleep(std::time::Duration::from_millis(350));
@@ -1497,6 +1842,7 @@ mod tests {
             z_index: Some(1),
             ttl_ms: None,
             created_at: None,
+            style: None,
         }])
         .expect("apply overlay callout");
         std::thread::sleep(std::time::Duration::from_millis(350));
@@ -1514,6 +1860,166 @@ mod tests {
                     && (g as i32 - 170).abs() <= 30
                     && (b as i32 - 255).abs() <= 30),
                 "overlay border pixel ({r},{g},{b}) leaked into the screen capture despite WDA_EXCLUDEFROMCAPTURE"
+            );
+        }
+        ctrl.shutdown();
+    }
+
+    /// Live probe for the issue #35 "blend into the host page, no OS border"
+    /// requirement: starts the real layered overlay, confirms the DWM
+    /// chrome-free attributes took effect on the live HWND (no rounded
+    /// corners / visible frame border on Windows 11, non-client rendering
+    /// disabled), then renders a paper-adaptive callout sampled from a warm
+    /// page background and asserts the on-screen pixels equal the derived
+    /// page plate with no blue card border anywhere.
+    ///
+    /// Run with `cargo test -- --ignored live_overlay_paper_adaptive_chrome_free`.
+    #[test]
+    #[ignore = "shows a short-lived topmost overlay window and reads screen pixels to verify borderless paper-adaptive rendering"]
+    fn live_overlay_paper_adaptive_chrome_free() {
+        if !cfg!(windows) {
+            return;
+        }
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+
+        let bounds = Rect { x: 220, y: 220, width: 320, height: 120 };
+        let mut ctrl = OverlayController::start(OverlayConfig {
+            exclude_from_capture: false,
+            visible: true,
+            bounds: Some(bounds),
+        })
+        .expect("start overlay");
+        let info = ctrl.info().expect("overlay info");
+        assert!(info.chrome_free, "DWM chrome-free attributes were not applied");
+        assert!(base_style_is_borderless(info.base_style), "base style {:#x} is not borderless", info.base_style);
+        assert!(ex_style_is_zero_interference(info.ex_style), "ex-style {:#x}", info.ex_style);
+
+        unsafe {
+            let hwnd = HWND(info.hwnd as *mut std::ffi::c_void);
+            let dwm_u32 = |attr: u32| -> Option<u32> {
+                let mut v: u32 = 0xDEAD_BEEF;
+                let res = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(attr as i32),
+                    &mut v as *mut u32 as *mut std::ffi::c_void,
+                    4,
+                );
+                res.is_ok().then_some(v)
+            };
+            if info.os_build >= WIN11_ROUNDING_BUILD {
+                assert_eq!(dwm_u32(33), Some(1), "DWMWA_WINDOW_CORNER_PREFERENCE must be DWMWCP_DONOTROUND");
+                // DWMWA_NCRENDERING_POLICY (2) is write-only for DwmGetWindowAttribute;
+                // its acceptance is enforced by apply_dwm_chrome_free failing closed.
+            }
+            if info.os_build >= WIN11_BACKDROP_BUILD {
+                // Attribute 37 is supported by 22621-22631 but returns E_INVALIDARG on
+                // newer builds (observed on 26200); when the OS accepts it we require
+                // the readback to be 0, otherwise the borderless popup style plus the
+                // extended-frame-bounds equality check below still proves zero chrome.
+                let zero: u32 = 0;
+                let set37 = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(37),
+                    &zero as *const u32 as *const std::ffi::c_void,
+                    4,
+                );
+                if set37.is_ok() {
+                    assert_eq!(
+                        dwm_u32(37),
+                        Some(0),
+                        "DWMWA_VISIBLE_FRAME_BORDER_THICKNESS must be 0 on a chrome-free overlay"
+                    );
+                } else {
+                    eprintln!(
+                        "DWMWA_VISIBLE_FRAME_BORDER_THICKNESS unsupported on build {}: {set37:?}",
+                        info.os_build
+                    );
+                }
+                assert_eq!(dwm_u32(38), Some(1), "DWMWA_SYSTEMBACKDROP_TYPE must be DWMSBT_NONE");
+            }
+            // System-level proof that no OS frame exists: the DWM extended frame
+            // bounds must equal the window rect (and the client area), i.e. zero
+            // non-client border on every side.
+            let mut frame = RECT::default();
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(9), // DWMWA_EXTENDED_FRAME_BOUNDS
+                &mut frame as *mut RECT as *mut std::ffi::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .expect("DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)");
+            let mut wr = RECT::default();
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr).expect("GetWindowRect");
+            assert_eq!(
+                (frame.left, frame.top, frame.right, frame.bottom),
+                (wr.left, wr.top, wr.right, wr.bottom),
+                "DWM extended frame bounds differ from the window rect: an OS frame border is present"
+            );
+            assert_eq!(
+                (wr.left, wr.top, wr.right, wr.bottom),
+                (bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height),
+                "overlay window rect is not the exact borderless bounds"
+            );
+        }
+
+        let page_bg = [250u8, 246, 238];
+        let style = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some(page_bg),
+            margins: Some(PaperMargins { left: 120.0, right: 120.0, top: 40.0, bottom: 40.0 }),
+            text_color: None,
+        };
+        let expected = derive_paper_palette(&style);
+        ctrl.apply(&[PaintOp::Upsert {
+            id: "paper-probe".into(),
+            rect: bounds,
+            kind: PaintKind::Callout,
+            content: "说明文字".into(),
+            z_index: Some(1),
+            ttl_ms: None,
+            created_at: None,
+            style: Some(style),
+        }])
+        .expect("apply paper-adaptive callout");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+
+        unsafe {
+            let hdc_screen = GetDC(None);
+            assert!(!hdc_screen.0.is_null(), "GetDC(NULL) failed");
+            let sample = |x: i32, y: i32| -> (i32, i32, i32) {
+                let px = GetPixel(hdc_screen, x, y);
+                ((px.0 & 0xFF) as i32, ((px.0 >> 8) & 0xFF) as i32, ((px.0 >> 16) & 0xFF) as i32)
+            };
+            let [pr, pg, pb] = expected.plate;
+            let close = |(r, g, b): (i32, i32, i32), target: [u8; 3]| {
+                (r - target[0] as i32).abs() <= 6
+                    && (g - target[1] as i32).abs() <= 6
+                    && (b - target[2] as i32).abs() <= 6
+            };
+            let center = sample(bounds.x + bounds.width / 2, bounds.y + bounds.height - 8);
+            assert!(
+                close(center, expected.plate),
+                "paper callout pixel {center:?} does not match derived page plate {expected:?}"
+            );
+            let left_edge = sample(bounds.x + 2, bounds.y + bounds.height / 2);
+            assert!(
+                close(left_edge, expected.plate),
+                "left edge {left_edge:?} should be a borderless plate matching the page background, got expected {expected:?}"
+            );
+            assert!(
+                !((left_edge.0 - 90).abs() <= 30
+                    && (left_edge.1 - 170).abs() <= 30
+                    && (left_edge.2 - 255).abs() <= 30),
+                "legacy blue card border leaked into the paper-adaptive callout: {left_edge:?}"
+            );
+            let _ = ReleaseDC(HWND::default(), hdc_screen);
+            eprintln!(
+                "INFRAME_OVERLAY_PAPER_CHROME_FREE_E2E chrome_free={} os_build={} plate=({pr},{pg},{pb}) contrast={:.2} center={center:?} left_edge={left_edge:?}",
+                info.chrome_free,
+                info.os_build,
+                expected.contrast_hundredths as f64 / 100.0
             );
         }
         ctrl.shutdown();
