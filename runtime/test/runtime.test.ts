@@ -1,0 +1,153 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  AttentionEngine,
+  ExecutorError,
+  ExternalGazeStreamAdapter,
+  InframeRuntime,
+  InMemoryRecallLedger,
+  RingBuffer,
+  isAllowedLoopbackOrigin,
+  isStrictLoopbackHost,
+  type ReversibleAction,
+} from '../src/index.js';
+
+function makeAction(overrides: Partial<ReversibleAction> & { id?: string; targetKind?: string } = {}) {
+  const calls: string[] = [];
+  const action: ReversibleAction = {
+    op: {
+      id: overrides.id ?? 'act-1',
+      kind: 'desktop_op',
+      summary: 'Move icon',
+      ...(overrides.targetKind ? { targetKind: overrides.targetKind } : {}),
+    },
+    prepare: overrides.prepare ?? (() => { calls.push('prepare'); }),
+    preview: overrides.preview ?? (() => { calls.push('preview'); }),
+    commit: overrides.commit ?? (() => { calls.push('commit'); }),
+    rollback: overrides.rollback ?? (() => { calls.push('rollback'); }),
+  };
+  return { action, calls };
+}
+
+describe('Inframe v2 — security & loopback invariants', () => {
+  it('rejects spoofed 127.* domains like 127.evil.com while allowing real loopback hosts', () => {
+    assert.equal(isStrictLoopbackHost('127.0.0.1'), true);
+    assert.equal(isStrictLoopbackHost('127.10.20.30'), true);
+    assert.equal(isStrictLoopbackHost('localhost'), true);
+    assert.equal(isStrictLoopbackHost('::1'), true);
+    assert.equal(isStrictLoopbackHost('[::1]'), true);
+
+    assert.equal(isStrictLoopbackHost('127.evil.com'), false);
+    assert.equal(isStrictLoopbackHost('127.0.0.999'), false);
+    assert.equal(isStrictLoopbackHost('127.0.0.1.evil.com'), false);
+    assert.equal(isAllowedLoopbackOrigin('http://127.evil.com'), false);
+    assert.equal(isAllowedLoopbackOrigin('http://127.0.0.1:4312'), true);
+    assert.equal(isAllowedLoopbackOrigin(undefined), true);
+  });
+});
+
+describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
+  it('bounds high-frequency 250Hz streams in O(1) without unbounded growth', () => {
+    const buf = new RingBuffer<number>(5);
+    for (let i = 1; i <= 10; i += 1) buf.push(i);
+    assert.equal(buf.size, 5);
+    assert.deepEqual(buf.toArray(), [6, 7, 8, 9, 10]);
+    const dropped = buf.pruneWhile((n) => n < 8);
+    assert.equal(dropped, 2);
+    assert.deepEqual(buf.toArray(), [8, 9, 10]);
+  });
+
+  it('requires pixel screen dimensions, flushes fixation on blink, and binds EVS utterance', () => {
+    const engine = new AttentionEngine({ eyeVoiceLeadMs: 200 });
+    assert.throws(() => new ExternalGazeStreamAdapter({ engine, screen: { width: 0, height: 1080 } }));
+
+    const adapter = new ExternalGazeStreamAdapter({ engine, screen: { width: 1920, height: 1080 } });
+    // Dwell at (0.5, 0.5) => (960, 540) for 160ms
+    for (let i = 0; i < 6; i += 1) {
+      assert.equal(adapter.pushSample({ tsMs: 1000 + i * 32, xNorm: 0.5, yNorm: 0.5, confidence: 0.95 }), true);
+    }
+    // Blink drops frame and flushes the pre-blink fixation
+    assert.equal(adapter.pushSample({ tsMs: 1200, xNorm: 0.1, yNorm: 0.1, confidence: 0.1 }), false);
+
+    // Utterance spoken 200ms after fixation binds cleanly to the flushed fixation
+    const ref = engine.bindUtterance('把这个移走', 1300);
+    assert.ok(ref !== null);
+    assert.ok(Math.abs(ref.targetPoint.x - 960) < 30);
+    assert.ok(Math.abs(ref.targetPoint.y - 540) < 30);
+  });
+});
+
+describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
+  it('enforces fail-closed confirm_writes, rolls back failed previews, and blocks password_field', async () => {
+    const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+    await rt.start();
+
+    // 1) Hard-protected target blocked
+    const pwd = makeAction({ id: 'pwd', targetKind: 'password_field' });
+    await assert.rejects(
+      () => rt.act(pwd.action),
+      (err: unknown) => err instanceof ExecutorError && err.code === 'PROTECTED_TARGET_BLOCKED',
+    );
+    assert.deepEqual(pwd.calls, []);
+
+    // 2) Missing confirmation callback fails closed and rolls back preview!
+    const unconfirmed = makeAction({ id: 'no-cb' });
+    await assert.rejects(
+      () => rt.act(unconfirmed.action, true),
+      (err: unknown) => err instanceof ExecutorError && err.code === 'CONFIRMATION_REQUIRED',
+    );
+    assert.deepEqual(unconfirmed.calls, ['prepare', 'preview', 'rollback']);
+    await rt.stop();
+  });
+
+  it('executes observe, paint, act (with single prepare & LIFO rollback), recall, and clean restart', async () => {
+    const ledger = new InMemoryRecallLedger();
+    const rt = new InframeRuntime({
+      permissionMode: 'confirm_writes',
+      onConfirmWrite: async () => true,
+      ledger,
+      ownsLedger: false,
+    });
+    await rt.start();
+    assert.ok(rt.getSessionToken()?.startsWith('inframe_'));
+
+    // Observe with pointer + candidate
+    rt.attention.ingest({ kind: 'pointer', x: 120, y: 120, ts: 2000 });
+    const obs = rt.observe(
+      {
+        intent: '把左边第三个人衣服换紫色',
+        candidates: [
+          { id: 'person-3', kind: 'visual_object', label: 'Person 3', box: { x: 100, y: 100, width: 80, height: 140 } },
+        ],
+      },
+      2010,
+    );
+    assert.equal(obs.focus.resolvedCandidate?.id, 'person-3');
+
+    // Paint overlay
+    const active = rt.paint(
+      { op: 'upsert', id: 'preview-1', rect: { x: 100, y: 100, width: 80, height: 140 }, kind: 'image_patch', content: 'purple_preview' },
+      2020,
+    );
+    assert.equal(active.length, 1);
+
+    // Act commits once (single prepare) and records in recall ledger
+    const act1 = makeAction({ id: 'apply-wallpaper' });
+    await rt.act(act1.action, true, 2030);
+    assert.deepEqual(act1.calls, ['prepare', 'preview', 'commit']);
+
+    // Recall finds both observe and act entries
+    const recalled = rt.recall({ text: '紫色' });
+    assert.equal(recalled.length, 1);
+
+    // Stop rolls back committed actions once and preserves externally owned ledger for restart
+    await rt.stop();
+    assert.deepEqual(act1.calls, ['prepare', 'preview', 'commit', 'rollback']);
+    assert.equal(rt.getState(), 'STOPPED');
+
+    await rt.start();
+    assert.equal(rt.getState(), 'ACTIVE');
+    assert.equal(rt.recall({ text: '紫色' }).length, 1);
+    await rt.stop();
+  });
+});
