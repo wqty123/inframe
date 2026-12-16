@@ -54,6 +54,13 @@ pub enum AiError {
         /// Output tensor name that was not returned.
         name: String,
     },
+    /// An ONNX file exists but its graph I/O does not match the adapter contract.
+    ModelContractMismatch {
+        /// Model id whose contract was checked.
+        model_id: String,
+        /// What differs from the registered `ModelSpec`.
+        detail: String,
+    },
     /// A NaN or infinite value appeared where only finite values are allowed.
     NonFiniteValue {
         /// Pipeline stage, e.g. `"gaze.postprocess"`.
@@ -144,6 +151,7 @@ impl AiError {
             Self::ShapeMismatch { .. } => "shape_mismatch",
             Self::DtypeMismatch { .. } => "dtype_mismatch",
             Self::MissingOutput { .. } => "missing_output",
+            Self::ModelContractMismatch { .. } => "model_contract_mismatch",
             Self::NonFiniteValue { .. } => "non_finite_value",
             Self::InvalidModelOutput { .. } => "invalid_model_output",
             Self::EmptyMask { .. } => "empty_mask",
@@ -194,6 +202,9 @@ impl fmt::Display for AiError {
             ),
             Self::MissingOutput { model_id, name } => {
                 write!(f, "model `{model_id}` did not return required output `{name}`")
+            }
+            Self::ModelContractMismatch { model_id, detail } => {
+                write!(f, "ONNX graph for model `{model_id}` violates its contract: {detail}")
             }
             Self::NonFiniteValue { stage, detail } => {
                 write!(f, "non-finite value at {stage}: {detail}")

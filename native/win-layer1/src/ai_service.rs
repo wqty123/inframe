@@ -25,6 +25,7 @@ use crate::ai::{
     AsrEvent, DesktopElement, DirectMlModelHost, ElementDetector, ElementDetectorConfig, FrameView,
     GazeConfig, GazeStream, ModelRegistry, PixelFormat, PointPrompt, RawDetection,
     SegmentationConfig, SegmentationPipeline, StreamingAsr, StreamingAsrConfig, VadEvent,
+    validate_onnx_contract,
 };
 use crate::ai::AiError;
 
@@ -230,6 +231,11 @@ impl AiService {
                 scan.missing.push(spec.id.clone());
                 continue;
             };
+            if let Err(err) = validate_onnx_contract(&path, spec) {
+                scan.errors
+                    .push((spec.id.clone(), err.code().to_string(), err.to_string()));
+                continue;
+            }
             match self.host.load_model(&spec.id, &path) {
                 Ok(()) => scan.loaded.push(spec.id.clone()),
                 Err(err) => scan
@@ -300,13 +306,42 @@ impl AiService {
         })
     }
 
-    /// `ai/load-model` — load an ONNX file for a registered model id.
+    /// `ai/load-model` — validate the ONNX graph contract, then load the file.
     pub fn load_model(&mut self, p: LoadModelParams) -> Result<Value, AiError> {
         let path = std::path::Path::new(&p.model_path);
+        let registry = ModelRegistry::builtin();
+        let spec = registry.require(&p.model_id)?;
+        validate_onnx_contract(path, spec)?;
         self.host.load_model(&p.model_id, path)?;
         Ok(json!({
             "modelId": p.model_id,
             "loadedModels": self.host.loaded_models(),
+        }))
+    }
+
+    /// `ai/validate-model` — inspect an ONNX file's graph I/O against a
+    /// registered adapter contract without loading it into the backend.
+    pub fn validate_model(&self, p: LoadModelParams) -> Result<Value, AiError> {
+        let path = std::path::Path::new(&p.model_path);
+        let registry = ModelRegistry::builtin();
+        let spec = registry.require(&p.model_id)?;
+        let graph = validate_onnx_contract(path, spec)?;
+        let describe = |io: &crate::ai::OnnxTensorIo| {
+            json!({
+                "name": io.name,
+                "dtype": io.dtype_label(),
+                "shape": io.dims.iter().map(|d| match d {
+                    crate::ai::OnnxDim::Param(name) => Value::String(name.clone()),
+                    crate::ai::OnnxDim::Value(v) => json!(v),
+                }).collect::<Vec<_>>(),
+                "description": io.describe(),
+            })
+        };
+        Ok(json!({
+            "modelId": p.model_id,
+            "contractValid": true,
+            "inputs": graph.inputs.iter().map(describe).collect::<Vec<_>>(),
+            "outputs": graph.outputs.iter().map(describe).collect::<Vec<_>>(),
         }))
     }
 
@@ -615,10 +650,10 @@ mod tests {
         assert!(!scan.missing.iter().any(|id| id == "mobilesam/encoder"));
         assert!(scan.loaded.is_empty(), "garbage files must not load: {:?}", scan.loaded);
         assert_eq!(scan.errors.len(), 2, "errors: {:?}", scan.errors);
-        let expected_code =
-            if cfg!(feature = "onnx-directml") { "backend_error" } else { "backend_unavailable" };
+        // Garbage files are rejected by the ONNX graph contract check before the
+        // backend is touched, in both stub and DirectML builds.
         assert!(
-            scan.errors.iter().all(|(_, code, _)| code == expected_code),
+            scan.errors.iter().all(|(_, code, _)| code == "invalid_input"),
             "errors: {:?}",
             scan.errors
         );

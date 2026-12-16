@@ -25,6 +25,12 @@ supply it, so the gap is an explicit dependency rather than an unknown.
    session. With no weights loaded they fail closed with `MODEL_NOT_FOUND`; `ai/elements`
    (NMS / top-k post-processing of raw detections) and the energy-VAD segmentation in
    `ai/asr/*` work without any model.
+4. **Offline contract validation** — `ai/validate-model { modelId, modelPath }` reads the ONNX
+   graph I/O without touching the DirectML backend and returns the observed tensor names,
+   dtypes and shapes. `ai/load-model` and startup autoload run the same check before loading,
+   returning `MODEL_CONTRACT_MISMATCH`, `DTYPE_MISMATCH` or `SHAPE_MISMATCH` instead of a
+   misleading backend error. This check is protobuf-level only; it does not assert numerical
+   accuracy of the weights.
 
 ### Runtime caveats
 
@@ -33,8 +39,9 @@ supply it, so the gap is an explicit dependency rather than an unknown.
   Deployments must place the ONNX Runtime **1.20.1 DirectML** `onnxruntime.dll` next to
   `win-layer1.exe` (the `onnx-directml` build links `onnxruntime.dll` dynamically; see the
   build notes at the top of `src/ai/directml.rs`).
-- Weight files are read with `Session::builder().commit_from_file`; they are not hashed or
-  verified by the daemon. Use your own integrity checks when provisioning `INFRAME_AI_MODEL_DIR`.
+- Weight files are read with `Session::builder().commit_from_file`; their graph I/O is checked
+  against the registry contract before loading, but they are not hashed or provenance-verified
+  by the daemon. Use your own integrity checks when provisioning `INFRAME_AI_MODEL_DIR`.
 
 ## Builtin contracts (from `ModelRegistry::builtin()`)
 
@@ -77,6 +84,7 @@ done inside the Rust/TypeScript workspace:
 | Pre/post-processing of all 4 pipeline adapters (letterbox, NCHW norm, clamping, RDP/RLE mask, NMS, timestamps, JSON shapes) | unit-tested via `FakeModelHost` |
 | Daemon wiring (`ai/status`, `ai/load-model`, `ai/gaze`, `ai/segment`, `ai/elements`, `ai/asr/*`), capability gate `AI_DISABLED` | unit-tested (`ipc.rs`, `ai_service.rs`) + `runtime/test/native-ipc.test.ts` |
 | Autoload scan of `INFRAME_AI_MODEL_DIR` (nested/flat names, errors, missing) | unit-tested (`ai_service::tests::autoload_from_dir_reports_loaded_errors_and_missing`) |
+| ONNX graph I/O inspection and fail-closed contract validation (names, dtype, rank, dynamic dims) | unit-tested (`ai::onnx_inspect`) and exposed over `ai/validate-model` without a backend |
 | `onnx-directml` link + execution on ONNX Runtime 1.20.1 DirectML (synthetic graph) | live-verified on Windows 11 build 26200 (ignored test, see doc comment in `directml.rs`) |
 | Real upstream weights exported to these contracts and executed | **not done — blocking dependency described above** |
 
@@ -85,9 +93,11 @@ done inside the Rust/TypeScript workspace:
 1. Export each upstream model to a single ONNX file with the tensor names/shapes from the
    table (dynamo `input_names`/`output_names` or a thin wrapper `nn.Module`).
 2. Run it once with ONNX Runtime CPU to check I/O shapes and ranges.
-3. Copy the files into a directory with the nested or flat names above (e.g.
+3. Call `ai/validate-model` for every exported file before loading it; fix graph I/O mismatches
+   until `contractValid` is `true`.
+4. Copy the files into a directory with the nested or flat names above (e.g.
    `models/openseeface/track.onnx`), set `INFRAME_AI_MODEL_DIR=models`, start the daemon and
    check `ai/status.autoload` (`loaded` must list the ids, `errors` must be empty).
-4. Exercise `ai/gaze` / `ai/segment` with real frames (the `win-layer1` live probes show how to
+5. Exercise `ai/gaze` / `ai/segment` with real frames (the `win-layer1` live probes show how to
    feed frames as base64 BGRA) and record accuracy results in `docs/roadmap.md` P2-1/2/3 before
    checking those items off.

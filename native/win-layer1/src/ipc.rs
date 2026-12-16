@@ -27,7 +27,8 @@
 //! | `act/rollback` | `{ id? }` (omitted → LIFO rollback of everything) | `{ rolledBack: string[], count, skipped? }` |
 //! | `input/poll` | `{}` | `{ signals: [...], nacks: [{ type: "input.nack", reason, ... }] }` — physical takeover / panic-stop preemption receipts |
 //! | `ai/status` | `{}` | `{ backend: "directml"\|"stub", onnxDirectmlCompiled, deviceId, modelCount, models: [ModelSpec], loadedModels, gazeStreamActive, asrSessionActive }` |
-//! | `ai/load-model` | `{ modelId, modelPath }` | `{ modelId, loadedModels }` |
+//! | `ai/load-model` | `{ modelId, modelPath }` | `{ modelId, loadedModels }` — validates graph I/O first (stub builds also fail closed on bad contracts) |
+//! | `ai/validate-model` | `{ modelId, modelPath }` | `{ modelId, contractValid, inputs, outputs }` — offline ONNX graph contract check, no backend load |
 //! | `ai/gaze` | `{ frame: { width, height, format?, stride?, dataBase64 }, tsMs? }` | `{ tsMs, sample: ExternalGazeSample \| null, lastTsMs }` |
 //! | `ai/segment` | `{ frame, points: [{ x, y, foreground? }] }` | `SegmentationResult` (`sourceWidth`, `areaPx`, `boxPx`, `maskRle`, ...) |
 //! | `ai/elements` | `{ sourceWidth, sourceHeight, detections: [{ box: [x1,y1,x2,y2], confidence, kind?, label, text? }] }` | `{ count, elements: SceneCandidate[] }` |
@@ -683,6 +684,13 @@ impl Daemon {
                 let p: LoadModelParams = Self::parse(params)?;
                 Ok(self.ai.load_model(p)?)
             }
+            "ai/validate-model" => {
+                if !self.enabled.ai {
+                    return Err(IpcError::new("AI_DISABLED", "ai capability is not enabled"));
+                }
+                let p: LoadModelParams = Self::parse(params)?;
+                Ok(self.ai.validate_model(p)?)
+            }
             "ai/gaze" => {
                 if !self.enabled.ai {
                     return Err(IpcError::new("AI_DISABLED", "ai capability is not enabled"));
@@ -1121,6 +1129,18 @@ mod tests {
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["result"]["modelCount"], 5);
         assert_eq!(v["result"]["onnxDirectmlCompiled"], cfg!(feature = "onnx-directml"));
+
+        // ai/validate-model is wired and fails closed before touching the backend.
+        let (l, _) = d.handle_line(
+            r#"{"id":21,"method":"ai/validate-model","params":{"modelId":"no/such-model","modelPath":"missing.onnx"}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "MODEL_NOT_FOUND", "{v}");
+        let (l, _) = d.handle_line(
+            r#"{"id":22,"method":"ai/validate-model","params":{"modelId":"openseeface/track","modelPath":"missing.onnx"}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "INVALID_INPUT", "{v}");
 
         // ai/elements is pure CPU post-processing and needs no model weights.
         let (l, _) = d.handle_line(

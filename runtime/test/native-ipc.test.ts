@@ -447,6 +447,7 @@ describe('NativeLayer1Client process lifecycle', () => {
     const frame = { width: 8, height: 8, format: 'rgb8' as const, dataBase64: 'AAAA' };
     await h.client.aiStatus();
     await h.client.aiLoadModel('openseeface/track', 'C:/models/gaze.onnx');
+    await h.client.aiValidateModel('openseeface/track', 'C:/models/gaze.onnx');
     await h.client.aiSegment(frame, [{ x: 4, y: 4 }]);
     await h.client.aiElements(1920, 1080, [{ box: [1, 2, 3, 4], confidence: 0.8, label: 'OK' }]);
     await h.client.aiAsrStart(['hello', 'world'], 0.03);
@@ -454,15 +455,16 @@ describe('NativeLayer1Client process lifecycle', () => {
     await rejectsWith(h.client.aiGaze(frame, 42), 'BACKEND_UNAVAILABLE');
     assert.deepEqual(
       seen.map((s) => s.method),
-      ['ai/status', 'ai/load-model', 'ai/segment', 'ai/elements', 'ai/asr/start', 'ai/asr/push', 'ai/gaze'],
+      ['ai/status', 'ai/load-model', 'ai/validate-model', 'ai/segment', 'ai/elements', 'ai/asr/start', 'ai/asr/push', 'ai/gaze'],
     );
     assert.deepEqual(seen[0]!.params, {});
     assert.deepEqual(seen[1]!.params, { modelId: 'openseeface/track', modelPath: 'C:/models/gaze.onnx' });
-    assert.deepEqual(seen[2]!.params, { frame, points: [{ x: 4, y: 4 }] });
-    assert.deepEqual(seen[3]!.params, { sourceWidth: 1920, sourceHeight: 1080, detections: [{ box: [1, 2, 3, 4], confidence: 0.8, label: 'OK' }] });
-    assert.deepEqual(seen[4]!.params, { vocab: ['hello', 'world'], speechRmsThreshold: 0.03 });
-    assert.deepEqual(seen[5]!.params, { pcmBase64: 'AAAA', flush: true });
-    assert.deepEqual(seen[6]!.params, { frame, tsMs: 42 });
+    assert.deepEqual(seen[2]!.params, { modelId: 'openseeface/track', modelPath: 'C:/models/gaze.onnx' });
+    assert.deepEqual(seen[3]!.params, { frame, points: [{ x: 4, y: 4 }] });
+    assert.deepEqual(seen[4]!.params, { sourceWidth: 1920, sourceHeight: 1080, detections: [{ box: [1, 2, 3, 4], confidence: 0.8, label: 'OK' }] });
+    assert.deepEqual(seen[5]!.params, { vocab: ['hello', 'world'], speechRmsThreshold: 0.03 });
+    assert.deepEqual(seen[6]!.params, { pcmBase64: 'AAAA', flush: true });
+    assert.deepEqual(seen[7]!.params, { frame, tsMs: 42 });
     await h.client.shutdown();
   });
 

@@ -354,6 +354,20 @@ export interface NativeAiStatus {
   readonly asrSessionActive: boolean;
 }
 
+export interface NativeAiModelValidationTensor {
+  readonly name: string;
+  readonly dtype: string;
+  readonly shape: readonly (number | string)[];
+  readonly description: string;
+}
+
+export interface NativeAiModelValidation {
+  readonly modelId: string;
+  readonly contractValid: true;
+  readonly inputs: readonly NativeAiModelValidationTensor[];
+  readonly outputs: readonly NativeAiModelValidationTensor[];
+}
+
 export interface NativeAiFrame {
   readonly width: number;
   readonly height: number;
@@ -759,6 +773,11 @@ export class NativeLayer1Client {
 
   aiLoadModel(modelId: string, modelPath: string): Promise<{ readonly modelId: string; readonly loadedModels: readonly string[] }> {
     return this.request('ai/load-model', { modelId, modelPath });
+  }
+
+  /** Offline ONNX graph contract check; does not load the model into the backend. */
+  aiValidateModel(modelId: string, modelPath: string): Promise<NativeAiModelValidation> {
+    return this.request<NativeAiModelValidation>('ai/validate-model', { modelId, modelPath });
   }
 
   aiGaze(frame: NativeAiFrame, tsMs?: number): Promise<NativeAiGazeResult> {
