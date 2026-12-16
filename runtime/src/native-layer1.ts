@@ -652,7 +652,7 @@ function roiAroundPoint(
   };
 }
 
-const DEICTIC_WORD = /^(this|that|here|there|it|这个|那个|这里|那里|这|那|中间那个)$/i;
+const DEICTIC_WORD = /^(this|that|here|there|it|this one|that one|middle one|这个|那个|这里|那里|这|那|中间那个|中间这个|左边那个|右边那个|上面那个|下面那个)$/i;
 
 /** Derives a reopen-stable semantic host key from a UIA window node.
  * A raw HWND changes every launch, while the window title normally contains the open
@@ -697,6 +697,7 @@ export class Layer1RuntimeConnector {
   private latestVisualSamples: readonly NativeVisualSample[] = [];
   private segmentationInFlight = false;
   private lastSegmentationRefKey = '';
+  private readonly recentDeicticEventTsByPhrase = new Map<string, number>();
   private speculativeWarmInFlight = false;
   private lastSpeculativeWarmKey = '';
   private lastSpeculativeWarmTs = 0;
@@ -1131,8 +1132,19 @@ export class Layer1RuntimeConnector {
     })));
     for (const event of native.asrWordEvents) {
       if ((event.kind ?? 'deictic') === 'deictic') {
-        this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
-        this.maybeSegmentDeicticReference(event);
+        const phraseKey = event.text.trim().toLowerCase();
+        const previousTs = this.recentDeicticEventTsByPhrase.get(phraseKey);
+        this.recentDeicticEventTsByPhrase.set(phraseKey, event.startMs);
+        if (this.recentDeicticEventTsByPhrase.size > 32) {
+          const oldest = this.recentDeicticEventTsByPhrase.keys().next().value;
+          if (oldest !== undefined) this.recentDeicticEventTsByPhrase.delete(oldest);
+        }
+        // Streaming recognizers may revise token onset slightly before the endpoint. Treat
+        // the same phrase inside one utterance as one trigger rather than double-binding EVS.
+        if (previousTs === undefined || Math.abs(event.startMs - previousTs) > 1_500) {
+          this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
+          this.maybeSegmentDeicticReference(event);
+        }
       }
     }
     if (includeScene) {
