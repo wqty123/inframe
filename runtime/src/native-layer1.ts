@@ -424,6 +424,8 @@ export function layer1SceneCandidates(native: NativeObserveResult, maxCandidates
 
 export interface Layer1RuntimeConnectorOptions {
   readonly pollMs?: number;
+  /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
+  readonly scenePollMs?: number;
   readonly observe?: NativeObserveRequest;
   readonly maxCandidates?: number;
 }
@@ -455,10 +457,10 @@ export class Layer1RuntimeConnector {
     await this.runtime.act(createLayer1Action(op, this.client), withPreview);
   }
 
-  async syncOnce(): Promise<NativeObserveResult> {
+  async syncOnce(includeScene = true): Promise<NativeObserveResult> {
     const native = await this.client.observe({
-      includeUia: true,
-      includeOcr: true,
+      includeUia: includeScene,
+      includeOcr: includeScene,
       includeCaptureMeta: true,
       uiaDepth: 4,
       maxUiaNodes: 512,
@@ -471,7 +473,9 @@ export class Layer1RuntimeConnector {
     for (const event of native.asrWordEvents) {
       this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.endMs });
     }
-    this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
+    if (includeScene) {
+      this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
+    }
     return native;
   }
 
@@ -501,6 +505,8 @@ export class Layer1RuntimeConnector {
   startPolling(): void {
     if (this.timer) return;
     const pollMs = this.options.pollMs ?? 200;
+    const scenePollMs = this.options.scenePollMs ?? 1_000;
+    let lastScenePoll = 0;
     const tick = async (): Promise<void> => {
       if (this.polling) {
         this.timer = setTimeout(() => void tick(), pollMs);
@@ -509,7 +515,10 @@ export class Layer1RuntimeConnector {
       }
       this.polling = true;
       try {
-        await this.syncOnce();
+        const now = Date.now();
+        const includeScene = now - lastScenePoll >= scenePollMs;
+        if (includeScene) lastScenePoll = now;
+        await this.syncOnce(includeScene);
       } catch {
         // The daemon may be restarting; polling remains best-effort while explicit paint/act calls surface errors.
       } finally {

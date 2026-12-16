@@ -9,6 +9,11 @@ function argValue(name: string): string | undefined {
 }
 
 const useStdio = process.argv.includes('--stdio');
+const permissionModeText = argValue('permission-mode') ?? process.env.INFRAME_PERMISSION_MODE ?? 'confirm_writes';
+if (!['read_only', 'confirm_writes', 'full_access'].includes(permissionModeText)) {
+  throw new Error(`invalid permission mode: ${permissionModeText}`);
+}
+const permissionMode = permissionModeText as 'read_only' | 'confirm_writes' | 'full_access';
 const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT;
 const port = portText ? Number(portText) : 39271;
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -17,6 +22,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
 
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
+  runtime: { permissionMode },
   ...(useStdio ? {} : { port }),
 });
 

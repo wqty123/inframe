@@ -130,8 +130,17 @@ impl AiServiceConfig {
         let vision_models_present = mobile_sam.encoder_path.is_file()
             && mobile_sam.decoder_path.is_file()
             && omni_parser.model_path.is_file();
+        let mut onnx = crate::ai::onnx_runtime_config_from_env();
+        if onnx.library_path.is_none() {
+            if let Some(dir) = &model_dir {
+                let bundled = dir.join("onnxruntime.dll");
+                if bundled.is_file() {
+                    onnx.library_path = Some(bundled);
+                }
+            }
+        }
         Self {
-            onnx: crate::ai::onnx_runtime_config_from_env(),
+            onnx,
             model_dir,
             enable_gaze: env_truthy("INFRAME_GAZE_ENABLED").unwrap_or(gaze_models_present),
             enable_asr: env_truthy("INFRAME_ASR_ENABLED").unwrap_or(asr_models_present),
