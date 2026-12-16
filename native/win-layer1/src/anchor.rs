@@ -538,4 +538,125 @@ mod tests {
             assert!(visibility.visible_rects.iter().map(|r| r.area()).sum::<i64>() > 0);
         }
     }
+
+    /// Live probe for issue #35 AC2/AC3: creates two owned topmost popup windows,
+    /// overlaps the target with an occluder, and checks the live OS Z-order
+    /// snapshot clips the target to the uncovered strip. It then moves the
+    /// occluder to fully cover, moves the target to an uncovered area (follow)
+    /// and minimizes the target (hide). All windows are destroyed before
+    /// assertions so failures never leak a topmost window into the desktop.
+    ///
+    /// Run with `cargo test -- --ignored live_occlusion_clip_and_move_follow`.
+    #[test]
+    #[ignore = "shows two owned topmost windows briefly to probe live occlusion clipping, move follow and minimize hide"]
+    fn live_occlusion_clip_and_move_follow() {
+        if !cfg!(windows) { return; }
+
+        unsafe extern "system" fn occlusion_probe_wnd_proc(
+            hwnd: windows::Win32::Foundation::HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, CreateWindowExW, DestroyWindow, RegisterClassW, SetWindowPos,
+            ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE,
+            SW_SHOW, SW_MINIMIZE, WNDCLASSW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP, WS_VISIBLE,
+        };
+
+        unsafe {
+            let module = GetModuleHandleW(None).expect("GetModuleHandleW");
+            let class_name = w!("InframeAnchorOcclusionProbe");
+            let wc = WNDCLASSW {
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(occlusion_probe_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: module.into(),
+                hIcon: Default::default(),
+                hCursor: Default::default(),
+                hbrBackground: Default::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: class_name,
+            };
+            let _ = RegisterClassW(&wc);
+            let target = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Inframe anchor target"),
+                WS_POPUP | WS_VISIBLE,
+                60, 60, 320, 200,
+                None, None, None, None,
+            ).expect("create target window");
+            let occluder = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Inframe anchor occluder"),
+                WS_POPUP | WS_VISIBLE,
+                200, 140, 200, 200,
+                None, None, None, None,
+            ).expect("create occluder window");
+            let _ = ShowWindow(occluder, SW_SHOW);
+            let _ = BringWindowToTop(occluder);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            let target_i = target.0 as i64;
+            let occluder_i = occluder.0 as i64;
+            let snapshot = capture_snapshot().expect("capture live Z-order");
+            let occluder_z = snapshot.windows.iter().find(|w| w.hwnd == occluder_i).map(|w| w.z_order);
+            let partial = surface_visibility(target_i, &snapshot, VisibilityPolicy::FollowSurface);
+            let partial_snapshot = snapshot.clone();
+
+            // Move the occluder to fully cover the target.
+            let _ = SetWindowPos(occluder, HWND_TOPMOST, 60, 60, 320, 200, SWP_NOACTIVATE);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let covered_snapshot = capture_snapshot().expect("capture covered Z-order");
+            let covered = surface_visibility(target_i, &covered_snapshot, VisibilityPolicy::FollowSurface);
+
+            // Move the target away from the occluder: fully visible again (follow).
+            let _ = SetWindowPos(target, HWND_TOPMOST, 420, 320, 320, 200, SWP_NOACTIVATE);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let moved_snapshot = capture_snapshot().expect("capture moved Z-order");
+            let moved = surface_visibility(target_i, &moved_snapshot, VisibilityPolicy::FollowSurface);
+
+            // Minimize the target: hidden regardless of geometry.
+            let _ = ShowWindow(target, SW_MINIMIZE);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let minimized_snapshot = capture_snapshot().expect("capture minimized Z-order");
+            let minimized = surface_visibility(target_i, &minimized_snapshot, VisibilityPolicy::FollowSurface);
+            let _ = ShowWindow(target, SW_RESTORE);
+            let _ = SetWindowPos(occluder, HWND_TOPMOST, 0, 0, 1, 1, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+
+            // Destroy the probes before asserting.
+            let _ = DestroyWindow(occluder);
+            let _ = DestroyWindow(target);
+
+            let partial_area: i64 = partial.visible_rects.iter().map(|r| r.area()).sum();
+            let covered_area: i64 = covered.visible_rects.iter().map(|r| r.area()).sum();
+            let moved_area: i64 = moved.visible_rects.iter().map(|r| r.area()).sum();
+            eprintln!(
+                "occluder_z={occluder_z:?} target_z={:?} partial_area={partial_area} covered_area={covered_area} moved_area={moved_area} minimized_visible={} minimized_min={}",
+                partial_snapshot.windows.iter().find(|w| w.hwnd == target_i).map(|w| w.z_order),
+                minimized.anchored_visible,
+                minimized.minimized
+            );
+            let occluder_z = occluder_z.expect("occluder present in live snapshot");
+            let target_z = partial_snapshot.windows.iter().find(|w| w.hwnd == target_i).expect("target present").z_order;
+            assert!(occluder_z < target_z, "occluder must be above target in live Z-order");
+            assert_eq!(partial_area, 320 * 200 - 180 * 120, "occluded strip is clipped exactly");
+            assert_eq!(covered_area, 0, "fully covered target has no visible region");
+            assert!(!covered.anchored_visible);
+            assert_eq!(moved_area, 320 * 200, "moved target is fully visible");
+            assert!(moved.anchored_visible);
+            assert!(minimized.minimized);
+            assert!(!minimized.anchored_visible);
+            assert!(minimized.visible_rects.is_empty());
+        }
+    }
 }
