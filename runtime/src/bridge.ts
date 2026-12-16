@@ -401,6 +401,8 @@ export interface InframeMcpServerOptions {
   readonly serverName?: string;
   readonly serverVersion?: string;
   readonly actionDriver?: RuntimeActionDriver;
+  /** Optional native side-effect sink for paint operations; the in-memory overlay remains the returned active set. */
+  readonly paintSink?: (op: PaintOp) => Promise<void> | void;
   readonly maxToolInputElements?: number;
 }
 
@@ -437,6 +439,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs }) => {
+      if (options.paintSink) await options.paintSink(op as PaintOp);
       const activeOverlays = runtime.paint(op as PaintOp, nowTs);
       return jsonToolResult({ activeOverlays: [...activeOverlays] });
     },

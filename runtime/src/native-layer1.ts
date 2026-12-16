@@ -1,7 +1,8 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
-import type { InframeRuntime } from './bridge.js';
+import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import { ExternalGazeStreamAdapter } from './attention.js';
 
 export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
@@ -44,12 +45,82 @@ export interface NativeObserveRequest {
   readonly maxUiaNodes?: number;
 }
 
+export interface NativeGazeSample {
+  readonly tsMs: number;
+  readonly xNorm: number;
+  readonly yNorm: number;
+  readonly confidence: number;
+  readonly sigmaPx: number;
+}
+
+export interface NativeAsrWordEvent {
+  readonly text: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly isFinal: boolean;
+}
+
+export interface NativeAiStatus {
+  readonly onnxLoaded: boolean;
+  readonly gazeEnabled: boolean;
+  readonly gazeRunning: boolean;
+  readonly asrEnabled: boolean;
+  readonly asrRunning: boolean;
+  readonly visionEnabled: boolean;
+  readonly cameraIndex: number;
+  readonly bufferedGazeSamples: number;
+  readonly bufferedAsrEvents: number;
+  readonly lastGazeTsMs?: number;
+  readonly lastAsrTsMs?: number;
+  readonly lastOnnxError?: string;
+  readonly lastGazeError?: string;
+  readonly lastAsrError?: string;
+  readonly lastVisionError?: string;
+}
+
+export interface NativeGazeCalibration {
+  readonly a: number;
+  readonly b: number;
+  readonly tx: number;
+  readonly c: number;
+  readonly d: number;
+  readonly ty: number;
+}
+
+export interface NativeGazeCalibrationPoint {
+  readonly eyeXNorm: number;
+  readonly eyeYNorm: number;
+  readonly screenXNorm: number;
+  readonly screenYNorm: number;
+}
+
+export interface NativeSegmentationMaskRle {
+  readonly width: number;
+  readonly height: number;
+  readonly threshold: number;
+  readonly predictedIou: number;
+  readonly counts: readonly number[];
+  readonly foregroundPixels: number;
+}
+
+export interface NativeDesktopElement {
+  readonly label: string;
+  readonly score: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
   readonly ocrWords: readonly NativeOcrWord[];
   readonly uia: readonly NativeUiaNode[];
   readonly hotkeyEvents: readonly NativeHotkeyEvent[];
+  readonly gazeSamples: readonly NativeGazeSample[];
+  readonly asrWordEvents: readonly NativeAsrWordEvent[];
+  readonly aiStatus?: NativeAiStatus;
 }
 
 export interface Layer1Rpc {
@@ -59,6 +130,14 @@ export interface Layer1Rpc {
   previewAction(token: string): Promise<void>;
   commitAction(token: string): Promise<void>;
   rollbackAction(token: string): Promise<void>;
+  aiStatus(): Promise<NativeAiStatus>;
+  getGazeCalibration(): Promise<NativeGazeCalibration>;
+  calibrateGaze(request: {
+    readonly points?: readonly NativeGazeCalibrationPoint[];
+    readonly calibration?: NativeGazeCalibration;
+  }): Promise<NativeGazeCalibration>;
+  segmentPoint(x: number, y: number, threshold?: number): Promise<NativeSegmentationMaskRle>;
+  detectElements(): Promise<readonly NativeDesktopElement[]>;
   shutdown(): Promise<void>;
   close(): void;
 }
@@ -131,6 +210,46 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
 
   async rollbackAction(token: string): Promise<void> {
     await this.call('layer1.act.rollback', { token });
+  }
+
+  async aiStatus(): Promise<NativeAiStatus> {
+    return (await this.call('layer1.ai.status', {})) as NativeAiStatus;
+  }
+
+  async getGazeCalibration(): Promise<NativeGazeCalibration> {
+    const result = (await this.call('layer1.ai.getGazeCalibration', {})) as {
+      calibration?: NativeGazeCalibration;
+    };
+    if (!result.calibration) throw new Layer1RpcError(-32000, 'layer1.ai.getGazeCalibration returned no calibration');
+    return result.calibration;
+  }
+
+  async calibrateGaze(request: {
+    readonly points?: readonly NativeGazeCalibrationPoint[];
+    readonly calibration?: NativeGazeCalibration;
+  }): Promise<NativeGazeCalibration> {
+    const result = (await this.call('layer1.ai.calibrateGaze', request)) as {
+      calibration?: NativeGazeCalibration;
+    };
+    if (!result.calibration) throw new Layer1RpcError(-32000, 'layer1.ai.calibrateGaze returned no calibration');
+    return result.calibration;
+  }
+
+  async segmentPoint(x: number, y: number, threshold?: number): Promise<NativeSegmentationMaskRle> {
+    const result = (await this.call('layer1.ai.segment', {
+      x,
+      y,
+      ...(threshold !== undefined ? { threshold } : {}),
+    })) as { mask?: NativeSegmentationMaskRle };
+    if (!result.mask) throw new Layer1RpcError(-32000, 'layer1.ai.segment returned no mask');
+    return result.mask;
+  }
+
+  async detectElements(): Promise<readonly NativeDesktopElement[]> {
+    const result = (await this.call('layer1.ai.detectElements', {})) as {
+      elements?: readonly NativeDesktopElement[];
+    };
+    return result.elements ?? [];
   }
 
   async shutdown(): Promise<void> {
@@ -244,6 +363,34 @@ export function createLayer1Action(op: ActionOp, client: Layer1Rpc): ReversibleA
   };
 }
 
+/** RuntimeActionDriver backed by the daemon's prepared-action token lifecycle. */
+export class Layer1RuntimeActionDriver implements RuntimeActionDriver {
+  constructor(private readonly client: Layer1Rpc) {}
+
+  async prepare(op: ActionOp): Promise<string> {
+    return this.client.prepareAction(op);
+  }
+
+  async preview(_op: ActionOp, state: unknown): Promise<void> {
+    await this.client.previewAction(requireTokenState(state));
+  }
+
+  async commit(_op: ActionOp, state: unknown): Promise<void> {
+    await this.client.commitAction(requireTokenState(state));
+  }
+
+  async rollback(_op: ActionOp, state: unknown): Promise<void> {
+    await this.client.rollbackAction(requireTokenState(state));
+  }
+}
+
+function requireTokenState(state: unknown): string {
+  if (typeof state !== 'string' || state.length === 0) {
+    throw new Error('Layer1 action driver state is not a prepared-action token');
+  }
+  return state;
+}
+
 /** Convert native OCR/UIA observations into zero-scenario SceneCandidate inputs for attention fusion. */
 export function layer1SceneCandidates(native: NativeObserveResult, maxCandidates = 512): SceneCandidate[] {
   const candidates: SceneCandidate[] = [];
@@ -289,6 +436,8 @@ export interface Layer1RuntimeConnectorOptions {
 export class Layer1RuntimeConnector {
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
+  private gazeAdapter: ExternalGazeStreamAdapter | null = null;
+  private gazeScreenKey: string | null = null;
 
   constructor(
     readonly runtime: InframeRuntime,
@@ -318,8 +467,35 @@ export class Layer1RuntimeConnector {
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });
     }
+    this.ingestGazeSamples(native);
+    for (const event of native.asrWordEvents) {
+      this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.endMs });
+    }
     this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
     return native;
+  }
+
+  private ingestGazeSamples(native: NativeObserveResult): void {
+    const width = native.capture?.width ?? 0;
+    const height = native.capture?.height ?? 0;
+    if (!(width > 0) || !(height > 0) || native.gazeSamples.length === 0) return;
+    const key = `${width}x${height}`;
+    if (!this.gazeAdapter || this.gazeScreenKey !== key) {
+      this.gazeAdapter = new ExternalGazeStreamAdapter({
+        engine: this.runtime.attention,
+        screen: { width, height },
+      });
+      this.gazeScreenKey = key;
+    }
+    for (const sample of native.gazeSamples) {
+      this.gazeAdapter.pushSample({
+        tsMs: sample.tsMs,
+        xNorm: sample.xNorm,
+        yNorm: sample.yNorm,
+        confidence: sample.confidence,
+        sourceSigmaPx: sample.sigmaPx,
+      });
+    }
   }
 
   startPolling(): void {

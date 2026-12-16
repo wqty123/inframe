@@ -1,0 +1,36 @@
+import { startLayer1McpRuntime } from './layer1-mcp.js';
+
+function argValue(name: string): string | undefined {
+  const prefix = `--${name}=`;
+  const inline = process.argv.slice(2).find((arg) => arg.startsWith(prefix));
+  if (inline) return inline.slice(prefix.length);
+  const index = process.argv.indexOf(`--${name}`);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const useStdio = process.argv.includes('--stdio');
+const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT;
+const port = portText ? Number(portText) : 39271;
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  throw new Error(`invalid MCP port: ${portText}`);
+}
+
+const handle = await startLayer1McpRuntime({
+  transport: useStdio ? 'stdio' : 'http',
+  ...(useStdio ? {} : { port }),
+});
+
+if (useStdio) {
+  console.error('inframe Layer1 MCP runtime listening on stdio');
+} else {
+  console.error(`inframe Layer1 MCP runtime listening at ${handle.url}`);
+}
+
+const shutdown = (): void => {
+  void handle.close().then(() => process.exit(0), (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+};
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);

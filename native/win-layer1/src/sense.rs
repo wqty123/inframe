@@ -281,22 +281,33 @@ mod platform {
             let trigger = HotKey::new(Some(Modifiers::ALT), Code::Space);
             let fallback_trigger =
                 HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), Code::Space);
-            if let Err(err) = manager.register(trigger) {
-                let _ = ready_tx.send(Err(format!(
-                    "reserved Alt+Space registration failed: {err}"
-                )));
-                return;
+            let disable_hotkeys = std::env::var("INFRAME_DISABLE_RESERVED_HOTKEYS")
+                .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                .unwrap_or(false);
+            let mut labels = HashMap::new();
+            if disable_hotkeys {
+                tracing::warn!("reserved hotkeys disabled by INFRAME_DISABLE_RESERVED_HOTKEYS");
+            } else {
+                match manager.register(trigger) {
+                    Ok(()) => {
+                        labels.insert(trigger.id(), "Alt+Space");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "reserved Alt+Space registration failed")
+                    }
+                }
+                match manager.register(fallback_trigger) {
+                    Ok(()) => {
+                        labels.insert(fallback_trigger.id(), "Ctrl+Alt+Space");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "reserved Ctrl+Alt+Space registration failed")
+                    }
+                }
+                if labels.is_empty() {
+                    tracing::warn!("no reserved hotkey could be registered; continuing with hotkey sensing degraded");
+                }
             }
-            if let Err(err) = manager.register(fallback_trigger) {
-                let _ = ready_tx.send(Err(format!(
-                    "reserved Ctrl+Alt+Space registration failed: {err}"
-                )));
-                return;
-            }
-            let labels = HashMap::from([
-                (trigger.id(), "Alt+Space"),
-                (fallback_trigger.id(), "Ctrl+Alt+Space"),
-            ]);
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if let Ok(mut queue) = events.lock() {
                     queue.push(HotkeyEvent {

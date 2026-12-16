@@ -43,7 +43,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
         requests.push(request);
         if (request.method === 'layer1.observe') {
           serverSide.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: {
-            tsMs: 1, ocrWords: [], uia: [], hotkeyEvents: [],
+            tsMs: 1, ocrWords: [], uia: [], hotkeyEvents: [], gazeSamples: [], asrWordEvents: [],
           } })}\n`);
         } else {
           serverSide.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { ok: true } })}\n`);
@@ -67,6 +67,9 @@ describe('Windows Layer 1 IPC runtime client', () => {
   it('maps UIA/OCR to zero-scenario candidates and drives reversible remote actions', async () => {
     const native: NativeObserveResult = {
       tsMs: 10,
+      capture: { frameSeq: 1, timestampQpcUs: 100, width: 100, height: 100, dirtyRects: [] },
+      gazeSamples: [{ tsMs: 9, xNorm: 0.15, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 }],
+      asrWordEvents: [{ text: 'this', startMs: 10, endMs: 12, isFinal: true }],
       ocrWords: [{ text: 'Save', rect: { x: 5, y: 6, width: 30, height: 10 } }],
       uia: [{
         name: 'Editor', automationId: 'editor', className: 'Edit', controlType: 'Edit', processId: 42,
@@ -92,6 +95,14 @@ describe('Windows Layer 1 IPC runtime client', () => {
       previewAction: async (token) => { calls.push(`preview:${token}`); },
       commitAction: async (token) => { calls.push(`commit:${token}`); },
       rollbackAction: async (token) => { calls.push(`rollback:${token}`); },
+      aiStatus: async () => ({
+        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+      }),
+      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      detectElements: async () => [],
       shutdown: async () => {},
       close: () => {},
     };
@@ -100,7 +111,10 @@ describe('Windows Layer 1 IPC runtime client', () => {
     const connector = new Layer1RuntimeConnector(runtime, rpc);
     await connector.syncOnce();
     const focus = runtime.observe({ intent: 'press ok' }, 20);
-    assert.equal(focus.focus.resolvedCandidate, null); // no gaze/pointer target is fabricated
+    assert.equal(focus.focus.gaze?.x, 15);
+    assert.equal(focus.focus.gaze?.y, 25);
+    assert.equal(focus.focus.resolvedCandidate?.label, 'OK');
+    assert.equal(focus.focus.deicticRefs.some((ref) => ref.phrase === 'this'), true);
     assert.equal(runtime.recall({ text: 'press ok' }).length, 1);
 
     await connector.act({
