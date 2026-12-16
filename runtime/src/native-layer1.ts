@@ -3,7 +3,7 @@ import type { Duplex } from 'node:stream';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
-import { mask8BoundsFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
+import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 
 export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
@@ -743,13 +743,16 @@ export class Layer1RuntimeConnector {
     };
     void this.client.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
       .then(async (result) => {
-        if (result.bounds) {
-          insertBox(result.bounds);
-          return;
-        }
         const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
         try {
-          insertBox(mask8BoundsFromSharedPayload(shared));
+          insertBox(result.bounds ?? mask8BoundsFromSharedPayload(shared));
+          // Persist only the compact RLE artifact; the image/mask data plane itself remains
+          // zero-copy shared memory rather than Base64-in-JSON transport.
+          this.runtime.putSpatialHistoryBlob('segmentation.mask', {
+            ...mask8RleFromSharedPayload(shared),
+            predictedIou: result.predictedIou,
+            foregroundPixels: result.foregroundPixels,
+          });
         } finally {
           shared.close();
         }
@@ -757,6 +760,7 @@ export class Layer1RuntimeConnector {
       .catch(async () => {
         const mask = await this.client.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         insertBox(segmentationMaskBounds(mask) ?? undefined);
+        this.runtime.putSpatialHistoryBlob('segmentation.mask', mask);
       })
       .catch(() => {
         // Segmentation is an optional refinement over UIA/OCR attention candidates.

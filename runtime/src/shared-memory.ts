@@ -157,3 +157,41 @@ export function mask8BoundsFromSharedPayload(view: SharedMemoryView): {
     height: maxY - minY + 1,
   };
 }
+/** Compress a mapped binary mask into the same alternating background/foreground RLE
+ * shape used by the native control-plane fallback. Only the compact counts are copied;
+ * the source payload scan reads the shared mapping in place.
+ */
+export function mask8RleFromSharedPayload(view: SharedMemoryView): {
+  readonly width: number;
+  readonly height: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly counts: readonly number[];
+  readonly foregroundPixels: number;
+} {
+  const counts: number[] = [];
+  let current = false;
+  let run = 0;
+  let foregroundPixels = 0;
+  for (const value of view.payload) {
+    const bit = value !== 0;
+    if (bit) foregroundPixels += 1;
+    if (bit === current) {
+      run += 1;
+    } else {
+      counts.push(run);
+      run = 1;
+      current = bit;
+    }
+  }
+  counts.push(run);
+  return {
+    width: view.header.width,
+    height: view.header.height,
+    originX: view.header.originX,
+    originY: view.header.originY,
+    counts,
+    foregroundPixels,
+  };
+}
+
