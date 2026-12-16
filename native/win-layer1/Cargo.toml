@@ -8,27 +8,60 @@ description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through ove
 name = "win_layer1"
 path = "src/lib.rs"
 
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+[[bin]]
+name = "win-layer1"
+path = "src/main.rs"
+# `main.rs` is a thin stdio host with no unit tests; all tests live in `src/lib.rs`.
+# (Also avoids a mingw bin-test-harness artifact that fails to load with STATUS_ENTRYPOINT_NOT_FOUND.)
+test = false
+bench = false
+
+[features]
+default = ["uia"]
+# UIA control-tree sensing via the `uiautomation` crate. Kept as an explicit
+# switch so the daemon still builds if that third-party crate breaks on a
+# given toolchain; when OFF, `sense/uia` fails closed with UIA_DISABLED.
+uia = ["dep:uiautomation"]
 # Optional `ort` (ONNX Runtime) backend for the local AI host. The default build
 # compiles a fail-closed stub instead; enable with `--features onnx-directml`
 # on Windows (the ort-sys build script downloads the ORT DirectML natives from GitHub).
+onnx-directml = ["dep:ort", "dep:ort-sys"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Pinned exactly: the adapter code targets the rc.9 `ort` API (a caret
 # requirement silently resolves to newer 2.0.0-rc.x releases with breaking changes).
 ort = { version = "=2.0.0-rc.9", features = ["directml"], optional = true }
 # Direct pin only to keep ort-sys on the rc.9 line (ort rc.9 + ort-sys rc.15 do
 # not compile together: rc.15 requires an explicit TLS feature for downloads).
 ort-sys = { version = "=2.0.0-rc.9", optional = true }
-
-[features]
-default = []
-onnx-directml = ["dep:ort", "dep:ort-sys"]
-
-# P1-3 crates to enable as native bindings are wired:
-# windows = { version = "0.58", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
-# windows-capture = "1"
-# uiautomation = "0.16"
-# global-hotkey = "0.6"
-# enigo = "0.3"
-# hudhook = "0.9"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Performance",
+    "Win32_Security",
+    "Storage_Streams",
+    "Security_Cryptography",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+] }
+windows-capture = "2.0.1"
+global-hotkey = "0.11"
+enigo = { version = "0.6.1", default-features = false }
+uiautomation = { version = "0.26", optional = true }
