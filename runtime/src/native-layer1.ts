@@ -803,12 +803,18 @@ export class Layer1RuntimeConnector {
       roi,
       visualSamples: [{ rect: roi, marginPx: 32 }],
     }), warmTimeout]).then((native) => {
+      const candidates = layer1SceneCandidates(native, 128);
+      // Warmed ROI candidates are still real local observations. Merge them into the
+      // stateful spatial graph so a subsequent trigger can use object ids/topology without
+      // paying another UIA/OCR round trip; full scans remain optional global orchestration.
+      this.runtime.ingestSceneCandidates(candidates);
+      this.runtime.ingestVisualSamples(native.visualSamples ?? []);
       this.runtime.ingestSpeculativeContext({
         source: 'local_zero_token',
         roi,
         warmedTs: Date.now(),
         gaze: { x: gaze.x, y: gaze.y },
-        candidates: layer1SceneCandidates(native, 128),
+        candidates,
         ocrWords: native.ocrWords.slice(0, 64),
         visualSamples: native.visualSamples ?? [],
         latencyMs: Date.now() - started,

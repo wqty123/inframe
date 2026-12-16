@@ -415,9 +415,9 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-        GetClientRect, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW, RegisterClassW,
-        SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
+        GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
+        RegisterClassW, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
@@ -969,6 +969,15 @@ mod platform {
         let target = hwnd_from_isize(anchor.hwnd);
         unsafe {
             if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+                return Vec::new();
+            }
+            // Surface-bound ink belongs to the host document, not to the global topmost layer.
+            // A foreground switch therefore hides it immediately even when the new foreground
+            // window does not geometrically overlap the host; partial overlaps of the active
+            // host are still handled by the top-level occluder subtraction below.
+            let target_root = GetAncestor(target, GA_ROOT);
+            let foreground = GetForegroundWindow();
+            if foreground.0.is_null() || GetAncestor(foreground, GA_ROOT) != target_root {
                 return Vec::new();
             }
         }
