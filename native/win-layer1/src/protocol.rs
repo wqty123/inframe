@@ -393,6 +393,14 @@ pub struct InputNackEvent {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PointerSample {
+    pub x: i32,
+    pub y: i32,
+    pub ts_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObserveResult {
@@ -417,6 +425,8 @@ pub struct ObserveResult {
     pub ai_status: Option<AiStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_window: Option<WindowInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<PointerSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

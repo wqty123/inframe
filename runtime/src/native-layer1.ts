@@ -145,6 +145,12 @@ export interface NativeSharedMemoryDescriptor {
   readonly frameSeq: number;
 }
 
+export interface NativePointerSample {
+  readonly x: number;
+  readonly y: number;
+  readonly tsMs: number;
+}
+
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
@@ -157,6 +163,7 @@ export interface NativeObserveResult {
   readonly inputNacks?: readonly InputNackEvent[];
   readonly aiStatus?: NativeAiStatus;
   readonly foregroundWindow?: NativeWindowInfo;
+  readonly pointer?: NativePointerSample;
 }
 
 export interface NativeWindowInfo {
@@ -780,6 +787,14 @@ export class Layer1RuntimeConnector {
         this.runtime.paint(cancel);
         void this.client.paint(cancel).catch(() => {});
       }
+    }
+    if (native.pointer) {
+      this.runtime.attention.ingest({
+        kind: 'pointer',
+        x: native.pointer.x,
+        y: native.pointer.y,
+        ts: native.pointer.tsMs,
+      });
     }
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });

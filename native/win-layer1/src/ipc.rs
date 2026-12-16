@@ -7,8 +7,8 @@ use crate::protocol::{
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
     AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult, CaptureRoiRequest,
-    CaptureRoiResult, ObserveRequest, PaintOperation, RpcRequest, RpcResponse, WindowInfo,
-    WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS,
+    CaptureRoiResult, ObserveRequest, PaintOperation, PointerSample, RpcRequest, RpcResponse,
+    WindowInfo, WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE, METHOD_AI_DETECT_ELEMENTS,
     METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
@@ -112,6 +112,22 @@ fn query_window_info(hwnd_value: isize) -> Result<WindowInfo, String> {
 }
 
 #[cfg(windows)]
+fn query_pointer_sample() -> Option<PointerSample> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    Some(PointerSample {
+        x: point.x,
+        y: point.y,
+        ts_ms: crate::input_preemption::now_ms(),
+    })
+}
+
+#[cfg(not(windows))]
+fn query_pointer_sample() -> Option<PointerSample> {
+    None
+}
+
+#[cfg(windows)]
 fn query_foreground_window_info() -> Option<WindowInfo> {
     let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     if foreground.0.is_null() {
@@ -190,6 +206,7 @@ impl Layer1Daemon {
                     Ok(params) => match self.sense.observe(&params) {
                         Ok(mut result) => {
                             result.foreground_window = query_foreground_window_info();
+                            result.pointer = query_pointer_sample();
                             result.gaze_samples = self.ai.drain_gaze_samples();
                             result.asr_word_events = self.ai.drain_asr_events();
                             result.input_nacks = self.input_preemption.drain();
