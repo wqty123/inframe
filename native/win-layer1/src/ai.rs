@@ -372,50 +372,104 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSeeFaceConfig {
-    pub model_path: PathBuf,
+    /// Official OpenSeeFace landmark model, for example `lm_model3_opt.onnx`.
+    /// The input is expected to be an already cropped face image; face detection/tracking
+    /// remains a capture-pipeline responsibility.
+    pub landmark_model_path: PathBuf,
+    /// Official OpenSeeFace gaze model, normally `mnv3_gaze32_split_opt.onnx`.
+    pub gaze_model_path: PathBuf,
     pub input_width: u32,
     pub input_height: u32,
     pub normalization: ImageNormalization,
-    /// Landmark indices used as the stable periocular/gaze center. If the selected OpenSeeFace
-    /// export emits iris/pupil landmarks, configure those indices here; the contour default is
-    /// only a compatibility fallback for common 68-point exports.
-    pub eye_landmark_indices: Vec<usize>,
+    pub landmark_count: usize,
+    /// Official 224x224 landmark models emit 28x28 heatmaps; smaller model variants can override this.
+    pub heatmap_size: usize,
+    pub logit_factor: f32,
+    /// Right-eye outer/inner corner indices in OpenSeeFace's 66-point layout.
+    pub right_eye_corner_indices: [usize; 2],
+    /// Left-eye outer/inner corner indices in OpenSeeFace's 66-point layout.
+    pub left_eye_corner_indices: [usize; 2],
 }
 
 impl Default for OpenSeeFaceConfig {
     fn default() -> Self {
         Self {
-            model_path: PathBuf::from("openseeface.onnx"),
+            landmark_model_path: PathBuf::from("lm_model3_opt.onnx"),
+            gaze_model_path: PathBuf::from("mnv3_gaze32_split_opt.onnx"),
             input_width: 224,
             input_height: 224,
-            normalization: ImageNormalization::zero_to_one(),
-            eye_landmark_indices: (36..=47).collect(),
+            normalization: ImageNormalization::imagenet(),
+            landmark_count: 66,
+            heatmap_size: 28,
+            logit_factor: 16.0,
+            right_eye_corner_indices: [36, 39],
+            left_eye_corner_indices: [42, 45],
         }
     }
 }
 
-/// OpenSeeFace ONNX inference plus calibrated screen projection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceLandmarks {
+    pub points: Vec<Landmark>,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EyeGazeFeatures {
+    /// Pupil positions inside each aligned 32x32 eye crop, normalized to `[0,1]`.
+    pub right_x_norm: f32,
+    pub right_y_norm: f32,
+    pub left_x_norm: f32,
+    pub left_y_norm: f32,
+    pub confidence: f32,
+}
+
+impl EyeGazeFeatures {
+    pub fn mean_xy(&self) -> (f32, f32) {
+        (
+            (self.right_x_norm + self.left_x_norm) * 0.5,
+            (self.right_y_norm + self.left_y_norm) * 0.5,
+        )
+    }
+}
+
+/// OpenSeeFace landmark + gaze ONNX inference with calibrated screen projection.
 ///
-/// The ONNX model supplies dense normalized facial landmarks; the calibrated affine projection
-/// is intentionally explicit so deployments can use either a one-time gaze calibration or an
-/// externally estimated homography without hard-coding a camera/display setup.
+/// This implements the upstream model format instead of assuming a fictional flat xy output:
+/// landmark models emit `[66 heatmap | 66 x-offset | 66 y-offset]` channels, while
+/// `mnv3_gaze32_split_opt.onnx` consumes both aligned 32x32 eye crops and emits 8x8 pupil
+/// heatmaps plus subpixel logit offsets. The affine calibration maps the resulting normalized
+/// pupil features to normalized screen coordinates.
 pub struct OpenSeeFaceGaze {
-    session: Session,
+    landmark_session: Session,
+    gaze_session: Session,
     config: OpenSeeFaceConfig,
 }
 
 impl OpenSeeFaceGaze {
     pub fn create(runtime: &OnnxRuntimeHost, config: OpenSeeFaceConfig) -> AiResult<Self> {
-        if config.eye_landmark_indices.is_empty() {
+        if config.input_width == 0
+            || config.input_height == 0
+            || config.landmark_count == 0
+            || config.heatmap_size < 2
+            || config.logit_factor <= 0.0
+        {
             return Err(AiError::InvalidConfig(
-                "OpenSeeFace eye_landmark_indices cannot be empty".into(),
+                "OpenSeeFace dimensions, landmark_count, heatmap_size and logit_factor must be positive".into(),
             ));
         }
-        let session = runtime.create_session(&config.model_path)?;
-        Ok(Self { session, config })
+        let landmark_session = runtime.create_session(&config.landmark_model_path)?;
+        let gaze_session = runtime.create_session(&config.gaze_model_path)?;
+        Ok(Self {
+            landmark_session,
+            gaze_session,
+            config,
+        })
     }
 
-    pub fn infer_landmarks(&mut self, frame: ImageFrame<'_>) -> AiResult<Vec<Landmark>> {
+    pub fn infer_face(&mut self, frame: ImageFrame<'_>) -> AiResult<FaceLandmarks> {
         let pixels = preprocess_image_nchw(
             frame,
             self.config.input_width,
@@ -431,27 +485,40 @@ impl OpenSeeFaceGaze {
             ],
             pixels,
         ))?;
-        let outputs = self.session.run(ort::inputs![input])?;
+        let outputs = self.landmark_session.run(ort::inputs![input])?;
         let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-        if data.len() < 4 || data.len() % 2 != 0 {
-            return Err(AiError::ModelOutput(format!(
-                "OpenSeeFace landmark output must contain an even number of coordinates, got {}",
-                data.len()
-            )));
-        }
-        Ok(data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|xy| {
-                normalize_landmark(
-                    xy[0],
-                    xy[1],
-                    self.config.input_width,
-                    self.config.input_height,
-                )
-            })
-            .collect())
+        decode_openseeface_landmarks(data, &self.config)
+    }
+
+    pub fn infer_landmarks(&mut self, frame: ImageFrame<'_>) -> AiResult<Vec<Landmark>> {
+        Ok(self.infer_face(frame)?.points)
+    }
+
+    pub fn infer_eye_features(
+        &mut self,
+        frame: ImageFrame<'_>,
+        landmarks: &[Landmark],
+    ) -> AiResult<EyeGazeFeatures> {
+        let right = prepare_openseeface_eye(
+            frame,
+            landmarks,
+            self.config.right_eye_corner_indices,
+            false,
+            self.config.normalization,
+        )?;
+        let left = prepare_openseeface_eye(
+            frame,
+            landmarks,
+            self.config.left_eye_corner_indices,
+            true,
+            self.config.normalization,
+        )?;
+        let mut batch = right;
+        batch.extend(left);
+        let input = Tensor::from_array((vec![2_i64, 3, 32, 32], batch))?;
+        let outputs = self.gaze_session.run(ort::inputs![input])?;
+        let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        decode_openseeface_gaze(data)
     }
 
     pub fn infer_gaze(
@@ -460,48 +527,215 @@ impl OpenSeeFaceGaze {
         calibration: GazeCalibration,
         ts_ms: u64,
     ) -> AiResult<GazeSample> {
-        let landmarks = self.infer_landmarks(frame)?;
-        let mut sx = 0.0f32;
-        let mut sy = 0.0f32;
-        let mut count = 0usize;
-        for index in &self.config.eye_landmark_indices {
-            if let Some(point) = landmarks.get(*index) {
-                sx += point.x_norm;
-                sy += point.y_norm;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return Err(AiError::ModelOutput(
-                "none of the configured OpenSeeFace eye landmarks exist".into(),
-            ));
-        }
-        let x_norm = sx / count as f32;
-        let y_norm = sy / count as f32;
-        let (x, y) = calibration.apply(x_norm, y_norm);
-        let confidence = if landmarks.is_empty() {
-            0.0
-        } else {
-            (count as f32 / self.config.eye_landmark_indices.len() as f32).clamp(0.0, 1.0)
-        };
+        let face = self.infer_face(frame)?;
+        let features = self.infer_eye_features(frame, &face.points)?;
+        let (feature_x, feature_y) = features.mean_xy();
+        let (x, y) = calibration.apply(feature_x, feature_y);
         Ok(GazeSample {
             ts_ms,
             x_norm: x.clamp(0.0, 1.0),
             y_norm: y.clamp(0.0, 1.0),
-            confidence,
+            confidence: (face.confidence * features.confidence).clamp(0.0, 1.0),
             sigma_px: 24.0,
         })
     }
 }
 
-fn normalize_landmark(x: f32, y: f32, width: u32, height: u32) -> Landmark {
-    // OpenSeeFace exports vary between normalized [0,1] coordinates and pixel coordinates.
-    let x_norm = if x > 1.5 { x / width.max(1) as f32 } else { x };
-    let y_norm = if y > 1.5 { y / height.max(1) as f32 } else { y };
-    Landmark {
-        x_norm: x_norm.clamp(0.0, 1.0),
-        y_norm: y_norm.clamp(0.0, 1.0),
+fn logit_clamped(value: f32, factor: f32) -> f32 {
+    let p = value.clamp(0.000_000_1, 0.999_999_9);
+    (p / (1.0 - p)).ln() / factor
+}
+
+fn decode_openseeface_landmarks(
+    data: &[f32],
+    config: &OpenSeeFaceConfig,
+) -> AiResult<FaceLandmarks> {
+    let heatmap = config.heatmap_size;
+    let plane = heatmap * heatmap;
+    let count = config.landmark_count;
+    let expected = count * 3 * plane;
+    if data.len() != expected {
+        return Err(AiError::ModelOutput(format!(
+            "OpenSeeFace landmark output must be {} values ({count} landmarks x 3 channel groups x {heatmap}x{heatmap}), got {}",
+            expected,
+            data.len()
+        )));
     }
+    let res = (config.input_width.max(1) - 1) as f32;
+    let out_res = (heatmap - 1) as f32;
+    let mut points = Vec::with_capacity(count);
+    let mut confidence_sum = 0.0f32;
+    for landmark in 0..count {
+        let heat_base = landmark * plane;
+        let (max_index, confidence) = data[heat_base..heat_base + plane]
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .ok_or_else(|| AiError::ModelOutput("empty OpenSeeFace heatmap".into()))?;
+        // The official model output is spatially transposed: the first offset channel group
+        // refines vertical (row) position and the second refines horizontal (column) position.
+        let row = (max_index / heatmap) as f32;
+        let column = (max_index % heatmap) as f32;
+        let off_vertical = res
+            * logit_clamped(
+                data[(count + landmark) * plane + max_index],
+                config.logit_factor,
+            );
+        let off_horizontal = res
+            * logit_clamped(
+                data[(count * 2 + landmark) * plane + max_index],
+                config.logit_factor,
+            );
+        let x_px = res * column / out_res + off_horizontal;
+        let y_px = res * row / out_res + off_vertical;
+        confidence_sum += confidence;
+        points.push(Landmark {
+            x_norm: (x_px / config.input_width as f32).clamp(0.0, 1.0),
+            y_norm: (y_px / config.input_height as f32).clamp(0.0, 1.0),
+        });
+    }
+    Ok(FaceLandmarks {
+        points,
+        confidence: (confidence_sum / count as f32).clamp(0.0, 1.0),
+    })
+}
+
+fn frame_rgb_at(frame: ImageFrame<'_>, x: usize, y: usize) -> (u8, u8, u8) {
+    let bpp = frame.format.bytes_per_pixel();
+    let offset = (y.min(frame.height as usize - 1) * frame.width as usize
+        + x.min(frame.width as usize - 1))
+        * bpp;
+    frame.format.rgb_at(frame.pixels, offset)
+}
+
+fn sample_bilinear(frame: ImageFrame<'_>, x: f32, y: f32) -> (f32, f32, f32) {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= frame.width as f32
+        || y >= frame.height as f32
+    {
+        return (0.0, 0.0, 0.0);
+    }
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(frame.width as usize - 1);
+    let y1 = (y0 + 1).min(frame.height as usize - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let mut rgb = [0.0f32; 3];
+    for (corner_x, corner_y, weight) in [
+        (x0, y0, (1.0 - tx) * (1.0 - ty)),
+        (x1, y0, tx * (1.0 - ty)),
+        (x0, y1, (1.0 - tx) * ty),
+        (x1, y1, tx * ty),
+    ] {
+        let (r, g, b) = frame_rgb_at(frame, corner_x, corner_y);
+        rgb[0] += r as f32 * weight;
+        rgb[1] += g as f32 * weight;
+        rgb[2] += b as f32 * weight;
+    }
+    (rgb[0], rgb[1], rgb[2])
+}
+
+fn prepare_openseeface_eye(
+    frame: ImageFrame<'_>,
+    landmarks: &[Landmark],
+    corner_indices: [usize; 2],
+    flip: bool,
+    normalization: ImageNormalization,
+) -> AiResult<Vec<f32>> {
+    let p1 = landmarks.get(corner_indices[0]).ok_or_else(|| {
+        AiError::ModelOutput(format!(
+            "missing OpenSeeFace eye corner {}",
+            corner_indices[0]
+        ))
+    })?;
+    let p2 = landmarks.get(corner_indices[1]).ok_or_else(|| {
+        AiError::ModelOutput(format!(
+            "missing OpenSeeFace eye corner {}",
+            corner_indices[1]
+        ))
+    })?;
+    let x1 = p1.x_norm * frame.width as f32;
+    let y1 = p1.y_norm * frame.height as f32;
+    let x2 = p2.x_norm * frame.width as f32;
+    let y2 = p2.y_norm * frame.height as f32;
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance < 1.0 || !distance.is_finite() {
+        return Err(AiError::ModelOutput(
+            "OpenSeeFace eye corner distance is degenerate".into(),
+        ));
+    }
+    let center_x = (x1 + x2) * 0.5;
+    let center_y = (y1 + y2) * 0.5;
+    let radius_x = distance * 0.5 * 1.4;
+    let radius_y = distance * 0.5 * 1.2;
+    let angle = dy.atan2(dx);
+    let (sin, cos) = angle.sin_cos();
+    let plane = 32 * 32;
+    let mut out = vec![0.0f32; 3 * plane];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let mut local_x = (x as f32 + 0.5) / 32.0 * radius_x * 2.0 - radius_x;
+            let local_y = (y as f32 + 0.5) / 32.0 * radius_y * 2.0 - radius_y;
+            if flip {
+                local_x = -local_x;
+            }
+            // Crop +x follows the eye-corner direction, so rotated head poses still produce
+            // a roughly horizontal eye image for the gaze model.
+            let src_x = center_x + local_x * cos - local_y * sin;
+            let src_y = center_y + local_x * sin + local_y * cos;
+            let (r, g, b) = sample_bilinear(frame, src_x, src_y);
+            let dst = y * 32 + x;
+            for (channel, value) in [r, g, b].into_iter().enumerate() {
+                out[channel * plane + dst] =
+                    (value / 255.0 - normalization.mean[channel]) / normalization.std[channel];
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_openseeface_gaze(data: &[f32]) -> AiResult<EyeGazeFeatures> {
+    if data.len() != 2 * 3 * 8 * 8 {
+        return Err(AiError::ModelOutput(format!(
+            "OpenSeeFace gaze output must be [2,3,8,8] (384 values), got {}",
+            data.len()
+        )));
+    }
+    let decode_eye = |eye: usize| -> AiResult<(f32, f32, f32)> {
+        let base = eye * 3 * 8 * 8;
+        let heat = &data[base..base + 64];
+        let (max_index, confidence) = heat
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .ok_or_else(|| AiError::ModelOutput("empty OpenSeeFace gaze heatmap".into()))?;
+        let grid_x = (max_index / 8) as f32;
+        let grid_y = (max_index % 8) as f32;
+        let off_x = 32.0 * logit_clamped(data[base + 64 + max_index], 8.0);
+        let off_y = 32.0 * logit_clamped(data[base + 128 + max_index], 8.0);
+        Ok((
+            (32.0 * grid_x / 8.0 + off_x).clamp(0.0, 32.0),
+            (32.0 * grid_y / 8.0 + off_y).clamp(0.0, 32.0),
+            confidence.clamp(0.0, 1.0),
+        ))
+    };
+    let (right_x, right_y, right_conf) = decode_eye(0)?;
+    let (left_x_flipped, left_y, left_conf) = decode_eye(1)?;
+    Ok(EyeGazeFeatures {
+        right_x_norm: right_x / 32.0,
+        right_y_norm: right_y / 32.0,
+        left_x_norm: (32.0 - left_x_flipped) / 32.0,
+        left_y_norm: left_y / 32.0,
+        confidence: (right_conf + left_conf) * 0.5,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1899,6 +2133,54 @@ mod tests {
         assert_eq!(resized[1], 0.0);
         assert_eq!(resized[2], 1.0);
         assert_eq!(resized[15], 0.25);
+    }
+
+    #[test]
+    fn openseeface_landmark_decoder_untransposes_heatmap_coordinates() {
+        let config = OpenSeeFaceConfig::default();
+        let plane = config.heatmap_size * config.heatmap_size;
+        let mut data = vec![0.0f32; config.landmark_count * 3 * plane];
+        for landmark in 0..config.landmark_count {
+            data[landmark * plane] = 0.1;
+        }
+        let landmark = 36;
+        let row = 10usize;
+        let column = 20usize;
+        let index = row * config.heatmap_size + column;
+        data[landmark * plane + index] = 0.95;
+        data[(config.landmark_count + landmark) * plane + index] = 0.5;
+        data[(config.landmark_count * 2 + landmark) * plane + index] = 0.5;
+
+        let decoded = decode_openseeface_landmarks(&data, &config).unwrap();
+        let point = decoded.points[landmark];
+        let expected_x = 223.0 * column as f32 / 27.0 / 224.0;
+        let expected_y = 223.0 * row as f32 / 27.0 / 224.0;
+        assert!((point.x_norm - expected_x).abs() < 1e-5);
+        assert!((point.y_norm - expected_y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn openseeface_gaze_decoder_reads_split_heatmaps_and_unflips_left_x() {
+        let mut data = vec![0.5f32; 2 * 3 * 8 * 8];
+        for eye in 0..2 {
+            data[eye * 3 * 8 * 8..(eye + 1) * 3 * 8 * 8].fill(0.0);
+        }
+        let row = 3usize;
+        let column = 4usize;
+        let index = row * 8 + column;
+        for eye in 0..2 {
+            let base = eye * 3 * 8 * 8;
+            data[base + index] = 0.9;
+            data[base + 64 + index] = 0.5;
+            data[base + 128 + index] = 0.5;
+        }
+        let decoded = decode_openseeface_gaze(&data).unwrap();
+        let model_x = 32.0 * row as f32 / 8.0;
+        let model_y = 32.0 * column as f32 / 8.0;
+        assert!((decoded.right_x_norm - model_x / 32.0).abs() < 1e-5);
+        assert!((decoded.right_y_norm - model_y / 32.0).abs() < 1e-5);
+        assert!((decoded.left_x_norm - (32.0 - model_x) / 32.0).abs() < 1e-5);
+        assert!((decoded.left_y_norm - model_y / 32.0).abs() < 1e-5);
     }
 
     #[test]
