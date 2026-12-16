@@ -13,7 +13,8 @@
   - 读取 `Local\InframeOverlayState` 共享内存（文本 + 高亮框）用 dear imgui 绘制 HUD，并通过 `Local\InframeOverlayHeartbeat` 上报 `render_frames` / `visible_frames` / 最近文本长度
   - `Local\InframeOverlayStop` 事件触发 `hudhook::eject()` 卸载
   - 仅由 `win-layer1` 的 `hook/attach` 注入白名单进程（`INFRAME_GAME_OVERLAY_WHITELIST`，默认空=全部拒绝；`INFRAME_GAME_OVERLAY_DLL` 指向本 crate 的 DLL）
-  - `win-layer1` 附带最小 D3D11 swapchain 宿主 `inframe-dx11-fixture`（`src/bin/dx11_fixture.rs`），用于 ignored live probe：`cargo build --bin inframe-dx11-fixture`、`(cd ../game-overlay && cargo build)` 后运行 `cargo test --lib live_game_overlay_dx11_inject_render_eject -- --ignored --nocapture --test-threads=1`，实测注入、渲染心跳、可见帧、卸载且宿主继续运行
+  - `win-layer1` 附带最小 D3D11 swapchain 宿主 `inframe-dx11-fixture`（`src/bin/dx11_fixture.rs`）与 WGL 宿主 `inframe-gl3-fixture`（`src/bin/gl3_fixture.rs`，OpenGL 4.6 + `wglSwapBuffers` 循环），用于 ignored live probe：`cargo build --bin inframe-dx11-fixture --bin inframe-gl3-fixture`、`(cd ../game-overlay && cargo build)` 后运行 `cargo test --lib live_game_overlay_dx11_inject_render_eject -- --ignored --nocapture --test-threads=1` 或 `live_game_overlay_opengl3_inject_render_eject`，实测注入、渲染心跳、可见帧、卸载且宿主继续运行（GL 宿主模块表含 `d3d12.dll`，probe 通过 `INFRAME_GAME_OVERLAY_API=opengl3` 显式选后端）
+  - 隐藏/退出帧会提交一个 1x1、alpha=1/255 的占位四边形（`draw_idle_placeholder`），规避 hudhook 0.9.3 OpenGL3 后端在空 draw data 上触发 imgui-rs 空切片断言导致宿主 abort 的问题；`idle_placeholder_yields_non_empty_draw_data` 单测覆盖
 - **`native/win-hook-driver/`**（P3）：
   - `SafetyInspector` 硬安全围栏（内核反作弊与 Windows PPL 进程强隔离）
   - 白名单 DXGI `Present` / Vulkan Implicit Layer 独占全屏同帧渲染

@@ -214,6 +214,19 @@ impl Drop for Heartbeat {
     }
 }
 
+/// Emits one 1x1 essentially-transparent quad while the overlay is hidden.
+///
+/// hudhook 0.9.3's OpenGL3 backend iterates `draw_data.draw_lists()` without
+/// the DX11 backend's `total_vtx_count == 0` early return; with zero geometry
+/// `ImDrawData::CmdLists` is null and imgui-rs's debug slice precondition
+/// aborts the host. Dear ImGui culls fully transparent primitives, so the
+/// idle quad keeps a non-zero alpha (1/255 → imperceptible).
+fn draw_idle_placeholder(ui: &mut Ui) {
+    ui.get_background_draw_list()
+        .add_rect([0.0, 0.0], [1.0, 1.0], [0.0, 0.0, 0.0, 0.01])
+        .build();
+}
+
 #[derive(Default)]
 pub struct OverlayHooks {
     reader: Option<Mapping>,
@@ -269,10 +282,16 @@ impl ImguiRenderLoop for OverlayHooks {
             });
         }
         if self.stop_requested() {
+            // Ejection completes after this frame returns; still emit non-empty
+            // draw data so the OpenGL3 renderer cannot see a null draw-list list.
+            draw_idle_placeholder(ui);
             hudhook::eject();
             return;
         }
-        let Some(state) = state else { return };
+        let Some(state) = state else {
+            draw_idle_placeholder(ui);
+            return;
+        };
         let Some(text) = state.text() else { return };
 
         if state.box_h != 0 && state.box_w != 0 {
@@ -392,5 +411,22 @@ mod tests {
         state.version = STATE_VERSION;
         state.text[0] = 0xFF;
         assert!(state.text().is_none());
+    }
+
+    #[test]
+    fn idle_placeholder_yields_non_empty_draw_data() {
+        let mut ctx = hudhook::imgui::Context::create();
+        ctx.set_ini_filename(None);
+        {
+            let io = ctx.io_mut();
+            io.display_size = [320.0, 240.0];
+            io.display_framebuffer_scale = [1.0, 1.0];
+        }
+        let _tex = ctx.fonts().build_rgba32_texture();
+        let ui = ctx.frame();
+        draw_idle_placeholder(ui);
+        let data = ctx.render();
+        assert!(data.total_vtx_count > 0, "idle placeholder must emit vertices");
+        assert_eq!(data.draw_lists().count(), 1, "idle placeholder must yield one draw list");
     }
 }

@@ -24,6 +24,14 @@ path = "src/bin/dx11_fixture.rs"
 test = false
 bench = false
 
+# Minimal WGL/Win32 window host used only by the ignored live
+# `live_game_overlay_opengl3_inject_render_eject` probe (P3-2 E2E).
+[[bin]]
+name = "inframe-gl3-fixture"
+path = "src/bin/gl3_fixture.rs"
+test = false
+bench = false
+
 [features]
 default = ["uia"]
 # UIA control-tree sensing via the `uiautomation` crate. Kept as an explicit
@@ -53,6 +61,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

@@ -1033,4 +1033,131 @@ mod tests {
             before_detach.render_frames, before_detach.visible_frames, before_detach.last_text_len
         );
     }
+    /// P3-2 live E2E (OpenGL3 backend): inject the `hudhook` overlay DLL into
+    /// a real WGL/OpenGL host, prove `opengl32!wglSwapBuffers` is detoured and
+    /// the imgui render loop reads published state, then request eject and
+    /// prove the DLL unloads while the host keeps running and swapping.
+    ///
+    /// Requires `cargo build --bin inframe-gl3-fixture` and the built
+    /// `native/game-overlay` DLL.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires built inframe-gl3-fixture.exe and inframe_game_overlay.dll"]
+    fn live_game_overlay_opengl3_inject_render_eject() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn find_up(start: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+            start
+                .ancestors()
+                .take(12)
+                .map(|dir| dir.join(rel))
+                .find(|candidate| candidate.is_file())
+        }
+        let current = std::env::current_exe().expect("current_exe");
+        let exe_dir = current.parent().expect("exe dir");
+        let fixture = find_up(exe_dir, "inframe-gl3-fixture.exe")
+            .expect("locate inframe-gl3-fixture.exe under target/debug");
+        let dll = find_up(exe_dir, "game-overlay/target/debug/inframe_game_overlay.dll")
+            .expect("locate game-overlay DLL under native/game-overlay/target/debug");
+
+        let child = Command::new(&fixture)
+            .env("INFRAME_FIXTURE_MS", "25000")
+            .env_remove(API_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn gl3 fixture");
+        let pid = child.id();
+        let mut guard = ChildGuard(child);
+
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // GDI/desktop hosts can have d3d12.dll present in the module list even
+        // when they present via WGL only; the backend override selects OpenGL3
+        // for this fixture (real GL-only apps also resolve to opengl3 on the
+        // opengl32.dll module probe).
+        let previous_api = std::env::var(API_ENV).ok();
+        std::env::set_var(API_ENV, "opengl3");
+        let mut overlay = GameOverlay::with_config(
+            vec!["inframe-gl3-fixture.exe".into()],
+            Some(dll.clone()),
+        );
+        let status = overlay.attach("inframe-gl3-fixture").expect("attach overlay");
+        assert!(status.attached);
+        assert_eq!(status.pid, Some(pid));
+        assert_eq!(
+            status.graphics_api.as_deref(),
+            Some("opengl3"),
+            "GL fixture must select the opengl3 backend: {status:?}"
+        );
+        match previous_api {
+            Some(v) => std::env::set_var(API_ENV, v),
+            None => std::env::remove_var(API_ENV),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut frames = 0u32;
+        while Instant::now() < deadline {
+            frames = overlay.status().render_frames;
+            if frames > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(frames > 0, "hooked wglSwapBuffers never ran the imgui render loop");
+
+        let text = "inframe gl3 overlay probe";
+        let published = overlay
+            .set_overlay(true, text, Some([20, 30, 120, 40]))
+            .expect("publish overlay state");
+        assert_eq!(published, text.len());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut visible = 0u32;
+        let mut last_len = 0u32;
+        while Instant::now() < deadline {
+            let s = overlay.status();
+            visible = s.visible_frames;
+            last_len = s.last_text_len;
+            if visible > 0 && last_len == text.len() as u32 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(visible > 0, "DLL never rendered a visible overlay state over OpenGL3");
+        assert_eq!(last_len, text.len() as u32, "DLL read the wrong HUD text length");
+
+        let before_detach = overlay.status();
+        assert!(module_loaded_by(pid, "inframe_game_overlay.dll"));
+        let detached = overlay.detach();
+        assert!(!detached.attached);
+        assert_eq!(detached.render_frames, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut unloaded = false;
+        while Instant::now() < deadline {
+            if !module_loaded_by(pid, "inframe_game_overlay.dll") {
+                unloaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(unloaded, "overlay DLL was not unloaded after hook/detach");
+        std::thread::sleep(Duration::from_millis(300));
+        let still_running = guard.0.try_wait().expect("try_wait").is_none();
+        assert!(still_running, "host process exited after overlay ejection");
+        println!(
+            "INFRAME_GAME_OVERLAY_GL3_E2E pid={pid} api=opengl3 render_frames={} visible_frames={} last_text_len={} ejected=true host_alive=true",
+            before_detach.render_frames, before_detach.visible_frames, before_detach.last_text_len
+        );
+    }
 }
