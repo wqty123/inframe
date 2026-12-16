@@ -207,6 +207,8 @@ export interface SpatialPaintSemantics {
   readonly sourceHostKey?: string;
   readonly targetHostKey?: string;
   readonly sourceObjectId?: string;
+  /** Last known screen-space source slice for live semantic portal refresh. */
+  readonly sourceRect?: Rect;
   readonly interaction?: 'drag' | 'slider' | 'reorder' | 'inspect';
   readonly parameters?: Readonly<Record<string, number | string | boolean>>;
 }

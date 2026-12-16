@@ -719,6 +719,8 @@ export class Layer1RuntimeConnector {
   private readonly hostClientGeometryByHwnd = new Map<number, { x: number; y: number; width: number; height: number; tsMs: number }>();
   private lastForegroundHostKey: string | null = null;
   private previousPointerLeftDown = false;
+  private readonly portalRefreshInFlight = new Set<string>();
+  private readonly portalLastRefreshTs = new Map<string, number>();
   private liveSurfaceCapture: {
     readonly id: string;
     readonly interaction: 'drag' | 'slider' | 'reorder';
@@ -767,6 +769,56 @@ export class Layer1RuntimeConnector {
       width,
       height,
     };
+  }
+
+  /**
+   * Keep semantic portals live without model involvement. The durable portal geometry and
+   * provenance remain in Spatial LayerFS; pixel refreshes are ephemeral overlay data-plane
+   * updates sourced from the WGC shared-memory ROI path.
+   */
+  private maybeRefreshSemanticPortals(): void {
+    const now = Date.now();
+    for (const patch of this.runtime.overlay.listActive(now)) {
+      if (patch.semantics?.role !== 'portal') continue;
+      const refreshMs = typeof patch.semantics.parameters?.refreshMs === 'number'
+        ? Math.max(100, patch.semantics.parameters.refreshMs)
+        : 500;
+      if (now - (this.portalLastRefreshTs.get(patch.id) ?? 0) < refreshMs) continue;
+      if (this.portalRefreshInFlight.has(patch.id)) continue;
+      const sourceObject = patch.semantics.sourceObjectId
+        ? this.runtime.spatialObjects.get(patch.semantics.sourceObjectId)
+        : undefined;
+      const sourceRect = sourceObject?.box ?? patch.semantics.sourceRect;
+      if (!sourceRect || sourceRect.width <= 0 || sourceRect.height <= 0) continue;
+      this.portalLastRefreshTs.set(patch.id, now);
+      this.portalRefreshInFlight.add(patch.id);
+      void this.client.captureRoi(sourceRect).then((shared) => {
+        if (shared.format !== 'bgra8') return;
+        const current = this.runtime.overlay.get(patch.id);
+        if (!current || current.semantics?.role !== 'portal') return;
+        const refreshed: PaintOp = {
+          ...current,
+          image: {
+            name: shared.name,
+            sizeBytes: shared.sizeBytes,
+            headerBytes: shared.headerBytes,
+            width: shared.width,
+            height: shared.height,
+            originX: shared.originX,
+            originY: shared.originY,
+            format: 'bgra8',
+            frameSeq: shared.frameSeq,
+          },
+        };
+        // Refreshing pixels must not create a new spatial commit/history entry.
+        this.runtime.overlay.apply(refreshed, now);
+        void this.client.paint(refreshed).catch(() => {});
+      }).catch(() => {
+        // Portal refresh is best-effort; source content may be occluded or temporarily unavailable.
+      }).finally(() => {
+        this.portalRefreshInFlight.delete(patch.id);
+      });
+    }
   }
 
   private ingestTextSelection(native: NativeObserveResult, candidates: readonly SceneCandidate[]): void {
@@ -1148,6 +1200,7 @@ export class Layer1RuntimeConnector {
     this.ingestGazeSamples(native);
     this.maybeWarmSpeculativeContext(native.capture?.width ?? 0, native.capture?.height ?? 0);
     this.maybePaintCognitiveHint();
+    this.maybeRefreshSemanticPortals();
     this.latestVisualSamples = native.visualSamples ?? [];
     this.runtime.ingestVisualSamples(this.latestVisualSamples);
     this.runtime.ingestVoiceEvents(native.asrWordEvents.map((event) => ({

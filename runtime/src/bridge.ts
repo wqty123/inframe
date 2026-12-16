@@ -776,6 +776,7 @@ const paintSemanticsSchema = z.object({
   sourceHostKey: z.string().min(1).optional(),
   targetHostKey: z.string().min(1).optional(),
   sourceObjectId: z.string().min(1).optional(),
+  sourceRect: rectSchema.optional(),
   interaction: z.enum(['drag', 'slider', 'reorder', 'inspect']).optional(),
   parameters: z.record(z.string(), z.union([z.number(), z.string(), z.boolean()])).optional(),
 }).strict();
@@ -1108,6 +1109,7 @@ export function registerInframeMcpTools(
               sourceHostKey: payload.sourceHostKey,
               targetHostKey: payload.targetHostKey ?? hostKey,
               sourceObjectId: payload.sourceObjectId,
+              ...(parsedSourceRect?.success ? { sourceRect: parsedSourceRect.data } : {}),
               interaction: payload.interaction ?? (role === 'live_surface' ? 'inspect' : undefined),
               parameters: payload.parameters,
             },

@@ -145,6 +145,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
   it('directly manipulates a live slider ephemerally and commits once on release', async () => {
     let pointer: { x: number; y: number; tsMs: number; leftDown: boolean } | undefined;
     const paintOps: PaintOp[] = [];
+    const captureRois: unknown[] = [];
     const rpc: Layer1Rpc = {
       observe: async () => ({
         tsMs: pointer?.tsMs ?? 1,
@@ -169,7 +170,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
         predictedIou: 0,
         foregroundPixels: 1,
       }),
-      captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
+      captureRoi: async (roi) => { captureRois.push(roi); return { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 1 }; },
       detectElements: async () => [],
       shutdown: async () => {},
       close: () => {},
@@ -196,6 +197,19 @@ describe('Windows Layer 1 IPC runtime client', () => {
     assert.equal(runtime.overlay.get('volume')?.semantics?.parameters?.value, 0.6);
     const durableAfterRelease = runtime.spatialLayerFS.status('screen')?.entries.find((entry) => entry.entryId === 'volume');
     assert.equal(durableAfterRelease?.op.op === 'upsert' && durableAfterRelease.op.semantics?.parameters?.value, 0.6);
+
+    await connector.paint({
+      op: 'upsert', id: 'portal', rect: { x: 300, y: 100, width: 20, height: 20 }, kind: 'image_patch', content: 'portal',
+      semantics: { role: 'portal', sourceRect: { x: 10, y: 10, width: 20, height: 20 } },
+    });
+    const entriesBeforeRefresh = runtime.spatialLayerFS.status('screen')?.entries.length ?? 0;
+    pointer = undefined;
+    await connector.syncOnce();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(captureRois.at(-1), { x: 10, y: 10, width: 20, height: 20 });
+    assert.equal(runtime.overlay.get('portal')?.image?.format, 'bgra8');
+    assert.equal(runtime.spatialLayerFS.status('screen')?.entries.length, entriesBeforeRefresh);
     await runtime.stop();
   });
 
