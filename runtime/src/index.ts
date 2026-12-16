@@ -5,6 +5,7 @@ export * from './surface.js';
 export * from './spatial.js';
 export * from './layerfs.js';
 export * from './fastpath.js';
+export * from './local-cache.js';
 export * from './gaze-stack.js';
 export * from './stream-paint.js';
 export * from './trace.js';
