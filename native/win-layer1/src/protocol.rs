@@ -415,6 +415,8 @@ pub struct ObserveResult {
     pub input_nacks: Vec<InputNackEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_status: Option<AiStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_window: Option<WindowInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

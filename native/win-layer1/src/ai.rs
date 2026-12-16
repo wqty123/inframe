@@ -1068,7 +1068,10 @@ pub fn extract_deictic_events(
         }
         if let Some((text, end)) = matched {
             let start_sec = timestamps.get(start).copied().unwrap_or_default();
-            let end_sec = timestamps.get(end).copied().unwrap_or(start_sec);
+            // sherpa exposes token onset times. A matched word therefore ends at the next
+            // token onset; the final token receives a conservative 200ms duration so the
+            // Eye-Voice Span resolver does not collapse every word to its onset instant.
+            let end_sec = timestamps.get(end + 1).copied().unwrap_or(start_sec + 0.2);
             events.push(AsrWordEvent {
                 text,
                 start_ms: (start_sec * 1000.0).max(0.0) as u64,
@@ -2746,7 +2749,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].text, "this");
         assert_eq!(events[1].text, "这个");
-        assert_eq!(events[1].end_ms, 360);
+        assert_eq!(events[1].end_ms, 500);
     }
 
     #[test]

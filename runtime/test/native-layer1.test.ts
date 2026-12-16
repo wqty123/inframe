@@ -185,6 +185,53 @@ describe('stable spatial host identity', () => {
       await runtime.stop();
     }
   });
+
+  it('auto-mounts a committed semantic host and rebinds reopened window handles', async () => {
+    const hostKey = 'uia-host:PdfFrame:reopen.pdf - PDF Reader';
+    const oldHwnd = 111;
+    const newHwnd = 222;
+    const native: NativeObserveResult = {
+      tsMs: 1,
+      gazeSamples: [], asrWordEvents: [], ocrWords: [], hotkeyEvents: [], uia: [],
+      foregroundWindow: { hwnd: newHwnd, title: 'reopen.pdf - PDF Reader', className: 'PdfFrame', processId: 7 },
+    };
+    const rpc: Layer1Rpc = {
+      observe: async () => native,
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '', className: '', processId: 0 }),
+      paint: async () => {},
+      prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
+      aiStatus: async () => ({
+        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+      }),
+      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      segmentPointShared: async () => ({
+        shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
+        predictedIou: 0, foregroundPixels: 1,
+      }),
+      captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
+      detectElements: async () => [], shutdown: async () => {}, close: () => {},
+    };
+    const runtime = new InframeRuntime();
+    await runtime.start();
+    try {
+      const op: PaintOp = {
+        op: 'upsert', id: 'reopen-note', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'callout', content: 'persisted',
+        anchor: { hwnd: oldHwnd, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 }, coordinateSpace: 'clientNormalized', hostKey },
+      };
+      runtime.spatialLayerFS.apply({ hostKey, hwnd: oldHwnd }, op, 'main', 100);
+      runtime.spatialLayerFS.commit(hostKey, 'main', 'base', 110);
+      const connector = new Layer1RuntimeConnector(runtime, rpc);
+      await connector.syncOnce(false);
+      const restored = runtime.overlay.listActive().find((entry) => entry.id === 'reopen-note');
+      assert.equal(restored?.anchor?.hwnd, newHwnd);
+      assert.equal(restored?.anchor?.hostKey, hostKey);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });
 
 describe('issue #37 local fast-path behavior', () => {

@@ -14,6 +14,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         asr_word_events: Vec::new(),
         input_nacks: Vec::new(),
         ai_status: None,
+        foreground_window: None,
     }
 }
 

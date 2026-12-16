@@ -156,6 +156,7 @@ export interface NativeObserveResult {
   readonly asrWordEvents: readonly NativeAsrWordEvent[];
   readonly inputNacks?: readonly InputNackEvent[];
   readonly aiStatus?: NativeAiStatus;
+  readonly foregroundWindow?: NativeWindowInfo;
 }
 
 export interface NativeWindowInfo {
@@ -606,6 +607,7 @@ export class Layer1RuntimeConnector {
   private lastTraceFrameSeq: number | null = null;
   private pendingAppResponseAt: number | null = null;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
+  private lastForegroundHostKey: string | null = null;
 
   constructor(
     readonly runtime: InframeRuntime,
@@ -753,6 +755,7 @@ export class Layer1RuntimeConnector {
     });
     const captureMs = performance.now() - captureStart;
     this.rememberStableHostKeys(native);
+    this.maybeAutoMountSpatialHost(native);
     if (native.capture) {
       if (
         this.pendingAppResponseAt !== null &&
@@ -981,6 +984,34 @@ export class Layer1RuntimeConnector {
     this.paintL0Glint('l0:cognitive-hint', point, 900, now);
   }
 
+  private maybeAutoMountSpatialHost(native: NativeObserveResult): void {
+    const info = native.foregroundWindow;
+    if (!info) return;
+    const hostKey = inferStableHostKey({
+      name: info.title,
+      automationId: '',
+      className: info.className,
+      controlType: 'Window',
+    });
+    if (!hostKey) return;
+    this.stableHostKeysByHwnd.delete(info.hwnd);
+    this.stableHostKeysByHwnd.set(info.hwnd, hostKey);
+    this.runtime.noteSpatialHostHwnd(hostKey, info.hwnd);
+    if (this.lastForegroundHostKey === hostKey) return;
+    this.lastForegroundHostKey = hostKey;
+    const activeBranch = this.runtime.activeSpatialBranch(hostKey);
+    const statuses = this.runtime.spatialLayerFS.listStatuses().filter((status) => status.hostKey === hostKey);
+    const status = statuses.find((candidate) => candidate.branch === activeBranch)
+      ?? statuses.find((candidate) => candidate.branch === 'main')
+      ?? statuses[0];
+    if (!status || status.entries.length === 0) return;
+    // Reopening a document normally gives it a new HWND. Mounting through the runtime
+    // rebinds committed anchors to this live hwnd and queues the restoration ops onto
+    // the native overlay listener; flushing is asynchronous so the reflex poll never blocks.
+    this.runtime.mountSpatialWorkspace({ hostKey, hwnd: info.hwnd }, status.branch);
+    void this.runtime.flushSpatialOverlaySync();
+  }
+
   private visualSampleRequests(): NativeVisualSampleRequest[] {
     const focus = this.runtime.attention.resolveFocus(Date.now());
     const candidateBox = focus.resolvedCandidate?.box;
@@ -1025,7 +1056,7 @@ export class Layer1RuntimeConnector {
 
   startPolling(): void {
     if (this.timer) return;
-    const pollMs = this.options.pollMs ?? 200;
+    const pollMs = this.options.pollMs ?? 50;
     // Full-screen UIA/OCR is expensive and is not part of the reflex loop. It is opt-in
     // for global orchestration; gaze-triggered ROI warming supplies the normal context path.
     const scenePollMs = this.options.scenePollMs ?? Number.POSITIVE_INFINITY;

@@ -95,6 +95,7 @@ export class InframeRuntime {
   private readonly ownsSpatialLayerFS: boolean;
   private readonly activeSpatialBranches = new Map<string, string>();
   private readonly spatialHostByPaintId = new Map<string, SpatialHostRef>();
+  private readonly spatialHwndByHostKey = new Map<string, number>();
   private readonly inputNacks: InputNackEvent[] = [];
   private sceneCandidates: readonly SceneCandidate[] = [];
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
@@ -223,6 +224,7 @@ export class InframeRuntime {
         ...(anchor.documentHash ? { fingerprint: anchor.documentHash } : {}),
         hwnd: anchor.hwnd,
       };
+      this.noteSpatialHostHwnd(hostKey, anchor.hwnd);
       this.spatialHostByPaintId.set(targetId, host);
       return host;
     }
@@ -262,6 +264,16 @@ export class InframeRuntime {
     await this.spatialOverlaySyncChain;
   }
 
+  /** Records the live OS window currently hosting a stable semantic document/workspace. */
+  noteSpatialHostHwnd(hostKey: string, hwnd: number): void {
+    if (!hostKey || !Number.isFinite(hwnd) || hwnd <= 0) return;
+    this.spatialHwndByHostKey.set(hostKey, Math.trunc(hwnd));
+  }
+
+  activeSpatialBranch(hostKey: string): string {
+    return this.spatialBranch(hostKey);
+  }
+
   private queueSpatialOverlayOp(op: PaintOp): void {
     const listener = this.spatialOverlayListener;
     if (!listener) return;
@@ -279,9 +291,24 @@ export class InframeRuntime {
     this.queueSpatialOverlayOp(op);
   }
 
-  private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now()): void {
+  private rebindSpatialEntryOp(hostKey: string, op: PaintOp, liveHwnd?: number): PaintOp {
+    const hwnd = liveHwnd ?? this.spatialHwndByHostKey.get(hostKey);
+    if (!hwnd || (op.op !== 'upsert' && op.op !== 'begin') || !op.anchor || op.anchor.hwnd === hwnd) {
+      return op;
+    }
+    return {
+      ...op,
+      anchor: {
+        ...op.anchor,
+        hwnd,
+        hostKey,
+      },
+    };
+  }
+
+  private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now(), liveHwnd?: number): void {
     for (const entry of status.entries) {
-      this.applyOverlayUntracked(entry.op, nowTs);
+      this.applyOverlayUntracked(this.rebindSpatialEntryOp(status.hostKey, entry.op, liveHwnd), nowTs);
     }
   }
 
@@ -295,8 +322,9 @@ export class InframeRuntime {
       }
     }
     this.activeSpatialBranches.set(host.hostKey, selectedBranch);
+    if (host.hwnd) this.noteSpatialHostHwnd(host.hostKey, host.hwnd);
     const status = this.spatialLayerFS.mount(host, selectedBranch, nowTs);
-    this.syncSpatialWorkspace(status, nowTs);
+    this.syncSpatialWorkspace(status, nowTs, host.hwnd);
     return status;
   }
 

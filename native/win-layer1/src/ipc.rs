@@ -111,6 +111,21 @@ fn query_window_info(hwnd_value: isize) -> Result<WindowInfo, String> {
     }
 }
 
+#[cfg(windows)]
+fn query_foreground_window_info() -> Option<WindowInfo> {
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if foreground.0.is_null() {
+        None
+    } else {
+        query_window_info(foreground.0 as isize).ok()
+    }
+}
+
+#[cfg(not(windows))]
+fn query_foreground_window_info() -> Option<WindowInfo> {
+    None
+}
+
 #[cfg(not(windows))]
 fn query_window_info(_hwnd_value: isize) -> Result<WindowInfo, String> {
     Err("layer1.windowInfo is only available on Windows".into())
@@ -174,6 +189,7 @@ impl Layer1Daemon {
                 match serde_json::from_value::<ObserveRequest>(request.params.clone()) {
                     Ok(params) => match self.sense.observe(&params) {
                         Ok(mut result) => {
+                            result.foreground_window = query_foreground_window_info();
                             result.gaze_samples = self.ai.drain_gaze_samples();
                             result.asr_word_events = self.ai.drain_asr_events();
                             result.input_nacks = self.input_preemption.drain();
