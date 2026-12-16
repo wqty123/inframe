@@ -654,8 +654,13 @@ fn run_gaze_pipeline(
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
     use nokhwa::Camera;
 
+    tracing::info!("gaze worker loading OpenSeeFace detector/landmark models");
     let mut detector = OpenSeeFaceDetector::create(runtime, config.detection.clone())?;
     let mut gaze = OpenSeeFaceGaze::create(runtime, config.gaze.clone())?;
+    tracing::info!(
+        camera_index = config.camera_index,
+        "gaze worker opening webcam"
+    );
     let requested =
         RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
     let mut camera = Camera::new(CameraIndex::Index(config.camera_index), requested)
@@ -664,6 +669,7 @@ fn run_gaze_pipeline(
         .open_stream()
         .map_err(|err| AiError::InvalidConfig(format!("webcam stream failed: {err}")))?;
     set_worker_error(shared, true, None, true);
+    tracing::info!("gaze worker webcam stream running");
 
     while !stop.load(Ordering::SeqCst) {
         let buffer = camera
