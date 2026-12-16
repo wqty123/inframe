@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import {
@@ -349,4 +349,47 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
   });
 
 
+});
+
+test('MCP spatial micro-ops accept stable overlay object ids across edit rounds', async () => {
+  const runtime = new InframeRuntime({ permissionMode: 'confirm_writes' });
+  const handle = await startInframeMcpHttpServer(runtime);
+  try {
+    const create = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
+      name: 'inframe.paint',
+      arguments: {
+        op: {
+          op: 'upsert', id: 'chart-a', rect: { x: 10, y: 10, width: 80, height: 40 },
+          kind: 'callout', content: 'Chart A',
+        },
+      },
+    }));
+    assert.equal(create.json.result.isError, undefined);
+    const objects = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
+      name: 'inframe.recall',
+      arguments: { kind: 'spatial_object', text: 'Chart A' },
+    }));
+    const objectId = objects.json.result.structuredContent.entries[0].metadata.objectId;
+    assert.equal(objectId, 'overlay:chart-a');
+
+    const moved = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'move-1', kind: 'spatial.move', summary: 'move chart', payload: { id: objectId, dx: 25, dy: 10 } },
+      },
+    }));
+    assert.equal(moved.json.result.isError, undefined);
+    assert.equal(moved.json.result.structuredContent.details.rect.x, 35);
+
+    const hidden = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: { id: 'hide-1', kind: 'spatial.hide', summary: 'hide chart', payload: { id: objectId } },
+      },
+    }));
+    assert.equal(hidden.json.result.isError, undefined);
+    assert.equal(runtime.overlay.get('chart-a'), undefined);
+  } finally {
+    await handle.close();
+  }
 });

@@ -883,6 +883,9 @@ export function registerInframeMcpTools(
           details = workspace;
         } else if (op.kind === 'spatial.state_update') {
           const expectedVersion = typeof payload.expectedVersion === 'number' ? payload.expectedVersion : 0;
+          if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
+            throw new Error('spatial.state_update expectedVersion must be a non-negative integer');
+          }
           const updated = runtime.updateSpatialStateOptimistic(hostKey, branch, payload.state, expectedVersion, nowTs);
           if (!updated) throw new Error('spatial.state_update optimistic version conflict');
           details = updated;
@@ -916,14 +919,16 @@ export function registerInframeMcpTools(
           runtime.paint((sunk ?? parsed) as PaintOp, nowTs);
           details = { paintId: id, role };
         } else if (op.kind === 'spatial.hide' || op.kind === 'spatial.close') {
-          const id = typeof payload.id === 'string' ? payload.id : '';
+          const rawId = typeof payload.id === 'string' ? payload.id : '';
+          const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
           if (!id) throw new Error(`${op.kind} requires payload.id`);
           const remove = { op: 'remove', id } as PaintOp;
           if (options.paintSink) await options.paintSink(remove);
           runtime.paint(remove, nowTs);
           details = { removed: id };
         } else if (op.kind === 'spatial.move') {
-          const id = typeof payload.id === 'string' ? payload.id : '';
+          const rawId = typeof payload.id === 'string' ? payload.id : '';
+          const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
           if (!id) throw new Error('spatial.move requires payload.id');
           const current = runtime.overlay.listActive(nowTs ?? Date.now()).find((entry) => entry.op === 'upsert' && entry.id === id);
           if (!current || current.op !== 'upsert') throw new Error(`spatial.move target "${id}" is not active`);
