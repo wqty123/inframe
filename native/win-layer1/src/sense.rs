@@ -192,6 +192,7 @@ mod platform {
     use crate::protocol::{CaptureFrameMeta, DirtyRect, HotkeyEvent, OcrWord, Rect, UiaNode};
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -617,6 +618,26 @@ mod platform {
         }
     }
 
+    thread_local! {
+        // UIA COM objects are thread-affine. Keep one per worker thread so repeated ROI probes
+        // avoid setup cost; cross-process element retrieval can still dominate slow targets.
+        static UIA_INSTANCE: RefCell<Option<UIAutomation>> = const { RefCell::new(None) };
+    }
+
+    fn with_ui_automation<T>(
+        f: impl FnOnce(&UIAutomation) -> Result<T, String>,
+    ) -> Result<T, String> {
+        UIA_INSTANCE.with(|cell| {
+            if cell.borrow().is_none() {
+                let automation = UIAutomation::new()
+                    .map_err(|err| format!("UIA initialization failed: {err}"))?;
+                *cell.borrow_mut() = Some(automation);
+            }
+            let borrow = cell.borrow();
+            f(borrow.as_ref().expect("UIA instance initialized"))
+        })
+    }
+
     /// ROI-first UIA collection. Instead of walking the desktop tree and filtering
     /// afterwards, resolve the deepest element at the ROI center and walk only its local subtree.
     fn collect_uia_roi(
@@ -624,44 +645,44 @@ mod platform {
         max_nodes: usize,
         roi: crate::protocol::Rect,
     ) -> Result<Vec<UiaNode>, String> {
-        let automation =
-            UIAutomation::new().map_err(|err| format!("UIA initialization failed: {err}"))?;
-        let walker = automation
-            .create_tree_walker()
-            .map_err(|err| format!("UIA tree walker failed: {err}"))?;
-        let center_x = roi.x + roi.width / 2;
-        let center_y = roi.y + roi.height / 2;
-        let hit = automation
-            .element_from_point(UiaPoint::new(center_x, center_y))
-            .map_err(|err| {
-                format!("UIA element at ROI center ({center_x},{center_y}) unavailable: {err}")
-            })?;
-        let mut budget = max_nodes;
-        let mut node = element_to_node(&hit);
-        budget = budget.saturating_sub(1);
-        if depth > 0 && budget > 0 {
-            if let Ok(child) = walker.get_first_child(&hit) {
-                collect_siblings(&walker, child, depth - 1, &mut budget, &mut node.children);
+        with_ui_automation(|automation| {
+            let walker = automation
+                .create_tree_walker()
+                .map_err(|err| format!("UIA tree walker failed: {err}"))?;
+            let center_x = roi.x + roi.width / 2;
+            let center_y = roi.y + roi.height / 2;
+            let hit = automation
+                .element_from_point(UiaPoint::new(center_x, center_y))
+                .map_err(|err| {
+                    format!("UIA element at ROI center ({center_x},{center_y}) unavailable: {err}")
+                })?;
+            let mut budget = max_nodes;
+            let mut node = element_to_node(&hit);
+            budget = budget.saturating_sub(1);
+            if depth > 0 && budget > 0 {
+                if let Ok(child) = walker.get_first_child(&hit) {
+                    collect_siblings(&walker, child, depth - 1, &mut budget, &mut node.children);
+                }
             }
-        }
-        Ok(vec![node])
+            Ok(vec![node])
+        })
     }
 
     fn collect_uia(depth: usize, max_nodes: usize) -> Result<Vec<UiaNode>, String> {
-        let automation =
-            UIAutomation::new().map_err(|err| format!("UIA initialization failed: {err}"))?;
-        let root = automation
-            .get_root_element()
-            .map_err(|err| format!("UIA root unavailable: {err}"))?;
-        let walker = automation
-            .create_tree_walker()
-            .map_err(|err| format!("UIA tree walker failed: {err}"))?;
-        let mut budget = max_nodes;
-        let mut nodes = Vec::new();
-        if let Ok(first) = walker.get_first_child(&root) {
-            collect_siblings(&walker, first, depth, &mut budget, &mut nodes);
-        }
-        Ok(nodes)
+        with_ui_automation(|automation| {
+            let root = automation
+                .get_root_element()
+                .map_err(|err| format!("UIA root unavailable: {err}"))?;
+            let walker = automation
+                .create_tree_walker()
+                .map_err(|err| format!("UIA tree walker failed: {err}"))?;
+            let mut budget = max_nodes;
+            let mut nodes = Vec::new();
+            if let Ok(first) = walker.get_first_child(&root) {
+                collect_siblings(&walker, first, depth, &mut budget, &mut nodes);
+            }
+            Ok(nodes)
+        })
     }
 
     fn collect_siblings(

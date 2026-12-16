@@ -1,8 +1,8 @@
 #[cfg(windows)]
 fn main() {
     use nokhwa::pixel_format::RgbFormat;
-    use nokhwa::utils::{native_api_backend, CameraIndex, RequestedFormat, RequestedFormatType};
-    use nokhwa::Camera;
+    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+    use nokhwa::{native_api_backend, Camera};
 
     let backend = native_api_backend();
     println!("backend: {backend:?}");
