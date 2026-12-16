@@ -29,6 +29,7 @@ pub fn patch_from_upsert(
         created_at: created_at.unwrap_or_else(now_ms),
         anchor,
         style,
+        ephemeral: false,
     }
 }
 
@@ -69,9 +70,11 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
             style,
         } => {
             patches.retain(|patch| patch.id != stream_id);
-            patches.push(patch_from_upsert(
+            let mut patch = patch_from_upsert(
                 stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style,
-            ));
+            );
+            patch.ephemeral = true;
+            patches.push(patch);
             patches.sort_by_key(|patch| patch.z_index);
         }
         PaintOperation::Delta {
@@ -146,6 +149,7 @@ pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation
                 if style.is_some() {
                     patch.style = style;
                 }
+                patch.ephemeral = false;
             }
             patches.sort_by_key(|patch| patch.z_index);
         }
@@ -333,6 +337,7 @@ mod tests {
             },
         );
         assert_eq!(patches[0].content, "a+b");
+        assert!(patches[0].ephemeral);
         apply_patch_operation(
             &mut patches,
             PaintOperation::Ready {
@@ -349,6 +354,7 @@ mod tests {
         );
         assert_eq!(patches[0].content, "a+b+c");
         assert_eq!(patches[0].ttl_ms, Some(50));
+        assert!(!patches[0].ephemeral);
         apply_patch_operation(
             &mut patches,
             PaintOperation::Cancelled {
@@ -433,52 +439,23 @@ mod platform {
     }
 
     pub enum OverlayCommand {
-        Apply(PaintOperation),
+        Apply(PaintOperation, Option<mpsc::Sender<()>>),
+        CancelEphemeral,
         Shutdown,
     }
 
-    pub struct OverlayHandle {
+    #[derive(Clone)]
+    pub struct OverlayCommandSender {
         tx: mpsc::Sender<OverlayCommand>,
         thread_id: Arc<AtomicU32>,
-        join: Option<JoinHandle<Result<(), String>>>,
     }
 
-    impl OverlayHandle {
-        pub fn spawn() -> Result<Self, String> {
-            let (tx, rx) = mpsc::channel::<OverlayCommand>();
-            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-            let thread_id = Arc::new(AtomicU32::new(0));
-            let thread_id_clone = thread_id.clone();
-            let join = thread::spawn(move || overlay_thread(rx, ready_tx, thread_id_clone));
-            match ready_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => Ok(Self {
-                    tx,
-                    thread_id,
-                    join: Some(join),
-                }),
-                Ok(Err(err)) => {
-                    let _ = join.join();
-                    Err(err)
-                }
-                Err(_) => Err("timed out waiting for overlay window creation".into()),
-            }
-        }
-
-        pub fn apply(&self, op: PaintOperation) -> Result<(), String> {
+    impl OverlayCommandSender {
+        pub fn send(&self, command: OverlayCommand) -> Result<(), String> {
             self.tx
-                .send(OverlayCommand::Apply(op))
+                .send(command)
                 .map_err(|_| "overlay thread is stopped".to_string())?;
             self.poke();
-            Ok(())
-        }
-
-        pub fn shutdown(mut self) -> Result<(), String> {
-            let _ = self.tx.send(OverlayCommand::Shutdown);
-            self.poke();
-            if let Some(join) = self.join.take() {
-                join.join()
-                    .map_err(|_| "overlay thread panicked".to_string())??;
-            }
             Ok(())
         }
 
@@ -492,11 +469,61 @@ mod platform {
         }
     }
 
+    pub struct OverlayHandle {
+        sender: OverlayCommandSender,
+        join: Option<JoinHandle<Result<(), String>>>,
+    }
+
+    impl OverlayHandle {
+        pub fn spawn() -> Result<Self, String> {
+            let (tx, rx) = mpsc::channel::<OverlayCommand>();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+            let thread_id = Arc::new(AtomicU32::new(0));
+            let thread_id_clone = thread_id.clone();
+            let join = thread::spawn(move || overlay_thread(rx, ready_tx, thread_id_clone));
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Self {
+                    sender: OverlayCommandSender { tx, thread_id },
+                    join: Some(join),
+                }),
+                Ok(Err(err)) => {
+                    let _ = join.join();
+                    Err(err)
+                }
+                Err(_) => Err("timed out waiting for overlay window creation".into()),
+            }
+        }
+
+        pub fn apply(&self, op: PaintOperation) -> Result<(), String> {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            self.sender.send(OverlayCommand::Apply(op, Some(ack_tx)))?;
+            ack_rx
+                .recv_timeout(Duration::from_millis(200))
+                .map_err(|_| "overlay thread did not apply paint within 200ms".to_string())
+        }
+
+        pub fn cancel_ephemeral(&self) -> Result<(), String> {
+            self.sender.send(OverlayCommand::CancelEphemeral)
+        }
+
+        pub fn command_sender(&self) -> OverlayCommandSender {
+            self.sender.clone()
+        }
+
+        pub fn shutdown(mut self) -> Result<(), String> {
+            let _ = self.sender.send(OverlayCommand::Shutdown);
+            if let Some(join) = self.join.take() {
+                join.join()
+                    .map_err(|_| "overlay thread panicked".to_string())??;
+            }
+            Ok(())
+        }
+    }
+
     impl Drop for OverlayHandle {
         fn drop(&mut self) {
             if self.join.is_some() {
-                let _ = self.tx.send(OverlayCommand::Shutdown);
-                self.poke();
+                let _ = self.sender.send(OverlayCommand::Shutdown);
                 if let Some(join) = self.join.take() {
                     let _ = join.join();
                 }
@@ -583,9 +610,10 @@ mod platform {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            let mut paint_acks = Vec::new();
             while let Ok(command) = rx.try_recv() {
                 match command {
-                    OverlayCommand::Apply(op) => {
+                    OverlayCommand::Apply(op, ack) => {
                         if let Some(state) = unsafe { state_ptr.as_ref() } {
                             let mut patches = state
                                 .patches
@@ -593,6 +621,19 @@ mod platform {
                                 .map_err(|_| "overlay patch mutex poisoned".to_string())?;
                             apply_patch_operation(&mut patches, op);
                             prune_expired(&mut patches, now_ms());
+                        }
+                        if let Some(ack) = ack {
+                            paint_acks.push(ack);
+                        }
+                        region_dirty = true;
+                    }
+                    OverlayCommand::CancelEphemeral => {
+                        if let Some(state) = unsafe { state_ptr.as_ref() } {
+                            let mut patches = state
+                                .patches
+                                .lock()
+                                .map_err(|_| "overlay patch mutex poisoned".to_string())?;
+                            patches.retain(|patch| !patch.ephemeral);
                         }
                         region_dirty = true;
                     }
@@ -602,6 +643,9 @@ mod platform {
             if region_dirty {
                 refresh_overlay_region(hwnd, state_ptr);
                 region_dirty = false;
+            }
+            for ack in paint_acks {
+                let _ = ack.send(());
             }
         }
 
@@ -791,22 +835,42 @@ mod platform {
     }
 
     fn live_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
-        static CACHE: std::sync::OnceLock<
-            Mutex<std::collections::HashMap<isize, (Instant, Option<LiveScrollState>)>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-        if let Ok(cache) = cache.lock() {
-            if let Some((ts, state)) = cache.get(&hwnd_value) {
-                if ts.elapsed() < Duration::from_millis(100) {
-                    return *state;
-                }
+        #[derive(Default)]
+        struct ScrollCache {
+            entries: std::collections::HashMap<isize, (Instant, Option<LiveScrollState>)>,
+            pending: std::collections::HashSet<isize>,
+        }
+
+        static CACHE: std::sync::OnceLock<Mutex<ScrollCache>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(ScrollCache::default()));
+        let mut should_refresh = false;
+        let cached = if let Ok(mut cache) = cache.lock() {
+            let cached = cache.entries.get(&hwnd_value).copied();
+            let stale = cached
+                .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(100))
+                .unwrap_or(true);
+            if stale && cache.pending.insert(hwnd_value) {
+                should_refresh = true;
             }
+            cached.and_then(|(_, state)| state)
+        } else {
+            None
+        };
+        if should_refresh {
+            // UIA scroll-pattern lookup crosses into the host process and may block on an
+            // unresponsive app. Never run it on the overlay render thread; use the last
+            // known value until the worker publishes a fresh one.
+            thread::spawn(move || {
+                let state = query_uia_scroll_state(hwnd_value);
+                if let Some(cache) = CACHE.get() {
+                    if let Ok(mut cache) = cache.lock() {
+                        cache.entries.insert(hwnd_value, (Instant::now(), state));
+                        cache.pending.remove(&hwnd_value);
+                    }
+                }
+            });
         }
-        let state = query_uia_scroll_state(hwnd_value);
-        if let Ok(mut cache) = cache.lock() {
-            cache.insert(hwnd_value, (Instant::now(), state));
-        }
-        state
+        cached
     }
 
     fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
@@ -1051,7 +1115,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{OverlayCommand, OverlayHandle};
+pub use platform::{OverlayCommand, OverlayCommandSender, OverlayHandle};
 
 #[cfg(not(windows))]
 pub struct OverlayHandle;

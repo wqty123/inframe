@@ -296,4 +296,57 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
     }
   });
 
+
+  it('exposes optimistic spatial state and paged history blobs over MCP actions', async () => {
+    const rt = new InframeRuntime();
+    const handle = await startInframeMcpHttpServer(rt);
+    try {
+      const update = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
+        name: 'inframe.act',
+        arguments: {
+          action: {
+            id: 'state-1', kind: 'spatial.state_update', summary: 'store compact PDF context state',
+            payload: { hostKey: 'pdf:test', expectedVersion: 0, state: { page: 4, cursor: 'intro' } },
+          },
+        },
+      }));
+      assert.equal(update.json.result.structuredContent.details.version, 1);
+      const conflict = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
+        name: 'inframe.act',
+        arguments: {
+          action: {
+            id: 'state-2', kind: 'spatial.state_update', summary: 'stale state write',
+            payload: { hostKey: 'pdf:test', expectedVersion: 0, state: { page: 5 } },
+          },
+        },
+      }));
+      assert.equal(conflict.json.result.isError, true);
+
+      const put = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
+        name: 'inframe.act',
+        arguments: {
+          action: {
+            id: 'blob-1', kind: 'spatial.history_put', summary: 'store large derivation artifact',
+            payload: { hostKey: 'pdf:test', blobKind: 'segmentation.mask', payload: { counts: [1, 2, 1], width: 2 } },
+          },
+        },
+      }));
+      const blobHash = put.json.result.structuredContent.details.blobHash;
+      assert.ok(blobHash);
+      const page = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
+        name: 'inframe.recall',
+        arguments: { kind: 'spatial_history', text: 'segmentation.mask', limit: 1 },
+      }));
+      assert.equal(page.json.result.structuredContent.entries[0].metadata.blobHash, blobHash);
+      const blob = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
+        name: 'inframe.recall',
+        arguments: { kind: 'spatial_history_blob', text: blobHash },
+      }));
+      assert.equal(blob.json.result.structuredContent.entries[0].metadata.payload.width, 2);
+    } finally {
+      await handle.close();
+    }
+  });
+
+
 });

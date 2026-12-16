@@ -1,14 +1,31 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static INPUT_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_MOUSE_NACK_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_KEY_NACK_MS: AtomicU64 = AtomicU64::new(0);
 
 use crate::protocol::InputNackEvent;
 
 #[cfg(windows)]
 static EVENT_TX: std::sync::OnceLock<mpsc::Sender<InputNackEvent>> = std::sync::OnceLock::new();
+
+type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
+static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
+    Mutex::new(None);
+
+/// Registers a daemon-local synchronous cancellation hook. This is intentionally separate
+/// from the NDJSON event queue: visible ephemeral ink must disappear immediately, not after
+/// the runtime's next observe poll.
+pub fn set_physical_input_cancel_callback(callback: PhysicalInputCancelCallback) {
+    if let Ok(mut slot) = PHYSICAL_INPUT_CANCEL_CALLBACK.lock() {
+        *slot = Some(callback);
+    }
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -19,10 +36,32 @@ pub fn now_ms() -> u64 {
 
 #[cfg(windows)]
 fn note_physical_input(kind: &str, reason: &str) {
+    let now = now_ms();
+    // The sequence is the act-preemption witness and must advance for every physical input,
+    // even when the user-visible event queue is coalesced below.
     let seq = INPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let callback = PHYSICAL_INPUT_CANCEL_CALLBACK
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(callback) = callback {
+        callback();
+    }
+
+    let throttle_ms = if kind == "mouse" { 250 } else { 100 };
+    let last_slot = if kind == "mouse" {
+        &LAST_MOUSE_NACK_MS
+    } else {
+        &LAST_KEY_NACK_MS
+    };
+    let last = last_slot.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < throttle_ms {
+        return;
+    }
+    last_slot.store(now, Ordering::Relaxed);
     let event = InputNackEvent {
         seq,
-        ts_ms: now_ms(),
+        ts_ms: now,
         kind: kind.to_string(),
         reason: reason.to_string(),
     };

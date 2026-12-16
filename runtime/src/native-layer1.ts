@@ -783,15 +783,22 @@ export class Layer1RuntimeConnector {
     this.lastSpeculativeWarmTs = now;
     this.speculativeWarmInFlight = true;
     const started = now;
-    void this.client.observe({
+    // Do not let an unresponsive external process monopolize speculative warming. The
+    // late daemon response is still matched/consumed by the IPC client, but the warm slot
+    // becomes available again quickly enough for the next gaze ROI.
+    const warmTimeout = new Promise<never>((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('speculative warm timeout')), 1_200);
+      timer.unref();
+    });
+    void Promise.race([this.client.observe({
       includeUia: true,
       includeOcr: true,
       includeCaptureMeta: false,
-      uiaDepth: 2,
-      maxUiaNodes: 128,
+      uiaDepth: 1,
+      maxUiaNodes: 96,
       roi,
       visualSamples: [{ rect: roi, marginPx: 32 }],
-    }).then((native) => {
+    }), warmTimeout]).then((native) => {
       this.runtime.ingestSpeculativeContext({
         source: 'local_zero_token',
         roi,
@@ -909,7 +916,9 @@ export class Layer1RuntimeConnector {
   startPolling(): void {
     if (this.timer) return;
     const pollMs = this.options.pollMs ?? 200;
-    const scenePollMs = this.options.scenePollMs ?? 1_000;
+    // Full-screen UIA/OCR is expensive and is not part of the reflex loop. It is opt-in
+    // for global orchestration; gaze-triggered ROI warming supplies the normal context path.
+    const scenePollMs = this.options.scenePollMs ?? Number.POSITIVE_INFINITY;
     let lastScenePoll = 0;
     const tick = async (): Promise<void> => {
       if (this.polling) {

@@ -306,6 +306,26 @@ export class InframeRuntime {
     return changed;
   }
 
+  updateSpatialStateOptimistic(
+    hostKey = 'screen',
+    branch: string | undefined,
+    state: unknown,
+    expectedVersion: number,
+    nowTs = Date.now(),
+  ) {
+    return this.spatialLayerFS.updateStateOptimistic(
+      hostKey,
+      branch ?? this.spatialBranch(hostKey),
+      state,
+      expectedVersion,
+      nowTs,
+    );
+  }
+
+  putSpatialHistoryBlob(kind: string, payload: unknown, nowTs = Date.now()) {
+    return this.spatialLayerFS.putHistoryBlob(kind, payload, nowTs);
+  }
+
   ingestInputNacks(events: readonly InputNackEvent[]): void {
     this.inputNacks.push(...events);
     if (this.inputNacks.length > 64) this.inputNacks.splice(0, this.inputNacks.length - 64);
@@ -861,6 +881,15 @@ export function registerInframeMcpTools(
         } else if (op.kind === 'spatial.mount') {
           const workspace = runtime.mountSpatialWorkspace({ hostKey }, branch, nowTs);
           details = workspace;
+        } else if (op.kind === 'spatial.state_update') {
+          const expectedVersion = typeof payload.expectedVersion === 'number' ? payload.expectedVersion : 0;
+          const updated = runtime.updateSpatialStateOptimistic(hostKey, branch, payload.state, expectedVersion, nowTs);
+          if (!updated) throw new Error('spatial.state_update optimistic version conflict');
+          details = updated;
+        } else if (op.kind === 'spatial.history_put') {
+          const kind = typeof payload.blobKind === 'string' && payload.blobKind ? payload.blobKind : 'artifact';
+          const ref = runtime.putSpatialHistoryBlob(kind, payload.payload ?? null, nowTs);
+          details = ref;
         } else if (op.kind === 'spatial.portal' || op.kind === 'spatial.live_surface') {
           const id = typeof payload.id === 'string' && payload.id ? payload.id : `${op.kind}:${action.id}`;
           const role = op.kind === 'spatial.portal' ? 'portal' : 'live_surface';

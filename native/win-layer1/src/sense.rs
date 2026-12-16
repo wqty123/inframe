@@ -198,17 +198,21 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
-    use uiautomation::{types::Point as UiaPoint, UIAutomation};
+    use uiautomation::{
+        types::ElementMode, types::Handle as UiaHandle, types::Point as UiaPoint, types::TreeScope,
+        types::UIProperty, UIAutomation,
+    };
     use windows::core::Interface;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::Buffer;
+    use windows::Win32::Foundation::POINT;
     use windows::Win32::System::WinRT::{
         IMemoryBufferByteAccess, RoInitialize, RO_INIT_MULTITHREADED,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG, PM_REMOVE,
-        WM_QUIT,
+        DispatchMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, WindowFromPoint, MSG,
+        PM_REMOVE, WM_QUIT,
     };
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
@@ -638,6 +642,45 @@ mod platform {
         })
     }
 
+    fn create_uia_cache_request(
+        automation: &UIAutomation,
+        depth: usize,
+    ) -> Result<uiautomation::UICacheRequest, String> {
+        let request = automation
+            .create_cache_request()
+            .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
+        for property in [
+            UIProperty::Name,
+            UIProperty::AutomationId,
+            UIProperty::ClassName,
+            UIProperty::ControlType,
+            UIProperty::ProcessId,
+            UIProperty::NativeWindowHandle,
+            UIProperty::BoundingRectangle,
+            UIProperty::IsEnabled,
+            UIProperty::IsOffscreen,
+        ] {
+            request
+                .add_property(property)
+                .map_err(|err| format!("UIA cache property registration failed: {err}"))?;
+        }
+        // A zero-depth ROI hit needs only one cross-process batch. Deeper explicit scans use
+        // the subtree cache so child/property reads do not become one COM round trip per node.
+        request
+            .set_tree_scope(if depth == 0 {
+                TreeScope::Element
+            } else if depth == 1 {
+                TreeScope::Children
+            } else {
+                TreeScope::Subtree
+            })
+            .map_err(|err| format!("UIA cache scope registration failed: {err}"))?;
+        request
+            .set_element_mode(ElementMode::Full)
+            .map_err(|err| format!("UIA cache element mode registration failed: {err}"))?;
+        Ok(request)
+    }
+
     /// ROI-first UIA collection. Instead of walking the desktop tree and filtering
     /// afterwards, resolve the deepest element at the ROI center and walk only its local subtree.
     fn collect_uia_roi(
@@ -646,24 +689,52 @@ mod platform {
         roi: crate::protocol::Rect,
     ) -> Result<Vec<UiaNode>, String> {
         with_ui_automation(|automation| {
-            let walker = automation
-                .create_tree_walker()
-                .map_err(|err| format!("UIA tree walker failed: {err}"))?;
             let center_x = roi.x + roi.width / 2;
             let center_y = roi.y + roi.height / 2;
-            let hit = automation
-                .element_from_point(UiaPoint::new(center_x, center_y))
-                .map_err(|err| {
-                    format!("UIA element at ROI center ({center_x},{center_y}) unavailable: {err}")
-                })?;
+            let cache_request = create_uia_cache_request(automation, depth)?;
+            // `IUIAutomation::ElementFromPoint` performs a cross-process tree hit-test and can
+            // cost hundreds of milliseconds in browser/Electron hosts. Win32 already knows the
+            // owning child window at the point, so use it as a fast ROI entry and fall back to
+            // native UIA hit-testing only when the hwnd has no UIA provider.
+            let hwnd = unsafe {
+                WindowFromPoint(POINT {
+                    x: center_x,
+                    y: center_y,
+                })
+            };
+            let hit = if !hwnd.0.is_null() {
+                automation
+                    .element_from_handle_build_cache(
+                        UiaHandle::from(hwnd.0 as isize),
+                        &cache_request,
+                    )
+                    .or_else(|_| {
+                        automation.element_from_point_build_cache(
+                            UiaPoint::new(center_x, center_y),
+                            &cache_request,
+                        )
+                    })
+                    .map_err(|err| {
+                        format!(
+                            "UIA element at ROI center ({center_x},{center_y}) unavailable: {err}"
+                        )
+                    })?
+            } else {
+                automation
+                    .element_from_point_build_cache(
+                        UiaPoint::new(center_x, center_y),
+                        &cache_request,
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "UIA element at ROI center ({center_x},{center_y}) unavailable: {err}"
+                        )
+                    })?
+            };
             let mut budget = max_nodes;
-            let mut node = element_to_node(&hit);
+            let mut node = element_to_node_cached(&hit);
             budget = budget.saturating_sub(1);
-            if depth > 0 && budget > 0 {
-                if let Ok(child) = walker.get_first_child(&hit) {
-                    collect_siblings(&walker, child, depth - 1, &mut budget, &mut node.children);
-                }
-            }
+            collect_cached_children(&hit, depth, &mut budget, &mut node);
             Ok(vec![node])
         })
     }
@@ -683,6 +754,65 @@ mod platform {
             }
             Ok(nodes)
         })
+    }
+
+    fn collect_cached_children(
+        element: &uiautomation::UIElement,
+        depth: usize,
+        budget: &mut usize,
+        node: &mut UiaNode,
+    ) {
+        if depth == 0 || *budget == 0 {
+            return;
+        }
+        let Ok(children) = element.get_cached_children() else {
+            return;
+        };
+        for child in children {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let mut child_node = element_to_node_cached(&child);
+            collect_cached_children(&child, depth - 1, budget, &mut child_node);
+            node.children.push(child_node);
+        }
+    }
+
+    fn element_to_node_cached(element: &uiautomation::UIElement) -> UiaNode {
+        let rect = element
+            .get_cached_bounding_rectangle()
+            .unwrap_or_else(|_| uiautomation::types::Rect::new(0, 0, 0, 0));
+        UiaNode {
+            name: element.get_cached_name().unwrap_or_default(),
+            automation_id: element.get_cached_automation_id().unwrap_or_default(),
+            class_name: element.get_cached_classname().unwrap_or_default(),
+            control_type: element
+                .get_cached_control_type()
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_default(),
+            process_id: element
+                .get_cached_process_id()
+                .ok()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or_default(),
+            native_window_handle: element
+                .get_cached_native_window_handle()
+                .map(isize::from)
+                .unwrap_or_default(),
+            // The crate has no cached RuntimeId convenience getter; this property is cheap
+            // compared with the batch-saving cross-process tree/property reads above.
+            runtime_id: element.get_runtime_id().unwrap_or_default(),
+            rect: Rect {
+                x: rect.get_left(),
+                y: rect.get_top(),
+                width: rect.get_width(),
+                height: rect.get_height(),
+            },
+            enabled: element.is_cached_enabled().unwrap_or(false),
+            offscreen: element.is_cached_offscreen().unwrap_or(true),
+            children: Vec::new(),
+        }
     }
 
     fn collect_siblings(

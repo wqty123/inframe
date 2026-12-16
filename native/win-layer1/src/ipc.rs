@@ -95,6 +95,23 @@ impl Layer1Daemon {
                 return Err(err);
             }
         };
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::Arc;
+
+            let overlay_sender = overlay.command_sender();
+            let last_cancel_ms = Arc::new(AtomicU64::new(0));
+            crate::input_preemption::set_physical_input_cancel_callback(Arc::new(move || {
+                let now = crate::overlay::now_ms();
+                let last = last_cancel_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(last) < 16 {
+                    return;
+                }
+                last_cancel_ms.store(now, Ordering::Relaxed);
+                let _ = overlay_sender.send(crate::overlay::OverlayCommand::CancelEphemeral);
+            }));
+        }
         Ok(Self {
             overlay,
             sense,

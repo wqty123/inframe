@@ -241,6 +241,10 @@ pub struct OverlayPatch {
     pub anchor: Option<PaintAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<OverlayStyle>,
+    /// True only while a streaming paint operation is mutable; physical input removes these
+    /// patches synchronously in the daemon before the runtime's next poll.
+    #[serde(default, skip_serializing)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
