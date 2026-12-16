@@ -155,7 +155,7 @@ describe('stable spatial host identity', () => {
     let painted: PaintOp | undefined;
     const rpc: Layer1Rpc = {
       observe: async () => native,
-      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7, scrollYRatio: 0.42 }),
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '* paper.pdf - PDF Reader', className: 'PdfFrame', processId: 7, clientWidth: 1000, clientHeight: 500, scrollYRatio: 0.42 }),
       paint: async (op: PaintOp) => { painted = op; },
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
@@ -183,6 +183,21 @@ describe('stable spatial host identity', () => {
       });
       assert.equal(painted?.op === 'upsert' && painted.anchor?.hostKey, 'uia-host:PdfFrame:paper.pdf - PDF Reader');
       assert.equal(painted?.op === 'upsert' && painted.anchor?.scrollYRatio, 0.42);
+
+      const current = runtime.overlay.get('note');
+      assert.equal(current?.op, 'upsert');
+      if (current?.op === 'upsert') {
+        await connector.paint({
+          ...current,
+          rect: { x: current.rect.x + 20, y: current.rect.y + 15, width: current.rect.width + 10, height: current.rect.height + 5 },
+        });
+      }
+      const movedAnchor = painted?.op === 'upsert' ? painted.anchor?.rect : undefined;
+      assert.ok(movedAnchor);
+      assert.ok(Math.abs(movedAnchor.x - 0.12) < 1e-9);
+      assert.ok(Math.abs(movedAnchor.y - 0.13) < 1e-9);
+      assert.ok(Math.abs(movedAnchor.width - 0.21) < 1e-9);
+      assert.ok(Math.abs(movedAnchor.height - 0.11) < 1e-9);
     } finally {
       await runtime.stop();
     }

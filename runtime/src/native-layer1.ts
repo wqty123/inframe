@@ -174,6 +174,8 @@ export interface NativeWindowInfo {
   readonly title: string;
   readonly className: string;
   readonly processId: number;
+  readonly clientWidth?: number;
+  readonly clientHeight?: number;
   readonly scrollXRatio?: number;
   readonly scrollYRatio?: number;
   readonly scrollXViewPercent?: number;
@@ -740,6 +742,48 @@ export class Layer1RuntimeConnector {
       info = undefined;
     }
 
+    // Stateful spatial edits mutate the screen-space overlay rect but intentionally keep
+    // the semantic host anchor stable. Translate that explicit local mutation back into
+    // anchor coordinates; otherwise the next WinEvent/scroll refresh would snap the object
+    // back to its pre-edit position. Only infer the mutation when the caller did not also
+    // edit the anchor rect itself.
+    let anchorRect = op.anchor.rect;
+    const patchId = op.op === 'upsert' ? op.id : op.streamId;
+    const previous = this.runtime.overlay.get(patchId);
+    if (previous?.op === 'upsert' && previous.anchor?.hwnd === op.anchor.hwnd) {
+      const sameAnchorRect = previous.anchor.rect.x === op.anchor.rect.x
+        && previous.anchor.rect.y === op.anchor.rect.y
+        && previous.anchor.rect.width === op.anchor.rect.width
+        && previous.anchor.rect.height === op.anchor.rect.height;
+      if (sameAnchorRect) {
+        const dx = op.rect.x - previous.rect.x;
+        const dy = op.rect.y - previous.rect.y;
+        const dw = op.rect.width - previous.rect.width;
+        const dh = op.rect.height - previous.rect.height;
+        if (dx !== 0 || dy !== 0 || dw !== 0 || dh !== 0) {
+          if ((op.anchor.coordinateSpace ?? 'clientPixels') === 'clientNormalized') {
+            const clientWidth = info?.clientWidth ?? 0;
+            const clientHeight = info?.clientHeight ?? 0;
+            if (clientWidth > 0 && clientHeight > 0) {
+              anchorRect = {
+                x: anchorRect.x + dx / clientWidth,
+                y: anchorRect.y + dy / clientHeight,
+                width: anchorRect.width + dw / clientWidth,
+                height: anchorRect.height + dh / clientHeight,
+              };
+            }
+          } else {
+            anchorRect = {
+              x: anchorRect.x + dx,
+              y: anchorRect.y + dy,
+              width: anchorRect.width + dw,
+              height: anchorRect.height + dh,
+            };
+          }
+        }
+      }
+    }
+
     let hostKey = op.anchor.hostKey;
     if (!hostKey && !op.anchor.documentHash) {
       hostKey = this.stableHostKeysByHwnd.get(op.anchor.hwnd);
@@ -761,12 +805,14 @@ export class Layer1RuntimeConnector {
     const scrollYRatio = op.anchor.scrollYRatio ?? info?.scrollYRatio;
     const anchorChanged = (hostKey && hostKey !== op.anchor.hostKey)
       || scrollXRatio !== op.anchor.scrollXRatio
-      || scrollYRatio !== op.anchor.scrollYRatio;
+      || scrollYRatio !== op.anchor.scrollYRatio
+      || anchorRect !== op.anchor.rect;
     if (!anchorChanged) return op;
     return {
       ...op,
       anchor: {
         ...op.anchor,
+        rect: anchorRect,
         ...(hostKey ? { hostKey } : {}),
         ...(scrollXRatio !== undefined ? { scrollXRatio } : {}),
         ...(scrollYRatio !== undefined ? { scrollYRatio } : {}),

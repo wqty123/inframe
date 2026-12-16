@@ -144,7 +144,8 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<crate::scroll::ScrollStat
 fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<WindowInfo, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        GetClassNameW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindow,
     };
 
     if hwnd_value == 0 {
@@ -164,6 +165,15 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
         class_name.truncate(class_len);
         let mut process_id = 0_u32;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        let mut client_rect = windows::Win32::Foundation::RECT::default();
+        let client_size = if GetClientRect(hwnd, &mut client_rect).is_ok() {
+            (
+                client_rect.right - client_rect.left,
+                client_rect.bottom - client_rect.top,
+            )
+        } else {
+            (0, 0)
+        };
         let scroll = include_scroll_state
             .then(|| query_uia_scroll_state(hwnd_value))
             .flatten();
@@ -172,6 +182,8 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
             title: String::from_utf16_lossy(&title),
             class_name: String::from_utf16_lossy(&class_name),
             process_id,
+            client_width: client_size.0,
+            client_height: client_size.1,
             scroll_x_ratio: scroll.and_then(|state| state.x_ratio),
             scroll_y_ratio: scroll.and_then(|state| state.y_ratio),
             scroll_x_view_percent: scroll.map(|state| state.x_view_percent),
