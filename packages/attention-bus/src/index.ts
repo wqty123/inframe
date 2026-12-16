@@ -4,6 +4,7 @@ export * from './utility.js';
 export * from './gaze-pipeline.js';
 export * from './gaze-calibration.js';
 export * from './webcam-gaze-pipeline.js';
+export * from './tobii-adapter.js';
 export * from './multimodal-resolver.js';
 export * from './scene-chain.js';
 
