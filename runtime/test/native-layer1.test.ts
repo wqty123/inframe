@@ -140,6 +140,65 @@ describe('Windows Layer 1 IPC runtime client', () => {
     await runtime.stop();
     assert.deepEqual(calls, ['paint:upsert', 'prepare:move-pointer', 'preview:token-1', 'commit:token-1', 'rollback:token-1']);
   });
+
+
+  it('directly manipulates a live slider ephemerally and commits once on release', async () => {
+    let pointer: { x: number; y: number; tsMs: number; leftDown: boolean } | undefined;
+    const paintOps: PaintOp[] = [];
+    const rpc: Layer1Rpc = {
+      observe: async () => ({
+        tsMs: pointer?.tsMs ?? 1,
+        ocrWords: [], uia: [], hotkeyEvents: [], gazeSamples: [], asrWordEvents: [],
+        ...(pointer ? { pointer } : {}),
+      }),
+      windowInfo: async (hwnd: number) => ({ hwnd, title: '', className: '', processId: 0 }),
+      paint: async (op: PaintOp) => { paintOps.push(op); },
+      prepareAction: async () => 'token',
+      previewAction: async () => {},
+      commitAction: async () => {},
+      rollbackAction: async () => {},
+      aiStatus: async () => ({
+        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+      }),
+      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
+      segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
+      segmentPointShared: async () => ({
+        shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
+        predictedIou: 0,
+        foregroundPixels: 1,
+      }),
+      captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
+      detectElements: async () => [],
+      shutdown: async () => {},
+      close: () => {},
+    };
+    const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+    await runtime.start();
+    const connector = new Layer1RuntimeConnector(runtime, rpc);
+    await connector.paint({
+      op: 'upsert', id: 'volume', rect: { x: 100, y: 100, width: 100, height: 40 }, kind: 'callout', content: 'volume',
+      semantics: { role: 'live_surface', interaction: 'slider', parameters: { min: 0, max: 1, value: 0 } },
+    });
+    pointer = { x: 120, y: 120, tsMs: 100, leftDown: true };
+    await connector.syncOnce();
+    pointer = { x: 160, y: 120, tsMs: 180, leftDown: true };
+    await connector.syncOnce();
+    const transient = runtime.overlay.get('volume');
+    assert.equal(transient?.semantics?.parameters?.value, 0.6);
+    const durableDuringDrag = runtime.spatialLayerFS.status('screen')?.entries.find((entry) => entry.entryId === 'volume');
+    assert.equal(durableDuringDrag?.op.op === 'upsert' && durableDuringDrag.op.semantics?.parameters?.value, 0);
+
+    pointer = { x: 160, y: 120, tsMs: 240, leftDown: false };
+    await connector.syncOnce();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runtime.overlay.get('volume')?.semantics?.parameters?.value, 0.6);
+    const durableAfterRelease = runtime.spatialLayerFS.status('screen')?.entries.find((entry) => entry.entryId === 'volume');
+    assert.equal(durableAfterRelease?.op.op === 'upsert' && durableAfterRelease.op.semantics?.parameters?.value, 0.6);
+    await runtime.stop();
+  });
+
 });
 
 

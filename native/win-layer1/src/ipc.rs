@@ -166,13 +166,17 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
         let mut process_id = 0_u32;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
         let mut client_rect = windows::Win32::Foundation::RECT::default();
-        let client_size = if GetClientRect(hwnd, &mut client_rect).is_ok() {
+        let mut client_origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        let client_metrics = if GetClientRect(hwnd, &mut client_rect).is_ok() {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut client_origin);
             (
+                client_origin.x,
+                client_origin.y,
                 client_rect.right - client_rect.left,
                 client_rect.bottom - client_rect.top,
             )
         } else {
-            (0, 0)
+            (0, 0, 0, 0)
         };
         let scroll = include_scroll_state
             .then(|| query_uia_scroll_state(hwnd_value))
@@ -185,8 +189,10 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
             title: String::from_utf16_lossy(&title),
             class_name: String::from_utf16_lossy(&class_name),
             process_id,
-            client_width: client_size.0,
-            client_height: client_size.1,
+            client_x: client_metrics.0,
+            client_y: client_metrics.1,
+            client_width: client_metrics.2,
+            client_height: client_metrics.3,
             document_uri: document.as_ref().and_then(|identity| identity.uri.clone()),
             document_hash: document.as_ref().and_then(|identity| identity.hash.clone()),
             scroll_x_ratio: scroll.and_then(|state| state.x_ratio),
@@ -201,10 +207,16 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
 fn query_pointer_sample() -> Option<PointerSample> {
     let mut point = windows::Win32::Foundation::POINT::default();
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    let left_down = unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+        )
+    } < 0;
     Some(PointerSample {
         x: point.x,
         y: point.y,
         ts_ms: crate::input_preemption::now_ms(),
+        left_down,
     })
 }
 

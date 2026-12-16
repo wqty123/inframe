@@ -358,6 +358,8 @@ pub struct WindowInfo {
     pub title: String,
     pub class_name: String,
     pub process_id: u32,
+    pub client_x: i32,
+    pub client_y: i32,
     pub client_width: i32,
     pub client_height: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +450,8 @@ pub struct PointerSample {
     pub x: i32,
     pub y: i32,
     pub ts_ms: u64,
+    #[serde(default)]
+    pub left_down: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -158,6 +158,7 @@ export interface NativePointerSample {
   readonly x: number;
   readonly y: number;
   readonly tsMs: number;
+  readonly leftDown?: boolean;
 }
 
 export interface NativeObserveResult {
@@ -180,6 +181,8 @@ export interface NativeWindowInfo {
   readonly title: string;
   readonly className: string;
   readonly processId: number;
+  readonly clientX?: number;
+  readonly clientY?: number;
   readonly clientWidth?: number;
   readonly clientHeight?: number;
   readonly documentUri?: string;
@@ -706,13 +709,175 @@ export class Layer1RuntimeConnector {
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
+  private readonly hostClientGeometryByHwnd = new Map<number, { x: number; y: number; width: number; height: number; tsMs: number }>();
   private lastForegroundHostKey: string | null = null;
+  private previousPointerLeftDown = false;
+  private liveSurfaceCapture: {
+    readonly id: string;
+    readonly interaction: 'drag' | 'slider' | 'reorder';
+    readonly offsetX: number;
+    readonly offsetY: number;
+    latest: PaintOp;
+    lastTransientTs: number;
+  } | null = null;
 
   constructor(
     readonly runtime: InframeRuntime,
     readonly client: Layer1Rpc,
     private readonly options: Layer1RuntimeConnectorOptions = {},
   ) {}
+
+  private rememberHostClientGeometry(info: NativeWindowInfo | undefined): void {
+    if (!info || info.clientX === undefined || info.clientY === undefined || !info.clientWidth || !info.clientHeight) return;
+    this.hostClientGeometryByHwnd.delete(info.hwnd);
+    this.hostClientGeometryByHwnd.set(info.hwnd, {
+      x: info.clientX,
+      y: info.clientY,
+      width: info.clientWidth,
+      height: info.clientHeight,
+      tsMs: Date.now(),
+    });
+    while (this.hostClientGeometryByHwnd.size > 128) {
+      const oldest = this.hostClientGeometryByHwnd.keys().next().value;
+      if (oldest === undefined) break;
+      this.hostClientGeometryByHwnd.delete(oldest);
+    }
+  }
+
+  private screenRectForPaint(op: PaintOp): Rect | null {
+    if (op.op !== 'upsert') return null;
+    if (!op.anchor) return op.rect;
+    const host = this.hostClientGeometryByHwnd.get(op.anchor.hwnd);
+    if (!host) return null;
+    const normalized = op.anchor.coordinateSpace === 'clientNormalized';
+    const x = normalized ? op.anchor.rect.x * host.width : op.anchor.rect.x;
+    const y = normalized ? op.anchor.rect.y * host.height : op.anchor.rect.y;
+    const width = normalized ? op.anchor.rect.width * host.width : op.anchor.rect.width;
+    const height = normalized ? op.anchor.rect.height * host.height : op.anchor.rect.height;
+    return {
+      x: host.x + x,
+      y: host.y + y,
+      width,
+      height,
+    };
+  }
+
+  /**
+   * Deterministic direct manipulation for live surfaces. Movement updates only the
+   * ephemeral visual overlay; the final release commits one durable spatial mutation.
+   * This avoids flooding Spatial LayerFS with every pointer sample while staying local
+   * and model-free on the <30ms micro-op path.
+   */
+  private maybeDriveLiveSurfacePointer(pointer: NativePointerSample | undefined): void {
+    const leftDown = pointer?.leftDown === true;
+    const justPressed = leftDown && !this.previousPointerLeftDown;
+    this.previousPointerLeftDown = leftDown;
+    if (!pointer) return;
+
+    if (!leftDown) {
+      const capture = this.liveSurfaceCapture;
+      this.liveSurfaceCapture = null;
+      if (capture) {
+        // One durable commit at release; transient pointer frames never enter history.
+        void this.paint(capture.latest).catch(() => {});
+      }
+      return;
+    }
+
+    if (!this.liveSurfaceCapture && justPressed) {
+      const candidates = this.runtime.overlay.listActive(pointer.tsMs)
+        .filter((entry) => entry.semantics?.role === 'live_surface')
+        .sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
+      for (const entry of candidates) {
+        const rect = this.screenRectForPaint(entry);
+        if (!rect) continue;
+        const inside = pointer.x >= rect.x && pointer.x <= rect.x + rect.width
+          && pointer.y >= rect.y && pointer.y <= rect.y + rect.height;
+        if (!inside) continue;
+        const interaction = entry.semantics?.interaction ?? 'drag';
+        if (interaction !== 'drag' && interaction !== 'slider' && interaction !== 'reorder') continue;
+        this.liveSurfaceCapture = {
+          id: entry.id,
+          interaction,
+          offsetX: pointer.x - rect.x,
+          offsetY: pointer.y - rect.y,
+          latest: entry,
+          lastTransientTs: 0,
+        };
+        break;
+      }
+    }
+
+    const capture = this.liveSurfaceCapture;
+    if (!capture) return;
+    const current = this.runtime.overlay.get(capture.id);
+    if (!current) {
+      this.liveSurfaceCapture = null;
+      return;
+    }
+    let next: PaintOp = current;
+    const screenRect = this.screenRectForPaint(current);
+    if (capture.interaction === 'slider' && screenRect && screenRect.width > 0) {
+      const existing = current.semantics?.parameters ?? {};
+      const min = typeof existing.min === 'number' ? existing.min : 0;
+      const max = typeof existing.max === 'number' ? existing.max : 1;
+      if (!(max > min)) return;
+      const ratio = Math.max(0, Math.min(1, (pointer.x - screenRect.x) / screenRect.width));
+      const value = min + (max - min) * ratio;
+      next = {
+        ...current,
+        semantics: {
+          ...(current.semantics ?? { role: 'live_surface' }),
+          interaction: 'slider',
+          parameters: { ...existing, min, max, value },
+        },
+      };
+    } else if (capture.interaction === 'drag' || capture.interaction === 'reorder') {
+      const targetX = pointer.x - capture.offsetX;
+      const targetY = pointer.y - capture.offsetY;
+      if (!screenRect) return;
+      const dx = targetX - screenRect.x;
+      const dy = targetY - screenRect.y;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+      const rect = {
+        x: current.rect.x + dx,
+        y: current.rect.y + dy,
+        width: current.rect.width,
+        height: current.rect.height,
+      };
+      let anchor = current.anchor;
+      if (anchor) {
+        const host = this.hostClientGeometryByHwnd.get(anchor.hwnd);
+        if (host) {
+          const anchorDx = anchor.coordinateSpace === 'clientNormalized' && host.width > 0 ? dx / host.width : dx;
+          const anchorDy = anchor.coordinateSpace === 'clientNormalized' && host.height > 0 ? dy / host.height : dy;
+          anchor = {
+            ...anchor,
+            rect: {
+              x: anchor.rect.x + anchorDx,
+              y: anchor.rect.y + anchorDy,
+              width: anchor.rect.width,
+              height: anchor.rect.height,
+            },
+          };
+        }
+      }
+      next = {
+        ...current,
+        rect,
+        ...(anchor ? { anchor } : {}),
+      };
+    }
+    if (next === current) return;
+    capture.latest = next;
+    // 64ms transient visual updates are enough for direct manipulation and keep the
+    // control plane tiny; release commits the final state through the normal paint path.
+    if (pointer.tsMs - capture.lastTransientTs >= 64) {
+      capture.lastTransientTs = pointer.tsMs;
+      this.runtime.overlay.apply(next, pointer.tsMs);
+      void this.client.paint(next).catch(() => {});
+    }
+  }
 
   private rememberStableHostKeys(native: NativeObserveResult): void {
     const windowNodes: NativeUiaNode[] = [];
@@ -748,6 +913,7 @@ export class Layer1RuntimeConnector {
       // once at paint time as the anchor baseline; afterwards the native overlay subtracts
       // live scroll movement without any model/context refreshes.
       info = await this.client.windowInfo(op.anchor.hwnd);
+      this.rememberHostClientGeometry(info);
     } catch {
       info = undefined;
     }
@@ -907,6 +1073,7 @@ export class Layer1RuntimeConnector {
     });
     const captureMs = performance.now() - captureStart;
     this.rememberStableHostKeys(native);
+    this.rememberHostClientGeometry(native.foregroundWindow);
     this.maybeAutoMountSpatialHost(native);
     if (native.capture) {
       if (
@@ -943,6 +1110,7 @@ export class Layer1RuntimeConnector {
         ts: native.pointer.tsMs,
       });
     }
+    this.maybeDriveLiveSurfacePointer(native.pointer);
     for (const event of native.hotkeyEvents) {
       this.runtime.attention.ingest({ kind: 'hotkey', key: event.key, pressed: event.pressed, ts: event.tsMs });
     }
