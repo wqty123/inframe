@@ -71,6 +71,11 @@ fn note_physical_input(kind: &str, reason: &str) {
 }
 
 #[cfg(windows)]
+pub fn note_target_invalid(reason: &str) {
+    note_physical_input("target_invalid", reason);
+}
+
+#[cfg(windows)]
 fn event_sender() -> Option<&'static mpsc::Sender<InputNackEvent>> {
     EVENT_TX.get()
 }

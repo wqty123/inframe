@@ -120,12 +120,16 @@ mod platform {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Shell::{
         DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
         DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, IsWindow, WindowFromPoint, GA_ROOT,
     };
 
     static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -137,6 +141,7 @@ mod platform {
             from_y: i32,
             to_x: i32,
             to_y: i32,
+            target_hwnd: Option<isize>,
         },
         Wallpaper {
             target: WallpaperTarget,
@@ -195,6 +200,7 @@ mod platform {
                         from_y,
                         to_x,
                         to_y,
+                        target_hwnd: resolve_pointer_target_hwnd(op, to_x, to_y),
                     }
                 }
                 "wallpaper.set" => {
@@ -222,7 +228,9 @@ mod platform {
                         undo,
                     }
                 }
-                "pointer.click" | "keyboard.text" => PreparedState::Irreversible(op.clone()),
+                "pointer.click" | "keyboard.text" => {
+                    PreparedState::Irreversible(with_prepared_target_hwnd(op))
+                }
                 kind => return Err(format!("unsupported action kind: {kind}")),
             };
             let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -269,7 +277,13 @@ mod platform {
                 clone_state(&action.state)
             };
             match state {
-                PreparedState::PointerMove { to_x, to_y, .. } => {
+                PreparedState::PointerMove {
+                    to_x,
+                    to_y,
+                    target_hwnd,
+                    ..
+                } => {
+                    ensure_pointer_target_valid(to_x, to_y, target_hwnd)?;
                     let mut enigo = new_enigo()?;
                     enigo
                         .move_mouse(to_x, to_y, enigo::Coordinate::Abs)
@@ -283,7 +297,10 @@ mod platform {
                 } => {
                     apply_wallpaper(&target, &path, position)?;
                 }
-                PreparedState::Irreversible(op) => execute_irreversible(&op)?,
+                PreparedState::Irreversible(op) => {
+                    ensure_irreversible_target_valid(&op)?;
+                    execute_irreversible(&op)?;
+                }
             }
             Ok(())
         }
@@ -324,11 +341,13 @@ mod platform {
                 from_y,
                 to_x,
                 to_y,
+                target_hwnd,
             } => PreparedState::PointerMove {
                 from_x: *from_x,
                 from_y: *from_y,
                 to_x: *to_x,
                 to_y: *to_y,
+                target_hwnd: *target_hwnd,
             },
             PreparedState::Wallpaper {
                 target,
@@ -343,6 +362,102 @@ mod platform {
             },
             PreparedState::Irreversible(op) => PreparedState::Irreversible(op.clone()),
         }
+    }
+
+    fn hwnd_from_isize(value: isize) -> HWND {
+        HWND(value as *mut core::ffi::c_void)
+    }
+
+    fn payload_isize(op: &ActionOp, field: &str) -> Option<isize> {
+        op.payload
+            .get(field)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| isize::try_from(value).ok())
+    }
+
+    fn window_hwnd_at_point(x: i32, y: i32) -> Option<isize> {
+        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd.0 as isize)
+        }
+    }
+
+    fn resolve_pointer_target_hwnd(op: &ActionOp, x: i32, y: i32) -> Option<isize> {
+        payload_isize(op, "targetHwnd").or_else(|| window_hwnd_at_point(x, y))
+    }
+
+    fn same_top_level_window(left: HWND, right: HWND) -> bool {
+        if left == right {
+            return true;
+        }
+        unsafe { GetAncestor(left, GA_ROOT) == GetAncestor(right, GA_ROOT) }
+    }
+
+    fn target_root_is_valid(target: HWND) -> bool {
+        unsafe { IsWindow(Some(target)).as_bool() }
+    }
+
+    fn note_target_invalid(reason: &str) {
+        crate::input_preemption::note_target_invalid(reason);
+    }
+
+    fn ensure_pointer_target_valid(
+        x: i32,
+        y: i32,
+        target_hwnd: Option<isize>,
+    ) -> Result<(), String> {
+        let Some(target_hwnd) = target_hwnd else {
+            return Ok(());
+        };
+        let target = hwnd_from_isize(target_hwnd);
+        let hit = window_hwnd_at_point(x, y).map(hwnd_from_isize);
+        if target_root_is_valid(target) && hit.is_some_and(|hit| same_top_level_window(hit, target))
+        {
+            return Ok(());
+        }
+        let reason = format!("pointer target window invalid or occluded at ({x},{y})");
+        note_target_invalid(&reason);
+        Err(format!("input.nack: {reason}"))
+    }
+
+    fn with_prepared_target_hwnd(op: &ActionOp) -> ActionOp {
+        let mut op = op.clone();
+        if op.kind == "pointer.click" && payload_isize(&op, "targetHwnd").is_none() {
+            if let (Ok(x), Ok(y)) = (payload_i32(&op, "x"), payload_i32(&op, "y")) {
+                if let Some(hwnd) = window_hwnd_at_point(x, y) {
+                    op.payload
+                        .insert("targetHwnd".into(), serde_json::json!(hwnd));
+                }
+            }
+        }
+        op
+    }
+
+    fn ensure_irreversible_target_valid(op: &ActionOp) -> Result<(), String> {
+        let Some(target_hwnd) = payload_isize(op, "targetHwnd") else {
+            return Ok(());
+        };
+        let target = hwnd_from_isize(target_hwnd);
+        if op.kind == "pointer.click" {
+            if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
+                return ensure_pointer_target_valid(x, y, Some(target_hwnd));
+            }
+        }
+        if op.kind == "keyboard.text" {
+            let foreground = unsafe { GetForegroundWindow() };
+            if target_root_is_valid(target)
+                && !foreground.0.is_null()
+                && same_top_level_window(foreground, target)
+            {
+                return Ok(());
+            }
+            let reason = "keyboard target window lost foreground validity".to_string();
+            note_target_invalid(&reason);
+            return Err(format!("input.nack: {reason}"));
+        }
+        Ok(())
     }
 
     fn execute_irreversible(op: &ActionOp) -> Result<(), String> {
