@@ -502,6 +502,15 @@ export interface NativeSharedFrameHandle {
   readonly encoding: 'bgra8';
 }
 
+export interface NativeFrameProbe {
+  readonly frameId: string;
+  readonly size: number;
+  /** 16-char lowercase hex of the FNV-1a 64-bit hash over the live pixels. */
+  readonly hashHex: string;
+  readonly firstByte: number;
+  readonly lastByte: number;
+}
+
 export interface NativeL0GlowResult {
   readonly applied: number;
   readonly activeCount: number;
@@ -922,6 +931,14 @@ export class NativeLayer1Client {
    */
   frameDuplicate(frameId: string, pid: number): Promise<NativeSharedFrameHandle> {
     return this.request('frame/duplicate', { frameId, pid });
+  }
+
+  /**
+   * Hashes the live pixels of a frame inside the daemon (FNV-1a 64) without
+   * copying them over IPC — used to prove a peer mapper observes the same bytes.
+   */
+  frameProbe(frameId: string): Promise<NativeFrameProbe> {
+    return this.request('frame/probe', { frameId });
   }
 
   frameClose(frameId: string): Promise<{ readonly closed: boolean }> {

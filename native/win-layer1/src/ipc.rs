@@ -40,6 +40,7 @@
 //! | `anchor/poll` | `{}` | `{ events: [{ kind, hwnd }] }` — drains WinEvent callbacks |
 //! | `frame/create` | `{ width, height, stride? }` | `{ frameId, handle, offset, size, width, height, stride, encoding }` — shared memory only, no Base64 |
 //! | `frame/duplicate` | `{ frameId, pid }` | same handle shape, `handle` duplicated into process `pid` via `DuplicateHandle` |
+//! | `frame/probe` | `{ frameId }` | `{ frameId, size, hashHex, firstByte, lastByte }` — hashes live pixels without copying them over IPC |
 //! | `frame/close` | `{ frameId }` | `{ closed: boolean }` |
 //! | `frame/count` | `{}` | `{ count }` |
 //! | `paint/l0-glow` | `{ rect, tsMs? }` | `{ applied, activeCount, elapsedMs, budgetMs, withinBudget }` — L0 reflection paint |
@@ -847,6 +848,19 @@ impl Daemon {
                     .map_err(|e| IpcError::new("FRAME_UNAVAILABLE", e))?;
                 Ok(serde_json::to_value(meta).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
             }
+            "frame/probe" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(rename = "frameId")]
+                    frame_id: String,
+                }
+                let p: P = Self::parse(params)?;
+                let probe = self
+                    .frames
+                    .probe(&p.frame_id)
+                    .map_err(|e| IpcError::new("FRAME_UNAVAILABLE", e))?;
+                Ok(serde_json::to_value(probe).map_err(|e| IpcError::new("INTERNAL_ERROR", e.to_string()))?)
+            }
             "frame/count" => Ok(json!({ "count": self.frames.len() })),
             "paint/l0-glow" => {
                 #[derive(Deserialize)]
@@ -1112,6 +1126,16 @@ mod tests {
         let (l, _) = d.handle_line(r#"{"id":3,"method":"frame/count","params":{}}"#);
         let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
         assert_eq!(v["result"]["count"], 1, "{v}");
+
+        let (l, _) = d.handle_line(r#"{"id":33,"method":"frame/probe","params":{"frameId":"frame-1"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["size"], 64, "{v}");
+        assert_eq!(v["result"]["firstByte"], 0, "{v}");
+        assert_eq!(v["result"]["hashHex"].as_str().expect("hashHex").len(), 16, "{v}");
+        let (l, _) = d.handle_line(r#"{"id":34,"method":"frame/probe","params":{"frameId":"missing"}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "FRAME_UNAVAILABLE", "{v}");
 
         let dup_req = format!(
             r#"{{"id":30,"method":"frame/duplicate","params":{{"frameId":"frame-1","pid":{}}}}}"#,

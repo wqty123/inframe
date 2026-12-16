@@ -2,6 +2,7 @@
 
 本目录承载 P2–P3 阶段的 Windows 原生组件，统一通过 `native/protocol/ipc-v1.schema.json` 与 TypeScript Core 经 Named Pipe（`\\.\pipe\inframe-v1-<pid>`）通信：
 
+- **`native/frame-node/`**（P4-3）：无第三方依赖的 Node-API addon（`inframe_frame_node.dll`，复制为 `.node` 加载），从宿主 `node.exe` 动态解析 `napi_*` 符号，提供 `mapRead(handle,size)` / `mapWrite(handle,size,offset,value)` / `closeHandle(handle)`，在 Node 进程内通过真实 `MapViewOfFile` 映射由 `frame/duplicate` 复制到 Node 的共享内存帧；`INFRAME_NATIVE_E2E=1` 时 `runtime/test/frame-node-mapper.test.ts` 用真实 daemon + Node 进程验证双向可见字节。
 - **`native/win-layer1/`**（P2）：
   - `Windows.Graphics.Capture`（WGC）显存零拷贝捕获（`ID3D11Texture2D`）
   - Compute Shader 64×64 脏矩形哈希与局部 NCC 60fps 锚定对齐

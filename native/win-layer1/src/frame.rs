@@ -24,6 +24,29 @@ pub struct SharedFrameHandle {
     pub encoding: &'static str,
 }
 
+/// Diagnostic snapshot of a live frame's shared pixels (FNV-1a 64 over the
+/// whole mapping) so cross-process mappers can prove both sides observe the
+/// same bytes without transferring any Base64 payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameProbe {
+    pub frame_id: String,
+    pub size: usize,
+    /// 16-char lowercase hex of the FNV-1a 64-bit hash of the mapped bytes.
+    pub hash_hex: String,
+    pub first_byte: u8,
+    pub last_byte: u8,
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[cfg(windows)]
 pub struct SharedFrame {
     meta: SharedFrameHandle,
@@ -256,6 +279,22 @@ impl FrameRegistry {
         Ok(meta)
     }
 
+    /// Hashes the live pixels of a frame in-place (no copy crosses IPC).
+    pub fn probe(&self, frame_id: &str) -> Result<FrameProbe, String> {
+        let frame = self
+            .frames
+            .get(frame_id)
+            .ok_or_else(|| format!("unknown frame: {frame_id}"))?;
+        let bytes = frame.as_slice();
+        Ok(FrameProbe {
+            frame_id: frame_id.to_string(),
+            size: bytes.len(),
+            hash_hex: format!("{:016x}", fnv1a64(bytes)),
+            first_byte: bytes.first().copied().unwrap_or(0),
+            last_byte: bytes.last().copied().unwrap_or(0),
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -288,6 +327,29 @@ mod tests {
         let mut frame = SharedFrame::create(2, 1, 8, "frame-write".into()).expect("create mapping");
         frame.as_mut_slice()[0..4].copy_from_slice(&[10, 20, 30, 40]);
         assert_eq!(&frame.as_slice()[0..4], &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn probe_hashes_live_shared_bytes_and_fails_closed_on_unknown_frames() {
+        assert!(fnv1a64(b"").to_string().len() > 0);
+        let mut registry = FrameRegistry::default();
+        assert!(registry.probe("missing").is_err());
+        if cfg!(windows) {
+            let meta = registry.create(2, 1, Some(8)).expect("create");
+            let empty_hash = format!("{:016x}", fnv1a64(&[0u8; 8]));
+            let probe = registry.probe(&meta.frame_id).expect("probe");
+            assert_eq!(probe.size, 8);
+            assert_eq!(probe.hash_hex, empty_hash);
+            assert_eq!((probe.first_byte, probe.last_byte), (0, 0));
+            {
+                let frame = registry.get_mut(&meta.frame_id).expect("frame");
+                frame.as_mut_slice()[0] = 0xa5;
+                frame.as_mut_slice()[7] = 0x5a;
+            }
+            let probe = registry.probe(&meta.frame_id).expect("probe");
+            assert_eq!((probe.first_byte, probe.last_byte), (0xa5, 0x5a));
+            assert_ne!(probe.hash_hex, empty_hash);
+        }
     }
 
     #[test]

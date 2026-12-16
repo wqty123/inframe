@@ -624,6 +624,14 @@ describe('NativeLayer1Client process lifecycle', () => {
         });
         return;
       }
+      if (req.method === 'frame/probe') {
+        child.respond({
+          id: req.id,
+          ok: true,
+          result: { frameId: 'frame-1', size: 1024, hashHex: '0123456789abcdef', firstByte: 0xa5, lastByte: 0x5a },
+        });
+        return;
+      }
       child.respond({ id: req.id, ok: true, result: { ok: true, nacks: [] } });
     });
     const frame = await h.client.frameCreate(16, 16, 64);
@@ -633,6 +641,10 @@ describe('NativeLayer1Client process lifecycle', () => {
     const dup = await h.client.frameDuplicate('frame-1', 5678);
     assert.equal(dup.handle, 123);
     assert.equal(dup.frameId, 'frame-1');
+    const probe = await h.client.frameProbe('frame-1');
+    assert.equal(probe.hashHex, '0123456789abcdef');
+    assert.equal(probe.firstByte, 0xa5);
+    assert.equal(probe.lastByte, 0x5a);
     await h.client.frameClose('frame-1');
     await h.client.frameCount();
     await h.client.paintL0Glow({ x: 1, y: 2, width: 3, height: 4 }, 99);
@@ -643,6 +655,7 @@ describe('NativeLayer1Client process lifecycle', () => {
     assert.deepEqual(seen.map((r) => r.method), [
       'frame/create',
       'frame/duplicate',
+      'frame/probe',
       'frame/close',
       'frame/count',
       'paint/l0-glow',
@@ -651,8 +664,9 @@ describe('NativeLayer1Client process lifecycle', () => {
       'input/poll',
     ]);
     assert.deepEqual(seen[1]!.params, { frameId: 'frame-1', pid: 5678 });
-    assert.deepEqual(seen[4]!.params, { rect: { x: 1, y: 2, width: 3, height: 4 }, tsMs: 99 });
-    assert.deepEqual(seen[6]!.params, {
+    assert.deepEqual(seen[2]!.params, { frameId: 'frame-1' });
+    assert.deepEqual(seen[5]!.params, { rect: { x: 1, y: 2, width: 3, height: 4 }, tsMs: 99 });
+    assert.deepEqual(seen[7]!.params, {
       streamId: 's1',
       phase: 'delta',
       op: { op: 'upsert', id: 'g', rect: { x: 0, y: 0, width: 8, height: 8 }, kind: 'outline', content: 'glow' },
