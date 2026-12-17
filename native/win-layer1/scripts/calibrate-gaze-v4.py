@@ -55,7 +55,7 @@ def screen_size(sock_file, counter):
     # Physical capture pixels, not GetSystemMetrics logical coordinates: the overlay
     # paints in the daemon's physical-pixel space, so targets must be computed in the
     # same space (DPI scaling otherwise shifts every calibration target off-center).
-    res = rpc(sock_file, counter, 'layer1.observe', {'includeScene': False, 'waitEventsMs': 0})
+    res = rpc(sock_file, counter, 'layer1.observe', {'includeOcr': False, 'includeUia': False, 'waitEventsMs': 0})
     cap = ((res.get('result') or {}).get('capture')) or {}
     width = int(cap.get('width') or 0)
     height = int(cap.get('height') or 0)
