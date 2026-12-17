@@ -5,23 +5,52 @@ import {
   startInframeMcpStdioServer,
   type InframeMcpServerOptions,
 } from './bridge.js';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { GazeSidecar } from './gaze-sidecar.js';
 
+function isBareCommand(executable: string): boolean {
+  return !/[\\/]/.test(executable);
+}
+
+/** A bare command is resolved through PATH by spawn; existsSync() only applies to
+ * explicit file paths. Probe commands once so a missing PATH python fails closed here
+ * instead of silently disabling the sidecar (issue #68). */
+export function eyetraxPythonAvailable(pythonExe: string): boolean {
+  if (!isBareCommand(pythonExe)) return existsSync(pythonExe);
+  try {
+    const probe = spawnSync(pythonExe, ['--version'], {
+      stdio: 'ignore',
+      timeout: 1_000,
+      windowsHide: true,
+    });
+    return !probe.error && probe.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Locate a python interpreter with EyeTrax installed without hardcoding any machine
  * path (issue #67 P1): explicit env var wins, then a repo-adjacent venv, then PATH. */
-function probeEyetraxPython(): string {
-  const candidates = [
-    join(process.cwd(), '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
-    join(process.cwd(), '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
-    'python.exe',
-    'python',
-  ];
-  for (const candidate of candidates) {
-    if (candidate.includes('python.exe') && existsSync(candidate)) return candidate;
+export function probeEyetraxPython(cwd = process.cwd()): string {
+  const venvCandidates = process.platform === 'win32'
+    ? [
+      join(cwd, '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+      join(cwd, '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+    ]
+    : [
+      join(cwd, '..', 'eyetrax-venv', 'bin', 'python'),
+      join(cwd, '..', '..', 'eyetrax-venv', 'bin', 'python'),
+    ];
+  for (const candidate of venvCandidates) {
+    if (existsSync(candidate)) return candidate;
   }
-  return 'python';
+  const commands = process.platform === 'win32' ? ['python.exe', 'python', 'py'] : ['python3', 'python'];
+  for (const command of commands) {
+    if (eyetraxPythonAvailable(command)) return command;
+  }
+  return process.platform === 'win32' ? 'python.exe' : 'python3';
 }
 import {
   Layer1RuntimeActionDriver,
@@ -95,7 +124,7 @@ export async function startLayer1McpRuntime(
         ?? probeEyetraxPython();
       const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
         ?? join(process.cwd(), '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
-      if (existsSync(pythonExe) && existsSync(scriptPath)) {
+      if (eyetraxPythonAvailable(pythonExe) && existsSync(scriptPath)) {
         gazeSidecar = new GazeSidecar({
           pythonExe,
           scriptPath,

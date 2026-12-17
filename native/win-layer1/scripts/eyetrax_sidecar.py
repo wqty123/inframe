@@ -28,6 +28,28 @@ def emit(obj):
     sys.stdout.flush()
 
 
+def enable_per_monitor_v2_dpi_awareness() -> None:
+    """Use physical screen pixels before querying EyeTrax/screen geometry.
+    Without this, Windows DPI virtualization can mismatch daemon overlay coordinates
+    on high-DPI displays (issue #68)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 def _parent_death_watchdog() -> None:
     """The node runtime spawns this sidecar with piped stdin. When the parent dies —
     including force-kills where its cleanup handlers never run — the pipe breaks and
@@ -48,6 +70,7 @@ def _parent_death_watchdog() -> None:
 
 
 def main() -> int:
+    enable_per_monitor_v2_dpi_awareness()
     _parent_death_watchdog()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=str(Path.home() / ".inframe" / "eyetrax-model.pkl"))

@@ -12,7 +12,9 @@ Requires: daemon running, user looking at the pulsing glints as they appear.
 """
 import argparse
 import json
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,23 +23,71 @@ import numpy as np
 PIPE_NAME = r'\\.\pipe\inframe-layer1-v2'
 
 
+def enable_per_monitor_v2_dpi_awareness() -> None:
+    """Use physical screen pixels for calibration targets and EyeTrax coordinates.
+    Must run before any screen-size query; otherwise Windows DPI virtualizes the
+    coordinate space on 125%/150%/200% displays (issue #68)."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 class OverlayTargets:
     """Paints calibration targets through the layer1 daemon's borderless overlay."""
 
-    def __init__(self, pipe_path: str):
+    def __init__(self, pipe_path: str, rpc_timeout_s: float = 2.0):
         self.pipe = open(pipe_path, 'r+b', buffering=0)
         self.next_id = 1
+        self.rpc_timeout_s = max(0.1, rpc_timeout_s)
+        self.responses = queue.Queue()
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+
+    def _read_loop(self) -> None:
+        while True:
+            try:
+                line = self.pipe.readline()
+            except Exception as exc:
+                self.responses.put((None, exc))
+                return
+            if not line:
+                self.responses.put((None, RuntimeError('daemon pipe closed')))
+                return
+            try:
+                self.responses.put((json.loads(line), None))
+            except Exception:
+                # Malformed daemon noise is irrelevant to calibration RPC matching.
+                continue
 
     def rpc(self, method: str, params: dict) -> dict:
         rid = self.next_id
         self.next_id += 1
         self.pipe.write((json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}) + '\n').encode())
         self.pipe.flush()
+        deadline = time.monotonic() + self.rpc_timeout_s
         while True:
-            line = self.pipe.readline()
-            if not line:
-                raise RuntimeError('daemon pipe closed')
-            resp = json.loads(line)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'daemon pipe RPC {method} timed out after {self.rpc_timeout_s:.1f}s')
+            try:
+                resp, error = self.responses.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(f'daemon pipe RPC {method} timed out after {self.rpc_timeout_s:.1f}s') from exc
+            if error is not None:
+                raise RuntimeError(f'daemon pipe read failed: {error}')
             if resp.get('id') == rid:
                 if resp.get('error'):
                     raise RuntimeError(resp['error'])
@@ -95,7 +145,9 @@ def main() -> int:
     parser.add_argument('--daemon-pipe', default=PIPE_NAME)
     parser.add_argument('--settle-ms', type=int, default=900, help='gaze settle time per point before sampling')
     parser.add_argument('--sample-ms', type=int, default=1100, help='sampling duration per point')
+    parser.add_argument('--rpc-timeout-ms', type=int, default=2000, help='bounded wait for each daemon pipe response')
     args = parser.parse_args()
+    enable_per_monitor_v2_dpi_awareness()
 
     from eyetrax import GazeEstimator
     from eyetrax.calibration import compute_grid_points
@@ -118,7 +170,7 @@ def main() -> int:
         print('camera-error', file=sys.stderr)
         return 2
 
-    targets = OverlayTargets(args.daemon_pipe)
+    targets = OverlayTargets(args.daemon_pipe, args.rpc_timeout_ms / 1000.0)
     print(json.dumps({'type': 'status', 'state': 'calibrating', 'points': len(points)}), flush=True)
     all_X, all_y = [], []
     try:
