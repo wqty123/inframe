@@ -504,10 +504,10 @@ mod platform {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CombineRgn, CreatePen, CreateRectRgn, CreateSolidBrush,
-        DeleteObject, EndPaint, FillRect, FrameRect, GetStockObject, InvalidateRect, LineTo,
+        DeleteObject, EndPaint, FrameRect, LineTo,
         MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits,
-        TextOutW, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS,
-        HBRUSH, HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+        TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -517,7 +517,7 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
         GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
+        GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
@@ -534,6 +534,143 @@ mod platform {
 
     struct OverlayWindowState {
         patches: Mutex<Vec<OverlayPatch>>,
+        // Persistent full-virtual-screen backbuffer for atomic UpdateLayeredWindow presents.
+        // Color-keyed layered windows repaint-composite continuously, so rasterizing directly
+        // in WM_PAINT visibly flickers (black key flash between frames); composing offscreen
+        // and presenting atomically eliminates it.
+        backbuffer: Mutex<Option<OverlayBackbuffer>>,
+    }
+
+    struct OverlayBackbuffer {
+        memdc: windows::Win32::Graphics::Gdi::HDC,
+        bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+        width: i32,
+        height: i32,
+    }
+
+    unsafe impl Send for OverlayBackbuffer {}
+
+    impl Drop for OverlayBackbuffer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(self.bitmap.into());
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.memdc);
+            }
+        }
+    }
+
+    fn ensure_backbuffer(
+        state: &OverlayWindowState,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        use windows::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, SelectObject,
+        };
+        let mut slot = match state.backbuffer.lock() {
+            Ok(slot) => slot,
+            Err(_) => return false,
+        };
+        if let Some(existing) = slot.as_ref() {
+            if existing.width == width && existing.height == height {
+                return true;
+            }
+            *slot = None;
+        }
+        unsafe {
+            let memdc = CreateCompatibleDC(None);
+            if memdc.is_invalid() {
+                return false;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // Negative height keeps the buffer top-down like the screen.
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(memdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(_) => {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteDC(memdc);
+                    return false;
+                }
+            };
+            if bitmap.is_invalid() || bits.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(memdc);
+                return false;
+            }
+            SelectObject(memdc, bitmap.into());
+            *slot = Some(OverlayBackbuffer {
+                memdc,
+                bitmap,
+                width,
+                height,
+            });
+        }
+        true
+    }
+
+    /// Compose all patches into the offscreen backbuffer and present atomically. Black is the
+    /// color key, exactly as in the legacy WM_PAINT path, so patch rasterization is unchanged.
+    fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
+        use windows::Win32::Foundation::{COLORREF, POINT};
+        use windows::Win32::Graphics::Gdi::{
+            FillRect, GetStockObject, BLACK_BRUSH, HBRUSH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, UpdateLayeredWindow, ULW_COLORKEY,
+        };
+        use windows::Win32::Foundation::SIZE;
+        unsafe {
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width <= 0 || height <= 0 || !ensure_backbuffer(state, width, height) {
+                return;
+            }
+            let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let slot = match state.backbuffer.lock() {
+                Ok(slot) => slot,
+                Err(_) => return,
+            };
+            let Some(backbuffer) = slot.as_ref() else {
+                return;
+            };
+            let transparent = GetStockObject(BLACK_BRUSH);
+            let full = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            FillRect(backbuffer.memdc, &full, HBRUSH(transparent.0));
+            for patch in patches.iter() {
+                draw_patch(backbuffer.memdc, patch, origin_x, origin_y);
+            }
+            let dst_point = POINT { x: origin_x, y: origin_y };
+            let size = SIZE { cx: width, cy: height };
+            let src_point = POINT { x: 0, y: 0 };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst_point),
+                Some(&size),
+                Some(backbuffer.memdc),
+                Some(&src_point),
+                COLORREF(0),
+                None,
+                ULW_COLORKEY,
+            );
+        }
     }
 
     pub enum OverlayCommand {
@@ -660,6 +797,7 @@ mod platform {
         }
 
         let state = Box::new(OverlayWindowState {
+            backbuffer: Mutex::new(None),
             patches: Mutex::new(Vec::new()),
         });
         let state_ptr = Box::into_raw(state);
@@ -878,22 +1016,11 @@ mod platform {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_PAINT => {
+                // Frames are presented atomically through UpdateLayeredWindow; painting here
+                // would composite non-atomically and flicker, so this handler only validates
+                // the window region if the system ever sends a legacy paint request.
                 let mut paint = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut paint);
-                if let Some(state) =
-                    (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayWindowState).as_ref()
-                {
-                    let transparent = GetStockObject(BLACK_BRUSH);
-                    FillRect(hdc, &paint.rcPaint, HBRUSH(transparent.0));
-                    if let Ok(mut patches) = state.patches.lock() {
-                        prune_expired(&mut patches, now_ms());
-                        let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                        let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                        for patch in patches.iter() {
-                            draw_patch(hdc, patch, origin_x, origin_y);
-                        }
-                    }
-                }
+                let _ = BeginPaint(hwnd, &mut paint);
                 let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
             }
@@ -1255,12 +1382,12 @@ mod platform {
                 let _ = DeleteObject(region.into());
             }
         }
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, true);
-            // Force the pending WM_PAINT synchronously before acknowledging a streaming delta.
-            // Otherwise the IPC ack could complete while the ink is only queued for a later
-            // message-loop turn, violating the first-delta-visible-within-one-frame contract.
-            let _ = UpdateWindow(hwnd);
+        // Present synchronously before acknowledging the paint: the layered bitmap swap is
+        // atomic, so there is no black-key flash between frames, and the first streaming
+        // delta is still visible within one frame because the IPC ack only completes after
+        // UpdateLayeredWindow has already handed the composed frame to the compositor.
+        if let Some(state) = unsafe { state_ptr.as_ref() } {
+            present_frame(hwnd, state, &patches);
         }
     }
 
