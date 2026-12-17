@@ -62,7 +62,17 @@ for($i=0;$i -lt $all.Count;$i++){
 if(-not $best){throw 'no scrollable UIA provider'}
 $best.SetScrollPercent(-1,%s)
 """ % (hwnd, percent)
-    subprocess.check_output(['powershell','-NoProfile','-Command',ps], stderr=subprocess.STDOUT)
+    # Cross-process UIA pattern calls intermittently throw COM errors while the target
+    # application is busy in layout; they are transient, so retry before giving up.
+    last_error = None
+    for attempt in range(4):
+        try:
+            subprocess.check_output(['powershell','-NoProfile','-Command',ps], stderr=subprocess.STDOUT)
+            return
+        except subprocess.CalledProcessError as error:
+            last_error = error
+            time.sleep(0.6)
+    raise RuntimeError(f'SetScrollPercent failed after retries: {last_error.output.decode(errors="replace") if last_error and last_error.output else last_error}')
 
 pipe = Pipe()
 result = None
