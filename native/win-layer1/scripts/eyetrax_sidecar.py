@@ -139,11 +139,17 @@ def main() -> int:
             continue
 
         point = estimator.predict(np.array([features]))[0]
-        x, y = smoother.step(int(point[0]), int(point[1]))
-        x = int(min(max(x, 0), screen_w - 1))
-        y = int(min(max(y, 0), screen_h - 1))
+        raw_x, raw_y = smoother.step(int(point[0]), int(point[1]))
+        x = int(min(max(raw_x, 0), screen_w - 1))
+        y = int(min(max(raw_y, 0), screen_h - 1))
         xn = x / max(1, screen_w)
         yn = y / max(1, screen_h)
+        # Honest confidence: extraction succeeded and no blink, so the sample is usable,
+        # but EyeTrax exposes no per-frame regression certainty — 0.9 passes the runtime
+        # quality gate without pretending certainty. Out-of-screen raw predictions are
+        # flagged and heavily discounted: they mean the calibration no longer fits.
+        off_screen = raw_x != x or raw_y != y
+        confidence = 0.2 if off_screen else 0.9
         emit({
             "type": "gaze",
             "tsMs": ts_ms,
@@ -151,8 +157,11 @@ def main() -> int:
             "y": y,
             "xNorm": xn,
             "yNorm": yn,
-            "confidence": 1.0,
+            "confidence": confidence,
             "blink": False,
+            "offScreen": bool(off_screen),
+            "rawX": int(raw_x),
+            "rawY": int(raw_y),
         })
         trail.append((ts_ms, float(x), float(y)))
 
