@@ -1854,6 +1854,7 @@ dependencies = [
  "windows 0.101.0",
  "windows-capture",
  "windows-future 0.101.0",
+ "windows-numerics 0.101.0",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ pub mod input_preemption;
 pub mod host;
 pub mod ipc;
 pub mod overlay;
+pub mod overlay_d2d;
 pub mod protocol;
 pub mod scroll;
 pub mod selection;

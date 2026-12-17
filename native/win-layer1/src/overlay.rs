@@ -981,6 +981,81 @@ mod platform {
     }
 
     /// Compose all patches into the offscreen backbuffer as premultiplied alpha and
+    /// Direct2D rendering of one patch through the hardware backend (issue #67 P0-2).
+    /// Mirrors composite_patch semantics exactly: same leader geometry, same rects,
+    /// same colors — only the rasterizer changes.
+    fn composite_patch_d2d(
+        painter: &crate::overlay_d2d::D2dPainter,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        use crate::overlay_d2d::rectf_pub;
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = rectf_pub(
+            patch_rect.x - origin_x,
+            patch_rect.y - origin_y,
+            patch_rect.x - origin_x + patch_rect.width,
+            patch_rect.y - origin_y + patch_rect.height,
+        );
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = (patch_rect.x + patch_rect.width / 2 - origin_x) as f32;
+                let start_y = (patch_rect.y + patch_rect.height / 2 - origin_y) as f32;
+                painter.line(start_x, start_y, (target_x - origin_x) as f32, (target_y - origin_y) as f32, accent, opacity, 1.0);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                painter.frame(rect, accent, opacity, 1.0);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8.0
+                    && rect.bottom - rect.top > 8.0
+                {
+                    let inner = rectf_pub(
+                        (rect.left + 3.0) as i32,
+                        (rect.top + 3.0) as i32,
+                        (rect.right - 3.0) as i32,
+                        (rect.bottom - 3.0) as i32,
+                    );
+                    painter.frame(inner, accent, opacity, 1.0);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                let mut drawn = false;
+                if let Some(payload) = &patch.image_pixels {
+                    drawn = painter.image(payload, rect, opacity);
+                }
+                if !drawn {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static D2D_PAINTER: std::cell::RefCell<Option<crate::overlay_d2d::D2dPainter>> =
+            const { std::cell::RefCell::new(None) };
+        static D2D_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// present atomically. The compositor is pure software over the DIB memory, so
     /// per-pixel alpha is exact and black text/portal pixels render normally.
     fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
@@ -1008,15 +1083,44 @@ mod platform {
             if backbuffer.bits.is_null() {
                 return;
             }
-            let len = (width * height * 4) as usize;
-            std::ptr::write_bytes(backbuffer.bits, 0, len);
-            let mut surface = FrameSurface {
-                bits: backbuffer.bits.cast(),
-                width,
-                height,
-            };
-            for patch in patches.iter() {
-                composite_patch(&mut surface, patch, origin_x, origin_y);
+            // Hardware path first (issue #67 P0-2): Direct2D draws every primitive
+            // antialiased into the same premultiplied DIB. The painter is confined to
+            // the overlay thread and lazily created once; device loss or init failure
+            // drops to the software rasterizer so the overlay can never go dark.
+            let painted_d2d = D2D_PAINTER.with(|slot| {
+                let ready = D2D_INIT_ATTEMPTED.with(|attempted| {
+                    if attempted.get() {
+                        return slot.borrow().is_some();
+                    }
+                    attempted.set(true);
+                    let created = crate::overlay_d2d::D2dPainter::create();
+                    *slot.borrow_mut() = created;
+                    slot.borrow().is_some()
+                });
+                if !ready {
+                    return false;
+                }
+                let borrow = slot.borrow();
+                let Some(painter) = borrow.as_ref() else {
+                    return false;
+                };
+                painter.paint(backbuffer.memdc, width, height, |painter| {
+                    for patch in patches.iter() {
+                        composite_patch_d2d(painter, patch, origin_x, origin_y);
+                    }
+                })
+            });
+            if !painted_d2d {
+                let len = (width * height * 4) as usize;
+                std::ptr::write_bytes(backbuffer.bits, 0, len);
+                let mut surface = FrameSurface {
+                    bits: backbuffer.bits.cast(),
+                    width,
+                    height,
+                };
+                for patch in patches.iter() {
+                    composite_patch(&mut surface, patch, origin_x, origin_y);
+                }
             }
             let dst_point = POINT { x: origin_x, y: origin_y };
             let size = SIZE { cx: width, cy: height };
@@ -1162,6 +1266,12 @@ mod platform {
         ready_tx: mpsc::Sender<Result<(), String>>,
         thread_id: Arc<AtomicU32>,
     ) -> Result<(), String> {
+        // Direct2D/DirectWrite are COM-based; initialize an STA for the lifetime of the
+        // overlay thread so the hardware painter can initialize (issue #67 P0-2).
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = SetProcessDPIAware();
