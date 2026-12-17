@@ -91,6 +91,7 @@ impl D2dPainter {
                 .ok()?;
             let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            tracing::info!("Direct2D/DirectWrite overlay backend initialized");
             Some(Self {
                 dc_target,
                 brush,
