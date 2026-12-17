@@ -513,7 +513,7 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-        GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
+        GetClientRect, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
@@ -1264,6 +1264,19 @@ mod platform {
                 }
             }
             if region_dirty {
+                // Collapse bursts: every queued WM_INFRAME_REGION only marks dirty state,
+                // and the recompute below rebuilds the region from live window geometry,
+                // so draining the backlog here turns an N-event burst into one recompute
+                // instead of N (issue #65 P0 storm fix without dropping the final event).
+                loop {
+                    let mut extra = MSG::default();
+                    let has_more = unsafe {
+                        PeekMessageW(&mut extra, None, WM_INFRAME_REGION, WM_INFRAME_REGION, PM_REMOVE)
+                    };
+                    if !has_more.as_bool() {
+                        break;
+                    }
+                }
                 refresh_overlay_region(hwnd, state_ptr);
                 region_dirty = false;
             }
@@ -1286,11 +1299,6 @@ mod platform {
         Ok(())
     }
 
-    /// Coalescing timestamp for winevent-driven region refreshes: the hook fires on every
-    /// caret blink and cursor move system-wide without filtering, so refresh posts are
-    /// rate-limited to ~60Hz (issue #65 P0).
-    static LAST_REGION_POST_MS: AtomicU64 = AtomicU64::new(0);
-
     unsafe extern "system" fn overlay_win_event_proc(
         _hook: HWINEVENTHOOK,
         _event: u32,
@@ -1308,17 +1316,10 @@ mod platform {
         }
         let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
-            let now = now_ms();
-            let last = LAST_REGION_POST_MS.load(Ordering::Relaxed);
-            if now.saturating_sub(last) < 16 {
-                return;
-            }
-            if LAST_REGION_POST_MS
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                return;
-            }
+            // No dropping throttle here (issue #65 P0 follow-up): the final event of a
+            // geometry burst must never be lost or anchored patches freeze at stale
+            // positions. Burst cost is instead collapsed in the message handler, which
+            // drains queued WM_INFRAME_REGION messages into one recompute.
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
             }
