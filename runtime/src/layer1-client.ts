@@ -72,6 +72,13 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     this.connectTransport = options.connectTransport;
   }
 
+  /** Register an externally spawned helper process with the daemon's connection-scoped
+   * Job Object: when this IPC connection drops (runtime crash/restart/exit), the kernel
+   * terminates the tracked process in the same instant — no zombie helpers (issue #68). */
+  async trackProcess(pid: number): Promise<void> {
+    await this.call('layer1.trackProcess', { pid });
+  }
+
   async observe(req: NativeObserveRequest = {}): Promise<NativeObserveResult> {
     return (await this.call('layer1.observe', req)) as NativeObserveResult;
   }
