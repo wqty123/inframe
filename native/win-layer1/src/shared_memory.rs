@@ -141,6 +141,9 @@ mod platform {
 #[cfg(windows)]
 use platform::OwnedSharedMemory;
 
+#[cfg(windows)]
+const MAX_LIVE_SHARED_MEMORY_FRAMES: usize = 64;
+
 struct BrokerEntry {
     #[cfg(windows)]
     created: Instant,
@@ -224,6 +227,19 @@ impl SharedMemoryBroker {
                 .lock()
                 .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
             entries.retain(|_, entry| entry.created.elapsed() < self.ttl);
+            // TTL alone does not bound a burst of portal/capture frames: dozens of
+            // multi-megabyte mappings can be published inside one 30s window. Evict the
+            // oldest live entries so page-file and handle usage remain capped (PR #64).
+            while entries.len() >= MAX_LIVE_SHARED_MEMORY_FRAMES {
+                let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.created)
+                    .map(|(name, _)| name.clone())
+                else {
+                    break;
+                };
+                entries.remove(&oldest);
+            }
             entries.insert(
                 name,
                 BrokerEntry {
