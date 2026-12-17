@@ -735,6 +735,11 @@ export function inferStableHostKey(
 }
 
 export interface Layer1RuntimeConnectorOptions {
+  /**
+   * Automatic reflex ink (L0 glints + cognitive blockage hints). Validation harnesses set
+   * this false for deterministic pixel measurements; production leaves it enabled.
+   */
+  readonly reflexInk?: boolean;
   readonly pollMs?: number;
   /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
   readonly scenePollMs?: number;
@@ -1292,7 +1297,7 @@ export class Layer1RuntimeConnector {
             y: focus.resolvedCandidate.box.y + focus.resolvedCandidate.box.height / 2,
           }
           : focus.gaze ?? focus.pointer;
-        if (point) this.paintL0Glint('l0:voice-trigger', point, 420, event.endMs);
+        if (point && this.options.reflexInk !== false) this.paintL0Glint('l0:voice-trigger', point, 420, event.endMs);
       }
     }
     if (includeScene) {
@@ -1454,6 +1459,7 @@ export class Layer1RuntimeConnector {
 
   /** L0 deterministic local cognitive hint: cheap native glint, expires within one second. */
   private maybePaintCognitiveHint(): void {
+    if (this.options.reflexInk === false) return;
     const now = Date.now();
     if (now < this.cognitiveHintUntilTs) {
       if (this.cognitiveHintRect && !this.cognitiveHintExpanded) {

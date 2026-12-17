@@ -109,6 +109,29 @@ def region_bbox(hwnd, delay=0.16):
     time.sleep(delay)
     return region_rects(hwnd).get('bbox')
 
+def region_all(hwnd, delay=0.16):
+    time.sleep(delay)
+    return region_rects(hwnd).get('rects', [])
+
+def region_has_rect(hwnd, expected, tolerance=7, delay=0.16):
+    """True when any single overlay region rect matches the expected patch rect.
+
+    The overlay legitimately carries other ink during live validation (L0 focus glints or
+    cognitive hints driven by the operator's real gaze), so the whole-region union bbox is
+    not a meaningful oracle. Anchoring/clipping correctness is per-patch: a matching rect
+    must exist, which union-based comparison cannot express anyway.
+    """
+    return any(approx_rect(expected, rect, tolerance) for rect in region_all(hwnd, delay))
+
+def region_intersects(hwnd, area, delay=0.16):
+    """True when any region rect overlaps the given screen area (used for hide checks)."""
+    for rect in region_all(hwnd, delay):
+        overlap_w = min(rect['x'] + rect['width'], area['x'] + area['width']) - max(rect['x'], area['x'])
+        overlap_h = min(rect['y'] + rect['height'], area['y'] + area['height']) - max(rect['y'], area['y'])
+        if overlap_w > 2 and overlap_h > 2:
+            return True
+    return False
+
 def set_foreground(hwnd):
     """Best-effort foreground activation from a non-interactive automation process."""
     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -174,14 +197,16 @@ try:
         'width': round(client['width'] * 0.5),
         'height': round(client['height'] * 0.2),
     }
-    initial = region_bbox(overlay)
-    result['initial'] = {'expected': expected, 'actual': initial, 'pass': approx_rect(expected, initial)}
+    initial_rects = region_all(overlay)
+    initial = next((rect for rect in initial_rects if approx_rect(expected, rect)), region_rects(overlay).get('bbox'))
+    result['initial'] = {'expected': expected, 'actual': initial, 'pass': region_has_rect(overlay, expected, delay=0)}
 
     win32gui.MoveWindow(host, 360, 240, 560, 420, True)
     root.update()
-    moved = region_bbox(overlay, 0.25)
     moved_expected = dict(expected, x=expected['x'] + 120, y=expected['y'] + 80)
-    result['move'] = {'expected': moved_expected, 'actual': moved, 'pass': approx_rect(moved_expected, moved, tolerance=7)}
+    moved_pass = region_has_rect(overlay, moved_expected, tolerance=7, delay=0.25)
+    moved = next((rect for rect in region_all(overlay, 0) if approx_rect(moved_expected, rect, 7)), region_rects(overlay).get('bbox'))
+    result['move'] = {'expected': moved_expected, 'actual': moved, 'pass': moved_pass}
 
     popup = tk.Toplevel(root)
     popup_title = title + '-occluder'
@@ -204,7 +229,6 @@ try:
         'extendedFrameBounds': dwm_extended_rect_tuple(popup_hwnd),
         'intended': (moved_expected['x'] - 10, moved_expected['y'] - 10, moved_expected['x'] - 10 + cover_width + 10, moved_expected['y'] - 10 + moved_expected['height'] + 20),
     }
-    occluded = region_bbox(overlay, 0.25)
     clip_left = moved_expected['x'] - 10 + cover_width + 10
     occluded_expected = {
         'x': clip_left,
@@ -212,20 +236,25 @@ try:
         'width': moved_expected['x'] + moved_expected['width'] - clip_left,
         'height': moved_expected['height'],
     }
-    result['partialOcclusion'] = {'expected': occluded_expected, 'actual': occluded, 'pass': approx_rect(occluded_expected, occluded, tolerance=8)}
+    occluded_pass = region_has_rect(overlay, occluded_expected, tolerance=8, delay=0.25)
+    occluded = next((rect for rect in region_all(overlay, 0) if approx_rect(occluded_expected, rect, 8)), region_rects(overlay).get('bbox'))
+    result['partialOcclusion'] = {'expected': occluded_expected, 'actual': occluded, 'pass': occluded_pass}
 
     popup.destroy()
     root.update()
     win32gui.ShowWindow(host, win32con.SW_MINIMIZE)
     root.update()
-    hidden = region_bbox(overlay, 0.25)
-    result['minimizeHide'] = {'actual': hidden, 'pass': hidden is None or hidden.get('width', 0) == 0 or hidden.get('height', 0) == 0}
+    host_area = dict(moved_expected)
+    hidden_intersects = region_intersects(overlay, host_area, 0.25)
+    hidden = region_rects(overlay).get('bbox')
+    result['minimizeHide'] = {'actual': hidden, 'pass': not hidden_intersects}
 
     win32gui.ShowWindow(host, win32con.SW_RESTORE)
     set_foreground(host)
     root.update()
-    restored = region_bbox(overlay, 0.25)
-    result['restore'] = {'expected': moved_expected, 'actual': restored, 'pass': approx_rect(moved_expected, restored, tolerance=7)}
+    restored_pass = region_has_rect(overlay, moved_expected, tolerance=7, delay=0.25)
+    restored = next((rect for rect in region_all(overlay, 0) if approx_rect(moved_expected, rect, 7)), region_rects(overlay).get('bbox'))
+    result['restore'] = {'expected': moved_expected, 'actual': restored, 'pass': restored_pass}
     result['pass'] = all(item.get('pass') for item in (result['initial'], result['move'], result['partialOcclusion'], result['minimizeHide'], result['restore']))
 finally:
     try:
