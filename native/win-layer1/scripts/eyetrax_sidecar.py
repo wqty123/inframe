@@ -28,7 +28,27 @@ def emit(obj):
     sys.stdout.flush()
 
 
+def _parent_death_watchdog() -> None:
+    """The node runtime spawns this sidecar with piped stdin. When the parent dies —
+    including force-kills where its cleanup handlers never run — the pipe breaks and
+    stdin hits EOF, so the watchdog exits the process. Without this, orphaned sidecars
+    keep the webcam forever and starve every later sidecar (observed on hardware:
+    two competing python processes after MCP restarts)."""
+    import threading
+
+    def watch() -> None:
+        try:
+            while sys.stdin.buffer.read(1):
+                pass
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main() -> int:
+    _parent_death_watchdog()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=str(Path.home() / ".inframe" / "eyetrax-model.pkl"))
     parser.add_argument("--camera", type=int, default=0)
