@@ -23,7 +23,10 @@ fn rasterize_svg_impl(svg: &str, width: u32, height: u32) -> Option<ImagePayload
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return None;
     }
-    let opt = resvg::usvg::Options::default();
+    let mut opt = resvg::usvg::Options::default();
+    // System fonts are required for any SVG containing text: agents emit labels inside
+    // nodes, and without the host font database they silently drop out of the render.
+    opt.fontdb_mut().load_system_fonts();
     let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
