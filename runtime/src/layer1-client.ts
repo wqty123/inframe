@@ -1375,10 +1375,49 @@ export class Layer1RuntimeConnector {
     }];
   }
 
+  /**
+   * Feeds one external gaze sample (vendored OpenSeeFace sidecar contract) into the
+   * shared attention adapter. The adapter is keyed off the capture dimensions seen in
+   * the latest observe cycle; before the first capture, samples are buffered nowhere —
+   * they are simply dropped, which is correct because screen mapping is meaningless
+   * without a screen size.
+   */
+  pushExternalGazeSample(sample: {
+    tsMs: number;
+    xNorm: number;
+    yNorm: number;
+    confidence: number;
+    sourceSigmaPx: number;
+  }): void {
+    if (this.options.gaze === false) return;
+    const width = this.lastCaptureWidth;
+    const height = this.lastCaptureHeight;
+    if (!(width > 0) || !(height > 0)) return;
+    const key = `${width}x${height}`;
+    if (!this.gazeAdapter || this.gazeScreenKey !== key) {
+      this.gazeAdapter = new ExternalGazeStreamAdapter({
+        engine: this.runtime.attention,
+        screen: { width, height },
+      });
+      this.gazeScreenKey = key;
+    }
+    this.gazeAdapter.pushSample({
+      tsMs: sample.tsMs,
+      xNorm: sample.xNorm,
+      yNorm: sample.yNorm,
+      confidence: sample.confidence,
+      sourceSigmaPx: sample.sourceSigmaPx,
+    });
+  }
+
   private ingestGazeSamples(native: NativeObserveResult): void {
     if (this.options.gaze === false) return;
     const width = native.capture?.width ?? 0;
     const height = native.capture?.height ?? 0;
+    if (width > 0 && height > 0) {
+      this.lastCaptureWidth = width;
+      this.lastCaptureHeight = height;
+    }
     if (!(width > 0) || !(height > 0) || native.gazeSamples.length === 0) return;
     const key = `${width}x${height}`;
     if (!this.gazeAdapter || this.gazeScreenKey !== key) {

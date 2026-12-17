@@ -5,6 +5,9 @@ import {
   startInframeMcpStdioServer,
   type InframeMcpServerOptions,
 } from './bridge.js';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { GazeSidecar } from './gaze-sidecar.js';
 import {
   Layer1RuntimeActionDriver,
   Layer1RuntimeConnector,
@@ -60,11 +63,41 @@ export async function startLayer1McpRuntime(
     await connector.paintNativeOnly(prepared);
   });
   let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
+  let gazeSidecar: GazeSidecar | null = null;
+  const sidecarDisabled = process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
   try {
     if (options.validateConnection ?? true) {
       await client.aiStatus();
     }
     connector.startPolling();
+
+    // Vendored OpenSeeFace gaze sidecar (issue #62): when enabled it replaces the
+    // daemon-internal gaze pipeline as the attention system's gaze source. Activation
+    // requires all three: opt-out not set, a python interpreter, and the vendored script.
+    if (!sidecarDisabled) {
+      const pythonExe = process.env.INFRAME_GAZE_PYTHON
+        ?? 'D:\\projects\\osf-venv\\Scripts\\python.exe';
+      const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
+        ?? join(process.cwd(), '..', 'third_party', 'openseeface', 'gaze_sidecar.py');
+      const modelDir = process.env.INFRAME_MODELS ?? 'D:\\projects\\inframe-models';
+      const calibrationPath = process.env.INFRAME_GAZE_CALIBRATION
+        ?? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.inframe', 'gaze-calibration-v4.json');
+      if (existsSync(pythonExe) && existsSync(scriptPath)) {
+        gazeSidecar = new GazeSidecar({
+          pythonExe,
+          scriptPath,
+          modelDir,
+          calibrationPath,
+          onSample: (sample) => connector.pushExternalGazeSample(sample),
+        });
+        try {
+          gazeSidecar.start();
+        } catch {
+          gazeSidecar = null;
+        }
+      }
+    }
+
     const actionDriver = new Layer1RuntimeActionDriver(client);
     const serverOptions: InframeMcpServerOptions = {
       ...options.server,
@@ -114,6 +147,7 @@ export async function startLayer1McpRuntime(
     close: async () => {
       if (closed) return;
       closed = true;
+      gazeSidecar?.stop();
       if (transportHandle) await transportHandle.close();
       await connector.close();
       await runtime.stop();

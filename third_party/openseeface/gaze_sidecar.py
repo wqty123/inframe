@@ -47,9 +47,14 @@ def main():
         print(json.dumps({"error": "webcam-open-failed"}), flush=True)
         return 2
     height, width = frame.shape[:2]
+    # Construction mirrors upstream facetracker.py exactly (thresholds, static_model,
+    # retinaface scanning disabled): the upstream pipeline is sensitive to these and
+    # "simpler" ad-hoc construction breaks its 3D model adaptation.
     tracker = osf.Tracker(
-        width, height, model_type=3, model_dir=args.models,
-        max_threads=args.max_threads, silent=True,
+        width, height, threshold=0.6, max_threads=args.max_threads, max_faces=1,
+        discard_after=10, scan_every=3, silent=True, model_type=3,
+        model_dir=args.models, no_gaze=False, detection_threshold=0.6,
+        use_retinaface=0, max_feature_updates=900, static_model=True, try_hard=False,
     )
     print(json.dumps({"ready": True, "width": width, "height": height}), flush=True)
     while True:
