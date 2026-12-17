@@ -1,0 +1,881 @@
+use ort::environment::Environment;
+use ort::ep::DirectML;
+use ort::session::Session;
+use ort::value::Tensor;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{c_char, c_float, c_int, CStr, CString};
+use std::path::{Path, PathBuf};
+
+pub const ONNXRUNTIME_DLL_ENV: &str = "INFRAME_ONNXRUNTIME_DLL";
+pub const SHERPA_LIBRARY_ENV: &str = "INFRAME_SHERPA_ONNX_LIBRARY";
+
+pub struct AsrWordEvent {
+    pub text: String,
+    /// `deictic` events are word-level attention triggers; `transcript` carries the final
+    /// utterance text so an external model can understand the command around the deictic word.
+    #[serde(default = "default_asr_event_kind")]
+    pub kind: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub is_final: bool,
+    /// Wall-clock emission time after local decode. `end_to_emit_ms` is signed because
+    /// streaming decode can emit a word slightly before the conservative next-token onset
+    /// used as its end timestamp; negative means the event led the nominal word end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_ts_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_to_emit_ms: Option<i64>,
+    /// Local decode/finalization overhead measured from the VAD utterance boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_end_to_emit_ms: Option<i64>,
+}
+
+fn default_asr_event_kind() -> String {
+    "deictic".into()
+}
+
+pub fn is_deictic_word(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().replace(' ', "").as_str(),
+        "this"
+            | "that"
+            | "here"
+            | "there"
+            | "it"
+            | "thisone"
+            | "thatone"
+            | "middleone"
+            | "这个"
+            | "那个"
+            | "这里"
+            | "那里"
+            | "这"
+            | "那"
+            | "中间那个"
+            | "中间这个"
+            | "左边那个"
+            | "右边那个"
+            | "上面那个"
+            | "下面那个"
+    )
+}
+
+fn clean_token(token: &str) -> String {
+    token.replace('▁', " ").trim().to_string()
+}
+
+/// Extracts deictic phrases from sherpa token streams. This intentionally scans short token
+/// windows because BPE/CJK tokenization does not map one-to-one to spoken deictic words.
+pub fn extract_deictic_events(
+    tokens: &[String],
+    timestamps: &[f32],
+    is_final: bool,
+) -> Vec<AsrWordEvent> {
+    let mut events = Vec::new();
+    let mut occupied_until = 0usize;
+    for start in 0..tokens.len() {
+        if start < occupied_until {
+            continue;
+        }
+        let mut phrase = String::new();
+        let mut matched: Option<(String, usize)> = None;
+        for (end, token) in tokens
+            .iter()
+            .enumerate()
+            .take((start + 4).min(tokens.len()))
+            .skip(start)
+        {
+            let part = clean_token(token);
+            if part.is_empty() {
+                continue;
+            }
+            if !phrase.is_empty()
+                && phrase
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                phrase.push(' ');
+            }
+            phrase.push_str(&part);
+            let compact = phrase.replace(' ', "");
+            let spaced = phrase.trim().to_string();
+            if is_deictic_word(&compact) {
+                matched = Some((compact, end));
+            } else if is_deictic_word(&spaced) {
+                matched = Some((spaced, end));
+            }
+        }
+        if let Some((text, end)) = matched {
+            let start_sec = timestamps.get(start).copied().unwrap_or_default();
+            // sherpa exposes token onset times. A matched word therefore ends at the next
+            // token onset; the final token receives a conservative 200ms duration so the
+            // Eye-Voice Span resolver does not collapse every word to its onset instant.
+            let end_sec = timestamps.get(end + 1).copied().unwrap_or(start_sec + 0.2);
+            events.push(AsrWordEvent {
+                text,
+                kind: "deictic".into(),
+                start_ms: (start_sec * 1000.0).max(0.0) as u64,
+                end_ms: (end_sec * 1000.0).max(0.0) as u64,
+                is_final,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
+            });
+            occupied_until = end + 1;
+        }
+    }
+    events
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeicticBinding {
+    pub phrase: String,
+    pub spoken_ts_ms: u64,
+    pub target_x_norm: f32,
+    pub target_y_norm: f32,
+    pub gaze_ts_ms: u64,
+}
+
+/// 200ms Eye-Voice Span resolver. It implements the documented `[t_word - 350ms, t_word]`
+/// retrieval window with a default 200ms expected eye-lead and never invents a target if no gaze
+/// sample exists in the evidence window.
+pub struct DeicticTimeline {
+    eye_voice_span_ms: u64,
+    tolerance_ms: u64,
+    gaze_samples: VecDeque<GazeSample>,
+    capacity: usize,
+}
+
+impl Default for DeicticTimeline {
+    fn default() -> Self {
+        Self::new(200, 150, 1024)
+    }
+}
+
+impl DeicticTimeline {
+    pub fn new(eye_voice_span_ms: u64, tolerance_ms: u64, capacity: usize) -> Self {
+        Self {
+            eye_voice_span_ms,
+            tolerance_ms,
+            gaze_samples: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn push_gaze(&mut self, sample: GazeSample) {
+        if self.gaze_samples.len() == self.capacity {
+            self.gaze_samples.pop_front();
+        }
+        self.gaze_samples.push_back(sample);
+    }
+
+    pub fn resolve_word(&self, word: &AsrWordEvent) -> Option<DeicticBinding> {
+        if !is_deictic_word(&word.text) {
+            return None;
+        }
+        let word_ts = word.end_ms;
+        let window_start = word_ts.saturating_sub(self.eye_voice_span_ms + self.tolerance_ms);
+        let sample = self
+            .gaze_samples
+            .iter()
+            .filter(|sample| sample.ts_ms >= window_start && sample.ts_ms <= word_ts)
+            .max_by_key(|sample| sample.ts_ms)?;
+        Some(DeicticBinding {
+            phrase: word.text.clone(),
+            spoken_ts_ms: word_ts,
+            target_x_norm: sample.x_norm,
+            target_y_norm: sample.y_norm,
+            gaze_ts_ms: sample.ts_ms,
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineTransducerModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    joiner: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineParaformerModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineZipformer2CtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineNemoCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineToneCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysKaldiModelConfig {
+    model_dir: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineModelConfigV1 {
+    transducer: SysOnlineTransducerModelConfig,
+    paraformer: SysOnlineParaformerModelConfig,
+    zipformer2_ctc: SysOnlineZipformer2CtcModelConfig,
+    tokens: *const c_char,
+    num_threads: c_int,
+    provider: *const c_char,
+    debug: c_int,
+    model_type: *const c_char,
+    modeling_unit: *const c_char,
+    bpe_vocab: *const c_char,
+    tokens_buf: *const u8,
+    tokens_buf_size: c_int,
+    nemo_ctc: SysOnlineNemoCtcModelConfig,
+    t_one_ctc: SysOnlineToneCtcModelConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineModelConfigV2 {
+    transducer: SysOnlineTransducerModelConfig,
+    paraformer: SysOnlineParaformerModelConfig,
+    zipformer2_ctc: SysOnlineZipformer2CtcModelConfig,
+    tokens: *const c_char,
+    num_threads: c_int,
+    provider: *const c_char,
+    debug: c_int,
+    model_type: *const c_char,
+    modeling_unit: *const c_char,
+    bpe_vocab: *const c_char,
+    tokens_buf: *const u8,
+    tokens_buf_size: c_int,
+    nemo_ctc: SysOnlineNemoCtcModelConfig,
+    t_one_ctc: SysOnlineToneCtcModelConfig,
+    kaldi: SysKaldiModelConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysFeatureConfig {
+    sample_rate: c_int,
+    feature_dim: c_int,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineCtcFstDecoderConfig {
+    graph: *const c_char,
+    max_active: c_int,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysHomophoneReplacerConfig {
+    dict_dir: *const c_char,
+    lexicon: *const c_char,
+    rule_fsts: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineRecognizerConfigV1 {
+    feat_config: SysFeatureConfig,
+    model_config: SysOnlineModelConfigV1,
+    decoding_method: *const c_char,
+    max_active_paths: c_int,
+    enable_endpoint: c_int,
+    rule1_min_trailing_silence: c_float,
+    rule2_min_trailing_silence: c_float,
+    rule3_min_utterance_length: c_float,
+    hotwords_file: *const c_char,
+    hotwords_score: c_float,
+    ctc_fst_decoder_config: SysOnlineCtcFstDecoderConfig,
+    rule_fsts: *const c_char,
+    rule_fars: *const c_char,
+    blank_penalty: c_float,
+    hotwords_buf: *const u8,
+    hotwords_buf_size: c_int,
+    hr: SysHomophoneReplacerConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysOnlineRecognizerConfigV2 {
+    feat_config: SysFeatureConfig,
+    model_config: SysOnlineModelConfigV2,
+    decoding_method: *const c_char,
+    max_active_paths: c_int,
+    enable_endpoint: c_int,
+    rule1_min_trailing_silence: c_float,
+    rule2_min_trailing_silence: c_float,
+    rule3_min_utterance_length: c_float,
+    hotwords_file: *const c_char,
+    hotwords_score: c_float,
+    ctc_fst_decoder_config: SysOnlineCtcFstDecoderConfig,
+    rule_fsts: *const c_char,
+    rule_fars: *const c_char,
+    blank_penalty: c_float,
+    hotwords_buf: *const u8,
+    hotwords_buf_size: c_int,
+    hr: SysHomophoneReplacerConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysSileroVadModelConfig {
+    model: *const c_char,
+    threshold: c_float,
+    min_silence_duration: c_float,
+    min_speech_duration: c_float,
+    window_size: c_int,
+    max_speech_duration: c_float,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysTenVadModelConfig {
+    model: *const c_char,
+    threshold: c_float,
+    min_silence_duration: c_float,
+    min_speech_duration: c_float,
+    window_size: c_int,
+    max_speech_duration: c_float,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysVadModelConfig {
+    silero_vad: SysSileroVadModelConfig,
+    sample_rate: c_int,
+    num_threads: c_int,
+    provider: *const c_char,
+    debug: c_int,
+    ten_vad: SysTenVadModelConfig,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SysSpeechSegment {
+    // sherpa-onnx c-api declares `int32_t start`: the trailing 4 bytes before the
+    // 8-byte-aligned samples pointer are uninitialized padding. Declaring this field i64
+    // swallowed that padding into the value's high bits, producing garbage-large segment
+    // starts and the observed multiply-overflow panic in drain_segments.
+    start: c_int,
+    samples: *mut f32,
+    n: c_int,
+}
+
+enum SysOnlineRecognizer {}
+enum SysOnlineStream {}
+enum SysVoiceActivityDetector {}
+
+type CreateRecognizer = unsafe extern "C" fn(*const std::ffi::c_void) -> *const SysOnlineRecognizer;
+type DestroyRecognizer = unsafe extern "C" fn(*const SysOnlineRecognizer);
+type CreateStream = unsafe extern "C" fn(*const SysOnlineRecognizer) -> *const SysOnlineStream;
+type DestroyStream = unsafe extern "C" fn(*const SysOnlineStream);
+type AcceptWaveform = unsafe extern "C" fn(*const SysOnlineStream, c_int, *const f32, c_int);
+type IsReady = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream) -> c_int;
+type Decode = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream);
+type GetResultJson =
+    unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream) -> *const c_char;
+type DestroyResultJson = unsafe extern "C" fn(*const c_char);
+type InputFinished = unsafe extern "C" fn(*const SysOnlineStream);
+type IsEndpoint = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream) -> c_int;
+type ResetStream = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream);
+type GetVersionString = unsafe extern "C" fn() -> *const c_char;
+type CreateVoiceActivityDetector =
+    unsafe extern "C" fn(*const SysVadModelConfig, c_float) -> *const SysVoiceActivityDetector;
+type DestroyVoiceActivityDetector = unsafe extern "C" fn(*const SysVoiceActivityDetector);
+type VadAcceptWaveform = unsafe extern "C" fn(*const SysVoiceActivityDetector, *const f32, c_int);
+type VadEmpty = unsafe extern "C" fn(*const SysVoiceActivityDetector) -> c_int;
+type VadDetected = unsafe extern "C" fn(*const SysVoiceActivityDetector) -> c_int;
+type VadPop = unsafe extern "C" fn(*const SysVoiceActivityDetector);
+type VadClear = unsafe extern "C" fn(*const SysVoiceActivityDetector);
+type VadFront = unsafe extern "C" fn(*const SysVoiceActivityDetector) -> *const SysSpeechSegment;
+type DestroySpeechSegment = unsafe extern "C" fn(*const SysSpeechSegment);
+type VadReset = unsafe extern "C" fn(*const SysVoiceActivityDetector);
+type VadFlush = unsafe extern "C" fn(*const SysVoiceActivityDetector);
+
+pub struct SherpaApi {
+    _library: Library,
+    create_recognizer: CreateRecognizer,
+    destroy_recognizer: DestroyRecognizer,
+    create_stream: CreateStream,
+    destroy_stream: DestroyStream,
+    accept_waveform: AcceptWaveform,
+    is_ready: IsReady,
+    decode: Decode,
+    get_result_json: GetResultJson,
+    destroy_result_json: DestroyResultJson,
+    input_finished: InputFinished,
+    is_endpoint: IsEndpoint,
+    reset_stream: ResetStream,
+    get_version_string: Option<GetVersionString>,
+    get_onnxruntime_version_string: Option<GetVersionString>,
+    create_vad: Option<CreateVoiceActivityDetector>,
+    destroy_vad: Option<DestroyVoiceActivityDetector>,
+    vad_accept_waveform: Option<VadAcceptWaveform>,
+    vad_empty: Option<VadEmpty>,
+    vad_detected: Option<VadDetected>,
+    vad_pop: Option<VadPop>,
+    vad_clear: Option<VadClear>,
+    vad_front: Option<VadFront>,
+    destroy_speech_segment: Option<DestroySpeechSegment>,
+    vad_reset: Option<VadReset>,
+    vad_flush: Option<VadFlush>,
+}
+
+impl SherpaApi {
+    pub fn version(&self) -> Option<String> {
+        self.get_version_string.and_then(|version| unsafe {
+            let ptr = version();
+            (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+        })
+    }
+
+    pub fn onnxruntime_version(&self) -> Option<String> {
+        self.get_onnxruntime_version_string
+            .and_then(|version| unsafe {
+                let ptr = version();
+                (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+            })
+    }
+
+    fn load(path: impl AsRef<Path>) -> AiResult<Self> {
+        let path = path.as_ref();
+        let library = unsafe { Library::new(path) }
+            .map_err(|err| AiError::Sherpa(format!("failed to load {}: {err}", path.display())))?;
+        macro_rules! symbol {
+            ($name:literal, $ty:ty) => {{
+                let symbol: libloading::Symbol<'_, $ty> =
+                    unsafe { library.get($name) }.map_err(|err| {
+                        AiError::Sherpa(format!(
+                            "missing sherpa-onnx symbol {}: {err}",
+                            String::from_utf8_lossy($name)
+                        ))
+                    })?;
+                *symbol
+            }};
+        }
+        Ok(Self {
+            create_recognizer: symbol!(b"SherpaOnnxCreateOnlineRecognizer\0", CreateRecognizer),
+            destroy_recognizer: symbol!(b"SherpaOnnxDestroyOnlineRecognizer\0", DestroyRecognizer),
+            create_stream: symbol!(b"SherpaOnnxCreateOnlineStream\0", CreateStream),
+            destroy_stream: symbol!(b"SherpaOnnxDestroyOnlineStream\0", DestroyStream),
+            accept_waveform: symbol!(b"SherpaOnnxOnlineStreamAcceptWaveform\0", AcceptWaveform),
+            is_ready: symbol!(b"SherpaOnnxIsOnlineStreamReady\0", IsReady),
+            decode: symbol!(b"SherpaOnnxDecodeOnlineStream\0", Decode),
+            get_result_json: symbol!(b"SherpaOnnxGetOnlineStreamResultAsJson\0", GetResultJson),
+            destroy_result_json: symbol!(
+                b"SherpaOnnxDestroyOnlineStreamResultJson\0",
+                DestroyResultJson
+            ),
+            input_finished: symbol!(b"SherpaOnnxOnlineStreamInputFinished\0", InputFinished),
+            is_endpoint: symbol!(b"SherpaOnnxOnlineStreamIsEndpoint\0", IsEndpoint),
+            reset_stream: symbol!(b"SherpaOnnxOnlineStreamReset\0", ResetStream),
+            get_version_string: unsafe {
+                library.get::<GetVersionString>(b"SherpaOnnxGetVersionStr\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            get_onnxruntime_version_string: unsafe {
+                library.get::<GetVersionString>(b"SherpaOnnxGetOnnxruntimeVersionStr\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            create_vad: unsafe {
+                library
+                    .get::<CreateVoiceActivityDetector>(b"SherpaOnnxCreateVoiceActivityDetector\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            destroy_vad: unsafe {
+                library.get::<DestroyVoiceActivityDetector>(
+                    b"SherpaOnnxDestroyVoiceActivityDetector\0",
+                )
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_accept_waveform: unsafe {
+                library.get::<VadAcceptWaveform>(b"SherpaOnnxVoiceActivityDetectorAcceptWaveform\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_empty: unsafe {
+                library.get::<VadEmpty>(b"SherpaOnnxVoiceActivityDetectorEmpty\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_detected: unsafe {
+                library.get::<VadDetected>(b"SherpaOnnxVoiceActivityDetectorDetected\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_pop: unsafe { library.get::<VadPop>(b"SherpaOnnxVoiceActivityDetectorPop\0") }
+                .ok()
+                .map(|symbol| *symbol),
+            vad_clear: unsafe {
+                library.get::<VadClear>(b"SherpaOnnxVoiceActivityDetectorClear\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_front: unsafe {
+                library.get::<VadFront>(b"SherpaOnnxVoiceActivityDetectorFront\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            destroy_speech_segment: unsafe {
+                library.get::<DestroySpeechSegment>(b"SherpaOnnxDestroySpeechSegment\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_reset: unsafe {
+                library.get::<VadReset>(b"SherpaOnnxVoiceActivityDetectorReset\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            vad_flush: unsafe {
+                library.get::<VadFlush>(b"SherpaOnnxVoiceActivityDetectorFlush\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            _library: library,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SherpaAsrConfig {
+    /// Path to `sherpa-onnx-c-api.dll` (Windows) or the equivalent shared library.
+    pub library_path: PathBuf,
+    pub encoder_path: PathBuf,
+    pub decoder_path: PathBuf,
+    pub joiner_path: PathBuf,
+    pub tokens_path: PathBuf,
+    pub sample_rate: i32,
+    /// sherpa-onnx provider string. Use `directml` when the shared ONNX Runtime build supports it.
+    pub provider: String,
+    pub enable_endpoint: bool,
+}
+
+impl Default for SherpaAsrConfig {
+    fn default() -> Self {
+        Self {
+            library_path: PathBuf::from("sherpa-onnx-c-api.dll"),
+            encoder_path: PathBuf::from("encoder.onnx"),
+            decoder_path: PathBuf::from("decoder.onnx"),
+            joiner_path: PathBuf::from("joiner.onnx"),
+            tokens_path: PathBuf::from("tokens.txt"),
+            sample_rate: 16_000,
+            provider: "directml".into(),
+            enable_endpoint: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SherpaResultJson {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tokens: Vec<String>,
+    #[serde(default)]
+    timestamps: Option<Vec<f32>>,
+    #[serde(default)]
+    is_final: bool,
+}
+
+/// Streaming sherpa-onnx ASR session. Audio is pushed in small chunks; every call decodes all
+/// currently available frames and returns newly observed deictic word events with token timing.
+pub struct SherpaStreamingAsr {
+    api: &'static SherpaApi,
+    recognizer: *const SysOnlineRecognizer,
+    stream: *const SysOnlineStream,
+    sample_rate: i32,
+    emitted_token_cursor: usize,
+    emitted_event_keys: HashSet<(String, String, u64, u64)>,
+}
+
+impl SherpaStreamingAsr {
+    pub fn create(api: &'static SherpaApi, config: &SherpaAsrConfig) -> AiResult<Self> {
+        for path in [
+            &config.encoder_path,
+            &config.decoder_path,
+            &config.joiner_path,
+            &config.tokens_path,
+        ] {
+            if !path.is_file() {
+                return Err(AiError::InvalidConfig(format!(
+                    "sherpa model file does not exist: {}",
+                    path.display()
+                )));
+            }
+        }
+        let mut strings = Vec::new();
+        let c = |value: &str, strings: &mut Vec<CString>| -> AiResult<*const c_char> {
+            strings.push(
+                CString::new(value)
+                    .map_err(|_| AiError::InvalidConfig("path contains NUL byte".into()))?,
+            );
+            Ok(strings.last().unwrap().as_ptr())
+        };
+        let encoder = c(&config.encoder_path.to_string_lossy(), &mut strings)?;
+        let decoder = c(&config.decoder_path.to_string_lossy(), &mut strings)?;
+        let joiner = c(&config.joiner_path.to_string_lossy(), &mut strings)?;
+        let tokens = c(&config.tokens_path.to_string_lossy(), &mut strings)?;
+        let provider = c(&config.provider, &mut strings)?;
+        let decoding_method = c("greedy_search", &mut strings)?;
+        let null = std::ptr::null();
+        let feat_config = SysFeatureConfig {
+            sample_rate: config.sample_rate,
+            feature_dim: 80,
+        };
+        let ctc_fst_decoder_config = SysOnlineCtcFstDecoderConfig {
+            graph: null,
+            max_active: 4,
+        };
+        let hr = SysHomophoneReplacerConfig {
+            dict_dir: null,
+            lexicon: null,
+            rule_fsts: null,
+        };
+        let transducer = SysOnlineTransducerModelConfig {
+            encoder,
+            decoder,
+            joiner,
+        };
+        let paraformer = SysOnlineParaformerModelConfig {
+            encoder: null,
+            decoder: null,
+        };
+        let zipformer2_ctc = SysOnlineZipformer2CtcModelConfig { model: null };
+        let nemo_ctc = SysOnlineNemoCtcModelConfig { model: null };
+        let t_one_ctc = SysOnlineToneCtcModelConfig { model: null };
+        let major_version = api
+            .version()
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+        let recognizer = if major_version == Some(1) {
+            let sys_config = SysOnlineRecognizerConfigV1 {
+                feat_config,
+                model_config: SysOnlineModelConfigV1 {
+                    transducer,
+                    paraformer,
+                    zipformer2_ctc,
+                    tokens,
+                    num_threads: 1,
+                    provider,
+                    debug: 0,
+                    model_type: null,
+                    modeling_unit: null,
+                    bpe_vocab: null,
+                    tokens_buf: std::ptr::null(),
+                    tokens_buf_size: 0,
+                    nemo_ctc,
+                    t_one_ctc,
+                },
+                decoding_method,
+                max_active_paths: 0,
+                enable_endpoint: config.enable_endpoint as c_int,
+                rule1_min_trailing_silence: 2.4,
+                rule2_min_trailing_silence: 1.2,
+                rule3_min_utterance_length: 20.0,
+                hotwords_file: null,
+                hotwords_score: 0.0,
+                ctc_fst_decoder_config,
+                rule_fsts: null,
+                rule_fars: null,
+                blank_penalty: 0.0,
+                hotwords_buf: std::ptr::null(),
+                hotwords_buf_size: 0,
+                hr,
+            };
+            unsafe { (api.create_recognizer)(&sys_config as *const _ as *const std::ffi::c_void) }
+        } else {
+            let sys_config = SysOnlineRecognizerConfigV2 {
+                feat_config,
+                model_config: SysOnlineModelConfigV2 {
+                    transducer,
+                    paraformer,
+                    zipformer2_ctc,
+                    tokens,
+                    num_threads: 1,
+                    provider,
+                    debug: 0,
+                    model_type: null,
+                    modeling_unit: null,
+                    bpe_vocab: null,
+                    tokens_buf: std::ptr::null(),
+                    tokens_buf_size: 0,
+                    nemo_ctc,
+                    t_one_ctc,
+                    kaldi: SysKaldiModelConfig { model_dir: null },
+                },
+                decoding_method,
+                max_active_paths: 0,
+                enable_endpoint: config.enable_endpoint as c_int,
+                rule1_min_trailing_silence: 2.4,
+                rule2_min_trailing_silence: 1.2,
+                rule3_min_utterance_length: 20.0,
+                hotwords_file: null,
+                hotwords_score: 0.0,
+                ctc_fst_decoder_config,
+                rule_fsts: null,
+                rule_fars: null,
+                blank_penalty: 0.0,
+                hotwords_buf: std::ptr::null(),
+                hotwords_buf_size: 0,
+                hr,
+            };
+            unsafe { (api.create_recognizer)(&sys_config as *const _ as *const std::ffi::c_void) }
+        };
+        if recognizer.is_null() {
+            return Err(AiError::Sherpa(
+                "SherpaOnnxCreateOnlineRecognizer returned null".into(),
+            ));
+        }
+        let stream = unsafe { (api.create_stream)(recognizer) };
+        if stream.is_null() {
+            unsafe { (api.destroy_recognizer)(recognizer) };
+            return Err(AiError::Sherpa(
+                "SherpaOnnxCreateOnlineStream returned null".into(),
+            ));
+        }
+        Ok(Self {
+            api,
+            recognizer,
+            stream,
+            sample_rate: config.sample_rate,
+            emitted_token_cursor: 0,
+            emitted_event_keys: HashSet::new(),
+        })
+    }
+
+    pub fn push_audio(&mut self, samples: &[f32]) -> AiResult<Vec<AsrWordEvent>> {
+        unsafe {
+            (self.api.accept_waveform)(
+                self.stream,
+                self.sample_rate,
+                samples.as_ptr(),
+                samples.len() as c_int,
+            )
+        };
+        while unsafe { (self.api.is_ready)(self.recognizer, self.stream) } != 0 {
+            unsafe { (self.api.decode)(self.recognizer, self.stream) };
+        }
+        let utterance_complete = self.is_endpoint();
+        self.current_events(utterance_complete)
+    }
+
+    pub fn finish_input(&mut self) -> AiResult<Vec<AsrWordEvent>> {
+        unsafe { (self.api.input_finished)(self.stream) };
+        while unsafe { (self.api.is_ready)(self.recognizer, self.stream) } != 0 {
+            unsafe { (self.api.decode)(self.recognizer, self.stream) };
+        }
+        self.current_events(true)
+    }
+
+    pub fn is_endpoint(&self) -> bool {
+        unsafe { (self.api.is_endpoint)(self.recognizer, self.stream) != 0 }
+    }
+
+    pub fn reset(&mut self) {
+        unsafe { (self.api.reset_stream)(self.recognizer, self.stream) };
+        self.emitted_token_cursor = 0;
+        self.emitted_event_keys.clear();
+    }
+
+    fn current_events(&mut self, utterance_complete: bool) -> AiResult<Vec<AsrWordEvent>> {
+        let ptr = unsafe { (self.api.get_result_json)(self.recognizer, self.stream) };
+        if ptr.is_null() {
+            return Ok(Vec::new());
+        }
+        let json = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (self.api.destroy_result_json)(ptr) };
+        let result: SherpaResultJson = serde_json::from_str(&json)
+            .map_err(|err| AiError::Sherpa(format!("invalid recognizer JSON result: {err}")))?;
+        let transcript_text = result.text.trim().to_string();
+        let timestamps = result.timestamps.unwrap_or_default();
+        let total = result.tokens.len().min(timestamps.len());
+        let mut events = Vec::new();
+        if total > self.emitted_token_cursor {
+            // Keep a small overlap so a phrase split across the previous emission boundary is still detected.
+            let overlap = 3usize.min(self.emitted_token_cursor);
+            let start = self.emitted_token_cursor - overlap;
+            events.extend(extract_deictic_events(
+                &result.tokens[start..total],
+                &timestamps[start..total],
+                result.is_final,
+            ));
+            self.emitted_token_cursor = total;
+        }
+        if utterance_complete && !transcript_text.is_empty() {
+            let start_ms = timestamps
+                .first()
+                .map(|ts| (ts * 1000.0).max(0.0) as u64)
+                .unwrap_or(0);
+            let end_ms = timestamps
+                .get(total.saturating_sub(1))
+                .map(|ts| ((ts + 0.2) * 1000.0).max(0.0) as u64)
+                .unwrap_or(start_ms + 200);
+            events.push(AsrWordEvent {
+                text: transcript_text,
+                kind: "transcript".into(),
+                start_ms,
+                end_ms,
+                is_final: true,
+                emitted_ts_ms: None,
+                end_to_emit_ms: None,
+                vad_end_to_emit_ms: None,
+            });
+        }
+        Ok(events
+            .into_iter()
+            .filter(|event| {
+                self.emitted_event_keys.insert((
+                    event.kind.clone(),
+                    event.text.clone(),
+                    event.start_ms,
+                    event.end_ms,
+                ))
+            })
+            .collect())
+    }
+}
+
+impl Drop for SherpaStreamingAsr {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.destroy_stream)(self.stream);
+            (self.api.destroy_recognizer)(self.recognizer);
+        }
+    }
+}
+
+/// Loads sherpa-onnx once for the process. Store the result in a `Box::leak` or static owner and
+/// pass the reference to `SherpaStreamingAsr::create`; ASR sessions borrow it for their lifetime.
+pub fn load_sherpa_api(path: impl AsRef<Path>) -> AiResult<&'static SherpaApi> {
+    Ok(Box::leak(Box::new(SherpaApi::load(path)?)))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
