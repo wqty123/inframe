@@ -45,7 +45,25 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tracing::info!(pipe = PIPE_NAME, "win-layer1 daemon listening");
-    let result = run_ipc_server(daemon.clone(), shutdown_tx, shutdown_rx).await;
+    // The accept loop runs on a dedicated thread with its own current-thread runtime.
+    // Sharing the process-wide multi-thread runtime with capture/AI workers allowed a
+    // blocking burst to starve the accept loop: the one pending pipe instance connected,
+    // no replacement was ever created, and every later client saw ERROR_FILE_NOT_FOUND
+    // while the daemon process stayed alive (the recurring dead-pipe ghost on hardware).
+    let ipc_daemon = daemon.clone();
+    let ipc = std::thread::Builder::new()
+        .name("inframe-ipc".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(run_ipc_server(ipc_daemon, shutdown_tx, shutdown_rx)),
+                Err(err) => Err(format!("ipc runtime build failed: {err}")),
+            }
+        })
+        .expect("spawn ipc thread");
+    let result = ipc.join().unwrap_or_else(|_| Err("ipc thread panicked".to_string()));
     if let Ok(daemon) = Arc::try_unwrap(daemon) {
         daemon.shutdown();
     }

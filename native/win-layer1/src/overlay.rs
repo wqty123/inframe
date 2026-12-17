@@ -1369,6 +1369,10 @@ mod platform {
             // UpdateLayeredWindow call fails with ERROR_INVALID_PARAMETER until the
             // layering style bit is cleared and set again. Transparency is applied
             // per-present through UpdateLayeredWindow(ULW_COLORKEY) instead.
+            // Build guard (issue #65 P1): the capture-visible escape hatch exists only
+            // for validation harnesses. In release builds the env var is ignored so a
+            // misconfigured host can never silently strip content protection.
+            #[cfg(debug_assertions)]
             let capture_visible = std::env::var("INFRAME_OVERLAY_CAPTURE_VISIBLE")
                 .ok()
                 .is_some_and(|value| {
@@ -1377,6 +1381,8 @@ mod platform {
                         "1" | "true" | "yes" | "on"
                     )
                 });
+            #[cfg(not(debug_assertions))]
+            let capture_visible = false;
             if !capture_visible {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
                     .map_err(|err| format!("WDA_EXCLUDEFROMCAPTURE failed closed: {err}"))?;
