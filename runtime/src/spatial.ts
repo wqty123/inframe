@@ -224,10 +224,22 @@ export class SpatialObjectGraph {
       const cy = bounds.y + bounds.height / 2;
       const sx = Math.max(1, bounds.width / 34);
       const sy = Math.max(1, bounds.height / 30);
+      const count = items.length;
       items.forEach((o, i) => {
-        const t = items.length === 1 ? 0 : (i / (items.length - 1)) * 2 * Math.PI;
-        const px = cx + sx * 16 * Math.sin(t) ** 3;
-        const py = cy - sy * (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+        // Evenly sample the heart curve from the bottom tip: for three charts
+        // this gives tip + symmetric left/right lobes with distinct coordinates
+        // (the old `i/(n-1)*2π` sampling placed the first and last on the same
+        // point and overlapped two objects).
+        let px: number;
+        let py: number;
+        if (count === 1) {
+          px = cx;
+          py = cy;
+        } else {
+          const t = Math.PI + (i / count) * 2 * Math.PI;
+          px = cx + sx * 16 * Math.sin(t) ** 3;
+          py = cy - sy * (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+        }
         const next = {
           ...o,
           box: { ...o.box, x: Math.round(px - o.box.width / 2), y: Math.round(py - o.box.height / 2) },

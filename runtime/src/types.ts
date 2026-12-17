@@ -122,6 +122,8 @@ export interface PaperAdaptiveHint {
   /** Background sampled by `inframe.observe` (RGB 0..255). */
   readonly background: readonly [number, number, number];
   readonly margins: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number };
+  /** Optional explicit plate color (e.g. local recolor of one spatial object). */
+  readonly fill?: readonly [number, number, number];
   readonly textColor?: readonly [number, number, number];
 }
 

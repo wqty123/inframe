@@ -113,6 +113,8 @@ export interface NativePaperAdaptiveStyle {
     readonly top: number;
     readonly bottom: number;
   };
+  /** Optional explicit plate/fill color (e.g. local recolor of one object). */
+  readonly fill?: readonly [number, number, number];
   /** Optional host-supplied text color; otherwise derived by WCAG-AA contrast. */
   readonly textColor?: readonly [number, number, number];
 }
@@ -428,6 +430,22 @@ export interface NativeAiStatus {
   readonly autoload: NativeAiAutoload;
   readonly gazeStreamActive: boolean;
   readonly asrSessionActive: boolean;
+  readonly sherpaAsrActive?: boolean;
+  readonly sherpaAsr?: NativeSherpaAsrStatus;
+}
+
+export interface NativeSherpaAsrStatus {
+  readonly configured: boolean;
+  readonly dll: string | null;
+  readonly modelDir: string | null;
+  readonly vadModel?: string | null;
+  readonly vadConfigured?: boolean;
+  readonly files: {
+    readonly encoder: string;
+    readonly decoder: string;
+    readonly joiner: string;
+    readonly tokens: string;
+  } | null;
 }
 
 export interface NativeAiModelValidationTensor {
@@ -510,6 +528,13 @@ export interface NativeAiAsrResult {
   readonly events: readonly Record<string, unknown>[];
   readonly bindableWords: readonly Record<string, unknown>[];
   readonly isSpeaking: boolean;
+  readonly backend?: string;
+  readonly text?: string;
+  readonly vad?: {
+    readonly enabled: boolean;
+    readonly speaking: boolean;
+    readonly completedSegments: number;
+  };
 }
 
 export type NativeOverrideSignal =
@@ -853,6 +878,8 @@ export class NativeLayer1Client {
   pollInput(): Promise<{
     readonly signals: readonly NativeOverrideSignal[];
     readonly nacks?: readonly NativeInputNack[];
+    readonly cancelledStreams?: readonly string[];
+    readonly abortedOps?: number;
   }> {
     return this.request('input/poll', {});
   }
@@ -884,7 +911,7 @@ export class NativeLayer1Client {
     return this.request<NativeAiElementsResult>('ai/elements', { sourceWidth, sourceHeight, detections });
   }
 
-  aiAsrStart(vocab: readonly string[], speechRmsThreshold?: number): Promise<{ readonly active: boolean }> {
+  aiAsrStart(vocab: readonly string[], speechRmsThreshold?: number): Promise<{ readonly active: boolean; readonly backend?: string; readonly libraryVersion?: string }> {
     const params: Record<string, unknown> = { vocab };
     if (speechRmsThreshold !== undefined) params['speechRmsThreshold'] = speechRmsThreshold;
     return this.request('ai/asr/start', params);

@@ -45,6 +45,11 @@ describe('P3 spatial object graph — stable ids and 3-round local editing', () 
     assert.deepEqual(arranged.map((o) => o.id), ids);
     assert.equal(graph.snapshot().every((o) => o.groupId === 'charts'), true);
     assert.equal(arranged.some((o) => o.box.y !== 40), true);
+    assert.equal(
+      new Set(arranged.map((o) => `${o.box.x}:${o.box.y}`)).size,
+      arranged.length,
+      'heart layout must place every chart on a distinct point',
+    );
 
     // Round 2: "图表名字都改成中文" — text mutation on an existing id.
     const middle = graph.resolve({ kind: 'selector', selector: 'center', matchKind: 'chart' })[0]!;

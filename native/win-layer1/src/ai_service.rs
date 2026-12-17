@@ -28,6 +28,7 @@ use crate::ai::{
     validate_onnx_contract,
 };
 use crate::ai::AiError;
+use crate::ai::sherpa::{SherpaAsr, SherpaPushResult};
 
 /// Parameter for `ai/load-model`.
 #[derive(Debug, Clone, Deserialize)]
@@ -184,6 +185,8 @@ pub struct AiService {
     host: DirectMlModelHost,
     gaze: Option<GazeStream>,
     asr: Option<StreamingAsr>,
+    /// Optional real sherpa-onnx streaming backend (env-configured).
+    sherpa_asr: Option<SherpaAsr>,
     autoload: ModelAutoload,
 }
 
@@ -200,6 +203,7 @@ impl AiService {
             host: DirectMlModelHost::new(device_id),
             gaze: None,
             asr: None,
+            sherpa_asr: None,
             autoload: ModelAutoload::default(),
         };
         if let Ok(dir) = std::env::var(MODEL_DIR_ENV) {
@@ -301,8 +305,10 @@ impl AiService {
             "models": models,
             "loadedModels": self.host.loaded_models(),
             "autoload": self.autoload.to_json(),
+            "sherpaAsr": SherpaAsr::status_json(),
+            "sherpaAsrActive": self.sherpa_asr.is_some(),
             "gazeStreamActive": self.gaze.is_some(),
-            "asrSessionActive": self.asr.is_some(),
+            "asrSessionActive": self.asr.is_some() || self.sherpa_asr.is_some(),
         })
     }
 
@@ -406,14 +412,30 @@ impl AiService {
     }
 
     /// `ai/asr/start` — create a fresh streaming ASR session with a token vocab.
+    ///
+    /// When `INFRAME_SHERPA_ONNX_DLL` + `INFRAME_SHERPA_ONNX_MODEL_DIR` are set,
+    /// this opens the real sherpa-onnx streaming transducer bundle instead of
+    /// the builtin single-graph adapter.
     pub fn asr_start(&mut self, p: AsrStartParams) -> Result<Value, AiError> {
+        self.asr = None;
+        self.sherpa_asr = None;
+        if SherpaAsr::configured() {
+            let session = SherpaAsr::open()?;
+            let version = session.library_version();
+            self.sherpa_asr = Some(session);
+            let mut out = json!({ "active": true, "backend": "sherpa-onnx" });
+            if let Some(v) = version {
+                out["libraryVersion"] = json!(v);
+            }
+            return Ok(out);
+        }
         let mut cfg = StreamingAsrConfig::new(p.vocab);
         if let Some(t) = p.speech_rms_threshold {
             cfg.speech_rms_threshold = t;
         }
         let stream = StreamingAsr::with_energy_vad(cfg)?;
         self.asr = Some(stream);
-        Ok(json!({ "active": true }))
+        Ok(json!({ "active": true, "backend": "builtin" }))
     }
 
     /// `ai/asr/push` — feed PCM16 mono 16 kHz audio; optionally flush at EOS.
@@ -431,6 +453,10 @@ impl AiService {
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
+        if let Some(sherpa) = self.sherpa_asr.as_mut() {
+            let result = sherpa.push_pcm16(&pcm, p.flush)?;
+            return Ok(sherpa_result_json(result, !pcm.is_empty()));
+        }
         let Self { host, asr, .. } = self;
         let stream = asr
             .as_mut()
@@ -451,6 +477,75 @@ impl AiService {
             "isSpeaking": stream.is_speaking(),
         }))
     }
+}
+
+fn sherpa_result_json(result: SherpaPushResult, had_audio: bool) -> Value {
+    const CONF: f32 = 0.9;
+    let words: Vec<Value> = result
+        .tokens
+        .iter()
+        .map(|t| {
+            json!({
+                "word": t.text,
+                "start_ms": t.start_ms,
+                "end_ms": t.end_ms,
+                "confidence": CONF,
+            })
+        })
+        .collect();
+    let mut events = Vec::new();
+    if !result.tokens.is_empty() {
+        events.push(json!({
+            "type": if result.is_final { "final" } else { "partial" },
+            "hypothesis": {
+                "utterance_id": result.utterance_id,
+                "revision": result.revision,
+                "is_final": result.is_final,
+                "segment_start_ms": result.segment_start_ms,
+                "segment_end_ms": result.segment_end_ms,
+                "words": words,
+                "text": result.text,
+            },
+        }));
+    }
+    let bindable: Vec<Value> = if result.is_final {
+        result
+            .tokens
+            .iter()
+            .map(|t| {
+                json!({
+                    "utterance_id": result.utterance_id,
+                    "word": t.text,
+                    "start_ms": t.start_ms,
+                    "end_ms": t.end_ms,
+                    "spoken_ts_ms": t.start_ms + t.end_ms.saturating_sub(t.start_ms) / 2,
+                    "confidence": CONF,
+                    "is_final": true,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_speaking = match result.vad_speech {
+        Some(speech) => speech,
+        None => had_audio && !result.endpoint,
+    };
+    let mut out = json!({
+        "events": events,
+        "bindableWords": bindable,
+        "isSpeaking": is_speaking,
+        "backend": "sherpa-onnx",
+        "text": result.text,
+    });
+    if let Some(speech) = result.vad_speech {
+        out["vad"] = json!({
+            "enabled": true,
+            "speaking": speech,
+            "completedSegments": result.vad_completed_segments,
+        });
+    }
+    out
 }
 
 fn asr_event_json(event: &AsrEvent) -> Value {

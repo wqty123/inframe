@@ -38,6 +38,7 @@ export type RGB = readonly [number, number, number];
 export interface PaperSample {
   readonly background: RGB;
   readonly margins: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number };
+  readonly fill?: RGB;
   readonly textColor?: RGB;
 }
 
@@ -191,14 +192,15 @@ export function derivePaperTheme(
   contentSize: { readonly width: number; readonly height: number },
 ): PaperTheme {
   const bg = sample.background;
+  const plateBase = sample.fill ?? bg;
   const darkText: RGB = [17, 24, 39];
   const lightText: RGB = [248, 250, 252];
-  const candidate = sample.textColor ?? (relativeLuminance(bg) > 0.35 ? darkText : lightText);
+  const candidate = sample.textColor ?? (relativeLuminance(plateBase) > 0.35 ? darkText : lightText);
   let fg = candidate;
-  let ratio = contrastRatio(bg, fg);
+  let ratio = contrastRatio(plateBase, fg);
   if (ratio < 4.5) {
     for (const fallback of [darkText, lightText, [0, 0, 0] as RGB, [255, 255, 255] as RGB]) {
-      const r = contrastRatio(bg, fallback);
+      const r = contrastRatio(plateBase, fallback);
       if (r > ratio) { ratio = r; fg = fallback; }
     }
   }
@@ -207,10 +209,11 @@ export function derivePaperTheme(
     : sample.margins.right >= contentSize.width + 12
       ? 'right_margin'
       : 'inside';
+  const plate = sample.fill ?? mix(bg, fg, 0.06);
   return {
-    background: rgbCss(mix(bg, fg, 0.06)),
+    background: rgbCss(plate),
     foreground: rgbCss(fg),
-    border: rgbCss(mix(bg, fg, 0.28)),
+    border: rgbCss(mix(plate, fg, 0.28)),
     leader: `rgba(${fg[0]}, ${fg[1]}, ${fg[2]}, 0.45)`,
     placement,
     contrastRatio: Number(ratio.toFixed(2)),

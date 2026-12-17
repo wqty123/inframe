@@ -182,10 +182,18 @@ function arrangeObjects(objects: Map<string, SpatialObject>, mutation: Extract<S
   const cy = bounds.y + bounds.height / 2;
   const sx = Math.max(1, bounds.width / 34);
   const sy = Math.max(1, bounds.height / 30);
+  const count = items.length;
   items.forEach((item, index) => {
-    const t = items.length === 1 ? 0 : (index / (items.length - 1)) * 2 * Math.PI;
-    const px = cx + sx * 16 * Math.sin(t) ** 3;
-    const py = cy - sy * (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    let px: number;
+    let py: number;
+    if (count === 1) {
+      px = cx;
+      py = cy;
+    } else {
+      const t = Math.PI + (index / count) * 2 * Math.PI;
+      px = cx + sx * 16 * Math.sin(t) ** 3;
+      py = cy - sy * (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    }
     objects.set(item.id, {
       ...item,
       box: { ...item.box, x: Math.round(px - item.box.width / 2), y: Math.round(py - item.box.height / 2) },

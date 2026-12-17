@@ -86,7 +86,32 @@ done inside the Rust/TypeScript workspace:
 | Autoload scan of `INFRAME_AI_MODEL_DIR` (nested/flat names, errors, missing) | unit-tested (`ai_service::tests::autoload_from_dir_reports_loaded_errors_and_missing`) |
 | ONNX graph I/O inspection and fail-closed contract validation (names, dtype, rank, dynamic dims) | unit-tested (`ai::onnx_inspect`) and exposed over `ai/validate-model` without a backend |
 | `onnx-directml` link + execution on ONNX Runtime 1.20.1 DirectML (synthetic graph) | live-verified on Windows 11 build 26200 (ignored test, see doc comment in `directml.rs`) |
-| Real upstream weights exported to these contracts and executed | **not done — blocking dependency described above** |
+| Real upstream weights exported to these contracts and executed | **ASR (P2-2) now uses the real upstream runtime/weights** via `INFRAME_SHERPA_ONNX_DLL` + `INFRAME_SHERPA_ONNX_MODEL_DIR` (+ optional `INFRAME_SHERPA_ONNX_VAD_MODEL`), verified live on Windows 11 build 26200 (`runtime/test/asr-sherpa-live-e2e.test.ts`); gaze/segmentation weights remain **not done — blocking dependency described above** |
+
+## Real sherpa-onnx ASR backend (P2-2, implemented)
+
+P2-2 does not go through the single-graph `sherpa-onnx/streaming-asr` contract above: the
+upstream bundle is multi-file (encoder/decoder/joiner/tokens.txt), so `native/win-layer1/src/ai/sherpa.rs`
+loads the upstream C API DLL dynamically and runs the real streaming transducer directly.
+
+- **Enable**: set both `INFRAME_SHERPA_ONNX_DLL` (path to `sherpa-onnx-c-api.dll`, sibling
+  `onnxruntime.dll` resolved from the DLL's own directory via `LoadLibraryExW` +
+  `LOAD_WITH_ALTERED_SEARCH_PATH`) and `INFRAME_SHERPA_ONNX_MODEL_DIR` (extracted upstream
+  bundle, e.g. `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`, preferring int8
+  encoder/joiner and fp32 decoder). Optionally set `INFRAME_SHERPA_ONNX_VAD_MODEL` to
+  `silero_vad.onnx` for real Silero VAD endpointing.
+- **Behaviour**: `ai/asr/start` returns `{active:true, backend:"sherpa-onnx", libraryVersion}`;
+  `ai/asr/push` returns partial/final hypotheses plus `bindableWords`
+  (`{utterance_id, word, start_ms, end_ms, spoken_ts_ms, confidence, is_final}`) and
+  `vad:{enabled, speaking, completedSegments}`. Without the env vars the builtin
+  `StreamingAsr` (energy VAD + single-graph `ModelHost` contract) remains the fallback.
+- **Verified assets** (not committed; provisioned locally): `sherpa-onnx` 2.0.4 wheel DLL +
+  `onnxruntime.dll` 1.32, upstream `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`
+  bundle, `silero_vad.onnx`, and a synthesized 16 kHz Chinese utterance. Live diagnostic:
+  `INFRAME_SHERPA_ASR_E2E backend=sherpa-onnx lib=2.0.4 vad=silero vad_segments=1
+  vad_speaking_pushes=37 chunks=44 partials=34 finals=1 text=这里没看懂请解释一下这个公事
+  words=这里没看懂请解释一下这个公事 anchor_word=懂@1199-2000ms fixation_ts=1800ms
+  target=f1 method=gaze deictic_lead_ts=1399ms`.
 
 ## Suggested export pipeline (when weights are provisioned)
 

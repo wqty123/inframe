@@ -252,6 +252,10 @@ pub struct InputMonitor {
     start_error: Option<String>,
     #[cfg(not(windows))]
     _priv: (),
+    /// Test-only per-monitor queue so unit tests never touch the process-wide
+    /// low-level hook queue (which parallel tests may drain).
+    #[cfg(test)]
+    test_queue: Mutex<Vec<SignalRecord>>,
 }
 
 impl InputMonitor {
@@ -261,14 +265,33 @@ impl InputMonitor {
         #[cfg(windows)]
         {
             match hook::HookHandle::start() {
-                Ok(h) => Self { handle: Some(h), start_error: None },
-                Err(e) => Self { handle: None, start_error: Some(e) },
+                Ok(h) => Self {
+                    handle: Some(h),
+                    start_error: None,
+                    #[cfg(test)]
+                    test_queue: Mutex::new(Vec::new()),
+                },
+                Err(e) => Self {
+                    handle: None,
+                    start_error: Some(e),
+                    #[cfg(test)]
+                    test_queue: Mutex::new(Vec::new()),
+                },
             }
         }
         #[cfg(not(windows))]
         {
-            Self { _priv: () }
+            Self {
+                _priv: (),
+                #[cfg(test)]
+                test_queue: Mutex::new(Vec::new()),
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_push_signal(&self, rec: SignalRecord) {
+        self.test_queue.lock().unwrap().push(rec);
     }
 
     pub fn is_active(&self) -> bool {
@@ -295,6 +318,13 @@ impl InputMonitor {
 
     /// Drains queued override signals. Returns `Err(code, message)` when the hook is down.
     pub fn poll(&self) -> Result<Vec<SignalRecord>, (String, String)> {
+        #[cfg(test)]
+        {
+            let mut q = self.test_queue.lock().unwrap();
+            if !q.is_empty() {
+                return Ok(std::mem::take(&mut *q));
+            }
+        }
         #[cfg(windows)]
         {
             if self.handle.is_none() {

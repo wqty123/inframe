@@ -1033,6 +1033,120 @@ mod tests {
             before_detach.render_frames, before_detach.visible_frames, before_detach.last_text_len
         );
     }
+    /// P3-2 live E2E (DirectX 12 backend): inject the `hudhook` overlay DLL
+    /// into a real D3D12 flip-model swapchain host (`inframe-dx12-fixture`),
+    /// prove the hooked `IDXGISwapChain::Present` runs the imgui render loop,
+    /// then request eject and prove the DLL unloads while the host survives.
+    ///
+    /// Requires `cargo build --bin inframe-dx12-fixture` and the built
+    /// `native/game-overlay` DLL.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires built inframe-dx12-fixture.exe and inframe_game_overlay.dll"]
+    fn live_game_overlay_dx12_inject_render_eject() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn find_up(start: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+            start
+                .ancestors()
+                .take(12)
+                .map(|dir| dir.join(rel))
+                .find(|candidate| candidate.is_file())
+        }
+        let current = std::env::current_exe().expect("current_exe");
+        let exe_dir = current.parent().expect("exe dir");
+        let fixture = find_up(exe_dir, "inframe-dx12-fixture.exe")
+            .expect("locate inframe-dx12-fixture.exe under target/debug");
+        let dll = find_up(exe_dir, "game-overlay/target/debug/inframe_game_overlay.dll")
+            .expect("locate game-overlay DLL under native/game-overlay/target/debug");
+        assert!(fixture.is_file(), "build the fixture first: {}", fixture.display());
+        assert!(dll.is_file(), "build the overlay DLL first: {}", dll.display());
+
+        let child = Command::new(&fixture)
+            .env("INFRAME_FIXTURE_MS", "25000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn dx12 fixture");
+        let pid = child.id();
+        let mut guard = ChildGuard(child);
+
+        // Give the fixture time to create its window, D3D12 device and swapchain.
+        std::thread::sleep(Duration::from_millis(1800));
+
+        let mut overlay = GameOverlay::with_config(
+            vec!["inframe-dx12-fixture.exe".into()],
+            Some(dll.clone()),
+        );
+        let status = overlay.attach("inframe-dx12-fixture").expect("attach overlay");
+        assert!(status.attached);
+        assert_eq!(status.pid, Some(pid));
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut frames = 0u32;
+        while Instant::now() < deadline {
+            frames = overlay.status().render_frames;
+            if frames > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(frames > 0, "hooked DX12 Present never ran the imgui render loop");
+
+        let text = "inframe dx12 overlay probe";
+        let published = overlay
+            .set_overlay(true, text, Some([20, 30, 120, 40]))
+            .expect("publish overlay state");
+        assert_eq!(published, text.len());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut visible = 0u32;
+        let mut last_len = 0u32;
+        while Instant::now() < deadline {
+            let s = overlay.status();
+            visible = s.visible_frames;
+            last_len = s.last_text_len;
+            if visible > 0 && last_len == text.len() as u32 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(visible > 0, "DLL never rendered a visible overlay state on DX12");
+        assert_eq!(last_len, text.len() as u32, "DLL read the wrong HUD text length");
+
+        let before_detach = overlay.status();
+        assert!(module_loaded_by(pid, "inframe_game_overlay.dll"));
+        let detached = overlay.detach();
+        assert!(!detached.attached);
+        assert_eq!(detached.render_frames, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut unloaded = false;
+        while Instant::now() < deadline {
+            if !module_loaded_by(pid, "inframe_game_overlay.dll") {
+                unloaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(unloaded, "overlay DLL was not unloaded after hook/detach");
+        std::thread::sleep(Duration::from_millis(300));
+        let still_running = guard.0.try_wait().expect("try_wait").is_none();
+        assert!(still_running, "host process exited after overlay ejection");
+        println!(
+            "INFRAME_GAME_OVERLAY_DX12_E2E pid={pid} render_frames={} visible_frames={} last_text_len={} ejected=true host_alive=true",
+            before_detach.render_frames, before_detach.visible_frames, before_detach.last_text_len
+        );
+    }
     /// P3-2 live E2E (OpenGL3 backend): inject the `hudhook` overlay DLL into
     /// a real WGL/OpenGL host, prove `opengl32!wglSwapBuffers` is detoured and
     /// the imgui render loop reads published state, then request eject and

@@ -76,7 +76,7 @@ use crate::sense::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSION: &str = "inframe-win-layer1/1";
@@ -328,7 +328,9 @@ pub struct Daemon {
     frames: FrameRegistry,
     hook: GameOverlay,
     prewarm: PrewarmState,
-    paint_streams: HashSet<String>,
+    /// Open `paint/stream` sessions → ids upserted by their deltas (so a
+    /// physical `input.nack` can abort and clear the partial overlay at once).
+    paint_streams: HashMap<String, Vec<String>>,
     last_capture_qpc_ms: u64,
     os_build: u32,
 }
@@ -355,7 +357,7 @@ impl Daemon {
             frames: FrameRegistry::default(),
             hook: GameOverlay::from_env(),
             prewarm: PrewarmState::new(),
-            paint_streams: HashSet::new(),
+            paint_streams: HashMap::new(),
             last_capture_qpc_ms: 0,
             os_build: crate::host::os_build_number(),
         }
@@ -716,7 +718,32 @@ impl Daemon {
                         }),
                     })
                     .collect();
-                Ok(json!({ "signals": signals, "nacks": nacks }))
+                // Physical takeover immediately aborts every open stream: mark
+                // them cancelled and drop any partially streamed overlay ops so
+                // the model's half-drawn answer cannot keep painting over the
+                // user's own input.
+                let mut cancelled_streams: Vec<String> = Vec::new();
+                let mut aborted_ops = 0usize;
+                if !nacks.is_empty() && !self.paint_streams.is_empty() {
+                    let open: Vec<(String, Vec<String>)> = self.paint_streams.drain().collect();
+                    let mut removals: Vec<PaintOp> = Vec::new();
+                    for (stream_id, ids) in open {
+                        cancelled_streams.push(stream_id);
+                        for id in ids {
+                            aborted_ops += 1;
+                            removals.push(PaintOp::Remove { id });
+                        }
+                    }
+                    if !removals.is_empty() {
+                        let _ = self.overlay_ref()?.apply(&removals);
+                    }
+                }
+                Ok(json!({
+                    "signals": signals,
+                    "nacks": nacks,
+                    "cancelledStreams": cancelled_streams,
+                    "abortedOps": aborted_ops,
+                }))
             }
             "ai/status" => {
                 if !self.enabled.ai {
@@ -910,30 +937,49 @@ impl Daemon {
                         if p.op.is_some() {
                             return Err(IpcError::new("INVALID_PARAMS", "begin must not carry an op"));
                         }
-                        self.paint_streams.insert(p.stream_id.clone());
+                        self.paint_streams.insert(p.stream_id.clone(), Vec::new());
                         0
                     }
                     "delta" => {
-                        if !self.paint_streams.contains(&p.stream_id) {
+                        if !self.paint_streams.contains_key(&p.stream_id) {
                             return Err(IpcError::new("INVALID_PARAMS", "delta requires a begun stream"));
                         }
                         let op = p.op.ok_or_else(|| IpcError::new("INVALID_PARAMS", "delta requires an op"))?;
+                        if let PaintOp::Upsert { id, .. } = &op {
+                            self.paint_streams
+                                .entry(p.stream_id.clone())
+                                .or_default()
+                                .push(id.clone());
+                        }
                         let report: ApplyReport = self.overlay_ref()?.apply(std::slice::from_ref(&op))?;
                         report.applied
                     }
                     "ready" => {
-                        if !self.paint_streams.remove(&p.stream_id) {
+                        if self.paint_streams.remove(&p.stream_id).is_none() {
                             return Err(IpcError::new("INVALID_PARAMS", "ready requires a begun stream"));
                         }
                         0
                     }
                     "cancelled" => {
-                        self.paint_streams.remove(&p.stream_id);
+                        let tracked: Vec<String> = self
+                            .paint_streams
+                            .remove(&p.stream_id)
+                            .unwrap_or_default();
+                        let mut removal_ids = tracked;
                         if let Some(PaintOp::Upsert { id, .. }) = p.op {
-                            let report: ApplyReport = self.overlay_ref()?.apply(&[PaintOp::Remove { id }])?;
-                            report.applied
-                        } else {
+                            if !removal_ids.contains(&id) {
+                                removal_ids.push(id);
+                            }
+                        }
+                        if removal_ids.is_empty() {
                             0
+                        } else {
+                            let removals: Vec<PaintOp> = removal_ids
+                                .into_iter()
+                                .map(|id| PaintOp::Remove { id })
+                                .collect();
+                            let report: ApplyReport = self.overlay_ref()?.apply(&removals)?;
+                            report.applied
                         }
                     }
                     other => return Err(IpcError::new("INVALID_PARAMS", format!("unknown paint phase '{other}'"))),
@@ -942,7 +988,7 @@ impl Daemon {
                     "phase": p.phase,
                     "applied": applied,
                     "activeCount": self.overlay_ref()?.info()?.active_ops,
-                    "active": self.paint_streams.contains(&p.stream_id),
+                    "active": self.paint_streams.contains_key(&p.stream_id),
                 }))
             }
             "hook/status" => {
@@ -1217,6 +1263,79 @@ mod tests {
             qpc_ms.push(v["result"]["captureQpcMs"].as_u64().expect("captureQpcMs"));
         }
         assert!(qpc_ms[1] > qpc_ms[0], "QPC timestamps must be strictly monotonic: {qpc_ms:?}");
+    }
+
+    #[test]
+    fn input_nack_cancels_open_streams_and_removes_partial_ops() {
+        let mut d = Daemon::new();
+        let (l, _) = d.handle_line(
+            r#"{"id":1,"method":"init","params":{"capabilities":{"overlay":true,"capture":false,"uia":false,"hotkey":false,"ocr":false,"input":true,"actions":false,"ai":false}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["overlay"]["hwnd"].as_i64().unwrap_or(0) != 0, "{v}");
+
+        // Two open streams paint partial ops; one stream completes (`ready`).
+        let req = |id: u32, phase: &str, op: &str| {
+            format!(r#"{{"id":{id},"method":"paint/stream","params":{{"streamId":"s-open","phase":"{phase}"{op}}}}}"#)
+        };
+        let (l, _) = d.handle_line(&req(2, "begin", ""));
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["ok"], true);
+        for (id, op_id) in [(3, "partial-a"), (4, "partial-b")] {
+            let op = format!(
+                r#","op":{{"op":"upsert","id":"{op_id}","rect":{{"x":0,"y":0,"width":10,"height":10}},"kind":"outline","content":"partial"}}"#
+            );
+            let (l, _) = d.handle_line(&req(id, "delta", &op));
+            let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+            assert_eq!(v["result"]["applied"], 1, "{v}");
+        }
+        let (l, _) = d.handle_line(r#"{"id":5,"method":"paint/stream","params":{"streamId":"s-done","phase":"begin"}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["ok"], true);
+        let (l, _) = d.handle_line(
+            r#"{"id":6,"method":"paint/stream","params":{"streamId":"s-done","phase":"delta","op":{"op":"upsert","id":"done-op","rect":{"x":20,"y":0,"width":10,"height":10},"kind":"outline","content":"done"}}}"#,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["ok"], true);
+        let (l, _) = d.handle_line(r#"{"id":7,"method":"paint/stream","params":{"streamId":"s-done","phase":"ready"}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["ok"], true);
+        let (l, _) = d.handle_line(r#"{"id":8,"method":"overlay/bounds","params":{}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["result"]["activeOps"], 3);
+
+        // Physical pointer takeover arrives on input/poll.
+        d.input
+            .as_ref()
+            .expect("input monitor")
+            .test_push_signal(crate::input::SignalRecord::PhysicalPointerTakeover { dx: 9, dy: -4 });
+        let (l, _) = d.handle_line(r#"{"id":9,"method":"input/poll","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["nacks"][0]["type"], "input.nack", "{v}");
+        assert_eq!(v["result"]["nacks"][0]["reason"], "physical_pointer_takeover", "{v}");
+        assert_eq!(v["result"]["cancelledStreams"], serde_json::json!(["s-open"]), "{v}");
+        assert_eq!(v["result"]["abortedOps"], 2, "{v}");
+
+        // Only the open stream's partial ops were removed; the completed op stays.
+        let (l, _) = d.handle_line(r#"{"id":10,"method":"overlay/bounds","params":{}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&l.unwrap()).unwrap()["result"]["activeOps"], 1);
+
+        // The cancelled stream must not accept further deltas.
+        let (l, _) = d.handle_line(
+            r#"{"id":11,"method":"paint/stream","params":{"streamId":"s-open","phase":"delta","op":{"op":"upsert","id":"late","rect":{"x":0,"y":0,"width":4,"height":4},"kind":"outline","content":"late"}}}"#,
+        );
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"]["code"], "INVALID_PARAMS", "{v}");
+
+        // Panic stop without any open stream reports empty receipts.
+        d.input
+            .as_ref()
+            .expect("input monitor")
+            .test_push_signal(crate::input::SignalRecord::DoubleEscPanicStop { interval_ms: 180 });
+        let (l, _) = d.handle_line(r#"{"id":12,"method":"input/poll","params":{}}"#);
+        let v: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        assert_eq!(v["result"]["nacks"][0]["reason"], "panic_stop", "{v}");
+        assert_eq!(v["result"]["cancelledStreams"], serde_json::json!([]), "{v}");
+        assert_eq!(v["result"]["abortedOps"], 0, "{v}");
+        d.handle_line(r#"{"id":13,"method":"shutdown","params":{}}"#);
     }
 
     #[test]

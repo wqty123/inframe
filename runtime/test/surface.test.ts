@@ -110,6 +110,20 @@ describe('P3 paper-adaptive rendering', () => {
     );
     assert.equal(dark.placement, 'right_margin');
     assert.ok(dark.contrastRatio >= 4.5);
+
+    // Local recolor: an explicit fill overrides the plate and re-checks AA contrast.
+    const recolored = derivePaperTheme(
+      { background: [245, 242, 235], margins: { left: 180, right: 40, top: 80, bottom: 60 }, fill: [255, 255, 255] },
+      { width: 160, height: 70 },
+    );
+    assert.equal(recolored.background, 'rgb(255, 255, 255)');
+    assert.ok(recolored.contrastRatio >= 4.5);
+    const darkFill = derivePaperTheme(
+      { background: [255, 255, 255], margins: { left: 180, right: 40, top: 80, bottom: 60 }, fill: [20, 24, 30] },
+      { width: 160, height: 70 },
+    );
+    assert.equal(darkFill.background, 'rgb(20, 24, 30)');
+    assert.ok(darkFill.contrastRatio >= 4.5);
   });
 
   it('samples a background ring and estimates whitespace from a host frame', () => {

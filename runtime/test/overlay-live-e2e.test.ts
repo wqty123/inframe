@@ -309,10 +309,11 @@ describe('issue #35 live desktop anchoring + paper rendering', { skip: !enabled 
       const pCenter = center(paragraph.box);
       const fCenter = center(formula.box);
 
-      // ASR word timing (deterministic stand-in for the sherpa-onnx word stream
-      // since real weights are unavailable) plus real gaze samples: the
-      // fixation at t_word - 200ms (= 1000ms) targets the formula, while
-      // earlier and later fixations must not leak into the word window.
+      // Deterministic ASR word timings (a real sherpa-onnx word stream is covered
+      // by asr-sherpa-live-e2e.test.ts) plus real gaze samples: the fixation at
+      // t_word - 200ms (= 1000ms) targets the formula, while earlier and later
+      // fixations must not leak into the word window (`这里` spans 1000–1200ms,
+      // so the gaze pinned at 1000ms is the word's leading edge).
       const word = { word: '这里', startMs: 1000, endMs: 1200 };
       const fusion = new ReferenceFusion()
         .pushGaze({ ts: 850, x: pCenter.x, y: pCenter.y, confidence: 0.9, sigmaPx: 14 })

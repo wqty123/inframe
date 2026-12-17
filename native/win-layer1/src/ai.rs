@@ -51,6 +51,7 @@ mod gaze;
 mod host;
 pub mod onnx_inspect;
 mod segment;
+pub mod sherpa;
 mod tensor;
 mod transform;
 

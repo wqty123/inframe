@@ -183,6 +183,9 @@ pub struct PaperAdaptiveStyle {
     /// Sampled page background in RGB 0..=255.
     pub background: Option<[u8; 3]>,
     pub margins: Option<PaperMargins>,
+    /// Optional explicit plate/fill color (e.g. local recolor of one spatial
+    /// object in a multi-round edit). `None` derives the 6% paper blend.
+    pub fill: Option<[u8; 3]>,
     /// Optional host-supplied text color; otherwise derived by WCAG contrast.
     pub text_color: Option<[u8; 3]>,
 }
@@ -232,25 +235,29 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 /// else dark/light by page luminance, with fallbacks until contrast >= 4.5.
 pub fn derive_paper_palette(style: &PaperAdaptiveStyle) -> PaperPalette {
     let bg = style.background.unwrap_or([255, 255, 255]);
+    // An explicit fill recolors the plate (and therefore the contrast target);
+    // otherwise the plate is a subtle blend into the sampled page background.
+    let plate_base = style.fill.unwrap_or(bg);
     let dark_text = [17u8, 24, 39];
     let light_text = [248u8, 250, 252];
     let mut fg = style
         .text_color
-        .unwrap_or(if relative_luminance(bg) > 0.35 { dark_text } else { light_text });
-    let mut ratio = contrast_ratio(bg, fg);
+        .unwrap_or(if relative_luminance(plate_base) > 0.35 { dark_text } else { light_text });
+    let mut ratio = contrast_ratio(plate_base, fg);
     if ratio < 4.5 {
         for fallback in [dark_text, light_text, [0, 0, 0], [255, 255, 255]] {
-            let r = contrast_ratio(bg, fallback);
+            let r = contrast_ratio(plate_base, fallback);
             if r > ratio {
                 ratio = r;
                 fg = fallback;
             }
         }
     }
+    let plate = style.fill.unwrap_or_else(|| mix_rgb(bg, fg, 0.06));
     PaperPalette {
-        plate: mix_rgb(bg, fg, 0.06),
+        plate,
         foreground: fg,
-        border: mix_rgb(bg, fg, 0.28),
+        border: mix_rgb(plate, fg, 0.28),
         contrast_hundredths: (ratio * 100.0).round() as u32,
     }
 }
@@ -1508,6 +1515,7 @@ mod tests {
             adaptive: Some(true),
             background: Some([250, 246, 238]),
             margins: None,
+            fill: None,
             text_color: None,
         };
         let pal = derive_paper_palette(&light);
@@ -1525,6 +1533,7 @@ mod tests {
             adaptive: Some(true),
             background: Some([20, 22, 26]),
             margins: None,
+            fill: None,
             text_color: None,
         };
         let dpal = derive_paper_palette(&dark);
@@ -1536,11 +1545,26 @@ mod tests {
             adaptive: Some(true),
             background: Some([255, 255, 255]),
             margins: None,
+            fill: None,
             text_color: Some([250, 250, 250]),
         };
         let fpal = derive_paper_palette(&low_contrast);
         assert!(fpal.contrast_hundredths >= 450);
         assert!(contrast_ratio([255, 255, 255], fpal.foreground) >= 4.5);
+
+        // Explicit fill (local recolor of one spatial object) overrides the
+        // plate while still guaranteeing WCAG-AA foreground contrast.
+        let filled = PaperAdaptiveStyle {
+            adaptive: Some(true),
+            background: Some([250, 246, 238]),
+            margins: None,
+            fill: Some([255, 255, 255]),
+            text_color: None,
+        };
+        let rpal = derive_paper_palette(&filled);
+        assert_eq!(rpal.plate, [255, 255, 255]);
+        assert!(rpal.contrast_hundredths >= 450);
+        assert!(contrast_ratio(rpal.plate, rpal.foreground) >= 4.5);
     }
 
     #[test]
@@ -1550,6 +1574,7 @@ mod tests {
             adaptive: Some(true),
             background: Some([248, 244, 236]),
             margins: None,
+            fill: None,
             text_color: None,
         };
         let mut s = OverlayState::new();
@@ -1969,6 +1994,7 @@ mod tests {
             adaptive: Some(true),
             background: Some(page_bg),
             margins: Some(PaperMargins { left: 120.0, right: 120.0, top: 40.0, bottom: 40.0 }),
+            fill: None,
             text_color: None,
         };
         let expected = derive_paper_palette(&style);
