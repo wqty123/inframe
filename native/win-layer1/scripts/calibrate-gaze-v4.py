@@ -160,7 +160,7 @@ if __name__ == '__main__':
         'source': 'openseeface-vendored-sidecar',
         'a': [float(v) for v in coef_x],
         'b': [float(v) for v in coef_y],
-        'samplesPerTarget': {name: len(values) for _, _, name in TARGETS},
+        'samplesPerTarget': {name: len(samples[name]) for _, _, name in TARGETS},
         'meanResidualNorm': float(err.mean()),
         'tsMs': int(time.time() * 1000),
     }
