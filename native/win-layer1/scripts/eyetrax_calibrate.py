@@ -1,4 +1,4 @@
-"""Zero-window gaze calibration (issue #67 P0-3).
+r"""Zero-window gaze calibration (issue #67 P0-3).
 
 Calibration targets are painted on Inframe's own borderless transparent overlay through
 the layer1 daemon pipe — no OpenCV window, no title bar, no taskbar entry, no focus
@@ -12,9 +12,7 @@ Requires: daemon running, user looking at the pulsing glints as they appear.
 """
 import argparse
 import json
-import queue
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -49,49 +47,64 @@ class OverlayTargets:
     """Paints calibration targets through the layer1 daemon's borderless overlay."""
 
     def __init__(self, pipe_path: str, rpc_timeout_s: float = 2.0):
-        self.pipe = open(pipe_path, 'r+b', buffering=0)
+        # pywin32 synchronous handles do not support a read timeout, while Python's
+        # blocking FileIO object serializes concurrent read/write operations and can
+        # deadlock a reader-thread design. PeekNamedPipe is deliberately polled here:
+        # calibration RPCs are rare and tiny, and every response wait remains bounded.
+        import win32con
+        import win32file
+        self.win32file = win32file
+        self.pipe = win32file.CreateFile(
+            pipe_path,
+            win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+            0,
+            None,
+            win32con.OPEN_EXISTING,
+            0,
+            None,
+        )
         self.next_id = 1
         self.rpc_timeout_s = max(0.1, rpc_timeout_s)
-        self.responses = queue.Queue()
-        self.reader = threading.Thread(target=self._read_loop, daemon=True)
-        self.reader.start()
-
-    def _read_loop(self) -> None:
-        while True:
-            try:
-                line = self.pipe.readline()
-            except Exception as exc:
-                self.responses.put((None, exc))
-                return
-            if not line:
-                self.responses.put((None, RuntimeError('daemon pipe closed')))
-                return
-            try:
-                self.responses.put((json.loads(line), None))
-            except Exception:
-                # Malformed daemon noise is irrelevant to calibration RPC matching.
-                continue
 
     def rpc(self, method: str, params: dict) -> dict:
+        import win32pipe
+
         rid = self.next_id
         self.next_id += 1
-        self.pipe.write((json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}) + '\n').encode())
-        self.pipe.flush()
+        payload = (json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}) + '\n').encode()
+        self.win32file.WriteFile(self.pipe, payload)
         deadline = time.monotonic() + self.rpc_timeout_s
+        buf = b''
         while True:
+            if b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                try:
+                    resp = json.loads(line)
+                except Exception:
+                    resp = None
+                if isinstance(resp, dict) and resp.get('id') == rid:
+                    if resp.get('error'):
+                        raise RuntimeError(resp['error'])
+                    return resp.get('result') or {}
+            try:
+                _data, available, _left = win32pipe.PeekNamedPipe(self.pipe, 0)
+            except Exception as exc:
+                raise RuntimeError(f'daemon pipe peek failed: {exc}') from exc
+            if available:
+                try:
+                    hr, chunk = self.win32file.ReadFile(self.pipe, available)
+                except Exception as exc:
+                    raise RuntimeError(f'daemon pipe read failed: {exc}') from exc
+                if hr:
+                    raise RuntimeError(f'daemon pipe read error {hr}')
+                if not chunk:
+                    raise RuntimeError('daemon pipe closed')
+                buf += chunk
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f'daemon pipe RPC {method} timed out after {self.rpc_timeout_s:.1f}s')
-            try:
-                resp, error = self.responses.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise TimeoutError(f'daemon pipe RPC {method} timed out after {self.rpc_timeout_s:.1f}s') from exc
-            if error is not None:
-                raise RuntimeError(f'daemon pipe read failed: {error}')
-            if resp.get('id') == rid:
-                if resp.get('error'):
-                    raise RuntimeError(resp['error'])
-                return resp.get('result') or {}
+            time.sleep(min(0.02, remaining))
 
     def show(self, x: int, y: int, target_id: str = 'gaze-cal-target') -> None:
         self.rpc('layer1.paint', {
@@ -114,7 +127,7 @@ class OverlayTargets:
     def close(self) -> None:
         self.hide()
         try:
-            self.pipe.close()
+            self.win32file.CloseHandle(self.pipe)
         except Exception:
             pass
 
