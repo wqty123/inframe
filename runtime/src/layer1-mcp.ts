@@ -8,6 +8,21 @@ import {
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { GazeSidecar } from './gaze-sidecar.js';
+
+/** Locate a python interpreter with EyeTrax installed without hardcoding any machine
+ * path (issue #67 P1): explicit env var wins, then a repo-adjacent venv, then PATH. */
+function probeEyetraxPython(): string {
+  const candidates = [
+    join(process.cwd(), '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+    join(process.cwd(), '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+    'python.exe',
+    'python',
+  ];
+  for (const candidate of candidates) {
+    if (candidate.includes('python.exe') && existsSync(candidate)) return candidate;
+  }
+  return 'python';
+}
 import {
   Layer1RuntimeActionDriver,
   Layer1RuntimeConnector,
@@ -77,7 +92,7 @@ export async function startLayer1McpRuntime(
     // picked up automatically. No hand-rolled calibration glue exists anywhere anymore.
     if (!sidecarDisabled) {
       const pythonExe = process.env.INFRAME_GAZE_PYTHON
-        ?? 'D:\\projects\\eyetrax-venv\\Scripts\\python.exe';
+        ?? probeEyetraxPython();
       const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
         ?? join(process.cwd(), '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
       if (existsSync(pythonExe) && existsSync(scriptPath)) {

@@ -1102,7 +1102,11 @@ export class Layer1RuntimeConnector {
   }
 
   private maybeSegmentDeicticReference(event: NativeAsrWordEvent): void {
-    if (!DEICTIC_WORD.test(event.text.trim()) || this.segmentationInFlight) return;
+    // No hardcoded deictic wordlist gate (issue #67 P1): "左上角那个按钮" or "把这行删掉"
+    // are spatial references the regex never matched. Every deictic-classified utterance
+    // reaches binding; the attention engine's fixation-window scoring decides whether a
+    // confident target exists, and the upper LLM resolves the final semantics.
+    if (this.segmentationInFlight) return;
     const ref = this.runtime.attention.latestDeicticRef();
     if (!ref) return;
     const key = `${ref.phrase}:${ref.spokenTs}`;

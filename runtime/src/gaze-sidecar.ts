@@ -8,7 +8,7 @@
  * I-DT. This module only owns the subprocess lifecycle and event parsing — no gaze math.
  */
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
-import type { Readable } from 'node:stream';
+import type { Writable, Readable } from 'node:stream';
 
 export interface GazeSidecarSample {
   tsMs: number;
@@ -40,7 +40,7 @@ export interface GazeSidecarOptions {
 }
 
 export class GazeSidecar {
-  private child: ChildProcessByStdio<null, Readable, Readable> | null = null;
+  private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private buffer = '';
   private screenWidth = 0;
   private screenHeight = 0;
@@ -54,9 +54,9 @@ export class GazeSidecar {
     if (this.options.width) args.push('--width', String(this.options.width));
     if (this.options.height) args.push('--height', String(this.options.height));
     const child = spawn(this.options.pythonExe, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-    }) as ChildProcessByStdio<null, Readable, Readable>;
+    }) as unknown as ChildProcessByStdio<Writable, Readable, Readable>;
     this.child = child;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {

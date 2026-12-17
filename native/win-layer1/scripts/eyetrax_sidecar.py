@@ -186,7 +186,7 @@ def main() -> int:
                     float(window[0][0]),
                     float(window[-1][0]),
                     algorithm="I-DT",
-                    dispersion_threshold=45.0,  # px; matches the runtime dwell radius
+                    dispersion_threshold=dispersion_px,
                     min_fixation_duration=150.0,
                 )
                 if fix_df is not None and len(fix_df) > 0:

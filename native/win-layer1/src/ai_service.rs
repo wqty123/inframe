@@ -7,6 +7,7 @@
 
 #[cfg(windows)]
 use crate::ai::SherpaStreamingAsr;
+use rubato::{Resampler as _, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use crate::ai::{
     load_sherpa_api, AiError, AiResult, AsrWordEvent, DesktopElement, ImageFrame, MobileSam,
     MobileSamConfig, OmniParserConfig, OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost,
@@ -234,7 +235,6 @@ pub fn resample_mono(
     source_rate: u32,
     target_rate: u32,
 ) -> Vec<f32> {
-    use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 
     if channels == 0 || source_rate == 0 || target_rate == 0 {
         return Vec::new();
@@ -279,6 +279,72 @@ pub fn resample_mono(
 }
 
 
+
+/// Persistent streaming sinc resampler (issue #67 P1): constructing a SincFixedIn per
+/// 5ms audio block both thrashes the allocator and breaks filter phase continuity at
+/// block boundaries (audible crackle). Input accumulates into a pending buffer and is
+/// processed in fixed-size blocks, so the filter state survives across calls.
+pub struct StreamingResampler {
+    resampler: Option<SincFixedIn<f32>>,
+    ratio: f64,
+    input_block: usize,
+    pending: Vec<f32>,
+}
+
+impl StreamingResampler {
+    pub fn new(source_rate: u32, target_rate: u32) -> Self {
+        let input_block = (source_rate as usize / 100).max(64); // ~10ms blocks
+        let resampler = if source_rate == target_rate {
+            None
+        } else {
+            let params = SincInterpolationParameters {
+                sinc_len: 64,
+                f_cutoff: 0.95,
+                interpolation: SincInterpolationType::Linear,
+                oversampling_factor: 128,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            SincFixedIn::<f32>::new(
+                target_rate as f64 / source_rate as f64,
+                2.0,
+                params,
+                input_block,
+                1,
+            )
+            .ok()
+        };
+        Self {
+            resampler,
+            ratio: target_rate as f64 / source_rate.max(1) as f64,
+            input_block,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Feed mono samples; returns whatever complete output frames are available now.
+    /// Input shorter than one block is buffered for the next call instead of forcing a
+    /// short final block through a mismatched filter configuration.
+    pub fn push(&mut self, mono: &[f32]) -> Vec<f32> {
+        let Some(resampler) = self.resampler.as_mut() else {
+            return mono.to_vec();
+        };
+        self.pending.extend_from_slice(mono);
+        let mut out = Vec::with_capacity((mono.len() as f64 * self.ratio) as usize + 8);
+        while self.pending.len() >= self.input_block {
+            let block: Vec<f32> = self.pending.drain(..self.input_block).collect();
+            let waves = vec![block];
+            match resampler.process(&waves, None) {
+                Ok(mut processed) => {
+                    if let Some(channel) = processed.pop() {
+                        out.extend_from_slice(&channel);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
 
 pub struct AiService {
     config: AiServiceConfig,
@@ -675,7 +741,6 @@ fn asr_worker_loop(
 ) {
     set_worker_error(
         &shared,
-        false,
         Some("microphone ASR capture is only available on Windows".into()),
         false,
     );
@@ -841,6 +906,7 @@ fn run_asr_pipeline(
     let mut vad_speech_active = false;
     let mut trailing_silence_samples = 0_usize;
     let mut interleaved = Vec::with_capacity((source_rate as usize / 10).max(channels));
+    let mut streaming_resampler = StreamingResampler::new(source_rate, target_rate);
     while !stop.load(Ordering::SeqCst) {
         interleaved.clear();
         while let Some(sample) = audio_consumer.try_pop() {
@@ -859,7 +925,16 @@ fn run_asr_pipeline(
                     .unwrap_or_default();
                 tracing::warn!(count = input_errors, error = %detail, "microphone input stream errors");
             }
-            let samples = resample_mono(&interleaved, channels, source_rate, target_rate);
+            let frame_count = interleaved.len() / channels;
+            let mut mono = Vec::with_capacity(frame_count);
+            for frame in 0..frame_count {
+                let mut sum = 0.0f32;
+                for channel in 0..channels {
+                    sum += interleaved[frame * channels + channel];
+                }
+                mono.push(sum / channels as f32);
+            }
+            let samples = streaming_resampler.push(&mono);
             if samples.is_empty() {
                 continue;
             }
