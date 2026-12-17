@@ -74,6 +74,12 @@ export class GazeSidecar {
     }
   }
 
+  /** PID of the spawned python sidecar, for lifecycle registration with the daemon's
+   * connection-scoped Job Object (issue #68: kernel-level reaping, zero zombies). */
+  get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
   start(): void {
     if (this.child) return;
     this.reapOrphanedSidecars();

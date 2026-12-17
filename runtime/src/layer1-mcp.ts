@@ -138,6 +138,12 @@ export async function startLayer1McpRuntime(
         });
         try {
           gazeSidecar.start();
+          const pid = gazeSidecar.pid;
+          if (pid) {
+            // Fire-and-forget: the sidecar must never block runtime startup, and an
+            // untracked sidecar still self-terminates via the stdin watchdog.
+            void client.trackProcess(pid).catch(() => {});
+          }
         } catch {
           gazeSidecar = null;
         }

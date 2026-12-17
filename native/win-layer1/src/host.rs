@@ -98,6 +98,11 @@ pub struct JobGuard {
     handle: windows::Win32::Foundation::HANDLE,
 }
 
+// Kernel job-object handles are safe to use from any thread (assign/query/close are
+// all kernel-synchronized); the guard only ever stores and closes the handle.
+unsafe impl Send for JobGuard {}
+unsafe impl Sync for JobGuard {}
+
 #[cfg(windows)]
 impl Drop for JobGuard {
     fn drop(&mut self) {
@@ -137,6 +142,51 @@ pub fn install_kill_on_close_job() -> Result<JobGuard, String> {
             return Err(format!("AssignProcessToJobObject: {e} (last error {code:?})"));
         }
         Ok(JobGuard { handle: job })
+    }
+}
+
+
+/// Creates a kill-on-close Job Object WITHOUT assigning the current process:
+/// used per IPC client connection to herd externally spawned child processes
+/// (eyetrax sidecar, calibration helpers). When the owning connection drops, the
+/// guard is dropped and the kernel terminates every assigned process instantly —
+/// no powershell polling, no zombie red-line violations (issue #68).
+#[cfg(windows)]
+pub fn create_child_job() -> Result<JobGuard, String> {
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(None, windows::core::PCWSTR::null())
+            .map_err(|e| format!("CreateJobObjectW: {e}"))?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(e) = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return Err(format!("SetInformationJobObject: {e}"));
+        }
+        Ok(JobGuard { handle: job })
+    }
+}
+
+/// Assigns an external process (by pid) into a child job. Fails harmlessly when the
+/// process already exited or belongs to another job — the caller logs and moves on.
+#[cfg(windows)]
+pub fn assign_pid_to_job(job: &JobGuard, pid: u32) -> Result<(), String> {
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    unsafe {
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
+            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let result = AssignProcessToJobObject(job.handle, process);
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        result.map_err(|e| format!("AssignProcessToJobObject({pid}): {e}"))
     }
 }
 

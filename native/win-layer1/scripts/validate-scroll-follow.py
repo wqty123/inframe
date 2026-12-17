@@ -131,23 +131,37 @@ try:
         'anchor':{'hwnd':hwnd,'coordinateSpace':'clientNormalized','rect':{'x':.45,'y':.45,'width':.1,'height':.05}},
         'style':{'backgroundRgb':[255,0,255],'textRgb':[255,255,255],'accentRgb':[255,0,255]},
     })
-    time.sleep(1.2)
-
     cr = win32gui.GetClientRect(hwnd)
     left, top = win32gui.ClientToScreen(hwnd, (0, 0))
     cw, ch = cr[2] - cr[0], cr[3] - cr[1]
     cx, cy = left + int(cw * .5), top + int(ch * .475)
-    before = magenta_count((cx-20, cy-20, cx+20, cy+20))
+
+    # Anchored ink is rendered asynchronously through the native overlay after UIA
+    # registration and paint propagation. Poll the pixel oracle briefly instead of
+    # requiring the first fixed-time capture to include the already-composited frame.
+    before = 0
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        before = magenta_count((cx-20, cy-20, cx+20, cy+20))
+        if before > 100:
+            break
+        time.sleep(0.15)
 
     direction = -0.01 if initial_ratio >= 0.01 else 0.01
     target_ratio = min(1.0, max(0.0, initial_ratio + direction))
     set_scroll(str(target_ratio * 100.0))
-    time.sleep(1.2)
 
     scrollable_px = (ch / (view_percent / 100.0) - ch)
     expected_dy = int((initial_ratio - target_ratio) * scrollable_px)
-    after_original = magenta_count((cx-20, cy-20, cx+20, cy+20))
-    moved = magenta_count((cx-20, cy+expected_dy-25, cx+20, cy+expected_dy+25))
+    after_original = 0
+    moved = 0
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        after_original = magenta_count((cx-20, cy-20, cx+20, cy+20))
+        moved = magenta_count((cx-20, cy+expected_dy-25, cx+20, cy+expected_dy+25))
+        if after_original < before * 0.35 and moved > 100:
+            break
+        time.sleep(0.15)
     result = {
         'pass': before > 100 and after_original < before * 0.35 and moved > 100,
         'before': before,

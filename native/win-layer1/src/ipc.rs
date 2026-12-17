@@ -753,6 +753,13 @@ mod platform {
         daemon: Arc<Layer1Daemon>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Result<(), String> {
+        // Child-process herding (issue #68): the client may register spawned helper
+        // processes (eyetrax sidecar, calibration scripts) via layer1.trackProcess.
+        // They join a kill-on-close job owned by this connection; when the client
+        // disconnects — crash, restart, or clean exit — the kernel reaps them all
+        // in the same instant. No polling, no powershell, no zombies.
+        #[cfg(windows)]
+        let child_job = crate::host::create_child_job().ok();
         let (read_half, mut write_half) = tokio::io::split(pipe);
         let mut lines = BufReader::new(read_half).lines();
         while let Some(line) = lines
@@ -763,14 +770,41 @@ mod platform {
             if line.trim().is_empty() {
                 continue;
             }
+            #[cfg(windows)]
+            let tracked = if line.contains("\"layer1.trackProcess\"") {
+                serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("params").and_then(|p| p.get("pid")).and_then(|p| p.as_u64()))
+                    .map(|pid| {
+                        let result = child_job
+                            .as_ref()
+                            .ok_or_else(|| "child job unavailable".to_string())
+                            .and_then(|job| crate::host::assign_pid_to_job(job, pid as u32));
+                        match &result {
+                            Ok(()) => tracing::info!(pid, "child process joined connection-scoped job"),
+                            Err(err) => tracing::warn!(pid, error = %err, "trackProcess failed"),
+                        }
+                        result.is_ok()
+                    })
+            } else {
+                None
+            };
             let daemon = daemon.clone();
             let shutdown_tx = shutdown_tx.clone();
-            let response = tokio::task::spawn_blocking(move || match parse_request(&line) {
+            let response = if let Some(ok) = tracked {
+                let id = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
+                    .unwrap_or(0);
+                RpcResponse::ok(id, serde_json::json!({ "tracked": ok }))
+            } else {
+            tokio::task::spawn_blocking(move || match parse_request(&line) {
                 Ok(request) => daemon.handle_rpc(&request, &shutdown_tx),
                 Err(err) => RpcResponse::err(0, -32700, format!("parse error: {err}")),
             })
             .await
-            .map_err(|err| format!("IPC worker join failed: {err}"))?;
+            .map_err(|err| format!("IPC worker join failed: {err}"))?
+            };
             let mut encoded =
                 encode_response(&response).map_err(|err| format!("IPC encode failed: {err}"))?;
             encoded.push('\n');
