@@ -63,7 +63,7 @@ try:
             time.sleep(1.6)
             try:
                 result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
-                    'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':1400,
+                    'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':3000,
                 })
                 points.append(result['point'])
                 print(f"  captured confidence={result['confidence']:.2f} eye=({result['point']['eyeXNorm']:+.4f},{result['point']['eyeYNorm']:+.4f})", flush=True)
