@@ -76,6 +76,12 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
    * Job Object: when this IPC connection drops (runtime crash/restart/exit), the kernel
    * terminates the tracked process in the same instant — no zombie helpers (issue #68). */
   async trackProcess(pid: number): Promise<void> {
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) {
+      throw new Layer1RpcError(-32602, `layer1.trackProcess requires a positive uint32 pid, got ${pid}`);
+    }
+    if (pid === process.pid) {
+      throw new Layer1RpcError(-32602, 'refusing to track the runtime process itself');
+    }
     await this.call('layer1.trackProcess', { pid });
   }
 

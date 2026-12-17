@@ -181,8 +181,29 @@ export async function startLayer1McpRuntime(
       });
     }
   } catch (error) {
-    await connector.close();
-    await runtime.stop();
+    // Startup may fail after the gaze sidecar has already spawned (for example when the
+    // MCP port is occupied). Best-effort clean up every owned resource so a failed boot
+    // cannot leave the webcam/process tree behind; never let cleanup mask the boot error.
+    try {
+      gazeSidecar?.stop();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      if (transportHandle) await transportHandle.close();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      await connector.close();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      await runtime.stop();
+    } catch {
+      // best-effort startup cleanup
+    }
     throw error;
   }
 
@@ -197,10 +218,22 @@ export async function startLayer1McpRuntime(
     close: async () => {
       if (closed) return;
       closed = true;
-      gazeSidecar?.stop();
-      if (transportHandle) await transportHandle.close();
-      await connector.close();
-      await runtime.stop();
+      const errors: unknown[] = [];
+      const attempt = async (step: () => void | Promise<void>): Promise<void> => {
+        try {
+          await step();
+        } catch (error) {
+          errors.push(error);
+        }
+      };
+      await attempt(() => gazeSidecar?.stop());
+      await attempt(async () => {
+        if (transportHandle) await transportHandle.close();
+      });
+      await attempt(() => connector.close());
+      await attempt(() => runtime.stop());
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'multiple Layer1 MCP runtime cleanup steps failed');
     },
   };
 }

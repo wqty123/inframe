@@ -100,6 +100,18 @@ describe('Windows Layer 1 IPC runtime client', () => {
     client.close();
   });
 
+  it('rejects degenerate trackProcess registrations before touching IPC', async () => {
+    const client = new WindowsLayer1IpcClient({
+      connectTransport: () => {
+        throw new Error('transport must not be used for invalid registrations');
+      },
+    });
+    await assert.rejects(client.trackProcess(process.pid), /runtime process itself/);
+    for (const pid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 0x1_0000_0000]) {
+      await assert.rejects(client.trackProcess(pid), /positive uint32 pid/);
+    }
+  });
+
   it('maps UIA/OCR to zero-scenario candidates and drives reversible remote actions', async () => {
     const native: NativeObserveResult = {
       tsMs: 10,
