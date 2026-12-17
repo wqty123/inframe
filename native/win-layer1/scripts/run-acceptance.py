@@ -68,8 +68,13 @@ def ensure_capture_visible_daemon():
     env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
     exe = Path('D:/projects/inframe-integrated/native/win-layer1/target/debug/win-layer1.exe')
     log = open('D:/projects/win-layer1-daemon.log', 'ab')
+    # CREATE_BREAKAWAY_FROM_JOB: the orchestrating shell may run inside a kill-on-close
+    # Job Object; without breakaway the daemon inherits membership and is killed the
+    # moment the orchestrator command finishes — the daemon process simply vanishes
+    # minutes after acceptance, pipe and all (root cause of the recurring dead-pipe ghost).
+    daemon_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x01000000
     subprocess.Popen([str(exe)], env=env, stdout=log, stderr=log,
-                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                     creationflags=daemon_flags)
     deadline = time.time() + 25
     while time.time() < deadline:
         try:
@@ -102,7 +107,7 @@ def main():
         subprocess.Popen(['node', 'D:/projects/inframe-integrated/runtime/dist/src/layer1-mcp-main.js'],
                          cwd='D:/projects/inframe-integrated/runtime',
                          stdout=mcp_log, stderr=mcp_log,
-                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x01000000)
         import urllib.request
         deadline = time.time() + 20
         while time.time() < deadline:
