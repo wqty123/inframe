@@ -3,7 +3,7 @@
 - Upstream repository: https://github.com/emilianavt/OpenSeeFace
 - License: BSD 2-Clause (see `LICENSE`, plus bundled third-party licenses in `Licenses/`)
 - Vendored at commit: `50c09741897010faad721a218b2bbe14ecad6251` (2026-09-18)
-- Vendored files: `tracker.py`, `model.py`, `similaritytransform.py`, `input_reader.py` — byte-for-byte upstream, no modifications.
+- Vendored files: `tracker.py`, `model.py`, `similaritytransform.py`, `input_reader.py`, `retinaface.py` — byte-for-byte upstream, no modifications.
 
 ## Localization patches
 
