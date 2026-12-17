@@ -66,6 +66,7 @@ pub struct QuizHitRegion {
 struct QuizRegistry {
     regions: Vec<QuizHitRegion>,
     selections: std::collections::HashMap<String, Vec<String>>,
+    multi_select: std::collections::HashMap<String, bool>,
     events: Vec<crate::protocol::UiEvent>,
 }
 
@@ -115,9 +116,13 @@ pub fn sync_quiz_regions(quiz_patches: &[(String, crate::protocol::Rect, Vec<(St
                 });
             }
         }
-        // Drop selections for vanished cards.
+        // Drop selections for vanished cards; refresh multi-select semantics.
         let live: std::collections::HashSet<&String> = quiz_patches.iter().map(|(id, _, _, _)| id).collect();
         reg.selections.retain(|id, _| live.contains(id));
+        reg.multi_select.retain(|id, _| live.contains(id));
+        for (patch_id, _, _, multi) in quiz_patches {
+            reg.multi_select.insert(patch_id.clone(), *multi);
+        }
     }
 }
 
@@ -134,10 +139,13 @@ pub fn quiz_handle_click(x: i32, y: i32) {
             }
         }
         if let Some((patch_id, option_id)) = hit {
+            let multi = reg.multi_select.get(&patch_id).copied().unwrap_or(false);
             let selected = reg.selections.entry(patch_id.clone()).or_default();
-            // v1 single-select semantics: clicking replaces; clicking the active one deselects.
             if selected.contains(&option_id) {
+                // Clicking an active option always deselects it.
                 selected.retain(|o| o != &option_id);
+            } else if multi {
+                selected.push(option_id.clone());
             } else {
                 selected.clear();
                 selected.push(option_id.clone());

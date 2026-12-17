@@ -229,8 +229,12 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
     let mut should_refresh = false;
     let cached = if let Ok(mut cache) = cache.lock() {
         let cached = cache.entries.get(&hwnd_value).copied();
+        // 33ms staleness (issue #69 upgrade A, pragmatic increment): anchored ink must
+        // track document scrolling within a frame or two at 30Hz capture. Probing is
+        // already isolated on workers so the tighter window costs no realtime latency —
+        // the full event-driven UIA subscription remains the follow-up for zero-lag.
         let stale = cached
-            .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(100))
+            .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(33))
             .unwrap_or(true);
         if stale && cache.pending.insert(hwnd_value) {
             should_refresh = true;
