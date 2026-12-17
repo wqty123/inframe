@@ -79,6 +79,18 @@ def main() -> int:
             calibrated = False
 
     screen_w, screen_h = get_screen_size()
+    # DPI-adaptive I-DT dispersion (issue #66): scale the 45px@96dpi reference by the
+    # actual vertical DPI ratio so fixation windows track visual angle, not raw pixels.
+    dispersion_px = 45.0
+    try:
+        import ctypes
+        hdc = ctypes.windll.user32.GetDC(0)
+        dpi_y = ctypes.windll.gdi32.GetDeviceCaps(hdc, 90)  # LOGPIXELSY
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        if dpi_y > 0:
+            dispersion_px = 45.0 * max(1.0, dpi_y / 96.0)
+    except Exception:
+        pass
     kalman = make_kalman()
     smoother = KalmanSmoother(kalman)
 
