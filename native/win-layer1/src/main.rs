@@ -13,51 +13,21 @@ async fn main() {
     // repeats this defensively, but capture/UIA/hotkey threads can start racing it, so the
     // binary entrypoint establishes PerMonitorV2 first: every Win32 rect, UIA bounding box
     // and WGC pixel then share one physical-pixel coordinate space on mixed-DPI desktops.
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::UI::HiDpi::{
-            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        };
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let dpi_ok = win_layer1::host::enable_dpi_awareness();
+    if !dpi_ok {
+        tracing::warn!("Per-Monitor-V2 DPI awareness unavailable; coordinates may be virtualised");
     }
 
-    // Job Object self-containment: the daemon and every child it spawns (sidecars,
-    // helpers) join a job configured with KILL_ON_JOB_CLOSE, so a crashing or killed
-    // daemon can never strand zombie overlays/capture threads behind. The job handle is
-    // kept in a leaked box for the process lifetime — closing it is what triggers the
-    // kill-on-close semantics, and process exit closes it implicitly only after all
-    // member processes are already terminating.
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-            JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        use windows::Win32::System::Threading::GetCurrentProcess;
-        let job = CreateJobObjectW(None, None);
-        if let Ok(job) = job {
-            if !job.is_invalid() {
-                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let ok = SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                if ok.is_ok() {
-                    match AssignProcessToJobObject(job, GetCurrentProcess()) {
-                        Ok(()) => {
-                            tracing::info!("daemon joined kill-on-close job object");
-                            Box::leak(Box::new(job));
-                        }
-                        Err(err) => tracing::warn!(error = %err, "job object assignment failed; zombie containment degraded"),
-                    }
-                }
-            }
+    let _job_guard = match win_layer1::host::install_kill_on_close_job() {
+        Ok(guard) => {
+            tracing::info!("daemon joined kill-on-close job object");
+            Some(guard)
         }
-    }
+        Err(err) => {
+            tracing::warn!(error = %err, "kill-on-close job object unavailable");
+            None
+        }
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(

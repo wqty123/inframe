@@ -8,6 +8,7 @@ pub mod ai;
 pub mod ai_service;
 pub mod document;
 pub mod input_preemption;
+pub mod host;
 pub mod ipc;
 pub mod overlay;
 pub mod protocol;
