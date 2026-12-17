@@ -34,6 +34,20 @@ def paint_at(pid,x,y):
 def style_of(obs,pid):
     return next((op.get('style') for op in obs.get('activeOverlays',[]) if op.get('id')==pid),None)
 
+def wait_style(pid,timeout=1.8):
+    """Paint commits asynchronously through MCP→runtime→native. Poll briefly rather
+    than treating one early observe snapshot as a missing surface."""
+    deadline=time.time()+timeout
+    obs={}
+    style=None
+    while time.time()<deadline:
+        obs=tool('inframe.observe',{})
+        style=style_of(obs,pid)
+        if style is not None:
+            break
+        time.sleep(.1)
+    return obs,style
+
 rpc('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'adaptive-validation','version':'1'}})
 old_pos=win32api.GetCursorPos()
 
@@ -61,19 +75,16 @@ try:
     tool('inframe.paint',{'op':{'op':'clear_all'}})
     win32api.SetCursorPos((cx,cy)); root.update(); time.sleep(.55)
     paint_at('adaptive-white',cx,cy)
-    obs=tool('inframe.observe',{})
-    white_style=style_of(obs,'adaptive-white')
+    _white_obs,white_style=wait_style('adaptive-white')
     root.configure(bg='#181c20')
     for child in root.winfo_children(): child.configure(bg='#181c20',fg='white')
     foreground(hwnd); win32api.SetCursorPos((cx+1,cy)); root.update(); time.sleep(.55)
     paint_at('adaptive-dark',cx+1,cy)
-    obs=tool('inframe.observe',{})
-    dark_style=style_of(obs,'adaptive-dark')
+    _dark_obs,dark_style=wait_style('adaptive-dark')
     root.configure(bg='#f0dcb4')
     foreground(hwnd); win32api.SetCursorPos((cx+2,cy)); root.update(); time.sleep(.55)
     paint_at('adaptive-sepia',cx+2,cy)
-    obs=tool('inframe.observe',{})
-    sepia_style=style_of(obs,'adaptive-sepia')
+    obs,sepia_style=wait_style('adaptive-sepia')
     checks={
         'white_surface_adapted': white_style is not None and lum(white_style.get('backgroundRgb'))>180 and lum(white_style.get('textRgb'))<100,
         'dark_surface_adapted': dark_style is not None and lum(dark_style.get('backgroundRgb'))<100 and lum(dark_style.get('textRgb'))>180,

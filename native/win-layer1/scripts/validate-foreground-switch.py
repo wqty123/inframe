@@ -109,6 +109,19 @@ def region_bbox(hwnd, delay=0.16):
     time.sleep(delay)
     return region_rects(hwnd).get('bbox')
 
+def wait_region_bbox(hwnd, predicate, timeout=1.5):
+    """Poll the asynchronously updated WinEvent region instead of sampling one fixed
+    instant. Desktop foreground changes are delivered asynchronously and can legitimately
+    take more than one frame under acceptance-suite load."""
+    deadline = time.time() + timeout
+    latest = None
+    while time.time() < deadline:
+        latest = region_rects(hwnd).get('bbox')
+        if predicate(latest):
+            break
+        time.sleep(0.06)
+    return latest
+
 def set_foreground(hwnd):
     """Best-effort foreground activation from a non-interactive automation process."""
     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -176,7 +189,7 @@ try:
         },
     })
     overlay = overlay_hwnd()
-    initial = region_bbox(overlay)
+    initial = wait_region_bbox(overlay, lambda rect: rect is not None and rect.get('width', 0) > 0 and rect.get('height', 0) > 0)
     result['initialVisible'] = {'actual': initial, 'pass': initial is not None and initial.get('width', 0) > 0 and initial.get('height', 0) > 0}
 
     # Alt+Tab acceptance: the host loses foreground, even if the new application does not
@@ -184,12 +197,12 @@ try:
     set_foreground(other_hwnd)
     other.update()
     root.update()
-    hidden = region_bbox(overlay, 0.3)
+    hidden = wait_region_bbox(overlay, lambda rect: rect is None or rect.get('width', 0) == 0 or rect.get('height', 0) == 0)
     result['foregroundSwitchHide'] = {'actual': hidden, 'pass': hidden is None or hidden.get('width', 0) == 0 or hidden.get('height', 0) == 0}
 
     set_foreground(host)
     root.update()
-    restored = region_bbox(overlay, 0.3)
+    restored = wait_region_bbox(overlay, lambda rect: rect is not None and rect.get('width', 0) > 0 and rect.get('height', 0) > 0)
     result['restoreToHost'] = {'actual': restored, 'pass': restored is not None and restored.get('width', 0) > 0 and restored.get('height', 0) > 0}
     result['pass'] = all(item.get('pass') for item in (result['initialVisible'], result['foregroundSwitchHide'], result['restoreToHost']))
 finally:
