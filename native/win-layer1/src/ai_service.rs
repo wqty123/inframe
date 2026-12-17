@@ -1220,8 +1220,11 @@ fn run_asr_pipeline(
     // glitch into a repeating overrun. Count errors here and emit a throttled summary in
     // the worker loop instead.
     let input_error_count = Arc::new(AtomicU64::new(0));
+    let last_input_error = Arc::new(std::sync::Mutex::new(String::new()));
     let err_count_f32 = Arc::clone(&input_error_count);
     let err_count_i16 = Arc::clone(&input_error_count);
+    let last_err_f32 = Arc::clone(&last_input_error);
+    let last_err_i16 = Arc::clone(&last_input_error);
     let stream = match sample_format {
         SampleFormat::F32 => {
             device.build_input_stream(
@@ -1230,8 +1233,11 @@ fn run_asr_pipeline(
                     // Lock-free copy only: no heap allocation or blocking in the realtime callback.
                     let _ = audio_producer.push_iter(data.iter().copied());
                 },
-                move |_err| {
+                move |err| {
                     err_count_f32.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut slot) = last_err_f32.lock() {
+                        *slot = err.to_string();
+                    }
                 },
                 None,
             )
@@ -1244,8 +1250,11 @@ fn run_asr_pipeline(
                     let _ = audio_producer
                         .push_iter(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 },
-                move |_err| {
+                move |err| {
                     err_count_i16.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut slot) = last_err_i16.lock() {
+                        *slot = err.to_string();
+                    }
                 },
                 None,
             )
@@ -1281,7 +1290,11 @@ fn run_asr_pipeline(
         {
             let input_errors = input_error_count.swap(0, Ordering::Relaxed);
             if input_errors > 0 {
-                tracing::warn!(count = input_errors, "microphone input stream errors");
+                let detail = last_input_error
+                    .lock()
+                    .map(|slot| slot.clone())
+                    .unwrap_or_default();
+                tracing::warn!(count = input_errors, error = %detail, "microphone input stream errors");
             }
             let samples = resample_mono_linear(&interleaved, channels, source_rate, target_rate);
             if samples.is_empty() {
