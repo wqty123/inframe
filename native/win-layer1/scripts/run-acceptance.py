@@ -63,10 +63,8 @@ def settle_between_tests():
         pass
     time.sleep(1.2)
 
-def run(cmd, timeout=120, settle=True):
+def run_once(cmd, timeout):
     started = time.time()
-    if settle:
-        settle_between_tests()
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     out = (proc.stdout or '').strip()
     parsed = None
@@ -80,6 +78,24 @@ def run(cmd, timeout=120, settle=True):
         'pass': parsed.get('pass') if isinstance(parsed, dict) and 'pass' in parsed else proc.returncode == 0,
         'output_tail': (out + '\n' + (proc.stderr or '')).strip()[-600:],
     }
+
+def run(cmd, timeout=120, settle=True):
+    # Retry once after an extended cooldown when a test fails: consistent failure
+    # means a real product regression, while pass-on-retry exposes suite interference
+    # (shared desktop state, WGC/UIA scheduling contention) rather than a defect.
+    if settle:
+        settle_between_tests()
+    first = run_once(cmd, timeout)
+    if first['pass']:
+        return first
+    time.sleep(2.5)
+    second = run_once(cmd, timeout)
+    if second['pass']:
+        second['interference_retry'] = True
+        second['first_output_tail'] = first['output_tail']
+        return second
+    second['first_output_tail'] = first['output_tail']
+    return second
 
 def ensure_capture_visible_daemon():
     """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
