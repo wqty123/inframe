@@ -10,6 +10,7 @@ Usage:
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import win32file
 
 PIPE = r'\\.\pipe\inframe-layer1-v2'
 REPO_ROOT = Path(__file__).resolve().parents[3]
-WORK_ROOT = REPO_ROOT.parent
+WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
 
 
 class Pipe:
