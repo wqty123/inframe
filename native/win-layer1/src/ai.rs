@@ -437,7 +437,8 @@ pub struct FaceLandmarks {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EyeGazeFeatures {
-    /// Pupil positions inside each aligned 32x32 eye crop, normalized to `[0,1]`.
+    /// Pupil offsets from each eye-corner midpoint in units of the inter-corner distance.
+    /// Head-pose invariant: near zero when looking straight, roughly ±0.5 at extreme gaze.
     pub right_x_norm: f32,
     pub right_y_norm: f32,
     pub left_x_norm: f32,
@@ -518,14 +519,14 @@ impl OpenSeeFaceGaze {
         frame: ImageFrame<'_>,
         landmarks: &[Landmark],
     ) -> AiResult<EyeGazeFeatures> {
-        let right = prepare_openseeface_eye(
+        let (right, right_transform) = prepare_openseeface_eye(
             frame,
             landmarks,
             self.config.right_eye_corner_indices,
             false,
             self.config.normalization,
         )?;
-        let left = prepare_openseeface_eye(
+        let (left, left_transform) = prepare_openseeface_eye(
             frame,
             landmarks,
             self.config.left_eye_corner_indices,
@@ -537,7 +538,26 @@ impl OpenSeeFaceGaze {
         let input = Tensor::from_array((vec![2_i64, 3, 32, 32], batch))?;
         let outputs = self.gaze_session.run(ort::inputs![input])?;
         let (_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-        decode_openseeface_gaze(data)
+        let crop_features = decode_openseeface_gaze(data)?;
+        // Project pupil positions out of the volatile crop coordinate system into
+        // head-pose-invariant eye-relative features. Crop-space coordinates compress the
+        // usable signal into a few percent of range and let crop alignment noise dominate,
+        // which is what made affine screen calibration diverge in practice.
+        let (right_fx, right_fy) = right_transform.normalized_pupil_feature(
+            crop_features.right_x_norm * 32.0,
+            crop_features.right_y_norm * 32.0,
+        );
+        let (left_fx, left_fy) = left_transform.normalized_pupil_feature(
+            crop_features.left_x_norm * 32.0,
+            crop_features.left_y_norm * 32.0,
+        );
+        Ok(EyeGazeFeatures {
+            right_x_norm: right_fx,
+            right_y_norm: right_fy,
+            left_x_norm: left_fx,
+            left_y_norm: left_fy,
+            confidence: crop_features.confidence,
+        })
     }
 
     pub fn infer_gaze(
@@ -914,13 +934,55 @@ fn sample_bilinear(frame: ImageFrame<'_>, x: f32, y: f32) -> (f32, f32, f32) {
     (rgb[0], rgb[1], rgb[2])
 }
 
-fn prepare_openseeface_eye(
+/// Geometry of the aligned 32x32 eye crop in source-frame coordinates. Keeping the
+/// transform alongside the crop lets the gaze decoder project pupil positions back into
+/// the frame and express them relative to the eye itself, which is what makes the feature
+/// invariant to head translation and scale.
+#[derive(Debug, Clone, Copy)]
+struct EyeCropTransform {
+    center_x: f32,
+    center_y: f32,
+    radius_x: f32,
+    radius_y: f32,
+    sin: f32,
+    cos: f32,
+    distance: f32,
+    flip: bool,
+}
+
+impl EyeCropTransform {
+    /// Project a pupil position in crop pixel coordinates `[0,32]` back into frame pixels.
+    fn pupil_to_frame(&self, crop_x: f32, crop_y: f32) -> (f32, f32) {
+        let mut local_x = crop_x / 32.0 * self.radius_x * 2.0 - self.radius_x;
+        let local_y = crop_y / 32.0 * self.radius_y * 2.0 - self.radius_y;
+        if self.flip {
+            local_x = -local_x;
+        }
+        (
+            self.center_x + local_x * self.cos - local_y * self.sin,
+            self.center_y + local_x * self.sin + local_y * self.cos,
+        )
+    }
+
+    /// Head-pose-invariant gaze feature: pupil offset from the eye-corner midpoint in
+    /// units of the inter-corner distance. Pure gaze rotation moves the pupil inside the
+    /// eye while the corners stay fixed, so this feature isolates gaze direction from
+    /// head translation, scale, and crop alignment noise.
+    fn normalized_pupil_feature(&self, crop_x: f32, crop_y: f32) -> (f32, f32) {
+        let (frame_x, frame_y) = self.pupil_to_frame(crop_x, crop_y);
+        (
+            (frame_x - self.center_x) / self.distance,
+            (frame_y - self.center_y) / self.distance,
+        )
+    }
+}
+
+fn eye_crop_transform(
     frame: ImageFrame<'_>,
     landmarks: &[Landmark],
     corner_indices: [usize; 2],
     flip: bool,
-    normalization: ImageNormalization,
-) -> AiResult<Vec<f32>> {
+) -> AiResult<EyeCropTransform> {
     let p1 = landmarks.get(corner_indices[0]).ok_or_else(|| {
         AiError::ModelOutput(format!(
             "missing OpenSeeFace eye corner {}",
@@ -951,6 +1013,35 @@ fn prepare_openseeface_eye(
     let radius_y = distance * 0.5 * 1.2;
     let angle = dy.atan2(dx);
     let (sin, cos) = angle.sin_cos();
+    Ok(EyeCropTransform {
+        center_x,
+        center_y,
+        radius_x,
+        radius_y,
+        sin,
+        cos,
+        distance,
+        flip,
+    })
+}
+
+fn prepare_openseeface_eye(
+    frame: ImageFrame<'_>,
+    landmarks: &[Landmark],
+    corner_indices: [usize; 2],
+    flip: bool,
+    normalization: ImageNormalization,
+) -> AiResult<(Vec<f32>, EyeCropTransform)> {
+    let transform = eye_crop_transform(frame, landmarks, corner_indices, flip)?;
+    let EyeCropTransform {
+        center_x,
+        center_y,
+        radius_x,
+        radius_y,
+        sin,
+        cos,
+        ..
+    } = transform;
     let plane = 32 * 32;
     let mut out = vec![0.0f32; 3 * plane];
     for y in 0..32usize {
@@ -974,7 +1065,7 @@ fn prepare_openseeface_eye(
             }
         }
     }
-    Ok(out)
+    Ok((out, transform))
 }
 
 fn decode_openseeface_gaze(data: &[f32]) -> AiResult<EyeGazeFeatures> {
