@@ -119,30 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn openseeface_landmark_decoder_untransposes_heatmap_coordinates() {
-        let config = OpenSeeFaceConfig::default();
-        let plane = config.heatmap_size * config.heatmap_size;
-        let mut data = vec![0.0f32; config.landmark_count * 3 * plane];
-        for landmark in 0..config.landmark_count {
-            data[landmark * plane] = 0.1;
-        }
-        let landmark = 36;
-        let row = 10usize;
-        let column = 20usize;
-        let index = row * config.heatmap_size + column;
-        data[landmark * plane + index] = 0.95;
-        data[(config.landmark_count + landmark) * plane + index] = 0.5;
-        data[(config.landmark_count * 2 + landmark) * plane + index] = 0.5;
-
-        let decoded = decode_openseeface_landmarks(&data, &config).unwrap();
-        let point = decoded.points[landmark];
-        let expected_x = 223.0 * column as f32 / 27.0 / 224.0;
-        let expected_y = 223.0 * row as f32 / 27.0 / 224.0;
-        assert!((point.x_norm - expected_x).abs() < 1e-5);
-        assert!((point.y_norm - expected_y).abs() < 1e-5);
-    }
-
-    #[test]
     fn row_detection_parser_filters_scores() {
         let rows = vec![0.0, 0.0, 10.0, 20.0, 0.7, 3.0, 1.0, 1.0, 2.0, 2.0, 0.1, 4.0];
         let detections = parse_row_detections(&rows, 2.0, 2.0, 0.5).unwrap();

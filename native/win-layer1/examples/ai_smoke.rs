@@ -1,15 +1,14 @@
 use std::path::PathBuf;
 
 use win_layer1::ai::{
-    load_sherpa_api, GazeCalibration, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig,
-    OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost, OpenSeeFaceConfig,
-    OpenSeeFaceDetectionConfig, OpenSeeFaceDetector, OpenSeeFaceGaze, PixelFormat, PointPrompt,
-    SherpaAsrConfig, SherpaStreamingAsr,
+    load_sherpa_api, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig, OmniParserDetector,
+    OnnxRuntimeConfig, OnnxRuntimeHost, PixelFormat, PointPrompt, SherpaAsrConfig,
+    SherpaStreamingAsr,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ai_smoke --landmark-model <lm_model*_opt.onnx> --gaze-model <mnv3_gaze32_split_opt.onnx> --face-image <cropped-face.(png|jpg)> [--detection-model <mnv3_detection_opt.onnx>] [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--mobilesam-encoder <mobile_sam_image_encoder.onnx> --mobilesam-decoder <sam_mask_decoder_single.onnx>] [--omniparser-model <omniparser_icon_detect.onnx>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt> [--asr-provider <cpu|directml>] [--asr-wav <speech.wav>]]"
+        "usage: ai_smoke [--onnxruntime <onnxruntime.dll>] [--device-id <n>] [--image <image.(png|jpg)> --mobilesam-encoder <mobile_sam_image_encoder.onnx> --mobilesam-decoder <sam_mask_decoder_single.onnx>] [--image <image.(png|jpg)> --omniparser-model <omniparser_icon_detect.onnx>] [--sherpa-library <sherpa-onnx-c-api.dll> --asr-encoder <encoder.onnx> --asr-decoder <decoder.onnx> --asr-joiner <joiner.onnx> --asr-tokens <tokens.txt> [--asr-provider <cpu|directml>] [--asr-wav <speech.wav>]]"
     );
     std::process::exit(2);
 }
@@ -86,120 +85,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         usage();
     }
 
-    let landmark_model = required_path(&args, "--landmark-model");
-    let gaze_model = required_path(&args, "--gaze-model");
-    let face_image = required_path(&args, "--face-image");
     let device_id = path_arg(&args, "--device-id")
         .and_then(|value| value.to_string_lossy().parse::<i32>().ok());
-
-    let runtime = OnnxRuntimeHost::create(&OnnxRuntimeConfig {
-        library_path: path_arg(&args, "--onnxruntime"),
-        device_id,
-    })?;
-    println!("onnxruntime: loaded");
-
-    let mut gaze = OpenSeeFaceGaze::create(
-        &runtime,
-        OpenSeeFaceConfig {
-            landmark_model_path: landmark_model,
-            gaze_model_path: gaze_model,
-            ..OpenSeeFaceConfig::default()
-        },
-    )?;
-    println!("openseeface: sessions created");
-
-    if let Some(detection_model) = path_arg(&args, "--detection-model") {
-        let mut detector = OpenSeeFaceDetector::create(
-            &runtime,
-            OpenSeeFaceDetectionConfig {
-                model_path: detection_model,
-                ..OpenSeeFaceDetectionConfig::default()
-            },
-        )?;
-        let detection_image = image::open(&face_image)?.to_rgb8();
-        let detection_frame = ImageFrame {
-            width: detection_image.width(),
-            height: detection_image.height(),
-            format: PixelFormat::Rgb8,
-            pixels: detection_image.as_raw(),
-        };
-        let detections = detector.detect(detection_frame, 4)?;
-        println!("openseeface-detector: detections={detections:?}");
-    }
-
-    let image = image::open(&face_image)?.to_rgb8();
-    let frame = ImageFrame {
-        width: image.width(),
-        height: image.height(),
-        format: PixelFormat::Rgb8,
-        pixels: image.as_raw(),
-    };
-    let face = gaze.infer_face(frame)?;
-    let features = gaze.infer_eye_features(frame, &face.points)?;
-    let sample = gaze.infer_gaze(frame, GazeCalibration::normalized_identity(), 0)?;
-    println!(
-        "openseeface: landmarks={} face_confidence={:.4} right_eye=({:.4},{:.4}) left_eye=({:.4},{:.4}) pupil_mean=({:.4},{:.4}) sample=({:.4},{:.4}) confidence={:.4}",
-        face.points.len(),
-        face.confidence,
-        features.right_x_norm,
-        features.right_y_norm,
-        features.left_x_norm,
-        features.left_y_norm,
-        features.mean_xy().0,
-        features.mean_xy().1,
-        sample.x_norm,
-        sample.y_norm,
-        sample.confidence,
-    );
-
-    if let (Some(encoder_path), Some(decoder_path)) = (
+    let mobilesam_paths = match (
         path_arg(&args, "--mobilesam-encoder"),
         path_arg(&args, "--mobilesam-decoder"),
     ) {
-        let mut sam = MobileSam::create(
-            &runtime,
-            MobileSamConfig {
-                encoder_path,
-                decoder_path,
-                ..MobileSamConfig::default()
-            },
-        )?;
-        let embedding = sam.encode_image(frame)?;
-        let mask = sam.segment_point(
-            &embedding,
-            PointPrompt {
-                x: image.width() as f32 * 0.5,
-                y: image.height() as f32 * 0.5,
-            },
-        )?;
-        let positive = mask
-            .probabilities
-            .iter()
-            .filter(|value| **value >= 0.0)
-            .count();
-        println!(
-            "mobilesam: mask={}x{} positive_ratio={:.4} predicted_iou={:.4}",
-            mask.width,
-            mask.height,
-            positive as f32 / mask.probabilities.len().max(1) as f32,
-            mask.predicted_iou,
-        );
-    }
+        (Some(encoder_path), Some(decoder_path)) => Some((encoder_path, decoder_path)),
+        (None, None) => None,
+        _ => return Err("--mobilesam-encoder and --mobilesam-decoder must be provided together".into()),
+    };
+    let omniparser_model = path_arg(&args, "--omniparser-model");
+    let vision_requested = mobilesam_paths.is_some() || omniparser_model.is_some();
 
-    if let Some(model_path) = path_arg(&args, "--omniparser-model") {
-        let mut detector = OmniParserDetector::create(
-            &runtime,
-            OmniParserConfig {
-                model_path,
-                ..OmniParserConfig::default()
-            },
-        )?;
-        let elements = detector.detect(frame)?;
-        println!(
-            "omniparser: elements={} top={:?}",
-            elements.len(),
-            elements.iter().take(3).collect::<Vec<_>>()
-        );
+    if vision_requested {
+        let runtime = OnnxRuntimeHost::create(&OnnxRuntimeConfig {
+            library_path: path_arg(&args, "--onnxruntime"),
+            device_id,
+        })?;
+        println!("onnxruntime: loaded");
+        let image_path = path_arg(&args, "--image")
+            .ok_or("--image is required for MobileSAM/OmniParser smoke tests")?;
+        let image = image::open(&image_path)?.to_rgb8();
+        let frame = ImageFrame {
+            width: image.width(),
+            height: image.height(),
+            format: PixelFormat::Rgb8,
+            pixels: image.as_raw(),
+        };
+
+        if let Some((encoder_path, decoder_path)) = mobilesam_paths {
+            let mut sam = MobileSam::create(
+                &runtime,
+                MobileSamConfig {
+                    encoder_path,
+                    decoder_path,
+                    ..MobileSamConfig::default()
+                },
+            )?;
+            let embedding = sam.encode_image(frame)?;
+            let mask = sam.segment_point(
+                &embedding,
+                PointPrompt {
+                    x: image.width() as f32 * 0.5,
+                    y: image.height() as f32 * 0.5,
+                },
+            )?;
+            let positive = mask
+                .probabilities
+                .iter()
+                .filter(|value| **value >= 0.0)
+                .count();
+            println!(
+                "mobilesam: mask={}x{} positive_ratio={:.4} predicted_iou={:.4}",
+                mask.width,
+                mask.height,
+                positive as f32 / mask.probabilities.len().max(1) as f32,
+                mask.predicted_iou,
+            );
+        }
+
+        if let Some(model_path) = omniparser_model {
+            let mut detector = OmniParserDetector::create(
+                &runtime,
+                OmniParserConfig {
+                    model_path,
+                    ..OmniParserConfig::default()
+                },
+            )?;
+            let elements = detector.detect(frame)?;
+            println!(
+                "omniparser: elements={} top={:?}",
+                elements.len(),
+                elements.iter().take(3).collect::<Vec<_>>()
+            );
+        }
     }
 
     if let Some(library) = path_arg(&args, "--sherpa-library") {

@@ -106,10 +106,6 @@ mod platform {
             bytes
         }
 
-        pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-            self.write_at(0, bytes)
-        }
-
         pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
             if offset + bytes.len() > self.size {
                 return Err(format!(

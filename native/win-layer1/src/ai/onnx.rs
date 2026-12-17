@@ -136,13 +136,6 @@ impl PixelFormat {
             Self::Bgra8 => 4,
         }
     }
-
-    pub(crate) fn rgb_at(self, pixels: &[u8], offset: usize) -> (u8, u8, u8) {
-        match self {
-            Self::Rgb8 => (pixels[offset], pixels[offset + 1], pixels[offset + 2]),
-            Self::Bgra8 => (pixels[offset + 2], pixels[offset + 1], pixels[offset]),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
