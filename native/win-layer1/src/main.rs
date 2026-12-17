@@ -21,6 +21,44 @@ async fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Job Object self-containment: the daemon and every child it spawns (sidecars,
+    // helpers) join a job configured with KILL_ON_JOB_CLOSE, so a crashing or killed
+    // daemon can never strand zombie overlays/capture threads behind. The job handle is
+    // kept in a leaked box for the process lifetime — closing it is what triggers the
+    // kill-on-close semantics, and process exit closes it implicitly only after all
+    // member processes are already terminating.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+            JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let job = CreateJobObjectW(None, None);
+        if let Ok(job) = job {
+            if !job.is_invalid() {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok.is_ok() {
+                    match AssignProcessToJobObject(job, GetCurrentProcess()) {
+                        Ok(()) => {
+                            tracing::info!("daemon joined kill-on-close job object");
+                            Box::leak(Box::new(job));
+                        }
+                        Err(err) => tracing::warn!(error = %err, "job object assignment failed; zombie containment degraded"),
+                    }
+                }
+            }
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

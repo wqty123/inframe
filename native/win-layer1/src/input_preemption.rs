@@ -11,8 +11,17 @@ static LAST_KEY_NACK_MS: AtomicU64 = AtomicU64::new(0);
 
 use crate::protocol::InputNackEvent;
 
+/// Magic `dwExtraInfo` written by the daemon's own SendInput injection paths. The
+/// low-level hooks use it to distinguish the daemon's synthetic input from both physical
+/// input and *other* automation software: the LLMHF_INJECTED flag alone cannot make that
+/// distinction and is not even guaranteed on every injection path.
 #[cfg(windows)]
-static EVENT_TX: std::sync::OnceLock<mpsc::Sender<InputNackEvent>> = std::sync::OnceLock::new();
+pub const INFRAME_INJECTED_TAG: usize = 0x494E_4652; // "INFR"
+
+#[cfg(windows)]
+static EVENT_TX: Mutex<Option<mpsc::Sender<InputNackEvent>>> = Mutex::new(None);
+#[cfg(windows)]
+static HOOK_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
 static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
@@ -76,8 +85,8 @@ pub fn note_target_invalid(reason: &str) {
 }
 
 #[cfg(windows)]
-fn event_sender() -> Option<&'static mpsc::Sender<InputNackEvent>> {
-    EVENT_TX.get()
+fn event_sender() -> Option<mpsc::Sender<InputNackEvent>> {
+    EVENT_TX.lock().ok().and_then(|slot| slot.clone())
 }
 
 pub struct InputPreemptionMonitor {
@@ -88,14 +97,30 @@ impl InputPreemptionMonitor {
     #[cfg(windows)]
     pub fn start() -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
-        let first = EVENT_TX.set(tx).is_ok();
-        if !first {
-            return Err("input preemption monitor is already started".into());
+        {
+            let mut slot = EVENT_TX
+                .lock()
+                .map_err(|_| "input preemption sender slot poisoned".to_string())?;
+            *slot = Some(tx);
         }
-        spawn_hook_thread()?;
+        // Hooks are process-global; respawning them on restart is harmless because the
+        // previous hook thread exits with its message loop when the daemon process does,
+        // and within one process we keep exactly one thread via HOOK_THREAD_ID.
+        let already_running = HOOK_THREAD_ID.load(Ordering::SeqCst) != 0;
+        if !already_running {
+            spawn_hook_thread()?;
+        }
         Ok(Self {
             events: Mutex::new(rx),
         })
+    }
+
+    /// Stops event delivery for this monitor instance and releases the sender slot so the
+    /// monitor can be restarted in-process (daemon lifecycle restart support).
+    pub fn shutdown(&self) {
+        if let Ok(mut slot) = EVENT_TX.lock() {
+            *slot = None;
+        }
     }
 
     #[cfg(not(windows))]
@@ -145,7 +170,10 @@ unsafe fn hook_thread_main() {
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let hook = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            if hook.flags & LLMHF_INJECTED == 0 {
+            // Precise self-injection filtering: events carrying the daemon's own
+            // dwExtraInfo tag are always synthetic-ours regardless of flag quirks.
+            let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
+            if !is_self_injected && hook.flags & LLMHF_INJECTED == 0 {
                 match wparam.0 as u32 {
                     WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
@@ -174,6 +202,10 @@ unsafe fn hook_thread_main() {
         CallNextHookEx(None, code, wparam, lparam)
     }
 
+    HOOK_THREAD_ID.store(
+        windows::Win32::System::Threading::GetCurrentThreadId(),
+        Ordering::SeqCst,
+    );
     unsafe {
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
         let keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
@@ -186,7 +218,48 @@ unsafe fn hook_thread_main() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        HOOK_THREAD_ID.store(0, Ordering::SeqCst);
     }
+}
+
+/// Injects an absolute mouse move with the daemon's self-injection tag in `dwExtraInfo`,
+/// so the preemption hooks can tell it apart from physical input exactly.
+#[cfg(windows)]
+pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return Err("virtual screen metrics unavailable".into());
+        }
+        let norm_x = ((x - vx) as i64 * 65535 / (vw - 1).max(1) as i64) as i32;
+        let norm_y = ((y - vy) as i64 * 65535 / (vh - 1).max(1) as i64) as i32;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: norm_x,
+                    dy: norm_y,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                },
+            },
+        };
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent != 1 {
+            return Err(format!("SendInput injected {sent}/1 mouse moves"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

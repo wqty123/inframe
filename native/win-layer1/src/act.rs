@@ -284,10 +284,7 @@ mod platform {
                     ..
                 } => {
                     ensure_pointer_target_valid(to_x, to_y, target_hwnd)?;
-                    let mut enigo = new_enigo()?;
-                    enigo
-                        .move_mouse(to_x, to_y, enigo::Coordinate::Abs)
-                        .map_err(|err| err.to_string())?;
+                    crate::input_preemption::inject_mouse_move_tagged(to_x, to_y)?;
                 }
                 PreparedState::Wallpaper {
                     target,
@@ -314,10 +311,7 @@ mod platform {
                 .ok_or_else(|| "unknown prepared action token".to_string())?;
             match action.state {
                 PreparedState::PointerMove { from_x, from_y, .. } => {
-                    let mut enigo = new_enigo()?;
-                    enigo
-                        .move_mouse(from_x, from_y, enigo::Coordinate::Abs)
-                        .map_err(|err| err.to_string())?;
+                    crate::input_preemption::inject_mouse_move_tagged(from_x, from_y)?;
                 }
                 PreparedState::Wallpaper { undo, .. } => restore_wallpaper(&undo)?,
                 PreparedState::Irreversible(_) => {
@@ -466,9 +460,7 @@ mod platform {
         match op.kind.as_str() {
             "pointer.click" => {
                 if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
-                    enigo
-                        .move_mouse(x, y, enigo::Coordinate::Abs)
-                        .map_err(|err| err.to_string())?;
+                    crate::input_preemption::inject_mouse_move_tagged(x, y)?;
                 }
                 let button = match op
                     .payload

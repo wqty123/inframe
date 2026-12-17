@@ -321,6 +321,10 @@ pub struct UiaNode {
     pub rect: Rect,
     pub enabled: bool,
     pub offscreen: bool,
+    /// True when the element reports UIA IsPassword. Protected content is never read:
+    /// the runtime must treat the subtree as opaque secrets and may only use geometry.
+    #[serde(default)]
+    pub hard_protected: bool,
     pub children: Vec<UiaNode>,
 }
 

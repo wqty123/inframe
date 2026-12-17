@@ -598,6 +598,15 @@ mod platform {
         }
     }
 
+    /// Type-erased capture control holder: keeps the WGC capture thread stoppable and the
+    /// handle accounted for without leaking it. Type erasure avoids coupling this slot to
+    /// windows-capture's exact generic control signature.
+    fn capture_control_slot() -> &'static Mutex<Option<Box<dyn std::any::Any + Send>>> {
+        static SLOT: std::sync::OnceLock<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
+            std::sync::OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
     fn start_capture(shared: Arc<CaptureShared>) -> Result<(), String> {
         let monitor =
             Monitor::primary().map_err(|err| format!("primary monitor unavailable: {err}"))?;
@@ -620,7 +629,15 @@ mod platform {
         let control = CaptureHandler::start_free_threaded(settings).map_err(|err| {
             format!("Windows Graphics Capture failed to start ({width}x{height}): {err}")
         })?;
-        std::mem::forget(control.into_thread_handle());
+        // Keep the capture control reachable instead of leaking the thread handle with
+        // mem::forget: the capture thread is stoppable and its handle remains accounted
+        // for the whole daemon lifetime.
+        match capture_control_slot().lock() {
+            Ok(mut slot) => {
+                *slot = Some(Box::new(control));
+            }
+            Err(_) => return Err("capture control slot poisoned".into()),
+        }
         Ok(())
     }
 
@@ -638,31 +655,30 @@ mod platform {
                     return;
                 }
             };
-            let trigger = HotKey::new(Some(Modifiers::ALT), Code::Space);
-            let fallback_trigger =
-                HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), Code::Space);
-            let disable_hotkeys = std::env::var("INFRAME_DISABLE_RESERVED_HOTKEYS")
-                .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-                .unwrap_or(false);
+            // No hard-coded global hotkey grabs: Alt+Space conflicts with the Windows
+            // window menu and PowerToys Run. Reserved hotkeys are strictly opt-in via
+            // INFRAME_RESERVED_HOTKEY (values: "ctrl+alt+space"; more chords can be added
+            // here when a real product requirement appears).
+            let configured = std::env::var("INFRAME_RESERVED_HOTKEY")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let mut labels = HashMap::new();
-            if disable_hotkeys {
-                tracing::warn!("reserved hotkeys disabled by INFRAME_DISABLE_RESERVED_HOTKEYS");
+            if configured.is_empty() || configured == "none" {
+                tracing::info!("no reserved hotkey configured (INFRAME_RESERVED_HOTKEY unset); hotkey sensing inactive");
             } else {
-                match manager.register(trigger) {
-                    Ok(()) => {
-                        labels.insert(trigger.id(), "Alt+Space");
+                let fallback_trigger =
+                    HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), Code::Space);
+                if configured == "ctrl+alt+space" {
+                    match manager.register(fallback_trigger) {
+                        Ok(()) => {
+                            labels.insert(fallback_trigger.id(), "Ctrl+Alt+Space");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "reserved Ctrl+Alt+Space registration failed")
+                        }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "reserved Alt+Space registration failed")
-                    }
-                }
-                match manager.register(fallback_trigger) {
-                    Ok(()) => {
-                        labels.insert(fallback_trigger.id(), "Ctrl+Alt+Space");
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "reserved Ctrl+Alt+Space registration failed")
-                    }
+                } else {
+                    tracing::warn!(value = %configured, "unsupported INFRAME_RESERVED_HOTKEY chord; ignoring");
                 }
                 if labels.is_empty() {
                     tracing::warn!("no reserved hotkey could be registered; continuing with hotkey sensing degraded");
@@ -882,12 +898,47 @@ mod platform {
         }
     }
 
+    /// UIA `IsPassword` marks elements whose content is a secret. Both collection paths
+    /// must honor it: `hardProtected` is set for downstream policy enforcement and the
+    /// element name is scrubbed because some password controls echo masked or even raw
+    /// content through it.
+    fn cached_is_password(element: &uiautomation::UIElement) -> bool {
+        element
+            .get_cached_property_value(UIProperty::IsPassword)
+            .ok()
+            .and_then(|variant| variant.get_value().ok())
+                        .and_then(|value| match value {
+                UiaVariantValue::BOOL(flag) => Some(flag),
+                UiaVariantValue::I4(number) | UiaVariantValue::INT(number) => Some(number != 0),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn live_is_password(element: &uiautomation::UIElement) -> bool {
+        element
+            .get_property_value(UIProperty::IsPassword)
+            .ok()
+            .and_then(|variant| variant.get_value().ok())
+                        .and_then(|value| match value {
+                UiaVariantValue::BOOL(flag) => Some(flag),
+                UiaVariantValue::I4(number) | UiaVariantValue::INT(number) => Some(number != 0),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     fn element_to_node_cached(element: &uiautomation::UIElement) -> UiaNode {
         let rect = element
             .get_cached_bounding_rectangle()
             .unwrap_or_else(|_| uiautomation::types::Rect::new(0, 0, 0, 0));
+        let hard_protected = cached_is_password(element);
         UiaNode {
-            name: element.get_cached_name().unwrap_or_default(),
+            name: if hard_protected {
+                String::new()
+            } else {
+                element.get_cached_name().unwrap_or_default()
+            },
             automation_id: element.get_cached_automation_id().unwrap_or_default(),
             class_name: element.get_cached_classname().unwrap_or_default(),
             control_type: element
@@ -920,6 +971,7 @@ mod platform {
             },
             enabled: element.is_cached_enabled().unwrap_or(false),
             offscreen: element.is_cached_offscreen().unwrap_or(true),
+            hard_protected,
             children: Vec::new(),
         }
     }
@@ -952,8 +1004,13 @@ mod platform {
         let rect = element
             .get_bounding_rectangle()
             .unwrap_or_else(|_| uiautomation::types::Rect::new(0, 0, 0, 0));
+        let hard_protected = live_is_password(element);
         UiaNode {
-            name: element.get_name().unwrap_or_default(),
+            name: if hard_protected {
+                String::new()
+            } else {
+                element.get_name().unwrap_or_default()
+            },
             automation_id: element.get_automation_id().unwrap_or_default(),
             class_name: element.get_classname().unwrap_or_default(),
             control_type: element
@@ -974,6 +1031,7 @@ mod platform {
             },
             enabled: element.is_enabled().unwrap_or(false),
             offscreen: element.is_offscreen().unwrap_or(true),
+            hard_protected,
             children: Vec::new(),
         }
     }

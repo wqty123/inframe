@@ -718,6 +718,7 @@ impl Layer1Daemon {
     }
 
     pub fn shutdown(self) {
+        self.input_preemption.shutdown();
         self.ai.shutdown();
         self.sense.shutdown();
         if let Err(err) = self.overlay.shutdown() {
