@@ -9,11 +9,13 @@
 use crate::ai::SherpaStreamingAsr;
 use rubato::{Resampler as _, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use crate::ai::{
-    load_sherpa_api, AiError, AiResult, AsrWordEvent, DesktopElement, ImageFrame, MobileSam,
+    load_sherpa_api, AsrWordEvent, DesktopElement, ImageFrame, MobileSam,
     MobileSamConfig, OmniParserConfig, OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost,
     PixelFormat, PointPrompt, SegmentationMask, SherpaApi, SherpaAsrConfig,
     SherpaSileroVadConfig,
 };
+#[cfg(windows)]
+use crate::ai::{AiError, AiResult};
 #[cfg(windows)]
 use crate::ai::SherpaSileroVad;
 use serde::{Deserialize, Serialize};
@@ -30,8 +32,6 @@ use std::time::Duration;
 #[cfg(windows)]
 use crate::overlay::now_ms;
 
-#[cfg(windows)]
-const MAX_BUFFERED_GAZE_SAMPLES: usize = 512;
 #[cfg(windows)]
 const MAX_BUFFERED_ASR_EVENTS: usize = 256;
 
@@ -1041,10 +1041,28 @@ mod tests {
 
     #[test]
     fn resampler_downmixes_and_downsamples() {
-        let out = resample_mono(&[1.0, -1.0, 1.0, -1.0], 2, 48_000, 16_000);
-        assert_eq!(out.len(), 1);
-        assert!((out[0] - 0.0).abs() < 1e-6);
-        let impulse = resample_mono(&[0.0, 1.0, 0.0, 0.0], 1, 4, 2);
-        assert_eq!(impulse.len(), 2);
+        // Use a realistic 10ms block: the sinc filter is 64 taps wide, so tiny input
+        // vectors are dominated by filter delay and do not have a nominal-length output.
+        let stereo = [1.0, -1.0].repeat(480);
+        let out = resample_mono(&stereo, 2, 48_000, 16_000);
+        assert!(!out.is_empty());
+        assert!(out.len() < stereo.len() / 2);
+        assert!(out.iter().all(|sample| sample.abs() < 1e-6));
+
+        let mut mono = vec![0.0; 480];
+        mono[120] = 1.0;
+        let impulse = resample_mono(&mono, 1, 48_000, 16_000);
+        assert!(!impulse.is_empty());
+        assert!(impulse.len() < mono.len());
+    }
+
+    #[test]
+    fn streaming_resampler_buffers_partial_blocks_across_calls() {
+        let mut resampler = StreamingResampler::new(48_000, 16_000);
+        assert!(resampler.push(&vec![0.0; 100]).is_empty());
+        let first = resampler.push(&vec![0.0; 380]);
+        assert!(!first.is_empty());
+        let second = resampler.push(&vec![0.0; 480]);
+        assert!(!second.is_empty());
     }
 }
