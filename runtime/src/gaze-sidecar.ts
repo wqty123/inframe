@@ -7,7 +7,7 @@
  * pixels, Kalman smoothing, blink detection; fixation detection uses vendored EyeTrackLib
  * I-DT. This module only owns the subprocess lifecycle and event parsing — no gaze math.
  */
-import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process';
 import type { Writable, Readable } from 'node:stream';
 
 export interface GazeSidecarSample {
@@ -62,10 +62,13 @@ export class GazeSidecar {
         ` | Where-Object { $_.ProcessId -ne ${process.pid} -and $_.CommandLine -match '${scriptName}' }`,
         ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
       ].join('');
-      spawn('powershell', ['-NoProfile', '-Command', ps], {
+      // This must finish before the replacement child starts: otherwise the async
+      // reaper can mistake the just-spawned sidecar for an orphan and kill it.
+      spawnSync('powershell', ['-NoProfile', '-Command', ps], {
         stdio: 'ignore',
         windowsHide: true,
-      }).unref();
+        timeout: 3_000,
+      });
     } catch {
       /* best effort only */
     }

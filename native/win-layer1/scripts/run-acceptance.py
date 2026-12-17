@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
 PYTHON = sys.executable or 'py'
 
 PY_SCRIPTS = [

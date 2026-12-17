@@ -460,14 +460,18 @@ test('inframe.observe long-polls local voice transcripts without cloud tokens', 
       name: 'inframe.observe',
       arguments: { waitForVoiceMs: 500 },
     }));
-    setTimeout(() => {
+    // Windows HTTP connection setup can exceed a single 20ms timer delay. Emit the
+    // local transcript repeatedly until the long-poll is definitely active; the
+    // assertion below still proves the wait wakes immediately rather than timing out.
+    const injector = setInterval(() => {
       const now = Date.now();
       rt.ingestVoiceEvents([{
         text: 'explain this', kind: 'transcript', startMs: now - 400, endMs: now, isFinal: true,
         emittedTsMs: now + 2, endToEmitMs: 2, vadEndToEmitMs: 18,
       }]);
-    }, 20);
+    }, 30);
     const response = await pending;
+    clearInterval(injector);
     assert.equal(response.res.status, 200);
     assert.equal(response.json.result.structuredContent.latestUtterance.text, 'explain this');
     assert.equal(response.json.result.structuredContent.latestUtterance.vadEndToEmitMs, 18);
