@@ -590,7 +590,10 @@ mod platform {
                     // Negative height keeps the buffer top-down like the screen.
                     biHeight: -height,
                     biPlanes: 1,
-                    biBitCount: 32,
+                    // 24bpp has no alpha channel: GDI text/pen rasterization leaves alpha
+                    // zero in 32bpp buffers, and color-keyed UpdateLayeredWindow treats
+                    // zero-alpha pixels as fully transparent — nothing would be visible.
+                    biBitCount: 24,
                     biCompression: BI_RGB.0,
                     ..Default::default()
                 },
@@ -659,7 +662,7 @@ mod platform {
             let dst_point = POINT { x: origin_x, y: origin_y };
             let size = SIZE { cx: width, cy: height };
             let src_point = POINT { x: 0, y: 0 };
-            let _ = UpdateLayeredWindow(
+            let ok = UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&dst_point),
@@ -670,6 +673,9 @@ mod platform {
                 None,
                 ULW_COLORKEY,
             );
+            if let Err(err) = ok {
+                eprintln!("[overlay] UpdateLayeredWindow failed: {err}");
+            }
         }
     }
 
