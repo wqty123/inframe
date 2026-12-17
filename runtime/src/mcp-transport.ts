@@ -409,10 +409,7 @@ export function registerInframeMcpTools(
       const waitMs = args.waitForVoiceMs ?? 0;
       const baseline = runtime.latestVoiceEventStamp();
       if (waitMs > 0) {
-        const deadline = Date.now() + waitMs;
-        while (Date.now() < deadline && runtime.latestVoiceEventStamp() <= baseline) {
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
+        await runtime.waitForVoiceEvent(baseline, waitMs);
       }
       const { waitForVoiceMs: _waitForVoiceMs, ...request } = args;
       const result = runtime.observe(request);

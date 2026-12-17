@@ -102,6 +102,7 @@ export class InframeRuntime {
   private readonly spatialHwndByHostKey = new Map<string, number>();
   private readonly inputNacks: InputNackEvent[] = [];
   private readonly voiceEvents: VoiceEvent[] = [];
+  private readonly voiceEventListeners = new Set<() => void>();
   private sceneCandidates: readonly SceneCandidate[] = [];
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private speculativeContext: SpeculativeLocalContext | undefined;
@@ -395,10 +396,33 @@ export class InframeRuntime {
   ingestVoiceEvents(events: readonly VoiceEvent[]): void {
     this.voiceEvents.push(...events);
     if (this.voiceEvents.length > 128) this.voiceEvents.splice(0, this.voiceEvents.length - 128);
+    if (events.length > 0) {
+      for (const listener of [...this.voiceEventListeners]) listener();
+    }
   }
 
   latestVoiceEventStamp(): number {
     return this.voiceEvents.reduce((latest, event) => Math.max(latest, event.emittedTsMs ?? event.endMs), 0);
+  }
+
+  waitForVoiceEvent(afterStamp: number, timeoutMs: number): Promise<boolean> {
+    if (this.latestVoiceEventStamp() > afterStamp) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.voiceEventListeners.delete(listener);
+        resolve(value);
+      };
+      const listener = () => {
+        if (this.latestVoiceEventStamp() > afterStamp) finish(true);
+      };
+      this.voiceEventListeners.add(listener);
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
   }
 
   /** Primitive 1: `inframe.observe` */
