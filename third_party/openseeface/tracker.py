@@ -973,6 +973,17 @@ class Tracker():
                     frame[int(eye_y+1), 32+int(eye_x+1)] = (0, 0, 255)
                     frame[int(eye_y), 32+int(eye_x+1)] = (0, 0, 255)
 
+            # inframe localization patch (additive, see UPSTREAM.md): retain the
+            # crop-space pupil position normalized to 0..1, mirroring the left eye into
+            # the same orientation as the right. This is the head-invariant gaze signal;
+            # the camera-frame reprojection below is kept untouched for upstream logic.
+            if not hasattr(self, 'last_eye_crop_norm'):
+                self.last_eye_crop_norm = [(0.5, 0.5), (0.5, 0.5)]
+            if i == 0:
+                self.last_eye_crop_norm[0] = (float(eye_x) / 32.0, float(eye_y) / 32.0)
+            else:
+                self.last_eye_crop_norm[1] = (1.0 - float(eye_x) / 32.0, float(eye_y) / 32.0)
+
             if i == 0:
                 eye_x = e_x[i] + scale[i][0] * eye_x
             else:
