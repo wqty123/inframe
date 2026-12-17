@@ -9,7 +9,6 @@ Usage: python calibrate-gaze-v4.py [rounds]   (run with the osf venv python)
 """
 import json
 import os
-import socket
 import sys
 import time
 
@@ -42,62 +41,42 @@ def rpc(sock_file, counter, method, params):
 
 
 def paint_target(sock_file, counter, x, y, visible=True):
-    patch = {
-        'id': 'gaze-calib-target', 'layer': 'L0_glint',
-        'rect': {'x': x - 16, 'y': y - 16, 'width': 32, 'height': 32},
-        'style': {'color': '#FFEB50', 'opacity': 1.0},
-    } if visible else {'id': 'gaze-calib-target', 'layer': 'L0_glint',
-                       'rect': {'x': -100, 'y': -100, 'width': 1, 'height': 1},
-                       'style': {'color': '#FFEB50', 'opacity': 0.0}}
-    return rpc(sock_file, counter, 'layer1.paint', {'patches': [patch]})
+    if visible:
+        return rpc(sock_file, counter, 'layer1.paint', {
+            'op': 'upsert', 'id': 'gaze-calib-target', 'kind': 'glint', 'content': '',
+            'rect': {'x': x - 16, 'y': y - 16, 'width': 32, 'height': 32},
+            'ttlMs': 60000, 'zIndex': 20000,
+            'style': {'accentRgb': [255, 235, 80]},
+        })
+    return rpc(sock_file, counter, 'layer1.paint', {'op': 'remove', 'id': 'gaze-calib-target'})
 
 
-def screen_size(sock_file, counter):
-    res = rpc(sock_file, counter, 'layer1.observe', {'includeScene': False, 'waitEventsMs': 0})
-    cap = (res.get('result') or {}).get('capture') or {}
-    return int(cap.get('width') or 1920), int(cap.get('height') or 1080)
-
-
-def main():
-    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    import cv2  # venv dependency
-    import tracker as osf
-
-    sock = socket.socket(socket.AF_UNIX if hasattr(socket, 'AF_UNIX') else -1, socket.SOCK_STREAM)
-    raise SystemExit('use the pipe client below')
+def screen_size():
+    import ctypes
+    return (ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1))
 
 
 if __name__ == '__main__':
-    # Windows named pipes are not unix sockets; use a minimal pipe client.
-    import ctypes
-
-    GENERIC_READ_WRITE = 0xC0000000
-    OPEN_EXISTING = 3
-    handle = ctypes.windll.kernel32.CreateFileW(
-        PIPE, GENERIC_READ_WRITE, 0, None, OPEN_EXISTING, 0, None)
-    if handle == -1 or handle == ctypes.c_void_p(-1).value:
-        print(json.dumps({'error': 'daemon-pipe-open-failed'}))
-        sys.exit(2)
-    fd = os.msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_TEXT if hasattr(os, 'O_TEXT') else os.O_RDWR)
-    sock_file = os.fdopen(fd, 'w', encoding='utf-8', newline='\n')
-    read_fd = os.dup(fd)
-    read_file = os.fdopen(read_fd, 'r', encoding='utf-8')
-    # NOTE: sharing one pipe handle between read/write FILE objects is fragile; simpler
-    # to use a dedicated reader thread, but for the short calibration session sequential
-    # request/response on one stream object pair works because the daemon answers
-    # synchronously.
-    counter = [1]
-    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+    # Windows named pipes support plain open() in raw binary mode on CPython.
+    pipe_raw = open(PIPE, 'r+b', buffering=0)
 
     class PipeIO:
         def write(self, text):
-            sock_file.write(text)
-            sock_file.flush()
+            pipe_raw.write(text.encode('utf-8'))
         def readline(self):
-            return read_file.readline()
+            line = bytearray()
+            while True:
+                ch = pipe_raw.read(1)
+                if not ch:
+                    return ''
+                if ch == b'\n':
+                    return line.decode('utf-8')
+                line += ch
         def flush(self):
-            sock_file.flush()
+            pass
     pipe = PipeIO()
+    counter = [1]
+    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 
     import cv2
     import tracker as osf
@@ -116,7 +95,7 @@ if __name__ == '__main__':
         detection_threshold=0.6, use_retinaface=0, max_feature_updates=900,
         static_model=True, try_hard=False,
     )
-    screen_w, screen_h = screen_size(pipe, counter)
+    screen_w, screen_h = screen_size()
     print(json.dumps({'status': 'starting', 'screen': [screen_w, screen_h], 'rounds': rounds}), flush=True)
 
     samples = {name: [] for _, _, name in TARGETS}
