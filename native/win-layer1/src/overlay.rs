@@ -1093,7 +1093,7 @@ mod platform {
                     let h = rect.bottom - rect.top;
                     let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                    painter.glow(rect, radius, accent, opacity * 0.5, deviation);
+                    painter.glow(rect, radius, accent, opacity * 0.35, deviation);
                 }
                 painter.frame(rect, accent, opacity, 1.0);
                 if patch.kind == OverlayPatchKind::Glint
