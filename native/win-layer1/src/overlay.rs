@@ -518,11 +518,11 @@ mod platform {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
         GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
-        RegisterClassW, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowDisplayAffinity,
+        RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, LWA_ALPHA,
-        LWA_COLORKEY, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
         WM_PAINT, WNDCLASSW,
@@ -662,28 +662,6 @@ mod platform {
             let dst_point = POINT { x: origin_x, y: origin_y };
             let size = SIZE { cx: width, cy: height };
             let src_point = POINT { x: 0, y: 0 };
-            static PROBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if std::env::var("INFRAME_ULW_PROBE").is_ok() && !PROBED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                use windows::Win32::Graphics::Gdi::GetDC;
-                // Variant matrix to isolate the ERROR_INVALID_PARAMETER cause.
-                let screen_dc = GetDC(None);
-                let v_baseline = UpdateLayeredWindow(hwnd, None, Some(&dst_point), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] baseline( hdcDst=None ): {:?}", v_baseline.is_ok());
-                let v_screendc = UpdateLayeredWindow(hwnd, Some(screen_dc), Some(&dst_point), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] hdcDst=screen: {:?}", v_screendc.is_ok());
-                let v_nopos = UpdateLayeredWindow(hwnd, None, None, Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] pptDst=None: {:?}", v_nopos.is_ok());
-                let v_nosize = UpdateLayeredWindow(hwnd, None, Some(&dst_point), None, Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] size=None: {:?}", v_nosize.is_ok());
-                // small-source variant: same dc but only 64x64
-                let small_size = SIZE { cx: 64, cy: 64 };
-                let small_dst = POINT { x: 1200, y: 700 };
-                let v_small = UpdateLayeredWindow(hwnd, None, Some(&small_dst), Some(&small_size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] small 64x64: {:?}", v_small.is_ok());
-                let pos_zero = POINT { x: 0, y: 0 };
-                let v_zero = UpdateLayeredWindow(hwnd, None, Some(&pos_zero), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
-                eprintln!("[ulw-probe] dst=(0,0) fullsize: {:?}", v_zero.is_ok());
-            }
             let ok = UpdateLayeredWindow(
                 hwnd,
                 None,
@@ -998,12 +976,11 @@ mod platform {
             )
             .map_err(|err| format!("CreateWindowExW failed: {err}"))?;
 
-            // Black is the transparent color key. The window region is already clipped to
-            // active patches; color-keying additionally makes the interior of outline/glint
-            // patches and rounded callout corners truly transparent instead of dimming the
-            // desktop with a translucent black rectangle.
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA | LWA_COLORKEY)
-                .map_err(|err| format!("SetLayeredWindowAttributes failed: {err}"))?;
+            // NOTE: SetLayeredWindowAttributes must not be used on this window. MSDN
+            // documents that once it is called for a layered window, every subsequent
+            // UpdateLayeredWindow call fails with ERROR_INVALID_PARAMETER until the
+            // layering style bit is cleared and set again. Transparency is applied
+            // per-present through UpdateLayeredWindow(ULW_COLORKEY) instead.
             let capture_visible = std::env::var("INFRAME_OVERLAY_CAPTURE_VISIBLE")
                 .ok()
                 .is_some_and(|value| {
