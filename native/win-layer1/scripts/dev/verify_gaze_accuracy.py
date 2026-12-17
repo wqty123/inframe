@@ -1,11 +1,21 @@
 """Gaze accuracy validation: paint a center target, collect sidecar gaze, measure error."""
 import json
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 PIPE = r'\\.\pipe\inframe-layer1-v2'
-SIDECAR = [r'D:\projects\eyetrax-venv\Scripts\python.exe', r'native\win-layer1\scripts\eyetrax_sidecar.py']
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SIDECAR_SCRIPT = REPO_ROOT / 'native' / 'win-layer1' / 'scripts' / 'eyetrax_sidecar.py'
+
+
+def eyetrax_python() -> str:
+    if os.environ.get('INFRAME_GAZE_PYTHON'):
+        return os.environ['INFRAME_GAZE_PYTHON']
+    venv_python = REPO_ROOT.parent / 'eyetrax-venv' / 'Scripts' / 'python.exe'
+    return str(venv_python) if venv_python.is_file() else 'python'
 
 
 def rpc(pipe, method, params, rid):
@@ -23,7 +33,8 @@ def rpc(pipe, method, params, rid):
 
 def main():
     pipe = open(PIPE, 'r+b', buffering=0)
-    sidecar = subprocess.Popen(SIDECAR, cwd=r'D:\projects\inframe-integrated',
+    sidecar = subprocess.Popen([eyetrax_python(), str(SIDECAR_SCRIPT)], cwd=str(REPO_ROOT),
+                               stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
 
     # wait for sidecar tracking status
@@ -38,7 +49,12 @@ def main():
         if ev.get('type') == 'status' and ev.get('state') == 'tracking':
             break
 
-    cx, cy = 1280, 800  # physical center of 2560x1600
+    try:
+        import ctypes
+        cx = int(ctypes.windll.user32.GetSystemMetrics(0) // 2)
+        cy = int(ctypes.windll.user32.GetSystemMetrics(1) // 2)
+    except Exception:
+        cx, cy = 1280, 800
     rpc(pipe, 'layer1.paint', {'op': 'upsert', 'id': 'gaze-verify-target', 'kind': 'glint', 'content': '',
         'rect': {'x': cx - 24, 'y': cy - 24, 'width': 48, 'height': 48}, 'ttlMs': 9000, 'zIndex': 20000,
         'style': {'accentRgb': [255, 235, 80]}}, 1)
@@ -46,7 +62,6 @@ def main():
 
     gaze = []
     t0 = time.time()
-    import select, os
     # read with timeout via thread-free polling: use readline but count wall time
     start = time.time()
     while time.time() - start < 6.0:

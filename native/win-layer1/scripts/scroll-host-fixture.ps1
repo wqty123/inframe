@@ -1,4 +1,5 @@
 # WPF scrollable host fixture: exposes a real UIA ScrollPattern, unlike owner-drawn Tk.
+$script:hwndFile = if ($env:INFRAME_SCROLL_HWND_FILE) { $env:INFRAME_SCROLL_HWND_FILE } else { Join-Path $env:TEMP 'inframe-scroll-host-hwnd.txt' }
 Add-Type -AssemblyName PresentationFramework
 [xml]$xaml = @"
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
@@ -21,6 +22,6 @@ $panel = $win.FindName('panel')
 }
 $win.Add_Loaded({
   $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
-  [System.IO.File]::WriteAllText('D:\projects\scroll-host-hwnd.txt', $h.ToString())
+  [System.IO.File]::WriteAllText($script:hwndFile, $h.ToString())
 })
 $win.ShowDialog() | Out-Null

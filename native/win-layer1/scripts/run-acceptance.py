@@ -5,16 +5,18 @@ writes a machine-readable report. Interactive cases (guided gaze calibration, ph
 mouse/Esc preemption, microphone deictic) are listed separately for the human pass.
 
 Prerequisites:
-  - daemon running:  /d/projects/start-win-layer1-ai.sh
+  - win-layer1 built at native/win-layer1/target/debug/win-layer1.exe
   - MCP server on http://127.0.0.1:39271/mcp
   - for visual-blending only: daemon started with INFRAME_OVERLAY_CAPTURE_VISIBLE=1
 
-Usage: py -3 native/win-layer1/scripts/run-acceptance.py [--report D:/projects/acceptance-report.json]
+Usage: py -3 native/win-layer1/scripts/run-acceptance.py [--report path/to/acceptance-report.json]
 """
-import json, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
+WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
 PYTHON = sys.executable or 'py'
 
 PY_SCRIPTS = [
@@ -60,15 +62,14 @@ def ensure_capture_visible_daemon():
     """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
     validations can see the overlay (production startup omits the variable and keeps
     WDA_EXCLUDEFROMCAPTURE). Waits for the pipe before returning."""
-    import os
     subprocess.run(['powershell', '-NoProfile', '-Command',
                     "Get-Process win-layer1 -ErrorAction SilentlyContinue | Stop-Process -Force"],
                    capture_output=True)
     time.sleep(1.0)
     env = dict(os.environ)
     env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
-    exe = Path('D:/projects/inframe-integrated/native/win-layer1/target/debug/win-layer1.exe')
-    log = open('D:/projects/win-layer1-daemon.log', 'ab')
+    exe = REPO_ROOT / 'native' / 'win-layer1' / 'target' / 'debug' / 'win-layer1.exe'
+    log = open(WORK_ROOT / 'win-layer1-daemon.log', 'ab')
     # CREATE_BREAKAWAY_FROM_JOB: the orchestrating shell may run inside a kill-on-close
     # Job Object; without breakaway the daemon inherits membership and is killed the
     # moment the orchestrator command finishes — the daemon process simply vanishes
@@ -91,7 +92,7 @@ def ensure_capture_visible_daemon():
     return False
 
 def main():
-    report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else Path('D:/projects/inframe-acceptance-report.json')
+    report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
     results = {}
     if '--no-daemon-restart' not in sys.argv:
         print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
@@ -104,9 +105,9 @@ def main():
                         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'layer1-mcp' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
                        capture_output=True)
         time.sleep(1.0)
-        mcp_log = open('D:/projects/inframe-mcp.log', 'ab')
-        subprocess.Popen(['node', 'D:/projects/inframe-integrated/runtime/dist/src/layer1-mcp-main.js'],
-                         cwd='D:/projects/inframe-integrated/runtime',
+        mcp_log = open(WORK_ROOT / 'inframe-mcp.log', 'ab')
+        subprocess.Popen(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
+                         cwd=str(REPO_ROOT / 'runtime'),
                          stdout=mcp_log, stderr=mcp_log,
                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x01000000)
         import urllib.request
@@ -129,14 +130,18 @@ def main():
     # Scroll-follow needs a live scrollable host window with a real UIA ScrollPattern;
     # spawn the WPF fixture, read its hwnd file, validate, then close the fixture.
     print('[run] validate-scroll-follow.py', flush=True)
-    hwnd_file = Path('D:/projects/scroll-host-hwnd.txt')
+    hwnd_file = WORK_ROOT / 'scroll-host-hwnd.txt'
     try:
         hwnd_file.unlink(missing_ok=True)
     except Exception:
         pass
+    fixture_env = dict(os.environ)
+    fixture_env['INFRAME_SCROLL_HWND_FILE'] = str(hwnd_file)
     fixture = subprocess.Popen(
         ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'scroll-host-fixture.ps1')],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=fixture_env,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     try:
         hwnd = None
