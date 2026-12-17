@@ -98,7 +98,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', default=str(WORK_ROOT / 'inframe-zero-presence.mp4'))
     parser.add_argument('--seconds', type=float, default=7.0)
-    parser.add_argument('--fps', type=float, default=10.0)
+    parser.add_argument('--fps', type=float, default=5.0)
     args = parser.parse_args()
 
     import cv2
