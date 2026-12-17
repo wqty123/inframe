@@ -1050,9 +1050,12 @@ export class Layer1RuntimeConnector {
           const oldest = this.recentDeicticEventTsByPhrase.keys().next().value;
           if (oldest !== undefined) this.recentDeicticEventTsByPhrase.delete(oldest);
         }
-        // Streaming recognizers may revise token onset slightly before the endpoint. Treat
-        // the same phrase inside one utterance as one trigger rather than double-binding EVS.
-        if (previousTs === undefined || Math.abs(event.startMs - previousTs) > 1_500) {
+        // Streaming recognizers may revise token onset slightly before the endpoint; those
+        // duplicates land within a few hundred ms of each other and must collapse into one
+        // trigger. A wider window would wrongly merge legitimate repetitions — "把这个移到
+        // 这里…这里也要" has two real bindings a second apart, and issue #66 requires the
+        // full-utterance time-window disambiguation to bind each one separately.
+        if (previousTs === undefined || Math.abs(event.startMs - previousTs) > 400) {
           this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
           this.maybeSegmentDeicticReference(event);
         }
