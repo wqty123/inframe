@@ -47,8 +47,33 @@ export class GazeSidecar {
 
   constructor(private readonly options: GazeSidecarOptions) {}
 
+  /**
+   * Kill eyetrax sidecar processes left behind by earlier runtime generations.
+   * The camera is a single-consumer device: a leaked sidecar silently starves the
+   * live one of frames, which was a recurring cause of dead gaze streams after MCP
+   * restarts (issue #65 "no zombie processes" red line). Best-effort, Windows-only.
+   */
+  private reapOrphanedSidecars(): void {
+    if (process.platform !== 'win32') return;
+    try {
+      const scriptName = this.options.scriptPath.split(/[\\/]/).pop() ?? 'eyetrax_sidecar.py';
+      const ps = [
+        'Get-CimInstance Win32_Process',
+        ` | Where-Object { $_.ProcessId -ne ${process.pid} -and $_.CommandLine -match '${scriptName}' }`,
+        ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+      ].join('');
+      spawn('powershell', ['-NoProfile', '-Command', ps], {
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+    } catch {
+      /* best effort only */
+    }
+  }
+
   start(): void {
     if (this.child) return;
+    this.reapOrphanedSidecars();
     const args = [this.options.scriptPath];
     if (this.options.cameraIndex !== undefined) args.push('--camera', String(this.options.cameraIndex));
     if (this.options.width) args.push('--width', String(this.options.width));
