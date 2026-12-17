@@ -14,11 +14,11 @@ faces = 0
 blinks = 0
 first = None
 last = None
-for i in range(60):
+for i in range(90):
     ok, frame = cap.read()
     if not ok:
         continue
-    frame = cv2.flip(frame, 1)
+    # no flip for probing; upstream examples flip only for mirror display
     t0 = time.time()
     feats, blink = est.extract_features(frame)
     lat.append((time.time() - t0) * 1000)
@@ -32,7 +32,7 @@ for i in range(60):
             blinks += 1
 cap.release()
 lat = lat[3:]
-print(f'frames with face: {faces}/60 blinks {blinks}', flush=True)
+print(f'frames with face: {faces}/90 blinks {blinks}', flush=True)
 print(f'extract latency mean {np.mean(lat):.1f}ms p95 {np.percentile(lat, 95):.1f}ms', flush=True)
 if first is not None and last is not None:
     delta = float(np.abs(last - first).mean())
