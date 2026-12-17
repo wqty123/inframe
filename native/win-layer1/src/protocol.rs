@@ -168,6 +168,8 @@ pub enum PaintOperation {
         leader_to: Option<LeaderPoint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quiz: Option<QuizPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram: Option<DiagramPayload>,
     },
     Begin {
         stream_id: String,
@@ -271,6 +273,19 @@ pub struct QuizPayload {
     pub instant_feedback: Option<bool>,
 }
 
+/// Rich vector diagram payload (issue #70). v1 renders `svg` content through the pure-Rust
+/// resvg rasterizer composited via the existing image pipeline — no JS runtime needed.
+/// mermaid/katex/html_fragment stream into the WebView2 composition layer when it lands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagramPayload {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_delta: Option<String>,
+}
+
 /// UI interaction event produced by interactive overlay content (quiz answers, dismissals).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +331,8 @@ pub struct OverlayPatch {
     pub image_pixels: Option<ImagePayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiz: Option<QuizPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram: Option<DiagramPayload>,
     /// Option ids the user has selected through passive click hit-testing; rendering
     /// highlights them. Daemon-owned, never round-tripped through paint operations.
     #[serde(default, skip_serializing)]

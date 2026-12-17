@@ -249,6 +249,7 @@ interface PaintUpsertFields {
   /** Rich vector diagram payload for kind=diagram (issue #70). */
   readonly diagram?: {
     readonly format: 'svg' | 'mermaid' | 'katex' | 'html_fragment';
+    readonly content?: string;
     readonly contentDelta?: string;
   };
   /** Interactive quiz payload for kind=quiz; answers flow back through uiEvents. */

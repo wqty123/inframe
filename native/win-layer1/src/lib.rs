@@ -6,6 +6,7 @@
 pub mod act;
 pub mod ai;
 pub mod ai_service;
+pub mod diagram;
 pub mod document;
 pub mod input_preemption;
 pub mod host;

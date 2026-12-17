@@ -28,6 +28,7 @@ pub fn patch_from_upsert(
     style: Option<OverlayStyle>,
     leader_to: Option<LeaderPoint>,
     quiz: Option<crate::protocol::QuizPayload>,
+    diagram: Option<crate::protocol::DiagramPayload>,
 ) -> OverlayPatch {
     OverlayPatch {
         id,
@@ -42,6 +43,7 @@ pub fn patch_from_upsert(
         leader_to,
         image_pixels: None,
         quiz,
+        diagram,
         quiz_selected: Vec::new(),
         ephemeral: false,
     }
@@ -218,10 +220,11 @@ pub fn apply_patch_operation_with_image(
             style,
             leader_to,
             quiz,
+            diagram,
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
-                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz,
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz, diagram,
             );
             patch.image_pixels = image_payload;
             patches.push(patch);
@@ -240,7 +243,7 @@ pub fn apply_patch_operation_with_image(
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
-                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, None,
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, None, None,
             );
             patch.image_pixels = image_payload;
             patch.ephemeral = true;
@@ -1242,12 +1245,23 @@ mod platform {
                 }
             }
             OverlayPatchKind::Diagram => {
-                // v1 fallback: vector rendering arrives with the WebView2 composition
-                // layer (issue #68 upgrade 2); until then diagram content renders as a
-                // readable text card so agents never lose information.
                 let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                 painter.rounded_fill(rect, radius, background, opacity);
-                if !patch.content.is_empty() {
+                let mut drawn = false;
+                if let Some(diagram) = &patch.diagram {
+                    if diagram.format == "svg" {
+                        if let Some(svg) = diagram.content.as_deref() {
+                            let w = (rect.right - rect.left).max(1.0) as u32;
+                            let h = (rect.bottom - rect.top).max(1.0) as u32;
+                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
+                                drawn = painter.image(&pixels, rect, opacity);
+                            }
+                        }
+                    }
+                }
+                if !drawn && !patch.content.is_empty() {
+                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
+                    // the WebView2 composition layer hosts their JS layout engines.
                     painter.text(&patch.content, rect, text_color, opacity);
                 }
             }
@@ -1365,12 +1379,23 @@ mod platform {
                 }
             }
             OverlayPatchKind::Diagram => {
-                // v1 fallback: vector rendering arrives with the WebView2 composition
-                // layer (issue #68 upgrade 2); until then diagram content renders as a
-                // readable text card so agents never lose information.
                 let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                 painter.rounded_fill(rect, radius, background, opacity);
-                if !patch.content.is_empty() {
+                let mut drawn = false;
+                if let Some(diagram) = &patch.diagram {
+                    if diagram.format == "svg" {
+                        if let Some(svg) = diagram.content.as_deref() {
+                            let w = (rect.right - rect.left).max(1.0) as u32;
+                            let h = (rect.bottom - rect.top).max(1.0) as u32;
+                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
+                                drawn = painter.image(&pixels, rect, opacity);
+                            }
+                        }
+                    }
+                }
+                if !drawn && !patch.content.is_empty() {
+                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
+                    // the WebView2 composition layer hosts their JS layout engines.
                     painter.text(&patch.content, rect, text_color, opacity);
                 }
             }

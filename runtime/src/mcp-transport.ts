@@ -251,6 +251,7 @@ const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'gl
  * WebView2 composition layer — never rasterized OCR guesses. */
 const paintDiagramSchema = z.object({
   format: z.enum(['svg', 'mermaid', 'katex', 'html_fragment']),
+  content: z.string().optional(),
   contentDelta: z.string().optional(),
 }).strict();
 
