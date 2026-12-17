@@ -7,7 +7,7 @@
  * pixels, Kalman smoothing, blink detection; fixation detection uses vendored EyeTrackLib
  * I-DT. This module only owns the subprocess lifecycle and event parsing — no gaze math.
  */
-import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Writable, Readable } from 'node:stream';
 
 export interface GazeSidecarSample {
@@ -47,33 +47,6 @@ export class GazeSidecar {
 
   constructor(private readonly options: GazeSidecarOptions) {}
 
-  /**
-   * Kill eyetrax sidecar processes left behind by earlier runtime generations.
-   * The camera is a single-consumer device: a leaked sidecar silently starves the
-   * live one of frames, which was a recurring cause of dead gaze streams after MCP
-   * restarts (issue #65 "no zombie processes" red line). Best-effort, Windows-only.
-   */
-  private reapOrphanedSidecars(): void {
-    if (process.platform !== 'win32') return;
-    try {
-      const scriptName = this.options.scriptPath.split(/[\\/]/).pop() ?? 'eyetrax_sidecar.py';
-      const ps = [
-        'Get-CimInstance Win32_Process',
-        ` | Where-Object { $_.ProcessId -ne ${process.pid} -and $_.CommandLine -match '${scriptName}' }`,
-        ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
-      ].join('');
-      // This must finish before the replacement child starts: otherwise the async
-      // reaper can mistake the just-spawned sidecar for an orphan and kill it.
-      spawnSync('powershell', ['-NoProfile', '-Command', ps], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 3_000,
-      });
-    } catch {
-      /* best effort only */
-    }
-  }
-
   /** PID of the spawned python sidecar, for lifecycle registration with the daemon's
    * connection-scoped Job Object (issue #68: kernel-level reaping, zero zombies). */
   get pid(): number | undefined {
@@ -82,7 +55,6 @@ export class GazeSidecar {
 
   start(): void {
     if (this.child) return;
-    this.reapOrphanedSidecars();
     const args = [this.options.scriptPath];
     if (this.options.cameraIndex !== undefined) args.push('--camera', String(this.options.cameraIndex));
     if (this.options.width) args.push('--width', String(this.options.width));
@@ -121,7 +93,14 @@ export class GazeSidecar {
   stop(): void {
     const child = this.child;
     this.child = null;
-    child?.kill();
+    if (!child) return;
+    // Prefer the sidecar's own stdin-EOF watchdog so shutdown is graceful; the
+    // daemon's connection-scoped Job Object is the kernel-level hard guarantee on
+    // Windows, and the delayed kill only covers a noncompliant helper. No legacy
+    // synchronous powershell/WMI scan belongs on this latency-sensitive path (#68).
+    child.stdin.end();
+    const killTimer = setTimeout(() => child.kill(), 250);
+    killTimer.unref();
   }
 
   get running(): boolean {

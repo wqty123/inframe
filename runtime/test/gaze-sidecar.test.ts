@@ -1,8 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from '../src/gaze-sidecar.js';
 
 function wait(ms: number): Promise<void> {
@@ -53,5 +54,41 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
       sidecar.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('stop closes stdin so watchdog sidecars exit without an external reaper', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-stop-'));
+    const scriptPath = join(dir, 'fake-sidecar.cjs');
+    writeFileSync(scriptPath, `
+      process.stdin.resume();
+      process.stdin.on('end', () => process.exit(0));
+      setInterval(() => {}, 1000);
+    `);
+    const errors: string[] = [];
+    const sidecar = new GazeSidecar({
+      pythonExe: process.execPath,
+      scriptPath,
+      onSample: () => {},
+      onError: (message) => errors.push(message),
+    });
+    try {
+      sidecar.start();
+      assert.equal(sidecar.running, true);
+      sidecar.stop();
+      for (let i = 0; i < 40 && errors.length === 0; i += 1) {
+        await wait(10);
+      }
+      assert.match(errors[0] ?? '', /exited with code 0/, 'stdin EOF must let the sidecar watchdog exit cleanly');
+    } finally {
+      sidecar.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never invokes the legacy synchronous PowerShell reaper', () => {
+    const sourcePath = fileURLToPath(new URL('../../src/gaze-sidecar.ts', import.meta.url));
+    const source = readFileSync(sourcePath, 'utf8');
+    assert.equal(source.includes('spawnSync'), false);
+    assert.equal(source.includes('Get-CimInstance'), false);
   });
 });
