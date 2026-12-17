@@ -503,11 +503,8 @@ mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, ClientToScreen, CombineRgn, CreatePen, CreateRectRgn, CreateSolidBrush,
-        DeleteObject, EndPaint, FrameRect, LineTo,
-        MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits,
-        TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HRGN, PAINTSTRUCT, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+        BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint,
+        SetWindowRgn, HRGN, PAINTSTRUCT, RGN_OR,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -546,6 +543,7 @@ mod platform {
         bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
         width: i32,
         height: i32,
+        bits: *mut core::ffi::c_void,
     }
 
     unsafe impl Send for OverlayBackbuffer {}
@@ -590,10 +588,11 @@ mod platform {
                     // Negative height keeps the buffer top-down like the screen.
                     biHeight: -height,
                     biPlanes: 1,
-                    // 24bpp has no alpha channel: GDI text/pen rasterization leaves alpha
-                    // zero in 32bpp buffers, and color-keyed UpdateLayeredWindow treats
-                    // zero-alpha pixels as fully transparent — nothing would be visible.
-                    biBitCount: 24,
+                    // 32bpp premultiplied-alpha compositing target. All patch rasterization
+                    // happens in software (see composite_patch) so per-pixel alpha is exact:
+                    // translucent glints, antialiased text and pure-black pixels all composite
+                    // correctly, which the retired 24bpp color-key path could never express.
+                    biBitCount: 32,
                     biCompression: BI_RGB.0,
                     ..Default::default()
                 },
@@ -617,22 +616,380 @@ mod platform {
                 bitmap,
                 width,
                 height,
+                bits,
             });
         }
         true
     }
 
-    /// Compose all patches into the offscreen backbuffer and present atomically. Black is the
-    /// color key, exactly as in the legacy WM_PAINT path, so patch rasterization is unchanged.
-    fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
-        use windows::Win32::Foundation::{COLORREF, POINT};
-        use windows::Win32::Graphics::Gdi::{
-            FillRect, GetStockObject, BLACK_BRUSH, HBRUSH,
+
+    // ---------------------------------------------------------------------
+    // Premultiplied-alpha software compositor.
+    //
+    // Pixel memory layout of the top-down 32bpp DIB: bytes [B, G, R, A] per pixel,
+    // row stride width*4. Every patch is rasterized as coverage x color and blended
+    // with the standard premultiplied "over" operator, so translucent ink, pure black
+    // text and antialiased edges all survive composition — unlike color keying.
+    // ---------------------------------------------------------------------
+
+    #[inline]
+    fn blend_over(dst: *mut u8, src_bgra: [u8; 4]) {
+        // dst/src are premultiplied BGRA byte planes (B,G,R,A order in memory).
+        let sa = src_bgra[3] as u32;
+        if sa == 0 {
+            return;
+        }
+        let inv = 255 - sa;
+        for (ch, &s) in src_bgra.iter().take(3).enumerate() {
+            let d = unsafe { *dst.add(ch) } as u32;
+            let s = s as u32;
+            unsafe { *dst.add(ch) = (s + (d * inv + 127) / 255).min(255) as u8 };
+        }
+        let da = unsafe { *dst.add(3) } as u32;
+        unsafe { *dst.add(3) = (sa + (da * inv + 127) / 255).min(255) as u8 };
+    }
+
+    struct FrameSurface {
+        bits: *mut u8,
+        width: i32,
+        height: i32,
+    }
+
+    impl FrameSurface {
+        #[inline]
+        fn put(&mut self, x: i32, y: i32, color: [u8; 3], coverage: f32) {
+            if x < 0 || y < 0 || x >= self.width || y >= self.height || coverage <= 0.0 {
+                return;
+            }
+            let coverage = coverage.min(1.0);
+            let alpha = (coverage * 255.0).round() as u32;
+            // premultiply the accent color by coverage
+            let src = [
+                ((color[0] as u32 * alpha + 127) / 255) as u8,
+                ((color[1] as u32 * alpha + 127) / 255) as u8,
+                ((color[2] as u32 * alpha + 127) / 255) as u8,
+                alpha.min(255) as u8,
+            ];
+            unsafe {
+                let offset = (y * self.width + x) as usize * 4;
+                let dst = self.bits.add(offset);
+                // memory order is B,G,R,A; our color is RGB — write reversed.
+                blend_over(dst, [src[2], src[1], src[0], src[3]]);
+            }
+        }
+
+        fn fill_span(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+            let (cx0, cy0) = (x0.max(0), y0.max(0));
+            let (cx1, cy1) = (x1.min(self.width), y1.min(self.height));
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    self.put(x, y, color, alpha);
+                }
+            }
+        }
+
+        fn bresenham(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+            let dx = (x1 - x0).abs();
+            let dy = -(y1 - y0).abs();
+            let sx = if x0 < x1 { 1 } else { -1 };
+            let sy = if y0 < y1 { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, color, alpha);
+                if x0 == x1 && y0 == y1 {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    x0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        }
+
+        /// Rounded-rect coverage with a 1px linear antialiasing ramp, using the classic
+        /// signed-distance-to-rounded-box field. Filled with uniform color (the GDI
+        /// RoundRect it replaces also used a single brush+pen color).
+        fn rounded_rect(&mut self, rect: &RECT, radius: i32, color: [u8; 3], alpha: f32) {
+            let w = (rect.right - rect.left) as f32;
+            let h = (rect.bottom - rect.top) as f32;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let r = radius as f32;
+            let cx = rect.left as f32 + w / 2.0;
+            let cy = rect.top as f32 + h / 2.0;
+            let bx = w / 2.0 - r;
+            let by = h / 2.0 - r;
+            let x0 = rect.left - 1;
+            let y0 = rect.top - 1;
+            let x1 = rect.right + 1;
+            let y1 = rect.bottom + 1;
+            for y in y0.max(0)..y1.min(self.height) {
+                for x in x0.max(0)..x1.min(self.width) {
+                    let px = x as f32 + 0.5 - cx;
+                    let py = y as f32 + 0.5 - cy;
+                    let qx = px.abs() - bx;
+                    let qy = py.abs() - by;
+                    let ax = qx.max(0.0);
+                    let ay = qy.max(0.0);
+                    let outside = (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r;
+                    // negative inside; coverage ramps across 1px at the boundary
+                    let coverage = (0.5 - outside).clamp(0.0, 1.0) * alpha;
+                    if coverage > 0.0 {
+                        self.put(x, y, color, coverage);
+                    }
+                }
+            }
+        }
+    }
+
+    fn patch_colors(patch: &OverlayPatch) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        let fallback = match patch.kind {
+            OverlayPatchKind::Text => [255, 0, 0],
+            OverlayPatchKind::Callout => [255, 170, 0],
+            OverlayPatchKind::Outline => [0, 170, 255],
+            OverlayPatchKind::ImagePatch => [255, 0, 170],
+            OverlayPatchKind::Glint => [255, 235, 80],
         };
+        let style = patch.style;
+        let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
+        let background = style.and_then(|st| st.background_rgb).unwrap_or(fallback);
+        let text = style.and_then(|st| st.text_rgb).unwrap_or([255, 255, 255]);
+        (accent, background, text)
+    }
+
+    fn composite_patch(
+        surface: &mut FrameSurface,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = RECT {
+            left: patch_rect.x - origin_x,
+            top: patch_rect.y - origin_y,
+            right: patch_rect.x - origin_x + patch_rect.width,
+            bottom: patch_rect.y - origin_y + patch_rect.height,
+        };
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = patch_rect.x + patch_rect.width / 2 - origin_x;
+                let start_y = patch_rect.y + patch_rect.height / 2 - origin_y;
+                surface.bresenham(start_x, start_y, target_x - origin_x, target_y - origin_y, accent, opacity);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                // 1px frame borders, matching the retired GDI FrameRect geometry exactly.
+                surface.fill_span(rect.left, rect.top, rect.right, rect.top + 1, accent, opacity);
+                surface.fill_span(rect.left, rect.bottom - 1, rect.right, rect.bottom, accent, opacity);
+                surface.fill_span(rect.left, rect.top, rect.left + 1, rect.bottom, accent, opacity);
+                surface.fill_span(rect.right - 1, rect.top, rect.right, rect.bottom, accent, opacity);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8
+                    && rect.bottom - rect.top > 8
+                {
+                    let inner = RECT {
+                        left: rect.left + 3,
+                        top: rect.top + 3,
+                        right: rect.right - 3,
+                        bottom: rect.bottom - 3,
+                    };
+                    surface.fill_span(inner.left, inner.top, inner.right, inner.top + 1, accent, opacity);
+                    surface.fill_span(inner.left, inner.bottom - 1, inner.right, inner.bottom, accent, opacity);
+                    surface.fill_span(inner.left, inner.top, inner.left + 1, inner.bottom, accent, opacity);
+                    surface.fill_span(inner.right - 1, inner.top, inner.right, inner.bottom, accent, opacity);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                let radius = (rect.bottom - rect.top).clamp(8, 24);
+                surface.rounded_rect(&rect, radius, background, opacity);
+                // Text coverage comes from a GDI-rendered white-on-black scratch mask so
+                // font antialiasing is preserved; see composite_text_mask.
+                if !patch.content.is_empty() {
+                    composite_text_mask(surface, patch, &rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                if let Some(payload) = &patch.image_pixels {
+                    composite_image(surface, &rect, payload, opacity);
+                } else {
+                    let radius = (rect.bottom - rect.top).clamp(8, 24);
+                    surface.rounded_rect(&rect, radius, background, opacity);
+                }
+            }
+        }
+    }
+
+    fn composite_image(surface: &mut FrameSurface, rect: &RECT, payload: &crate::protocol::ImagePayload, opacity: f32) {
+        let dst_w = (rect.right - rect.left).max(1);
+        let dst_h = (rect.bottom - rect.top).max(1);
+        let src_w = payload.width as i32;
+        let src_h = payload.height as i32;
+        if src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        for y in 0..dst_h {
+            let sy = (y * src_h / dst_h).min(src_h - 1);
+            for x in 0..dst_w {
+                let sx = (x * src_w / dst_w).min(src_w - 1);
+                let src_idx = ((sy * src_w + sx) * 4) as usize;
+                if src_idx + 3 >= payload.bgra.len() {
+                    continue;
+                }
+                let b = payload.bgra[src_idx];
+                let g = payload.bgra[src_idx + 1];
+                let r = payload.bgra[src_idx + 2];
+                let a = payload.bgra[src_idx + 3];
+                let coverage = (a as f32 / 255.0) * opacity;
+                surface.put(rect.left + x, rect.top + y, [r, g, b], coverage);
+            }
+        }
+    }
+
+    /// Renders the patch text into a temporary white-on-black GDI scratch and transfers
+    /// it as premultiplied colored coverage. This keeps full font antialiasing while the
+    /// rest of the frame is composited in software.
+    fn composite_text_mask(
+        surface: &mut FrameSurface,
+        patch: &OverlayPatch,
+        rect: &RECT,
+        text_color: [u8; 3],
+        opacity: f32,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+            DeleteObject, FillRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH,
+            TRANSPARENT,
+        };
+        use windows::Win32::Foundation::COLORREF;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 2 || h <= 2 || w > 4096 || h > 4096 {
+            return;
+        }
+        unsafe {
+            let memdc = CreateCompatibleDC(None);
+            if memdc.is_invalid() {
+                return;
+            }
+            let screen_dc = surface_screen_dc();
+            let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+            release_screen_dc(screen_dc);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(memdc);
+                return;
+            }
+            let old = SelectObject(memdc, bitmap.into());
+            // blacken the scratch
+            let black = CreateSolidBrush(COLORREF(0));
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
+            FillRect(memdc, &full, HBRUSH(black.0));
+            let _ = DeleteObject(black.into());
+            SetBkMode(memdc, TRANSPARENT);
+            SetTextColor(memdc, COLORREF(0x00ff_ffff));
+            let text: Vec<u16> = patch.content.encode_utf16().collect();
+            let inset_x = (w / 12).clamp(6, 14);
+            let inset_y = (h / 8).clamp(4, 10);
+            let _ = TextOutW(memdc, inset_x, inset_y, &text);
+            // copy scratch back out of the dc so it can be read; GDI bitmap memory is not
+            // directly accessible for CreateCompatibleBitmap, so BitBlt into the frame DC
+            // is not an option — instead read pixels with GetDIBits below.
+            let _ = SelectObject(memdc, old);
+            read_text_mask(memdc, bitmap, w, h, |mx, my, coverage| {
+                if coverage > 0.0 {
+                    surface.put(rect.left + mx, rect.top + my, text_color, coverage * opacity);
+                }
+            });
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memdc);
+        }
+    }
+
+    /// Short-lived screen DC for compatible bitmap creation; callers must release it.
+    fn surface_screen_dc() -> windows::Win32::Graphics::Gdi::HDC {
+        unsafe { windows::Win32::Graphics::Gdi::GetDC(None) }
+    }
+
+    fn release_screen_dc(hdc: windows::Win32::Graphics::Gdi::HDC) {
+        unsafe {
+            windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc);
+        }
+    }
+
+    fn read_text_mask<F: FnMut(i32, i32, f32)>(
+        memdc: windows::Win32::Graphics::Gdi::HDC,
+        bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+        w: i32,
+        h: i32,
+        mut emit: F,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        let stride = ((w * 3 + 3) / 4) * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let lines = GetDIBits(
+                memdc,
+                bitmap,
+                0,
+                h as u32,
+                Some(buf.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                return;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * stride + x * 3) as usize;
+                let intensity = buf[idx].max(buf[idx + 1]).max(buf[idx + 2]);
+                if intensity > 0 {
+                    emit(x, y, intensity as f32 / 255.0);
+                }
+            }
+        }
+    }
+
+    /// Compose all patches into the offscreen backbuffer as premultiplied alpha and
+    /// present atomically. The compositor is pure software over the DIB memory, so
+    /// per-pixel alpha is exact and black text/portal pixels render normally.
+    fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
+        use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, UpdateLayeredWindow, ULW_COLORKEY,
+            GetSystemMetrics, UpdateLayeredWindow, ULW_ALPHA,
         };
         use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
         unsafe {
             let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -641,27 +998,35 @@ mod platform {
             }
             let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let slot = match state.backbuffer.lock() {
+            let mut slot = match state.backbuffer.lock() {
                 Ok(slot) => slot,
                 Err(_) => return,
             };
-            let Some(backbuffer) = slot.as_ref() else {
+            let Some(backbuffer) = slot.as_mut() else {
                 return;
             };
-            let transparent = GetStockObject(BLACK_BRUSH);
-            let full = windows::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
+            if backbuffer.bits.is_null() {
+                return;
+            }
+            let len = (width * height * 4) as usize;
+            std::ptr::write_bytes(backbuffer.bits, 0, len);
+            let mut surface = FrameSurface {
+                bits: backbuffer.bits.cast(),
+                width,
+                height,
             };
-            FillRect(backbuffer.memdc, &full, HBRUSH(transparent.0));
             for patch in patches.iter() {
-                draw_patch(backbuffer.memdc, patch, origin_x, origin_y);
+                composite_patch(&mut surface, patch, origin_x, origin_y);
             }
             let dst_point = POINT { x: origin_x, y: origin_y };
             let size = SIZE { cx: width, cy: height };
             let src_point = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0, // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
             let ok = UpdateLayeredWindow(
                 hwnd,
                 None,
@@ -670,8 +1035,8 @@ mod platform {
                 Some(backbuffer.memdc),
                 Some(&src_point),
                 COLORREF(0),
-                None,
-                ULW_COLORKEY,
+                Some(&blend),
+                ULW_ALPHA,
             );
             if let Err(err) = ok {
                 eprintln!("[overlay] UpdateLayeredWindow failed: {err}");
@@ -1396,166 +1761,7 @@ mod platform {
         }
     }
 
-    fn draw_image_payload(
-        hdc: windows::Win32::Graphics::Gdi::HDC,
-        rect: &RECT,
-        pixels: &ImagePayload,
-    ) -> bool {
-        if pixels.width == 0
-            || pixels.height == 0
-            || pixels.bgra.len() != pixels.width as usize * pixels.height as usize * 4
-        {
-            return false;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: pixels.width as i32,
-                // Negative height marks the capture bytes as top-down rather than bottom-up.
-                biHeight: -(pixels.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: pixels.bgra.len() as u32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let written = unsafe {
-            StretchDIBits(
-                hdc,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                0,
-                0,
-                pixels.width as i32,
-                pixels.height as i32,
-                Some(pixels.bgra.as_ptr().cast()),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            )
-        };
-        written != 0
-    }
 
-    fn draw_patch(
-        hdc: windows::Win32::Graphics::Gdi::HDC,
-        patch: &OverlayPatch,
-        origin_x: i32,
-        origin_y: i32,
-    ) {
-        let patch_rect = resolved_patch_rect(patch);
-        let rect = RECT {
-            left: patch_rect.x - origin_x,
-            top: patch_rect.y - origin_y,
-            right: patch_rect.x - origin_x + patch_rect.width,
-            bottom: patch_rect.y - origin_y + patch_rect.height,
-        };
-        if patch.kind == OverlayPatchKind::ImagePatch {
-            if let Some(pixels) = &patch.image_pixels {
-                if draw_image_payload(hdc, &rect, pixels) {
-                    return;
-                }
-            }
-        }
-        unsafe {
-            let rgb = |value: [u8; 3]| {
-                COLORREF(
-                    u32::from(value[0]) | (u32::from(value[1]) << 8) | (u32::from(value[2]) << 16),
-                )
-            };
-            let fallback = match patch.kind {
-                OverlayPatchKind::Text => [255, 0, 0],
-                OverlayPatchKind::Callout => [255, 170, 0],
-                OverlayPatchKind::Outline => [0, 170, 255],
-                OverlayPatchKind::ImagePatch => [255, 0, 170],
-                OverlayPatchKind::Glint => [255, 235, 80],
-            };
-            if let Some(target) = patch.leader_to {
-                if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
-                    let accent = rgb(patch
-                        .style
-                        .and_then(|style| style.accent_rgb)
-                        .unwrap_or(fallback));
-                    let leader_pen = CreatePen(PS_SOLID, 1, accent);
-                    let old_leader_pen = SelectObject(hdc, leader_pen.into());
-                    let start_x = patch_rect.x + patch_rect.width / 2 - origin_x;
-                    let start_y = patch_rect.y + patch_rect.height / 2 - origin_y;
-                    let _ = MoveToEx(hdc, start_x, start_y, None);
-                    let _ = LineTo(hdc, target_x - origin_x, target_y - origin_y);
-                    SelectObject(hdc, old_leader_pen);
-                    let _ = DeleteObject(leader_pen.into());
-                }
-            }
-            match patch.kind {
-                OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
-                    // Lines use the accent channel; background is reserved for filled surfaces.
-                    let accent = rgb(patch
-                        .style
-                        .and_then(|style| style.accent_rgb)
-                        .unwrap_or(fallback));
-                    let brush = CreateSolidBrush(accent);
-                    FrameRect(hdc, &rect, brush);
-                    if patch.kind == OverlayPatchKind::Glint
-                        && rect.right - rect.left > 8
-                        && rect.bottom - rect.top > 8
-                    {
-                        let inner = RECT {
-                            left: rect.left + 3,
-                            top: rect.top + 3,
-                            right: rect.right - 3,
-                            bottom: rect.bottom - 3,
-                        };
-                        FrameRect(hdc, &inner, brush);
-                    }
-                    let _ = DeleteObject(brush.into());
-                }
-                OverlayPatchKind::Text
-                | OverlayPatchKind::Callout
-                | OverlayPatchKind::ImagePatch => {
-                    let color = rgb(patch
-                        .style
-                        .and_then(|style| style.background_rgb)
-                        .unwrap_or(fallback));
-                    let brush = CreateSolidBrush(color);
-                    let pen = CreatePen(PS_SOLID, 1, color);
-                    let old_brush = SelectObject(hdc, brush.into());
-                    let old_pen = SelectObject(hdc, pen.into());
-                    // Rounded paper-like surfaces avoid the arbitrary rectangular system-card edge.
-                    let radius = (rect.bottom - rect.top).clamp(8, 24);
-                    let _ = RoundRect(
-                        hdc,
-                        rect.left,
-                        rect.top,
-                        rect.right,
-                        rect.bottom,
-                        radius,
-                        radius,
-                    );
-                    SelectObject(hdc, old_brush);
-                    SelectObject(hdc, old_pen);
-                    SetBkMode(hdc, TRANSPARENT);
-                    let text_color = patch
-                        .style
-                        .and_then(|style| style.text_rgb)
-                        .map(rgb)
-                        .unwrap_or(COLORREF(0x00ff_ffff));
-                    SetTextColor(hdc, text_color);
-                    let text: Vec<u16> = patch.content.encode_utf16().collect();
-                    if !text.is_empty() {
-                        let inset_x = ((rect.right - rect.left) / 12).clamp(6, 14);
-                        let inset_y = ((rect.bottom - rect.top) / 8).clamp(4, 10);
-                        let _ = TextOutW(hdc, rect.left + inset_x, rect.top + inset_y, &text);
-                    }
-                    let _ = DeleteObject(brush.into());
-                    let _ = DeleteObject(pen.into());
-                }
-            }
-        }
-    }
 }
 
 #[cfg(windows)]

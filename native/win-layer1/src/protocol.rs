@@ -119,6 +119,10 @@ pub struct OverlayStyle {
     pub text_rgb: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_rgb: Option<[u8; 3]>,
+    /// Optional patch opacity (0..1) for the premultiplied-alpha compositor. Defaults to
+    /// fully opaque shape edges; translucent surfaces (e.g. soft glints) set this lower.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
 }
 
 /// Thin callout leader endpoint. Anchored patches interpret this in the same host-client
