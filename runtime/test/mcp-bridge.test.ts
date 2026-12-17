@@ -493,32 +493,30 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
   } finally {
     await handle.close();
   }
+});
 
-
-  it('long-polls local voice transcripts without cloud tokens', async () => {
-    const rt = new InframeRuntime();
-    const handle = await startInframeMcpHttpServer(rt);
-    try {
-      const started = Date.now();
-      const pending = postMcp(handle.url, mcpRequest(1, 'tools/call', {
-        name: 'inframe.observe',
-        arguments: { waitForVoiceMs: 500 },
-      }));
-      setTimeout(() => {
-        const now = Date.now();
-        rt.ingestVoiceEvents([{
-          text: 'explain this', kind: 'transcript', startMs: now - 400, endMs: now, isFinal: true,
-          emittedTsMs: now + 2, endToEmitMs: 2, vadEndToEmitMs: 18,
-        }]);
-      }, 20);
-      const response = await pending;
-      assert.equal(response.res.status, 200);
-      assert.equal(response.json.result.structuredContent.latestUtterance.text, 'explain this');
-      assert.equal(response.json.result.structuredContent.latestUtterance.vadEndToEmitMs, 18);
-      assert.equal(Date.now() - started < 400, true);
-    } finally {
-      await handle.close();
-    }
-  });
-
+test('inframe.observe long-polls local voice transcripts without cloud tokens', async () => {
+  const rt = new InframeRuntime();
+  const handle = await startInframeMcpHttpServer(rt);
+  try {
+    const started = Date.now();
+    const pending = postMcp(handle.url, mcpRequest(1, 'tools/call', {
+      name: 'inframe.observe',
+      arguments: { waitForVoiceMs: 500 },
+    }));
+    setTimeout(() => {
+      const now = Date.now();
+      rt.ingestVoiceEvents([{
+        text: 'explain this', kind: 'transcript', startMs: now - 400, endMs: now, isFinal: true,
+        emittedTsMs: now + 2, endToEmitMs: 2, vadEndToEmitMs: 18,
+      }]);
+    }, 20);
+    const response = await pending;
+    assert.equal(response.res.status, 200);
+    assert.equal(response.json.result.structuredContent.latestUtterance.text, 'explain this');
+    assert.equal(response.json.result.structuredContent.latestUtterance.vadEndToEmitMs, 18);
+    assert.equal(Date.now() - started < 400, true);
+  } finally {
+    await handle.close();
+  }
 });
