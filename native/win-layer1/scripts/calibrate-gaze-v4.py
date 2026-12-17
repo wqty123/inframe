@@ -13,7 +13,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OSF_DIR = os.path.join(HERE, '..', '..', 'third_party', 'openseeface')
+OSF_DIR = os.path.join(HERE, '..', '..', '..', 'third_party', 'openseeface')
 sys.path.insert(0, os.path.abspath(OSF_DIR))
 
 PIPE = r'\\.\pipe\inframe-layer1-v2'
