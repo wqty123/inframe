@@ -10,7 +10,6 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         uia: Vec::new(),
         hotkey_events: Vec::new(),
         visual_samples: Vec::new(),
-        gaze_samples: Vec::new(),
         asr_word_events: Vec::new(),
         input_nacks: Vec::new(),
         ai_status: None,

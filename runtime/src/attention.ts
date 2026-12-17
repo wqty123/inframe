@@ -434,6 +434,12 @@ export class AttentionEngine {
 }
 
 export interface ExternalGazeStreamAdapterOptions {
+  /**
+   * Set when the upstream source already performs temporal smoothing and fixation
+   * detection (EyeTrax Kalman + EyeTrackLib I-DT). Skips the local OneEuro filter and
+   * I-DT detector so the two pipelines never double-filter or double-count (issue #66).
+   */
+  readonly upstreamProcessed?: boolean;
   readonly engine: AttentionEngine;
   /** Mandatory pixel dimensions so normalized [0,1] samples never leak into pixel space. */
   readonly screen: ScreenSize;
@@ -453,6 +459,7 @@ export class ExternalGazeStreamAdapter {
   private readonly defaultSigmaPx: number;
   private readonly dwellRadiusPx: number;
 
+  private upstreamProcessed = false;
   private lastTs: TimestampMs | null = null;
   private dwellAnchor: Point | null = null;
   private dwellStartTs: TimestampMs | null = null;
@@ -468,6 +475,7 @@ export class ExternalGazeStreamAdapter {
     this.minConfidence = options.minConfidence ?? 0.18;
     this.defaultSigmaPx = options.defaultSigmaPx ?? 65;
     this.dwellRadiusPx = options.dwellRadiusPx ?? 45;
+    this.upstreamProcessed = options.upstreamProcessed ?? false;
   }
 
   pushSample(sample: ExternalGazeSample): boolean {
@@ -499,7 +507,9 @@ export class ExternalGazeStreamAdapter {
 
     const pxX = sample.xNorm * this.options.screen.width;
     const pxY = sample.yNorm * this.options.screen.height;
-    const filtered = this.filter.filter(pxX, pxY, sample.tsMs);
+    const filtered = this.upstreamProcessed
+      ? { x: pxX, y: pxY }
+      : this.filter.filter(pxX, pxY, sample.tsMs);
 
     if (
       this.dwellAnchor === null ||
@@ -511,9 +521,11 @@ export class ExternalGazeStreamAdapter {
     }
     const dwellMs = Math.max(0, sample.tsMs - this.dwellStartTs);
 
-    const fixation = this.detector.push(filtered.x, filtered.y, sample.confidence, sample.tsMs);
-    if (fixation) {
-      this.options.engine.recordFixation(fixation);
+    if (!this.upstreamProcessed) {
+      const fixation = this.detector.push(filtered.x, filtered.y, sample.confidence, sample.tsMs);
+      if (fixation) {
+        this.options.engine.recordFixation(fixation);
+      }
     }
 
     this.options.engine.ingest({

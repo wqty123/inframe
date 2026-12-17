@@ -136,11 +136,9 @@ describe('Windows Layer 1 IPC runtime client', () => {
       commitAction: async (token) => { calls.push(`commit:${token}`); },
       rollbackAction: async (token) => { calls.push(`rollback:${token}`); },
       aiStatus: async () => ({
-        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
-        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+        onnxLoaded: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0,
       }),
-      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
-      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
       segmentPointShared: async () => ({
         shared: { name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
@@ -155,6 +153,10 @@ describe('Windows Layer 1 IPC runtime client', () => {
     const runtime = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
     await runtime.start();
     const connector = new Layer1RuntimeConnector(runtime, rpc);
+    // Gaze enters through the EyeTrax sidecar path (daemon gaze removed per issue #65);
+    // the sidecar reports the screen size independently of any capture.
+    connector.setGazeScreenSize(100, 100);
+    connector.pushExternalGazeSample({ tsMs: 9, xNorm: 0.15, yNorm: 0.25, confidence: 0.9, sourceSigmaPx: 20 });
     await connector.syncOnce();
     const focus = runtime.observe({ intent: 'press ok' }, 20);
     assert.equal(focus.focus.gaze?.x, 15);
@@ -196,11 +198,9 @@ describe('Windows Layer 1 IPC runtime client', () => {
       commitAction: async () => {},
       rollbackAction: async () => {},
       aiStatus: async () => ({
-        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
-        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+        onnxLoaded: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0,
       }),
-      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
-      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
       segmentPointShared: async () => ({
         shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
@@ -276,11 +276,9 @@ describe('stable spatial host identity', () => {
       paint: async (op: PaintOp) => { painted = op; },
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
-        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
-        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+        onnxLoaded: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0,
       }),
-      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
-      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
       segmentPointShared: async () => ({
         shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
@@ -336,11 +334,9 @@ describe('stable spatial host identity', () => {
       paint: async () => {},
       prepareAction: async () => 'token', previewAction: async () => {}, commitAction: async () => {}, rollbackAction: async () => {},
       aiStatus: async () => ({
-        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
-        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+        onnxLoaded: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0,
       }),
-      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
-      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
       segmentPointShared: async () => ({
         shared: { name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
@@ -376,10 +372,6 @@ describe('issue #37 local fast-path behavior', () => {
     const native: NativeObserveResult = {
       tsMs: now,
       capture: { frameSeq: 1, timestampQpcUs: 100, width: 1920, height: 1080, dirtyRects: [] },
-      gazeSamples: [
-        { tsMs: now - 200, xNorm: 0.25, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 },
-        { tsMs: now, xNorm: 0.25, yNorm: 0.25, confidence: 0.9, sigmaPx: 20 },
-      ],
       asrWordEvents: [],
       ocrWords: [{ text: 'Figure', rect: { x: 450, y: 240, width: 60, height: 20 } }],
       uia: [{
@@ -400,11 +392,9 @@ describe('issue #37 local fast-path behavior', () => {
       commitAction: async () => {},
       rollbackAction: async () => {},
       aiStatus: async () => ({
-        onnxLoaded: false, gazeEnabled: false, gazeRunning: false, asrEnabled: false,
-        asrRunning: false, visionEnabled: false, cameraIndex: 0, bufferedGazeSamples: 0, bufferedAsrEvents: 0,
+        onnxLoaded: false, asrEnabled: false,
+        asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0,
       }),
-      getGazeCalibration: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
-      calibrateGaze: async () => ({ a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 }),
       segmentPoint: async () => ({ width: 1, height: 1, threshold: 0, predictedIou: 0, counts: [0, 1], foregroundPixels: 1 }),
       segmentPointShared: async () => ({
         shared: { name: 'Local\\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'mask8', frameSeq: 0 },
@@ -421,6 +411,13 @@ describe('issue #37 local fast-path behavior', () => {
     await runtime.start();
     try {
       const connector = new Layer1RuntimeConnector(runtime, rpc);
+      await connector.syncOnce(true);
+      // Gaze now enters through the EyeTrax sidecar path (daemon gaze was removed per issue #65).
+      for (let i = 0; i < 8; i++) {
+        connector.pushExternalGazeSample({
+          tsMs: now - 200 + i * 30, xNorm: 0.25, yNorm: 0.25, confidence: 0.9, sourceSigmaPx: 20,
+        });
+      }
       await connector.syncOnce(true);
       await new Promise((resolve) => setTimeout(resolve, 20));
       assert.equal(observeRequests.length >= 2, true);

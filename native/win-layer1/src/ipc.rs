@@ -6,12 +6,10 @@ use crate::protocol::{
 };
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
-    AiSegmentSharedResult, CalibrateGazeRequest, CalibrateGazeResult,
-    CaptureGazeCalibrationPointRequest, CaptureGazeCalibrationPointResult, CaptureRoiRequest,
+    AiSegmentSharedResult, CaptureRoiRequest,
     CaptureRoiResult, ImagePayload, ObserveRequest, PaintOperation, PointerSample, RpcRequest,
-    RpcResponse, WindowInfo, WindowInfoRequest, METHOD_AI_CALIBRATE_GAZE,
-    METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT, METHOD_AI_DETECT_ELEMENTS,
-    METHOD_AI_GET_GAZE_CALIBRATION, METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
+    RpcResponse, WindowInfo, WindowInfoRequest, METHOD_AI_DETECT_ELEMENTS,
+    METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
 use serde_json::Value;
@@ -342,7 +340,6 @@ impl Layer1Daemon {
                                 result.foreground_window = query_foreground_window_info();
                                 result.pointer = query_pointer_sample()
                                     .and_then(|sample| self.throttle_pointer_sample(sample));
-                                result.gaze_samples = self.ai.drain_gaze_samples();
                                 result.asr_word_events = self.ai.drain_asr_events();
                                 result.input_nacks = self.input_preemption.drain();
                                 result.ai_status = Some(self.ai.status());
@@ -474,80 +471,6 @@ impl Layer1Daemon {
                 id,
                 serde_json::to_value(self.ai.status()).unwrap_or(Value::Null),
             ),
-            METHOD_AI_GET_GAZE_CALIBRATION => RpcResponse::ok(
-                id,
-                serde_json::to_value(CalibrateGazeResult {
-                    calibration: self.ai.gaze_calibration(),
-                })
-                .unwrap_or(Value::Null),
-            ),
-            METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT => {
-                match serde_json::from_value::<CaptureGazeCalibrationPointRequest>(
-                    request.params.clone(),
-                ) {
-                    Ok(params) => match self.ai.capture_gaze_calibration_point(
-                        params.screen_x_norm,
-                        params.screen_y_norm,
-                        params.max_age_ms,
-                    ) {
-                        Ok((point, sample)) => RpcResponse::ok(
-                            id,
-                            serde_json::to_value(CaptureGazeCalibrationPointResult {
-                                point,
-                                sample_ts_ms: sample.ts_ms,
-                                confidence: sample.confidence,
-                            })
-                            .unwrap_or(Value::Null),
-                        ),
-                        Err(err) => RpcResponse::err(id, -32021, err),
-                    },
-                    Err(err) => RpcResponse::err(
-                        id,
-                        -32602,
-                        format!("invalid gaze calibration capture params: {err}"),
-                    ),
-                }
-            }
-            METHOD_AI_CALIBRATE_GAZE => {
-                match serde_json::from_value::<CalibrateGazeRequest>(request.params.clone()) {
-                    Ok(params) => {
-                        let result = if let Some(calibration) = params.calibration {
-                            if [
-                                calibration.a,
-                                calibration.b,
-                                calibration.tx,
-                                calibration.c,
-                                calibration.d,
-                                calibration.ty,
-                            ]
-                            .into_iter()
-                            .all(f32::is_finite)
-                            {
-                                self.ai
-                                    .set_gaze_calibration(calibration)
-                                    .map(|()| calibration)
-                            } else {
-                                Err("gaze calibration coefficients must be finite".into())
-                            }
-                        } else {
-                            self.ai.fit_gaze_calibration(&params.points)
-                        };
-                        match result {
-                            Ok(calibration) => RpcResponse::ok(
-                                id,
-                                serde_json::to_value(CalibrateGazeResult { calibration })
-                                    .unwrap_or(Value::Null),
-                            ),
-                            Err(err) => RpcResponse::err(id, -32020, err),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(
-                        id,
-                        -32602,
-                        format!("invalid layer1.ai.calibrateGaze params: {err}"),
-                    ),
-                }
-            }
             METHOD_AI_DETECT_ELEMENTS => {
                 let params = if request.params.is_null() || request.params == serde_json::json!({})
                 {

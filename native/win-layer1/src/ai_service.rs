@@ -1,21 +1,20 @@
 //! Runtime-facing multimodal AI service.
 //!
 //! The heavy inference primitives live in `ai.rs`; this module owns their lifecycle inside
-//! the Windows daemon: webcam capture for OpenSeeFace gaze, microphone capture for
-//! sherpa-onnx deictic timing, bounded event queues, and lazy screen-understanding sessions.
+//! the Windows daemon: microphone capture for sherpa-onnx deictic timing, bounded event
+//! queues, and lazy screen-understanding sessions. Webcam gaze was removed per issue #65:
+//! screen-coordinate gaze estimation is owned by the upstream EyeTrax python sidecar.
 
 #[cfg(windows)]
+use crate::ai::SherpaStreamingAsr;
 use crate::ai::{
-    crop_image_frame, AiError, AiResult, OpenSeeFaceDetector, OpenSeeFaceGaze, SherpaSileroVad,
-    SherpaStreamingAsr,
+    load_sherpa_api, AiError, AiResult, AsrWordEvent, DesktopElement, ImageFrame, MobileSam,
+    MobileSamConfig, OmniParserConfig, OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost,
+    PixelFormat, PointPrompt, SegmentationMask, SherpaApi, SherpaAsrConfig,
+    SherpaSileroVadConfig,
 };
-use crate::ai::{
-    fit_affine_gaze_calibration, load_sherpa_api, AsrWordEvent, DesktopElement, GazeCalibration,
-    GazeCalibrationPoint, GazeSample, ImageFrame, MobileSam, MobileSamConfig, OmniParserConfig,
-    OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost, OpenSeeFaceConfig,
-    OpenSeeFaceDetectionConfig, PixelFormat, PointPrompt, SegmentationMask, SherpaApi,
-    SherpaAsrConfig, SherpaSileroVadConfig,
-};
+#[cfg(windows)]
+use crate::ai::SherpaSileroVad;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -40,12 +39,8 @@ const MAX_BUFFERED_ASR_EVENTS: usize = 256;
 pub struct AiServiceConfig {
     pub onnx: OnnxRuntimeConfig,
     pub model_dir: Option<PathBuf>,
-    pub enable_gaze: bool,
     pub enable_asr: bool,
     pub enable_vision: bool,
-    pub camera_index: u32,
-    pub detection: OpenSeeFaceDetectionConfig,
-    pub gaze: OpenSeeFaceConfig,
     pub asr: SherpaAsrConfig,
     pub vad: SherpaSileroVadConfig,
     pub mobile_sam: MobileSamConfig,
@@ -74,21 +69,6 @@ impl AiServiceConfig {
     /// making a provisioned Windows host end-to-end without code changes.
     pub fn from_env() -> Self {
         let model_dir = std::env::var_os("INFRAME_MODEL_DIR").map(PathBuf::from);
-        let detection = OpenSeeFaceDetectionConfig {
-            model_path: std::env::var_os("INFRAME_OSF_DETECTION_MODEL")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mnv3_detection_opt.onnx")),
-            ..OpenSeeFaceDetectionConfig::default()
-        };
-        let gaze = OpenSeeFaceConfig {
-            landmark_model_path: std::env::var_os("INFRAME_OSF_LANDMARK_MODEL")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "lm_model3_opt.onnx")),
-            gaze_model_path: std::env::var_os("INFRAME_OSF_GAZE_MODEL")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mnv3_gaze32_split_opt.onnx")),
-            ..OpenSeeFaceConfig::default()
-        };
         let asr = SherpaAsrConfig {
             library_path: std::env::var_os(crate::ai::SHERPA_LIBRARY_ENV)
                 .map(PathBuf::from)
@@ -137,9 +117,6 @@ impl AiServiceConfig {
             ..OmniParserConfig::default()
         };
 
-        let gaze_models_present = detection.model_path.is_file()
-            && gaze.landmark_model_path.is_file()
-            && gaze.gaze_model_path.is_file();
         let asr_models_present = asr.library_path.is_file()
             && asr.encoder_path.is_file()
             && asr.decoder_path.is_file()
@@ -160,19 +137,8 @@ impl AiServiceConfig {
         Self {
             onnx,
             model_dir,
-            // The self-built in-daemon gaze pipeline is retired per issue #62 in favor of
-            // the vendored OpenSeeFace sidecar. It is now strictly opt-in for comparison
-            // debugging and no longer starts just because model files are present; this
-            // also releases the webcam for the sidecar by default.
-            enable_gaze: env_truthy("INFRAME_GAZE_ENABLED").unwrap_or(false),
             enable_asr: env_truthy("INFRAME_ASR_ENABLED").unwrap_or(asr_models_present),
             enable_vision: env_truthy("INFRAME_VISION_ENABLED").unwrap_or(vision_models_present),
-            camera_index: std::env::var("INFRAME_CAMERA_INDEX")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-            detection,
-            gaze,
             asr,
             vad,
             mobile_sam,
@@ -185,18 +151,12 @@ impl AiServiceConfig {
 #[serde(rename_all = "camelCase")]
 pub struct AiStatus {
     pub onnx_loaded: bool,
-    pub gaze_enabled: bool,
-    pub gaze_running: bool,
     pub asr_enabled: bool,
     pub asr_running: bool,
     pub vision_enabled: bool,
-    pub camera_index: u32,
-    pub buffered_gaze_samples: usize,
     pub buffered_asr_events: usize,
-    pub last_gaze_ts_ms: Option<u64>,
     pub last_asr_ts_ms: Option<u64>,
     pub last_onnx_error: Option<String>,
-    pub last_gaze_error: Option<String>,
     pub last_asr_error: Option<String>,
     pub last_vision_error: Option<String>,
 }
@@ -204,10 +164,6 @@ pub struct AiStatus {
 #[derive(Debug)]
 struct AiSharedState {
     status: AiStatus,
-    calibration: GazeCalibration,
-    latest_gaze_sample: Option<GazeSample>,
-    recent_gaze_samples: VecDeque<GazeSample>,
-    gaze_samples: VecDeque<GazeSample>,
     asr_events: VecDeque<AsrWordEvent>,
 }
 
@@ -215,10 +171,6 @@ impl Default for AiSharedState {
     fn default() -> Self {
         Self {
             status: AiStatus::default(),
-            calibration: GazeCalibration::normalized_identity(),
-            latest_gaze_sample: None,
-            recent_gaze_samples: VecDeque::new(),
-            gaze_samples: VecDeque::new(),
             asr_events: VecDeque::new(),
         }
     }
@@ -273,14 +225,17 @@ pub fn encode_mask_rle(mask: &SegmentationMask, threshold: f32) -> SegmentationM
     }
 }
 
-/// Downmix interleaved audio to mono and linearly resample it. The ASR model expects
-/// exactly 16kHz f32; using a small deterministic software path avoids an external audio service.
-pub fn resample_mono_linear(
+/// Downmix interleaved audio to mono and resample with the rubato crate's windowed-sinc
+/// interpolator (issue #66: no hand-rolled linear resampling — linear interpolation acts
+/// as a poor anti-aliasing filter and corrupts speech features at 48kHz -> 16kHz).
+pub fn resample_mono(
     interleaved: &[f32],
     channels: usize,
     source_rate: u32,
     target_rate: u32,
 ) -> Vec<f32> {
+    use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+
     if channels == 0 || source_rate == 0 || target_rate == 0 {
         return Vec::new();
     }
@@ -296,59 +251,34 @@ pub fn resample_mono_linear(
         }
         mono.push(sum / channels as f32);
     }
-    if source_rate == target_rate || mono.len() == 1 {
+    if source_rate == target_rate || mono.len() < 4 {
         return mono;
     }
-    let ratio = source_rate as f64 / target_rate as f64;
-    let out_len = ((mono.len() - 1) as f64 / ratio).floor().max(0.0) as usize + 1;
-    let mut out = Vec::with_capacity(out_len);
-    for index in 0..out_len {
-        let source_pos = index as f64 * ratio;
-        let left = source_pos.floor() as usize;
-        let right = (left + 1).min(mono.len() - 1);
-        let frac = (source_pos - left as f64) as f32;
-        out.push(mono[left] * (1.0 - frac) + mono[right] * frac);
-    }
-    out
-}
-
-fn gaze_calibration_file_path() -> Option<PathBuf> {
-    std::env::var_os("INFRAME_GAZE_CALIBRATION_FILE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE").map(|home| {
-                PathBuf::from(home)
-                    .join(".inframe")
-                    .join("gaze-calibration-v3.json")
-            })
-        })
-}
-
-fn load_persisted_gaze_calibration() -> Option<GazeCalibration> {
-    let path = gaze_calibration_file_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<GazeCalibration>(&text).ok()
-}
-
-fn persist_gaze_calibration(calibration: GazeCalibration) {
-    let Some(path) = gaze_calibration_file_path() else {
-        return;
+    let params = SincInterpolationParameters {
+        sinc_len: 64,
+        f_cutoff: 0.95,
+        interpolation: SincInterpolationType::Linear,
+        oversampling_factor: 128,
+        window: WindowFunction::BlackmanHarris2,
     };
-    if let Some(parent) = path.parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            tracing::warn!(error = %err, path = %parent.display(), "failed to create gaze calibration directory");
-            return;
-        }
-    }
-    match serde_json::to_string_pretty(&calibration) {
-        Ok(json) => {
-            if let Err(err) = std::fs::write(&path, json) {
-                tracing::warn!(error = %err, path = %path.display(), "failed to persist gaze calibration");
-            }
-        }
-        Err(err) => tracing::warn!(error = %err, "failed to serialize gaze calibration"),
+    let ratio = target_rate as f64 / source_rate as f64;
+    let mut resampler = match SincFixedIn::<f32>::new(ratio, 2.0, params, mono.len(), 1) {
+        Ok(resampler) => resampler,
+        Err(_) => return mono,
+    };
+    let waves = vec![mono];
+    match resampler.process(&waves, None) {
+        Ok(mut out) => out.pop().map(|mut channel| {
+            // rubato appends filter-tail frames; trim to the nominal output length.
+            let nominal = ((frame_count as f64) * ratio).round() as usize;
+            channel.truncate(nominal.max(1));
+            channel
+        }).unwrap_or_default(),
+        Err(_) => Vec::new(),
     }
 }
+
+
 
 pub struct AiService {
     config: AiServiceConfig,
@@ -364,13 +294,8 @@ pub struct AiService {
 impl AiService {
     pub fn start(config: AiServiceConfig) -> Self {
         let shared = Arc::new(Mutex::new(AiSharedState::default()));
-        if let Some(calibration) = load_persisted_gaze_calibration() {
-            if let Ok(mut state) = shared.lock() {
-                state.calibration = calibration;
-            }
-        }
         let stop = Arc::new(AtomicBool::new(false));
-        let needs_onnx = config.enable_gaze || config.enable_vision;
+        let needs_onnx = config.enable_vision;
         let runtime = if needs_onnx {
             match OnnxRuntimeHost::create(&config.onnx) {
                 Ok(runtime) => {
@@ -403,10 +328,8 @@ impl AiService {
             None
         };
         if let Ok(mut state) = shared.lock() {
-            state.status.gaze_enabled = config.enable_gaze;
             state.status.asr_enabled = config.enable_asr;
             state.status.vision_enabled = config.enable_vision;
-            state.status.camera_index = config.camera_index;
         }
 
         let service = Self {
@@ -432,19 +355,6 @@ impl AiService {
             Ok(workers) => workers,
             Err(_) => return,
         };
-        if self.config.enable_gaze {
-            if let Some(runtime) = self.runtime.clone() {
-                let config = self.config.clone();
-                let shared = self.shared.clone();
-                let stop = self.stop.clone();
-                workers.push(std::thread::spawn(move || {
-                    gaze_worker_loop(config, runtime, shared, stop);
-                }));
-            } else if let Ok(mut state) = self.shared.lock() {
-                state.status.last_gaze_error =
-                    Some("gaze is enabled but the shared ONNX Runtime host did not load".into());
-            }
-        }
         if self.config.enable_asr {
             if let Some(api) = self.sherpa_api {
                 let config = self.config.clone();
@@ -469,16 +379,6 @@ impl AiService {
             .unwrap_or_default()
     }
 
-    pub fn drain_gaze_samples(&self) -> Vec<GazeSample> {
-        let mut state = match self.shared.lock() {
-            Ok(state) => state,
-            Err(_) => return Vec::new(),
-        };
-        let out = state.gaze_samples.drain(..).collect::<Vec<_>>();
-        state.status.buffered_gaze_samples = 0;
-        out
-    }
-
     pub fn drain_asr_events(&self) -> Vec<AsrWordEvent> {
         let mut state = match self.shared.lock() {
             Ok(state) => state,
@@ -487,125 +387,6 @@ impl AiService {
         let out = state.asr_events.drain(..).collect::<Vec<_>>();
         state.status.buffered_asr_events = 0;
         out
-    }
-
-    pub fn latest_gaze_sample(&self) -> Option<GazeSample> {
-        // Keep a non-draining copy for calibration and diagnostics: observe intentionally
-        // consumes the event queue, but calibration must still see the freshest raw feature.
-        self.shared
-            .lock()
-            .ok()
-            .and_then(|state| state.latest_gaze_sample)
-    }
-
-    pub fn capture_gaze_calibration_point(
-        &self,
-        screen_x_norm: f32,
-        screen_y_norm: f32,
-        max_age_ms: Option<u64>,
-    ) -> Result<(GazeCalibrationPoint, GazeSample), String> {
-        if !screen_x_norm.is_finite()
-            || !screen_y_norm.is_finite()
-            || !(0.0..=1.0).contains(&screen_x_norm)
-            || !(0.0..=1.0).contains(&screen_y_norm)
-        {
-            return Err("screen calibration coordinates must be finite normalized values".into());
-        }
-        let sample = self
-            .latest_gaze_sample()
-            .ok_or_else(|| "no live gaze sample is available".to_string())?;
-        let age = crate::overlay::now_ms().saturating_sub(sample.ts_ms);
-        let max_age = max_age_ms.unwrap_or(500);
-        if age > max_age {
-            return Err(format!(
-                "latest gaze sample is stale ({age}ms old; max {max_age}ms)"
-            ));
-        }
-        if sample.confidence < 0.2 {
-            return Err(format!(
-                "latest gaze sample confidence {:.2} is too low for calibration",
-                sample.confidence
-            ));
-        }
-        let (eye_x_norm, eye_y_norm, confidence) = self
-            .shared
-            .lock()
-            .map(|state| {
-                // Average the freshest 300ms of non-draining samples. A single noisy pupil
-                // frame should not become a persistent affine calibration control point.
-                let window_start = sample.ts_ms.saturating_sub(300);
-                let mut count = 0_u32;
-                let mut sum_x = 0_f32;
-                let mut sum_y = 0_f32;
-                let mut sum_confidence = 0_f32;
-                for item in state.recent_gaze_samples.iter().filter(|item| {
-                    item.ts_ms >= window_start
-                        && item.ts_ms <= sample.ts_ms
-                        && item.confidence >= 0.2
-                }) {
-                    count += 1;
-                    sum_x += item.raw_eye_x_norm;
-                    sum_y += item.raw_eye_y_norm;
-                    sum_confidence += item.confidence;
-                }
-                if count == 0 {
-                    (
-                        sample.raw_eye_x_norm,
-                        sample.raw_eye_y_norm,
-                        sample.confidence,
-                    )
-                } else {
-                    (
-                        sum_x / count as f32,
-                        sum_y / count as f32,
-                        sum_confidence / count as f32,
-                    )
-                }
-            })
-            .unwrap_or((
-                sample.raw_eye_x_norm,
-                sample.raw_eye_y_norm,
-                sample.confidence,
-            ));
-        let averaged = GazeSample {
-            confidence,
-            ..sample
-        };
-        Ok((
-            GazeCalibrationPoint {
-                eye_x_norm,
-                eye_y_norm,
-                screen_x_norm,
-                screen_y_norm,
-            },
-            averaged,
-        ))
-    }
-
-    pub fn set_gaze_calibration(&self, calibration: GazeCalibration) -> Result<(), String> {
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| "AI state mutex poisoned".to_string())?;
-        state.calibration = calibration;
-        persist_gaze_calibration(calibration);
-        Ok(())
-    }
-
-    pub fn fit_gaze_calibration(
-        &self,
-        points: &[GazeCalibrationPoint],
-    ) -> Result<GazeCalibration, String> {
-        let calibration = fit_affine_gaze_calibration(points).map_err(|err| err.to_string())?;
-        self.set_gaze_calibration(calibration)?;
-        Ok(calibration)
-    }
-
-    pub fn gaze_calibration(&self) -> GazeCalibration {
-        self.shared
-            .lock()
-            .map(|state| state.calibration)
-            .unwrap_or_else(|_| GazeCalibration::normalized_identity())
     }
 
     pub fn detect_elements_bgra(
@@ -839,23 +620,6 @@ impl Drop for AiService {
 }
 
 #[cfg(windows)]
-fn push_gaze_sample(shared: &Arc<Mutex<AiSharedState>>, sample: GazeSample) {
-    if let Ok(mut state) = shared.lock() {
-        if state.gaze_samples.len() == MAX_BUFFERED_GAZE_SAMPLES {
-            state.gaze_samples.pop_front();
-        }
-        state.status.last_gaze_ts_ms = Some(sample.ts_ms);
-        state.latest_gaze_sample = Some(sample);
-        if state.recent_gaze_samples.len() >= 32 {
-            state.recent_gaze_samples.pop_front();
-        }
-        state.recent_gaze_samples.push_back(sample);
-        state.gaze_samples.push_back(sample);
-        state.status.buffered_gaze_samples = state.gaze_samples.len();
-    }
-}
-
-#[cfg(windows)]
 fn push_asr_events(shared: &Arc<Mutex<AiSharedState>>, events: Vec<AsrWordEvent>) {
     if events.is_empty() {
         return;
@@ -874,218 +638,13 @@ fn push_asr_events(shared: &Arc<Mutex<AiSharedState>>, events: Vec<AsrWordEvent>
 
 fn set_worker_error(
     shared: &Arc<Mutex<AiSharedState>>,
-    gaze: bool,
     error: Option<String>,
     running: bool,
 ) {
     if let Ok(mut state) = shared.lock() {
-        if gaze {
-            state.status.last_gaze_error = error;
-            state.status.gaze_running = running;
-        } else {
-            state.status.last_asr_error = error;
-            state.status.asr_running = running;
-        }
+        state.status.last_asr_error = error;
+        state.status.asr_running = running;
     }
-}
-
-#[cfg(windows)]
-fn gaze_worker_loop(
-    config: AiServiceConfig,
-    runtime: Arc<OnnxRuntimeHost>,
-    shared: Arc<Mutex<AiSharedState>>,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::SeqCst) {
-        match run_gaze_pipeline(&config, &runtime, &shared, &stop) {
-            Ok(()) => break,
-            Err(err) => {
-                set_worker_error(&shared, true, Some(err.to_string()), false);
-                std::thread::sleep(Duration::from_millis(2_000));
-            }
-        }
-    }
-    set_worker_error(&shared, true, None, false);
-}
-
-#[cfg(not(windows))]
-fn gaze_worker_loop(
-    _config: AiServiceConfig,
-    _runtime: Arc<OnnxRuntimeHost>,
-    shared: Arc<Mutex<AiSharedState>>,
-    _stop: Arc<AtomicBool>,
-) {
-    set_worker_error(
-        &shared,
-        true,
-        Some("webcam gaze capture is only available on Windows".into()),
-        false,
-    );
-}
-
-#[cfg(windows)]
-fn run_gaze_pipeline(
-    config: &AiServiceConfig,
-    runtime: &OnnxRuntimeHost,
-    shared: &Arc<Mutex<AiSharedState>>,
-    stop: &Arc<AtomicBool>,
-) -> AiResult<()> {
-    use nokhwa::pixel_format::RgbFormat;
-    use nokhwa::utils::{CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
-    use nokhwa::Camera;
-
-    tracing::info!("gaze worker loading OpenSeeFace detector/landmark models");
-    let mut detector = OpenSeeFaceDetector::create(runtime, config.detection.clone())?;
-    let mut gaze = OpenSeeFaceGaze::create(runtime, config.gaze.clone())?;
-    tracing::info!(
-        camera_index = config.camera_index,
-        "gaze worker opening webcam"
-    );
-    // Prefer a low webcam resolution. OpenSeeFace crops the face before its expensive
-    // landmark/gaze stages, so 1080p capture only burns JPEG/YUYV decode and memory bandwidth.
-    let camera_width = std::env::var("INFRAME_CAMERA_WIDTH")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|width| *width >= 320)
-        .unwrap_or(640);
-    let camera_height = std::env::var("INFRAME_CAMERA_HEIGHT")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|height| *height >= 240)
-        .unwrap_or(480);
-    let camera_fps = std::env::var("INFRAME_CAMERA_FPS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|fps| *fps > 0)
-        .unwrap_or(30);
-    // FrameFormat::Closest cannot fall back across compressed/uncompressed source formats:
-    // a webcam which exposes 640x480 only as YUYV would fail outright if we asked for MJPEG.
-    // Probe once, then choose the nearest supported low-resolution format explicitly.
-    let mut probe = Camera::new(
-        CameraIndex::Index(config.camera_index),
-        RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
-    )
-    .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
-    let formats = probe
-        .compatible_camera_formats()
-        .map_err(|err| AiError::InvalidConfig(format!("webcam format query failed: {err}")))?;
-    let desired_area = i64::from(camera_width) * i64::from(camera_height);
-    let camera_format = formats
-        .iter()
-        .copied()
-        .min_by_key(|format| {
-            let area = i64::from(format.width()) * i64::from(format.height());
-            let resolution_distance = (area - desired_area).abs();
-            let fps_distance = i64::from(format.frame_rate().abs_diff(camera_fps));
-            // At 640x480 YUYV conversion is cheaper than JPEG entropy decode; use it as a tie-breaker.
-            let format_rank = if format.format() == FrameFormat::YUYV {
-                0_i64
-            } else {
-                1_i64
-            };
-            (resolution_distance, fps_distance, format_rank)
-        })
-        .ok_or_else(|| AiError::InvalidConfig("webcam exposes no RGB-decodable formats".into()))?;
-    tracing::info!(
-        width = camera_format.width(),
-        height = camera_format.height(),
-        fps = camera_format.frame_rate(),
-        format = ?camera_format.format(),
-        "gaze worker selected webcam format"
-    );
-    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(camera_format));
-    let mut camera = Camera::new(CameraIndex::Index(config.camera_index), requested)
-        .map_err(|err| AiError::InvalidConfig(format!("webcam open failed: {err}")))?;
-    camera
-        .open_stream()
-        .map_err(|err| AiError::InvalidConfig(format!("webcam stream failed: {err}")))?;
-    set_worker_error(shared, true, None, true);
-    tracing::info!("gaze worker webcam stream running");
-
-    let max_fps = std::env::var("INFRAME_GAZE_MAX_FPS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|fps| *fps > 0)
-        .unwrap_or(15);
-    let frame_period = Duration::from_millis((1_000 / max_fps.max(1)) as u64);
-    let mut tracked_face: Option<crate::ai::FaceDetection> = None;
-    let mut frames_since_detection = 0_u32;
-    let no_face_detect_period = Duration::from_millis(
-        std::env::var("INFRAME_GAZE_IDLE_DETECT_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|ms| *ms >= 50)
-            .unwrap_or(250),
-    );
-    let mut last_face_detection = std::time::Instant::now()
-        .checked_sub(no_face_detect_period)
-        .unwrap_or_else(std::time::Instant::now);
-    while !stop.load(Ordering::SeqCst) {
-        let iteration_started = std::time::Instant::now();
-        let buffer = camera
-            .frame()
-            .map_err(|err| AiError::InvalidInput(format!("webcam frame capture failed: {err}")))?;
-        let resolution = buffer.resolution();
-        let rgb = buffer
-            .decode_image::<RgbFormat>()
-            .map_err(|err| AiError::InvalidInput(format!("webcam frame decode failed: {err}")))?
-            .into_raw();
-        let frame = ImageFrame {
-            width: resolution.width_x,
-            height: resolution.height_y,
-            format: PixelFormat::Rgb8,
-            pixels: &rgb,
-        };
-        // Full-frame face detection is the costly part of the gaze loop. Once a face is
-        // acquired, track it in a generous crop for several frames and redetect at about 2Hz
-        // (or immediately after losing the face) instead of running the detector every frame.
-        let redetect_interval = (max_fps / 2).max(1);
-        let should_detect = if tracked_face.is_some() {
-            frames_since_detection >= redetect_interval
-        } else {
-            last_face_detection.elapsed() >= no_face_detect_period
-        };
-        if tracked_face.is_none() && !should_detect {
-            let elapsed = iteration_started.elapsed();
-            if elapsed < frame_period {
-                std::thread::sleep(frame_period - elapsed);
-            }
-            continue;
-        }
-        let face = if should_detect {
-            last_face_detection = std::time::Instant::now();
-            let detections = detector.detect(frame, 1)?;
-            let Some(face) = detections.first().copied() else {
-                tracked_face = None;
-                let elapsed = iteration_started.elapsed();
-                if elapsed < frame_period {
-                    std::thread::sleep(frame_period - elapsed);
-                }
-                continue;
-            };
-            tracked_face = Some(face);
-            frames_since_detection = 0;
-            face
-        } else {
-            frames_since_detection += 1;
-            tracked_face.expect("tracked face checked above")
-        };
-        let crop = crop_image_frame(frame, face.x, face.y, face.width, face.height, 1.6)?;
-        let calibration = shared
-            .lock()
-            .map(|state| state.calibration)
-            .unwrap_or_else(|_| GazeCalibration::normalized_identity());
-        let sample = gaze.infer_gaze(crop.as_frame(), calibration, now_ms());
-        match sample {
-            Ok(sample) => push_gaze_sample(shared, sample),
-            Err(err) => set_worker_error(shared, true, Some(err.to_string()), true),
-        }
-        let elapsed = iteration_started.elapsed();
-        if elapsed < frame_period {
-            std::thread::sleep(frame_period - elapsed);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -1099,12 +658,12 @@ fn asr_worker_loop(
         match run_asr_pipeline(&config, api, &shared, &stop) {
             Ok(()) => break,
             Err(err) => {
-                set_worker_error(&shared, false, Some(err.to_string()), false);
+                set_worker_error(&shared, Some(err.to_string()), false);
                 std::thread::sleep(Duration::from_millis(2_000));
             }
         }
     }
-    set_worker_error(&shared, false, None, false);
+    set_worker_error(&shared, None, false);
 }
 
 #[cfg(not(windows))]
@@ -1273,7 +832,7 @@ fn run_asr_pipeline(
     stream
         .play()
         .map_err(|err| AiError::InvalidConfig(format!("microphone stream start failed: {err}")))?;
-    set_worker_error(shared, false, None, true);
+    set_worker_error(shared, None, true);
 
     let mut stream_base_ts = now_ms();
     let pre_roll_capacity = (target_rate as usize / 2).max(1);
@@ -1300,7 +859,7 @@ fn run_asr_pipeline(
                     .unwrap_or_default();
                 tracing::warn!(count = input_errors, error = %detail, "microphone input stream errors");
             }
-            let samples = resample_mono_linear(&interleaved, channels, source_rate, target_rate);
+            let samples = resample_mono(&interleaved, channels, source_rate, target_rate);
             if samples.is_empty() {
                 continue;
             }
@@ -1407,10 +966,10 @@ mod tests {
 
     #[test]
     fn resampler_downmixes_and_downsamples() {
-        let out = resample_mono_linear(&[1.0, -1.0, 1.0, -1.0], 2, 48_000, 16_000);
+        let out = resample_mono(&[1.0, -1.0, 1.0, -1.0], 2, 48_000, 16_000);
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.0).abs() < 1e-6);
-        let impulse = resample_mono_linear(&[0.0, 1.0, 0.0, 0.0], 1, 4, 2);
+        let impulse = resample_mono(&[0.0, 1.0, 0.0, 0.0], 1, 4, 2);
         assert_eq!(impulse.len(), 2);
     }
 }

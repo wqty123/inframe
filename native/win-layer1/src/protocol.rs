@@ -1,4 +1,4 @@
-use crate::ai::{AsrWordEvent, GazeCalibration, GazeCalibrationPoint, GazeSample};
+use crate::ai::AsrWordEvent;
 use crate::ai_service::{AiStatus, SegmentationMaskRle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -11,9 +11,6 @@ pub const METHOD_ACT_COMMIT: &str = "layer1.act.commit";
 pub const METHOD_ACT_ROLLBACK: &str = "layer1.act.rollback";
 pub const METHOD_SHUTDOWN: &str = "layer1.shutdown";
 pub const METHOD_AI_STATUS: &str = "layer1.ai.status";
-pub const METHOD_AI_CALIBRATE_GAZE: &str = "layer1.ai.calibrateGaze";
-pub const METHOD_AI_CAPTURE_GAZE_CALIBRATION_POINT: &str = "layer1.ai.captureGazeCalibrationPoint";
-pub const METHOD_AI_GET_GAZE_CALIBRATION: &str = "layer1.ai.getGazeCalibration";
 pub const METHOD_AI_SEGMENT: &str = "layer1.ai.segment";
 pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
 pub const METHOD_CAPTURE_ROI: &str = "layer1.capture.roi";
@@ -484,8 +481,6 @@ pub struct ObserveResult {
     #[serde(default)]
     pub visual_samples: Vec<VisualSample>,
     #[serde(default)]
-    pub gaze_samples: Vec<GazeSample>,
-    #[serde(default)]
     pub asr_word_events: Vec<AsrWordEvent>,
     #[serde(default)]
     pub input_nacks: Vec<InputNackEvent>,
@@ -499,37 +494,6 @@ pub struct ObserveResult {
     pub text_selection: Option<TextSelectionInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CalibrateGazeRequest {
-    #[serde(default)]
-    pub points: Vec<GazeCalibrationPoint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<GazeCalibration>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CalibrateGazeResult {
-    pub calibration: GazeCalibration,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureGazeCalibrationPointRequest {
-    pub screen_x_norm: f32,
-    pub screen_y_norm: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_age_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureGazeCalibrationPointResult {
-    pub point: GazeCalibrationPoint,
-    pub sample_ts_ms: u64,
-    pub confidence: f32,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

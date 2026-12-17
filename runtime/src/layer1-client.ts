@@ -107,40 +107,6 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return (await this.call('layer1.ai.status', {})) as NativeAiStatus;
   }
 
-  async getGazeCalibration(): Promise<NativeGazeCalibration> {
-    const result = (await this.call('layer1.ai.getGazeCalibration', {})) as {
-      calibration?: NativeGazeCalibration;
-    };
-    if (!result.calibration) throw new Layer1RpcError(-32000, 'layer1.ai.getGazeCalibration returned no calibration');
-    return result.calibration;
-  }
-
-  async calibrateGaze(request: {
-    readonly points?: readonly NativeGazeCalibrationPoint[];
-    readonly calibration?: NativeGazeCalibration;
-  }): Promise<NativeGazeCalibration> {
-    const result = (await this.call('layer1.ai.calibrateGaze', request)) as {
-      calibration?: NativeGazeCalibration;
-    };
-    if (!result.calibration) throw new Layer1RpcError(-32000, 'layer1.ai.calibrateGaze returned no calibration');
-    return result.calibration;
-  }
-
-  async captureGazeCalibrationPoint(request: {
-    readonly screenXNorm: number;
-    readonly screenYNorm: number;
-    readonly maxAgeMs?: number;
-  }): Promise<{
-    readonly point: NativeGazeCalibrationPoint;
-    readonly sampleTsMs: number;
-    readonly confidence: number;
-  }> {
-    return (await this.call('layer1.ai.captureGazeCalibrationPoint', request)) as {
-      readonly point: NativeGazeCalibrationPoint;
-      readonly sampleTsMs: number;
-      readonly confidence: number;
-    };
-  }
 
   async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle> {
     const result = (await this.call('layer1.ai.segment', {
@@ -1389,6 +1355,18 @@ export class Layer1RuntimeConnector {
    * they are simply dropped, which is correct because screen mapping is meaningless
    * without a screen size.
    */
+  private sidecarScreenWidth = 0;
+  private sidecarScreenHeight = 0;
+
+  /** The EyeTrax sidecar reports the physical screen size in its status event; this is
+   *  authoritative for gaze mapping and must not wait for the first screen capture. */
+  setGazeScreenSize(width: number, height: number): void {
+    if (width > 0 && height > 0) {
+      this.sidecarScreenWidth = width;
+      this.sidecarScreenHeight = height;
+    }
+  }
+
   pushExternalGazeSample(sample: {
     tsMs: number;
     xNorm: number;
@@ -1397,14 +1375,15 @@ export class Layer1RuntimeConnector {
     sourceSigmaPx: number;
   }): void {
     if (this.options.gaze === false) return;
-    const width = this.lastCaptureWidth;
-    const height = this.lastCaptureHeight;
+    const width = this.sidecarScreenWidth || this.lastCaptureWidth;
+    const height = this.sidecarScreenHeight || this.lastCaptureHeight;
     if (!(width > 0) || !(height > 0)) return;
     const key = `${width}x${height}`;
     if (!this.gazeAdapter || this.gazeScreenKey !== key) {
       this.gazeAdapter = new ExternalGazeStreamAdapter({
         engine: this.runtime.attention,
         screen: { width, height },
+        upstreamProcessed: true,
       });
       this.gazeScreenKey = key;
     }
@@ -1418,31 +1397,29 @@ export class Layer1RuntimeConnector {
   }
 
   private ingestGazeSamples(native: NativeObserveResult): void {
-    if (this.options.gaze === false) return;
+    // The daemon no longer owns webcam gaze (issue #65): screen-size bookkeeping is all
+    // that remains here so the EyeTrax sidecar adapter can map normalized coordinates.
     const width = native.capture?.width ?? 0;
     const height = native.capture?.height ?? 0;
     if (width > 0 && height > 0) {
       this.lastCaptureWidth = width;
       this.lastCaptureHeight = height;
     }
-    if (!(width > 0) || !(height > 0) || native.gazeSamples.length === 0) return;
-    const key = `${width}x${height}`;
-    if (!this.gazeAdapter || this.gazeScreenKey !== key) {
-      this.gazeAdapter = new ExternalGazeStreamAdapter({
-        engine: this.runtime.attention,
-        screen: { width, height },
-      });
-      this.gazeScreenKey = key;
-    }
-    for (const sample of native.gazeSamples) {
-      this.gazeAdapter.pushSample({
-        tsMs: sample.tsMs,
-        xNorm: sample.xNorm,
-        yNorm: sample.yNorm,
-        confidence: sample.confidence,
-        sourceSigmaPx: sample.sigmaPx,
-      });
-    }
+  }
+
+  /** Upstream I-DT fixations from the EyeTrax/EyeTrackLib sidecar, fed straight into the
+   *  attention engine — the adapter's own detector stays off for sidecar samples. */
+  pushSidecarFixation(fixation: { startMs: number; endMs: number; cx: number; cy: number; durMs: number }): void {
+    if (this.options.gaze === false) return;
+    if (![fixation.startMs, fixation.endMs, fixation.cx, fixation.cy].every(Number.isFinite)) return;
+    this.runtime.attention.recordFixation({
+      startTs: fixation.startMs,
+      endTs: fixation.endMs,
+      cx: fixation.cx,
+      cy: fixation.cy,
+      durationMs: fixation.durMs,
+      confidence: 1,
+    });
   }
 
   startPolling(): void {

@@ -79,32 +79,6 @@ mod tests {
     }
 
     #[test]
-    fn affine_gaze_calibration_recovers_known_projection() {
-        let points = [
-            (0.1, 0.2, 0.25, 0.75),
-            (0.8, 0.2, 0.85, 0.70),
-            (0.1, 0.9, 0.20, 0.10),
-            (0.8, 0.9, 0.80, 0.05),
-        ]
-        .into_iter()
-        .map(
-            |(eye_x_norm, eye_y_norm, screen_x_norm, screen_y_norm)| GazeCalibrationPoint {
-                eye_x_norm,
-                eye_y_norm,
-                screen_x_norm,
-                screen_y_norm,
-            },
-        )
-        .collect::<Vec<_>>();
-        let calibration = fit_affine_gaze_calibration(&points).unwrap();
-        for point in points {
-            let (x, y) = calibration.apply(point.eye_x_norm, point.eye_y_norm);
-            assert!((x - point.screen_x_norm).abs() < 1e-5);
-            assert!((y - point.screen_y_norm).abs() < 1e-5);
-        }
-    }
-
-    #[test]
     fn bgra_preprocessing_drops_alpha_and_reorders_channels() {
         let frame = ImageFrame {
             width: 1,
@@ -133,61 +107,6 @@ mod tests {
         assert_eq!(events[1].end_ms, 500);
         assert!(is_deictic_word("中间那个"));
         assert!(is_deictic_word("that one"));
-    }
-
-    #[test]
-    fn evs_uses_latest_gaze_inside_evidence_window() {
-        let mut timeline = DeicticTimeline::default();
-        timeline.push_gaze(GazeSample {
-            ts_ms: 100,
-            x_norm: 0.2,
-            y_norm: 0.2,
-            confidence: 0.9,
-            sigma_px: 20.0,
-            raw_eye_x_norm: 0.0,
-            raw_eye_y_norm: 0.0,
-        });
-        timeline.push_gaze(GazeSample {
-            ts_ms: 180,
-            x_norm: 0.8,
-            y_norm: 0.9,
-            confidence: 0.9,
-            sigma_px: 20.0,
-            raw_eye_x_norm: 0.0,
-            raw_eye_y_norm: 0.0,
-        });
-        let binding = timeline
-            .resolve_word(&AsrWordEvent {
-                text: "这个".into(),
-                kind: "deictic".into(),
-                start_ms: 330,
-                end_ms: 380,
-                is_final: true,
-                emitted_ts_ms: None,
-                end_to_emit_ms: None,
-                vad_end_to_emit_ms: None,
-            })
-            .unwrap();
-        assert_eq!(
-            (
-                binding.target_x_norm,
-                binding.target_y_norm,
-                binding.gaze_ts_ms
-            ),
-            (0.8, 0.9, 180)
-        );
-        assert!(timeline
-            .resolve_word(&AsrWordEvent {
-                text: "button".into(),
-                kind: "deictic".into(),
-                start_ms: 330,
-                end_ms: 380,
-                is_final: true,
-                emitted_ts_ms: None,
-                end_to_emit_ms: None,
-                vad_end_to_emit_ms: None,
-            })
-            .is_none());
     }
 
     #[test]
@@ -221,30 +140,6 @@ mod tests {
         let expected_y = 223.0 * row as f32 / 27.0 / 224.0;
         assert!((point.x_norm - expected_x).abs() < 1e-5);
         assert!((point.y_norm - expected_y).abs() < 1e-5);
-    }
-
-    #[test]
-    fn openseeface_gaze_decoder_reads_split_heatmaps_and_unflips_left_x() {
-        let mut data = vec![0.5f32; 2 * 3 * 8 * 8];
-        for eye in 0..2 {
-            data[eye * 3 * 8 * 8..(eye + 1) * 3 * 8 * 8].fill(0.0);
-        }
-        let row = 3usize;
-        let column = 4usize;
-        let index = row * 8 + column;
-        for eye in 0..2 {
-            let base = eye * 3 * 8 * 8;
-            data[base + index] = 0.9;
-            data[base + 64 + index] = 0.5;
-            data[base + 128 + index] = 0.5;
-        }
-        let decoded = decode_openseeface_gaze(&data).unwrap();
-        let model_x = 32.0 * row as f32 / 8.0;
-        let model_y = 32.0 * column as f32 / 8.0;
-        assert!((decoded.right_x_norm - model_x / 32.0).abs() < 1e-5);
-        assert!((decoded.right_y_norm - model_y / 32.0).abs() < 1e-5);
-        assert!((decoded.left_x_norm - (32.0 - model_x) / 32.0).abs() < 1e-5);
-        assert!((decoded.left_y_norm - model_y / 32.0).abs() < 1e-5);
     }
 
     #[test]

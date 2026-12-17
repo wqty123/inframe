@@ -1,16 +1,14 @@
 /**
- * OpenSeeFace gaze sidecar integration (issue #62 vendored-gaze architecture).
+ * EyeTrax gaze sidecar integration (issue #65 locked selection).
  *
- * The vendored upstream OpenSeeFace pipeline runs as a python subprocess
- * (`third_party/openseeface/gaze_sidecar.py`) and streams normalized pupil positions as
- * NDJSON. This module owns the subprocess lifecycle, parses the stream, applies the
- * deployment-local affine screen calibration (localization glue — the tracking math itself
- * is entirely upstream), and feeds the runtime {@link ExternalGazeStreamAdapter} with the
- * standard `{tsMs, xNorm, yNorm, confidence, sourceSigmaPx}` contract.
+ * The upstream EyeTrax pipeline (MIT) runs as a python subprocess
+ * (`native/win-layer1/scripts/eyetrax_sidecar.py`) and streams screen-space gaze as NDJSON.
+ * All tracking math is upstream: MediaPipe-iris features, ridge regression to screen
+ * pixels, Kalman smoothing, blink detection; fixation detection uses vendored EyeTrackLib
+ * I-DT. This module only owns the subprocess lifecycle and event parsing — no gaze math.
  */
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
-import { readFileSync } from 'node:fs';
 
 export interface GazeSidecarSample {
   tsMs: number;
@@ -18,114 +16,118 @@ export interface GazeSidecarSample {
   yNorm: number;
   confidence: number;
   sourceSigmaPx: number;
-  right?: [number, number];
-  left?: [number, number];
 }
 
-export interface AffineGazeCalibration {
-  /** Maps camera-frame normalized pupil position to screen-normalized position. */
-  a: number[];
-  b: number[];
+export interface SidecarFixation {
+  startMs: number;
+  endMs: number;
+  cx: number;
+  cy: number;
+  durMs: number;
 }
 
 export interface GazeSidecarOptions {
   pythonExe: string;
   scriptPath: string;
-  modelDir: string;
   cameraIndex?: number;
   width?: number;
   height?: number;
-  /** Path to the JSON affine calibration file. Missing file = uncalibrated (pass-through). */
-  calibrationPath?: string;
   onSample: (sample: GazeSidecarSample) => void;
+  onFixation?: (fixation: SidecarFixation) => void;
+  onBlink?: (tsMs: number) => void;
+  onStatus?: (state: string, detail?: Record<string, unknown>) => void;
   onError?: (message: string) => void;
-}
-
-export function loadAffineGazeCalibration(path: string): AffineGazeCalibration | null {
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<AffineGazeCalibration>;
-    if (Array.isArray(parsed.a) && Array.isArray(parsed.b) && parsed.a.length === 3 && parsed.b.length === 3) {
-      return { a: parsed.a.map(Number), b: parsed.b.map(Number) };
-    }
-  } catch {
-    // uncalibrated pass-through
-  }
-  return null;
-}
-
-export function applyAffine(calibration: AffineGazeCalibration | null, x: number, y: number): [number, number] {
-  if (!calibration) {
-    return [x, y];
-  }
-  const [a0, a1, a2] = [calibration.a[0] ?? 0, calibration.a[1] ?? 0, calibration.a[2] ?? 0];
-  const [b0, b1, b2] = [calibration.b[0] ?? 0, calibration.b[1] ?? 0, calibration.b[2] ?? 0];
-  const sx = a0 * x + a1 * y + a2;
-  const sy = b0 * x + b1 * y + b2;
-  return [Math.min(1, Math.max(0, sx)), Math.min(1, Math.max(0, sy))];
 }
 
 export class GazeSidecar {
   private child: ChildProcessByStdio<null, Readable, Readable> | null = null;
   private buffer = '';
-  private calibration: AffineGazeCalibration | null = null;
+  private screenWidth = 0;
+  private screenHeight = 0;
 
   constructor(private readonly options: GazeSidecarOptions) {}
 
   start(): void {
     if (this.child) return;
-    if (this.options.calibrationPath) {
-      this.calibration = loadAffineGazeCalibration(this.options.calibrationPath);
-    }
-    const args = [
-      this.options.scriptPath,
-      '--models', this.options.modelDir,
-      '--camera', String(this.options.cameraIndex ?? 0),
-      '--width', String(this.options.width ?? 640),
-      '--height', String(this.options.height ?? 480),
-    ];
-    const child = spawn(this.options.pythonExe, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const args = [this.options.scriptPath];
+    if (this.options.cameraIndex !== undefined) args.push('--camera', String(this.options.cameraIndex));
+    if (this.options.width) args.push('--width', String(this.options.width));
+    if (this.options.height) args.push('--height', String(this.options.height));
+    const child = spawn(this.options.pythonExe, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }) as ChildProcessByStdio<null, Readable, Readable>;
     this.child = child;
-    child.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.options.onError?.(chunk.toString('utf8').slice(0, 200));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      this.buffer += chunk;
+      for (;;) {
+        const newline = this.buffer.indexOf('\n');
+        if (newline < 0) break;
+        const line = this.buffer.slice(0, newline).trim();
+        this.buffer = this.buffer.slice(newline + 1);
+        if (line) this.handleLine(line);
+      }
     });
-    child.on('exit', () => {
+    let errBuf = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      errBuf = (errBuf + chunk).slice(-2000);
+    });
+    child.on('exit', (code) => {
       this.child = null;
+      this.options.onError?.(`gaze sidecar exited with code ${code}${errBuf ? `: ${errBuf.trim().slice(-300)}` : ''}`);
+    });
+    child.on('error', (err) => {
+      this.child = null;
+      this.options.onError?.(`gaze sidecar spawn failed: ${err.message}`);
     });
   }
 
   stop(): void {
     const child = this.child;
     this.child = null;
-    child?.kill('SIGTERM');
+    child?.kill();
   }
 
-  private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString('utf8');
-    for (;;) {
-      const nl = this.buffer.indexOf('\n');
-      if (nl < 0) return;
-      const line = this.buffer.slice(0, nl).trim();
-      this.buffer = this.buffer.slice(nl + 1);
-      if (!line) continue;
-      let frame: Record<string, unknown>;
-      try {
-        frame = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (typeof frame.tsMs !== 'number' || typeof frame.xNorm !== 'number' || typeof frame.yNorm !== 'number') {
-        continue; // ready/error frames
-      }
-      const [xNorm, yNorm] = applyAffine(this.calibration, frame.xNorm, frame.yNorm);
-      this.options.onSample({
-        tsMs: frame.tsMs,
-        xNorm,
-        yNorm,
-        confidence: typeof frame.confidence === 'number' ? frame.confidence : 0,
-        sourceSigmaPx: typeof frame.sourceSigmaPx === 'number' ? frame.sourceSigmaPx : 65,
-        ...(Array.isArray(frame.right) ? { right: frame.right as [number, number] } : {}),
-        ...(Array.isArray(frame.left) ? { left: frame.left as [number, number] } : {}),
+  get running(): boolean {
+    return this.child !== null;
+  }
+
+  private handleLine(line: string): void {
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const type = event.type;
+    if (type === 'status') {
+      if (typeof event.screenWidth === 'number') this.screenWidth = event.screenWidth;
+      if (typeof event.screenHeight === 'number') this.screenHeight = event.screenHeight;
+      this.options.onStatus?.(String(event.state ?? 'unknown'), event);
+      return;
+    }
+    if (type === 'gaze') {
+      const tsMs = Number(event.tsMs);
+      const xNorm = Number(event.xNorm);
+      const yNorm = Number(event.yNorm);
+      const confidence = Number(event.confidence ?? 1);
+      if (![tsMs, xNorm, yNorm, confidence].every(Number.isFinite)) return;
+      this.options.onSample({ tsMs, xNorm, yNorm, confidence, sourceSigmaPx: 60 });
+      return;
+    }
+    if (type === 'blink') {
+      this.options.onBlink?.(Number(event.tsMs));
+      return;
+    }
+    if (type === 'fixation') {
+      this.options.onFixation?.({
+        startMs: Number(event.startMs),
+        endMs: Number(event.endMs),
+        cx: Number(event.cx),
+        cy: Number(event.cy),
+        durMs: Number(event.durMs),
       });
     }
   }

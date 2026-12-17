@@ -5,12 +5,10 @@
 //! `crate::ai::X` paths keep working unchanged.
 
 pub mod asr;
-pub mod gaze;
 pub mod onnx;
 pub mod vision;
 
 pub use asr::*;
-pub use gaze::*;
 pub use onnx::*;
 pub use vision::*;
 

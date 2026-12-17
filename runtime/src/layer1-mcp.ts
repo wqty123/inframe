@@ -71,24 +71,26 @@ export async function startLayer1McpRuntime(
     }
     connector.startPolling();
 
-    // Vendored OpenSeeFace gaze sidecar (issue #62): when enabled it replaces the
-    // daemon-internal gaze pipeline as the attention system's gaze source. Activation
-    // requires all three: opt-out not set, a python interpreter, and the vendored script.
+    // EyeTrax gaze sidecar (issue #65 locked selection, MIT). Activation requires:
+    // opt-out not set, a python interpreter with eyetrax installed, and the sidecar script.
+    // Calibration is upstream-owned: run eyetrax_calibrate.py once; the persisted model is
+    // picked up automatically. No hand-rolled calibration glue exists anywhere anymore.
     if (!sidecarDisabled) {
       const pythonExe = process.env.INFRAME_GAZE_PYTHON
-        ?? 'D:\\projects\\osf-venv\\Scripts\\python.exe';
+        ?? 'D:\\projects\\eyetrax-venv\\Scripts\\python.exe';
       const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
-        ?? join(process.cwd(), '..', 'third_party', 'openseeface', 'gaze_sidecar.py');
-      const modelDir = process.env.INFRAME_MODELS ?? 'D:\\projects\\inframe-models';
-      const calibrationPath = process.env.INFRAME_GAZE_CALIBRATION
-        ?? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.inframe', 'gaze-calibration-v4.json');
+        ?? join(process.cwd(), '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
       if (existsSync(pythonExe) && existsSync(scriptPath)) {
         gazeSidecar = new GazeSidecar({
           pythonExe,
           scriptPath,
-          modelDir,
-          calibrationPath,
           onSample: (sample) => connector.pushExternalGazeSample(sample),
+          onFixation: (fixation) => connector.pushSidecarFixation(fixation),
+          onStatus: (_state, detail) => {
+            const w = detail?.screenWidth;
+            const h = detail?.screenHeight;
+            if (typeof w === 'number' && typeof h === 'number') connector.setGazeScreenSize(w, h);
+          },
         });
         try {
           gazeSidecar.start();
@@ -112,8 +114,6 @@ export async function startLayer1McpRuntime(
         if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
         return { ...image, format: 'bgra8' };
       },
-      captureGazeCalibrationPoint: (request) => client.captureGazeCalibrationPoint(request),
-      fitGazeCalibration: (points) => client.calibrateGaze({ points }),
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {

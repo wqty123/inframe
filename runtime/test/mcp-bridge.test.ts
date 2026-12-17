@@ -82,23 +82,9 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       name: 'Local\\inframe-test-image', sizeBytes: 68, headerBytes: 64,
       width: 1, height: 1, originX: 100, originY: 100, format: 'bgra8' as const, frameSeq: 1,
     };
-    const capturedPointRequests: unknown[] = [];
-    const fitPointBatches: unknown[] = [];
     const handle = await startInframeMcpHttpServer(rt, {
       actionDriver: driver,
       captureRoi: () => image,
-      captureGazeCalibrationPoint: (request) => {
-        capturedPointRequests.push(request);
-        return {
-          point: { eyeXNorm: 0.41, eyeYNorm: 0.52, screenXNorm: request.screenXNorm, screenYNorm: request.screenYNorm },
-          sampleTsMs: 123,
-          confidence: 0.8,
-        };
-      },
-      fitGazeCalibration: (points) => {
-        fitPointBatches.push(points);
-        return { a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 };
-      },
     });
     try {
       assert.equal(rt.getState(), 'ACTIVE');
@@ -175,36 +161,6 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       }));
       assert.equal(undo.json.result.structuredContent.ok, true);
       assert.equal(rt.overlay.listActive(Date.now()).some((entry) => entry.op === 'upsert' && entry.id === 'portal-formula'), false);
-
-      const captured = await postMcp(handle.url, mcpRequest(8, 'tools/call', {
-        name: 'inframe.act',
-        arguments: {
-          action: {
-            id: 'gaze-capture-1', kind: 'spatial.capture_gaze_point', summary: 'capture guided gaze calibration point',
-            payload: { screenXNorm: 0.5, screenYNorm: 0.5, maxAgeMs: 700 },
-          },
-        },
-      }));
-      assert.equal(captured.json.result.structuredContent.details.confidence, 0.8);
-      assert.deepEqual(capturedPointRequests, [{ screenXNorm: 0.5, screenYNorm: 0.5, maxAgeMs: 700 }]);
-
-      const fitted = await postMcp(handle.url, mcpRequest(9, 'tools/call', {
-        name: 'inframe.act',
-        arguments: {
-          action: {
-            id: 'gaze-fit-1', kind: 'spatial.fit_gaze_calibration', summary: 'fit affine gaze calibration',
-            payload: {
-              points: [
-                { eyeXNorm: 0.1, eyeYNorm: 0.2, screenXNorm: 0.1, screenYNorm: 0.2 },
-                { eyeXNorm: 0.8, eyeYNorm: 0.2, screenXNorm: 0.8, screenYNorm: 0.2 },
-                { eyeXNorm: 0.5, eyeYNorm: 0.8, screenXNorm: 0.5, screenYNorm: 0.8 },
-              ],
-            },
-          },
-        },
-      }));
-      assert.equal(fitted.json.result.structuredContent.details.a, 1);
-      assert.equal((fitPointBatches[0] as unknown[]).length, 3);
 
       const recalled = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
         name: 'inframe.recall',

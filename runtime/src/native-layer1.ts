@@ -81,18 +81,12 @@ export interface NativeAsrWordEvent {
 
 export interface NativeAiStatus {
   readonly onnxLoaded: boolean;
-  readonly gazeEnabled: boolean;
-  readonly gazeRunning: boolean;
   readonly asrEnabled: boolean;
   readonly asrRunning: boolean;
   readonly visionEnabled: boolean;
-  readonly cameraIndex: number;
-  readonly bufferedGazeSamples: number;
   readonly bufferedAsrEvents: number;
-  readonly lastGazeTsMs?: number;
   readonly lastAsrTsMs?: number;
   readonly lastOnnxError?: string;
-  readonly lastGazeError?: string;
   readonly lastAsrError?: string;
   readonly lastVisionError?: string;
 }
@@ -173,7 +167,8 @@ export interface NativeObserveResult {
   readonly uia: readonly NativeUiaNode[];
   readonly hotkeyEvents: readonly NativeHotkeyEvent[];
   readonly visualSamples?: readonly NativeVisualSample[];
-  readonly gazeSamples: readonly NativeGazeSample[];
+  /** Legacy daemon gaze queue — always empty since issue #65 moved gaze to the EyeTrax sidecar. */
+  readonly gazeSamples?: readonly NativeGazeSample[];
   readonly asrWordEvents: readonly NativeAsrWordEvent[];
   readonly inputNacks?: readonly InputNackEvent[];
   readonly aiStatus?: NativeAiStatus;
@@ -208,20 +203,6 @@ export interface Layer1Rpc {
   commitAction(token: string): Promise<void>;
   rollbackAction(token: string): Promise<void>;
   aiStatus(): Promise<NativeAiStatus>;
-  getGazeCalibration(): Promise<NativeGazeCalibration>;
-  calibrateGaze(request: {
-    readonly points?: readonly NativeGazeCalibrationPoint[];
-    readonly calibration?: NativeGazeCalibration;
-  }): Promise<NativeGazeCalibration>;
-  captureGazeCalibrationPoint?(request: {
-    readonly screenXNorm: number;
-    readonly screenYNorm: number;
-    readonly maxAgeMs?: number;
-  }): Promise<{
-    readonly point: NativeGazeCalibrationPoint;
-    readonly sampleTsMs: number;
-    readonly confidence: number;
-  }>;
   segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle>;
   segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
     readonly shared: NativeSharedMemoryDescriptor;

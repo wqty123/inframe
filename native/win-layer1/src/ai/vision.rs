@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_int, CString};
 use std::path::PathBuf;
 use super::onnx::*;
-use super::gaze::*;
 use super::asr::*;
 
 
@@ -250,19 +249,20 @@ pub(crate) fn preprocess_sam_hwc(frame: ImageFrame<'_>, longest_side: u32) -> Ai
             "MobileSAM longest_side must be positive".into(),
         ));
     }
+    // fast_image_resize does the resampling (issue #66); this loop only reorders
+    // channels into HWC rgb float triplets.
+    let resized = resize_frame_fast(frame, out_width, out_height)?;
+    let bpp = frame.format.bytes_per_pixel();
     let mut out = vec![0.0f32; out_width as usize * out_height as usize * 3];
-    for y in 0..out_height as usize {
-        let src_y = ((y as f32 + 0.5) * frame.height as f32 / out_height as f32 - 0.5)
-            .clamp(0.0, frame.height.saturating_sub(1) as f32);
-        for x in 0..out_width as usize {
-            let src_x = ((x as f32 + 0.5) * frame.width as f32 / out_width as f32 - 0.5)
-                .clamp(0.0, frame.width.saturating_sub(1) as f32);
-            let dst = (y * out_width as usize + x) * 3;
-            let (r, g, b) = sample_bilinear_clamped(frame, src_x, src_y);
-            out[dst] = r;
-            out[dst + 1] = g;
-            out[dst + 2] = b;
-        }
+    for px in 0..(out_width as usize * out_height as usize) {
+        let src = &resized[px * bpp..px * bpp + bpp];
+        let (r, g, b) = match frame.format {
+            PixelFormat::Rgb8 => (src[0], src[1], src[2]),
+            _ => (src[2], src[1], src[0]),
+        };
+        out[px * 3] = r as f32;
+        out[px * 3 + 1] = g as f32;
+        out[px * 3 + 2] = b as f32;
     }
     Ok((out_width, out_height, out))
 }
@@ -493,25 +493,37 @@ pub(crate) fn preprocess_omniparser_letterbox(
     let width = transform.input_width as usize;
     let height = transform.input_height as usize;
     let plane = width * height;
-    let mut out = vec![114.0 / 255.0; 3 * plane];
-    for y in 0..height {
-        for x in 0..width {
-            let resized_x = x as f32 - transform.pad_x;
-            let resized_y = y as f32 - transform.pad_y;
-            let src_x = resized_x / transform.scale;
-            let src_y = resized_y / transform.scale;
-            if src_x < 0.0
-                || src_y < 0.0
-                || src_x > frame.width.saturating_sub(1) as f32
-                || src_y > frame.height.saturating_sub(1) as f32
-            {
+    // fast_image_resize performs the content resampling once (issue #66); the loop
+    // below only blits resized pixels into the padded letterbox with normalization.
+    let resized_width = (frame.width as f32 * transform.scale).round().max(1.0) as u32;
+    let resized_height = (frame.height as f32 * transform.scale).round().max(1.0) as u32;
+    let content = resize_frame_fast(frame, resized_width, resized_height)?;
+    let bpp = frame.format.bytes_per_pixel();
+    let pad_left = transform.pad_x.round() as i32;
+    let pad_top = transform.pad_y.round() as i32;
+    let rw = resized_width as i32;
+    let rh = resized_height as i32;
+    let mut out = vec![114.0f32 / 255.0; 3 * plane];
+    for ry in 0..rh {
+        let dst_y = ry + pad_top;
+        if dst_y < 0 || dst_y >= height as i32 {
+            continue;
+        }
+        for rx in 0..rw {
+            let dst_x = rx + pad_left;
+            if dst_x < 0 || dst_x >= width as i32 {
                 continue;
             }
-            let dst = y * width + x;
-            let (r, g, b) = sample_bilinear_clamped(frame, src_x, src_y);
-            for (channel, value) in [r, g, b].into_iter().enumerate() {
-                out[channel * plane + dst] = value / 255.0;
-            }
+            let src_idx = (ry * rw + rx) as usize * bpp;
+            let px = &content[src_idx..src_idx + bpp];
+            let (r, g, b) = match frame.format {
+                PixelFormat::Rgb8 => (px[0], px[1], px[2]),
+                _ => (px[2], px[1], px[0]),
+            };
+            let dst = (dst_y as usize) * width + dst_x as usize;
+            out[dst] = r as f32 / 255.0;
+            out[plane + dst] = g as f32 / 255.0;
+            out[2 * plane + dst] = b as f32 / 255.0;
         }
     }
     Ok(out)

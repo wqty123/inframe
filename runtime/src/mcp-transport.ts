@@ -382,19 +382,6 @@ export interface InframeMcpServerOptions {
   readonly paintSink?: (op: PaintOp) => Promise<PaintOp | void> | PaintOp | void;
   /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
   readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
-  /** Optional live-gaze calibration sample capture hook backed by native Layer 1. */
-  readonly captureGazeCalibrationPoint?: (request: {
-    readonly screenXNorm: number;
-    readonly screenYNorm: number;
-    readonly maxAgeMs?: number;
-  }) => Promise<unknown> | unknown;
-  /** Optional affine gaze calibration fitting hook backed by native Layer 1. */
-  readonly fitGazeCalibration?: (points: readonly {
-    readonly eyeXNorm: number;
-    readonly eyeYNorm: number;
-    readonly screenXNorm: number;
-    readonly screenYNorm: number;
-  }[]) => Promise<unknown> | unknown;
   readonly maxToolInputElements?: number;
 }
 
@@ -498,47 +485,6 @@ export function registerInframeMcpTools(
           const kind = typeof payload.blobKind === 'string' && payload.blobKind ? payload.blobKind : 'artifact';
           const ref = runtime.putSpatialHistoryBlob(kind, payload.payload ?? null, nowTs);
           details = ref;
-        } else if (op.kind === 'spatial.capture_gaze_point') {
-          if (!options.captureGazeCalibrationPoint) {
-            throw new Error('gaze calibration capture is unavailable without native Layer 1');
-          }
-          const screenXNorm = payload.screenXNorm;
-          const screenYNorm = payload.screenYNorm;
-          if (typeof screenXNorm !== 'number' || typeof screenYNorm !== 'number'
-            || !Number.isFinite(screenXNorm) || !Number.isFinite(screenYNorm)
-            || screenXNorm < 0 || screenXNorm > 1 || screenYNorm < 0 || screenYNorm > 1) {
-            throw new Error('spatial.capture_gaze_point requires normalized finite screenXNorm/screenYNorm');
-          }
-          const maxAgeMs = typeof payload.maxAgeMs === 'number' && Number.isFinite(payload.maxAgeMs)
-            ? Math.max(1, Math.round(payload.maxAgeMs))
-            : undefined;
-          details = await options.captureGazeCalibrationPoint({
-            screenXNorm,
-            screenYNorm,
-            ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
-          });
-        } else if (op.kind === 'spatial.fit_gaze_calibration') {
-          if (!options.fitGazeCalibration) {
-            throw new Error('gaze calibration fitting is unavailable without native Layer 1');
-          }
-          if (!Array.isArray(payload.points)) {
-            throw new Error('spatial.fit_gaze_calibration requires payload.points');
-          }
-          const points = payload.points.map((raw) => {
-            if (!raw || typeof raw !== 'object') throw new Error('gaze calibration points must be objects');
-            const point = raw as Record<string, unknown>;
-            const out = {
-              eyeXNorm: point.eyeXNorm,
-              eyeYNorm: point.eyeYNorm,
-              screenXNorm: point.screenXNorm,
-              screenYNorm: point.screenYNorm,
-            };
-            if (!Object.values(out).every((value) => typeof value === 'number' && Number.isFinite(value))) {
-              throw new Error('gaze calibration point coordinates must be finite numbers');
-            }
-            return out as { eyeXNorm: number; eyeYNorm: number; screenXNorm: number; screenYNorm: number };
-          });
-          details = await options.fitGazeCalibration(points);
         } else if (op.kind === 'spatial.portal' || op.kind === 'spatial.live_surface') {
           const id = typeof payload.id === 'string' && payload.id ? payload.id : `${op.kind}:${action.id}`;
           const role = op.kind === 'spatial.portal' ? 'portal' : 'live_surface';

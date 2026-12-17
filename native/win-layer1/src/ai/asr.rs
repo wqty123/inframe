@@ -4,7 +4,6 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_char, c_float, c_int, CStr, CString};
 use std::path::{Path, PathBuf};
 use super::onnx::*;
-use super::gaze::*;
 
 
 
@@ -127,70 +126,6 @@ pub fn extract_deictic_events(
         }
     }
     events
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeicticBinding {
-    pub phrase: String,
-    pub spoken_ts_ms: u64,
-    pub target_x_norm: f32,
-    pub target_y_norm: f32,
-    pub gaze_ts_ms: u64,
-}
-
-/// 200ms Eye-Voice Span resolver. It implements the documented `[t_word - 350ms, t_word]`
-/// retrieval window with a default 200ms expected eye-lead and never invents a target if no gaze
-/// sample exists in the evidence window.
-pub struct DeicticTimeline {
-    pub(crate) eye_voice_span_ms: u64,
-    pub(crate) tolerance_ms: u64,
-    pub(crate) gaze_samples: VecDeque<GazeSample>,
-    pub(crate) capacity: usize,
-}
-
-impl Default for DeicticTimeline {
-    fn default() -> Self {
-        Self::new(200, 150, 1024)
-    }
-}
-
-impl DeicticTimeline {
-    pub fn new(eye_voice_span_ms: u64, tolerance_ms: u64, capacity: usize) -> Self {
-        Self {
-            eye_voice_span_ms,
-            tolerance_ms,
-            gaze_samples: VecDeque::new(),
-            capacity: capacity.max(1),
-        }
-    }
-
-    pub fn push_gaze(&mut self, sample: GazeSample) {
-        if self.gaze_samples.len() == self.capacity {
-            self.gaze_samples.pop_front();
-        }
-        self.gaze_samples.push_back(sample);
-    }
-
-    pub fn resolve_word(&self, word: &AsrWordEvent) -> Option<DeicticBinding> {
-        if !is_deictic_word(&word.text) {
-            return None;
-        }
-        let word_ts = word.end_ms;
-        let window_start = word_ts.saturating_sub(self.eye_voice_span_ms + self.tolerance_ms);
-        let sample = self
-            .gaze_samples
-            .iter()
-            .filter(|sample| sample.ts_ms >= window_start && sample.ts_ms <= word_ts)
-            .max_by_key(|sample| sample.ts_ms)?;
-        Some(DeicticBinding {
-            phrase: word.text.clone(),
-            spoken_ts_ms: word_ts,
-            target_x_norm: sample.x_norm,
-            target_y_norm: sample.y_norm,
-            gaze_ts_ms: sample.ts_ms,
-        })
-    }
 }
 
 #[repr(C)]
