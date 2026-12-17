@@ -20,6 +20,48 @@ WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 PYTHON = sys.executable or 'py'
 
+# --- Multi-agent mutex (self-enforcing) -----------------------------------------
+# Several Devin sessions validate on this one Windows machine in parallel. Every
+# interfering failure mode traced back to two orchestrators restarting the daemon
+# and MCP out from under each other's runs — not to product defects. Because every
+# agent runs THIS SAME SCRIPT, embedding the mutex here is the only coordination
+# mechanism that cannot be bypassed by a messaging permission gap.
+LOCK_PATH = WORK_ROOT / 'inframe-acceptance.lock'
+LOCK_STALE_S = 15 * 60
+
+
+def _lock_fresh() -> bool:
+    try:
+        return (time.time() - LOCK_PATH.stat().st_mtime) < LOCK_STALE_S
+    except OSError:
+        return False
+
+
+def acquire_suite_lock(max_wait_s: float = 20 * 60) -> None:
+    """Wait until no other orchestrator holds the suite lock, then take it.
+    The holder refreshes the lock mtime continuously while running."""
+    deadline = time.time() + max_wait_s
+    while _lock_fresh():
+        if time.time() > deadline:
+            raise TimeoutError('acceptance suite lock stayed busy; another orchestrator is running')
+        print('[setup] another orchestrator holds the suite lock; waiting', flush=True)
+        time.sleep(15)
+    LOCK_PATH.write_text(str(os.getpid()))
+
+
+def refresh_suite_lock() -> None:
+    try:
+        LOCK_PATH.write_text(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def release_suite_lock() -> None:
+    try:
+        LOCK_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 PY_SCRIPTS = [
     'validate-anchor-region.py',          # #35 anchor follow/occlusion/minimize/restore
     'validate-foreground-switch.py',      # #35 Alt+Tab hide/restore within one frame
@@ -140,6 +182,7 @@ def ensure_capture_visible_daemon():
 
 def main():
     report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
+    acquire_suite_lock()
     results = {}
     if '--no-daemon-restart' not in sys.argv:
         print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
@@ -169,6 +212,7 @@ def main():
         time.sleep(2.0)
     for name in PY_SCRIPTS:
         print(f'[run] {name}', flush=True)
+        refresh_suite_lock()
         try:
             results[name] = run([PYTHON, str(ROOT / name)])
         except Exception as err:
@@ -225,6 +269,7 @@ def main():
         'interactive_pending': INTERACTIVE,
         'ts': time.time(),
     }
+    release_suite_lock()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(json.dumps({'pass': report['pass'], 'passed': len(passed), 'failed': failed, 'report': str(report_path)}, indent=2))
