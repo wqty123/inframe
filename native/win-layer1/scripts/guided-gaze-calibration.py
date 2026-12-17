@@ -56,9 +56,9 @@ try:
             'style':{'accentRgb':[255,235,80]},
         })
         print(f'{index}/5: look at ({xn:.1f}, {yn:.1f})', flush=True)
-        time.sleep(1.1)
+        time.sleep(1.6)
         result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
-            'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':700,
+            'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':1400,
         })
         points.append(result['point'])
         print(f"  captured confidence={result['confidence']:.2f}", flush=True)
