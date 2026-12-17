@@ -55,9 +55,43 @@ def run(cmd, timeout=120):
         'output_tail': (out + '\n' + (proc.stderr or '')).strip()[-600:],
     }
 
+def ensure_capture_visible_daemon():
+    """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
+    validations can see the overlay (production startup omits the variable and keeps
+    WDA_EXCLUDEFROMCAPTURE). Waits for the pipe before returning."""
+    import os
+    subprocess.run(['powershell', '-NoProfile', '-Command',
+                    "Get-Process win-layer1 -ErrorAction SilentlyContinue | Stop-Process -Force"],
+                   capture_output=True)
+    time.sleep(1.0)
+    env = dict(os.environ)
+    env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
+    exe = Path('D:/projects/inframe-integrated/native/win-layer1/target/debug/win-layer1.exe')
+    log = open('D:/projects/win-layer1-daemon.log', 'ab')
+    subprocess.Popen([str(exe)], env=env, stdout=log, stderr=log,
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        try:
+            import win32file
+            h = win32file.CreateFile(
+                r'\\.\pipe\inframe-layer1-v2',
+                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0, None, win32file.OPEN_EXISTING, 0, None)
+            win32file.CloseHandle(h)
+            return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
 def main():
     report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else Path('D:/projects/inframe-acceptance-report.json')
     results = {}
+    if '--no-daemon-restart' not in sys.argv:
+        print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
+        if not ensure_capture_visible_daemon():
+            print('[setup] WARNING: daemon pipe did not come up in time', flush=True)
+        time.sleep(2.0)
     for name in PY_SCRIPTS:
         print(f'[run] {name}', flush=True)
         try:
