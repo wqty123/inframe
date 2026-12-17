@@ -7,6 +7,9 @@ pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
     | 0x0000_0020 // WS_EX_TRANSPARENT
     | 0x0000_0080 // WS_EX_TOOLWINDOW: no taskbar/Alt+Tab shell chrome
+    | 0x0020_0000 // WS_EX_NOREDIRECTIONBITMAP: no 16-66MB full-screen GDI redirection
+    // bitmap — both presentation paths supply their own pixels (DComp swapchain or
+    // UpdateLayeredWindow), so the redirection surface is pure waste (issue #68).
     | 0x0800_0000; // WS_EX_NOACTIVATE
 /// Borderless popup-only window style: intentionally excludes WS_BORDER,
 /// WS_DLGFRAME, WS_CAPTION and WS_THICKFRAME so annotations have no shell chrome.
@@ -1124,6 +1127,7 @@ mod platform {
         static DCOMP_PIPELINE: std::cell::RefCell<Option<crate::overlay_dcomp::DcompPipeline>> =
             const { std::cell::RefCell::new(None) };
         static DCOMP_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DCOMP_LAST_DROP_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
@@ -1134,6 +1138,8 @@ mod platform {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if style & (WS_EX_LAYERED.0 as isize) != 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE};
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
@@ -1142,6 +1148,8 @@ mod platform {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if style & (WS_EX_LAYERED.0 as isize) == 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED.0 as isize));
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE};
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
@@ -1179,7 +1187,16 @@ mod platform {
             let dcomp_ok = DCOMP_PIPELINE.with(|slot| {
                 let ready = DCOMP_INIT_ATTEMPTED.with(|attempted| {
                     if attempted.get() {
-                        return slot.borrow().is_some();
+                        if slot.borrow().is_some() {
+                            return true;
+                        }
+                        // Device loss / transient failure: re-attempt with a 30s backoff
+                        // instead of permanently disabling the GPU path (issue #68).
+                        let dropped = DCOMP_LAST_DROP_MS.with(|c| c.get());
+                        if dropped == 0 || now_ms().saturating_sub(dropped) < 30_000 {
+                            return false;
+                        }
+                        attempted.set(false);
                     }
                     attempted.set(true);
                     let created = crate::overlay_dcomp::DcompPipeline::create(hwnd, width as u32, height as u32);
@@ -1197,6 +1214,7 @@ mod platform {
                     if !pipeline.resize(width as u32, height as u32) {
                         drop(borrow);
                         *slot.borrow_mut() = None;
+                        DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
                         return false;
                     }
                 }
@@ -1227,6 +1245,7 @@ mod platform {
                 } else {
                     drop(borrow);
                     *slot.borrow_mut() = None;
+                    DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
                     false
                 }
             });

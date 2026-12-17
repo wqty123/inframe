@@ -49,6 +49,9 @@ pub struct DcompPipeline {
     width: u32,
     height: u32,
     frame_bitmap: Option<ID2D1Bitmap1>,
+    dpi: f32,
+    needs_full_present: bool,
+    prev_dirty: Vec<windows::Win32::Foundation::RECT>,
 }
 
 impl DcompPipeline {
@@ -158,6 +161,12 @@ impl DcompPipeline {
                 width,
                 height,
                 frame_bitmap: None,
+                dpi: {
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                    if dpi == 0 { 96.0 } else { dpi as f32 }
+                },
+                needs_full_present: true,
+                prev_dirty: Vec::new(),
             })
         }
     }
@@ -177,7 +186,8 @@ impl DcompPipeline {
         }
         unsafe {
             self.context.SetTarget(None);
-            self.context.Flush(None, None);
+            self.frame_bitmap = None;
+            let _ = self.context.Flush(None, None);
             if self
                 .swapchain
                 .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0))
@@ -187,6 +197,8 @@ impl DcompPipeline {
             }
             self.width = width;
             self.height = height;
+            self.needs_full_present = true;
+            self.prev_dirty.clear();
             true
         }
     }
@@ -208,8 +220,8 @@ impl DcompPipeline {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
                     | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
@@ -247,13 +259,36 @@ impl DcompPipeline {
             }
             self.context.SetTarget(None);
             self.frame_bitmap = None;
+
+            // Flip-model present rules (DXGI spec / issue #68):
+            //  * the first present after creation/resize must be full-surface;
+            //  * dirty rects must be clamped to the surface or Present1 fails;
+            //  * the previous frame's rects must union in or stale content ghosts.
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let mut unioned: Vec<windows::Win32::Foundation::RECT> = Vec::new();
+            for r in dirty_rects.iter().chain(self.prev_dirty.iter()) {
+                let clamped = windows::Win32::Foundation::RECT {
+                    left: r.left.clamp(0, w),
+                    top: r.top.clamp(0, h),
+                    right: r.right.clamp(0, w),
+                    bottom: r.bottom.clamp(0, h),
+                };
+                if clamped.right > clamped.left && clamped.bottom > clamped.top {
+                    unioned.push(clamped);
+                }
+            }
+            self.prev_dirty = unioned.clone();
+            let full = self.needs_full_present || unioned.len() > 16;
+            let (count, ptr) = if full {
+                self.needs_full_present = false;
+                (0, std::ptr::null_mut())
+            } else {
+                (unioned.len() as u32, if unioned.is_empty() { std::ptr::null_mut() } else { unioned.as_ptr() as *mut _ })
+            };
             let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: dirty_rects.len() as u32,
-                pDirtyRects: if dirty_rects.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    dirty_rects.as_ptr() as *mut _
-                },
+                DirtyRectsCount: count,
+                pDirtyRects: ptr,
                 pScrollRect: std::ptr::null_mut(),
                 pScrollOffset: std::ptr::null_mut(),
             };
