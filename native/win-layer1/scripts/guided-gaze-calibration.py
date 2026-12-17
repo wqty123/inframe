@@ -45,27 +45,48 @@ try:
     width,height=screen_size()
     positions=[(.5,.5),(.1,.1),(.9,.1),(.1,.9),(.9,.9)]
     points=[]
-    print('Look at each highlighted point. Keep your head still while it is shown.', flush=True)
-    for index,(xn,yn) in enumerate(positions,1):
-        x=round(xn*width); y=round(yn*height)
-        target_id=f'gaze-calibration-target-{index}'
-        ids.append(target_id)
-        pipe.rpc('layer1.paint',{
-            'op':'upsert','id':target_id,'kind':'glint','content':'',
-            'rect':{'x':x-16,'y':y-16,'width':32,'height':32},'ttlMs':3000,'zIndex':20000,
-            'style':{'accentRgb':[255,235,80]},
+    rounds=int(sys.argv[1]) if len(sys.argv)>1 else 3
+    print(f'Look at each highlighted point. Keep your head still while it is shown. {rounds} rounds.', flush=True)
+    step=0
+    for round_index in range(rounds):
+        for index,(xn,yn) in enumerate(positions,1):
+            step+=1
+            x=round(xn*width); y=round(yn*height)
+            target_id=f'gaze-calibration-target-{round_index}-{index}'
+            ids.append(target_id)
+            pipe.rpc('layer1.paint',{
+                'op':'upsert','id':target_id,'kind':'glint','content':'',
+                'rect':{'x':x-16,'y':y-16,'width':32,'height':32},'ttlMs':3000,'zIndex':20000,
+                'style':{'accentRgb':[255,235,80]},
+            })
+            print(f'round {round_index+1}/{rounds} point {index}/5: look at ({xn:.1f}, {yn:.1f})', flush=True)
+            time.sleep(1.6)
+            try:
+                result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
+                    'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':1400,
+                })
+                points.append(result['point'])
+                print(f"  captured confidence={result['confidence']:.2f} eye=({result['point']['eyeXNorm']:+.4f},{result['point']['eyeYNorm']:+.4f})", flush=True)
+            except Exception as err:
+                print(f'  skipped: {err}', flush=True)
+            pipe.rpc('layer1.paint',{'op':'remove','id':target_id})
+            time.sleep(.2)
+    by_target={}
+    for pt in points:
+        key=(round(pt['screenXNorm'],2), round(pt['screenYNorm'],2))
+        by_target.setdefault(key, []).append(pt)
+    averaged=[]
+    for (xn,yn), group in by_target.items():
+        averaged.append({
+            'screenXNorm':xn,'screenYNorm':yn,
+            'eyeXNorm':sum(g['eyeXNorm'] for g in group)/len(group),
+            'eyeYNorm':sum(g['eyeYNorm'] for g in group)/len(group),
+            'confidence':sum(g.get('confidence',0) for g in group)/len(group),
         })
-        print(f'{index}/5: look at ({xn:.1f}, {yn:.1f})', flush=True)
-        time.sleep(1.6)
-        result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
-            'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':1400,
-        })
-        points.append(result['point'])
-        print(f"  captured confidence={result['confidence']:.2f}", flush=True)
-        pipe.rpc('layer1.paint',{'op':'remove','id':target_id})
-        time.sleep(.2)
-    calibration=pipe.rpc('layer1.ai.calibrateGaze',{'points':points})['calibration']
-    print(json.dumps({'pass':True,'points':points,'calibration':calibration},indent=2), flush=True)
+    xs=[p['eyeXNorm'] for p in averaged]; ys=[p['eyeYNorm'] for p in averaged]
+    print(f'feature ranges: X={max(xs)-min(xs):.4f} Y={max(ys)-min(ys):.4f} from {len(points)} samples/{len(averaged)} targets', flush=True)
+    calibration=pipe.rpc('layer1.ai.calibrateGaze',{'points':averaged})['calibration']
+    print(json.dumps({'pass':True,'points':averaged,'calibration':calibration},indent=2), flush=True)
 finally:
     for target_id in ids:
         try: pipe.rpc('layer1.paint',{'op':'remove','id':target_id})
