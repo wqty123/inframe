@@ -1,6 +1,6 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { computePosition, offset, shift, type Placement, type Platform } from '@floating-ui/core';
+import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
