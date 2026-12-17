@@ -662,6 +662,28 @@ mod platform {
             let dst_point = POINT { x: origin_x, y: origin_y };
             let size = SIZE { cx: width, cy: height };
             let src_point = POINT { x: 0, y: 0 };
+            static PROBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if std::env::var("INFRAME_ULW_PROBE").is_ok() && !PROBED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                use windows::Win32::Graphics::Gdi::GetDC;
+                // Variant matrix to isolate the ERROR_INVALID_PARAMETER cause.
+                let screen_dc = GetDC(None);
+                let v_baseline = UpdateLayeredWindow(hwnd, None, Some(&dst_point), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] baseline( hdcDst=None ): {:?}", v_baseline.is_ok());
+                let v_screendc = UpdateLayeredWindow(hwnd, Some(screen_dc), Some(&dst_point), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] hdcDst=screen: {:?}", v_screendc.is_ok());
+                let v_nopos = UpdateLayeredWindow(hwnd, None, None, Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] pptDst=None: {:?}", v_nopos.is_ok());
+                let v_nosize = UpdateLayeredWindow(hwnd, None, Some(&dst_point), None, Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] size=None: {:?}", v_nosize.is_ok());
+                // small-source variant: same dc but only 64x64
+                let small_size = SIZE { cx: 64, cy: 64 };
+                let small_dst = POINT { x: 1200, y: 700 };
+                let v_small = UpdateLayeredWindow(hwnd, None, Some(&small_dst), Some(&small_size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] small 64x64: {:?}", v_small.is_ok());
+                let pos_zero = POINT { x: 0, y: 0 };
+                let v_zero = UpdateLayeredWindow(hwnd, None, Some(&pos_zero), Some(&size), Some(backbuffer.memdc), Some(&src_point), COLORREF(0), None, ULW_COLORKEY);
+                eprintln!("[ulw-probe] dst=(0,0) fullsize: {:?}", v_zero.is_ok());
+            }
             let ok = UpdateLayeredWindow(
                 hwnd,
                 None,
