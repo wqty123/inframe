@@ -43,8 +43,29 @@ INTERACTIVE = [
     'microphone deictic: say "这里没看懂" while gazing at a paragraph/formula',
 ]
 
-def run(cmd, timeout=120):
+def settle_between_tests():
+    try:
+        import ctypes, json as _json
+        pipe_name = '\\\\.\\pipe\\inframe-layer1-v2'
+        # best-effort overlay clear via raw pipe; ignore all failures
+        import win32file, win32pipe  # type: ignore
+        h = win32file.CreateFile(pipe_name, win32file.GENERIC_READ | win32file.GENERIC_WRITE, 0, None, win32file.OPEN_EXISTING, 0, None)
+        win32pipe.SetNamedPipeHandleState(h, win32pipe.PIPE_READMODE_MESSAGE, None, None)
+        req = (_json.dumps({'jsonrpc': '2.0', 'id': 'settle-clear', 'method': 'layer1.paint', 'params': {'op': 'clear_all'}}) + '\n').encode()
+        win32file.WriteFile(h, req)
+        try:
+            win32file.ReadFile(h, 4096)
+        except Exception:
+            pass
+        win32file.CloseHandle(h)
+    except Exception:
+        pass
+    time.sleep(1.2)
+
+def run(cmd, timeout=120, settle=True):
     started = time.time()
+    if settle:
+        settle_between_tests()
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     out = (proc.stdout or '').strip()
     parsed = None
