@@ -27,12 +27,13 @@ WS_THICKFRAME = 0x00040000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
+WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
 
 SHELL_CHROME_BITS = WS_BORDER | WS_DLGFRAME | WS_CAPTION | WS_THICKFRAME
-REQUIRED_OVERLAY_EX = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+REQUIRED_OVERLAY_EX = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
 # OpenCV/HighGUI windows are forbidden whenever they exist: calibration must never open
 # one. Console/terminal markers are only meaningful for windows newly created during the
 # probe — a developer machine may legitimately already have a terminal open.
@@ -214,7 +215,12 @@ def main() -> int:
             overlay_checks = {
                 'is_popup': bool(overlay['style'] & WS_POPUP),
                 'no_shell_chrome_bits': (overlay['style'] & SHELL_CHROME_BITS) == 0,
-                'required_ex_styles': (overlay['exStyle'] & REQUIRED_OVERLAY_EX) == REQUIRED_OVERLAY_EX,
+                # WS_EX_LAYERED is required only on the legacy UpdateLayeredWindow path;
+                # the DirectComposition pipeline strips it once the swapchain owns
+                # composition (WS_EX_NOREDIRECTIONBITMAP present instead). Either
+                # composition mode satisfies the red line; neither means broken overlay.
+                'required_ex_styles': (overlay['exStyle'] & REQUIRED_OVERLAY_EX) == REQUIRED_OVERLAY_EX
+                    and ((overlay['exStyle'] & WS_EX_LAYERED) or (overlay['exStyle'] & WS_EX_NOREDIRECTIONBITMAP)),
                 'not_appwindow': (overlay['exStyle'] & WS_EX_APPWINDOW) == 0,
             }
         else:
