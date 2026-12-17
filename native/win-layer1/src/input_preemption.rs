@@ -118,6 +118,7 @@ impl InputPreemptionMonitor {
     /// Stops event delivery for this monitor instance and releases the sender slot so the
     /// monitor can be restarted in-process (daemon lifecycle restart support).
     pub fn shutdown(&self) {
+        #[cfg(windows)]
         if let Ok(mut slot) = EVENT_TX.lock() {
             *slot = None;
         }
@@ -272,4 +273,9 @@ mod tests {
         assert_eq!(monitor.sequence(), INPUT_EVENT_SEQ.load(Ordering::Relaxed));
         assert!(monitor.drain().is_empty());
     }
+}
+
+#[cfg(not(windows))]
+pub fn inject_mouse_move_tagged(_x: i32, _y: i32) -> Result<(), String> {
+    Err("tagged mouse injection is only available on Windows".into())
 }
