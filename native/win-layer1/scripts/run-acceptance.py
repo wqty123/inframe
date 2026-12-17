@@ -82,7 +82,8 @@ JS_SCRIPTS = [
     'bench-ipc.mjs',                      # IPC/UIA/streaming paint latency bench
 ]
 INTERACTIVE = [
-    'eyetrax_calibrate.py --points 9  (single final human pass after all automated gates pass)',
+    'eyetrax_calibrate.py --points 9  (only after all automated gates pass)',
+    'validate-final-gaze-mcp.py  (single logged human terminal validation through live MCP)',
     'physical mouse-move/Esc preemption -> input.nack positive path',
     'microphone deictic: say "这里没看懂" while gazing at a paragraph/formula',
 ]
