@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import eyetrax_calibrate  # noqa: E402
+import eyetrax_sidecar  # noqa: E402
 
 
 class LinearProbe:
@@ -162,6 +163,55 @@ def run_upstream_ridge_case(directory: Path):
     }
 
 
+def coordinate_space_check():
+    """Validate the DPI-coordinate invariant without requiring a camera.
+
+    On Windows this compares post-awareness GetSystemMetrics with the physical
+    DEVMODE pixel size. Every platform also statically verifies that both production
+    entry points enable DPI awareness before their first screen-size query.
+    """
+    cal_source = inspect.getsource(eyetrax_calibrate.main)
+    sidecar_source = inspect.getsource(eyetrax_sidecar.main)
+
+    def ordered_before(source, first, second):
+        try:
+            return source.index(first) < source.index(second)
+        except ValueError:
+            return False
+
+    result = {
+        'calibrationAwarenessBeforeScreenQuery': ordered_before(cal_source, 'enable_per_monitor_v2_dpi_awareness()', 'get_screen_size()'),
+        'sidecarAwarenessBeforeScreenQuery': ordered_before(sidecar_source, 'enable_per_monitor_v2_dpi_awareness()', 'get_screen_size()'),
+        'windowsProbe': False,
+    }
+    if sys.platform != 'win32':
+        result['skipped'] = 'non-windows physical-pixel probe'
+        return result
+
+    result['windowsProbe'] = True
+    try:
+        eyetrax_calibrate.enable_per_monitor_v2_dpi_awareness()
+        import ctypes
+        import win32api
+        import win32con
+        metrics = (
+            int(ctypes.windll.user32.GetSystemMetrics(0)),
+            int(ctypes.windll.user32.GetSystemMetrics(1)),
+        )
+        settings = win32api.EnumDisplaySettings(None, win32con.ENUM_CURRENT_SETTINGS)
+        physical = (
+            int(getattr(settings, 'PelsWidth', getattr(settings, 'dmPelsWidth', 0))),
+            int(getattr(settings, 'PelsHeight', getattr(settings, 'dmPelsHeight', 0))),
+        )
+        result['systemMetrics'] = metrics
+        result['physicalPixels'] = physical
+        result['physicalPixelMatch'] = metrics == physical
+    except Exception as exc:
+        result['probeError'] = str(exc)
+        result['physicalPixelMatch'] = False
+    return result
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix='inframe-eyetrax-gate-') as tmp:
         tmpdir = Path(tmp)
@@ -169,12 +219,19 @@ def main() -> int:
         corrupt = run_case(False, tmpdir)
         upstream = run_upstream_ridge_case(tmpdir)
 
+    coordinateSpace = coordinate_space_check()
     failures = []
     main_source = inspect.getsource(eyetrax_calibrate.main)
     if 'train_and_save_if_quality_passes(' not in main_source:
         failures.append('production calibration does not use the shared fail-closed helper')
     if 'copy.deepcopy(estimator.model)' not in main_source:
         failures.append('production CV must deepcopy only the regression model, not the MediaPipe estimator')
+    if not coordinateSpace['calibrationAwarenessBeforeScreenQuery']:
+        failures.append('calibration queries screen size before enabling physical-pixel DPI awareness')
+    if not coordinateSpace['sidecarAwarenessBeforeScreenQuery']:
+        failures.append('sidecar queries screen size before enabling physical-pixel DPI awareness')
+    if coordinateSpace.get('windowsProbe') and not coordinateSpace.get('physicalPixelMatch'):
+        failures.append('DPI-aware screen metrics do not match physical display pixels')
     if upstream.get('available'):
         if upstream.get('importError') or upstream.get('error'):
             failures.append(f"upstream EyeTrax ridge probe failed: {upstream.get('importError') or upstream.get('error')}")
@@ -204,6 +261,7 @@ def main() -> int:
         'good': good,
         'corrupt': corrupt,
         'upstreamRidge': upstream,
+        'coordinateSpace': coordinateSpace,
         'failures': failures,
     }
     print(json.dumps(result, ensure_ascii=False))
