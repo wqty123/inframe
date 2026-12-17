@@ -91,6 +91,28 @@ def main():
         print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
         if not ensure_capture_visible_daemon():
             print('[setup] WARNING: daemon pipe did not come up in time', flush=True)
+        # MCP holds a pipe handle to the daemon; after a daemon restart the MCP must
+        # restart too or every MCP-mediated validation fails on a dead handle.
+        print('[setup] restarting MCP server', flush=True)
+        subprocess.run(['powershell', '-NoProfile', '-Command',
+                        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'layer1-mcp' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+                       capture_output=True)
+        time.sleep(1.0)
+        mcp_log = open('D:/projects/inframe-mcp.log', 'ab')
+        subprocess.Popen(['node', 'D:/projects/inframe-integrated/runtime/dist/src/layer1-mcp-main.js'],
+                         cwd='D:/projects/inframe-integrated/runtime',
+                         stdout=mcp_log, stderr=mcp_log,
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        import urllib.request
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                urllib.request.urlopen('http://127.0.0.1:39271/mcp', timeout=1)
+                break
+            except Exception as err:
+                if 'HTTP Error' in str(err):
+                    break  # any HTTP response means the server is listening
+                time.sleep(0.5)
         time.sleep(2.0)
     for name in PY_SCRIPTS:
         print(f'[run] {name}', flush=True)
