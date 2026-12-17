@@ -60,15 +60,21 @@ try:
                 'style':{'accentRgb':[255,235,80]},
             })
             print(f'round {round_index+1}/{rounds} point {index}/5: look at ({xn:.1f}, {yn:.1f})', flush=True)
-            time.sleep(1.6)
-            try:
-                result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
-                    'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':3000,
-                })
+            time.sleep(1.4)
+            result=None
+            for attempt in range(4):
+                try:
+                    result=pipe.rpc('layer1.ai.captureGazeCalibrationPoint',{
+                        'screenXNorm':xn,'screenYNorm':yn,'maxAgeMs':900,
+                    })
+                    break
+                except Exception:
+                    time.sleep(.4)
+            if result is not None:
                 points.append(result['point'])
                 print(f"  captured confidence={result['confidence']:.2f} eye=({result['point']['eyeXNorm']:+.4f},{result['point']['eyeYNorm']:+.4f})", flush=True)
-            except Exception as err:
-                print(f'  skipped: {err}', flush=True)
+            else:
+                print('  skipped: no fresh sample in dwell', flush=True)
             pipe.rpc('layer1.paint',{'op':'remove','id':target_id})
             time.sleep(.2)
     by_target={}
