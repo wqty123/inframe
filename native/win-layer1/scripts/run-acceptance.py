@@ -25,6 +25,7 @@ PY_SCRIPTS = [
     'validate-adaptive-paint-mcp.py',     # #35 paper-adaptive style white/dark/sepia
     'validate-visual-blending.py',        # borderless background blending (needs capture-visible daemon)
     'validate-zero-app-presence.py',      # #67 zero shell chrome/taskbar/Alt+Tab/focus theft
+    'record-zero-app-presence.py',        # #67 diagnostic capture-visible evidence video
     'validate-spatial-editing-mcp.py',    # #35 three stateful spatial edit rounds
     'validate-semantic-portal-mcp.py',    # #37 semantic portal mount
     'validate-auto-reopen-restore-mcp.py',# #37 Spatial LayerFS reopen restore <100ms
