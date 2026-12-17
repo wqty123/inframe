@@ -1,19 +1,19 @@
-import { AlignedPlacement } from '@floating-ui/utils';
-import { Alignment } from '@floating-ui/utils';
-import { Axis } from '@floating-ui/utils';
-import { ClientRectObject } from '@floating-ui/utils';
-import { Coords } from '@floating-ui/utils';
-import { Dimensions } from '@floating-ui/utils';
-import { ElementRects } from '@floating-ui/utils';
-import { Length } from '@floating-ui/utils';
-import { Padding } from '@floating-ui/utils';
-import { Placement } from '@floating-ui/utils';
-import { Rect } from '@floating-ui/utils';
-import { rectToClientRect } from '@floating-ui/utils';
-import { Side } from '@floating-ui/utils';
-import { SideObject } from '@floating-ui/utils';
-import { Strategy } from '@floating-ui/utils';
-import { VirtualElement } from '@floating-ui/utils';
+import { AlignedPlacement } from './floating-ui.utils.mjs';
+import { Alignment } from './floating-ui.utils.mjs';
+import { Axis } from './floating-ui.utils.mjs';
+import { ClientRectObject } from './floating-ui.utils.mjs';
+import { Coords } from './floating-ui.utils.mjs';
+import { Dimensions } from './floating-ui.utils.mjs';
+import { ElementRects } from './floating-ui.utils.mjs';
+import { Length } from './floating-ui.utils.mjs';
+import { Padding } from './floating-ui.utils.mjs';
+import { Placement } from './floating-ui.utils.mjs';
+import { Rect } from './floating-ui.utils.mjs';
+import { rectToClientRect } from './floating-ui.utils.mjs';
+import { Side } from './floating-ui.utils.mjs';
+import { SideObject } from './floating-ui.utils.mjs';
+import { Strategy } from './floating-ui.utils.mjs';
+import { VirtualElement } from './floating-ui.utils.mjs';
 
 export { AlignedPlacement }
 
