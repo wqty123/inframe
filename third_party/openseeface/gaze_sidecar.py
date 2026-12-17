@@ -58,12 +58,12 @@ def main():
             time.sleep(0.01)
             continue
         try:
-            tracker.infer_frame(frame)
+            faces = tracker.predict(frame)
         except Exception as err:  # upstream inference hiccups must not kill the stream
             print(json.dumps({"error": f"infer: {err}"}), flush=True)
             continue
         face = None
-        for candidate in tracker.faces:
+        for candidate in faces or []:
             if candidate is not None and getattr(candidate, "eye_state", None) is not None:
                 face = candidate
                 break
