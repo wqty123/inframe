@@ -64,20 +64,29 @@ def main():
             results[name] = run([PYTHON, str(ROOT / name)])
         except Exception as err:
             results[name] = {'ok': False, 'pass': False, 'error': str(err)[:300]}
-    # Scroll-follow needs a live scrollable host window; spawn the Tk fixture and
-    # hand its hwnd to the validation, then close the fixture again.
+    # Scroll-follow needs a live scrollable host window with a real UIA ScrollPattern;
+    # spawn the WPF fixture, read its hwnd file, validate, then close the fixture.
     print('[run] validate-scroll-follow.py', flush=True)
-    fixture = subprocess.Popen([PYTHON, str(ROOT / 'scroll-host-fixture.py')], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    hwnd_file = Path('D:/projects/scroll-host-hwnd.txt')
+    try:
+        hwnd_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    fixture = subprocess.Popen(
+        ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'scroll-host-fixture.ps1')],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
     try:
         hwnd = None
-        deadline = time.time() + 8
-        line = ''
-        while time.time() < deadline and fixture.poll() is None:
-            line = fixture.stdout.readline() if fixture.stdout else ''
-            match = re.search(r'hwnd=(\d+)', line)
-            if match:
-                hwnd = match.group(1)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                hwnd = hwnd_file.read_text().strip() or None
+            except Exception:
+                hwnd = None
+            if hwnd:
                 break
+            time.sleep(0.25)
         if hwnd:
             try:
                 results['validate-scroll-follow.py'] = run([PYTHON, str(ROOT / 'validate-scroll-follow.py'), '--hwnd', hwnd])
