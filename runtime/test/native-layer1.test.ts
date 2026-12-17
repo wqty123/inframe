@@ -1,6 +1,6 @@
 
 describe('whitespace-aware annotation placement', () => {
-  it('prefers blank margins over covering text content', () => {
+  it('prefers blank margins over covering text content', async () => {
     const anchor = { x: 400, y: 300, width: 100, height: 60 };
     const size = { width: 160, height: 44 };
     const screen = { width: 1920, height: 1080 };
@@ -10,7 +10,7 @@ describe('whitespace-aware annotation placement', () => {
       { x: 340, y: 230, width: 220, height: 60 },
       { x: 200, y: 280, width: 190, height: 100 },
     ];
-    const rect = chooseWhitespaceRect(anchor, size, content, screen);
+    const rect = await chooseWhitespaceRect(anchor, size, content, screen);
     // Right side (x >= 508) has no overlapping content.
     assert.equal(rect.x >= anchor.x + anchor.width, true);
     for (const box of content) {
@@ -20,8 +20,8 @@ describe('whitespace-aware annotation placement', () => {
     }
   });
 
-  it('clamps placements inside the physical screen', () => {
-    const rect = chooseWhitespaceRect(
+  it('clamps placements inside the physical screen', async () => {
+    const rect = await chooseWhitespaceRect(
       { x: 1800, y: 1000, width: 100, height: 60 },
       { width: 160, height: 44 }, [],
       { width: 1920, height: 1080 },

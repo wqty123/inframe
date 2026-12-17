@@ -1,5 +1,6 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
+import { computePosition, offset, shift, type Placement, type Platform } from '@floating-ui/core';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
@@ -384,57 +385,79 @@ function contrastRatio(a: RgbTuple, b: RgbTuple): number {
  * annotations visually consistent; text is then chosen by WCAG contrast against that surface.
  */
 /**
- * Choose the least content-covered placement around an anchor rect. Content boxes come from
+ * Choose the least content-covered placement around an anchor rect. Floating UI computes
+ * viewport-safe geometry for the four natural anchor placements; the remaining content-overlap
+ * score is spatial knowledge Floating UI deliberately does not own. Content boxes come from
  * UIA/OCR spatial objects (overlay-source objects are ignored so our own ink does not repel
- * new annotations). This is the local whitespace heuristic behind paper-style rendering:
- * annotations prefer blank page margins/gaps over covering text or figures.
+ * new annotations).
  */
-export function chooseWhitespaceRect(
+export async function chooseWhitespaceRect(
   anchor: Rect,
   size: { readonly width: number; readonly height: number },
   contentBoxes: readonly Rect[],
   screen: { readonly width: number; readonly height: number },
   gap = 8,
-): Rect {
-  const clamp = (rect: Rect): Rect | null => {
-    const x = Math.max(0, Math.min(rect.x, screen.width > 0 ? screen.width - size.width : rect.x));
-    const y = Math.max(0, Math.min(rect.y, screen.height > 0 ? screen.height - size.height : rect.y));
-    if (screen.width > 0 && (x + size.width > screen.width || x < 0)) return null;
-    if (screen.height > 0 && (y + size.height > screen.height || y < 0)) return null;
-    return { x: Math.round(x), y: Math.round(y), width: size.width, height: size.height };
+): Promise<Rect> {
+  const reference = {
+    inframeVirtual: true,
+    width: anchor.width,
+    height: anchor.height,
+    rect: { x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height },
   };
-  const candidates = [
-    { x: anchor.x + anchor.width + gap, y: anchor.y + anchor.height / 2 - size.height / 2 },
-    { x: anchor.x - size.width - gap, y: anchor.y + anchor.height / 2 - size.height / 2 },
-    { x: anchor.x + anchor.width / 2 - size.width / 2, y: anchor.y + anchor.height + gap },
-    { x: anchor.x + anchor.width / 2 - size.width / 2, y: anchor.y - size.height - gap },
-  ];
+  const floating = {
+    inframeVirtual: true,
+    width: size.width,
+    height: size.height,
+  };
+  const platform: Platform = {
+    getElementRects: () => ({
+      reference: reference.rect,
+      floating: { x: 0, y: 0, width: size.width, height: size.height },
+    }),
+    getClippingRect: () => ({
+      x: 0,
+      y: 0,
+      width: Math.max(0, screen.width),
+      height: Math.max(0, screen.height),
+    }),
+    getDimensions: (element) => ({
+      width: typeof element?.width === 'number' ? element.width : 0,
+      height: typeof element?.height === 'number' ? element.height : 0,
+    }),
+    isElement: (value) => Boolean(value && typeof value === 'object' && (value as { inframeVirtual?: boolean }).inframeVirtual),
+  };
+  const placements: readonly Placement[] = ['right', 'left', 'bottom', 'top'];
   const overlapArea = (rect: Rect): number => {
     let total = 0;
-    for (const box of contentBoxes) {
+    for (const box of [anchor, ...contentBoxes]) {
       const w = Math.min(rect.x + rect.width, box.x + box.width) - Math.max(rect.x, box.x);
       const h = Math.min(rect.y + rect.height, box.y + box.height) - Math.max(rect.y, box.y);
       if (w > 0 && h > 0) total += w * h;
     }
     return total;
   };
-  let best: Rect | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (const candidate of candidates) {
-    const rect = clamp({ ...candidate, width: size.width, height: size.height });
-    if (!rect) continue;
-    const score = overlapArea(rect);
-    if (score < bestScore) {
-      bestScore = score;
-      best = rect;
-    }
-  }
-  return best ?? clamp({
-    x: anchor.x + anchor.width / 2 - size.width / 2,
-    y: anchor.y + anchor.height + gap,
+  const viewportKnown = screen.width > 0 && screen.height > 0;
+  const positioned = await Promise.all(placements.map(async (placement, order) => {
+    const { x, y } = await computePosition(reference, floating, {
+      platform,
+      placement,
+      middleware: viewportKnown ? [offset(gap), shift({ crossAxis: true })] : [offset(gap)],
+    });
+    const rect = {
+      x: Math.round(x),
+      y: Math.round(y),
+      width: size.width,
+      height: size.height,
+    };
+    return { rect, score: overlapArea(rect), order };
+  }));
+  positioned.sort((a, b) => a.score - b.score || a.order - b.order);
+  return positioned[0]?.rect ?? {
+    x: Math.round(anchor.x),
+    y: Math.round(anchor.y),
     width: size.width,
     height: size.height,
-  }) ?? { x: Math.round(anchor.x), y: Math.round(anchor.y), width: size.width, height: size.height };
+  };
 }
 
 export function adaptiveOverlayStyle(paperRgb: RgbTuple): {
@@ -471,8 +494,6 @@ function roiAroundPoint(
     height,
   };
 }
-
-const DEICTIC_WORD = /^(this|that|here|there|it|this one|that one|middle one|这个|那个|这里|那里|这|那|中间那个|中间这个|左边那个|右边那个|上面那个|下面那个)$/i;
 
 /** Derives a reopen-stable semantic host key from a UIA window node.
  * A raw HWND changes every launch, while the window title normally contains the open
@@ -1257,28 +1278,27 @@ export class Layer1RuntimeConnector {
             const contentBoxes = this.runtime.spatialObjects.listActive(now)
               .filter((object) => object.source !== 'overlay')
               .map((object) => object.box);
-            const placement = chooseWhitespaceRect(
+            void chooseWhitespaceRect(
               rect, { width, height }, contentBoxes,
               { width: screenWidth, height: screenHeight },
-            );
-            const x = placement.x;
-            const y = placement.y;
-            const targetX = rect.x + rect.width / 2;
-            const targetY = rect.y + rect.height / 2;
-            const op: PaintOp = this.adaptPaintOp({
-              op: 'upsert',
-              id: 'l0:cognitive-hint-expanded',
-              rect: { x: Math.round(x), y: Math.round(y), width, height },
-              kind: 'callout',
-              content: '这里可能需要一点提示',
-              ttlMs: 1_000,
-              zIndex: 9_999,
-              leaderTo: { x: targetX, y: targetY },
-            });
-            try {
-              this.runtime.paint(op, now);
-              void this.client.paint(op).catch(() => {});
-            } catch {}
+            ).then((placement) => {
+              const targetX = rect.x + rect.width / 2;
+              const targetY = rect.y + rect.height / 2;
+              const op: PaintOp = this.adaptPaintOp({
+                op: 'upsert',
+                id: 'l0:cognitive-hint-expanded',
+                rect: { x: placement.x, y: placement.y, width, height },
+                kind: 'callout',
+                content: '这里可能需要一点提示',
+                ttlMs: 1_000,
+                zIndex: 9_999,
+                leaderTo: { x: targetX, y: targetY },
+              });
+              try {
+                this.runtime.paint(op, now);
+                void this.client.paint(op).catch(() => {});
+              } catch {}
+            }).catch(() => {});
           }
         } else {
           this.cognitiveHintGazeSinceTs = 0;
