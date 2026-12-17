@@ -353,10 +353,11 @@ export class InMemorySpatialLayerFS {
 export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemorySpatialLayerFS> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(dbPath);
+  // No locking_mode=EXCLUSIVE (issue #65 P1): WAL already gives snapshot isolation for
+  // readers while a writer commits; EXCLUSIVE only bought contention for other processes.
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
-    PRAGMA locking_mode = EXCLUSIVE;
     CREATE TABLE IF NOT EXISTS spatial_objects (
       content_hash TEXT PRIMARY KEY,
       json TEXT NOT NULL
@@ -399,24 +400,33 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
   class SqliteSpatialLayerFS extends InMemorySpatialLayerFS {
     protected override persistCommit(commit: SpatialCommit): void {
       const entriesJson = JSON.stringify(commit.entries);
-      db.prepare('INSERT OR IGNORE INTO spatial_objects (content_hash, json) VALUES (?, ?)')
-        .run(commit.entriesHash, entriesJson);
-      db.prepare(`INSERT OR IGNORE INTO spatial_commits
-        (commit_id, host_key, branch, parent_commit_id, label, entries_hash, entries_json, created_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          commit.commitId,
-          commit.hostKey,
-          commit.branch,
-          commit.parentCommitId ?? null,
-          commit.label,
-          commit.entriesHash,
-          entriesJson,
-          commit.createdTs,
-        );
-      db.prepare(`INSERT INTO spatial_heads (host_key, branch, commit_id) VALUES (?, ?, ?)
-        ON CONFLICT(host_key, branch) DO UPDATE SET commit_id = excluded.commit_id`)
-        .run(commit.hostKey, commit.branch, commit.commitId);
+      // All three writes commit atomically (issue #65 P1): a crash between the entries
+      // insert and the head update must never leave a head pointing at a missing commit.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare('INSERT OR IGNORE INTO spatial_objects (content_hash, json) VALUES (?, ?)')
+          .run(commit.entriesHash, entriesJson);
+        db.prepare(`INSERT OR IGNORE INTO spatial_commits
+          (commit_id, host_key, branch, parent_commit_id, label, entries_hash, entries_json, created_ts)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            commit.commitId,
+            commit.hostKey,
+            commit.branch,
+            commit.parentCommitId ?? null,
+            commit.label,
+            commit.entriesHash,
+            entriesJson,
+            commit.createdTs,
+          );
+        db.prepare(`INSERT INTO spatial_heads (host_key, branch, commit_id) VALUES (?, ?, ?)
+          ON CONFLICT(host_key, branch) DO UPDATE SET commit_id = excluded.commit_id`)
+          .run(commit.hostKey, commit.branch, commit.commitId);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     }
 
     protected override persistState(state: VersionedSpatialState): void {
@@ -440,18 +450,26 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
       expectedVersion: number,
       nowTs = Date.now(),
     ): VersionedSpatialState | null {
-      const existing = this.readState(hostKey, branch);
-      const currentVersion = existing?.version ?? 0;
-      if (currentVersion !== expectedVersion) return null;
-      const next: VersionedSpatialState = {
+      // Atomic SQL compare-and-swap (issue #65 P1): the version check rides the UPDATE
+      // itself, so two concurrent writers can never both pass a read-check-write race.
+      const nextVersion = expectedVersion + 1;
+      const stateJson = JSON.stringify(state);
+      db.prepare(`INSERT INTO spatial_state (host_key, branch, version, state_json, updated_ts)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(host_key, branch) DO NOTHING`)
+        .run(hostKey, branch, 0, 'null', nowTs);
+      const result = db.prepare(`UPDATE spatial_state
+        SET version = ?, state_json = ?, updated_ts = ?
+        WHERE host_key = ? AND branch = ? AND version = ?`)
+        .run(nextVersion, stateJson, nowTs, hostKey, branch, expectedVersion);
+      if (Number(result.changes) !== 1) return null;
+      return {
         hostKey,
         branch,
-        version: currentVersion + 1,
+        version: nextVersion,
         state,
         updatedTs: nowTs,
       };
-      this.persistState(next);
-      return { ...next };
     }
 
     override readState<T = unknown>(hostKey: string, branch = 'main'): VersionedSpatialState<T> | undefined {

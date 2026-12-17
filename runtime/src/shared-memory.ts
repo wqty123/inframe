@@ -30,7 +30,10 @@ interface Kernel32MemoryApi {
   CloseHandle(handle: unknown): number;
 }
 
-const FILE_MAP_ALL_ACCESS = 0x000f_001f;
+// Consumers map read-only (issue #65 P1): FILE_MAP_ALL_ACCESS would let any runtime-side
+// memory bug scribble over the daemon's published frames, and write access is never needed
+// on the consumer side.
+const FILE_MAP_READ = 0x0004;
 let kernel32Promise: Promise<Kernel32MemoryApi> | null = null;
 
 async function loadKernel32MemoryApi(): Promise<Kernel32MemoryApi> {
@@ -76,9 +79,9 @@ export async function openWindowsSharedMemory(
   descriptor: NativeSharedMemoryDescriptor,
 ): Promise<SharedMemoryView> {
   const kernel32 = await loadKernel32MemoryApi();
-  const handle = kernel32.OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, descriptor.name);
+  const handle = kernel32.OpenFileMappingW(FILE_MAP_READ, 0, descriptor.name);
   if (!handle) throw new Error(`OpenFileMappingW failed for ${descriptor.name}`);
-  const address = kernel32.MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, descriptor.sizeBytes);
+  const address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, descriptor.sizeBytes);
   if (!address) {
     kernel32.CloseHandle(handle);
     throw new Error(`MapViewOfFile failed for ${descriptor.name}`);

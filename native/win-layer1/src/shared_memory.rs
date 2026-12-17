@@ -107,17 +107,22 @@ mod platform {
         }
 
         pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-            if bytes.len() > self.size {
+            self.write_at(0, bytes)
+        }
+
+        pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
+            if offset + bytes.len() > self.size {
                 return Err(format!(
-                    "shared memory payload {} exceeds mapping {}",
+                    "shared memory payload {} at offset {} exceeds mapping {}",
                     bytes.len(),
+                    offset,
                     self.size
                 ));
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
-                    self.view.Value.cast::<u8>(),
+                    self.view.Value.cast::<u8>().add(offset),
                     bytes.len(),
                 );
             }
@@ -211,10 +216,13 @@ impl SharedMemoryBroker {
                 payload.len() as u32,
                 frame_seq,
             );
-            let mut bytes = Vec::with_capacity(size);
-            bytes.extend_from_slice(&header);
-            bytes.extend_from_slice(payload);
-            memory.write(&bytes)?;
+            // Write in two parts with no intermediate concatenated Vec (issue #65 P1):
+            // payload bytes first, then the header LAST with a release fence. A reader
+            // that validates the header's magic/seq therefore can never observe a new
+            // header paired with stale payload bytes — the dangling-read window is closed.
+            memory.write_at(SHARED_MEMORY_HEADER_BYTES, payload)?;
+            std::sync::atomic::fence(Ordering::Release);
+            memory.write_at(0, &header)?;
             let mut entries = self
                 .entries
                 .lock()

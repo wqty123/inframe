@@ -22,6 +22,10 @@ pub const INFRAME_INJECTED_TAG: usize = 0x494E_4652; // "INFR"
 static EVENT_TX: Mutex<Option<mpsc::Sender<InputNackEvent>>> = Mutex::new(None);
 #[cfg(windows)]
 static HOOK_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+static MOUSE_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static KEYBOARD_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
 static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
@@ -49,8 +53,11 @@ fn note_physical_input(kind: &str, reason: &str) {
     // The sequence is the act-preemption witness and must advance for every physical input,
     // even when the user-visible event queue is coalesced below.
     let seq = INPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    // Low-level hook callbacks must never block on a contended mutex: a stalled hook
+    // freezes input system-wide. try_lock keeps the hook path non-blocking; in the
+    // (extremely rare) contended case the callback fires on the next event instead.
     let callback = PHYSICAL_INPUT_CANCEL_CALLBACK
-        .lock()
+        .try_lock()
         .ok()
         .and_then(|slot| slot.clone());
     if let Some(callback) = callback {
@@ -74,7 +81,7 @@ fn note_physical_input(kind: &str, reason: &str) {
         kind: kind.to_string(),
         reason: reason.to_string(),
     };
-    if let Some(tx) = event_sender() {
+    if let Some(tx) = event_sender_nonblocking() {
         let _ = tx.send(event);
     }
 }
@@ -85,8 +92,8 @@ pub fn note_target_invalid(reason: &str) {
 }
 
 #[cfg(windows)]
-fn event_sender() -> Option<mpsc::Sender<InputNackEvent>> {
-    EVENT_TX.lock().ok().and_then(|slot| slot.clone())
+fn event_sender_nonblocking() -> Option<mpsc::Sender<InputNackEvent>> {
+    EVENT_TX.try_lock().ok().and_then(|slot| slot.clone())
 }
 
 pub struct InputPreemptionMonitor {
@@ -119,8 +126,33 @@ impl InputPreemptionMonitor {
     /// monitor can be restarted in-process (daemon lifecycle restart support).
     pub fn shutdown(&self) {
         #[cfg(windows)]
-        if let Ok(mut slot) = EVENT_TX.lock() {
-            *slot = None;
+        {
+            if let Ok(mut slot) = EVENT_TX.lock() {
+                *slot = None;
+            }
+            // Ask the hook thread's message loop to exit so UnhookWindowsHookEx actually
+            // runs; without WM_QUIT the thread parks in GetMessageW forever (issue #65).
+            let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    /// True while the low-level hook thread has its hooks installed (diagnostics).
+    pub fn hooks_installed(&self) -> bool {
+        #[cfg(windows)]
+        {
+            MOUSE_HOOK_HANDLE.load(Ordering::SeqCst) != 0
+                && KEYBOARD_HOOK_HANDLE.load(Ordering::SeqCst) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -190,7 +222,11 @@ unsafe fn hook_thread_main() {
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let hook = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if !hook.flags.contains(LLKHF_INJECTED)
+            // Same precise self-injection filter as the mouse hook: synthetic keys
+            // carrying the daemon tag must never be misread as physical preemption.
+            let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
+            if !is_self_injected
+                && !hook.flags.contains(LLKHF_INJECTED)
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
                 if hook.vkCode == u32::from(VK_ESCAPE.0) {
@@ -214,11 +250,24 @@ unsafe fn hook_thread_main() {
             tracing::warn!("failed to install low-level input preemption hooks");
             return;
         }
+        // Retain the handles so shutdown actually unhooks: orphaned low-level hooks keep
+        // firing into a dying process otherwise (issue #65 P1 zombie-hook audit item).
+        MOUSE_HOOK_HANDLE.store(mouse_hook.as_ref().map(|h| h.0 as usize).unwrap_or(0), Ordering::SeqCst);
+        KEYBOARD_HOOK_HANDLE.store(keyboard_hook.as_ref().map(|h| h.0 as usize).unwrap_or(0), Ordering::SeqCst);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        use windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+        if let Ok(hook) = mouse_hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        if let Ok(hook) = keyboard_hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        MOUSE_HOOK_HANDLE.store(0, Ordering::SeqCst);
+        KEYBOARD_HOOK_HANDLE.store(0, Ordering::SeqCst);
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
     }
 }

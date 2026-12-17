@@ -291,7 +291,15 @@ mod platform {
                         && existing.height == height
                         && existing.bgra.len() == required_len
                 });
-                if reusable && !dirty_rects.is_empty() {
+                if reusable && dirty_rects.is_empty() {
+                    // WGC contract: an EMPTY dirty-region list means the whole frame is
+                    // new (not "nothing changed") — skipping the copy here silently freezes
+                    // the snapshot during full-frame updates like video playback (issue #65 P1).
+                    let existing = pixels.as_mut().expect("checked reusable frame");
+                    let target = Arc::make_mut(&mut existing.bgra);
+                    let copy_len = target.len().min(bgra.len());
+                    target[..copy_len].copy_from_slice(&bgra[..copy_len]);
+                } else if reusable && !dirty_rects.is_empty() {
                     let existing = pixels.as_mut().expect("checked reusable frame");
                     let target = Arc::make_mut(&mut existing.bgra);
                     for rect in &dirty_rects {
@@ -575,6 +583,13 @@ mod platform {
         }
 
         pub fn shutdown(&self) {
+            if let Ok(mut slot) = capture_control_slot().lock() {
+                if let Some(guard) = slot.take() {
+                    if let Ok(guard) = guard.downcast::<CaptureControlGuard>() {
+                        (guard.stop)();
+                    }
+                }
+            }
             self.hotkey_stop.store(true, Ordering::SeqCst);
             let tid = self.hotkey_thread_id.load(Ordering::SeqCst);
             if tid != 0 {
@@ -600,6 +615,10 @@ mod platform {
     /// Type-erased capture control holder: keeps the WGC capture thread stoppable and the
     /// handle accounted for without leaking it. Type erasure avoids coupling this slot to
     /// windows-capture's exact generic control signature.
+    struct CaptureControlGuard {
+        stop: Box<dyn FnOnce() + Send>,
+    }
+
     fn capture_control_slot() -> &'static Mutex<Option<Box<dyn std::any::Any + Send>>> {
         static SLOT: std::sync::OnceLock<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
             std::sync::OnceLock::new();
@@ -633,7 +652,15 @@ mod platform {
         // for the whole daemon lifetime.
         match capture_control_slot().lock() {
             Ok(mut slot) => {
-                *slot = Some(Box::new(control));
+                // The control itself moves into the stop action: shutdown consumes it and
+                // stops the capture thread for real (issue #65 P1 — no zombie capture).
+                *slot = Some(Box::new(CaptureControlGuard {
+                    stop: Box::new(move || {
+                        if let Err(err) = control.stop() {
+                            tracing::warn!(error = ?err, "WGC capture control stop failed");
+                        }
+                    }),
+                }));
             }
             Err(_) => return Err("capture control slot poisoned".into()),
         }
