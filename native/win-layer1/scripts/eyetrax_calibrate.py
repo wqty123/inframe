@@ -196,6 +196,49 @@ def main() -> int:
 
     X = np.array(all_X)
     y = np.array(all_y)
+
+    # Instrumented quality gate (issue #65: one calibration round must either verifiably
+    # succeed or fail loudly with diagnostics — never silently persist a garbage model).
+    # Per-point leave-one-out cross-validation: hold out every sample of one target point,
+    # retrain the upstream closure on the rest, and measure the prediction error in pixels
+    # for the held-out point. Ridge regression on a few dozen samples trains in ms, so 9
+    # folds cost nothing. A point whose error exceeds ~120px means the user was not looking
+    # at it (or blinked/turned); a large mean error means the features do not track gaze.
+    fold_errors = []
+    point_labels = [tuple(v) for v in all_y]
+    unique_points = sorted(set(point_labels))
+    for held in unique_points:
+        train_idx = [i for i, lab in enumerate(point_labels) if lab != held]
+        test_idx = [i for i, lab in enumerate(point_labels) if lab == held]
+        if len(train_idx) < 6 or not test_idx:
+            continue
+        probe = GazeEstimator()
+        probe.train(X[train_idx], y[train_idx])
+        preds = np.array([probe.predict(np.array([X[i]]))[0] for i in test_idx])
+        truth = y[test_idx].astype(float)
+        errs = np.linalg.norm(preds - truth, axis=1)
+        fold_errors.append({
+            'point': [int(held[0]), int(held[1])],
+            'meanErrorPx': round(float(np.mean(errs)), 1),
+            'maxErrorPx': round(float(np.max(errs)), 1),
+            'samples': len(test_idx),
+        })
+    mean_cv_error = float(np.mean([f['meanErrorPx'] for f in fold_errors])) if fold_errors else float('inf')
+    print(json.dumps({
+        'type': 'status', 'state': 'cv-report',
+        'meanErrorPx': round(mean_cv_error, 1),
+        'folds': fold_errors,
+    }), flush=True)
+    if mean_cv_error > 120.0:
+        # Persisting a model this bad guarantees a broken gaze session and a confusing
+        # user experience; refuse loudly instead. The user can simply re-run calibration.
+        print(json.dumps({
+            'type': 'status', 'state': 'rejected-poor-model',
+            'meanErrorPx': round(mean_cv_error, 1),
+            'hint': 'mean cross-validation error exceeds 120px; model NOT saved — please re-run calibration looking straight at each target',
+        }), flush=True)
+        return 4
+
     # Upstream training closure: ridge regression with per-feature scaling, unchanged.
     estimator.train(X, y)
 
