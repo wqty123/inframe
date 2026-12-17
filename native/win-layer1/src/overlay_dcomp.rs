@@ -71,13 +71,31 @@ impl DcompPipeline {
             )
             .ok()?;
             let d3d = d3d?;
-            let dxgi_device: IDXGIDevice = d3d.cast().ok()?;
-            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device).ok()?;
-            let target = device.CreateTargetForHwnd(hwnd, true).ok()?;
-            let visual = device.CreateVisual().ok()?;
+            let dxgi_device: IDXGIDevice = match d3d.cast() {
+                Ok(d) => d,
+                Err(e) => { tracing::warn!("dcomp init: IDXGIDevice cast failed: {e}"); return None; }
+            };
+            let device: IDCompositionDevice = match DCompositionCreateDevice(&dxgi_device) {
+                Ok(d) => d,
+                Err(e) => { tracing::warn!("dcomp init: DCompositionCreateDevice failed: {e}"); return None; }
+            };
+            let target = match device.CreateTargetForHwnd(hwnd, true) {
+                Ok(t) => t,
+                Err(e) => { tracing::warn!("dcomp init: CreateTargetForHwnd failed: {e}"); return None; }
+            };
+            let visual = match device.CreateVisual() {
+                Ok(v) => v,
+                Err(e) => { tracing::warn!("dcomp init: CreateVisual failed: {e}"); return None; }
+            };
 
-            let adapter = dxgi_device.GetAdapter().ok()?;
-            let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
+            let adapter = match dxgi_device.GetAdapter() {
+                Ok(a) => a,
+                Err(e) => { tracing::warn!("dcomp init: GetAdapter failed: {e}"); return None; }
+            };
+            let factory: IDXGIFactory2 = match adapter.GetParent() {
+                Ok(f) => f,
+                Err(e) => { tracing::warn!("dcomp init: GetParent(IDXGIFactory2) failed: {e}"); return None; }
+            };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -92,19 +110,23 @@ impl DcompPipeline {
                 Flags: 0,
             };
             let d3d_unknown: windows::core::IUnknown = d3d.cast().ok()?;
-            let swapchain = factory
-                .CreateSwapChainForComposition(&d3d_unknown, &desc, None)
-                .ok()?;
+            let swapchain = match factory.CreateSwapChainForComposition(&d3d_unknown, &desc, None) {
+                Ok(sc) => sc,
+                Err(e) => { tracing::warn!("dcomp init: CreateSwapChainForComposition failed: {e}"); return None; }
+            };
             let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
-            visual.SetContent(&swapchain_unknown).ok()?;
-            target.SetRoot(&visual).ok()?;
-            device.Commit().ok()?;
+            if let Err(e) = visual.SetContent(&swapchain_unknown) { tracing::warn!("dcomp init: SetContent failed: {e}"); return None; }
+            if let Err(e) = target.SetRoot(&visual) { tracing::warn!("dcomp init: SetRoot failed: {e}"); return None; }
+            if let Err(e) = device.Commit() { tracing::warn!("dcomp init: Commit failed: {e}"); return None; }
 
             // The device context binds directly to swapchain back buffers; D2D draws
             // primitives antialiased on the GPU, presenting only what changed.
             let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0).ok()?;
             let surface: IDXGISurface = backbuffer.cast().ok()?;
-            let context = D2D1CreateDeviceContext(&surface, None).ok()?;
+            let context = match D2D1CreateDeviceContext(&surface, None) {
+                Ok(c) => c,
+                Err(e) => { tracing::warn!("dcomp init: D2D1CreateDeviceContext failed: {e}"); return None; }
+            };
             let brush = context
                 .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
                 .ok()?;
