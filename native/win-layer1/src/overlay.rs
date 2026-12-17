@@ -496,7 +496,7 @@ mod tests {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -1286,17 +1286,39 @@ mod platform {
         Ok(())
     }
 
+    /// Coalescing timestamp for winevent-driven region refreshes: the hook fires on every
+    /// caret blink and cursor move system-wide without filtering, so refresh posts are
+    /// rate-limited to ~60Hz (issue #65 P0).
+    static LAST_REGION_POST_MS: AtomicU64 = AtomicU64::new(0);
+
     unsafe extern "system" fn overlay_win_event_proc(
         _hook: HWINEVENTHOOK,
         _event: u32,
         _hwnd: HWND,
-        _id_object: i32,
-        _id_child: i32,
+        id_object: i32,
+        id_child: i32,
         _event_thread: u32,
         _event_time: u32,
     ) {
+        // Only whole-window geometry/foreground changes matter for anchoring. Caret,
+        // cursor and child-object events are the overwhelming majority of the storm.
+        const OBJID_WINDOW: i32 = 0;
+        if id_object != OBJID_WINDOW || id_child != 0 {
+            return;
+        }
         let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
+            let now = now_ms();
+            let last = LAST_REGION_POST_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < 16 {
+                return;
+            }
+            if LAST_REGION_POST_MS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
             }

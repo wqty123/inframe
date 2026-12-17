@@ -32,3 +32,35 @@ test('SpatialObjectGraph tracks overlay objects across local paint updates', () 
   graph.updateFromPaint({ op: 'remove', id: 'annotation' }, 3000);
   assert.equal(graph.get('overlay:annotation'), undefined);
 });
+
+test('gaze confidence 0.25 flows adapter to resolveFocus end-to-end (issue #66)', async () => {
+  const { AttentionEngine, ExternalGazeStreamAdapter } = await import('../src/attention.js');
+  const engine = new AttentionEngine();
+  const adapter = new ExternalGazeStreamAdapter({ engine, screen: { width: 2560, height: 1600 } });
+  const ts = Date.now();
+  for (let i = 0; i < 30; i++) {
+    adapter.pushSample({ tsMs: ts - 1000 + i * 33, xNorm: 0.5, yNorm: 0.5, confidence: 0.25, sourceSigmaPx: 40 });
+  }
+  const focus = engine.resolveFocus(ts, [{
+    id: 'c1', kind: 'control', label: 'c1', box: { x: 1200, y: 720, width: 160, height: 80 }, prior: 0.5,
+  }]);
+  assert.ok(focus.gaze, 'gaze sample at confidence 0.25 must reach the engine');
+  assert.equal(focus.resolvedCandidate?.id, 'c1');
+});
+
+test('active gaze beats a stationary mouse after stillness decay (issue #66)', async () => {
+  const { AttentionEngine } = await import('../src/attention.js');
+  const engine = new AttentionEngine();
+  const ts = Date.now();
+  // Mouse parked inside control A 4 seconds ago and never moved since.
+  engine.ingest({ kind: 'pointer', x: 200, y: 200, ts: ts - 4000 });
+  // Active confident gaze on control B right now.
+  for (let i = 0; i < 20; i++) {
+    engine.ingest({ kind: 'gaze', x: 1500, y: 800, confidence: 0.6, sigmaPx: 40, dwellMs: 300, ts: ts - 600 + i * 30 });
+  }
+  const focus = engine.resolveFocus(ts, [
+    { id: 'mouse-control', kind: 'control', label: 'mouse', box: { x: 150, y: 150, width: 120, height: 100 }, prior: 0.5 },
+    { id: 'gaze-control', kind: 'control', label: 'gaze', box: { x: 1450, y: 750, width: 120, height: 100 }, prior: 0.5 },
+  ]);
+  assert.equal(focus.resolvedCandidate?.id, 'gaze-control', 'stationary mouse must not outrank active gaze');
+});

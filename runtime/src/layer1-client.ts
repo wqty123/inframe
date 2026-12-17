@@ -544,6 +544,12 @@ export interface Layer1RuntimeConnectorOptions {
   readonly eventWaitMs?: number;
   readonly observe?: NativeObserveRequest;
   readonly maxCandidates?: number;
+  /**
+   * Automatic "cognitive blockage" hint popups. Default FALSE per issue #66: the
+   * hardcoded heuristic misfires during normal reading/thinking, so the detection
+   * signal is exposed passively and popups are strictly opt-in.
+   */
+  readonly cognitiveHints?: boolean;
 }
 
 /**
@@ -1257,6 +1263,7 @@ export class Layer1RuntimeConnector {
   /** L0 deterministic local cognitive hint: cheap native glint, expires within one second. */
   private maybePaintCognitiveHint(): void {
     if (this.options.reflexInk === false) return;
+    if (this.options.cognitiveHints !== true) return;
     const now = Date.now();
     if (now < this.cognitiveHintUntilTs) {
       if (this.cognitiveHintRect && !this.cognitiveHintExpanded) {

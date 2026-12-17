@@ -763,6 +763,11 @@ mod platform {
             UIProperty::BoundingRectangle,
             UIProperty::IsEnabled,
             UIProperty::IsOffscreen,
+            // IsPassword must ride the same cross-process batch: without registration the
+            // cached getter silently degrades to a live property read or returns false,
+            // leaving the password-protection scrub effectively dead in the ROI main path
+            // (issue #65 P0).
+            UIProperty::IsPassword,
         ] {
             request
                 .add_property(property)

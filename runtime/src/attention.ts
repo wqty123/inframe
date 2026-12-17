@@ -222,7 +222,11 @@ export class AttentionEngine {
   constructor(options: AttentionEngineOptions = {}) {
     this.windowMs = options.windowMs ?? 30_000;
     this.eyeVoiceLeadMs = options.eyeVoiceLeadMs ?? 200;
-    this.minGazeConfidence = options.minGazeConfidence ?? 0.65;
+    // Unified confidence gating (issue #66 P0): the ExternalGazeStreamAdapter admits
+    // samples at >= 0.18 because real webcam gaze quality scores sit at 0.2-0.4 in
+    // ordinary lighting. The engine default must not contradict that upstream decision —
+    // silent downstream drops at 0.65 previously ate nearly every valid sample.
+    this.minGazeConfidence = options.minGazeConfidence ?? 0.15;
     this.signals = new RingBuffer<AttentionSignal>(options.maxBufferedSignals ?? 4096);
   }
 
@@ -314,7 +318,13 @@ export class AttentionEngine {
           activePointer.y >= cand.box.y &&
           activePointer.y <= cand.box.y + cand.box.height;
         const dist = Math.hypot(activePointer.x - cx, activePointer.y - cy);
-        score += inside ? 4.0 : -(dist * dist) / (2 * 60 * 60);
+        // Pointer evidence decays with stillness (issue #66 P0): a mouse parked inside a
+        // control must not permanently outrank an active, confident gaze elsewhere.
+        // Pointer signals only advance their timestamp on movement, so age measures
+        // stillness; after ~2-3s without moving, deliberate gaze wins.
+        const pointerAgeMs = this.lastPointer ? nowTs - this.lastPointer.ts : 10_000;
+        const stillnessDecay = Math.exp(-pointerAgeMs / 1_500);
+        score += inside ? 4.0 * stillnessDecay : -(dist * dist) / (2 * 60 * 60);
       }
       if (activeSelection) {
         hasEvidence = true;
@@ -330,7 +340,11 @@ export class AttentionEngine {
         hasEvidence = true;
         const dist = Math.hypot(activeGaze.x - cx, activeGaze.y - cy);
         const sigma = Math.max(15, activeGaze.sigmaPx);
-        score += activeGaze.confidence * (-(dist * dist) / (2 * sigma * sigma));
+        // Gaze-first comparable scale (issue #66 P0): gaze evidence is POSITIVE near the
+        // fixation point, not capped at zero. A confident on-target gaze (~4.5 * conf)
+        // beats a stale pointer once the mouse has been still for a couple of seconds,
+        // while a noisy far-off gaze still goes negative.
+        score += activeGaze.confidence * (4.5 - (dist * dist) / (2 * sigma * sigma));
       }
       if (hasEvidence && score > bestScore) {
         bestScore = score;
@@ -395,7 +409,7 @@ export class AttentionEngine {
     }
     const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze.dwellMs : 0;
     return {
-      detected: reversals >= 2 || dwellMs >= 800,
+      detected: reversals >= 3 || dwellMs >= 2_500,
       regressionSaccades: reversals,
       dwellMs,
     };
