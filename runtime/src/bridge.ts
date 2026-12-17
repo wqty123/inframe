@@ -32,6 +32,7 @@ import type {
   ReversibleAction,
   SceneCandidate,
   TimestampMs,
+  UiEvent,
   VoiceEvent,
   GazePronounBinding,
   SpeculativeLocalContext,
@@ -103,6 +104,8 @@ export class InframeRuntime {
   private readonly inputNacks: InputNackEvent[] = [];
   private readonly voiceEvents: VoiceEvent[] = [];
   private readonly voiceEventListeners = new Set<() => void>();
+  private readonly uiEvents: UiEvent[] = [];
+  private readonly uiEventListeners = new Set<() => void>();
   private sceneCandidates: readonly SceneCandidate[] = [];
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private speculativeContext: SpeculativeLocalContext | undefined;
@@ -405,6 +408,41 @@ export class InframeRuntime {
     return this.voiceEvents.reduce((latest, event) => Math.max(latest, event.emittedTsMs ?? event.endMs), 0);
   }
 
+  /** UI interaction events from interactive overlay content (quiz answers, chip expands,
+   * dismissals). The L1 WebView2 composition layer is the eventual producer; the contract
+   * lands first so agents can already long-poll the channel (issue #70). */
+  ingestUiEvents(events: readonly UiEvent[]): void {
+    this.uiEvents.push(...events);
+    if (this.uiEvents.length > 128) this.uiEvents.splice(0, this.uiEvents.length - 128);
+    if (events.length > 0) {
+      for (const listener of [...this.uiEventListeners]) listener();
+    }
+  }
+
+  latestUiEventStamp(): number {
+    return this.uiEvents.reduce((latest, event) => Math.max(latest, event.tsMs), 0);
+  }
+
+  waitForUiEvent(afterStamp: number, timeoutMs: number): Promise<boolean> {
+    if (this.latestUiEventStamp() > afterStamp) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.uiEventListeners.delete(listener);
+        resolve(value);
+      };
+      const listener = () => {
+        if (this.latestUiEventStamp() > afterStamp) finish(true);
+      };
+      this.uiEventListeners.add(listener);
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
+  }
+
   waitForVoiceEvent(afterStamp: number, timeoutMs: number): Promise<boolean> {
     if (this.latestVoiceEventStamp() > afterStamp) return Promise.resolve(true);
     return new Promise((resolve) => {
@@ -457,6 +495,7 @@ export class InframeRuntime {
       recentSignalsCount: this.attention.recentSignalsCount,
       inputNacks: since(this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000), (event) => event.tsMs),
       voiceEvents: since(voiceWindow, (event) => event.emittedTsMs ?? event.endMs),
+      uiEvents: since(this.uiEvents.filter((event) => nowTs - event.tsMs <= 30_000), (event) => event.tsMs),
       ...(since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1)
         ? { latestUtterance: since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1) }
         : {}),

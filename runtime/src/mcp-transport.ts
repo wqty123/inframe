@@ -134,6 +134,7 @@ const observeInputSchema = z.object({
   candidates: z.array(sceneCandidateSchema).max(512).optional(),
   includeRecentMs: z.number().positive().optional(),
   waitForVoiceMs: z.number().positive().max(30_000).optional(),
+  waitForUiEventMs: z.number().positive().max(30_000).optional(),
   sinceTs: z.number().nonnegative().optional(),
   includeOverlays: z.boolean().optional(),
   includeSpatialObjects: z.boolean().optional(),
@@ -184,6 +185,13 @@ const observeOutputSchema = z.object({
     endToEmitMs: z.number().optional(),
     vadEndToEmitMs: z.number().optional(),
   }).strict().optional(),
+  uiEvents: z.array(z.object({
+    cardId: z.string(),
+    action: z.enum(['quiz_submit', 'chip_expand', 'dismiss']),
+    selectedIds: z.array(z.string()).optional(),
+    latencyMs: z.number().optional(),
+    tsMs: z.number(),
+  }).strict()).optional(),
   spatialObjects: z.array(z.unknown()).optional(),
   visualSamples: z.array(z.unknown()).optional(),
   spatialWorkspaces: z.array(z.unknown()).optional(),
@@ -237,7 +245,25 @@ const paintSemanticsSchema = z.object({
   parameters: z.record(z.string(), z.union([z.number(), z.string(), z.boolean()])).optional(),
 }).strict();
 
-const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint']);
+const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint', 'diagram', 'quiz']);
+
+/** Rich streaming diagram payload (issue #70): vector formats render through the L1
+ * WebView2 composition layer — never rasterized OCR guesses. */
+const paintDiagramSchema = z.object({
+  format: z.enum(['svg', 'mermaid', 'katex', 'html_fragment']),
+  contentDelta: z.string().optional(),
+}).strict();
+
+/** Interactive quiz payload (issue #70): user answers flow back through uiEvents. */
+const paintQuizSchema = z.object({
+  question: z.string(),
+  options: z.array(z.object({
+    id: z.string().min(1),
+    label: z.string(),
+  }).strict()).min(2),
+  multiSelect: z.boolean().optional(),
+  instantFeedback: z.boolean().optional(),
+}).strict();
 
 const upsertPaintOpSchema = z.object({
   op: z.literal('upsert'),
@@ -252,6 +278,8 @@ const upsertPaintOpSchema = z.object({
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
   image: paintImageSourceSchema.optional(),
+  diagram: paintDiagramSchema.optional(),
+  quiz: paintQuizSchema.optional(),
   leaderTo: paintPointSchema.optional(),
 }).strict();
 
@@ -407,11 +435,16 @@ export function registerInframeMcpTools(
       // local long-poll. The native connector has already long-polled Layer 1; this wait
       // only bridges the final runtime→agent handoff without any cloud/API cost.
       const waitMs = args.waitForVoiceMs ?? 0;
+      const uiWaitMs = args.waitForUiEventMs ?? 0;
       const baseline = runtime.latestVoiceEventStamp();
+      const uiBaseline = runtime.latestUiEventStamp();
       if (waitMs > 0) {
         await runtime.waitForVoiceEvent(baseline, waitMs);
       }
-      const { waitForVoiceMs: _waitForVoiceMs, ...request } = args;
+      if (uiWaitMs > 0) {
+        await runtime.waitForUiEvent(uiBaseline, uiWaitMs);
+      }
+      const { waitForVoiceMs: _waitForVoiceMs, waitForUiEventMs: _waitForUiEventMs, ...request } = args;
       const result = runtime.observe(request);
       return jsonToolResult(result as unknown as Record<string, unknown>);
     },

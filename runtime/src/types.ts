@@ -103,6 +103,14 @@ export interface VisualSample {
   readonly marginWhitespaceRatio: number;
 }
 
+export interface UiEvent {
+  readonly cardId: string;
+  readonly action: 'quiz_submit' | 'chip_expand' | 'dismiss';
+  readonly selectedIds?: readonly string[];
+  readonly latencyMs?: number;
+  readonly tsMs: number;
+}
+
 export interface VoiceEvent {
   readonly text: string;
   readonly kind: 'deictic' | 'transcript' | string;
@@ -157,6 +165,7 @@ export interface ObserveResult {
   readonly recentSignalsCount: number;
   readonly inputNacks?: readonly InputNackEvent[];
   readonly voiceEvents?: readonly VoiceEvent[];
+  readonly uiEvents?: readonly UiEvent[];
   readonly latestUtterance?: VoiceEvent;
   readonly latencyTraces?: readonly import('./trace.js').LatencyTrace[];
   readonly spatialObjects?: readonly unknown[];
@@ -225,7 +234,7 @@ export interface SpatialPaintSemantics {
 
 interface PaintUpsertFields {
   readonly rect: Rect;
-  readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint';
+  readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz';
   readonly content: string;
   readonly zIndex?: number;
   readonly ttlMs?: number;
@@ -237,6 +246,18 @@ interface PaintUpsertFields {
   readonly image?: PaintImageSource;
   /** Optional thin line from the annotation surface to the referenced content. */
   readonly leaderTo?: PaintPoint;
+  /** Rich vector diagram payload for kind=diagram (issue #70). */
+  readonly diagram?: {
+    readonly format: 'svg' | 'mermaid' | 'katex' | 'html_fragment';
+    readonly contentDelta?: string;
+  };
+  /** Interactive quiz payload for kind=quiz; answers flow back through uiEvents. */
+  readonly quiz?: {
+    readonly question: string;
+    readonly options: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+    readonly multiSelect?: boolean;
+    readonly instantFeedback?: boolean;
+  };
 }
 
 export type PaintUpsertOp = {
