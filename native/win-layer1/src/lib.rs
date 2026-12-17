@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod overlay;
 #[cfg(windows)]
 pub mod overlay_d2d;
+pub mod overlay_dcomp;
 pub mod protocol;
 pub mod scroll;
 pub mod selection;

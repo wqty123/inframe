@@ -1,0 +1,361 @@
+//! DirectComposition + DXGI flip-model swapchain + Direct2D device-context pipeline
+//! (issue #67 P0-2 phase 2). Renders overlay patches GPU-side into a premultiplied
+//! alpha swapchain that the DWM composits directly — no 66MB CPU-side full-screen
+//! clear/copy, no UpdateLayeredWindow bitmap swap, VSync-aligned dirty-rect presents.
+
+#![cfg(windows)]
+
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateDeviceContext, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush,
+    D2D1_BITMAP_PROPERTIES1, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::core::PCWSTR;
+use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT_PARAMETERS,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+pub struct DcompPipeline {
+    device: IDCompositionDevice,
+    #[allow(dead_code)]
+    target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    swapchain: IDXGISwapChain1,
+    context: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    text_format: IDWriteTextFormat,
+    width: u32,
+    height: u32,
+    frame_bitmap: Option<ID2D1Bitmap1>,
+}
+
+impl DcompPipeline {
+    pub fn create(hwnd: HWND, width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        unsafe {
+            let mut d3d: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )
+            .ok()?;
+            let d3d = d3d?;
+            let dxgi_device: IDXGIDevice = d3d.cast().ok()?;
+            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device).ok()?;
+            let target = device.CreateTargetForHwnd(hwnd, true).ok()?;
+            let visual = device.CreateVisual().ok()?;
+
+            let adapter = dxgi_device.GetAdapter().ok()?;
+            let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let d3d_unknown: windows::core::IUnknown = d3d.cast().ok()?;
+            let swapchain = factory
+                .CreateSwapChainForComposition(&d3d_unknown, &desc, None)
+                .ok()?;
+            let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
+            visual.SetContent(&swapchain_unknown).ok()?;
+            target.SetRoot(&visual).ok()?;
+            device.Commit().ok()?;
+
+            // The device context binds directly to swapchain back buffers; D2D draws
+            // primitives antialiased on the GPU, presenting only what changed.
+            let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0).ok()?;
+            let surface: IDXGISurface = backbuffer.cast().ok()?;
+            let context = D2D1CreateDeviceContext(&surface, None).ok()?;
+            let brush = context
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
+                .ok()?;
+            let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let text_format = dwrite
+                .CreateTextFormat(
+                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0,
+                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
+                )
+                .ok()?;
+            let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            tracing::info!("DirectComposition/DXGI/Direct2D overlay pipeline initialized");
+
+            Some(Self {
+                device,
+                target,
+                visual,
+                swapchain,
+                context,
+                brush,
+                text_format,
+                width,
+                height,
+                frame_bitmap: None,
+            })
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Resize the swapchain after a display-geometry change. D2D targets are dropped
+    /// implicitly because a fresh bitmap is created per present.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        unsafe {
+            self.context.SetTarget(None);
+            self.context.Flush(None, None);
+            if self
+                .swapchain
+                .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0))
+                .is_err()
+            {
+                return false;
+            }
+            self.width = width;
+            self.height = height;
+            true
+        }
+    }
+
+    /// Begin a frame: bind the device context to the swapchain back buffer and clear
+    /// transparent. The caller then composites patches with the primitive methods and
+    /// finishes with `end_frame`. Split begin/end (instead of a closure) keeps borrows
+    /// simple: callers draw through `&self` primitives between the two `&mut` calls.
+    pub fn begin_frame(&mut self) -> bool {
+        unsafe {
+            let Ok(backbuffer) = self.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            let Ok(surface) = backbuffer.cast::<IDXGISurface>() else {
+                return false;
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
+                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bitmap: ID2D1Bitmap1 = match self
+                .context
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            {
+                Ok(bitmap) => bitmap,
+                Err(_) => return false,
+            };
+            self.context.SetTarget(&bitmap);
+            // Keep the bitmap alive across the whole frame: whether SetTarget holds its
+            // own reference is undocumented, and drawing after a dropped target is UB.
+            self.frame_bitmap = Some(bitmap);
+            self.context.BeginDraw();
+            self.context.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            true
+        }
+    }
+
+    /// End the frame and present with the given dirty rects
+    /// (empty slice = whole surface). Returns false on device loss.
+    pub fn end_frame(&mut self, dirty_rects: &[windows::Win32::Foundation::RECT]) -> bool {
+        unsafe {
+            if self.context.EndDraw(None, None).is_err() {
+                self.context.SetTarget(None);
+                self.frame_bitmap = None;
+                return false;
+            }
+            self.context.SetTarget(None);
+            self.frame_bitmap = None;
+            let params = DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: dirty_rects.len() as u32,
+                pDirtyRects: if dirty_rects.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    dirty_rects.as_ptr() as *mut _
+                },
+                pScrollRect: std::ptr::null_mut(),
+                pScrollOffset: std::ptr::null_mut(),
+            };
+            // sync interval 1: VSync-aligned composition (issue #67 frame pacing).
+            let hr = self
+                .swapchain
+                .Present1(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0), &params);
+            if hr.is_err() {
+                // Device loss or occlusion churn: caller falls back and retries next frame.
+                return false;
+            }
+            let _ = self.device.Commit();
+            true
+        }
+    }
+
+    fn set_brush(&self, rgb: [u8; 3], alpha: f32) {
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: rgb[0] as f32 / 255.0,
+                g: rgb[1] as f32 / 255.0,
+                b: rgb[2] as f32 / 255.0,
+                a: alpha.clamp(0.0, 1.0),
+            });
+        }
+    }
+
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32) {
+        self.set_brush(rgb, alpha);
+        unsafe {
+            let _ = self.context.DrawLine(
+                Vector2 { x: x0, y: y0 },
+                Vector2 { x: x1, y: y1 },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    pub fn frame(&self, rect: D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32) {
+        self.set_brush(rgb, alpha);
+        unsafe {
+            let _ = self.context.DrawRectangle(&rect, &self.brush, stroke, None);
+        }
+    }
+
+    pub fn rounded_fill(&self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
+        self.set_brush(rgb, alpha);
+        let rounded = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+        unsafe {
+            let _ = self.context.FillRoundedRectangle(&rounded, &self.brush);
+        }
+    }
+
+    pub fn text(&self, content: &str, rect: D2D_RECT_F, rgb: [u8; 3], alpha: f32) {
+        if content.is_empty() {
+            return;
+        }
+        self.set_brush(rgb, alpha);
+        let utf16 = wide(content);
+        unsafe {
+            let _ = self.context.DrawText(
+                &utf16[..utf16.len().saturating_sub(1)],
+                &self.text_format,
+                &rect,
+                &self.brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn image(&self, payload: &crate::protocol::ImagePayload, dest: D2D_RECT_F, opacity: f32) -> bool {
+        if payload.width == 0 || payload.height == 0 {
+            return false;
+        }
+        let expected = payload.width as usize * payload.height as usize * 4;
+        if payload.bgra.len() < expected {
+            return false;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let size = D2D_SIZE_U { width: payload.width, height: payload.height };
+            let bitmap = match self.context.CreateBitmap(
+                size,
+                Some(payload.bgra.as_ptr() as *const _),
+                payload.width * 4,
+                &props,
+            ) {
+                Ok(bitmap) => bitmap,
+                Err(_) => return false,
+            };
+            let _ = self.context.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                opacity.clamp(0.0, 1.0),
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            true
+        }
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: left as f32,
+        top: top as f32,
+        right: right as f32,
+        bottom: bottom as f32,
+    }
+}

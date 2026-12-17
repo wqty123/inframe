@@ -1050,10 +1050,99 @@ mod platform {
         }
     }
 
+    fn composite_patch_dcomp(
+        painter: &crate::overlay_dcomp::DcompPipeline,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        use crate::overlay_dcomp::rectf as rectf_pub;
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = rectf_pub(
+            patch_rect.x - origin_x,
+            patch_rect.y - origin_y,
+            patch_rect.x - origin_x + patch_rect.width,
+            patch_rect.y - origin_y + patch_rect.height,
+        );
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = (patch_rect.x + patch_rect.width / 2 - origin_x) as f32;
+                let start_y = (patch_rect.y + patch_rect.height / 2 - origin_y) as f32;
+                painter.line(start_x, start_y, (target_x - origin_x) as f32, (target_y - origin_y) as f32, accent, opacity, 1.0);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                painter.frame(rect, accent, opacity, 1.0);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8.0
+                    && rect.bottom - rect.top > 8.0
+                {
+                    let inner = rectf_pub(
+                        (rect.left + 3.0) as i32,
+                        (rect.top + 3.0) as i32,
+                        (rect.right - 3.0) as i32,
+                        (rect.bottom - 3.0) as i32,
+                    );
+                    painter.frame(inner, accent, opacity, 1.0);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                let mut drawn = false;
+                if let Some(payload) = &patch.image_pixels {
+                    drawn = painter.image(payload, rect, opacity);
+                }
+                if !drawn {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
+            }
+        }
+    }
+
+
     thread_local! {
         static D2D_PAINTER: std::cell::RefCell<Option<crate::overlay_d2d::D2dPainter>> =
             const { std::cell::RefCell::new(None) };
         static D2D_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DCOMP_PIPELINE: std::cell::RefCell<Option<crate::overlay_dcomp::DcompPipeline>> =
+            const { std::cell::RefCell::new(None) };
+        static DCOMP_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
+    /// UpdateLayeredWindow and DComp are mutually exclusive on one window (MSDN),
+    /// and the swapchain supplies per-pixel alpha without the layered style.
+    unsafe fn strip_layered_style(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & (WS_EX_LAYERED.0 as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        }
+    }
+
+    unsafe fn restore_layered_style(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & (WS_EX_LAYERED.0 as isize) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED.0 as isize));
+        }
     }
 
     /// present atomically. The compositor is pure software over the DIB memory, so
@@ -1083,6 +1172,69 @@ mod platform {
             if backbuffer.bits.is_null() {
                 return;
             }
+            // DirectComposition first (issue #67 P0-2 phase 2): GPU swapchain composited
+            // by the DWM directly — no CPU full-screen clear, no UpdateLayeredWindow copy,
+            // VSync-aligned dirty-rect presents. On any failure the pipeline drops back to
+            // the layered-window path below, restoring WS_EX_LAYERED so the fallback works.
+            let dcomp_ok = DCOMP_PIPELINE.with(|slot| {
+                let ready = DCOMP_INIT_ATTEMPTED.with(|attempted| {
+                    if attempted.get() {
+                        return slot.borrow().is_some();
+                    }
+                    attempted.set(true);
+                    let created = crate::overlay_dcomp::DcompPipeline::create(hwnd, width as u32, height as u32);
+                    *slot.borrow_mut() = created;
+                    slot.borrow().is_some()
+                });
+                if !ready {
+                    return false;
+                }
+                let mut borrow = slot.borrow_mut();
+                let Some(pipeline) = borrow.as_mut() else {
+                    return false;
+                };
+                if pipeline.width() != width as u32 || pipeline.height() != height as u32 {
+                    if !pipeline.resize(width as u32, height as u32) {
+                        drop(borrow);
+                        *slot.borrow_mut() = None;
+                        return false;
+                    }
+                }
+                let mut dirty: Vec<RECT> = Vec::new();
+                for patch in patches.iter() {
+                    let bounds = leader_aware_patch_bounds(patch);
+                    if bounds.width <= 0 || bounds.height <= 0 {
+                        continue;
+                    }
+                    dirty.push(RECT {
+                        left: bounds.x - origin_x,
+                        top: bounds.y - origin_y,
+                        right: bounds.x - origin_x + bounds.width,
+                        bottom: bounds.y - origin_y + bounds.height,
+                    });
+                }
+                let presented = if pipeline.begin_frame() {
+                    for patch in patches.iter() {
+                        composite_patch_dcomp(pipeline, patch, origin_x, origin_y);
+                    }
+                    pipeline.end_frame(&dirty)
+                } else {
+                    false
+                };
+                if presented {
+                    strip_layered_style(hwnd);
+                    true
+                } else {
+                    drop(borrow);
+                    *slot.borrow_mut() = None;
+                    false
+                }
+            });
+            if dcomp_ok {
+                return;
+            }
+            restore_layered_style(hwnd);
+
             // Hardware path first (issue #67 P0-2): Direct2D draws every primitive
             // antialiased into the same premultiplied DIB. The painter is confined to
             // the overlay thread and lazily created once; device loss or init failure
