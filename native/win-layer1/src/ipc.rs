@@ -689,12 +689,25 @@ mod platform {
             if *shutdown_rx.borrow() {
                 return Ok(());
             }
-            let server = ServerOptions::new()
-                .create(crate::protocol::PIPE_NAME)
-                .map_err(|err| format!("named pipe creation failed: {err}"))?;
+            // Transient pipe creation/connect failures must never kill the listener:
+            // a daemon whose pipe vanishes while the process stays alive is the worst
+            // possible failure mode (observed on real hardware — process "Responding"
+            // yet clients get ERROR_FILE_NOT_FOUND).
+            let server = match ServerOptions::new().create(crate::protocol::PIPE_NAME) {
+                Ok(server) => server,
+                Err(err) => {
+                    tracing::warn!(error = %err, "named pipe creation failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
             tokio::select! {
                 connected = server.connect() => {
-                    connected.map_err(|err| format!("named pipe connect failed: {err}"))?;
+                    if let Err(err) = connected {
+                        tracing::warn!(error = %err, "named pipe connect failed; recreating");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
                     let daemon = daemon.clone();
                     let shutdown_tx = shutdown_tx.clone();
                     tokio::spawn(async move {
