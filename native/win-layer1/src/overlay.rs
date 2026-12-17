@@ -901,7 +901,14 @@ mod platform {
         };
         let style = patch.style;
         let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
-        let background = style.and_then(|st| st.background_rgb).unwrap_or(fallback);
+        // Cards default to a dark translucent surface: painting the accent color as the
+        // background floods the screen with saturated opaque rectangles that violate the
+        // background-integration requirement. The accent is for edges/highlights.
+        let background_fallback = match patch.kind {
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => [22, 26, 34],
+            _ => fallback,
+        };
+        let background = style.and_then(|st| st.background_rgb).unwrap_or(background_fallback);
         let text = style.and_then(|st| st.text_rgb).unwrap_or([255, 255, 255]);
         (accent, background, text)
     }
@@ -1400,6 +1407,28 @@ mod platform {
     /// present atomically. The compositor is pure software over the DIB memory, so
     /// per-pixel alpha is exact and black text/portal pixels render normally.
     fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
+        // Refresh interactive quiz hit regions before any render-path divergence —
+        // the LL mouse hook hit-tests against this snapshot regardless of whether
+        // the DComp or the layered path ends up compositing the frame.
+        #[cfg(windows)]
+        {
+            let quiz_patches: Vec<(String, crate::protocol::Rect, Vec<(String, usize)>, bool)> = patches
+                .iter()
+                .filter(|p| p.kind == OverlayPatchKind::Quiz)
+                .filter_map(|p| {
+                    let quiz = p.quiz.as_ref()?;
+                    let rect = resolved_patch_rect(p);
+                    Some((
+                        p.id.clone(),
+                        rect,
+                        quiz.options.iter().enumerate().map(|(i, o)| (o.id.clone(), i)).collect(),
+                        quiz.multi_select.unwrap_or(false),
+                    ))
+                })
+                .collect();
+            sync_quiz_regions(&quiz_patches);
+        }
+
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, UpdateLayeredWindow, ULW_ALPHA,
@@ -1423,27 +1452,6 @@ mod platform {
             };
             if backbuffer.bits.is_null() {
                 return;
-            }
-            // Refresh interactive quiz hit regions from the patches about to be
-            // composited (screen-space, pre-origin). The LL mouse hook hit-tests
-            // against this snapshot — layout math is shared with the renderer.
-            #[cfg(windows)]
-            {
-                let quiz_patches: Vec<(String, crate::protocol::Rect, Vec<(String, usize)>, bool)> = patches
-                    .iter()
-                    .filter(|p| p.kind == OverlayPatchKind::Quiz)
-                    .filter_map(|p| {
-                        let quiz = p.quiz.as_ref()?;
-                        let rect = resolved_patch_rect(p);
-                        Some((
-                            p.id.clone(),
-                            rect,
-                            quiz.options.iter().enumerate().map(|(i, o)| (o.id.clone(), i)).collect(),
-                            quiz.multi_select.unwrap_or(false),
-                        ))
-                    })
-                    .collect();
-                sync_quiz_regions(&quiz_patches);
             }
             // DirectComposition first (issue #67 P0-2 phase 2): GPU swapchain composited
             // by the DWM directly — no CPU full-screen clear, no UpdateLayeredWindow copy,

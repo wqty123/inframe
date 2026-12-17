@@ -359,6 +359,17 @@ impl Layer1Daemon {
                     ),
                 }
             }
+            #[cfg(debug_assertions)]
+            "layer1.debugClick" => {
+                // Validation-only escape hatch: the LL hook deliberately ignores injected
+                // input, so automated harnesses cannot exercise quiz hit-testing through
+                // synthetic clicks. This debug-build-only RPC drives the same hit-test
+                // entry point the hook uses. Release builds do not expose it.
+                let x = request.params.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let y = request.params.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                crate::overlay::quiz_handle_click(x, y);
+                RpcResponse::ok(id, serde_json::json!({"ok": true}))
+            }
             METHOD_PAINT => {
                 match serde_json::from_value::<PaintOperation>(request.params.clone()) {
                     Ok(op) => {
