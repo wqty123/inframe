@@ -1379,7 +1379,11 @@ struct SysVadModelConfig {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct SysSpeechSegment {
-    start: i64,
+    // sherpa-onnx c-api declares `int32_t start`: the trailing 4 bytes before the
+    // 8-byte-aligned samples pointer are uninitialized padding. Declaring this field i64
+    // swallowed that padding into the value's high bits, producing garbage-large segment
+    // starts and the observed multiply-overflow panic in drain_segments.
+    start: c_int,
     samples: *mut f32,
     n: c_int,
 }
@@ -2079,7 +2083,7 @@ impl SherpaSileroVad {
                     std::slice::from_raw_parts(sys.samples, sys.n as usize).to_vec()
                 };
                 VadSpeechSegment {
-                    start_sample: sys.start,
+                    start_sample: i64::from(sys.start),
                     start_ms: ((sys.start.max(0) as u64) * 1000) / self.sample_rate.max(1) as u64,
                     samples,
                 }
