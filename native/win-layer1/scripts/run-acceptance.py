@@ -63,6 +63,7 @@ def release_suite_lock() -> None:
         pass
 
 PY_SCRIPTS = [
+    'validate-eyetrax-quality-gate.py',   # #65 calibration quality gate fail-closed invariant
     'validate-anchor-region.py',          # #35 anchor follow/occlusion/minimize/restore
     'validate-foreground-switch.py',      # #35 Alt+Tab hide/restore within one frame
     'validate-adaptive-paint-mcp.py',     # #35 paper-adaptive style white/dark/sepia
@@ -81,7 +82,7 @@ JS_SCRIPTS = [
     'bench-ipc.mjs',                      # IPC/UIA/streaming paint latency bench
 ]
 INTERACTIVE = [
-    'guided-gaze-calibration.py  (needs a human looking at 5 calibration points)',
+    'eyetrax_calibrate.py --points 9  (single final human pass after all automated gates pass)',
     'physical mouse-move/Esc preemption -> input.nack positive path',
     'microphone deictic: say "这里没看懂" while gazing at a paragraph/formula',
 ]

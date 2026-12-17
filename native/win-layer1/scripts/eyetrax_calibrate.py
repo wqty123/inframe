@@ -12,6 +12,7 @@ Requires: daemon running, user looking at the pulsing glints as they appear.
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -150,6 +151,91 @@ def collect_samples(estimator, cap, duration_s: float):
     return samples
 
 
+def evaluate_calibration_quality(probe_factory, X, y, screen_width: float, screen_height: float,
+                                 interior_threshold_px: float = 120.0,
+                                 edge_threshold_px: float = 220.0):
+    """Per-point leave-one-out cross-validation for the gaze regression closure.
+
+    Holding out every sample of one target point tests actual spatial generalisation:
+    a model that merely memorises interpolated camera features, or one fed corrupted
+    point correspondences, must fail before it is persisted. ``probe_factory`` is
+    injectable so the gate is covered by deterministic non-interactive validation.
+    Corner/edge folds are convex-hull extrapolation by construction, so they use the
+    wider issue #69 tolerance while interior points keep the stricter 120px gate.
+    """
+    fold_errors = []
+    point_labels = [tuple(v) for v in y]
+    unique_points = sorted(set(point_labels))
+    sw_half, sh_half = screen_width / 2.0, screen_height / 2.0
+    for held in unique_points:
+        train_idx = [i for i, lab in enumerate(point_labels) if lab != held]
+        test_idx = [i for i, lab in enumerate(point_labels) if lab == held]
+        if len(train_idx) < 6 or not test_idx:
+            continue
+        probe = probe_factory()
+        probe.train(X[train_idx], y[train_idx])
+        preds = np.array([probe.predict(np.array([X[i]]))[0] for i in test_idx])
+        truth = y[test_idx].astype(float)
+        errs = np.linalg.norm(preds - truth, axis=1)
+        is_edge = abs(held[0] - sw_half) > sw_half * 0.5 or abs(held[1] - sh_half) > sh_half * 0.5
+        fold_errors.append({
+            'point': [int(held[0]), int(held[1])],
+            'edge': bool(is_edge),
+            'meanErrorPx': round(float(np.mean(errs)), 1),
+            'maxErrorPx': round(float(np.max(errs)), 1),
+            'samples': len(test_idx),
+        })
+    interior = [f['meanErrorPx'] for f in fold_errors if not f.get('edge')]
+    edge = [f['meanErrorPx'] for f in fold_errors if f.get('edge')]
+    mean_cv_error = float(np.mean([f['meanErrorPx'] for f in fold_errors])) if fold_errors else float('inf')
+    interior_mean = float(np.mean(interior)) if interior else mean_cv_error
+    edge_mean = float(np.mean(edge)) if edge else 0.0
+    poor_interior = interior_mean > interior_threshold_px
+    poor_edge = edge_mean > edge_threshold_px
+    return {
+        'meanErrorPx': round(mean_cv_error, 1),
+        'interiorMeanErrorPx': round(interior_mean, 1),
+        'edgeMeanErrorPx': round(edge_mean, 1),
+        'folds': fold_errors,
+        'interiorThresholdPx': float(interior_threshold_px),
+        'edgeThresholdPx': float(edge_threshold_px),
+        'rejected': bool(poor_interior or poor_edge),
+    }
+
+
+def train_and_save_if_quality_passes(estimator, probe_factory, X, y, model_path: Path,
+                                     screen_width: float, screen_height: float,
+                                     interior_threshold_px: float = 120.0,
+                                     edge_threshold_px: float = 220.0):
+    """Train and persist only when the quality gate passes.
+
+    Returns ``(saved, evaluation)``. On rejection no model write is attempted at all,
+    which is the fail-closed invariant validated by validate-eyetrax-quality-gate.py.
+    """
+    evaluation = evaluate_calibration_quality(
+        probe_factory,
+        X,
+        y,
+        screen_width,
+        screen_height,
+        interior_threshold_px,
+        edge_threshold_px,
+    )
+    if evaluation['rejected']:
+        return False, evaluation
+    estimator.train(X, y)
+    tmp_path = model_path.with_name(model_path.name + '.tmp')
+    try:
+        estimator.save_model(str(tmp_path))
+        os.replace(tmp_path, model_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True, evaluation
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', default=str(Path.home() / '.inframe' / 'eyetrax-model.pkl'))
@@ -212,76 +298,47 @@ def main() -> int:
 
     # Instrumented quality gate (issue #65: one calibration round must either verifiably
     # succeed or fail loudly with diagnostics — never silently persist a garbage model).
-    # Per-point leave-one-out cross-validation: hold out every sample of one target point,
-    # retrain the upstream closure on the rest, and measure the prediction error in pixels
-    # for the held-out point. Ridge regression on a few dozen samples trains in ms, so 9
-    # folds cost nothing. A point whose error exceeds ~120px means the user was not looking
-    # at it (or blinked/turned); a large mean error means the features do not track gaze.
+    # The implementation is shared with validate-eyetrax-quality-gate.py so the rejection
+    # invariant is continuously tested without requiring a human calibration pass.
+    # Deepcopy only the lightweight regression model, never the MediaPipe face
+    # landmarker object graph (which wraps native runtime objects). Cross-validation
+    # trains/predicts screen coordinates only, so feature extraction is not needed.
     import copy
-    fold_errors = []
-    point_labels = [tuple(v) for v in all_y]
-    unique_points = sorted(set(point_labels))
-    sw_half, sh_half = sw / 2.0, sh / 2.0
-    for held in unique_points:
-        train_idx = [i for i, lab in enumerate(point_labels) if lab != held]
-        test_idx = [i for i, lab in enumerate(point_labels) if lab == held]
-        if len(train_idx) < 6 or not test_idx:
-            continue
-        # Deepcopy shares the already-initialized feature pipeline object graph instead of
-        # re-instantiating MediaPipe nine times (issue #69); only the regression weights
-        # get retrained, which is what cross-validation needs.
-        probe = copy.deepcopy(estimator)
-        probe.train(X[train_idx], y[train_idx])
-        preds = np.array([probe.predict(np.array([X[i]]))[0] for i in test_idx])
-        truth = y[test_idx].astype(float)
-        errs = np.linalg.norm(preds - truth, axis=1)
-        # Corner/edge points are convex-hull extrapolation when held out — ridge regression
-        # extrapolates poorly there by construction. Judge edge folds with a wider tolerance
-        # so honest human calibrations are not rejected (issue #69).
-        is_edge = abs(held[0] - sw_half) > sw_half * 0.5 or abs(held[1] - sh_half) > sh_half * 0.5
-        fold_errors.append({
-            'point': [int(held[0]), int(held[1])],
-            'edge': bool(is_edge),
-            'meanErrorPx': round(float(np.mean(errs)), 1),
-            'maxErrorPx': round(float(np.max(errs)), 1),
-            'samples': len(test_idx),
-        })
-    interior = [f['meanErrorPx'] for f in fold_errors if not f.get('edge')]
-    edge = [f['meanErrorPx'] for f in fold_errors if f.get('edge')]
-    mean_cv_error = float(np.mean([f['meanErrorPx'] for f in fold_errors])) if fold_errors else float('inf')
-    interior_mean = float(np.mean(interior)) if interior else mean_cv_error
-    edge_mean = float(np.mean(edge)) if edge else 0.0
+    model_path = Path(args.model)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        saved, evaluation = train_and_save_if_quality_passes(
+            estimator,
+            lambda: copy.deepcopy(estimator.model),
+            X,
+            y,
+            model_path,
+            sw,
+            sh,
+        )
+    except Exception as exc:
+        print(f'train/save failed: {exc}', file=sys.stderr)
+        return 2
+
     print(json.dumps({
         'type': 'status', 'state': 'cv-report',
-        'meanErrorPx': round(mean_cv_error, 1),
-        'interiorMeanErrorPx': round(interior_mean, 1),
-        'edgeMeanErrorPx': round(edge_mean, 1),
-        'folds': fold_errors,
+        'meanErrorPx': evaluation['meanErrorPx'],
+        'interiorMeanErrorPx': evaluation['interiorMeanErrorPx'],
+        'edgeMeanErrorPx': evaluation['edgeMeanErrorPx'],
+        'folds': evaluation['folds'],
     }), flush=True)
-    poor_interior = interior_mean > 120.0
-    poor_edge = edge_mean > 220.0
-    if poor_interior or poor_edge:
+    if not saved:
         # Persisting a model this bad guarantees a broken gaze session and a confusing
         # user experience; refuse loudly instead. The user can simply re-run calibration.
         print(json.dumps({
             'type': 'status', 'state': 'rejected-poor-model',
-            'meanErrorPx': round(mean_cv_error, 1),
-            'interiorMeanErrorPx': round(interior_mean, 1),
-            'edgeMeanErrorPx': round(edge_mean, 1),
+            'meanErrorPx': evaluation['meanErrorPx'],
+            'interiorMeanErrorPx': evaluation['interiorMeanErrorPx'],
+            'edgeMeanErrorPx': evaluation['edgeMeanErrorPx'],
             'hint': 'cross-validation error too high (interior >120px or edge >220px); model NOT saved — please re-run calibration looking straight at each target',
         }), flush=True)
         return 4
 
-    # Upstream training closure: ridge regression with per-feature scaling, unchanged.
-    estimator.train(X, y)
-
-    model_path = Path(args.model)
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        estimator.save_model(str(model_path))
-    except Exception as exc:
-        print(f'save failed: {exc}', file=sys.stderr)
-        return 2
     print(json.dumps({'type': 'status', 'state': 'saved', 'model': str(model_path), 'samples': len(all_X)}), flush=True)
     return 0
 
