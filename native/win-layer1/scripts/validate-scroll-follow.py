@@ -77,7 +77,28 @@ $best.SetScrollPercent(-1,%s)
 pipe = Pipe()
 result = None
 initial_ratio = None
+
+def foreground(hwnd):
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+    current = kernel32.GetCurrentThreadId()
+    fg = user32.GetForegroundWindow()
+    fg_thread = user32.GetWindowThreadProcessId(fg, None)
+    attached = False
+    if fg_thread and fg_thread != current:
+        attached = bool(user32.AttachThreadInput(current, fg_thread, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(current, fg_thread, False)
+
 try:
+    # Anchored ink intentionally hides while the host is not the foreground window (issue
+    # #35 focus-tracking behavior), so the fixture must own foreground before pixel asserts.
+    foreground(hwnd)
+    time.sleep(0.3)
     # First windowInfo intentionally starts the asynchronous cross-process UIA probe. The
     # probe scans the full UIA subtree and can take several seconds on dense trees (the
     # fixture hosts 400 text blocks), so poll the cache instead of assuming a fixed delay.
