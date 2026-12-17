@@ -233,6 +233,13 @@ impl DcompPipeline {
             self.height = height;
             self.needs_full_present = true;
             self.prev_dirty.clear();
+            // Sized-device resources: scratch bitmaps are resolution-independent content
+            // but their effect inputs hold COM references across frames — drop both so a
+            // resized pipeline never draws stale-sized glow or keeps dead surfaces alive.
+            if let Some(effect) = &self.blur_effect {
+                effect.SetInput(0, None, true);
+            }
+            self.glow_scratch.clear();
             true
         }
     }
@@ -458,10 +465,11 @@ impl DcompPipeline {
     /// native Direct2D Gaussian blur effect — not stacked translucent rectangles. The shape
     /// is drawn into a small offscreen bitmap, blurred GPU-side with a real Gaussian kernel,
     /// then composited into the frame. Cached scratch bitmaps avoid per-frame allocation.
-    pub fn glow(&mut self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
-        if self.frame_bitmap.is_none() {
-            return false;
-        }
+    /// Prepare the glow's blurred scratch OUTSIDE any frame batch. D2D forbids retargeting
+    /// a device context inside BeginDraw/EndDraw (issue #71): the scratch fill happens in
+    /// its own draw batch here, so the frame batch only ever draws the finished blur image.
+    /// Returns true when the scratch for (w,h) is ready for `draw_glow`.
+    pub fn prepare_glow(&mut self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
         let spread = (deviation * 3.0).ceil() as i32;
         let w = ((rect.right - rect.left).ceil() as i32 + spread * 2).max(1) as u32;
         let h = ((rect.bottom - rect.top).ceil() as i32 + spread * 2).max(1) as u32;
@@ -469,7 +477,6 @@ impl DcompPipeline {
             return false;
         }
         unsafe {
-            // Scratch bitmap keyed by size; TARGET so it can be drawn into.
             if !self.glow_scratch.contains_key(&(w, h)) {
                 if self.glow_scratch.len() > 24 {
                     self.glow_scratch.clear();
@@ -495,12 +502,10 @@ impl DcompPipeline {
                 Some(bmp) => bmp.clone(),
                 None => return false,
             };
-            let frame = match &self.frame_bitmap {
-                Some(bmp) => bmp.clone(),
-                None => return false,
-            };
-            // Draw the shape into scratch.
+            // Standalone batch: target the scratch, fill the shape, end the batch and
+            // detach. None of this overlaps the frame's BeginDraw/EndDraw pair.
             self.context.SetTarget(&scratch);
+            self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             self.set_brush(rgb, alpha.clamp(0.0, 1.0));
             self.context.FillRoundedRectangle(
@@ -516,6 +521,29 @@ impl DcompPipeline {
                 },
                 &self.brush,
             );
+            if self.context.EndDraw(None, None).is_err() {
+                self.context.SetTarget(None);
+                return false;
+            }
+            self.context.SetTarget(None);
+            true
+        }
+    }
+
+    /// Frame-batch-safe glow compositing: wires the prepared scratch into the blur effect
+    /// and draws the effect output — no SetTarget anywhere inside the frame batch.
+    pub fn glow(&mut self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
+        let spread = (deviation * 3.0).ceil() as i32;
+        let w = ((rect.right - rect.left).ceil() as i32 + spread * 2).max(1) as u32;
+        let h = ((rect.bottom - rect.top).ceil() as i32 + spread * 2).max(1) as u32;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return false;
+        }
+        unsafe {
+            let scratch = match self.glow_scratch.get(&(w, h)) {
+                Some(bmp) => bmp.clone(),
+                None => return false,
+            };
             // Lazy-create the native Gaussian blur effect once.
             if self.blur_effect.is_none() {
                 match self.context.CreateEffect(&CLSID_D2D1GaussianBlur) {
@@ -528,18 +556,12 @@ impl DcompPipeline {
                         );
                         self.blur_effect = Some(effect);
                     }
-                    Err(_) => {
-                        self.context.SetTarget(&frame);
-                        return false;
-                    }
+                    Err(_) => return false,
                 }
             }
             let effect = match &self.blur_effect {
                 Some(e) => e.clone(),
-                None => {
-                    self.context.SetTarget(&frame);
-                    return false;
-                }
+                None => return false,
             };
             if effect
                 .SetValue(
@@ -549,20 +571,13 @@ impl DcompPipeline {
                 )
                 .is_err()
             {
-                self.context.SetTarget(&frame);
                 return false;
             }
             effect.SetInput(0, &scratch, true);
             let output = match effect.GetOutput() {
                 Ok(img) => img,
-                Err(_) => {
-                    self.context.SetTarget(&frame);
-                    return false;
-                }
+                Err(_) => return false,
             };
-            // Composite the blurred output back into the frame, shifted so the glow
-            // halo extends `spread` pixels beyond the shape on every side.
-            self.context.SetTarget(&frame);
             let offset = Vector2 {
                 x: rect.left - spread as f32,
                 y: rect.top - spread as f32,
@@ -574,6 +589,9 @@ impl DcompPipeline {
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
+            // Release the effect's COM grip on the scratch bitmap (issue #71): without
+            // this the input stays referenced across frames and resize/drop order matters.
+            effect.SetInput(0, None, true);
             true
         }
     }

@@ -186,6 +186,10 @@ pub enum PaintOperation {
         style: Option<OverlayStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leader_to: Option<LeaderPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz: Option<QuizPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram: Option<DiagramPayload>,
     },
     Delta {
         stream_id: String,
@@ -205,6 +209,10 @@ pub enum PaintOperation {
         style: Option<OverlayStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leader_to: Option<LeaderPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz: Option<QuizPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram: Option<DiagramPayload>,
     },
     Ready {
         stream_id: String,
@@ -226,6 +234,10 @@ pub enum PaintOperation {
         style: Option<OverlayStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leader_to: Option<LeaderPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz: Option<QuizPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram: Option<DiagramPayload>,
     },
     Cancelled {
         stream_id: String,

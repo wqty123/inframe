@@ -25,6 +25,8 @@ static HOOK_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 #[cfg(windows)]
 static MOUSE_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
+static QUIZ_CLICK_SWALLOWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
 static KEYBOARD_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
@@ -56,12 +58,17 @@ fn note_physical_input(kind: &str, reason: &str) {
     // Low-level hook callbacks must never block on a contended mutex: a stalled hook
     // freezes input system-wide. try_lock keeps the hook path non-blocking; in the
     // (extremely rare) contended case the callback fires on the next event instead.
-    let callback = PHYSICAL_INPUT_CANCEL_CALLBACK
-        .try_lock()
-        .ok()
-        .and_then(|slot| slot.clone());
-    if let Some(callback) = callback {
-        callback();
+    // Visual-stream cancellation is Esc-only (issue #70): mouse motion/wheel/buttons still
+    // advance the act-preemption sequence above, but invoking the ephemeral-ink cancel
+    // callback on mere cursor movement kills passive streaming diagrams mid-draw.
+    if kind == "esc" {
+        let callback = PHYSICAL_INPUT_CANCEL_CALLBACK
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(callback) = callback {
+            callback();
+        }
     }
 
     let throttle_ms = if kind == "mouse" { 250 } else { 100 };
@@ -196,7 +203,7 @@ unsafe fn hook_thread_main() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
         KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
-        WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
@@ -209,13 +216,30 @@ unsafe fn hook_thread_main() {
             if !is_self_injected && hook.flags & LLMHF_INJECTED == 0 {
                 match wparam.0 as u32 {
                     WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
                         note_physical_input("mouse", "physical_mouse_button_or_wheel");
                         // Zero-focus-loss quiz routing (issue #70): left clicks are
                         // passively hit-tested against interactive overlay cards. The
                         // click itself is never consumed — it lands on the app beneath.
                         if wparam.0 as u32 == WM_LBUTTONDOWN {
-                            crate::overlay::quiz_handle_click(hook.pt.x, hook.pt.y);
+                            // Interactive-card routing (issue #72): when a click lands on a
+                            // quiz option the overlay consumes the down/up pair — otherwise
+                            // the same click would punch through to the PDF/browser beneath
+                            // and trigger link jumps or text-selection damage. Focus is still
+                            // never stolen: the window is WS_EX_NOACTIVATE, so swallowing the
+                            // input cannot activate anything. Non-blocking hit-test only —
+                            // a contended registry must never stall the global hook.
+                            if crate::overlay::quiz_hit_test_nonblocking(hook.pt.x, hook.pt.y) {
+                                crate::overlay::quiz_handle_click(hook.pt.x, hook.pt.y);
+                                crate::overlay::request_repaint();
+                                QUIZ_CLICK_SWALLOWED.store(1, Ordering::SeqCst);
+                                return LRESULT(1);
+                            }
+                        }
+                        if wparam.0 as u32 == WM_LBUTTONUP {
+                            if QUIZ_CLICK_SWALLOWED.swap(0, Ordering::SeqCst) != 0 {
+                                return LRESULT(1);
+                            }
                         }
                     }
                     _ => {}

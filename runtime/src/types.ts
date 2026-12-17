@@ -294,6 +294,8 @@ export type PaintOp =
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
       readonly leaderTo?: PaintPoint;
+      readonly diagram?: PaintUpsertFields['diagram'];
+      readonly quiz?: PaintUpsertFields['quiz'];
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -310,6 +312,8 @@ export type PaintOp =
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
       readonly leaderTo?: PaintPoint;
+      readonly diagram?: PaintUpsertFields['diagram'];
+      readonly quiz?: PaintUpsertFields['quiz'];
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {

@@ -295,6 +295,8 @@ const streamPaintMutationShape = {
   semantics: paintSemanticsSchema.optional(),
   image: paintImageSourceSchema.optional(),
   leaderTo: paintPointSchema.optional(),
+  diagram: paintDiagramSchema.optional(),
+  quiz: paintQuizSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -312,6 +314,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     semantics: paintSemanticsSchema.optional(),
     image: paintImageSourceSchema.optional(),
     leaderTo: paintPointSchema.optional(),
+    diagram: paintDiagramSchema.optional(),
+    quiz: paintQuizSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),

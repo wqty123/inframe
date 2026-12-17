@@ -6,6 +6,26 @@
 use crate::protocol::ImagePayload;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+
+/// The system font database is scanned once on a background thread — never on the render
+/// thread. Scanning `C:\Windows\Fonts` inline costs 250-800ms per SVG cache miss
+/// (issue #72): streaming diagram deltas would freeze the whole overlay every frame.
+static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+
+fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    if let Some(db) = FONTDB.get() {
+        return Arc::clone(db);
+    }
+    // Race the install on a worker: the first caller renders fontless rather than
+    // blocking the frame; by the second SVG the database is warm.
+    std::thread::spawn(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        let _ = FONTDB.set(Arc::new(db));
+    });
+    Arc::new(resvg::usvg::fontdb::Database::new())
+}
 
 /// Rasterize an SVG document into premultiplied BGRA pixels scaled to fit (w, h).
 /// Returns None when the document fails to parse or the target size is degenerate.
@@ -26,7 +46,8 @@ fn rasterize_svg_impl(svg: &str, width: u32, height: u32) -> Option<ImagePayload
     let mut opt = resvg::usvg::Options::default();
     // System fonts are required for any SVG containing text: agents emit labels inside
     // nodes, and without the host font database they silently drop out of the render.
-    opt.fontdb_mut().load_system_fonts();
+    // The database is shared process-wide (Arc clone ~free); see FONTDB above.
+    opt.fontdb = shared_fontdb();
     let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {

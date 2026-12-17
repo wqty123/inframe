@@ -128,8 +128,30 @@ pub fn sync_quiz_regions(quiz_patches: &[(String, crate::protocol::Rect, Vec<(St
     }
 }
 
-/// Physical click hit-test from the LL mouse hook. Toggles the selection, emits a
-/// UiEvent, and never consumes the click — the app beneath receives it as usual.
+/// Non-blocking hit-test for the LL hook path: a contended registry must never stall the
+/// global hook (Windows silently unloads hooks that exceed LowLevelHooksTimeout).
+#[cfg(windows)]
+pub fn quiz_hit_test_nonblocking(x: i32, y: i32) -> bool {
+    let Some(reg) = quiz_registry().try_lock().ok() else {
+        return false;
+    };
+    reg.regions.iter().any(|region| {
+        x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom
+    })
+}
+
+/// Wake the overlay thread so a fresh click selection paints within a frame or two
+/// instead of waiting for the next external geometry event.
+#[cfg(windows)]
+pub fn request_repaint() {
+    platform_request_repaint();
+}
+
+#[cfg(not(windows))]
+pub fn request_repaint() {}
+
+/// Physical click hit-test from the LL mouse hook. Toggles the selection and emits a
+/// UiEvent. Pair-consumption of the click itself happens in the hook (issue #72).
 #[cfg(windows)]
 pub fn quiz_handle_click(x: i32, y: i32) {
     let mut hit: Option<(String, String)> = None;
@@ -240,10 +262,12 @@ pub fn apply_patch_operation_with_image(
             anchor,
             style,
             leader_to,
+            quiz,
+            diagram,
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
-                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, None, None,
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, quiz, diagram,
             );
             patch.image_pixels = image_payload;
             patch.ephemeral = true;
@@ -260,6 +284,8 @@ pub fn apply_patch_operation_with_image(
             anchor,
             style,
             leader_to,
+            quiz,
+            diagram,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -286,6 +312,27 @@ pub fn apply_patch_operation_with_image(
                 if leader_to.is_some() {
                     patch.leader_to = leader_to;
                 }
+                if let Some(q) = quiz {
+                    patch.quiz = Some(q);
+                }
+                if let Some(d) = diagram {
+                    // Streaming vector content: contentDelta appends onto the accumulated
+                    // diagram document (mermaid/SVG arrive incrementally), a full content
+                    // field replaces it.
+                    let existing = patch.diagram.get_or_insert(crate::protocol::DiagramPayload {
+                        format: d.format.clone(),
+                        content: None,
+                        content_delta: None,
+                    });
+                    if let Some(full) = d.content {
+                        existing.content = Some(full);
+                    }
+                    if let Some(delta) = d.content_delta {
+                        let mut buf = existing.content.take().unwrap_or_default();
+                        buf.push_str(&delta);
+                        existing.content = Some(buf);
+                    }
+                }
                 if image_payload.is_some() {
                     patch.image_pixels = image_payload;
                 }
@@ -303,6 +350,8 @@ pub fn apply_patch_operation_with_image(
             anchor,
             style,
             leader_to,
+            quiz,
+            diagram,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -332,6 +381,24 @@ pub fn apply_patch_operation_with_image(
                 }
                 if leader_to.is_some() {
                     patch.leader_to = leader_to;
+                }
+                if let Some(q) = quiz {
+                    patch.quiz = Some(q);
+                }
+                if let Some(d) = diagram {
+                    let existing = patch.diagram.get_or_insert(crate::protocol::DiagramPayload {
+                        format: d.format.clone(),
+                        content: None,
+                        content_delta: None,
+                    });
+                    if let Some(full) = d.content {
+                        existing.content = Some(full);
+                    }
+                    if let Some(delta) = d.content_delta {
+                        let mut buf = existing.content.take().unwrap_or_default();
+                        buf.push_str(&delta);
+                        existing.content = Some(buf);
+                    }
                 }
                 if image_payload.is_some() {
                     patch.image_pixels = image_payload;
@@ -1254,7 +1321,21 @@ mod platform {
                             let w = (rect.right - rect.left).max(1.0) as u32;
                             let h = (rect.bottom - rect.top).max(1.0) as u32;
                             if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
-                                drawn = painter.image(&pixels, rect, opacity);
+                                // Aspect-correct placement (issue #72): the rasterizer already
+                                // fit-preserved the SVG aspect ratio, so the bitmap can be
+                                // narrower/shorter than the card in one dimension — center it
+                                // instead of stretching circles into ellipses.
+                                let cx = (rect.left + rect.right) / 2.0;
+                                let cy = (rect.top + rect.bottom) / 2.0;
+                                let half_w = pixels.width as f32 / 2.0;
+                                let half_h = pixels.height as f32 / 2.0;
+                                let dest = rectf_pub(
+                                    (cx - half_w) as i32,
+                                    (cy - half_h) as i32,
+                                    (cx + half_w) as i32,
+                                    (cy + half_h) as i32,
+                                );
+                                drawn = painter.image(&pixels, dest, opacity);
                             }
                         }
                     }
@@ -1388,7 +1469,21 @@ mod platform {
                             let w = (rect.right - rect.left).max(1.0) as u32;
                             let h = (rect.bottom - rect.top).max(1.0) as u32;
                             if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
-                                drawn = painter.image(&pixels, rect, opacity);
+                                // Aspect-correct placement (issue #72): the rasterizer already
+                                // fit-preserved the SVG aspect ratio, so the bitmap can be
+                                // narrower/shorter than the card in one dimension — center it
+                                // instead of stretching circles into ellipses.
+                                let cx = (rect.left + rect.right) / 2.0;
+                                let cy = (rect.top + rect.bottom) / 2.0;
+                                let half_w = pixels.width as f32 / 2.0;
+                                let half_h = pixels.height as f32 / 2.0;
+                                let dest = rectf_pub(
+                                    (cx - half_w) as i32,
+                                    (cy - half_h) as i32,
+                                    (cx + half_w) as i32,
+                                    (cy + half_h) as i32,
+                                );
+                                drawn = painter.image(&pixels, dest, opacity);
                             }
                         }
                     }
@@ -1550,6 +1645,27 @@ mod platform {
                         right: bounds.x - origin_x + bounds.width + expand,
                         bottom: bounds.y - origin_y + bounds.height + expand,
                     });
+                }
+                // Prepare glint glow scratches OUTSIDE the frame batch: D2D forbids
+                // retargeting inside BeginDraw/EndDraw, so the blur inputs render in
+                // their own batches up front (issue #71).
+                for patch in patches.iter() {
+                    if patch.kind == OverlayPatchKind::Glint {
+                        let patch_rect = resolved_patch_rect(patch);
+                        let rect = crate::overlay_dcomp::rectf(
+                            patch_rect.x - origin_x,
+                            patch_rect.y - origin_y,
+                            patch_rect.x - origin_x + patch_rect.width,
+                            patch_rect.y - origin_y + patch_rect.height,
+                        );
+                        let (accent, _, _) = patch_colors(patch);
+                        let opacity = patch.style.and_then(|st| st.opacity).unwrap_or(1.0).clamp(0.0, 1.0);
+                        let w = rect.right - rect.left;
+                        let h = rect.bottom - rect.top;
+                        let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
+                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        pipeline.prepare_glow(rect, radius, accent, opacity * 0.35, deviation);
+                    }
                 }
                 let presented = if pipeline.begin_frame() {
                     for patch in patches.iter() {
@@ -1921,6 +2037,15 @@ mod platform {
             // geometry burst must never be lost or anchored patches freeze at stale
             // positions. Burst cost is instead collapsed in the message handler, which
             // drains queued WM_INFRAME_REGION messages into one recompute.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn platform_request_repaint() {
+        let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
             }
@@ -2395,7 +2520,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{OverlayCommand, OverlayCommandSender, OverlayHandle};
+pub use platform::{platform_request_repaint, OverlayCommand, OverlayCommandSender, OverlayHandle};
 
 #[cfg(not(windows))]
 pub struct OverlayHandle;
