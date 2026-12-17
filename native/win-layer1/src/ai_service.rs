@@ -160,7 +160,11 @@ impl AiServiceConfig {
         Self {
             onnx,
             model_dir,
-            enable_gaze: env_truthy("INFRAME_GAZE_ENABLED").unwrap_or(gaze_models_present),
+            // The self-built in-daemon gaze pipeline is retired per issue #62 in favor of
+            // the vendored OpenSeeFace sidecar. It is now strictly opt-in for comparison
+            // debugging and no longer starts just because model files are present; this
+            // also releases the webcam for the sidecar by default.
+            enable_gaze: env_truthy("INFRAME_GAZE_ENABLED").unwrap_or(false),
             enable_asr: env_truthy("INFRAME_ASR_ENABLED").unwrap_or(asr_models_present),
             enable_vision: env_truthy("INFRAME_VISION_ENABLED").unwrap_or(vision_models_present),
             camera_index: std::env::var("INFRAME_CAMERA_INDEX")
