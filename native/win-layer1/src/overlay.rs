@@ -1054,7 +1054,7 @@ mod platform {
     }
 
     fn composite_patch_dcomp(
-        painter: &crate::overlay_dcomp::DcompPipeline,
+        painter: &mut crate::overlay_dcomp::DcompPipeline,
         patch: &OverlayPatch,
         origin_x: i32,
         origin_y: i32,
@@ -1085,6 +1085,16 @@ mod platform {
         }
         match patch.kind {
             OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                if patch.kind == OverlayPatchKind::Glint {
+                    // Optical material (issue #68 upgrade 1): the attention glint renders as a
+                    // GPU Gaussian-blurred luminous wash behind the crisp frame, so it reads as
+                    // light bleeding over the content instead of a hard-edged rectangle.
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.glow(rect, radius, accent, opacity * 0.5, deviation);
+                }
                 painter.frame(rect, accent, opacity, 1.0);
                 if patch.kind == OverlayPatchKind::Glint
                     && rect.right - rect.left > 8.0
@@ -1234,11 +1244,15 @@ mod platform {
                     if bounds.width <= 0 || bounds.height <= 0 {
                         continue;
                     }
+                    // Glints bloom past their frame rect through the GPU glow (spread =
+                    // deviation*3); the dirty region must cover the full bloom or the
+                    // flip-model scissor clips it into a hard-edged square.
+                    let expand = if patch.kind == OverlayPatchKind::Glint { 45 } else { 0 };
                     dirty.push(RECT {
-                        left: bounds.x - origin_x,
-                        top: bounds.y - origin_y,
-                        right: bounds.x - origin_x + bounds.width,
-                        bottom: bounds.y - origin_y + bounds.height,
+                        left: bounds.x - origin_x - expand,
+                        top: bounds.y - origin_y - expand,
+                        right: bounds.x - origin_x + bounds.width + expand,
+                        bottom: bounds.y - origin_y + bounds.height + expand,
                     });
                 }
                 let presented = if pipeline.begin_frame() {
