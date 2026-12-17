@@ -1038,6 +1038,9 @@ export class Layer1RuntimeConnector {
       );
       this.lastTraceFrameSeq = native.capture.frameSeq;
     }
+    if (native.uiEvents?.length) {
+      this.runtime.ingestUiEvents(native.uiEvents);
+    }
     if (native.inputNacks?.length) {
       this.runtime.ingestInputNacks(native.inputNacks);
       // Preemption semantics are strictly split (issue #70): physical mouse motion and

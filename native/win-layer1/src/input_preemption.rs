@@ -210,7 +210,13 @@ unsafe fn hook_thread_main() {
                 match wparam.0 as u32 {
                     WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
-                        note_physical_input("mouse", "physical_mouse_button_or_wheel")
+                        note_physical_input("mouse", "physical_mouse_button_or_wheel");
+                        // Zero-focus-loss quiz routing (issue #70): left clicks are
+                        // passively hit-tested against interactive overlay cards. The
+                        // click itself is never consumed — it lands on the app beneath.
+                        if wparam.0 as u32 == WM_LBUTTONDOWN {
+                            crate::overlay::quiz_handle_click(hook.pt.x, hook.pt.y);
+                        }
                     }
                     _ => {}
                 }

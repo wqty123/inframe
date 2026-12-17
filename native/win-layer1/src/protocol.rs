@@ -166,6 +166,8 @@ pub enum PaintOperation {
         style: Option<OverlayStyle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leader_to: Option<LeaderPoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz: Option<QuizPayload>,
     },
     Begin {
         stream_id: String,
@@ -241,6 +243,45 @@ pub enum OverlayPatchKind {
     ImagePatch,
     /// L0 immediate local attention glint; intentionally cheap to rasterize and normally short-lived.
     Glint,
+    /// Interactive quiz card (issue #70): native D2D rendering with passive click hit-testing.
+    Quiz,
+    /// Rich vector diagram (svg/mermaid/katex/html_fragment). v1 renders content as text;
+    /// true vector rendering arrives with the WebView2 composition layer (issue #68).
+    Diagram,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// Interactive quiz payload for kind=quiz (issue #70): the daemon renders it as a native
+/// D2D card and hit-tests clicks through the passive LL mouse hook — zero focus loss,
+/// answers flow back through `ui_events` on the observe channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizPayload {
+    pub question: String,
+    pub options: Vec<QuizOption>,
+    #[serde(default)]
+    pub multi_select: Option<bool>,
+    #[serde(default)]
+    pub instant_feedback: Option<bool>,
+}
+
+/// UI interaction event produced by interactive overlay content (quiz answers, dismissals).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiEvent {
+    pub card_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub ts_ms: u64,
 }
 
 /// Decoded BGRA pixels backing an `image_patch` overlay. Bytes are transported out-of-band
@@ -273,6 +314,12 @@ pub struct OverlayPatch {
     pub leader_to: Option<LeaderPoint>,
     #[serde(skip)]
     pub image_pixels: Option<ImagePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz: Option<QuizPayload>,
+    /// Option ids the user has selected through passive click hit-testing; rendering
+    /// highlights them. Daemon-owned, never round-tripped through paint operations.
+    #[serde(default, skip_serializing)]
+    pub quiz_selected: Vec<String>,
     /// True only while a streaming paint operation is mutable; physical input removes these
     /// patches synchronously in the daemon before the runtime's next poll.
     #[serde(default, skip_serializing)]
@@ -484,6 +531,8 @@ pub struct ObserveResult {
     pub asr_word_events: Vec<AsrWordEvent>,
     #[serde(default)]
     pub input_nacks: Vec<InputNackEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_events: Vec<UiEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_status: Option<AiStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

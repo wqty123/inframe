@@ -164,8 +164,8 @@ export interface ObserveResult {
   readonly activeOverlays: readonly PaintOp[];
   readonly recentSignalsCount: number;
   readonly inputNacks?: readonly InputNackEvent[];
-  readonly voiceEvents?: readonly VoiceEvent[];
   readonly uiEvents?: readonly UiEvent[];
+  readonly voiceEvents?: readonly VoiceEvent[];
   readonly latestUtterance?: VoiceEvent;
   readonly latencyTraces?: readonly import('./trace.js').LatencyTrace[];
   readonly spatialObjects?: readonly unknown[];

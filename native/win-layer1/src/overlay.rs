@@ -27,6 +27,7 @@ pub fn patch_from_upsert(
     anchor: Option<PaintAnchor>,
     style: Option<OverlayStyle>,
     leader_to: Option<LeaderPoint>,
+    quiz: Option<crate::protocol::QuizPayload>,
 ) -> OverlayPatch {
     OverlayPatch {
         id,
@@ -40,8 +41,144 @@ pub fn patch_from_upsert(
         style,
         leader_to,
         image_pixels: None,
+        quiz,
+        quiz_selected: Vec::new(),
         ephemeral: false,
     }
+}
+
+// ---- Interactive quiz registry (issue #70 zero-focus-loss click routing) ----
+// The overlay is click-through, so quiz clicks physically land on the app beneath —
+// that is the point: the overlay never takes focus. The passive LL mouse hook observes
+// every physical click anyway; hit-testing against these regions turns clicks into
+// answers with zero interference to the underlying session.
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct QuizHitRegion {
+    pub patch_id: String,
+    pub option_id: String,
+    pub rect: windows::Win32::Foundation::RECT,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct QuizRegistry {
+    regions: Vec<QuizHitRegion>,
+    selections: std::collections::HashMap<String, Vec<String>>,
+    events: Vec<crate::protocol::UiEvent>,
+}
+
+#[cfg(windows)]
+static QUIZ_REGISTRY: std::sync::OnceLock<std::sync::Mutex<QuizRegistry>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn quiz_registry() -> &'static std::sync::Mutex<QuizRegistry> {
+    QUIZ_REGISTRY.get_or_init(|| std::sync::Mutex::new(QuizRegistry::default()))
+}
+
+/// Quiz card layout shared by rendering and hit-testing — they must never diverge.
+/// Row i occupies a fixed-height strip under the question line.
+pub const QUIZ_PAD: f32 = 10.0;
+pub const QUIZ_QUESTION_H: f32 = 26.0;
+pub const QUIZ_ROW_H: f32 = 28.0;
+pub const QUIZ_ROW_GAP: f32 = 4.0;
+
+pub fn quiz_option_row_rect(card: &crate::protocol::Rect, index: usize) -> crate::protocol::Rect {
+    crate::protocol::Rect {
+        x: card.x + QUIZ_PAD as i32,
+        y: card.y + (QUIZ_PAD + QUIZ_QUESTION_H + index as f32 * (QUIZ_ROW_H + QUIZ_ROW_GAP)) as i32,
+        width: card.width - (QUIZ_PAD * 2.0) as i32,
+        height: QUIZ_ROW_H as i32,
+    }
+}
+
+/// Refresh the hit regions from the currently rendered quiz patches. Called by the
+/// overlay thread with screen-space patch rects whenever the frame is composited.
+#[cfg(windows)]
+pub fn sync_quiz_regions(quiz_patches: &[(String, crate::protocol::Rect, Vec<(String, usize)>, bool)]) {
+    // quiz_patches: (patch_id, screen_rect, [(option_id, index)], multi_select)
+    if let Ok(mut reg) = quiz_registry().lock() {
+        reg.regions.clear();
+        for (patch_id, rect, options, _multi) in quiz_patches {
+            for (option_id, index) in options {
+                let row = quiz_option_row_rect(rect, *index);
+                reg.regions.push(QuizHitRegion {
+                    patch_id: patch_id.clone(),
+                    option_id: option_id.clone(),
+                    rect: windows::Win32::Foundation::RECT {
+                        left: row.x,
+                        top: row.y,
+                        right: row.x + row.width,
+                        bottom: row.y + row.height,
+                    },
+                });
+            }
+        }
+        // Drop selections for vanished cards.
+        let live: std::collections::HashSet<&String> = quiz_patches.iter().map(|(id, _, _, _)| id).collect();
+        reg.selections.retain(|id, _| live.contains(id));
+    }
+}
+
+/// Physical click hit-test from the LL mouse hook. Toggles the selection, emits a
+/// UiEvent, and never consumes the click — the app beneath receives it as usual.
+#[cfg(windows)]
+pub fn quiz_handle_click(x: i32, y: i32) {
+    let mut hit: Option<(String, String)> = None;
+    if let Ok(mut reg) = quiz_registry().lock() {
+        for region in reg.regions.iter() {
+            if x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom {
+                hit = Some((region.patch_id.clone(), region.option_id.clone()));
+                break;
+            }
+        }
+        if let Some((patch_id, option_id)) = hit {
+            let selected = reg.selections.entry(patch_id.clone()).or_default();
+            // v1 single-select semantics: clicking replaces; clicking the active one deselects.
+            if selected.contains(&option_id) {
+                selected.retain(|o| o != &option_id);
+            } else {
+                selected.clear();
+                selected.push(option_id.clone());
+            }
+            let snapshot = selected.clone();
+            reg.events.push(crate::protocol::UiEvent {
+                card_id: patch_id,
+                action: "quiz_submit".to_string(),
+                selected_ids: Some(snapshot),
+                latency_ms: None,
+                ts_ms: now_ms(),
+            });
+            if reg.events.len() > 64 {
+                let excess = reg.events.len() - 64;
+                reg.events.drain(0..excess);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn quiz_selection_for(patch_id: &str) -> Vec<String> {
+    quiz_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.selections.get(patch_id).cloned())
+        .unwrap_or_default()
+}
+
+/// Drain pending UI events for the observe channel.
+#[cfg(windows)]
+pub fn drain_ui_events() -> Vec<crate::protocol::UiEvent> {
+    quiz_registry()
+        .lock()
+        .map(|mut reg| std::mem::take(&mut reg.events))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+pub fn drain_ui_events() -> Vec<crate::protocol::UiEvent> {
+    Vec::new()
 }
 
 pub fn now_ms() -> u64 {
@@ -72,10 +209,11 @@ pub fn apply_patch_operation_with_image(
             anchor,
             style,
             leader_to,
+            quiz,
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
-                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to,
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz,
             );
             patch.image_pixels = image_payload;
             patches.push(patch);
@@ -94,7 +232,7 @@ pub fn apply_patch_operation_with_image(
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
-                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to,
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, None,
             );
             patch.image_pixels = image_payload;
             patch.ephemeral = true;
@@ -758,6 +896,8 @@ mod platform {
             OverlayPatchKind::Outline => [0, 170, 255],
             OverlayPatchKind::ImagePatch => [255, 0, 170],
             OverlayPatchKind::Glint => [255, 235, 80],
+            OverlayPatchKind::Quiz => [120, 200, 255],
+            OverlayPatchKind::Diagram => [180, 160, 255],
         };
         let style = patch.style;
         let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
@@ -818,7 +958,7 @@ mod platform {
                     surface.fill_span(inner.right - 1, inner.top, inner.right, inner.bottom, accent, opacity);
                 }
             }
-            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+            OverlayPatchKind::Text | OverlayPatchKind::Callout | OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
                 let radius = (rect.bottom - rect.top).clamp(8, 24);
                 surface.rounded_rect(&rect, radius, background, opacity);
                 // Text coverage comes from a GDI-rendered white-on-black scratch mask so
@@ -1050,6 +1190,53 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
+            OverlayPatchKind::Quiz => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if let Some(quiz) = &patch.quiz {
+                    let card = crate::protocol::Rect {
+                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
+                    };
+                    // Question strip.
+                    let qrect = rectf_pub(
+                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
+                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
+                    );
+                    if quiz.question.is_empty() {
+                        painter.text(&patch.content, qrect, text_color, opacity);
+                    } else {
+                        painter.text(&quiz.question, qrect, text_color, opacity);
+                    }
+                    let selected = quiz_selection_for(&patch.id);
+                    for (index, option) in quiz.options.iter().enumerate() {
+                        let row = quiz_option_row_rect(&card, index);
+                        let rrect = rectf_pub(
+                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
+                        );
+                        if selected.iter().any(|s| s == &option.id) {
+                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
+                        } else {
+                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
+                        }
+                        painter.text(&option.label, rrect, text_color, opacity);
+                    }
+                } else if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::Diagram => {
+                // v1 fallback: vector rendering arrives with the WebView2 composition
+                // layer (issue #68 upgrade 2); until then diagram content renders as a
+                // readable text card so agents never lose information.
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+
         }
     }
 
@@ -1126,6 +1313,53 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
+            OverlayPatchKind::Quiz => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if let Some(quiz) = &patch.quiz {
+                    let card = crate::protocol::Rect {
+                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
+                    };
+                    // Question strip.
+                    let qrect = rectf_pub(
+                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
+                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
+                    );
+                    if quiz.question.is_empty() {
+                        painter.text(&patch.content, qrect, text_color, opacity);
+                    } else {
+                        painter.text(&quiz.question, qrect, text_color, opacity);
+                    }
+                    let selected = quiz_selection_for(&patch.id);
+                    for (index, option) in quiz.options.iter().enumerate() {
+                        let row = quiz_option_row_rect(&card, index);
+                        let rrect = rectf_pub(
+                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
+                        );
+                        if selected.iter().any(|s| s == &option.id) {
+                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
+                        } else {
+                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
+                        }
+                        painter.text(&option.label, rrect, text_color, opacity);
+                    }
+                } else if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::Diagram => {
+                // v1 fallback: vector rendering arrives with the WebView2 composition
+                // layer (issue #68 upgrade 2); until then diagram content renders as a
+                // readable text card so agents never lose information.
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+
         }
     }
 
@@ -1189,6 +1423,27 @@ mod platform {
             };
             if backbuffer.bits.is_null() {
                 return;
+            }
+            // Refresh interactive quiz hit regions from the patches about to be
+            // composited (screen-space, pre-origin). The LL mouse hook hit-tests
+            // against this snapshot — layout math is shared with the renderer.
+            #[cfg(windows)]
+            {
+                let quiz_patches: Vec<(String, crate::protocol::Rect, Vec<(String, usize)>, bool)> = patches
+                    .iter()
+                    .filter(|p| p.kind == OverlayPatchKind::Quiz)
+                    .filter_map(|p| {
+                        let quiz = p.quiz.as_ref()?;
+                        let rect = resolved_patch_rect(p);
+                        Some((
+                            p.id.clone(),
+                            rect,
+                            quiz.options.iter().enumerate().map(|(i, o)| (o.id.clone(), i)).collect(),
+                            quiz.multi_select.unwrap_or(false),
+                        ))
+                    })
+                    .collect();
+                sync_quiz_regions(&quiz_patches);
             }
             // DirectComposition first (issue #67 P0-2 phase 2): GPU swapchain composited
             // by the DWM directly — no CPU full-screen clear, no UpdateLayeredWindow copy,

@@ -342,6 +342,7 @@ impl Layer1Daemon {
                                     .and_then(|sample| self.throttle_pointer_sample(sample));
                                 result.asr_word_events = self.ai.drain_asr_events();
                                 result.input_nacks = self.input_preemption.drain();
+                                result.ui_events = crate::overlay::drain_ui_events();
                                 result.ai_status = Some(self.ai.status());
                                 RpcResponse::ok(
                                     id,

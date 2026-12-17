@@ -171,6 +171,7 @@ export interface NativeObserveResult {
   readonly gazeSamples?: readonly NativeGazeSample[];
   readonly asrWordEvents: readonly NativeAsrWordEvent[];
   readonly inputNacks?: readonly InputNackEvent[];
+  readonly uiEvents?: readonly import('./types.js').UiEvent[];
   readonly aiStatus?: NativeAiStatus;
   readonly foregroundWindow?: NativeWindowInfo;
   readonly pointer?: NativePointerSample;
