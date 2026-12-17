@@ -48,7 +48,7 @@ class Pipe:
 X,Y=320,300
 CALLOUT={'x':X,'y':Y,'width':170,'height':82}
 GLINT={'x':X,'y':Y+130,'width':170,'height':82}
-BBOX=(X-110,Y-40,X+220,Y+130+330)
+BBOX=(X-110,Y-40,X+220,Y+640)
 
 def px(img,x,y): return img.getpixel((x-BBOX[0],y-BBOX[1]))[:3]
 def delta(a,b): return max(abs(a[i]-b[i]) for i in range(3))

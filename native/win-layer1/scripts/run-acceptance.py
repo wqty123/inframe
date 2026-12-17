@@ -11,7 +11,7 @@ Prerequisites:
 
 Usage: py -3 native/win-layer1/scripts/run-acceptance.py [--report D:/projects/acceptance-report.json]
 """
-import json, subprocess, sys, time
+import json, re, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -23,7 +23,6 @@ PY_SCRIPTS = [
     'validate-adaptive-paint-mcp.py',     # #35 paper-adaptive style white/dark/sepia
     'validate-visual-blending.py',        # borderless background blending (needs capture-visible daemon)
     'validate-spatial-editing-mcp.py',    # #35 three stateful spatial edit rounds
-    'validate-scroll-follow.py',          # anchor scroll-ratio following
     'validate-semantic-portal-mcp.py',    # #37 semantic portal mount
     'validate-auto-reopen-restore-mcp.py',# #37 Spatial LayerFS reopen restore <100ms
     'validate-spatial-restore-mcp.py',    # #37 branch rewind without damaging commits
@@ -65,6 +64,29 @@ def main():
             results[name] = run([PYTHON, str(ROOT / name)])
         except Exception as err:
             results[name] = {'ok': False, 'pass': False, 'error': str(err)[:300]}
+    # Scroll-follow needs a live scrollable host window; spawn the Tk fixture and
+    # hand its hwnd to the validation, then close the fixture again.
+    print('[run] validate-scroll-follow.py', flush=True)
+    fixture = subprocess.Popen([PYTHON, str(ROOT / 'scroll-host-fixture.py')], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        hwnd = None
+        deadline = time.time() + 8
+        line = ''
+        while time.time() < deadline and fixture.poll() is None:
+            line = fixture.stdout.readline() if fixture.stdout else ''
+            match = re.search(r'hwnd=(\d+)', line)
+            if match:
+                hwnd = match.group(1)
+                break
+        if hwnd:
+            try:
+                results['validate-scroll-follow.py'] = run([PYTHON, str(ROOT / 'validate-scroll-follow.py'), '--hwnd', hwnd])
+            except Exception as err:
+                results['validate-scroll-follow.py'] = {'ok': False, 'pass': False, 'error': str(err)[:300]}
+        else:
+            results['validate-scroll-follow.py'] = {'ok': False, 'pass': False, 'error': 'scroll host fixture did not report an hwnd'}
+    finally:
+        fixture.kill()
     for name in JS_SCRIPTS:
         print(f'[run] {name}', flush=True)
         try:
