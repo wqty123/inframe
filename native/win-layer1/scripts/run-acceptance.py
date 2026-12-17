@@ -97,6 +97,20 @@ def run(cmd, timeout=120, settle=True):
     second['first_output_tail'] = first['output_tail']
     return second
 
+def popen_detached(args, **kwargs):
+    """Spawn a validation helper outside the orchestrator lifetime when Windows permits it.
+    CREATE_BREAKAWAY_FROM_JOB is denied with WinError 5 both outside eligible jobs and in
+    jobs without the breakaway limit; that must not make the entire acceptance harness
+    unrunnable, so fall back to a normal hidden detached child."""
+    base_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
+    try:
+        return subprocess.Popen(args, creationflags=base_flags | breakaway, **kwargs)
+    except PermissionError:
+        print('[setup] CREATE_BREAKAWAY_FROM_JOB denied; using normal detached spawn', flush=True)
+        return subprocess.Popen(args, creationflags=base_flags, **kwargs)
+
+
 def ensure_capture_visible_daemon():
     """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
     validations can see the overlay (production startup omits the variable and keeps
@@ -109,13 +123,7 @@ def ensure_capture_visible_daemon():
     env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
     exe = REPO_ROOT / 'native' / 'win-layer1' / 'target' / 'debug' / 'win-layer1.exe'
     log = open(WORK_ROOT / 'win-layer1-daemon.log', 'ab')
-    # CREATE_BREAKAWAY_FROM_JOB: the orchestrating shell may run inside a kill-on-close
-    # Job Object; without breakaway the daemon inherits membership and is killed the
-    # moment the orchestrator command finishes — the daemon process simply vanishes
-    # minutes after acceptance, pipe and all (root cause of the recurring dead-pipe ghost).
-    daemon_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x01000000
-    subprocess.Popen([str(exe)], env=env, stdout=log, stderr=log,
-                     creationflags=daemon_flags)
+    popen_detached([str(exe)], env=env, stdout=log, stderr=log)
     deadline = time.time() + 25
     while time.time() < deadline:
         try:
@@ -145,10 +153,9 @@ def main():
                        capture_output=True)
         time.sleep(1.0)
         mcp_log = open(WORK_ROOT / 'inframe-mcp.log', 'ab')
-        subprocess.Popen(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
-                         cwd=str(REPO_ROOT / 'runtime'),
-                         stdout=mcp_log, stderr=mcp_log,
-                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x01000000)
+        popen_detached(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
+                       cwd=str(REPO_ROOT / 'runtime'),
+                       stdout=mcp_log, stderr=mcp_log)
         import urllib.request
         deadline = time.time() + 20
         while time.time() < deadline:
