@@ -17,7 +17,7 @@
     "test": "npm run build && npm run test:only"
   },
   "dependencies": {
-    "@floating-ui/core": "^1.8.0",
+    "@floating-ui/core": "file:../third_party/floating-ui-core",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.5.0",
     "koffi": "^3.5.0",
