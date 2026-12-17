@@ -7,10 +7,16 @@
 
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDeviceContext, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush,
-    D2D1_BITMAP_PROPERTIES1, D2D1_ROUNDED_RECT,
+    D2D1CreateDeviceContext, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush,
+    CLSID_D2D1GaussianBlur, D2D1_BITMAP_PROPERTIES1,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::DirectWrite::{
@@ -52,6 +58,8 @@ pub struct DcompPipeline {
     dpi: f32,
     needs_full_present: bool,
     prev_dirty: Vec<windows::Win32::Foundation::RECT>,
+    blur_effect: Option<ID2D1Effect>,
+    glow_scratch: std::collections::HashMap<(u32, u32), ID2D1Bitmap1>,
 }
 
 impl DcompPipeline {
@@ -61,7 +69,8 @@ impl DcompPipeline {
         }
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
-            D3D11CreateDevice(
+            let mut driver_type = D3D_DRIVER_TYPE_HARDWARE;
+            if D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 windows::Win32::Foundation::HMODULE::default(),
@@ -72,7 +81,29 @@ impl DcompPipeline {
                 None,
                 None,
             )
-            .ok()?;
+            .is_err()
+                || d3d.is_none()
+            {
+                // WARP is the Windows built-in software rasterizer: slower, but keeps the
+                // entire DirectComposition path unified when hardware init fails — no
+                // mutually exclusive layered-window fallback styles (issue #69).
+                tracing::warn!("dcomp init: hardware D3D11 device failed; falling back to WARP software rasterizer");
+                driver_type = windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+                d3d = None;
+                D3D11CreateDevice(
+                    None,
+                    driver_type,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d),
+                    None,
+                    None,
+                )
+                .ok()?;
+            }
+            let _ = driver_type;
             let d3d = d3d?;
             let dxgi_device: IDXGIDevice = match d3d.cast() {
                 Ok(d) => d,
@@ -133,6 +164,10 @@ impl DcompPipeline {
             let brush = context
                 .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
                 .ok()?;
+            let dpi = {
+                let raw = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                if raw == 0 { 96.0 } else { raw as f32 }
+            };
             let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let text_format = dwrite
@@ -142,7 +177,7 @@ impl DcompPipeline {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
+                    13.0 * (dpi / 96.0).max(1.0),
                     PCWSTR::from_raw(wide("zh-cn").as_ptr()),
                 )
                 .ok()?;
@@ -161,12 +196,11 @@ impl DcompPipeline {
                 width,
                 height,
                 frame_bitmap: None,
-                dpi: {
-                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
-                    if dpi == 0 { 96.0 } else { dpi as f32 }
-                },
+                dpi,
                 needs_full_present: true,
                 prev_dirty: Vec::new(),
+            blur_effect: None,
+            glow_scratch: std::collections::HashMap::new(),
             })
         }
     }
@@ -220,8 +254,12 @@ impl DcompPipeline {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: self.dpi,
-                dpiY: self.dpi,
+                // 96 DPI here is deliberate (issue #69): one D2D unit must equal one
+                // physical pixel because overlay.rs feeds physical pixel coordinates and
+                // dirty rects end-to-end. Font size and stroke widths scale manually via
+                // self.dpi / 96 instead of D2D's DIP virtualization.
+                dpiX: 96.0,
+                dpiY: 96.0,
                 bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
                     | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
@@ -266,8 +304,7 @@ impl DcompPipeline {
             //  * the previous frame's rects must union in or stale content ghosts.
             let w = self.width as i32;
             let h = self.height as i32;
-            let mut unioned: Vec<windows::Win32::Foundation::RECT> = Vec::new();
-            for r in dirty_rects.iter().chain(self.prev_dirty.iter()) {
+            let clamp_rect = |r: &windows::Win32::Foundation::RECT| {
                 let clamped = windows::Win32::Foundation::RECT {
                     left: r.left.clamp(0, w),
                     top: r.top.clamp(0, h),
@@ -275,10 +312,21 @@ impl DcompPipeline {
                     bottom: r.bottom.clamp(0, h),
                 };
                 if clamped.right > clamped.left && clamped.bottom > clamped.top {
-                    unioned.push(clamped);
+                    Some(clamped)
+                } else {
+                    None
                 }
+            };
+            let current_clamped: Vec<windows::Win32::Foundation::RECT> =
+                dirty_rects.iter().filter_map(clamp_rect).collect();
+            let mut unioned: Vec<windows::Win32::Foundation::RECT> = current_clamped.clone();
+            for r in self.prev_dirty.iter().filter_map(clamp_rect) {
+                unioned.push(r);
             }
-            self.prev_dirty = unioned.clone();
+            // Only the current frame's rects roll forward: the union is this frame plus
+            // the previous frame (flip-model requires re-presenting what the previous
+            // frame dirtied), never an accumulating history (issue #69).
+            self.prev_dirty = current_clamped;
             let full = self.needs_full_present || unioned.len() > 16;
             let (count, ptr) = if full {
                 self.needs_full_present = false;
@@ -398,6 +446,133 @@ impl DcompPipeline {
                 windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
                 None,
                 None,
+            );
+            true
+        }
+    }
+}
+
+
+impl DcompPipeline {
+    /// GPU optical material (issue #68 upgrade 1): renders a soft luminous glow through the
+    /// native Direct2D Gaussian blur effect — not stacked translucent rectangles. The shape
+    /// is drawn into a small offscreen bitmap, blurred GPU-side with a real Gaussian kernel,
+    /// then composited into the frame. Cached scratch bitmaps avoid per-frame allocation.
+    pub fn glow(&mut self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
+        if self.frame_bitmap.is_none() {
+            return false;
+        }
+        let spread = (deviation * 3.0).ceil() as i32;
+        let w = ((rect.right - rect.left).ceil() as i32 + spread * 2).max(1) as u32;
+        let h = ((rect.bottom - rect.top).ceil() as i32 + spread * 2).max(1) as u32;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return false;
+        }
+        unsafe {
+            // Scratch bitmap keyed by size; TARGET so it can be drawn into.
+            if !self.glow_scratch.contains_key(&(w, h)) {
+                if self.glow_scratch.len() > 24 {
+                    self.glow_scratch.clear();
+                }
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: core::mem::ManuallyDrop::new(None),
+                };
+                match self.context.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) {
+                    Ok(bmp) => {
+                        self.glow_scratch.insert((w, h), bmp);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            let scratch = match self.glow_scratch.get(&(w, h)) {
+                Some(bmp) => bmp.clone(),
+                None => return false,
+            };
+            let frame = match &self.frame_bitmap {
+                Some(bmp) => bmp.clone(),
+                None => return false,
+            };
+            // Draw the shape into scratch.
+            self.context.SetTarget(&scratch);
+            self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            self.set_brush(rgb, alpha.clamp(0.0, 1.0));
+            self.context.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: spread as f32,
+                        top: spread as f32,
+                        right: spread as f32 + (rect.right - rect.left),
+                        bottom: spread as f32 + (rect.bottom - rect.top),
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &self.brush,
+            );
+            // Lazy-create the native Gaussian blur effect once.
+            if self.blur_effect.is_none() {
+                match self.context.CreateEffect(&CLSID_D2D1GaussianBlur) {
+                    Ok(effect) => {
+                        let border: i32 = D2D1_BORDER_MODE_SOFT.0;
+                        let _ = effect.SetValue(
+                            D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                            D2D1_PROPERTY_TYPE_ENUM,
+                            &border.to_le_bytes(),
+                        );
+                        self.blur_effect = Some(effect);
+                    }
+                    Err(_) => {
+                        self.context.SetTarget(&frame);
+                        return false;
+                    }
+                }
+            }
+            let effect = match &self.blur_effect {
+                Some(e) => e.clone(),
+                None => {
+                    self.context.SetTarget(&frame);
+                    return false;
+                }
+            };
+            if effect
+                .SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &deviation.to_le_bytes(),
+                )
+                .is_err()
+            {
+                self.context.SetTarget(&frame);
+                return false;
+            }
+            effect.SetInput(0, &scratch, true);
+            let output = match effect.GetOutput() {
+                Ok(img) => img,
+                Err(_) => {
+                    self.context.SetTarget(&frame);
+                    return false;
+                }
+            };
+            // Composite the blurred output back into the frame, shifted so the glow
+            // halo extends `spread` pixels beyond the shape on every side.
+            self.context.SetTarget(&frame);
+            let offset = Vector2 {
+                x: rect.left - spread as f32,
+                y: rect.top - spread as f32,
+            };
+            let _ = self.context.DrawImage(
+                &output,
+                Some(&offset),
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
             true
         }

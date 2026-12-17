@@ -217,38 +217,58 @@ def main() -> int:
     # for the held-out point. Ridge regression on a few dozen samples trains in ms, so 9
     # folds cost nothing. A point whose error exceeds ~120px means the user was not looking
     # at it (or blinked/turned); a large mean error means the features do not track gaze.
+    import copy
     fold_errors = []
     point_labels = [tuple(v) for v in all_y]
     unique_points = sorted(set(point_labels))
+    sw_half, sh_half = sw / 2.0, sh / 2.0
     for held in unique_points:
         train_idx = [i for i, lab in enumerate(point_labels) if lab != held]
         test_idx = [i for i, lab in enumerate(point_labels) if lab == held]
         if len(train_idx) < 6 or not test_idx:
             continue
-        probe = GazeEstimator()
+        # Deepcopy shares the already-initialized feature pipeline object graph instead of
+        # re-instantiating MediaPipe nine times (issue #69); only the regression weights
+        # get retrained, which is what cross-validation needs.
+        probe = copy.deepcopy(estimator)
         probe.train(X[train_idx], y[train_idx])
         preds = np.array([probe.predict(np.array([X[i]]))[0] for i in test_idx])
         truth = y[test_idx].astype(float)
         errs = np.linalg.norm(preds - truth, axis=1)
+        # Corner/edge points are convex-hull extrapolation when held out — ridge regression
+        # extrapolates poorly there by construction. Judge edge folds with a wider tolerance
+        # so honest human calibrations are not rejected (issue #69).
+        is_edge = abs(held[0] - sw_half) > sw_half * 0.5 or abs(held[1] - sh_half) > sh_half * 0.5
         fold_errors.append({
             'point': [int(held[0]), int(held[1])],
+            'edge': bool(is_edge),
             'meanErrorPx': round(float(np.mean(errs)), 1),
             'maxErrorPx': round(float(np.max(errs)), 1),
             'samples': len(test_idx),
         })
+    interior = [f['meanErrorPx'] for f in fold_errors if not f.get('edge')]
+    edge = [f['meanErrorPx'] for f in fold_errors if f.get('edge')]
     mean_cv_error = float(np.mean([f['meanErrorPx'] for f in fold_errors])) if fold_errors else float('inf')
+    interior_mean = float(np.mean(interior)) if interior else mean_cv_error
+    edge_mean = float(np.mean(edge)) if edge else 0.0
     print(json.dumps({
         'type': 'status', 'state': 'cv-report',
         'meanErrorPx': round(mean_cv_error, 1),
+        'interiorMeanErrorPx': round(interior_mean, 1),
+        'edgeMeanErrorPx': round(edge_mean, 1),
         'folds': fold_errors,
     }), flush=True)
-    if mean_cv_error > 120.0:
+    poor_interior = interior_mean > 120.0
+    poor_edge = edge_mean > 220.0
+    if poor_interior or poor_edge:
         # Persisting a model this bad guarantees a broken gaze session and a confusing
         # user experience; refuse loudly instead. The user can simply re-run calibration.
         print(json.dumps({
             'type': 'status', 'state': 'rejected-poor-model',
             'meanErrorPx': round(mean_cv_error, 1),
-            'hint': 'mean cross-validation error exceeds 120px; model NOT saved — please re-run calibration looking straight at each target',
+            'interiorMeanErrorPx': round(interior_mean, 1),
+            'edgeMeanErrorPx': round(edge_mean, 1),
+            'hint': 'cross-validation error too high (interior >120px or edge >220px); model NOT saved — please re-run calibration looking straight at each target',
         }), flush=True)
         return 4
 

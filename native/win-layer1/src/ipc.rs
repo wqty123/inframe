@@ -698,7 +698,9 @@ mod platform {
             )));
         }
         for acceptor in acceptors {
-            let _ = acceptor.await;
+            if let Err(err) = acceptor.await {
+            tracing::error!(error = %err, "named pipe acceptor task panicked; pool capacity degraded");
+        }
         }
         Ok(())
     }

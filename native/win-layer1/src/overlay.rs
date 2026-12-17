@@ -1193,15 +1193,25 @@ mod platform {
                         // Device loss / transient failure: re-attempt with a 30s backoff
                         // instead of permanently disabling the GPU path (issue #68).
                         let dropped = DCOMP_LAST_DROP_MS.with(|c| c.get());
-                        if dropped == 0 || now_ms().saturating_sub(dropped) < 30_000 {
+                        // dropped == 0 means no failure has ever been recorded; only a
+                        // recent failure blocks the retry (issue #69: the first creation
+                        // failure must start the backoff clock, never freeze it at 0).
+                        if dropped != 0 && now_ms().saturating_sub(dropped) < 30_000 {
                             return false;
                         }
                         attempted.set(false);
                     }
                     attempted.set(true);
                     let created = crate::overlay_dcomp::DcompPipeline::create(hwnd, width as u32, height as u32);
+                    let ok = created.is_some();
                     *slot.borrow_mut() = created;
-                    slot.borrow().is_some()
+                    if !ok {
+                        // Start the backoff clock on every failed attempt — otherwise a
+                        // first-attempt failure leaves the timestamp at 0 and the retry
+                        // never fires (issue #69).
+                        DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
+                    }
+                    ok
                 });
                 if !ready {
                     return false;

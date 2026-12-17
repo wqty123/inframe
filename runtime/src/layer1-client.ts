@@ -1034,10 +1034,19 @@ export class Layer1RuntimeConnector {
     }
     if (native.inputNacks?.length) {
       this.runtime.ingestInputNacks(native.inputNacks);
-      for (const streamId of this.runtime.overlay.activeStreams()) {
-        const cancel: PaintOp = { op: 'cancelled', streamId };
-        this.runtime.paint(cancel);
-        void this.client.paint(cancel).catch(() => {});
+      // Preemption semantics are strictly split (issue #70): physical mouse motion and
+      // wheel exist ONLY to abort input automation (inframe.act / SendInput) — they must
+      // never cancel passive visual streaming, or a user scrolling the PDF while a
+      // diagram streams in would kill the render mid-flight. Even button presses must
+      // not cancel: clicking a quiz option is exactly how the user engages with streamed
+      // interactive content. Only an explicit Escape shows the intent to dismiss.
+      const explicitDismiss = native.inputNacks.some((event) => event.kind === 'esc');
+      if (explicitDismiss) {
+        for (const streamId of this.runtime.overlay.activeStreams()) {
+          const cancel: PaintOp = { op: 'cancelled', streamId };
+          this.runtime.paint(cancel);
+          void this.client.paint(cancel).catch(() => {});
+        }
       }
     }
     if (native.pointer) {

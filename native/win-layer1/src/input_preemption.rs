@@ -247,6 +247,17 @@ unsafe fn hook_thread_main() {
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
         let keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
         if mouse_hook.is_err() || keyboard_hook.is_err() {
+            // Half-success rollback (issue #70): release whichever hook did install —
+            // an orphaned low-level mouse hook keeps firing into a process that can no
+            // longer service it — and reset HOOK_THREAD_ID so a later restart is possible.
+            use windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+            if let Ok(hook) = &mouse_hook {
+                let _ = UnhookWindowsHookEx(*hook);
+            }
+            if let Ok(hook) = &keyboard_hook {
+                let _ = UnhookWindowsHookEx(*hook);
+            }
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
             tracing::warn!("failed to install low-level input preemption hooks");
             return;
         }
