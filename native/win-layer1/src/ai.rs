@@ -543,11 +543,32 @@ impl OpenSeeFaceGaze {
         // head-pose-invariant eye-relative features. Crop-space coordinates compress the
         // usable signal into a few percent of range and let crop alignment noise dominate,
         // which is what made affine screen calibration diverge in practice.
-        let (right_fx, right_fy) = right_transform.normalized_pupil_feature(
+        // Feature space selection: `corner` (default before) uses head-pose-invariant
+        // pupil offsets relative to the eye corners. In practice users move their head
+        // horizontally when looking across the screen, so the invariant features erase
+        // exactly the dominant horizontal gaze signal (measured: eyeX flat across the
+        // whole width). `frame` keeps the pupil position in full camera-frame
+        // coordinates (normalized 0..1), letting natural head motion contribute signal;
+        // it is the default because it is what webcam gaze trackers rely on.
+        let frame_mode = std::env::var("INFRAME_GAZE_FEATURES")
+            .map(|value| value != "corner")
+            .unwrap_or(true);
+        let (frame_w, frame_h) = (frame.width.max(1) as f32, frame.height.max(1) as f32);
+        let project = |transform: &EyeCropTransform, crop_x: f32, crop_y: f32| {
+            if frame_mode {
+                let (fx, fy) = transform.pupil_to_frame(crop_x, crop_y);
+                (fx / frame_w, fy / frame_h)
+            } else {
+                transform.normalized_pupil_feature(crop_x, crop_y)
+            }
+        };
+        let (right_fx, right_fy) = project(
+            &right_transform,
             crop_features.right_x_norm * 32.0,
             crop_features.right_y_norm * 32.0,
         );
-        let (left_fx, left_fy) = left_transform.normalized_pupil_feature(
+        let (left_fx, left_fy) = project(
+            &left_transform,
             crop_features.left_x_norm * 32.0,
             crop_features.left_y_norm * 32.0,
         );

@@ -315,7 +315,7 @@ fn gaze_calibration_file_path() -> Option<PathBuf> {
             std::env::var_os("USERPROFILE").map(|home| {
                 PathBuf::from(home)
                     .join(".inframe")
-                    .join("gaze-calibration-v2.json")
+                    .join("gaze-calibration-v3.json")
             })
         })
 }
