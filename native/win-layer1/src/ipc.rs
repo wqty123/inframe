@@ -808,10 +808,17 @@ mod platform {
             let mut encoded =
                 encode_response(&response).map_err(|err| format!("IPC encode failed: {err}"))?;
             encoded.push('\n');
-            write_half
-                .write_all(encoded.as_bytes())
-                .await
-                .map_err(|err| format!("IPC write failed: {err}"))?;
+            // A write that cannot complete within a few seconds means the client is
+            // frozen or dead-but-not-closed (suspended process, jammed event loop).
+            // Dropping the connection then is a feature, not a failure: it releases the
+            // connection-scoped Job Object so the kernel reaps that client's helpers.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                write_half.write_all(encoded.as_bytes()),
+            )
+            .await
+            .map_err(|_| "IPC write timed out; dropping frozen client".to_string())?
+            .map_err(|err| format!("IPC write failed: {err}"))?;
         }
         Ok(())
     }
