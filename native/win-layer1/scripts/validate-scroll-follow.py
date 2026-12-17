@@ -69,12 +69,20 @@ result = None
 initial_ratio = None
 try:
     # First windowInfo intentionally starts the asynchronous cross-process UIA probe. The
-    # second call reads the cached result without blocking either IPC or overlay rendering.
+    # probe scans the full UIA subtree and can take several seconds on dense trees (the
+    # fixture hosts 400 text blocks), so poll the cache instead of assuming a fixed delay.
     pipe.rpc('layer1.windowInfo', {'hwnd': hwnd})
-    time.sleep(0.8)
-    info = pipe.rpc('layer1.windowInfo', {'hwnd': hwnd})
-    initial_ratio = info.get('scrollYRatio')
-    view_percent = info.get('scrollYViewPercent')
+    info = {}
+    initial_ratio = None
+    view_percent = None
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        time.sleep(0.75)
+        info = pipe.rpc('layer1.windowInfo', {'hwnd': hwnd})
+        initial_ratio = info.get('scrollYRatio')
+        view_percent = info.get('scrollYViewPercent')
+        if initial_ratio is not None and view_percent and view_percent < 100:
+            break
     if initial_ratio is None or not view_percent or view_percent >= 100:
         raise RuntimeError(f'host does not expose a usable vertical scroll ratio: {info}')
 

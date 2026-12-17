@@ -153,7 +153,15 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
     };
     if should_refresh {
         std::thread::spawn(move || {
-            let state = query_scroll_state(hwnd_value);
+            // A panic inside the UIA probe must never leak out of the worker: the pending
+            // entry would never be cleared, permanently poisoning this hwnd into a
+            // last-known-None state. Probe failures are still cached so the realtime
+            // caller retries on the next staleness window instead of hot-looping UIA.
+            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
+                .unwrap_or_else(|_| {
+                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
+                    None
+                });
             if let Some(cache) = CACHE.get() {
                 if let Ok(mut cache) = cache.lock() {
                     cache.entries.insert(hwnd_value, (Instant::now(), state));

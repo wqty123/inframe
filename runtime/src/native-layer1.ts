@@ -740,6 +740,9 @@ export interface Layer1RuntimeConnectorOptions {
    * this false for deterministic pixel measurements; production leaves it enabled.
    */
   readonly reflexInk?: boolean;
+  /** Live webcam gaze ingestion. Validation harnesses disable this so the cursor is the
+   *  deterministic attention source; production leaves it enabled. */
+  readonly gaze?: boolean;
   readonly pollMs?: number;
   /** Expensive UIA/OCR scene refresh cadence; hotkey/gaze/ASR events still use pollMs. */
   readonly scenePollMs?: number;
@@ -1579,6 +1582,7 @@ export class Layer1RuntimeConnector {
   }
 
   private ingestGazeSamples(native: NativeObserveResult): void {
+    if (this.options.gaze === false) return;
     const width = native.capture?.width ?? 0;
     const height = native.capture?.height ?? 0;
     if (!(width > 0) || !(height > 0) || native.gazeSamples.length === 0) return;

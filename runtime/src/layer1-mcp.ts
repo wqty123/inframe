@@ -16,6 +16,7 @@ import {
 export interface Layer1McpRuntimeOptions {
   /** Automatic L0 glints/cognitive hints; validation harnesses disable for deterministic pixels. */
   readonly reflexInk?: boolean;
+  readonly gaze?: boolean;
   readonly runtime?: InframeRuntimeOptions;
   readonly client?: WindowsLayer1IpcClientOptions;
   readonly server?: Omit<InframeMcpServerOptions, 'actionDriver' | 'paintSink'>;
@@ -52,6 +53,7 @@ export async function startLayer1McpRuntime(
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.observe !== undefined ? { observe: options.observe } : {}),
     ...(options.reflexInk !== undefined ? { reflexInk: options.reflexInk } : {}),
+    ...(options.gaze !== undefined ? { gaze: options.gaze } : {}),
   });
   runtime.setSpatialOverlayListener(async (op) => {
     const prepared = await connector.preparePaintOp(op);

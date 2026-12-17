@@ -33,6 +33,7 @@ const spatialLayerFS = await openSqliteSpatialLayerFS(path.join(dataDir, 'spatia
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
   ...(process.env.INFRAME_REFLEX_INK === '0' ? { reflexInk: false } : {}),
+  ...(process.env.INFRAME_GAZE === '0' ? { gaze: false } : {}),
   runtime: {
     permissionMode,
     ledger,
