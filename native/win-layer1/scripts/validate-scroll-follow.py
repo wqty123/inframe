@@ -67,7 +67,13 @@ $best.SetScrollPercent(-1,%s)
     last_error = None
     for attempt in range(4):
         try:
-            subprocess.check_output(['powershell','-NoProfile','-Command',ps], stderr=subprocess.STDOUT)
+            # A visible powershell console would steal foreground from the fixture and the
+            # overlay would hide the anchored ink by design; spawn it windowless instead.
+            subprocess.check_output(
+                ['powershell','-NoProfile','-WindowStyle','Hidden','-Command',ps],
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
             return
         except subprocess.CalledProcessError as error:
             last_error = error
