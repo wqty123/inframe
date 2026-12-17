@@ -683,6 +683,29 @@ mod platform {
     pub async fn run_ipc_server(
         daemon: Arc<Layer1Daemon>,
         shutdown_tx: watch::Sender<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        // Instance pool: a single-instance acceptor makes every concurrent client race
+        // ERROR_PIPE_BUSY in the window between connect and re-creation (test suites and
+        // the MCP long-lived connection hit this constantly). Four independent accept
+        // loops mean four simultaneous connects are served without client-side waiting.
+        let mut acceptors = Vec::new();
+        for _ in 0..4 {
+            acceptors.push(tokio::spawn(accept_loop(
+                daemon.clone(),
+                shutdown_tx.clone(),
+                shutdown_rx.clone(),
+            )));
+        }
+        for acceptor in acceptors {
+            let _ = acceptor.await;
+        }
+        Ok(())
+    }
+
+    async fn accept_loop(
+        daemon: Arc<Layer1Daemon>,
+        shutdown_tx: watch::Sender<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
         loop {
