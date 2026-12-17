@@ -47,12 +47,100 @@ fn query_win32_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
 }
 
 #[cfg(windows)]
+fn scroll_state_from_pattern(pattern: &uiautomation::patterns::UIScrollPattern) -> Option<ScrollState> {
+    let vertically_scrollable = pattern.is_vertically_scrollable().unwrap_or(false);
+    let horizontally_scrollable = pattern.is_horizontally_scrollable().unwrap_or(false);
+    if !vertically_scrollable && !horizontally_scrollable {
+        return None;
+    }
+    let ratio = |percent: f64| {
+        (percent.is_finite() && percent >= 0.0).then_some((percent / 100.0) as f32)
+    };
+    let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
+    let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
+    if x_ratio.is_none() && y_ratio.is_none() {
+        return None;
+    }
+    Some(ScrollState {
+        x_ratio,
+        y_ratio,
+        x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
+        y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
+    })
+}
+
+#[cfg(windows)]
+/// Fast path: the scrollable viewport of a document host almost always contains the host's
+/// client-center point, so element-from-point plus a short ancestor walk finds it in
+/// O(depth) cross-process calls instead of an O(tree) full-subtree scan. Dense hosts (a
+/// browser or a WPF document with hundreds of realized elements) take seconds for the
+/// subtree scan; this walk returns in milliseconds.
+fn query_uia_scroll_state_by_point(
+    automation: &uiautomation::UIAutomation,
+    hwnd_value: isize,
+) -> Option<ScrollState> {
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::{Handle as UiaHandle, Point};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let hwnd = HWND(hwnd_value as *mut core::ffi::c_void);
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let mut center = POINT {
+        x: (rect.right - rect.left) / 2,
+        y: (rect.bottom - rect.top) / 2,
+    };
+    if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
+        return None;
+    }
+    let host_element = automation
+        .element_from_handle(UiaHandle::from(hwnd_value))
+        .ok()?;
+    let hit = automation
+        .element_from_point(Point::new(center.x, center.y))
+        .ok()?;
+    // Walk upward from the hit element, stopping at the host boundary, testing each
+    // ancestor for a genuinely scrollable pattern.
+    let mut current = Some(hit);
+    for _ in 0..14 {
+        let element = current?;
+        if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
+            if let Some(state) = scroll_state_from_pattern(&pattern) {
+                return Some(state);
+            }
+        }
+        let runtime_id_hit = element.get_runtime_id().unwrap_or_default();
+        let runtime_id_host = host_element.get_runtime_id().unwrap_or_default();
+        if !runtime_id_hit.is_empty() && runtime_id_hit == runtime_id_host {
+            break;
+        }
+        // Parent walk via a raw tree walker restricted to the control view.
+        let walker = automation.get_control_view_walker().ok();
+        current = match walker {
+            Some(walker) => walker.get_parent(&element).ok(),
+            None => None,
+        };
+        if current.is_none() {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     use uiautomation::patterns::UIScrollPattern;
     use uiautomation::types::{Handle as UiaHandle, TreeScope, UIProperty};
     use uiautomation::UIAutomation;
 
     let automation = UIAutomation::new().ok()?;
+    if let Some(state) = query_uia_scroll_state_by_point(&automation, hwnd_value) {
+        return Some(state);
+    }
     let element = automation
         .element_from_handle(UiaHandle::from(hwnd_value))
         .ok()?;
