@@ -69,6 +69,10 @@ try:
         started=time.perf_counter()
         details,rewind_rpc_ms=tool('inframe.act',{'action':{'id':f'rewind-visual-{trial}','kind':'spatial.rewind','summary':'rewind visual note','irreversible':False,'payload':{'hostKey':HOST,'steps':1}}})
         rewind_total_ms=(time.perf_counter()-started)*1000
+        # Flip-model swapchains composite at the next vsync: the restored frame is
+        # guaranteed visible within one frame interval (~16.7ms at 60Hz), not at RPC
+        # return. 50ms covers three frames of worst-case composition latency.
+        time.sleep(.05)
         after=center_color()
         time.sleep(.06)
         settled=center_color()
