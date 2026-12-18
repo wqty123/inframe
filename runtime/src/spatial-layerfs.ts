@@ -147,12 +147,22 @@ export class InMemorySpatialLayerFS {
       // begin upserts the stream entry under its streamId so spatial commits capture it.
       const { streamId } = op;
       const existing = workspace.entries.get(streamId);
+      // Full field passthrough (issue #79): dropping anchor/style/semantics/image/
+      // leaderTo/zIndex/ttlMs meant restored cards lost anchoring and adaptive styling.
+      const { streamId: _sid, op: _kind, ...upsertFields } = op;
       workspace.entries.set(streamId, {
         entryId: streamId,
-        op: { op: 'upsert', id: streamId, rect: op.rect, kind: op.kind, content: op.content, ...(op.quiz ? { quiz: op.quiz } : {}), ...(op.diagram ? { diagram: op.diagram } : {}) },
+        op: { ...upsertFields, op: 'upsert', id: streamId },
         createdTs: existing?.createdTs ?? nowTs,
         updatedTs: nowTs,
         ...(op.anchor ? { semanticAnchor: `hwnd:${op.anchor.hwnd}` } : {}),
+      });
+      // Streaming mutations are undoable AND mark the workspace dirty (issue #79): the
+      // commit fast-path keys off undoStack emptiness, so without this every streamed
+      // card after the first commit was silently never persisted.
+      workspace.undoStack.push(() => {
+        if (existing) workspace.entries.set(streamId, existing);
+        else workspace.entries.delete(streamId);
       });
     } else if (op.op === 'delta' || op.op === 'ready') {
       // Merge streaming mutations into the existing entry exactly like the compositor.
@@ -180,14 +190,27 @@ export class InMemorySpatialLayerFS {
             content,
             ...(op.rect !== undefined ? { rect: op.rect } : {}),
             ...(op.kind !== undefined ? { kind: op.kind } : {}),
+            ...(op.zIndex !== undefined ? { zIndex: op.zIndex } : {}),
+            ...(op.anchor !== undefined ? { anchor: op.anchor } : {}),
+            ...(op.style !== undefined ? { style: op.style } : {}),
+            ...(op.semantics !== undefined ? { semantics: op.semantics } : {}),
+            ...(op.image !== undefined ? { image: op.image } : {}),
+            ...(op.leaderTo !== undefined ? { leaderTo: op.leaderTo } : {}),
             ...(op.quiz !== undefined ? { quiz: op.quiz } : {}),
             ...(diagram !== undefined ? { diagram } : {}),
           },
           updatedTs: nowTs,
         });
+        workspace.undoStack.push(() => {
+          workspace.entries.set(streamId, existing);
+        });
       }
     } else if (op.op === 'cancelled') {
+      const existing = workspace.entries.get(op.streamId);
       workspace.entries.delete(op.streamId);
+      workspace.undoStack.push(() => {
+        if (existing) workspace.entries.set(op.streamId, existing);
+      });
     } else if (op.op === 'clear_all') {
       const before = new Map(workspace.entries);
       workspace.entries.clear();

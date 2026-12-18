@@ -50,11 +50,16 @@ pub fn text_selection_async() -> TextSelectionState {
         /// permanently killing selection sensing. After 3s the query is declared lost —
         /// the leaked thread finishes whenever the far end responds, harmlessly.
         pending_since: Option<Instant>,
+        /// Monotonic generation counter (issue #79): a wedged thread that wakes after
+        /// the watchdog fired must never overwrite fresher state nor clear the pending
+        /// flag of its replacement query.
+        pending_gen: u64,
     }
 
     static CACHE: OnceLock<Mutex<SelectionCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(SelectionCache::default()));
     let mut should_refresh = false;
+    let mut should_refresh_gen = 0_u64;
     let cached = if let Ok(mut cache) = cache.lock() {
         let stale = cache
             .state
@@ -75,13 +80,16 @@ pub fn text_selection_async() -> TextSelectionState {
         if stale && !cache.pending {
             cache.pending = true;
             cache.pending_since = Some(Instant::now());
+            cache.pending_gen = cache.pending_gen.wrapping_add(1);
             should_refresh = true;
+            should_refresh_gen = cache.pending_gen;
         }
         cache.state.as_ref().map(|(_, state)| state.clone())
     } else {
         None
     };
     if should_refresh {
+        let my_gen = should_refresh_gen;
         std::thread::spawn(move || {
             let state = TextSelectionState {
                 text: query_text_selection_now(),
@@ -89,8 +97,15 @@ pub fn text_selection_async() -> TextSelectionState {
             };
             if let Some(cache) = CACHE.get() {
                 if let Ok(mut cache) = cache.lock() {
-                    cache.state = Some((Instant::now(), state));
-                    cache.pending = false;
+                    // Generation guard (issue #79): only the latest query may write back.
+                    // A stale thread resuming after the watchdog fired would otherwise
+                    // clobber fresher state and break the replacement query's reentrancy
+                    // protection.
+                    if cache.pending_gen == my_gen {
+                        cache.state = Some((Instant::now(), state));
+                        cache.pending = false;
+                        cache.pending_since = None;
+                    }
                 }
             }
         });

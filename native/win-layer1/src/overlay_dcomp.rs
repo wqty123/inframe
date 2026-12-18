@@ -298,6 +298,11 @@ impl DcompPipeline {
     /// End the frame and present with the given dirty rects
     /// (empty slice = whole surface). Returns false on device loss.
     pub fn end_frame(&mut self, dirty_rects: &[windows::Win32::Foundation::RECT]) -> bool {
+        // Frame-boundary scratch eviction (issue #79): safe point to shrink the cache —
+        // no draw in this frame can still reference the evicted bitmaps.
+        if self.glow_scratch.len() > 48 {
+            self.glow_scratch.clear();
+        }
         unsafe {
             if self.context.EndDraw(None, None).is_err() {
                 self.context.SetTarget(None);
@@ -478,16 +483,20 @@ impl DcompPipeline {
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
             return false;
         }
+        // Alpha quantized to 16 levels (issue #79): breathing glints modulate alpha every
+        // frame, and a full-precision key forced a fresh GPU bitmap allocation per frame.
         let key = (
             w,
             h,
             rgb,
-            (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+            (alpha.clamp(0.0, 1.0) * 15.0).round() as u8,
             (radius * 2.0) as u16,
         );
         unsafe {
             if !self.glow_scratch.contains_key(&key) {
-                if self.glow_scratch.len() > 24 {
+                // Eviction happens at frame boundaries (see end_frame); mid-prepare
+                // clearing wiped scratches the SAME frame still needed.
+                if self.glow_scratch.len() > 64 {
                     self.glow_scratch.clear();
                 }
                 let props = D2D1_BITMAP_PROPERTIES1 {
@@ -559,7 +568,7 @@ impl DcompPipeline {
                 w,
                 h,
                 rgb,
-                (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+                (alpha.clamp(0.0, 1.0) * 15.0).round() as u8,
                 (radius * 2.0) as u16,
             );
             let scratch = match self.glow_scratch.get(&key) {
