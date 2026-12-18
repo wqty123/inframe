@@ -150,6 +150,28 @@ pub fn request_repaint() {
 #[cfg(not(windows))]
 pub fn request_repaint() {}
 
+/// Push a UI event into the shared observe queue — used by both the native quiz
+/// hit-test path and the L1 WebView2 host page's reverse channel (issue #79).
+#[cfg(windows)]
+pub fn emit_ui_event(card_id: String, action: String, selected_ids: Option<Vec<String>>) {
+    if let Ok(mut reg) = quiz_registry().lock() {
+        reg.events.push(crate::protocol::UiEvent {
+            card_id,
+            action,
+            selected_ids,
+            latency_ms: None,
+            ts_ms: now_ms(),
+        });
+        if reg.events.len() > 64 {
+            let overflow = reg.events.len() - 64;
+            reg.events.drain(0..overflow);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn emit_ui_event(_card_id: String, _action: String, _selected_ids: Option<Vec<String>>) {}
+
 /// Physical click hit-test from the LL mouse hook. Toggles the selection and emits a
 /// UiEvent. Pair-consumption of the click itself happens in the hook (issue #72).
 #[cfg(windows)]

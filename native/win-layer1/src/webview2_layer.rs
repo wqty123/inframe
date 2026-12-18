@@ -23,7 +23,7 @@ mod platform {
     };
     use webview2_com::{
         CreateCoreWebView2CompositionControllerCompletedHandler,
-        CreateCoreWebView2EnvironmentCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler,
     };
     use windows062::core::Interface;
     use windows062::Win32::Foundation::{E_POINTER, HWND};
@@ -187,6 +187,50 @@ mod platform {
             webview
                 .Navigate(windows062::core::PCWSTR::from_raw(url_wide.as_ptr()))
                 .map_err(|err| format!("initial navigation failed: {err}"))?;
+
+            // Reverse channel (issue #79): the host page posts component interactions
+            // (quiz answers, slider drags, hit-region reports) as JSON web messages;
+            // forward them into the shared uiEvents queue consumed by inframe.observe.
+            // The handler must stay alive for the WebView's lifetime — leak it with the
+            // layer, same as the controller.
+            let handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
+                if let Some(args) = args {
+                    unsafe {
+                        let mut raw = windows062::core::PWSTR::null();
+                        if args.WebMessageAsJson(&mut raw).is_ok() && !raw.is_null() {
+                            let message = webview2_com::take_pwstr(raw);
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
+                                let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                if kind == "quiz_submit" || kind == "interaction" {
+                                    let card_id = value
+                                        .get("cardId")
+                                        .or_else(|| value.get("card_id"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let action = value
+                                        .get("action")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(kind)
+                                        .to_string();
+                                    let selected = value
+                                        .get("selectedIds")
+                                        .or_else(|| value.get("selected_ids"))
+                                        .and_then(|v| v.as_array())
+                                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
+                                    crate::overlay::emit_ui_event(card_id, action, selected);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let mut token: i64 = 0;
+            if let Err(err) = unsafe { webview.add_WebMessageReceived(&handler, &mut token) } {
+                tracing::warn!("L1 WebMessageReceived subscription failed: {err}");
+            }
+            std::mem::forget(handler);
 
             WV2_WEBVIEW.with(|cell| {
                 *cell.borrow_mut() = Some(webview);
