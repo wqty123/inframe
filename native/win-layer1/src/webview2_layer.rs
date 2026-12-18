@@ -99,10 +99,15 @@ mod platform {
     }
 
     fn queue_mouse_forward_data(kind: i32, data: i32, x: i32, y: i32) {
+        let mut queued = false;
         if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
             if queue.len() < 256 {
                 queue.push((kind, data, x, y));
+                queued = true;
             }
+        }
+        if queued {
+            crate::overlay::request_repaint();
         }
     }
 
@@ -114,11 +119,19 @@ mod platform {
 
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
     pub fn queue_json(json: String) {
+        let mut queued = false;
         if let Ok(mut outbox) = WV2_OUTBOX.lock() {
             // Bound the queue: a wedged overlay thread must not grow memory without limit.
             if outbox.len() < 256 {
                 outbox.push(json);
+                queued = true;
             }
+        }
+        if queued {
+            // The overlay thread sleeps in GetMessageW between paints — without a wake
+            // the message (ink keystrokes, lifecycle teardown) starves until unrelated
+            // overlay traffic happens by. The REGION message doubles as the pump tick.
+            crate::overlay::request_repaint();
         }
     }
 

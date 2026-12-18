@@ -22,6 +22,35 @@ pub fn ink_active() -> bool {
     INK_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Active ink anchor points in physical screen coordinates (issue #96 window-region
+/// fix): the overlay window is hard-clipped by SetWindowRgn to the union of patch
+/// rects, so zero-chrome ink text outside any patch would be invisible no matter
+/// how correctly the host page renders it. Each activation registers a generous
+/// region reservation (text grows rightward from the caret); submit/deactivate
+/// clears the set.
+static INK_POINTS: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn ink_region_rects() -> Vec<(i32, i32, i32, i32)> {
+    INK_POINTS
+        .lock()
+        .map(|pts| pts.iter().map(|&(x, y)| (x - 4, y - 6, 560, 44)).collect())
+        .unwrap_or_default()
+}
+
+fn ink_note_point(x: i32, y: i32) {
+    if let Ok(mut pts) = INK_POINTS.lock() {
+        if pts.len() < 32 {
+            pts.push((x, y));
+        }
+    }
+}
+
+fn ink_clear_points() {
+    if let Ok(mut pts) = INK_POINTS.lock() {
+        pts.clear();
+    }
+}
+
 pub fn ink_set_active(active: bool) {
     INK_ACTIVE.store(active, Ordering::Relaxed);
     INK_SINCE_MS.store(if active { crate::input_preemption::now_ms() } else { 0 }, Ordering::Relaxed);
@@ -75,6 +104,8 @@ pub fn foreground_is_text_editable() -> bool {
 #[cfg(windows)]
 pub fn ink_activate_at(x: i32, y: i32) {
     ink_set_active(true);
+    ink_note_point(x, y);
+    crate::overlay::request_repaint();
     crate::webview2_layer::queue_json(
         serde_json::json!({
             "kind": "ink_activate",
@@ -98,6 +129,8 @@ pub fn ink_forward_key(vk: u32, down: bool) {
 
 pub fn ink_deactivate() {
     ink_set_active(false);
+    ink_clear_points();
+    crate::overlay::request_repaint();
     crate::webview2_layer::queue_json(
         serde_json::json!({ "kind": "ink_deactivate" }).to_string(),
     );

@@ -466,6 +466,24 @@ impl Layer1Daemon {
                     Err(err) => RpcResponse::err(id, -32040, err),
                 }
             }
+            "layer1.debugHostMessage" => {
+                // Host-page loopback test channel: queue a raw JSON message into the
+                // L1 host page exactly as the production paths do — lets probes verify
+                // ink/quiz/live-surface rendering without physical input.
+                // ink_activate must flow through the daemon-side activation path:
+                // zero-chrome ink requires window-region reservations (SetWindowRgn
+                // clips everything outside patch geometry), which only ink_activate_at
+                // registers. Raw-queueing it would test a path that can never work.
+                let msg = request.params.get("message").cloned().unwrap_or(Value::Null);
+                if msg.get("kind").and_then(|k| k.as_str()) == Some("ink_activate") {
+                    let x = msg.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let y = msg.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    crate::spatial_ink::ink_activate_at(x, y);
+                } else {
+                    crate::webview2_layer::queue_json(msg.to_string());
+                }
+                RpcResponse::ok(id, serde_json::json!({"ok": true}))
+            }
             "layer1.documentText" => {
                 // PDF text-layer direct read (issue #89 P2): exact text without OCR.
                 // `path` may be omitted when `uri` is a document URI the daemon can

@@ -3012,6 +3012,12 @@ mod platform {
                 combine_rect_into_region(&mut region, patch_rect, origin_x, origin_y);
             }
         }
+        // Spatial ink reservations (issue #96): zero-chrome ink text lives outside
+        // patch geometry by design — without these rects the window region hard-clips
+        // it invisible.
+        for (ix, iy, iw, ih) in crate::spatial_ink::ink_region_rects() {
+            combine_rect_into_region(&mut region, Rect { x: ix, y: iy, width: iw, height: ih }, origin_x, origin_y);
+        }
         push_l1_layout_sync(&l1_layout);
         let region = region.unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
         let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
