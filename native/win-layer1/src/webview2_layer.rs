@@ -33,12 +33,67 @@ mod platform {
             const { std::cell::RefCell::new(None) };
         static WV2_CONTROLLER2: std::cell::RefCell<Option<ICoreWebView2Controller2>> =
             const { std::cell::RefCell::new(None) };
+        static WV2_COMPOSITION_CONTROLLER: std::cell::RefCell<Option<ICoreWebView2CompositionController>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// Page-readiness gate (issue #81): messages posted before the host page signals
     /// `{"kind":"host_ready"}` must stay queued — the first paint batch would otherwise
     /// post into a page whose message listener is not registered yet and be lost forever.
     static PAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    // ------------------------------------------------------------------
+    // Hit-region forwarding (issue #81 upgrade A): the host page reports
+    // interactive component rects; the LL mouse hook hit-tests physical clicks
+    // against them. Clicks inside a region are swallowed and replayed into the
+    // WebView through SendMouseInput — zero focus change, zero cursor motion.
+    // ------------------------------------------------------------------
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct HitRegion {
+        pub x: i32,
+        pub y: i32,
+        pub width: i32,
+        pub height: i32,
+    }
+
+    static HIT_REGIONS: std::sync::Mutex<Vec<HitRegion>> = std::sync::Mutex::new(Vec::new());
+
+    /// Mouse events queued by the hook thread for the overlay thread to forward —
+    /// SendMouseInput is thread-affine to the composition controller's thread.
+    /// Fields: (kind, x, y). kind uses COREWEBVIEW2_MOUSE_EVENT_KIND numeric values.
+    static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<(i32, i32, i32)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub fn replace_hit_regions(regions: Vec<HitRegion>) {
+        if let Ok(mut guard) = HIT_REGIONS.lock() {
+            guard.clear();
+            guard.extend(regions.into_iter().take(512));
+        }
+    }
+
+    /// Non-blocking hit test safe for the global hook path.
+    pub fn hit_test(x: i32, y: i32) -> bool {
+        match HIT_REGIONS.try_lock() {
+            Ok(regions) => regions.iter().any(|region| {
+                x >= region.x
+                    && x < region.x + region.width
+                    && y >= region.y
+                    && y < region.y + region.height
+            }),
+            Err(_) => false,
+        }
+    }
+
+    /// Queue a mouse event for forwarding into the WebView2 layer. The overlay
+    /// thread drains the queue during its message loop.
+    pub fn queue_mouse_forward(kind: i32, x: i32, y: i32) {
+        if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
+            if queue.len() < 256 {
+                queue.push((kind, x, y));
+            }
+        }
+    }
 
     /// Cross-thread render outbox: IPC handlers on any thread queue component JSON here,
     /// the overlay thread drains it inside its message loop and posts into the page.
@@ -60,6 +115,39 @@ mod platform {
     /// (the thread that ran `try_create`); a no-op everywhere else and when the layer
     /// is absent or outbox empty.
     pub fn pump_outbox() {
+        // Forward queued mouse input first — clicks swallowed by the hook are user-visible
+        // interactions and must not wait behind paint traffic. Runs on the overlay thread,
+        // which owns the composition controller.
+        let forwards: Vec<(i32, i32, i32)> = match MOUSE_FORWARD_QUEUE.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => Vec::new(),
+        };
+        if !forwards.is_empty() {
+            WV2_CONTROLLER2.with(|cell| {
+                let borrow = cell.borrow();
+                let Some(controller) = borrow.as_ref() else { return };
+                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                    COREWEBVIEW2_MOUSE_EVENT_KIND, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS,
+                };
+                WV2_COMPOSITION_CONTROLLER.with(|ccell| {
+                    let cborrow = ccell.borrow();
+                    let Some(composition) = cborrow.as_ref() else { return };
+                    for (kind, x, y) in forwards.iter().copied() {
+                        unsafe {
+                            if let Err(e) = composition.SendMouseInput(
+                                COREWEBVIEW2_MOUSE_EVENT_KIND(kind),
+                                COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
+                                0,
+                                windows062::Win32::Foundation::POINT { x, y },
+                            ) {
+                                tracing::warn!("L1 SendMouseInput forward failed: {e}");
+                            }
+                        }
+                    }
+                });
+                let _ = controller;
+            });
+        }
         // Hold everything until the page signals readiness (issue #81): draining into a
         // scriptless page silently destroys the first paint batch.
         if !PAGE_READY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -265,6 +353,9 @@ mod platform {
             WV2_CONTROLLER2.with(|cell| {
                 *cell.borrow_mut() = Some(controller2.clone());
             });
+            WV2_COMPOSITION_CONTROLLER.with(|cell| {
+                *cell.borrow_mut() = Some(controller.clone());
+            });
 
             let url_wide = wide(&url);
             webview
@@ -284,6 +375,30 @@ mod platform {
                             let message = webview2_com::take_pwstr(raw);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
                                 let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                if kind == "hit_regions" {
+                                    let regions = value
+                                        .get("rects")
+                                        .and_then(|v| v.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|entry| {
+                                                    let num = |key: &str| {
+                                                        entry.get(key).and_then(|v| {
+                                                            v.as_f64().or_else(|| v.as_i64().map(|n| n as f64))
+                                                        })
+                                                    };
+                                                    Some(HitRegion {
+                                                        x: num("x")? as i32,
+                                                        y: num("y")? as i32,
+                                                        width: num("width").or_else(|| num("w"))? as i32,
+                                                        height: num("height").or_else(|| num("h"))? as i32,
+                                                    })
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    replace_hit_regions(regions);
+                                }
                                 if kind == "host_ready" {
                                     PAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
                                     tracing::info!("L1 host page ready — flushing buffered messages");
@@ -332,7 +447,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{is_live, pump_outbox, queue_json, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, pump_outbox, queue_json, queue_mouse_forward, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -350,6 +465,14 @@ pub fn resize_bounds(_width: i32, _height: i32) {}
 pub fn is_live() -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn hit_test(_x: i32, _y: i32) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn queue_mouse_forward(_kind: i32, _x: i32, _y: i32) {}
 
 #[cfg(not(windows))]
 pub fn set_visible(_visible: bool) {}

@@ -265,6 +265,17 @@ unsafe fn hook_thread_main() {
                         // event — it must neither advance INPUT_EVENT_SEQ nor emit input.nack,
                         // otherwise answering a quiz kills a concurrently prepared act.
                         if wparam.0 as u32 == WM_LBUTTONDOWN {
+                            // L1 hit-region routing (issue #81 upgrade A): physical clicks
+                            // inside an interactive L1 component are swallowed and replayed
+                            // into the WebView through SendMouseInput — zero focus change,
+                            // zero cursor motion, and the underlying app never sees them.
+                            // Everything outside the regions passes through untouched.
+                            if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
+                                crate::webview2_layer::queue_mouse_forward(513, hook.pt.x, hook.pt.y);
+                                QUIZ_CLICK_SWALLOWED.store(1, Ordering::SeqCst);
+                                crate::overlay::request_repaint();
+                                return LRESULT(1);
+                            }
                             // Interactive-card routing (issue #72): when a click lands on a
                             // quiz option the overlay consumes the down/up pair — otherwise
                             // the same click would punch through to the PDF/browser beneath
@@ -280,6 +291,7 @@ unsafe fn hook_thread_main() {
                         }
                         if wparam.0 as u32 == WM_LBUTTONUP {
                             if QUIZ_CLICK_SWALLOWED.swap(0, Ordering::SeqCst) != 0 {
+                                crate::webview2_layer::queue_mouse_forward(514, hook.pt.x, hook.pt.y);
                                 return LRESULT(1);
                             }
                         }
