@@ -297,6 +297,29 @@ interface PaintUpsertFields {
     readonly caption?: string;
     readonly opticalBlend?: boolean;
   };
+  /** Live Surface (issue #91): parametric curve + sliders / draggable nodes,
+   * recomputed locally in the L1 host at display refresh — zero LLM round trips. */
+  readonly liveSurface?: {
+    readonly sliders?: ReadonlyArray<{
+      readonly id: string;
+      readonly label?: string;
+      readonly min?: number;
+      readonly max?: number;
+      readonly step?: number;
+      readonly value?: number;
+    }>;
+    readonly expression?: string;
+    readonly xRange?: readonly [number, number];
+    readonly nodes?: ReadonlyArray<{
+      readonly id: string;
+      readonly x: number;
+      readonly y: number;
+      readonly label?: string;
+    }>;
+  };
+  /** replace_in_place erases dead pixels underneath with a paper-matched opaque
+   * backdrop + feathered edges; margin keeps the default glass surface. */
+  readonly surfaceMode?: 'margin' | 'replace_in_place';
 }
 
 export type PaintUpsertOp = {

@@ -38,6 +38,11 @@ static DRIVER_INJECTION_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomi
 
 /// Hook-thread hover state for L1 hit-region move forwarding (issue #83).
 static L1_HOVER_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Drag capture state (issue #91 gap 2): after an LBUTTONDOWN inside an L1 hit
+/// region, every move is forwarded AND swallowed until the up — slider/node
+/// drags must not leak into the document underneath even when the cursor races
+/// outside the control. Stores the capture timestamp (ms), 0 = inactive.
+static L1_DRAG_SINCE_MS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Called by the interception backend AFTER each successful stroke send (issue
 /// #84): per-stroke accounting stays exact even for multi-stroke humanized
@@ -294,6 +299,26 @@ unsafe fn hook_thread_main() {
                         if inside || was_inside {
                             crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
                         }
+                        // Drag capture (issue #91 gap 2): moves during an L1 drag are
+                        // swallowed so the PDF underneath never sees stray selection
+                        // drags — even when the cursor leaves the control bounds.
+                        if L1_DRAG_SINCE_MS.load(Ordering::Relaxed) != 0 {
+                            // Self-heal: button physically released without a visible UP
+                            // (UIPI edge) releases capture after 2s.
+                            let since = L1_DRAG_SINCE_MS.load(Ordering::Relaxed);
+                            if now_ms() as usize - since > 2_000
+                                && unsafe {
+                                    windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                        windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+                                    )
+                                } >= 0
+                            {
+                                L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
+                            } else {
+                                crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
+                                return LRESULT(1);
+                            }
+                        }
                     }
                     WM_MOUSEWHEEL => {
                         // Wheel over an L1 component scrolls the component (issue #84):
@@ -321,6 +346,7 @@ unsafe fn hook_thread_main() {
                             if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
                                 crate::webview2_layer::queue_mouse_forward(513, hook.pt.x, hook.pt.y);
                                 QUIZ_CLICK_SWALLOWED.store(now_ms() as usize, Ordering::SeqCst);
+                                L1_DRAG_SINCE_MS.store(now_ms() as usize, Ordering::Relaxed);
                                 crate::overlay::request_repaint();
                                 return LRESULT(1);
                             }
@@ -338,6 +364,7 @@ unsafe fn hook_thread_main() {
                             }
                         }
                         if wparam.0 as u32 == WM_LBUTTONUP {
+                            L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
                             if QUIZ_CLICK_SWALLOWED.swap(0, Ordering::SeqCst) != 0 {
                                 crate::webview2_layer::queue_mouse_forward(514, hook.pt.x, hook.pt.y);
                                 return LRESULT(1);

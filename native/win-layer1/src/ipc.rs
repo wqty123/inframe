@@ -109,7 +109,7 @@ fn forward_l1_component(params: &Value) {
         }
         return;
     }
-    let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck"]
+    let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck", "liveSurface", "live_surface"]
         .iter()
         .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if !has_component {

@@ -16,7 +16,7 @@
     },
   };
 
-  const interactiveTypes = new Set(['quiz_card', 'chart', 'table']);
+  const interactiveTypes = new Set(['quiz_card', 'chart', 'table', 'live_surface']);
   let hitReportQueued = false;
   let mermaidSerial = 0;
 
@@ -122,6 +122,10 @@
       const accentRgb = normalizeRgb(host.accentRgb ?? style.accentRgb, state.theme.accentRgb);
       element.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
     }
+    // Live Surface (issue #91 gap 1): replace_in_place erases the dead pixels
+    // underneath with an opaque paper-matched backdrop + feathered edges.
+    const surfaceMode = String(component.surfaceMode ?? component.surface_mode ?? style.surfaceMode ?? 'margin');
+    element.classList.toggle('l1-replace-in-place', surfaceMode === 'replace_in_place');
     if (style.textRgb !== undefined) {
       element.style.setProperty('--l1-ink-rgb', normalizeRgb(style.textRgb, state.theme.polarity === 'light' ? [22, 28, 38] : [242, 247, 255]).join(', '));
     }
@@ -192,6 +196,7 @@
       if (format === 'html_fragment') return 'html_fragment';
       if (format === 'svg') return 'figure';
     }
+    if (component.liveSurface || component.live_surface) return 'live_surface';
     if (component.kind === 'diagram') return 'diagram';
     return 'text';
   }
@@ -863,6 +868,179 @@
     return node;
   }
 
+  // ---------- Live Surface (issue #91 gap 3): zero-token local interaction ----------
+  // Declarative parametric curve + slider bank, or draggable node graph. All
+  // recompute happens locally in the WebView at rAF cadence — zero LLM round
+  // trips; the final state is debounce-reported as a uiEvent on release.
+  function compileExpression(expr) {
+    if (typeof expr !== 'string' || expr.length === 0 || expr.length > 400) return null;
+    try {
+      // math-lite scope: common functions exposed as bare identifiers.
+      const scopeNames = ['sin', 'cos', 'tan', 'exp', 'log', 'sqrt', 'abs', 'pow', 'min', 'max', 'PI', 'E'];
+      const scopeValues = [Math.sin, Math.cos, Math.tan, Math.exp, Math.log, Math.sqrt, Math.abs, Math.pow, Math.min, Math.max, Math.PI, Math.E];
+      const fn = new Function('x', 'p', ...scopeNames, `"use strict"; return (${expr});`);
+      return (x, params) => fn(x, params, ...scopeValues);
+    } catch {
+      return null;
+    }
+  }
+
+  function renderLiveSurface(component) {
+    const spec = component.liveSurface ?? component.live_surface ?? {};
+    const wrap = el('div', 'l1-live-surface l1-interactive');
+    const canvas = el('canvas', 'l1-live-canvas');
+    const width = Math.max(120, Number(component.width ?? component.rect?.width ?? 320) - 16);
+    const height = Math.max(80, Number(component.height ?? component.rect?.height ?? 200) - 16);
+    canvas.width = width;
+    canvas.height = height;
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const params = {};
+    const sliders = Array.isArray(spec.sliders) ? spec.sliders : [];
+    for (const slider of sliders) {
+      params[String(slider.id ?? slider.label ?? 'p')] = Number(slider.value ?? slider.default ?? slider.min ?? 0) || 0;
+    }
+    const xRange = Array.isArray(spec.xRange) && spec.xRange.length >= 2 ? spec.xRange : [0, 10];
+    const exprFn = compileExpression(spec.expression ?? spec.fn ?? '');
+    const nodes = Array.isArray(spec.nodes) ? spec.nodes.map((n) => ({ ...n })) : null;
+
+    function draw() {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, width, height);
+      if (exprFn) {
+        ctx.strokeStyle = 'rgb(var(--l1-accent-rgb, 90 160 255))';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        const samples = Math.max(64, width);
+        let minY = Infinity;
+        let maxY = -Infinity;
+        const ys = [];
+        for (let i = 0; i <= samples; i += 1) {
+          const x = xRange[0] + ((xRange[1] - xRange[0]) * i) / samples;
+          let y = NaN;
+          try { y = Number(exprFn(x, params)); } catch { y = NaN; }
+          ys.push(y);
+          if (Number.isFinite(y)) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+        }
+        if (!Number.isFinite(minY) || !Number.isFinite(maxY) || maxY - minY < 1e-9) {
+          minY = -1; maxY = 1;
+        }
+        const pad = (maxY - minY) * 0.1;
+        minY -= pad; maxY += pad;
+        let started = false;
+        for (let i = 0; i <= samples; i += 1) {
+          const y = ys[i];
+          if (!Number.isFinite(y)) { started = false; continue; }
+          const px = (i / samples) * width;
+          const py = height - ((y - minY) / (maxY - minY)) * height;
+          if (!started) { ctx.moveTo(px, py); started = true; }
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      if (nodes) {
+        ctx.fillStyle = 'rgb(var(--l1-accent-rgb, 90 160 255))';
+        for (const node of nodes) {
+          const nx = (Number(node.x) || 0) * width;
+          const ny = (Number(node.y) || 0) * height;
+          ctx.beginPath();
+          ctx.arc(nx, ny, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    draw();
+
+    function reportFinal() {
+      post({
+        kind: 'uiEvent',
+        event: 'liveSurface.state',
+        id: component.id,
+        params: { ...params },
+        nodes: nodes ? nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })) : undefined,
+        tsMs: tsMs(),
+      });
+    }
+
+    // Slider bank — local closed loop at display refresh, report on release only.
+    for (const slider of sliders) {
+      const key = String(slider.id ?? slider.label ?? 'p');
+      const row = el('label', 'l1-live-slider l1-interactive');
+      const text = el('span', 'l1-live-slider-label', String(slider.label ?? key));
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(Number(slider.min ?? 0));
+      input.max = String(Number(slider.max ?? 1));
+      input.step = String(Number(slider.step ?? 0.01));
+      input.value = String(params[key]);
+      const value = el('span', 'l1-live-slider-value', input.value);
+      let raf = 0;
+      input.addEventListener('input', () => {
+        params[key] = Number(input.value) || 0;
+        value.textContent = input.value;
+        if (!raf) {
+          raf = requestAnimationFrame(() => { raf = 0; draw(); });
+        }
+      });
+      input.addEventListener('change', reportFinal);
+      row.appendChild(text);
+      row.appendChild(input);
+      row.appendChild(value);
+      wrap.appendChild(row);
+    }
+
+    // Draggable nodes — pointer capture keeps the drag alive even off-node.
+    if (nodes) {
+      canvas.classList.add('l1-interactive');
+      let dragIndex = -1;
+      canvas.addEventListener('pointerdown', (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const my = ev.clientY - rect.top;
+        for (let i = 0; i < nodes.length; i += 1) {
+          const nx = (Number(nodes[i].x) || 0) * width;
+          const ny = (Number(nodes[i].y) || 0) * height;
+          if ((mx - nx) ** 2 + (my - ny) ** 2 < 14 ** 2) {
+            dragIndex = i;
+            canvas.setPointerCapture(ev.pointerId);
+            ev.preventDefault();
+            break;
+          }
+        }
+      });
+      canvas.addEventListener('pointermove', (ev) => {
+        if (dragIndex < 0) return;
+        const rect = canvas.getBoundingClientRect();
+        nodes[dragIndex].x = clamp((ev.clientX - rect.left) / width, 0, 1);
+        nodes[dragIndex].y = clamp((ev.clientY - rect.top) / height, 0, 1);
+        draw();
+      });
+      const endDrag = () => {
+        if (dragIndex >= 0) { dragIndex = -1; reportFinal(); }
+      };
+      canvas.addEventListener('pointerup', endDrag);
+      canvas.addEventListener('pointercancel', endDrag);
+    }
+
+    // Dissolve toggle (issue #91 gap 4): one-click live↔original switching —
+    // the surface fades out revealing the untouched dead pixels underneath.
+    const toggle = el('button', 'l1-live-toggle l1-interactive', '◐');
+    toggle.title = 'dissolve live surface';
+    let dissolved = false;
+    toggle.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dissolved = !dissolved;
+      wrap.classList.toggle('l1-dissolved', dissolved);
+      post({ kind: 'uiEvent', event: 'liveSurface.dissolved', id: component.id, dissolved, tsMs: tsMs() });
+    });
+    wrap.appendChild(toggle);
+
+    wrap.appendChild(canvas);
+    return wrap;
+  }
+
   function buildContent(component) {
     switch (component.type) {
       case 'quiz_card':
@@ -886,6 +1064,8 @@
         node.innerHTML = sanitizeHtml(component.diagram?.content ?? component.figure?.content ?? component.content);
         return node;
       }
+      case 'live_surface':
+        return renderLiveSurface(component);
       case 'diagram':
         if (component.diagram?.format === 'mermaid') return renderMermaid(component);
         if (component.diagram?.format === 'katex') return renderMath(component);
@@ -1141,6 +1321,15 @@
       // keeps working without them — stored for the theme adapter to consume.
       if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined) {
         node.dataset.hostPolarity = String(patch.hostPolarity ?? '');
+        // Live paper-color tracking (issue #91): replace_in_place surfaces must
+        // fuse with the underlying document — push the daemon-sampled ambient
+        // color straight onto the component so the opaque backdrop tracks the
+        // paper even as the user scrolls across shaded regions.
+        const rgb = patch.hostBgRgb !== undefined ? normalizeRgb(patch.hostBgRgb, [0, 0, 0]) : null;
+        if (rgb) {
+          node.style.setProperty('--host-bg-rgb', rgb.join(', '));
+          node.dataset.polarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
+        }
       }
     }
     for (const id of state.components.keys()) {
