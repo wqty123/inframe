@@ -281,46 +281,26 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         None
     };
     if should_refresh {
-        // Persistent worker thread (issue #76): spawning a fresh OS thread plus a fresh
-        // COM/UIA apartment per 33ms query produced a 30Hz creation/teardown storm for
-        // as long as a PDF was foreground. One long-lived worker drains probe requests
-        // from a channel and reuses its UIA instance across queries.
-        scroll_worker().send(hwnd_value);
+        std::thread::spawn(move || {
+            // A panic inside the UIA probe must never leak out of the worker: the pending
+            // entry would never be cleared, permanently poisoning this hwnd into a
+            // last-known-None state. Probe failures are still cached so the realtime
+            // caller retries on the next staleness window instead of hot-looping UIA.
+            //
+            // Probe isolation note (issue #76 follow-up): a persistent single STA worker
+            // was tried and reverted — one wedged cross-process COM call head-of-line
+            // blocked every other hwnd behind it. Per-query threads cost more but a wedged
+            // probe never stalls the others; the 1s watchdog bounds the leak, and the
+            // event-driven UIA subscription (zero polling) remains the planned endgame.
+            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
+                .unwrap_or_else(|_| {
+                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
+                    None
+                });
+            scroll_cache_writeback(hwnd_value, state);
+        });
     }
     cached
-}
-
-/// Persistent scroll-probe worker (issue #76). The thread owns a single COM apartment
-/// and UIA instance for its entire lifetime; probes serialize through one channel,
-/// which is fine because the active foreground document rarely exceeds one tracked hwnd.
-#[cfg(windows)]
-fn scroll_worker() -> &'static std::sync::mpsc::Sender<isize> {
-    use std::sync::mpsc;
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static SENDER: OnceLock<mpsc::Sender<isize>> = OnceLock::new();
-    SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<isize>();
-        std::thread::spawn(move || {
-            // STA for the lifetime of the worker: UIA cross-process marshaling requires it.
-            unsafe {
-                use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            while let Ok(hwnd_value) = rx.recv() {
-                // A panic inside the UIA probe must never kill the worker: the pending
-                // entry would never clear, permanently poisoning this hwnd.
-                let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
-                    .unwrap_or_else(|_| {
-                        eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
-                        None
-                    });
-                // Write back into the shared cache through the same structure the reader uses.
-                scroll_cache_writeback(hwnd_value, state);
-            }
-        });
-        tx
-    })
 }
 
 #[cfg(windows)]
