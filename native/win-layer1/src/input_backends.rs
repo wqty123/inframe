@@ -295,6 +295,9 @@ mod imp {
             (sy + y) as f64 / 2.0 + ny * bend * side,
         );
         let steps = (dist / 10.0).clamp(6.0, 36.0) as u32;
+        // Physical-input preemption: any real input mid-flight aborts the remaining
+        // path — the cursor simply stops where it is (mouse moves carry no state).
+        let preempt_baseline = crate::input_preemption::physical_input_seq();
         for i in 1..=steps {
             // Ease-in-out parameter: slow start, fast middle, decelerated finish.
             let t = i as f64 / steps as f64;
@@ -315,6 +318,10 @@ mod imp {
                 )
             };
             interception_mouse_move(qx.round() as i32 + jx, qy.round() as i32 + jy)?;
+            if crate::input_preemption::physical_input_seq() != preempt_baseline {
+                tracing::info!("humanized mouse move aborted mid-flight: physical input preempted");
+                return Ok(());
+            }
             // Variable inter-step delay: human HID report cadence ~8ms±jitter.
             std::thread::sleep(std::time::Duration::from_millis(
                 human_range(&mut rng, 4, 13),

@@ -60,6 +60,15 @@ pub fn set_physical_input_cancel_callback(callback: PhysicalInputCancelCallback)
     }
 }
 
+/// Monotonic count of physical input events observed by the hooks (own injections
+/// filtered). Humanized injection loops sample this before starting and abort
+/// mid-flight the moment it advances — physical input instantly wins (issue: user
+/// interference must interrupt in-flight bezier moves).
+#[cfg(windows)]
+pub fn physical_input_seq() -> u64 {
+    INPUT_EVENT_SEQ.load(Ordering::Relaxed)
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

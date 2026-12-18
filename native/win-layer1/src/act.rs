@@ -51,7 +51,12 @@ pub fn validate_action(op: &ActionOp) -> Result<(), ActionValidationError> {
         "wallpaper.set" => {
             payload_string(op, "path")?;
         }
-        "pointer.click" | "keyboard.text" => {}
+        "pointer.click" | "keyboard.text" | "keyboard.press" | "pointer.drag" => {}
+        "pointer.scroll" => {
+            if payload_i32(op, "deltaY").is_err() && payload_i32(op, "deltaX").is_err() {
+                return Err(ActionValidationError::MissingPayloadField("deltaY|deltaX"));
+            }
+        }
         kind => return Err(ActionValidationError::UnsupportedKind(kind.into())),
     }
     Ok(())
@@ -235,6 +240,9 @@ mod platform {
                 }
                 "pointer.click" | "keyboard.text" => {
                     PreparedState::Irreversible(with_prepared_target_hwnd(op))
+                }
+                "keyboard.press" | "pointer.scroll" | "pointer.drag" => {
+                    PreparedState::Irreversible(op.clone())
                 }
                 kind => return Err(format!("unsupported action kind: {kind}")),
             };
