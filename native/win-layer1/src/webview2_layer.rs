@@ -171,10 +171,10 @@ mod platform {
         WV2_WEBVIEW.with(|cell| {
             let borrow = cell.borrow();
             let Some(webview) = borrow.as_ref() else {
-                tracing::info!("L1 pump: webview cell empty");
+                tracing::debug!("L1 pump: webview cell empty");
                 return;
             };
-            tracing::info!(count = drained.len(), "L1 pump: posting to host page");
+            tracing::debug!(count = drained.len(), "L1 pump: posting to host page");
             for json in drained {
                 let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
@@ -427,7 +427,7 @@ mod platform {
                             let message = webview2_com::take_pwstr(raw);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
                                 let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-                                tracing::info!(kind, bytes = message.len(), "L1 host reverse message");
+                                tracing::debug!(kind, bytes = message.len(), payload = %message.chars().take(500).collect::<String>(), "L1 host reverse message");
                                 if kind == "hit_regions" {
                                     let regions = value
                                         .get("rects")
