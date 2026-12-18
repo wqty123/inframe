@@ -719,13 +719,12 @@ impl Layer1Daemon {
                         // Multi-monitor gap (issue #75): the WGC session covers one
                         // monitor — ROIs outside it are a blind spot. BitBlt reads the
                         // composed virtual screen in the same physical-px space.
-                        Ok(None) | Err(_) if cfg!(windows) => {
-                            #[cfg(windows)]
+                        Ok(None) | Err(_) => {
                             match crate::bitblt_capture::bitblt_roi(
                                 params.roi.x,
                                 params.roi.y,
-                                params.roi.width,
-                                params.roi.height,
+                                params.roi.width.max(0) as u32,
+                                params.roi.height.max(0) as u32,
                             ) {
                                 Ok(frame) => {
                                     match self.shared_memory.publish(
@@ -748,8 +747,6 @@ impl Layer1Daemon {
                                 }
                                 Err(err) => RpcResponse::err(id, -32023, err),
                             }
-                            #[cfg(not(windows))]
-                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
                         }
                         Ok(Some((frame, origin_x, origin_y))) => {
                             let frame_seq = self
@@ -923,12 +920,16 @@ impl Layer1Daemon {
         self.ai.shutdown();
         self.sense.shutdown();
         self.overlay.signal_shutdown();
+        #[cfg(windows)]
+        crate::window_capture::shutdown_window_capture();
     }
 
     pub fn shutdown(self) {
         self.input_preemption.shutdown();
         self.ai.shutdown();
         self.sense.shutdown();
+        #[cfg(windows)]
+        crate::window_capture::shutdown_window_capture();
         if let Err(err) = self.overlay.shutdown() {
             tracing::warn!(error = %err, "overlay shutdown failed");
         }

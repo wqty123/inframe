@@ -881,17 +881,167 @@
   // Declarative parametric curve + slider bank, or draggable node graph. All
   // recompute happens locally in the WebView at rAF cadence — zero LLM round
   // trips; the final state is debounce-reported as a uiEvent on release.
+  // Safe whitelist math evaluator (issue #93): expressions come over MCP and can be
+  // prompt-injected — new Function() would allow arbitrary JS, freezing the L1 layer
+  // or forging reverse-channel uiEvents. Recursive-descent over a strict grammar:
+  // numbers, + - * / ^ %, parens, unary minus, x, p.<sliderId>, whitelisted funcs.
   function compileExpression(expr) {
     if (typeof expr !== 'string' || expr.length === 0 || expr.length > 400) return null;
+    const FUNCS = {
+      sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
+      exp: Math.exp, log: Math.log, sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil,
+      pow: Math.pow, min: Math.min, max: Math.max, sign: Math.sign, round: Math.round,
+    };
+    const CONSTS = { PI: Math.PI, E: Math.E, pi: Math.PI, e: Math.E };
+    const tokens = [];
+    let i = 0;
+    while (i < expr.length) {
+      const ch = expr[i];
+      if (ch === ' ' || ch === '\t') { i += 1; continue; }
+      if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(expr[i + 1] || ''))) {
+        let j = i;
+        while (j < expr.length && /[0-9.eE]/.test(expr[j])) {
+          if ((expr[j] === 'e' || expr[j] === 'E') && (expr[j + 1] === '+' || expr[j + 1] === '-')) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+        }
+        const num = Number(expr.slice(i, j));
+        if (!Number.isFinite(num)) return null;
+        tokens.push({ t: 'num', v: num });
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i;
+        while (j < expr.length && /[A-Za-z0-9_]/.test(expr[j])) j += 1;
+        tokens.push({ t: 'ident', v: expr.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if ('+-*/^%(),.'.includes(ch)) {
+        tokens.push({ t: 'op', v: ch });
+        i += 1;
+        continue;
+      }
+      return null; // unknown char — reject entire expression
+    }
+    let pos = 0;
+    const peek = () => tokens[pos];
+    const eat = () => tokens[pos++];
+    function parseExpr() {
+      let left = parseTerm();
+      while (peek()?.t === 'op' && (peek().v === '+' || peek().v === '-')) {
+        const op = eat().v;
+        const right = parseTerm();
+        left = op === '+' ? ['add', left, right] : ['sub', left, right];
+      }
+      return left;
+    }
+    function parseTerm() {
+      let left = parseFactor();
+      while (peek()?.t === 'op' && (peek().v === '*' || peek().v === '/' || peek().v === '%')) {
+        const op = eat().v;
+        const right = parseFactor();
+        left = op === '*' ? ['mul', left, right] : op === '/' ? ['div', left, right] : ['mod', left, right];
+      }
+      return left;
+    }
+    function parseFactor() {
+      return parseUnary();
+    }
+    // Math precedence: power binds tighter than unary minus, so -x^2 === -(x^2),
+    // while the exponent itself may carry a sign (x^-2). Right associative.
+    function parseUnary() {
+      if (peek()?.t === 'op' && peek().v === '-') {
+        eat();
+        return ['neg', parseUnary()];
+      }
+      if (peek()?.t === 'op' && peek().v === '+') {
+        eat();
+        return parseUnary();
+      }
+      return parsePower();
+    }
+    function parsePower() {
+      const base = parseAtom();
+      if (peek()?.t === 'op' && peek().v === '^') {
+        eat();
+        const exponent = parseUnary();
+        return ['pow2', base, exponent];
+      }
+      return base;
+    }
+    function parseAtom() {
+      const tok = eat();
+      if (!tok) throw new Error('eof');
+      if (tok.t === 'num') return ['num', tok.v];
+      if (tok.t === 'op' && tok.v === '(') {
+        const inner = parseExpr();
+        const close = eat();
+        if (!close || close.v !== ')') throw new Error('paren');
+        return inner;
+      }
+      if (tok.t === 'ident') {
+        if (tok.v === 'x') return ['x'];
+        if (tok.v in CONSTS) return ['num', CONSTS[tok.v]];
+        if (tok.v === 'p') {
+          const dot = eat();
+          if (!dot || dot.v !== '.') throw new Error('p.dot');
+          const name = eat();
+          if (!name || name.t !== 'ident') throw new Error('p.name');
+          return ['param', name.v];
+        }
+        if (peek()?.t === 'op' && peek().v === '(') {
+          if (!(tok.v in FUNCS)) throw new Error('func');
+          eat();
+          const args = [];
+          if (!(peek()?.t === 'op' && peek().v === ')')) {
+            args.push(parseExpr());
+            while (peek()?.t === 'op' && peek().v === ',') {
+              eat();
+              args.push(parseExpr());
+            }
+          }
+          const close = eat();
+          if (!close || close.v !== ')') throw new Error('fparen');
+          return ['call', tok.v, args];
+        }
+        throw new Error('ident');
+      }
+      throw new Error('atom');
+    }
+    let ast;
     try {
-      // math-lite scope: common functions exposed as bare identifiers.
-      const scopeNames = ['sin', 'cos', 'tan', 'exp', 'log', 'sqrt', 'abs', 'pow', 'min', 'max', 'PI', 'E'];
-      const scopeValues = [Math.sin, Math.cos, Math.tan, Math.exp, Math.log, Math.sqrt, Math.abs, Math.pow, Math.min, Math.max, Math.PI, Math.E];
-      const fn = new Function('x', 'p', ...scopeNames, `"use strict"; return (${expr});`);
-      return (x, params) => fn(x, params, ...scopeValues);
+      ast = parseExpr();
+      if (pos !== tokens.length) return null;
     } catch {
       return null;
     }
+    return (x, params) => {
+      const evalNode = (node) => {
+        switch (node[0]) {
+          case 'num': return node[1];
+          case 'x': return x;
+          case 'param': {
+            const v = params?.[node[1]];
+            return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+          }
+          case 'add': return evalNode(node[1]) + evalNode(node[2]);
+          case 'sub': return evalNode(node[1]) - evalNode(node[2]);
+          case 'mul': return evalNode(node[1]) * evalNode(node[2]);
+          case 'div': return evalNode(node[1]) / evalNode(node[2]);
+          case 'mod': return evalNode(node[1]) % evalNode(node[2]);
+          case 'pow2': return Math.pow(evalNode(node[1]), evalNode(node[2]));
+          case 'neg': return -evalNode(node[1]);
+          case 'call': return FUNCS[node[1]](...node[2].map(evalNode));
+          default: return 0;
+        }
+      };
+      const out = evalNode(ast);
+      return Number.isFinite(out) ? out : 0;
+    };
   }
 
   function renderLiveSurface(component) {
@@ -900,8 +1050,11 @@
     const canvas = el('canvas', 'l1-live-canvas');
     const width = Math.max(120, Number(component.width ?? component.rect?.width ?? 320) - 16);
     const height = Math.max(80, Number(component.height ?? component.rect?.height ?? 200) - 16);
-    canvas.width = width;
-    canvas.height = height;
+    // HiDPI backing store (issue #93): canvas raster at devicePixelRatio or curves
+    // blur on scaled displays; the ctx transform keeps drawing coordinates in CSS px.
+    const canvasDpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * canvasDpr);
+    canvas.height = Math.round(height * canvasDpr);
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
     const params = {};
@@ -913,12 +1066,24 @@
     const exprFn = compileExpression(spec.expression ?? spec.fn ?? '');
     const nodes = Array.isArray(spec.nodes) ? spec.nodes.map((n) => ({ ...n })) : null;
 
+    // Canvas 2D does not parse var() (issue #93): 'rgb(var(--l1-accent-rgb))' is
+    // silently dropped to pure black — invisible curves on dark paper. Resolve the
+    // real computed accent once per draw from the live custom property.
+    function accentStroke() {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue('--l1-accent-rgb').trim()
+        || getComputedStyle(wrap).getPropertyValue('--l1-accent-rgb').trim();
+      const parts = raw.split(/[\s,]+/).filter(Boolean).map(Number).filter((n) => Number.isFinite(n));
+      if (parts.length >= 3) return `rgb(${parts[0]}, ${parts[1]}, ${parts[2]})`;
+      return 'rgb(90, 160, 255)';
+    }
+
     function draw() {
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
+      ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
       if (exprFn) {
-        ctx.strokeStyle = 'rgb(var(--l1-accent-rgb, 90 160 255))';
+        ctx.strokeStyle = accentStroke();
         ctx.lineWidth = 2;
         ctx.beginPath();
         const samples = Math.max(64, width);
@@ -949,7 +1114,7 @@
         ctx.stroke();
       }
       if (nodes) {
-        ctx.fillStyle = 'rgb(var(--l1-accent-rgb, 90 160 255))';
+        ctx.fillStyle = accentStroke();
         for (const node of nodes) {
           const nx = (Number(node.x) || 0) * width;
           const ny = (Number(node.y) || 0) * height;

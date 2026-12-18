@@ -85,17 +85,6 @@ mod platform {
         ACTIVE.get_or_init(|| Mutex::new(None))
     }
 
-    fn window_title(hwnd: isize) -> Option<String> {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
-        let mut buf = vec![0u16; 512];
-        let len = unsafe { GetWindowTextW(HWND(hwnd as *mut core::ffi::c_void), &mut buf) };
-        if len <= 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    }
-
     /// Starts (or retargets) the occludable-window capture session. Only one
     /// window session runs at a time — the daemon's monitor-wide capture owns
     /// the general case; this is the targeted occlusion-immune channel.
@@ -112,10 +101,9 @@ mod platform {
         if let Some(active) = guard.take() {
             (active.stop)();
         }
-        let title = window_title(hwnd)
-            .ok_or_else(|| format!("window {hwnd:#x} has no readable title (WGC item lookup needs one)"))?;
-        let window = Window::from_contains_name(&title)
-            .map_err(|err| format!("window capture target lookup failed for \"{title}\": {err}"))?;
+        // Exact hwnd binding (issue #93): title substring matching could capture the
+        // wrong window entirely whenever any browser tab shared the substring.
+        let window = Window::from_raw_hwnd(hwnd as *mut core::ffi::c_void);
         let state = Arc::new(WindowCaptureState {
             hwnd: Mutex::new(hwnd),
             latest: Mutex::new(None),

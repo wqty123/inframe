@@ -4,7 +4,6 @@
 //! coordinate space (physical px, virtual origin). Display affinity is
 //! respected — the overlay stays invisible unless INFRAME_OVERLAY_CAPTURE_VISIBLE.
 
-#[cfg(windows)]
 pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
@@ -24,28 +23,28 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
         return Err(format!("invalid bitblt roi {width}x{height}"));
     }
     unsafe {
-        let screen_dc = GetDC(HWND::default());
+        let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
             return Err("GetDC failed".into());
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         if mem_dc.is_invalid() {
-            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = ReleaseDC(None, screen_dc);
             return Err("CreateCompatibleDC failed".into());
         }
         let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
         if bitmap.is_invalid() {
             let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = ReleaseDC(None, screen_dc);
             return Err("CreateCompatibleBitmap failed".into());
         }
-        let old = SelectObject(mem_dc, bitmap);
-        let ok = BitBlt(mem_dc, 0, 0, width as i32, height as i32, screen_dc, x, y, SRCCOPY);
+        let old = SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ(bitmap.0));
+        let ok = BitBlt(mem_dc, 0, 0, width as i32, height as i32, Some(screen_dc), x, y, SRCCOPY);
         if ok.is_err() {
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(bitmap);
+            let _ = SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ(old.0));
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(bitmap.0));
             let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = ReleaseDC(None, screen_dc);
             return Err("BitBlt failed".into());
         }
         let mut bgra = vec![0u8; (width * height * 4) as usize];
@@ -71,10 +70,10 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
             &mut info,
             DIB_RGB_COLORS,
         );
-        let _ = SelectObject(mem_dc, old);
-        let _ = DeleteObject(bitmap);
+        let _ = SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ(old.0));
+        let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(bitmap.0));
         let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(HWND::default(), screen_dc);
+        let _ = ReleaseDC(None, screen_dc);
         if rows == 0 {
             return Err("GetDIBits returned 0 rows".into());
         }
@@ -88,6 +87,6 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
 }
 
 #[cfg(not(windows))]
-pub fn bitblt_roi(_x: i32, _y: i32, _width: u32, _height: u32) -> Result<(), String> {
+pub fn bitblt_roi(_x: i32, _y: i32, _width: u32, _height: u32) -> Result<BgraFrame, String> {
     Err("bitblt requires Windows".into())
 }
