@@ -98,6 +98,33 @@ pub fn note_target_invalid(reason: &str) {
     note_physical_input("target_invalid", reason);
 }
 
+/// Debug-build-only verification channel (zero-intrusion testing red line): feeds a
+/// synthetic input event into the exact preemption path the low-level hook uses,
+/// without moving the physical cursor or touching real input. Tests exercise the same
+/// cancel/nack/sequence logic while the user's mouse and focus stay untouched.
+#[cfg(all(windows, debug_assertions))]
+pub fn debug_simulate_physical_input(kind: &str) -> Result<(), String> {
+    let (kind, reason) = match kind {
+        "mousemove" => ("mouse", "physical_mouse_move"),
+        "button" | "wheel" => ("mouse", "physical_mouse_button_or_wheel"),
+        "esc" => ("esc", "physical_escape_key"),
+        "key" => ("key", "physical_keyboard_input"),
+        other => return Err(format!("unknown simulated input kind: {other}")),
+    };
+    note_physical_input(kind, reason);
+    Ok(())
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+pub fn debug_simulate_physical_input(_kind: &str) -> Result<(), String> {
+    Err("debugSimulateInput is unavailable in release builds".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn debug_simulate_physical_input(_kind: &str) -> Result<(), String> {
+    Err("debugSimulateInput requires Windows".to_string())
+}
+
 #[cfg(windows)]
 fn event_sender_nonblocking() -> Option<mpsc::Sender<InputNackEvent>> {
     EVENT_TX.try_lock().ok().and_then(|slot| slot.clone())

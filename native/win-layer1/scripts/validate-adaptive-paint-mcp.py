@@ -1,6 +1,45 @@
 """Validates cursor-driven paper/background adaptive overlay styling through real MCP+WGC sampling."""
 import ctypes, json, time, urllib.request, urllib.error, tkinter as tk
 import win32gui, win32api, win32con
+import win32file
+
+bs = chr(92)
+PIPE_PATH = bs * 2 + '.' + bs + 'pipe' + bs + 'inframe-layer1-v2'
+
+class Pipe:
+    def __init__(self):
+        self.h = None
+        for _ in range(30):
+            try:
+                self.h = win32file.CreateFile(PIPE_PATH, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)
+                break
+            except Exception:
+                time.sleep(0.1)
+        if self.h is None:
+            raise RuntimeError('pipe unavailable')
+        self.buf = b''
+        self.next_id = 1
+    def read_line(self, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if b'\n' in self.buf:
+                line, self.buf = self.buf.split(b'\n', 1)
+                return line
+            hr, data = win32file.ReadFile(self.h, 65536)
+            if hr != 0:
+                raise RuntimeError(f'pipe read error {hr}')
+            self.buf += data
+        raise TimeoutError('pipe timeout')
+    def rpc(self, method, params=None, timeout=3.0):
+        ident = self.next_id
+        self.next_id += 1
+        win32file.WriteFile(self.h, (json.dumps({'jsonrpc':'2.0','id':ident,'method':method,'params':params or {}})+'\n').encode())
+        while True:
+            msg = json.loads(self.read_line(timeout))
+            if msg.get('id') == ident:
+                if msg.get('error'):
+                    raise RuntimeError(f"{msg['error'].get('code')}: {msg['error'].get('message')}")
+                return msg.get('result')
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -66,23 +105,34 @@ def foreground(hwnd):
         try: win32gui.SetForegroundWindow(hwnd)
         except Exception: pass
 
-root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white'); root.update()
+root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white')
+# Zero-intrusion fixture contract (user red line): visible via topmost, NEVER activated.
+# The adaptive sampler reads physical screen pixels, so z-order visibility is all that
+# matters — foreground focus is not required and must never be taken.
+root.attributes('-topmost', True)
+root.update()
 hwnd=win32gui.FindWindow(None,title)
-foreground(hwnd); root.update(); time.sleep(.12)
+try:
+    exstyle=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
+    win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,exstyle|win32con.WS_EX_NOACTIVATE)
+    win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
+except Exception: pass
+root.update(); time.sleep(.12)
 client=win32gui.GetClientRect(hwnd); x0,y0=win32gui.ClientToScreen(hwnd,(0,0))
 cx=x0+(client[2]-client[0])//2; cy=y0+(client[3]-client[1])//2
+pipe=Pipe()
 try:
     tool('inframe.paint',{'op':{'op':'clear_all'}})
-    win32api.SetCursorPos((cx,cy)); root.update(); time.sleep(.55)
+    pipe.rpc('layer1.debugSetCursorOverride',{'x':cx,'y':cy}); root.update(); time.sleep(.55)
     paint_at('adaptive-white',cx,cy)
     _white_obs,white_style=wait_style('adaptive-white')
     root.configure(bg='#181c20')
     for child in root.winfo_children(): child.configure(bg='#181c20',fg='white')
-    foreground(hwnd); win32api.SetCursorPos((cx+1,cy)); root.update(); time.sleep(.55)
+    pipe.rpc('layer1.debugSetCursorOverride',{'x':cx+1,'y':cy}); root.update(); time.sleep(.55)
     paint_at('adaptive-dark',cx+1,cy)
     _dark_obs,dark_style=wait_style('adaptive-dark')
     root.configure(bg='#f0dcb4')
-    foreground(hwnd); win32api.SetCursorPos((cx+2,cy)); root.update(); time.sleep(.55)
+    pipe.rpc('layer1.debugSetCursorOverride',{'x':cx+2,'y':cy}); root.update(); time.sleep(.55)
     paint_at('adaptive-sepia',cx+2,cy)
     obs,sepia_style=wait_style('adaptive-sepia')
     checks={
@@ -96,7 +146,7 @@ try:
 finally:
     try: tool('inframe.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
-    try: win32api.SetCursorPos(old_pos)
+    try: pipe.rpc('layer1.debugSetCursorOverride',{})
     except Exception: pass
     try: root.destroy()
     except Exception: pass
