@@ -1528,6 +1528,28 @@
       if (node) node.classList.add('is-layout-hidden');
     }
     queueHitReport();
+    // Visibility self-diagnosis (debug): reports exactly why each component would or
+    // would not rasterize — hidden class, clip-path, computed opacity/display/rect.
+    try {
+      const rows = [];
+      for (const [id] of state.components) {
+        const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
+        if (!node) { rows.push({ id, dom: false }); continue; }
+        const cs = getComputedStyle(node);
+        const r = node.getBoundingClientRect();
+        rows.push({
+          id,
+          hidden: node.classList.contains('is-layout-hidden'),
+          clip: (node.style.clipPath || '').slice(0, 80),
+          opacity: cs.opacity,
+          display: cs.display,
+          visibility: cs.visibility,
+          rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+          transform: (node.style.transform || '').slice(0, 60),
+        });
+      }
+      post({ kind: 'debug_visibility', rows });
+    } catch { /* diagnostics must never break layout */ }
   }
 
   function parseMessage(data) {

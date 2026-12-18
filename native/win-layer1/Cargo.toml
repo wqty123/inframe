@@ -84,3 +84,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Verification profile (validation harnesses only): release speed with
+# debug_assertions so INFRAME_OVERLAY_CAPTURE_VISIBLE can open the capture
+# aperture for pixel-level automated visual verification.
+[profile.verification]
+inherits = "release"
+debug-assertions = true
