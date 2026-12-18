@@ -418,20 +418,30 @@ export class InframeRuntime {
   /** UI interaction events from interactive overlay content (quiz answers, chip expands,
    * dismissals). The L1 WebView2 composition layer is the eventual producer; the contract
    * lands first so agents can already long-poll the channel (issue #70). */
+  private uiEventSeq = 0;
+
   ingestUiEvents(events: readonly UiEvent[]): void {
     this.uiEvents.push(...events);
     if (this.uiEvents.length > 128) this.uiEvents.splice(0, this.uiEvents.length - 128);
     if (events.length > 0) {
+      // Monotonic ingestion sequence (issue #77): wall-clock tsMs can repeat within the
+      // same millisecond or jump backwards on clock adjustments, silently losing events
+      // in after-stamp comparisons. The internal wait contract uses this counter instead.
+      this.uiEventSeq += events.length;
       for (const listener of [...this.uiEventListeners]) listener();
     }
+  }
+
+  latestUiEventSeq(): number {
+    return this.uiEventSeq;
   }
 
   latestUiEventStamp(): number {
     return this.uiEvents.reduce((latest, event) => Math.max(latest, event.tsMs), 0);
   }
 
-  waitForUiEvent(afterStamp: number, timeoutMs: number): Promise<boolean> {
-    if (this.latestUiEventStamp() > afterStamp) return Promise.resolve(true);
+  waitForUiEvent(afterSeq: number, timeoutMs: number): Promise<boolean> {
+    if (this.latestUiEventSeq() > afterSeq) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -443,7 +453,7 @@ export class InframeRuntime {
         resolve(value);
       };
       const listener = () => {
-        if (this.latestUiEventStamp() > afterStamp) finish(true);
+        if (this.latestUiEventSeq() > afterSeq) finish(true);
       };
       this.uiEventListeners.add(listener);
       timer = setTimeout(() => finish(false), timeoutMs);

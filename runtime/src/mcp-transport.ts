@@ -443,7 +443,7 @@ export function registerInframeMcpTools(
       const waitMs = args.waitForVoiceMs ?? 0;
       const uiWaitMs = args.waitForUiEventMs ?? 0;
       const baseline = runtime.latestVoiceEventStamp();
-      const uiBaseline = runtime.latestUiEventStamp();
+      const uiBaseline = runtime.latestUiEventSeq();
       // Multiplexed wakeup (issue #77): waiting for voice THEN ui events serially meant
       // a user answering a quiz in the first second still waited out the full voice
       // timeout (or vice versa). Race both waiters; if the first finisher was a timeout
