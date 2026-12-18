@@ -11,7 +11,12 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 #[cfg(windows)]
 static DEBUG_FOREGROUND_OVERRIDE: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
-static DEBUG_CURSOR_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+static DEBUG_CURSOR_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+/// Separate presence flag: `(-1, -1)` is a legal physical coordinate on multi-monitor
+/// layouts (secondary display above/left of the primary) yet packs to u64::MAX, so the
+/// packed value alone cannot distinguish set/unset (issue #80).
+#[cfg(windows)]
+static DEBUG_CURSOR_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 pub fn set_foreground_override(hwnd: Option<isize>) {
@@ -30,17 +35,19 @@ pub fn set_cursor_override(pos: Option<(i32, i32)>) {
         Some((x, y)) => {
             let packed = ((x as u32 as u64) << 32) | (y as u32 as u64);
             DEBUG_CURSOR_OVERRIDE.store(packed, Ordering::Relaxed);
+            DEBUG_CURSOR_SET.store(true, Ordering::Relaxed);
         }
-        None => DEBUG_CURSOR_OVERRIDE.store(u64::MAX, Ordering::Relaxed),
+        None => DEBUG_CURSOR_SET.store(false, Ordering::Relaxed),
     }
 }
 
 #[cfg(windows)]
 pub fn cursor_override() -> Option<(i32, i32)> {
+    if !DEBUG_CURSOR_SET.load(Ordering::Relaxed) {
+        return None;
+    }
     let packed = DEBUG_CURSOR_OVERRIDE.load(Ordering::Relaxed);
-    if packed == u64::MAX {
-        None
-    } else {
+    {
         Some(((packed >> 32) as u32 as i32, (packed & 0xffff_ffff) as u32 as i32))
     }
 }

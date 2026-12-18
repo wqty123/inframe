@@ -515,6 +515,33 @@ mod platform {
         .unwrap_or(false)
     }
 
+    /// Zero-cursor, zero-focus text entry via UIA ValuePattern (issue #80: the production
+    /// act engine must never steal the mouse or focus). Returns true when a value-bearing
+    /// element was found at the point and the text was set — the caller must NOT fall back
+    /// to physical injection in that case.
+    #[cfg(windows)]
+    fn try_uia_set_value_at(x: i32, y: i32, text: &str) -> bool {
+        std::panic::catch_unwind(|| -> Option<bool> {
+            let automation = uiautomation::UIAutomation::new().ok()?;
+            let element = automation
+                .element_from_point(uiautomation::types::Point::new(x, y))
+                .ok()?;
+            let mut current = Some(element);
+            for _ in 0..6 {
+                let el = current?;
+                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIValuePattern>() {
+                    return Some(pattern.set_value(text).is_ok());
+                }
+                let walker = automation.get_control_view_walker().ok()?;
+                current = walker.get_parent(&el).ok();
+            }
+            None
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     /// Borrow-and-return physical click: the cursor is moved, clicked, and restored in a
     /// single tight sequence so the user's pointer never visibly jumps. Last resort when
     /// the target exposes no UIA invoke contract.
@@ -551,6 +578,16 @@ mod platform {
             }
             "keyboard.text" => {
                 let text = payload_string(op, "text").map_err(|err| err.to_string())?;
+                // UIA-first (issue #80): when the op carries target coordinates, set the
+                // value through the UIA ValuePattern with zero cursor movement and zero
+                // focus change. Physical keystroke injection remains only for coordinate-
+                // free entry into whatever already has focus.
+                let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
+                if let (Ok(x), Ok(y)) = coords {
+                    if try_uia_set_value_at(x, y, &text) {
+                        return Ok(());
+                    }
+                }
                 crate::input_preemption::inject_text_tagged(&text)?;
             }
             kind => return Err(format!("unsupported irreversible action kind: {kind}")),

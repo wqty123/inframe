@@ -449,11 +449,28 @@ export function registerInframeMcpTools(
       // timeout (or vice versa). Race both waiters; if the first finisher was a timeout
       // the other promise still gets its full window.
       if (waitMs > 0 && uiWaitMs > 0) {
-        const voiceWait = runtime.waitForVoiceEvent(baseline, waitMs);
-        const uiWait = runtime.waitForUiEvent(uiBaseline, uiWaitMs);
-        const first = await Promise.race([voiceWait, uiWait]);
-        if (!first) {
-          await Promise.race([voiceWait, uiWait]);
+        // Issue #80: re-racing already-settled promises returns the finished one in 0ms
+        // and discards the loser's remaining window — tag each promise so only the OTHER
+        // one is awaited after a timeout, and abort the loser once either waiter wins so
+        // its timer/listener is released instead of dangling for the full timeout.
+        const abort = new AbortController();
+        const voiceWait = runtime.waitForVoiceEvent(baseline, waitMs, abort.signal);
+        const uiWait = runtime.waitForUiEvent(uiBaseline, uiWaitMs, abort.signal);
+        const voiceTagged = voiceWait.then((value) => ({ which: 'voice' as const, value }));
+        const uiTagged = uiWait.then((value) => ({ which: 'ui' as const, value }));
+        try {
+          const first = await Promise.race([voiceTagged, uiTagged]);
+          if (first.value) {
+            abort.abort();
+          } else {
+            const other = first.which === 'voice' ? uiWait : voiceWait;
+            if (await other) {
+              abort.abort();
+            }
+          }
+        } finally {
+          // Whichever way the wait ended, neither timer may outlive this observe call.
+          abort.abort();
         }
       } else if (waitMs > 0) {
         await runtime.waitForVoiceEvent(baseline, waitMs);
@@ -662,15 +679,37 @@ export function registerInframeMcpTools(
             const nextRect = mutation.rect as { x: number; y: number; width: number; height: number };
             const dx = nextRect.x - current.rect.x;
             const dy = nextRect.y - current.rect.y;
+            // Issue #80: pixel deltas cannot be added to normalized anchor coordinates —
+            // a 50px drag would otherwise teleport a 0.72-fraction anchor to 50.72, fifty
+            // screens away. For clientNormalized anchors derive the host scale from the
+            // patch/anchor size ratio and convert the delta into fraction units; width and
+            // height are kept in sync with any resize the update applied.
+            const normalized = current.anchor.coordinateSpace === 'clientNormalized';
+            const anchorRect = current.anchor.rect;
+            let anchorDx = dx;
+            let anchorDy = dy;
+            let nextAnchorWidth = anchorRect?.width ?? 0;
+            let nextAnchorHeight = anchorRect?.height ?? 0;
+            if (normalized && anchorRect) {
+              const hostWidth = anchorRect.width > 0 ? current.rect.width / anchorRect.width : 0;
+              const hostHeight = anchorRect.height > 0 ? current.rect.height / anchorRect.height : 0;
+              anchorDx = hostWidth > 0 ? dx / hostWidth : 0;
+              anchorDy = hostHeight > 0 ? dy / hostHeight : 0;
+              if (hostWidth > 0) nextAnchorWidth = nextRect.width / hostWidth;
+              if (hostHeight > 0) nextAnchorHeight = nextRect.height / hostHeight;
+            } else if (anchorRect) {
+              nextAnchorWidth = nextRect.width;
+              nextAnchorHeight = nextRect.height;
+            }
             mutation.anchor = {
               ...current.anchor,
-              ...(current.anchor.rect
+              ...(anchorRect
                 ? {
                     rect: {
-                      x: current.anchor.rect.x + dx,
-                      y: current.anchor.rect.y + dy,
-                      width: current.anchor.rect.width,
-                      height: current.anchor.rect.height,
+                      x: anchorRect.x + anchorDx,
+                      y: anchorRect.y + anchorDy,
+                      width: nextAnchorWidth,
+                      height: nextAnchorHeight,
                     },
                   }
                 : {}),

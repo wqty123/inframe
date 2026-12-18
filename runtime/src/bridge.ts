@@ -440,8 +440,9 @@ export class InframeRuntime {
     return this.uiEvents.reduce((latest, event) => Math.max(latest, event.tsMs), 0);
   }
 
-  waitForUiEvent(afterSeq: number, timeoutMs: number): Promise<boolean> {
+  waitForUiEvent(afterSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     if (this.latestUiEventSeq() > afterSeq) return Promise.resolve(true);
+    if (signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -449,19 +450,23 @@ export class InframeRuntime {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.uiEventListeners.delete(listener);
         resolve(value);
       };
       const listener = () => {
         if (this.latestUiEventSeq() > afterSeq) finish(true);
       };
+      const onAbort = () => finish(false);
       this.uiEventListeners.add(listener);
+      signal?.addEventListener('abort', onAbort);
       timer = setTimeout(() => finish(false), timeoutMs);
     });
   }
 
-  waitForVoiceEvent(afterStamp: number, timeoutMs: number): Promise<boolean> {
+  waitForVoiceEvent(afterStamp: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     if (this.latestVoiceEventStamp() > afterStamp) return Promise.resolve(true);
+    if (signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -469,13 +474,16 @@ export class InframeRuntime {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.voiceEventListeners.delete(listener);
         resolve(value);
       };
       const listener = () => {
         if (this.latestVoiceEventStamp() > afterStamp) finish(true);
       };
+      const onAbort = () => finish(false);
       this.voiceEventListeners.add(listener);
+      signal?.addEventListener('abort', onAbort);
       timer = setTimeout(() => finish(false), timeoutMs);
     });
   }

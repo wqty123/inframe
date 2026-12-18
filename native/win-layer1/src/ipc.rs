@@ -401,6 +401,9 @@ impl Layer1Daemon {
                 {
                     let hwnd = request.params.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
                     crate::debug_override::set_foreground_override(hwnd);
+                    // Visibility clipping depends on the foreground window — repaint
+                    // immediately or a static host leaves the override invisible (issue #80).
+                    crate::overlay::request_repaint();
                     RpcResponse::ok(id, serde_json::json!({"ok": true}))
                 }
                 #[cfg(not(all(windows, debug_assertions)))]

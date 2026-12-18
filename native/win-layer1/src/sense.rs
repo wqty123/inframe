@@ -595,10 +595,14 @@ mod platform {
                 }
                 Ok(words)
             } else {
+                // Deep-copy into an INDEPENDENT buffer (issue #80): cloning the Arc would
+                // keep its refcount >= 2 for the whole 50-200ms inference, forcing the WGC
+                // capture thread's Arc::make_mut into a full-frame copy on EVERY frame in
+                // that window. One upfront copy is strictly cheaper than the storm.
                 let Some(pixels) = self.with_latest_frame(|frame| FramePixels {
                     width: frame.width,
                     height: frame.height,
-                    bgra: frame.bgra.clone(),
+                    bgra: Arc::new(frame.bgra.as_slice().to_vec()),
                 })? else {
                     return Ok(Vec::new());
                 };
