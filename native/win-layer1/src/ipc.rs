@@ -754,6 +754,65 @@ impl Layer1Daemon {
                     ),
                 }
             }
+            "layer1.childSession.probe" => {
+                // Child Session environment self-check (issue #90 PoC DoD-1).
+                RpcResponse::ok(
+                    id,
+                    serde_json::to_value(crate::child_session::probe_child_sessions())
+                        .unwrap_or(Value::Null),
+                )
+            }
+            "layer1.capture.window" => {
+                // Occlusion-immune per-window capture (issue #90 item 1): frames come
+                // from the target window's own DWM surface — visible even when fully
+                // covered on the main desktop. Zero focus theft, zero cursor theft.
+                let hwnd = request
+                    .params
+                    .get("hwnd")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as isize);
+                match hwnd {
+                    Some(hwnd) => {
+                        #[cfg(windows)]
+                        {
+                            match crate::window_capture::latest_window_frame(hwnd) {
+                                Ok(Some(frame)) => {
+                                    match self.shared_memory.publish(
+                                        "window-capture",
+                                        "bgra8",
+                                        frame.width,
+                                        frame.height,
+                                        0,
+                                        0,
+                                        frame.frame_seq,
+                                        frame.bgra.as_slice(),
+                                    ) {
+                                        Ok(shared) => RpcResponse::ok(
+                                            id,
+                                            serde_json::json!({
+                                                "shared": shared,
+                                                "capturedAtMs": frame.captured_at_ms,
+                                            }),
+                                        ),
+                                        Err(err) => RpcResponse::err(id, -32031, err),
+                                    }
+                                }
+                                Ok(None) => RpcResponse::err(
+                                    id,
+                                    -32032,
+                                    "window capture started but no frame has arrived yet — retry shortly",
+                                ),
+                                Err(err) => RpcResponse::err(id, -32033, err),
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            RpcResponse::err(id, -32033, "window capture requires Windows")
+                        }
+                    }
+                    None => RpcResponse::err(id, -32602, "layer1.capture.window requires hwnd"),
+                }
+            }
             METHOD_AI_SEGMENT_SHARED => {
                 match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
                     Ok(params) => match self.latest_screen_frame() {

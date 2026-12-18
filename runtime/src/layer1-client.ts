@@ -89,6 +89,23 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return (await this.call('layer1.observe', req)) as NativeObserveResult;
   }
 
+  /** Occlusion-immune per-window capture (issue #90): frames from the window's
+   * own DWM surface — visible even when fully covered on the main desktop. */
+  async captureWindow(hwnd: number): Promise<{
+    shared: unknown;
+    capturedAtMs: number;
+  }> {
+    return (await this.call('layer1.capture.window', { hwnd })) as {
+      shared: unknown;
+      capturedAtMs: number;
+    };
+  }
+
+  /** Child Session environment probe (issue #90 PoC). */
+  async childSessionProbe(): Promise<unknown> {
+    return this.call('layer1.childSession.probe', {});
+  }
+
   /** Gaze-prewarm (issue #89 P2): encoder pass runs at fixation time so the
    * actual segment request hits the embedding cache (<5ms decode-only). */
   async aiPrewarm(roi?: { x: number; y: number; width: number; height: number }): Promise<void> {
