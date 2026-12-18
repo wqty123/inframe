@@ -4,7 +4,7 @@ Usage: start the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1, pass a visible s
 host HWND, then run `python validate-scroll-follow.py --hwnd <hwnd>`. The script temporarily
 scrolls the host by one percent and restores the original position.
 """
-import argparse, ctypes, json, subprocess, time
+import argparse, ctypes, json, os, subprocess, time
 import win32con, win32file, win32gui
 from PIL import ImageGrab
 
@@ -49,15 +49,20 @@ class Pipe:
     def close(self): win32file.CloseHandle(self.h)
 
 def magenta_count(box):
-    img = ImageGrab.grab(box)
-    return sum(1 for r, g, b in img.getdata() if r > 170 and b > 150 and g < 140)
+    # tobytes avoids Pillow's deprecated getdata API and keeps machine-readable stderr clean.
+    data = ImageGrab.grab(box).convert('RGB').tobytes()
+    return sum(
+        1 for i in range(0, len(data), 3)
+        if data[i] > 170 and data[i + 2] > 150 and data[i + 1] < 140
+    )
 
 def pin_below_overlay():
-    """Keep the topmost fixture immediately beneath the topmost overlay.
+    """Keep the topmost fixture beneath the topmost overlay without activation.
 
-    Windows separates topmost and non-topmost z-order bands. The fixture is topmost
-    solely so this insertion can actually place it in the overlay's band; remaining
-    below the overlay keeps ink visible while normal desktop windows cannot occlude it.
+    GW_HWNDNEXT is not a reliable adjacency oracle here because the topmost band can
+    contain invisible helper windows owned by the shell/input services. EnumWindows is
+    z-ordered, so verifying overlay-before-fixture is the observable contract that
+    matters: overlay ink is above the host while the host remains above normal windows.
     """
     deadline = time.time() + 4
     overlay = 0
@@ -67,15 +72,22 @@ def pin_below_overlay():
             time.sleep(0.1)
     if not overlay:
         return False
+    # SW_SHOWNOACTIVATE also restores a minimized fixture without stealing foreground.
+    ctypes.windll.user32.ShowWindow(hwnd, 4)
     win32gui.SetWindowPos(hwnd, overlay, 0, 0, 0, 0,
                           win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
                           win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
     try:
-        return win32gui.GetWindow(overlay, win32con.GW_HWNDNEXT) == hwnd
+        ordered = []
+        def collect(window, _):
+            ordered.append(window)
+            return True
+        win32gui.EnumWindows(collect, None)
+        return ordered.index(overlay) < ordered.index(hwnd)
     except Exception:
         return False
 
-def set_scroll(percent):
+def set_scroll(percent, view_percent=None):
     """Drive the fixture's native EDIT scrollbar through win32 messages.
 
     Zero-intrusion contract: UIA SetScrollPercent is unavailable because classic controls
@@ -92,9 +104,14 @@ def set_scroll(percent):
         raise RuntimeError('fixture EDIT control not found')
     total = user32.SendMessageW(edit, EM_GETLINECOUNT, 0, 0)
     first_visible = user32.SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0)
-    # View size measured by the daemon probe is ~2.5% of 400 lines (~10 lines); derive
-    # the visible window from the fixture geometry instead of hardcoding.
-    visible = max(1, int(total * 0.025))
+    # Translate the daemon-reported UIA view size into EDIT lines. A fixed approximation
+    # is not sufficient: word wrapping, DPI/font metrics, and control height all change
+    # how many logical rows are visible, and a wrong denominator desynchronizes the test
+    # from the daemon's ratio-to-pixel scroll model.
+    if isinstance(view_percent, (int, float)) and 0 < view_percent < 100:
+        visible = max(1, int(round(total * float(view_percent) / 100.0)))
+    else:
+        visible = max(1, int(round(total * 0.025)))
     scrollable = max(1, total - visible)
     target = int(round(float(percent) / 100.0 * scrollable))
     target = max(0, min(scrollable, target))
@@ -107,6 +124,10 @@ pipe = Pipe()
 result = None
 initial_ratio = None
 z_pinned = None
+# The daemon keeps per-patch scroll baselines by (id, hwnd). A fixed id makes repeated
+# validation against a long-lived fixture inherit stale baselines; each validation run
+# is a fresh document-anchoring experiment and therefore uses a fresh patch identity.
+patch_id = f'validate-scroll-follow-{os.getpid()}-{time.time_ns()}'
 
 def foreground(hwnd):
     kernel32 = ctypes.windll.kernel32
@@ -152,7 +173,7 @@ try:
     pipe.rpc('layer1.paint', {'op':'clear_all'})
     time.sleep(0.15)
     pipe.rpc('layer1.paint', {
-        'op':'upsert','id':'validate-scroll-follow','kind':'callout','content':'scroll',
+        'op':'upsert','id':patch_id,'kind':'callout','content':'scroll',
         'rect':{'x':0,'y':0,'width':1,'height':1},'ttlMs':10000,
         'anchor':{'hwnd':hwnd,'coordinateSpace':'clientNormalized','rect':{'x':.45,'y':.45,'width':.1,'height':.05}},
         'style':{'backgroundRgb':[255,0,255],'textRgb':[255,255,255],'accentRgb':[255,0,255]},
@@ -178,7 +199,7 @@ try:
 
     direction = -0.01 if initial_ratio >= 0.01 else 0.01
     target_ratio = min(1.0, max(0.0, initial_ratio + direction))
-    set_scroll(str(target_ratio * 100.0))
+    set_scroll(str(target_ratio * 100.0), view_percent)
 
     scrollable_px = (ch / (view_percent / 100.0) - ch)
     expected_dy = int((initial_ratio - target_ratio) * scrollable_px)
@@ -215,7 +236,7 @@ finally:
     pipe.close()
     if initial_ratio is not None:
         try:
-            set_scroll(str(initial_ratio * 100.0))
+            set_scroll(str(initial_ratio * 100.0), view_percent)
         except Exception:
             pass
 

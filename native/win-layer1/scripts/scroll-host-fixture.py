@@ -93,7 +93,9 @@ hwnd = user32.CreateWindowExW(
 if not hwnd:
     raise RuntimeError('fixture window creation failed')
 
-lines = ''.join(f'line {i:03d} scroll fixture content for inframe validation\r\n' for i in range(400))
+# Keep lines short: multiline EDIT controls word-wrap by default, and wrapped rows make
+# EM_GETLINECOUNT diverge from the fixture's logical line count.
+lines = ''.join(f'line {i:03d} scroll fixture\r\n' for i in range(400))
 edit = user32.CreateWindowExW(
     0, 'EDIT', lines,
     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
