@@ -31,7 +31,14 @@ mod platform {
     thread_local! {
         static WV2_WEBVIEW: std::cell::RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2>> =
             const { std::cell::RefCell::new(None) };
+        static WV2_CONTROLLER2: std::cell::RefCell<Option<ICoreWebView2Controller2>> =
+            const { std::cell::RefCell::new(None) };
     }
+
+    /// Page-readiness gate (issue #81): messages posted before the host page signals
+    /// `{"kind":"host_ready"}` must stay queued — the first paint batch would otherwise
+    /// post into a page whose message listener is not registered yet and be lost forever.
+    static PAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Cross-thread render outbox: IPC handlers on any thread queue component JSON here,
     /// the overlay thread drains it inside its message loop and posts into the page.
@@ -53,6 +60,11 @@ mod platform {
     /// (the thread that ran `try_create`); a no-op everywhere else and when the layer
     /// is absent or outbox empty.
     pub fn pump_outbox() {
+        // Hold everything until the page signals readiness (issue #81): draining into a
+        // scriptless page silently destroys the first paint batch.
+        if !PAGE_READY.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let drained: Vec<String> = match WV2_OUTBOX.lock() {
             Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
             _ => return,
@@ -66,6 +78,35 @@ mod platform {
                     if let Err(e) = webview.PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr())) {
                         tracing::warn!("L1 host page postMessage failed: {e}");
                     }
+                }
+            }
+        });
+    }
+
+    /// Resize the L1 surface to match the virtual screen (display change / overlay resize).
+    /// Overlay-thread only.
+    pub fn resize_bounds(width: i32, height: i32) {
+        WV2_CONTROLLER2.with(|cell| {
+            if let Some(controller) = cell.borrow().as_ref() {
+                unsafe {
+                    let _ = controller.SetBounds(windows062::Win32::Foundation::RECT {
+                        left: 0,
+                        top: 0,
+                        right: width.max(1),
+                        bottom: height.max(1),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Show/hide the whole L1 surface in one call — occlusion/Alt+Tab hide must collapse
+    /// every hosted component within a frame, no per-component ghosting (issue #81).
+    pub fn set_visible(visible: bool) {
+        WV2_CONTROLLER2.with(|cell| {
+            if let Some(controller) = cell.borrow().as_ref() {
+                unsafe {
+                    let _ = controller.SetIsVisible(visible);
                 }
             }
         });
@@ -101,9 +142,16 @@ mod platform {
                 let (tx, rx) = mpsc::channel();
                 CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
                     Box::new(|handler| {
+                        // Explicit user-data folder (issue #81): null makes WebView2 write
+                        // beside the executable, which is read-only under Program Files and
+                        // lock-conflicts across concurrent test runs.
+                        let udf = std::env::var("LOCALAPPDATA")
+                            .map(|dir| format!("{dir}\\Inframe\\WebView2"))
+                            .unwrap_or_else(|_| "C:\\Temp\\Inframe\\WebView2".to_string());
+                        let udf_wide: Vec<u16> = udf.encode_utf16().chain(std::iter::once(0)).collect();
                         CreateCoreWebView2EnvironmentWithOptions(
                             windows062::core::PCWSTR::null(),
-                            windows062::core::PCWSTR::null(),
+                            windows062::core::PCWSTR::from_raw(udf_wide.as_ptr()),
                             None,
                             &handler,
                         )
@@ -183,6 +231,35 @@ mod platform {
                 .filter(|path| path.exists())
                 .map(|path| format!("file:///{}", path.to_string_lossy().replace('\\', "/")))
                 .unwrap_or_else(|| "data:text/html,<html><body style='background:transparent'></body></html>".to_string());
+            // Bounds + visibility (issue #81): a fresh composition controller defaults to
+            // a 0x0 invisible rect — without this nothing ever reaches the screen. The
+            // overlay spans the full virtual screen, so the L1 surface matches it.
+            let (vw, vh) = unsafe {
+                (
+                    windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                        windows::Win32::UI::WindowsAndMessaging::SM_CXVIRTUALSCREEN,
+                    ),
+                    windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                        windows::Win32::UI::WindowsAndMessaging::SM_CYVIRTUALSCREEN,
+                    ),
+                )
+            };
+            let bounds = windows062::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: vw.max(1),
+                bottom: vh.max(1),
+            };
+            controller2
+                .SetBounds(bounds)
+                .map_err(|err| format!("SetBounds failed: {err}"))?;
+            controller2
+                .SetIsVisible(true)
+                .map_err(|err| format!("SetIsVisible failed: {err}"))?;
+            WV2_CONTROLLER2.with(|cell| {
+                *cell.borrow_mut() = Some(controller2.clone());
+            });
+
             let url_wide = wide(&url);
             webview
                 .Navigate(windows062::core::PCWSTR::from_raw(url_wide.as_ptr()))
@@ -201,6 +278,10 @@ mod platform {
                             let message = webview2_com::take_pwstr(raw);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
                                 let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                                if kind == "host_ready" {
+                                    PAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    tracing::info!("L1 host page ready — flushing buffered messages");
+                                }
                                 if kind == "quiz_submit" || kind == "interaction" {
                                     let card_id = value
                                         .get("cardId")
@@ -245,7 +326,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{pump_outbox, queue_json, try_create, WebView2Layer};
+pub use platform::{pump_outbox, queue_json, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -255,3 +336,9 @@ pub fn pump_outbox() {}
 
 #[cfg(not(windows))]
 pub fn queue_json(_json: String) {}
+
+#[cfg(not(windows))]
+pub fn resize_bounds(_width: i32, _height: i32) {}
+
+#[cfg(not(windows))]
+pub fn set_visible(_visible: bool) {}

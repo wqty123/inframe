@@ -84,6 +84,19 @@ pub struct Layer1Daemon {
 /// The D2D native rendering path stays the fallback/primary until the host page reports
 /// readiness; this is additive, lossless, and a no-op when no rich payload is present.
 fn forward_l1_component(params: &Value) {
+    let op_name = params.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    // Lifecycle operations must reach the host page too (issue #81): otherwise removed
+    // or expired components linger on screen as ghost DOM forever.
+    if op_name == "remove" || op_name == "clear_all" || op_name == "cancel" {
+        let envelope = serde_json::json!({
+            "kind": "lifecycle",
+            "op": op_name,
+            "id": params.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "streamId": params.get("streamId").cloned().unwrap_or(serde_json::Value::Null),
+        });
+        crate::webview2_layer::queue_json(envelope.to_string());
+        return;
+    }
     let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck"]
         .iter()
         .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));

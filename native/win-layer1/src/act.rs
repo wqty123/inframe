@@ -529,7 +529,16 @@ mod platform {
             let mut current = Some(element);
             for _ in 0..6 {
                 let el = current?;
+                // Password fields are a hard boundary (issue #81): never write into them
+                // through automation, and report the protection verdict distinctly so the
+                // caller cannot fall back to physical keystrokes either.
+                if el.is_password().unwrap_or(false) {
+                    return Some(false);
+                }
                 if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIValuePattern>() {
+                    if pattern.is_readonly().unwrap_or(false) {
+                        return Some(false);
+                    }
                     return Some(pattern.set_value(text).is_ok());
                 }
                 let walker = automation.get_control_view_walker().ok()?;
@@ -587,6 +596,11 @@ mod platform {
                     if try_uia_set_value_at(x, y, &text) {
                         return Ok(());
                     }
+                    // Coordinate-targeted entry that fails UIA must NOT blind-type into
+                    // whatever unrelated window happens to hold focus (issue #81): the
+                    // text would land in the wrong document and destroy the zero-intrusion
+                    // guarantee. Fail loudly instead.
+                    return Err("keyboard.text target rejected UIA value injection (read-only or protected); refusing to blind-type into the foreground window".to_string());
                 }
                 crate::input_preemption::inject_text_tagged(&text)?;
             }
