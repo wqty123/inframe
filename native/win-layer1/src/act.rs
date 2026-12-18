@@ -493,24 +493,18 @@ mod platform {
                 if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
                     crate::input_preemption::inject_mouse_move_tagged(x, y)?;
                 }
-                let button = match op
+                let button = op
                     .payload
                     .get("button")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("left")
-                {
-                    "left" => Button::Left,
-                    "right" => Button::Right,
-                    "middle" => Button::Middle,
-                    other => return Err(format!("unsupported mouse button: {other}")),
-                };
-                enigo
-                    .button(button, Direction::Click)
-                    .map_err(|err| err.to_string())?;
+                    .unwrap_or("left");
+                // Tagged injection (issue #78): enigo's untagged SendInput self-triggered
+                // the preemption hooks — every daemon-driven input must carry the marker.
+                crate::input_preemption::inject_mouse_click_tagged(button)?;
             }
             "keyboard.text" => {
                 let text = payload_string(op, "text").map_err(|err| err.to_string())?;
-                enigo.text(&text).map_err(|err| err.to_string())?;
+                crate::input_preemption::inject_text_tagged(&text)?;
             }
             kind => return Err(format!("unsupported irreversible action kind: {kind}")),
         }

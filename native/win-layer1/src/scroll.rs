@@ -222,6 +222,10 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
     struct ScrollCache {
         entries: HashMap<isize, (Instant, Option<ScrollState>)>,
         pending: HashSet<isize>,
+        /// Watchdog timestamps for in-flight probes (issue #76): a wedged cross-process
+        /// UIA call never completes, and without expiry the hwnd's scroll tracking would
+        /// freeze for the daemon's whole lifetime. After 1s the probe is declared lost.
+        pending_since: HashMap<isize, Instant>,
     }
 
     static CACHE: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
@@ -236,7 +240,20 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         let stale = cached
             .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(33))
             .unwrap_or(true);
+        // Self-healing watchdog: declare probes older than 1s lost so fresh workers can
+        // spawn instead of the hwnd starving forever behind a wedged remote process.
+        let wedged: Vec<isize> = cache
+            .pending_since
+            .iter()
+            .filter(|(_, since)| since.elapsed() >= Duration::from_millis(1_000))
+            .map(|(hwnd, _)| *hwnd)
+            .collect();
+        for hwnd in wedged {
+            cache.pending.remove(&hwnd);
+            cache.pending_since.remove(&hwnd);
+        }
         if stale && cache.pending.insert(hwnd_value) {
+            cache.pending_since.insert(hwnd_value, Instant::now());
             should_refresh = true;
         }
         cached.and_then(|(_, state)| state)
@@ -258,6 +275,7 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
                 if let Ok(mut cache) = cache.lock() {
                     cache.entries.insert(hwnd_value, (Instant::now(), state));
                     cache.pending.remove(&hwnd_value);
+                    cache.pending_since.remove(&hwnd_value);
                 }
             }
         });

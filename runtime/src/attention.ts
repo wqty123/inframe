@@ -516,8 +516,11 @@ export class ExternalGazeStreamAdapter {
       return false;
     }
 
-    const pxX = sample.xNorm * this.options.screen.width;
-    const pxY = sample.yNorm * this.options.screen.height;
+    // Virtual-desktop origin offset (issue #78): monitors left/above the primary live at
+    // negative virtual coordinates, so normalized gaze must be translated by the origin
+    // or every sample on multi-monitor layouts lands displaced.
+    const pxX = (this.options.screen.originX ?? 0) + sample.xNorm * this.options.screen.width;
+    const pxY = (this.options.screen.originY ?? 0) + sample.yNorm * this.options.screen.height;
     const filtered = this.upstreamProcessed
       ? { x: pxX, y: pxY }
       : this.filter.filter(pxX, pxY, sample.tsMs);

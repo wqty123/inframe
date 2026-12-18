@@ -15,6 +15,9 @@ export interface Rect {
 export interface ScreenSize {
   readonly width: number;
   readonly height: number;
+  /** Virtual-desktop origin offsets: monitors left/above the primary live at negative coordinates. */
+  readonly originX?: number;
+  readonly originY?: number;
 }
 
 export type PermissionMode = 'read_only' | 'confirm_writes' | 'full_access';

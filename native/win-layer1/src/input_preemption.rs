@@ -355,6 +355,93 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Tagged mouse click injection (issue #78): enigo's raw SendInput carries no
+/// dwExtraInfo marker, so daemon-driven clicks were indistinguishable from physical
+/// user input and self-triggered input.nack preemption. Every injected event must carry
+/// INFRAME_INJECTED_TAG so the LL hooks filter it out.
+#[cfg(windows)]
+pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEINPUT,
+    };
+    let (down, up) = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        other => return Err(format!("unsupported mouse button: {other}")),
+    };
+    let make = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INFRAME_INJECTED_TAG,
+            },
+        },
+    };
+    unsafe {
+        let inputs = [make(down), make(up)];
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent != 2 {
+            return Err(format!("SendInput injected {sent}/2 click events"));
+        }
+    }
+    Ok(())
+}
+
+/// Tagged Unicode text injection (issue #78): same self-preemption rationale as clicks.
+/// Uses KEYEVENTF_UNICODE so arbitrary text (including CJK) injects without layout mapping.
+#[cfg(windows)]
+pub fn inject_text_tagged(text: &str) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 4);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: INFRAME_INJECTED_TAG,
+                    },
+                },
+            });
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent as usize != inputs.len() {
+            return Err(format!("SendInput injected {sent}/{} key events", inputs.len()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn inject_mouse_click_tagged(_button: &str) -> Result<(), String> {
+    Err("mouse click injection requires Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn inject_text_tagged(_text: &str) -> Result<(), String> {
+    Err("text injection requires Windows".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
