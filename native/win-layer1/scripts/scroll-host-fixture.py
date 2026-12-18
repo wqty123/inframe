@@ -94,8 +94,20 @@ if not edit:
 EM_LINESCROLL = 0x00B6
 user32.SendMessageW(edit, EM_LINESCROLL, 0, -100000)
 
+# Z-order contract: the fixture must sit directly BELOW the inframe overlay but above
+# the user's normal windows. Making it topmost would put it ABOVE the overlay and hide
+# the very ink being measured; leaving it in the normal band lets unrelated windows
+# occlude it and the occlusion logic (correctly) clips the ink. Inserting it under the
+# overlay is z-order manipulation only — activation is never involved.
+# NOTE: raw ctypes windll calls truncate 64-bit hwnds (c_int restype) — the z-order
+# insertion silently failed and the fixture ended up buried under the user's windows.
+# pywin32 handles pointer-sized handles correctly.
+import win32gui, win32con
 user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
-user32.SetWindowPos(hwnd, HWND_TOP, 900, 200, 420, 300, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+insert_after = overlay if overlay else win32con.HWND_TOPMOST
+win32gui.SetWindowPos(hwnd, insert_after, 900, 200, 420, 300,
+                      win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
 user32.UpdateWindow(hwnd)
 print(f'hwnd={hwnd}', flush=True)
 

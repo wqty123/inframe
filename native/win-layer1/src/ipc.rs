@@ -836,6 +836,15 @@ mod platform {
                 serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
                     .and_then(|v| v.get("params").and_then(|p| p.get("pid")).and_then(|p| p.as_u64()))
+                    // Defense-in-depth (handoff item): reject malformed or suicidal
+                    // registrations before the u32 cast — pid 0 is not a process, a cast
+                    // truncation would job-assign an unrelated process, and registering
+                    // the daemon itself would make any client disconnect kill the daemon.
+                    .filter(|pid| {
+                        *pid != 0
+                            && *pid <= u32::MAX as u64
+                            && *pid as u32 != std::process::id()
+                    })
                     .map(|pid| {
                         let result = child_job
                             .as_ref()
