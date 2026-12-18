@@ -1,0 +1,260 @@
+import type { InframeRuntimeOptions, InframeMcpHttpServerHandle, InframeMcpStdioServerHandle } from './bridge.js';
+import {
+  InframeRuntime,
+  startInframeMcpHttpServer,
+  startInframeMcpStdioServer,
+  type InframeMcpServerOptions,
+} from './bridge.js';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GazeSidecar } from './gaze-sidecar.js';
+
+function isBareCommand(executable: string): boolean {
+  return !/[\\/]/.test(executable);
+}
+
+/** A bare command is resolved through PATH by spawn; existsSync() only applies to
+ * explicit file paths. Probe commands once so a missing PATH python fails closed here
+ * instead of silently disabling the sidecar (issue #68). */
+export function eyetraxPythonAvailable(pythonExe: string): boolean {
+  if (!isBareCommand(pythonExe)) return existsSync(pythonExe);
+  try {
+    const probe = spawnSync(pythonExe, ['--version'], {
+      stdio: 'ignore',
+      timeout: 1_000,
+      windowsHide: true,
+    });
+    return !probe.error && probe.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Locate a python interpreter with EyeTrax installed without hardcoding any machine
+ * path (issue #67 P1): explicit env var wins, then a repo-adjacent venv, then PATH. */
+export function probeEyetraxPython(cwd = process.cwd()): string {
+  const venvCandidates = process.platform === 'win32'
+    ? [
+      join(cwd, '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+      join(cwd, '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
+    ]
+    : [
+      join(cwd, '..', 'eyetrax-venv', 'bin', 'python'),
+      join(cwd, '..', '..', 'eyetrax-venv', 'bin', 'python'),
+    ];
+  for (const candidate of venvCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  const commands = process.platform === 'win32' ? ['python.exe', 'python', 'py'] : ['python3', 'python'];
+  for (const command of commands) {
+    if (eyetraxPythonAvailable(command)) return command;
+  }
+  return process.platform === 'win32' ? 'python.exe' : 'python3';
+}
+import {
+  Layer1RuntimeActionDriver,
+  Layer1RuntimeConnector,
+  WindowsLayer1IpcClient,
+  type NativeObserveRequest,
+  type WindowsLayer1IpcClientOptions,
+} from './native-layer1.js';
+
+export interface Layer1McpRuntimeOptions {
+  /** Automatic L0 glints/cognitive hints; validation harnesses disable for deterministic pixels. */
+  readonly reflexInk?: boolean;
+  readonly gaze?: boolean;
+  readonly runtime?: InframeRuntimeOptions;
+  readonly client?: WindowsLayer1IpcClientOptions;
+  readonly server?: Omit<InframeMcpServerOptions, 'actionDriver' | 'paintSink'>;
+  readonly transport?: 'http' | 'stdio';
+  readonly host?: string;
+  readonly port?: number;
+  readonly path?: `/${string}`;
+  readonly pollMs?: number;
+  readonly observe?: NativeObserveRequest;
+  readonly validateConnection?: boolean;
+}
+
+export interface Layer1McpRuntimeHandle {
+  readonly runtime: InframeRuntime;
+  readonly client: WindowsLayer1IpcClient;
+  readonly connector: Layer1RuntimeConnector;
+  readonly transport: 'http' | 'stdio';
+  readonly url?: string;
+  close(): Promise<void>;
+}
+
+/**
+ * Starts the complete local runtime stack against an already-running `win-layer1` daemon:
+ * native observation polling, gaze/ASR attention ingestion, native overlay paint forwarding,
+ * prepared-action execution, and the official MCP transport.
+ */
+export async function startLayer1McpRuntime(
+  options: Layer1McpRuntimeOptions = {},
+): Promise<Layer1McpRuntimeHandle> {
+  const runtime = new InframeRuntime(options.runtime);
+  await runtime.start();
+  const client = new WindowsLayer1IpcClient(options.client);
+  const connector = new Layer1RuntimeConnector(runtime, client, {
+    ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
+    ...(options.observe !== undefined ? { observe: options.observe } : {}),
+    ...(options.reflexInk !== undefined ? { reflexInk: options.reflexInk } : {}),
+    ...(options.gaze !== undefined ? { gaze: options.gaze } : {}),
+  });
+  runtime.setSpatialOverlayListener(async (op) => {
+    const prepared = await connector.preparePaintOp(op);
+    await connector.paintNativeOnly(prepared);
+  });
+  let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
+  let gazeSidecar: GazeSidecar | null = null;
+  const sidecarDisabled = process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
+  try {
+    if (options.validateConnection ?? true) {
+      await client.aiStatus();
+    }
+    connector.startPolling();
+
+    // EyeTrax gaze sidecar (issue #65 locked selection, MIT). Activation requires:
+    // opt-out not set, a python interpreter with eyetrax installed, and the sidecar script.
+    // Calibration is upstream-owned: run eyetrax_calibrate.py once; the persisted model is
+    // picked up automatically. No hand-rolled calibration glue exists anywhere anymore.
+    if (!sidecarDisabled) {
+      // Module-anchored resolution (issue #86): MCP hosts (Claude Desktop,
+      // Cursor, ACP clients) launch this server with arbitrary working
+      // directories — probing relative to process.cwd() silently disabled eye
+      // tracking with zero diagnostics. Resolve against import.meta.url like
+      // every other module asset instead.
+      const moduleDir = fileURLToPath(new URL('.', import.meta.url));
+      const pythonExe = process.env.INFRAME_GAZE_PYTHON
+        ?? probeEyetraxPython(moduleDir);
+      // The compiled file lives at dist/src/layer1-mcp.js in the repo layout but
+      // flattening/packaging can shift the relative depth — probe upward.
+      const scriptCandidates = [
+        join(moduleDir, '..', '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+        join(moduleDir, '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+        join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+      ];
+      const fallbackScript = join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
+      const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
+        ?? scriptCandidates.find((candidate) => existsSync(candidate))
+        ?? fallbackScript;
+      if (!existsSync(scriptPath)) {
+        console.error(`[layer1-mcp] gaze sidecar script not found at ${scriptPath} — eye tracking disabled`);
+      } else if (!eyetraxPythonAvailable(pythonExe)) {
+        console.error(`[layer1-mcp] no python with EyeTrax found (probed ${pythonExe}) — eye tracking disabled`);
+      }
+      if (eyetraxPythonAvailable(pythonExe) && existsSync(scriptPath)) {
+        gazeSidecar = new GazeSidecar({
+          pythonExe,
+          scriptPath,
+          onSample: (sample) => connector.pushExternalGazeSample(sample),
+          onFixation: (fixation) => connector.pushSidecarFixation(fixation),
+          onStatus: (_state, detail) => {
+            const w = detail?.screenWidth;
+            const h = detail?.screenHeight;
+            if (typeof w === 'number' && typeof h === 'number') connector.setGazeScreenSize(w, h);
+          },
+        });
+        try {
+          gazeSidecar.start();
+          const pid = gazeSidecar.pid;
+          if (pid) {
+            // Fire-and-forget: the sidecar must never block runtime startup, and an
+            // untracked sidecar still self-terminates via the stdin watchdog.
+            void client.trackProcess(pid).catch(() => {});
+          }
+        } catch {
+          gazeSidecar = null;
+        }
+      }
+    }
+
+    const actionDriver = new Layer1RuntimeActionDriver(client);
+    const serverOptions: InframeMcpServerOptions = {
+      ...options.server,
+      actionDriver,
+      paintSink: async (op) => {
+        const adapted = await connector.preparePaintOp(op);
+        await connector.paintNativeOnly(adapted);
+        return adapted;
+      },
+      captureRoi: async (roi) => {
+        const image = await client.captureRoi(roi);
+        if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
+        return { ...image, format: 'bgra8' };
+      },
+    };
+    const transport = options.transport ?? 'http';
+    if (transport === 'stdio') {
+      transportHandle = await startInframeMcpStdioServer(runtime, {
+        ...serverOptions,
+        manageRuntime: false,
+      });
+    } else {
+      transportHandle = await startInframeMcpHttpServer(runtime, {
+        ...serverOptions,
+        manageRuntime: false,
+        ...(options.host !== undefined ? { host: options.host } : {}),
+        ...(options.port !== undefined ? { port: options.port } : {}),
+        ...(options.path !== undefined ? { path: options.path } : {}),
+      });
+    }
+  } catch (error) {
+    // Startup may fail after the gaze sidecar has already spawned (for example when the
+    // MCP port is occupied). Best-effort clean up every owned resource so a failed boot
+    // cannot leave the webcam/process tree behind; never let cleanup mask the boot error.
+    try {
+      gazeSidecar?.stop();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      if (transportHandle) await transportHandle.close();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      await connector.close();
+    } catch {
+      // best-effort startup cleanup
+    }
+    try {
+      await runtime.stop();
+    } catch {
+      // best-effort startup cleanup
+    }
+    throw error;
+  }
+
+  const transport = options.transport ?? 'http';
+  let closed = false;
+  return {
+    runtime,
+    client,
+    connector,
+    transport,
+    ...(transportHandle && 'url' in transportHandle ? { url: transportHandle.url } : {}),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      const errors: unknown[] = [];
+      const attempt = async (step: () => void | Promise<void>): Promise<void> => {
+        try {
+          await step();
+        } catch (error) {
+          errors.push(error);
+        }
+      };
+      await attempt(() => gazeSidecar?.stop());
+      await attempt(async () => {
+        if (transportHandle) await transportHandle.close();
+      });
+      await attempt(() => connector.close());
+      await attempt(() => runtime.stop());
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'multiple Layer1 MCP runtime cleanup steps failed');
+    },
+  };
+}

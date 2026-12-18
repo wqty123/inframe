@@ -42,13 +42,19 @@ export class InMemoryRecallLedger implements RecallLedger {
   query(q: RecallQuery): readonly RecallEntry[] {
     const needle = q.text?.trim().toLowerCase();
     const limit = q.limit ?? 50;
+    const offset = q.offset ?? 0;
     const out: RecallEntry[] = [];
+    let skipped = 0;
     for (let i = this.entries.length - 1; i >= 0 && out.length < limit; i -= 1) {
       const e = this.entries[i]!;
       if (q.kind && e.kind !== q.kind) continue;
       if (q.sinceTs !== undefined && e.ts < q.sinceTs) continue;
       if (q.untilTs !== undefined && e.ts > q.untilTs) continue;
       if (needle && !e.text.toLowerCase().includes(needle)) continue;
+      if (skipped < offset) {
+        skipped += 1;
+        continue;
+      }
       out.push(e);
     }
     return out;
@@ -154,8 +160,8 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         sql = `SELECT e.* FROM recall_entries e`;
       }
       if (clauses.length > 0) sql += ` WHERE ${clauses.join(' AND ')}`;
-      sql += ' ORDER BY e.ts DESC, e.id DESC LIMIT ?';
-      params.push(q.limit ?? 50);
+      sql += ' ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?';
+      params.push(q.limit ?? 50, q.offset ?? 0);
 
       const rows = db.prepare(sql).all(...params) as Array<{
         id: number;

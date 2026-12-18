@@ -1,0 +1,292 @@
+# Inframe L1 WebView2 Host Protocol
+
+Version: 1
+Audience: `native/win-layer1` daemon maintainers and agent/runtime authors
+Implementation: `native/win-layer1/assets/l1-host/index.html` + `host.js` + `host.css` (static, offline, no build step)
+
+## 1. Transport
+
+The daemon hosts this page through `ICoreWebView2CompositionController` inside the overlay DComp visual tree. Messages travel over `window.chrome.webview`:
+
+- daemon → page: `PostWebMessageAsJson`, received through `chrome.webview.addEventListener('message', ...)`;
+- page → daemon: `chrome.webview.postMessage(object)`.
+
+All JSON keys are camelCase. `protocolVersion` is `1` on page-originated messages. The page never requires network access; KaTeX, Mermaid, and KaTeX fonts are vendored under `vendor/`.
+
+## 2. Readiness gate (required)
+
+As soon as `host.js` has installed its message listener, the page posts:
+
+```json
+{
+  "kind": "host_ready",
+  "protocolVersion": 1,
+  "capabilities": ["quiz_card", "chart", "table", "figure", "math", "mermaid", "html_fragment"],
+  "coordinateSpace": "physicalScreenPixels",
+  "tsMs": 1760000000000
+}
+```
+
+This message is mandatory. The daemon has a page-ready gate: before receiving `kind:"host_ready"` it must queue render/lifecycle messages; after receiving it the daemon flushes the queue. If the page did not send this message, the first paint batch would be silently lost.
+
+## 3. Daemon → page messages
+
+### 3.1 Render
+
+Canonical envelope:
+
+```json
+{
+  "kind": "render",
+  "component": {
+    "op": "upsert",
+    "id": "pdf-derivatives-quiz",
+    "rect": { "x": 960, "y": 280, "width": 520, "height": 300 },
+    "kind": "quiz",
+    "content": "",
+    "quizDeck": {
+      "currentIndex": 0,
+      "questions": [
+        {
+          "question": "Which derivative rule applies to $x^2\\sin x$?",
+          "options": [
+            { "id": "product", "label": "Product rule" },
+            { "id": "chain", "label": "Chain rule" }
+          ],
+          "multiSelect": false,
+          "instantFeedback": false
+        }
+      ]
+    }
+  }
+}
+```
+
+`component` is the whole `layer1.paint` operation object, not a stripped host-specific projection. It may contain any paint fields (`op`, `id`, `streamId`, `rect`, `kind`, `content`, `contentDelta`, `zIndex`, `anchor`, `style`, `diagram`, `quiz`, `quizDeck`, `chart`, `table`, `figure`, `leaderTo`, `ttlMs`). For compatibility the page also accepts flat physical geometry aliases `x/y/w/h`; the canonical paint shape remains `rect:{x,y,width,height}`.
+
+Streaming operations are part of the same contract:
+
+- `begin` creates/replaces the component keyed by `streamId`;
+- `delta` merges defined fields into the existing stream component and appends `contentDelta` / `diagram.contentDelta`;
+- `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
+- repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
+
+### 3.4 Synthetic key notification (daemon → page, issue #84)
+
+When the user presses Escape while the cursor is over a reported hit region, the
+daemon forwards it as JSON (the physical event is never swallowed and daemon
+preemption bookkeeping skips it):
+
+```json
+{ "kind": "key", "key": "escape" }
+```
+
+Intended page behavior: dismiss transient UI inside the hovered component
+(hints, popups, expanded panes). No other key kinds are forwarded today.
+
+### 3.3 Layout sync (daemon → page, issue #83)
+
+The daemon re-resolves anchored patch geometry on every repaint (host window
+move/resize, document scroll) and pushes diffs:
+
+```json
+{
+  "kind": "layout_sync",
+  "patches": [
+    {
+      "id": "pdf-derivatives-quiz",
+      "x": 960,
+      "y": 280,
+      "width": 520,
+      "height": 300,
+      "hostBgRgb": [32, 34, 40],
+      "hostPolarity": "dark"
+    }
+  ]
+}
+```
+
+- `x/y/width/height` are physical screen pixels in **page space** — virtual-screen
+  origin already subtracted by the daemon, so multi-monitor negative origins need
+  no correction on the page.
+- The message fires only when the rect set actually changed; a scroll generates
+  one per paint refresh.
+- The page MUST reposition the matching component DOM by `id` — `transform:
+  translate3d(...)` on the component root is the intended mechanism (cheap, no
+  relayout of the component internals). Ids absent from `patches` mean the
+  component's rect resolved to empty (e.g. host scrolled fully out of view);
+  treat as position-away/hidden until the next sync, never remove the DOM.
+- Initial position comes from the `component.rect` on render; layout_sync
+  supersedes it on arrival.
+- `hostBgRgb` / `hostPolarity` are optional per-patch fields (upgrade B): the
+  daemon samples the WGC frame under each component and reports the average
+  ambient colour plus a `dark`/`light` polarity. Absent when no capture frame
+  exists yet — the page must keep working without them and may ignore them until
+  its theme adaptation lands.
+
+### 3.2 Lifecycle (required)
+
+The daemon forwards paint lifecycle operations as control envelopes rather than render envelopes:
+
+```json
+{ "kind": "lifecycle", "op": "remove", "id": "pdf-derivatives-quiz", "streamId": null }
+```
+
+```json
+{ "kind": "lifecycle", "op": "clear_all", "id": null, "streamId": null }
+```
+
+```json
+{ "kind": "lifecycle", "op": "cancel", "id": null, "streamId": "stream-42" }
+```
+
+Required page behavior:
+
+- `remove`: remove the component with `id` from the live DOM and component registry;
+- `cancel` (and tolerant alias `cancelled`): remove the component with `streamId`;
+- `clear_all`: remove every component DOM node and clear component/interaction registries.
+
+Without this behavior removed patches remain as ghost DOM even after the native overlay patch is gone. The MCP paint stream terminal operation is spelled `cancelled` in `runtime/src/mcp-transport.ts`; if the daemon contract emits `cancel`, the daemon bridge must normalize that spelling before posting the lifecycle envelope. The host accepts both spellings and additionally treats lifecycle-shaped operations embedded in a render envelope defensively.
+
+### 3.3 Theme
+
+Host-surface adaptation may be sent either as a global message or embedded in a component:
+
+```json
+{
+  "kind": "theme",
+  "theme": {
+    "hostBgRgb": [246, 241, 231],
+    "hostPolarity": "light",
+    "accentRgb": [20, 110, 180],
+    "fontScale": 1
+  }
+}
+```
+
+CSS variable contract:
+
+- `--host-bg-rgb`: comma-separated RGB triplet, for example `246, 241, 231`; because the triplet is comma-separated it must be consumed as `rgba(var(--host-bg-rgb), alpha)`, not the space/slash modern `rgb()` form;
+- `--host-polarity`: `light` or `dark`; mirrored to `document.documentElement.dataset.polarity` or the owning component's `data-polarity` for CSS selectors;
+- `--l1-accent-rgb`: accent RGB triplet derived from `style.accentRgb` or the theme message;
+- `--l1-ink-rgb`: text/ink triplet normally selected from polarity, overridden only when `style.textRgb` is explicitly supplied;
+- `--l1-font-scale`: numeric scale clamped to `0.75..1.5`.
+
+`html` and `body` are always transparent. `style.backgroundRgb` from the existing `OverlayStyle` paint contract is treated as host background input, not as an opaque card fill. If polarity is absent it is inferred from background luminance. Component-level `style` values are scoped to that component and never mutate the global theme used by other components. Glass surfaces use a neutral dark/light `--l1-panel-rgb` rather than copying the host hue, so a red/bright host document can influence polarity and optical blending without turning the component into an opaque colored rectangle.
+
+## 4. Component payload alignment
+
+The page infers the renderer in this priority order:
+
+| Renderer | Paint fields used | Notes |
+|---|---|---|
+| `quiz_card` | `quizDeck` or legacy single-question `quiz` | Multi-question progress deck; supports `multiSelect`, `instantFeedback`, optional extension fields `correctIds`, `hint`, `explanation` |
+| `chart` | `chart` | `chartType:"bar"|"line"`, `series:[{label,values}]`, optional `xLabel`, `yLabel`; optional extension `xCategories` |
+| `table` | `table` | `columns:string[]`, `rows:string[][]`, optional `sortable` |
+| `figure` | `figure` or `diagram.format:"svg"` | `figure.format`, `figure.content`, optional `caption`; SVG text is loaded through an `<img>` data URL so embedded scripts cannot execute. `figure.format:"mermaid"|"katex"|"html_fragment"` is dispatched to those renderers. Bitmap payloads may be data-image URLs or base64 content for `png/jpeg/gif/webp/bmp`; a shared-memory `png-reference` name is not directly readable by the offline page and requires a daemon-side data expansion bridge |
+| `math` | `diagram.format:"katex"` | KaTeX offline renderer; inline math in question/label/caption text supports `$...$`, `$$...$$`, and `\(...\)` |
+| `mermaid` | `diagram.format:"mermaid"` | Mermaid `securityLevel:"strict"`; async render failures fall back to source text plus an error |
+| `html_fragment` | `diagram.format:"html_fragment"` | Conservative local sanitizer removes scripts/iframes/objects/embeds/event-handler attributes/`srcdoc`/javascript URLs |
+
+These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-transport.ts` and Rust contracts `QuizDeckPayload`, `ChartPayload`, `TablePayload`, and `FigurePayload` in `native/win-layer1/src/protocol.rs`. `correctIds`, `hint`, `explanation`, and `xCategories` are forward-compatible host extensions; the current strict MCP schemas may reject them until the runtime schema is widened, so agents must not depend on them unless that schema change lands.
+
+## 5. Geometry and DPI
+
+`rect` values are the same physical screen pixel coordinates used by `layer1.paint`. The host page converts them to WebView viewport CSS pixels by dividing by `window.devicePixelRatio` before absolute positioning. If a future daemon bridge already performs that conversion it may set:
+
+```json
+{ "rectCoordinateSpace": "viewportCssPixels" }
+```
+
+on the component; the page will then use the rect unchanged.
+
+## 6. Page → daemon interaction events
+
+Interactive events are deliberately flattened so the daemon can append them to the existing `uiEvents` observe channel without a nested decoding step.
+
+Quiz submission:
+
+```json
+{
+  "kind": "quiz_submit",
+  "protocolVersion": 1,
+  "cardId": "pdf-derivatives-quiz",
+  "action": "quiz_submit",
+  "selectedIds": ["product"],
+  "questionId": "q1",
+  "questionIndex": 0,
+  "correct": true,
+  "latencyMs": 0,
+  "tsMs": 1760000000000
+}
+```
+
+All other interactions use `kind:"interaction"` and an action-specific payload:
+
+```json
+{
+  "kind": "interaction",
+  "protocolVersion": 1,
+  "cardId": "sales-chart",
+  "action": "chart_inspect",
+  "pointIndex": 3,
+  "value": 23000,
+  "label": "3月",
+  "tsMs": 1760000000000
+}
+```
+
+Currently emitted actions include:
+
+- quiz: `quiz_select_option`, `quiz_toggle_option`, `quiz_submit`, `quiz_toggle_hint`, `quiz_previous`, `quiz_next`;
+- chart: `chart_inspect`, `chart_click`;
+- table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default.
+
+`correct` is omitted/`undefined` when the agent did not supply the optional `correctIds` extension.
+
+## 7. Hit-region reports
+
+After every render, mutation, resize, image load, or font load the page reports interactive rectangles:
+
+```json
+{
+  "kind": "hit_regions",
+  "protocolVersion": 1,
+  "coordinateSpace": "viewportCssPixels",
+  "devicePixelRatio": 1.5,
+  "tsMs": 1760000000000,
+  "regions": [
+    {
+      "componentId": "pdf-derivatives-quiz",
+      "regionId": "component_frame",
+      "action": "component_frame",
+      "role": "frame",
+      "x": 640,
+      "y": 186.66666666666669,
+      "width": 346.6666666666667,
+      "height": 200,
+      "devicePixelRatio": 1.5,
+      "physicalX": 960,
+      "physicalY": 280,
+      "physicalWidth": 520,
+      "physicalHeight": 300,
+      "consumesPointer": true
+    }
+  ],
+  "rects": [
+    { "x": 960, "y": 280, "width": 520, "height": 300 }
+  ]
+}
+```
+
+`regions[].x/y/width/height` are WebView viewport CSS pixels. `physicalX/physicalY/physicalWidth/physicalHeight` are convenience values multiplied by the current `devicePixelRatio`; the daemon should treat CSS coordinates plus DPR as authoritative and round only at the final Win32 hit-test boundary. The sibling `rects` array is the pre-rounded physical-screen-pixel fast-path shape consumed by the daemon's global mouse hook; `regions` remains the rich routing/metadata form.
+
+Every interactive component emits a `component_frame` region covering its full interactive surface. Individual controls additionally emit regions with the same `data-hit-action` names as the interaction actions (`quiz_select_option`, `chart_inspect`, `table_sort`, and so on). The daemon can use these rectangles to decide when to forward mouse input to WebView2 versus letting it pass through to the host application.
+
+## 8. Security and offline invariants
+
+- `index.html` has a restrictive CSP: self-only scripts/fonts, no network connections, no objects/forms/base URL, images limited to self/data URLs.
+- No CDN or remote URL is referenced by the host implementation.
+- KaTeX 0.16.47 and Mermaid 11.17.2 are vendored with their MIT licenses in `vendor/`; exact versions are recorded in `vendor/versions.json`.
+- User/agent-supplied HTML is sanitized before insertion; SVG strings supplied as figures are rendered through an image data URL rather than inline script-capable SVG.
+- The host does not access the network, filesystem, clipboard, or host application DOM.

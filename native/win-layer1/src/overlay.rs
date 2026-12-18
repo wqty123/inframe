@@ -1,0 +1,3022 @@
+use crate::protocol::{
+    ImagePayload, LeaderPoint, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor,
+    PaintOperation, Rect,
+};
+
+pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
+    | 0x0008_0000 // WS_EX_LAYERED
+    | 0x0000_0020 // WS_EX_TRANSPARENT
+    | 0x0000_0080 // WS_EX_TOOLWINDOW: no taskbar/Alt+Tab shell chrome
+    | 0x0020_0000 // WS_EX_NOREDIRECTIONBITMAP: no 16-66MB full-screen GDI redirection
+    // bitmap — both presentation paths supply their own pixels (DComp swapchain or
+    // UpdateLayeredWindow), so the redirection surface is pure waste (issue #68).
+    | 0x0800_0000; // WS_EX_NOACTIVATE
+/// Borderless popup-only window style: intentionally excludes WS_BORDER,
+/// WS_DLGFRAME, WS_CAPTION and WS_THICKFRAME so annotations have no shell chrome.
+pub const OVERLAY_WINDOW_STYLE: u32 = 0x8000_0000; // WS_POPUP
+
+#[allow(clippy::too_many_arguments)]
+pub fn patch_from_upsert(
+    id: String,
+    rect: Rect,
+    kind: OverlayPatchKind,
+    content: String,
+    z_index: Option<i32>,
+    ttl_ms: Option<u64>,
+    created_at: Option<u64>,
+    anchor: Option<PaintAnchor>,
+    style: Option<OverlayStyle>,
+    leader_to: Option<LeaderPoint>,
+    quiz: Option<crate::protocol::QuizPayload>,
+    diagram: Option<crate::protocol::DiagramPayload>,
+) -> OverlayPatch {
+    OverlayPatch {
+        id,
+        rect,
+        kind,
+        content,
+        z_index: z_index.unwrap_or(0),
+        ttl_ms,
+        created_at: created_at.unwrap_or_else(now_ms),
+        anchor,
+        style,
+        leader_to,
+        image_pixels: None,
+        quiz,
+        diagram,
+        quiz_deck: None,
+        chart: None,
+        table: None,
+        figure: None,
+        quiz_selected: Vec::new(),
+        ephemeral: false,
+    }
+}
+
+// ---- Interactive quiz registry (issue #70 zero-focus-loss click routing) ----
+// The overlay is click-through, so quiz clicks physically land on the app beneath —
+// that is the point: the overlay never takes focus. The passive LL mouse hook observes
+// every physical click anyway; hit-testing against these regions turns clicks into
+// answers with zero interference to the underlying session.
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct QuizHitRegion {
+    pub patch_id: String,
+    pub option_id: String,
+    pub rect: windows::Win32::Foundation::RECT,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct QuizRegistry {
+    regions: Vec<QuizHitRegion>,
+    selections: std::collections::HashMap<String, Vec<String>>,
+    multi_select: std::collections::HashMap<String, bool>,
+    events: Vec<crate::protocol::UiEvent>,
+}
+
+#[cfg(windows)]
+static QUIZ_REGISTRY: std::sync::OnceLock<std::sync::Mutex<QuizRegistry>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn quiz_registry() -> &'static std::sync::Mutex<QuizRegistry> {
+    QUIZ_REGISTRY.get_or_init(|| std::sync::Mutex::new(QuizRegistry::default()))
+}
+
+/// Quiz card layout shared by rendering and hit-testing — they must never diverge.
+/// Row i occupies a fixed-height strip under the question line.
+pub const QUIZ_PAD: f32 = 10.0;
+pub const QUIZ_QUESTION_H: f32 = 26.0;
+pub const QUIZ_ROW_H: f32 = 28.0;
+pub const QUIZ_ROW_GAP: f32 = 4.0;
+
+pub fn quiz_option_row_rect(card: &crate::protocol::Rect, index: usize) -> crate::protocol::Rect {
+    crate::protocol::Rect {
+        x: card.x + QUIZ_PAD as i32,
+        y: card.y + (QUIZ_PAD + QUIZ_QUESTION_H + index as f32 * (QUIZ_ROW_H + QUIZ_ROW_GAP)) as i32,
+        width: card.width - (QUIZ_PAD * 2.0) as i32,
+        height: QUIZ_ROW_H as i32,
+    }
+}
+
+/// Refresh the hit regions from the currently rendered quiz patches. Called by the
+/// overlay thread with screen-space patch rects whenever the frame is composited.
+#[cfg(windows)]
+pub fn sync_quiz_regions(quiz_patches: &[(String, crate::protocol::Rect, Vec<(String, usize)>, bool)]) {
+    // quiz_patches: (patch_id, screen_rect, [(option_id, index)], multi_select)
+    if let Ok(mut reg) = quiz_registry().lock() {
+        reg.regions.clear();
+        for (patch_id, rect, options, _multi) in quiz_patches {
+            for (option_id, index) in options {
+                let row = quiz_option_row_rect(rect, *index);
+                reg.regions.push(QuizHitRegion {
+                    patch_id: patch_id.clone(),
+                    option_id: option_id.clone(),
+                    rect: windows::Win32::Foundation::RECT {
+                        left: row.x,
+                        top: row.y,
+                        right: row.x + row.width,
+                        bottom: row.y + row.height,
+                    },
+                });
+            }
+        }
+        // Drop selections for vanished cards; refresh multi-select semantics.
+        let live: std::collections::HashSet<&String> = quiz_patches.iter().map(|(id, _, _, _)| id).collect();
+        reg.selections.retain(|id, _| live.contains(id));
+        reg.multi_select.retain(|id, _| live.contains(id));
+        for (patch_id, _, _, multi) in quiz_patches {
+            reg.multi_select.insert(patch_id.clone(), *multi);
+        }
+    }
+}
+
+/// Non-blocking hit-test for the LL hook path: a contended registry must never stall the
+/// global hook (Windows silently unloads hooks that exceed LowLevelHooksTimeout).
+#[cfg(windows)]
+pub fn quiz_hit_test_nonblocking(x: i32, y: i32) -> bool {
+    let Some(reg) = quiz_registry().try_lock().ok() else {
+        return false;
+    };
+    reg.regions.iter().any(|region| {
+        x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom
+    })
+}
+
+/// Wake the overlay thread so a fresh click selection paints within a frame or two
+/// instead of waiting for the next external geometry event.
+#[cfg(windows)]
+pub fn request_repaint() {
+    platform_request_repaint();
+}
+
+#[cfg(not(windows))]
+pub fn request_repaint() {}
+
+/// Push a UI event into the shared observe queue — used by both the native quiz
+/// hit-test path and the L1 WebView2 host page's reverse channel (issue #79).
+#[cfg(windows)]
+pub fn emit_ui_event(card_id: String, action: String, selected_ids: Option<Vec<String>>) {
+    if let Ok(mut reg) = quiz_registry().lock() {
+        reg.events.push(crate::protocol::UiEvent {
+            card_id,
+            action,
+            selected_ids,
+            latency_ms: None,
+            ts_ms: now_ms(),
+        });
+        if reg.events.len() > 64 {
+            let overflow = reg.events.len() - 64;
+            reg.events.drain(0..overflow);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn emit_ui_event(_card_id: String, _action: String, _selected_ids: Option<Vec<String>>) {}
+
+/// Physical click hit-test from the LL mouse hook. Toggles the selection and emits a
+/// UiEvent. Pair-consumption of the click itself happens in the hook (issue #72).
+#[cfg(windows)]
+pub fn quiz_handle_click(x: i32, y: i32) {
+    quiz_try_handle_click(x, y);
+}
+
+#[cfg(not(windows))]
+pub fn quiz_handle_click(_x: i32, _y: i32) {}
+
+/// Fully non-blocking click handling for the WH_MOUSE_LL hook path: hit-test, selection
+/// toggle and event enqueue all happen under a single `try_lock` — a contended registry
+/// simply drops the click rather than stalling the global hook until Windows silently
+/// unloads it (issue #74). Returns true when the click hit a quiz option and was consumed.
+#[cfg(not(windows))]
+pub fn quiz_try_handle_click(_x: i32, _y: i32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn quiz_try_handle_click(x: i32, y: i32) -> bool {
+    let Ok(mut reg) = quiz_registry().try_lock() else {
+        return false;
+    };
+    let mut hit: Option<(String, String)> = None;
+    for region in reg.regions.iter() {
+        if x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom {
+            hit = Some((region.patch_id.clone(), region.option_id.clone()));
+            break;
+        }
+    }
+    let Some((patch_id, option_id)) = hit else {
+        return false;
+    };
+    let multi = reg.multi_select.get(&patch_id).copied().unwrap_or(false);
+    let selected = reg.selections.entry(patch_id.clone()).or_default();
+    if selected.contains(&option_id) {
+        // Clicking an active option always deselects it.
+        selected.retain(|o| o != &option_id);
+    } else if multi {
+        selected.push(option_id.clone());
+    } else {
+        selected.clear();
+        selected.push(option_id.clone());
+    }
+    let snapshot = selected.clone();
+    reg.events.push(crate::protocol::UiEvent {
+        card_id: patch_id,
+        action: "quiz_submit".to_string(),
+        selected_ids: Some(snapshot),
+        latency_ms: None,
+        ts_ms: now_ms(),
+    });
+    if reg.events.len() > 64 {
+        let excess = reg.events.len() - 64;
+        reg.events.drain(0..excess);
+    }
+    true
+}
+
+#[cfg(windows)]
+pub fn quiz_selection_for(patch_id: &str) -> Vec<String> {
+    quiz_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.selections.get(patch_id).cloned())
+        .unwrap_or_default()
+}
+
+/// Drain pending UI events for the observe channel.
+#[cfg(windows)]
+pub fn drain_ui_events() -> Vec<crate::protocol::UiEvent> {
+    quiz_registry()
+        .lock()
+        .map(|mut reg| std::mem::take(&mut reg.events))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+pub fn drain_ui_events() -> Vec<crate::protocol::UiEvent> {
+    Vec::new()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn apply_patch_operation(patches: &mut Vec<OverlayPatch>, op: PaintOperation) {
+    apply_patch_operation_with_image(patches, op, None);
+}
+
+pub fn apply_patch_operation_with_image(
+    patches: &mut Vec<OverlayPatch>,
+    op: PaintOperation,
+    image_payload: Option<ImagePayload>,
+) {
+    match op {
+        PaintOperation::Upsert {
+            id,
+            rect,
+            kind,
+            content,
+            z_index,
+            ttl_ms,
+            created_at,
+            anchor,
+            style,
+            leader_to,
+            quiz,
+            diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
+        } => {
+            patches.retain(|patch| patch.id != id);
+            let mut patch = patch_from_upsert(
+                id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz, diagram,
+            );
+            patch.quiz_deck = quiz_deck;
+            patch.chart = chart;
+            patch.table = table;
+            patch.figure = figure;
+            patch.image_pixels = image_payload;
+            patches.push(patch);
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Begin {
+            stream_id,
+            rect,
+            kind,
+            content,
+            z_index,
+            ttl_ms,
+            anchor,
+            style,
+            leader_to,
+            quiz,
+            diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
+        } => {
+            patches.retain(|patch| patch.id != stream_id);
+            let mut patch = patch_from_upsert(
+                stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, quiz, diagram,
+            );
+            patch.quiz_deck = quiz_deck;
+            patch.chart = chart;
+            patch.table = table;
+            patch.figure = figure;
+            patch.image_pixels = image_payload;
+            patch.ephemeral = true;
+            patches.push(patch);
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Delta {
+            stream_id,
+            rect,
+            kind,
+            content,
+            content_delta,
+            z_index,
+            anchor,
+            style,
+            leader_to,
+            quiz,
+            diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
+        } => {
+            if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
+                if let Some(rect) = rect {
+                    patch.rect = rect;
+                }
+                if let Some(kind) = kind {
+                    patch.kind = kind;
+                }
+                if let Some(content) = content {
+                    patch.content = content;
+                }
+                if let Some(delta) = content_delta {
+                    patch.content.push_str(&delta);
+                }
+                if let Some(z_index) = z_index {
+                    patch.z_index = z_index;
+                }
+                if anchor.is_some() {
+                    patch.anchor = anchor;
+                }
+                if style.is_some() {
+                    patch.style = style;
+                }
+                if leader_to.is_some() {
+                    patch.leader_to = leader_to;
+                }
+                if let Some(q) = quiz {
+                    patch.quiz = Some(q);
+                }
+                if quiz_deck.is_some() {
+                    patch.quiz_deck = quiz_deck;
+                }
+                if chart.is_some() {
+                    patch.chart = chart;
+                }
+                if table.is_some() {
+                    patch.table = table;
+                }
+                if figure.is_some() {
+                    patch.figure = figure;
+                }
+                if let Some(d) = diagram {
+                    // Streaming vector content: contentDelta appends onto the accumulated
+                    // diagram document (mermaid/SVG arrive incrementally), a full content
+                    // field replaces it.
+                    let existing = patch.diagram.get_or_insert(crate::protocol::DiagramPayload {
+                        format: d.format.clone(),
+                        content: None,
+                        content_delta: None,
+                    });
+                    if let Some(full) = d.content {
+                        existing.content = Some(full);
+                    }
+                    if let Some(delta) = d.content_delta {
+                        let mut buf = existing.content.take().unwrap_or_default();
+                        buf.push_str(&delta);
+                        existing.content = Some(buf);
+                    }
+                }
+                if image_payload.is_some() {
+                    patch.image_pixels = image_payload;
+                }
+            }
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Ready {
+            stream_id,
+            rect,
+            kind,
+            content,
+            content_delta,
+            z_index,
+            ttl_ms,
+            anchor,
+            style,
+            leader_to,
+            quiz,
+            diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
+        } => {
+            if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
+                if let Some(rect) = rect {
+                    patch.rect = rect;
+                }
+                if let Some(kind) = kind {
+                    patch.kind = kind;
+                }
+                if let Some(content) = content {
+                    patch.content = content;
+                }
+                if let Some(delta) = content_delta {
+                    patch.content.push_str(&delta);
+                }
+                if let Some(z_index) = z_index {
+                    patch.z_index = z_index;
+                }
+                if let Some(ttl_ms) = ttl_ms {
+                    patch.ttl_ms = Some(ttl_ms);
+                    patch.created_at = now_ms();
+                }
+                if quiz_deck.is_some() {
+                    patch.quiz_deck = quiz_deck;
+                }
+                if chart.is_some() {
+                    patch.chart = chart;
+                }
+                if table.is_some() {
+                    patch.table = table;
+                }
+                if figure.is_some() {
+                    patch.figure = figure;
+                }
+                if anchor.is_some() {
+                    patch.anchor = anchor;
+                }
+                if style.is_some() {
+                    patch.style = style;
+                }
+                if leader_to.is_some() {
+                    patch.leader_to = leader_to;
+                }
+                if let Some(q) = quiz {
+                    patch.quiz = Some(q);
+                }
+                if let Some(d) = diagram {
+                    let existing = patch.diagram.get_or_insert(crate::protocol::DiagramPayload {
+                        format: d.format.clone(),
+                        content: None,
+                        content_delta: None,
+                    });
+                    if let Some(full) = d.content {
+                        existing.content = Some(full);
+                    }
+                    if let Some(delta) = d.content_delta {
+                        let mut buf = existing.content.take().unwrap_or_default();
+                        buf.push_str(&delta);
+                        existing.content = Some(buf);
+                    }
+                }
+                if image_payload.is_some() {
+                    patch.image_pixels = image_payload;
+                }
+                patch.ephemeral = false;
+            }
+            patches.sort_by_key(|patch| patch.z_index);
+        }
+        PaintOperation::Cancelled { stream_id } => {
+            patches.retain(|patch| patch.id != stream_id);
+        }
+        PaintOperation::Remove { id } => patches.retain(|patch| patch.id != id),
+        PaintOperation::ClearAll => patches.clear(),
+    }
+}
+
+pub fn prune_expired(patches: &mut Vec<OverlayPatch>, now: u64) {
+    // issue #83: an L1-owned patch expiring natively must also die in the host
+    // page — otherwise its DOM lives on as a ghost the daemon can no longer see.
+    let expired: Vec<String> = patches
+        .iter()
+        .filter(|patch| {
+            patch
+                .ttl_ms
+                .is_some_and(|ttl| now.saturating_sub(patch.created_at) >= ttl)
+                && crate::webview2_layer::l1_owns_id(&patch.id)
+        })
+        .map(|patch| patch.id.clone())
+        .collect();
+    for id in &expired {
+        crate::webview2_layer::queue_json(
+            serde_json::json!({"kind": "lifecycle", "op": "remove", "id": id}).to_string(),
+        );
+        crate::webview2_layer::l1_unregister(id);
+    }
+    patches.retain(|patch| {
+        patch
+            .ttl_ms
+            .is_none_or(|ttl| now.saturating_sub(patch.created_at) < ttl)
+    });
+}
+
+pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    if right > x && bottom > y {
+        Some(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    } else {
+        None
+    }
+}
+
+/// Subtract one rectangle from another, returning up to four non-overlapping rectangles.
+pub fn subtract_rect(base: Rect, cut: Rect) -> Vec<Rect> {
+    let Some(intersection) = intersect_rect(base, cut) else {
+        return vec![base];
+    };
+    let mut out = Vec::with_capacity(4);
+    let base_right = base.x + base.width;
+    let base_bottom = base.y + base.height;
+    let cut_right = intersection.x + intersection.width;
+    let cut_bottom = intersection.y + intersection.height;
+    if intersection.y > base.y {
+        out.push(Rect {
+            x: base.x,
+            y: base.y,
+            width: base.width,
+            height: intersection.y - base.y,
+        });
+    }
+    if cut_bottom < base_bottom {
+        out.push(Rect {
+            x: base.x,
+            y: cut_bottom,
+            width: base.width,
+            height: base_bottom - cut_bottom,
+        });
+    }
+    if intersection.x > base.x {
+        out.push(Rect {
+            x: base.x,
+            y: intersection.y,
+            width: intersection.x - base.x,
+            height: intersection.height,
+        });
+    }
+    if cut_right < base_right {
+        out.push(Rect {
+            x: cut_right,
+            y: intersection.y,
+            width: base_right - cut_right,
+            height: intersection.height,
+        });
+    }
+    out
+}
+
+/// Convert an anchor/current scroll ratio pair into approximate content pixels moved.
+/// UIA exposes the scroll position as a 0..100 percentage of the scrollable range and
+/// the view size as a percentage of the full content extent.
+pub fn scroll_delta_px(
+    anchor_ratio: f32,
+    current_ratio: f32,
+    view_size_percent: f32,
+    viewport_px: u32,
+) -> f32 {
+    if !anchor_ratio.is_finite()
+        || !current_ratio.is_finite()
+        || !view_size_percent.is_finite()
+        || view_size_percent <= 0.0
+        || view_size_percent >= 100.0
+    {
+        return 0.0;
+    }
+    let viewport = viewport_px as f32;
+    let content_px = viewport * 100.0 / view_size_percent;
+    let scrollable_px = (content_px - viewport).max(0.0);
+    (current_ratio - anchor_ratio) * scrollable_px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_window_is_popup_only_without_shell_border_bits() {
+        assert_ne!(CLICK_THROUGH_EX_STYLE & 0x0000_0080, 0); // WS_EX_TOOLWINDOW
+        assert_ne!(CLICK_THROUGH_EX_STYLE & 0x0800_0000, 0); // WS_EX_NOACTIVATE
+        assert_ne!(OVERLAY_WINDOW_STYLE & 0x8000_0000, 0); // WS_POPUP
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0080_0000, 0); // WS_BORDER
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0040_0000, 0); // WS_DLGFRAME
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x00c0_0000, 0); // WS_CAPTION
+        assert_eq!(OVERLAY_WINDOW_STYLE & 0x0004_0000, 0); // WS_THICKFRAME
+    }
+
+    #[test]
+    fn upsert_replaces_by_id_and_clear_all_empties() {
+        let mut patches = Vec::new();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Upsert {
+                id: "a".into(),
+                rect,
+                kind: OverlayPatchKind::Text,
+                content: "one".into(),
+                z_index: None,
+                ttl_ms: None,
+                created_at: Some(1),
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Upsert {
+                id: "a".into(),
+                rect,
+                kind: OverlayPatchKind::Text,
+                content: "two".into(),
+                z_index: None,
+                ttl_ms: None,
+                created_at: Some(2),
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].content, "two");
+        apply_patch_operation(&mut patches, PaintOperation::ClearAll);
+        assert!(patches.is_empty());
+    }
+
+    #[test]
+    fn streaming_begin_delta_ready_cancel_updates_surface_incrementally() {
+        let mut patches = Vec::new();
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 30,
+            height: 40,
+        };
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Begin {
+                stream_id: "s".into(),
+                rect,
+                kind: OverlayPatchKind::Text,
+                content: "a".into(),
+                z_index: None,
+                ttl_ms: None,
+                anchor: None,
+                style: None,
+                leader_to: Some(LeaderPoint { x: 40.0, y: 2.0 }),
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Delta {
+                stream_id: "s".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("+b".into()),
+                z_index: None,
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        assert_eq!(patches[0].content, "a+b");
+        assert!(patches[0].ephemeral);
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Ready {
+                stream_id: "s".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("+c".into()),
+                z_index: None,
+                ttl_ms: Some(50),
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        assert_eq!(patches[0].content, "a+b+c");
+        assert_eq!(patches[0].ttl_ms, Some(50));
+        assert!(!patches[0].ephemeral);
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Cancelled {
+                stream_id: "s".into(),
+            },
+        );
+        assert!(patches.is_empty());
+    }
+
+    #[test]
+    fn image_patch_pixels_are_applied_and_preserved_across_stream_updates() {
+        let mut patches = Vec::new();
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 2,
+            height: 2,
+        };
+        let image = ImagePayload {
+            width: 1,
+            height: 1,
+            bgra: vec![4, 3, 2, 255],
+        };
+        apply_patch_operation_with_image(
+            &mut patches,
+            PaintOperation::Begin {
+                stream_id: "img".into(),
+                rect,
+                kind: OverlayPatchKind::ImagePatch,
+                content: String::new(),
+                z_index: None,
+                ttl_ms: None,
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+            Some(image.clone()),
+        );
+        assert_eq!(patches[0].image_pixels, Some(image.clone()));
+        apply_patch_operation(
+            &mut patches,
+            PaintOperation::Delta {
+                stream_id: "img".into(),
+                rect: None,
+                kind: None,
+                content: None,
+                content_delta: Some("x".into()),
+                z_index: None,
+                anchor: None,
+                style: None,
+                leader_to: None,
+                quiz: None,
+                diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
+            },
+        );
+        assert_eq!(patches[0].image_pixels, Some(image));
+    }
+
+    #[test]
+    fn scroll_delta_uses_view_size_to_estimate_content_travel() {
+        // 50% view means content is 2x viewport, so the full scrollable range is viewport px.
+        assert_eq!(scroll_delta_px(0.25, 0.75, 50.0, 600), 300.0);
+        assert_eq!(scroll_delta_px(0.0, 1.0, 100.0, 600), 0.0);
+    }
+
+    #[test]
+    fn rect_subtraction_splits_top_bottom_left_right() {
+        let base = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        let cut = Rect {
+            x: 3,
+            y: 2,
+            width: 4,
+            height: 5,
+        };
+        let parts = subtract_rect(base, cut);
+        let area: i32 = parts.iter().map(|rect| rect.width * rect.height).sum();
+        assert_eq!(area, 80);
+        assert!(parts
+            .iter()
+            .all(|rect| intersect_rect(*rect, cut).is_none()));
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint,
+        SetWindowRgn, HRGN, PAINTSTRUCT, RGN_OR,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
+        GetClientRect, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
+        GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
+        RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
+        WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
+    };
+
+    const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
+    const WM_INFRAME_REGION: u32 = WM_APP + 42;
+    static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+    struct OverlayWindowState {
+        patches: Mutex<Vec<OverlayPatch>>,
+        // Persistent full-virtual-screen backbuffer for atomic UpdateLayeredWindow presents.
+        // Color-keyed layered windows repaint-composite continuously, so rasterizing directly
+        // in WM_PAINT visibly flickers (black key flash between frames); composing offscreen
+        // and presenting atomically eliminates it.
+        backbuffer: Mutex<Option<OverlayBackbuffer>>,
+    }
+
+    struct OverlayBackbuffer {
+        memdc: windows::Win32::Graphics::Gdi::HDC,
+        bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+        width: i32,
+        height: i32,
+        bits: *mut core::ffi::c_void,
+    }
+
+    unsafe impl Send for OverlayBackbuffer {}
+
+    impl Drop for OverlayBackbuffer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(self.bitmap.into());
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.memdc);
+            }
+        }
+    }
+
+    fn ensure_backbuffer(
+        state: &OverlayWindowState,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        use windows::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, SelectObject,
+        };
+        let mut slot = match state.backbuffer.lock() {
+            Ok(slot) => slot,
+            Err(_) => return false,
+        };
+        if let Some(existing) = slot.as_ref() {
+            if existing.width == width && existing.height == height {
+                return true;
+            }
+            *slot = None;
+        }
+        unsafe {
+            let memdc = CreateCompatibleDC(None);
+            if memdc.is_invalid() {
+                return false;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // Negative height keeps the buffer top-down like the screen.
+                    biHeight: -height,
+                    biPlanes: 1,
+                    // 32bpp premultiplied-alpha compositing target. All patch rasterization
+                    // happens in software (see composite_patch) so per-pixel alpha is exact:
+                    // translucent glints, antialiased text and pure-black pixels all composite
+                    // correctly, which the retired 24bpp color-key path could never express.
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(memdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(_) => {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteDC(memdc);
+                    return false;
+                }
+            };
+            if bitmap.is_invalid() || bits.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(memdc);
+                return false;
+            }
+            SelectObject(memdc, bitmap.into());
+            *slot = Some(OverlayBackbuffer {
+                memdc,
+                bitmap,
+                width,
+                height,
+                bits,
+            });
+        }
+        true
+    }
+
+
+    // ---------------------------------------------------------------------
+    // Premultiplied-alpha software compositor.
+    //
+    // Pixel memory layout of the top-down 32bpp DIB: bytes [B, G, R, A] per pixel,
+    // row stride width*4. Every patch is rasterized as coverage x color and blended
+    // with the standard premultiplied "over" operator, so translucent ink, pure black
+    // text and antialiased edges all survive composition — unlike color keying.
+    // ---------------------------------------------------------------------
+
+    #[inline]
+    fn blend_over(dst: *mut u8, src_bgra: [u8; 4]) {
+        // dst/src are premultiplied BGRA byte planes (B,G,R,A order in memory).
+        let sa = src_bgra[3] as u32;
+        if sa == 0 {
+            return;
+        }
+        let inv = 255 - sa;
+        for (ch, &s) in src_bgra.iter().take(3).enumerate() {
+            let d = unsafe { *dst.add(ch) } as u32;
+            let s = s as u32;
+            unsafe { *dst.add(ch) = (s + (d * inv + 127) / 255).min(255) as u8 };
+        }
+        let da = unsafe { *dst.add(3) } as u32;
+        unsafe { *dst.add(3) = (sa + (da * inv + 127) / 255).min(255) as u8 };
+    }
+
+    struct FrameSurface {
+        bits: *mut u8,
+        width: i32,
+        height: i32,
+    }
+
+    impl FrameSurface {
+        #[inline]
+        fn put(&mut self, x: i32, y: i32, color: [u8; 3], coverage: f32) {
+            if x < 0 || y < 0 || x >= self.width || y >= self.height || coverage <= 0.0 {
+                return;
+            }
+            let coverage = coverage.min(1.0);
+            let alpha = (coverage * 255.0).round() as u32;
+            // premultiply the accent color by coverage
+            let src = [
+                ((color[0] as u32 * alpha + 127) / 255) as u8,
+                ((color[1] as u32 * alpha + 127) / 255) as u8,
+                ((color[2] as u32 * alpha + 127) / 255) as u8,
+                alpha.min(255) as u8,
+            ];
+            unsafe {
+                let offset = (y * self.width + x) as usize * 4;
+                let dst = self.bits.add(offset);
+                // memory order is B,G,R,A; our color is RGB — write reversed.
+                blend_over(dst, [src[2], src[1], src[0], src[3]]);
+            }
+        }
+
+        fn fill_span(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+            let (cx0, cy0) = (x0.max(0), y0.max(0));
+            let (cx1, cy1) = (x1.min(self.width), y1.min(self.height));
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    self.put(x, y, color, alpha);
+                }
+            }
+        }
+
+        fn bresenham(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 3], alpha: f32) {
+            let dx = (x1 - x0).abs();
+            let dy = -(y1 - y0).abs();
+            let sx = if x0 < x1 { 1 } else { -1 };
+            let sy = if y0 < y1 { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                self.put(x0, y0, color, alpha);
+                if x0 == x1 && y0 == y1 {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    x0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        }
+
+        /// Rounded-rect coverage with a 1px linear antialiasing ramp, using the classic
+        /// signed-distance-to-rounded-box field. Filled with uniform color (the GDI
+        /// RoundRect it replaces also used a single brush+pen color).
+        fn rounded_rect(&mut self, rect: &RECT, radius: i32, color: [u8; 3], alpha: f32) {
+            let w = (rect.right - rect.left) as f32;
+            let h = (rect.bottom - rect.top) as f32;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let r = radius as f32;
+            let cx = rect.left as f32 + w / 2.0;
+            let cy = rect.top as f32 + h / 2.0;
+            let bx = w / 2.0 - r;
+            let by = h / 2.0 - r;
+            let x0 = rect.left - 1;
+            let y0 = rect.top - 1;
+            let x1 = rect.right + 1;
+            let y1 = rect.bottom + 1;
+            for y in y0.max(0)..y1.min(self.height) {
+                for x in x0.max(0)..x1.min(self.width) {
+                    let px = x as f32 + 0.5 - cx;
+                    let py = y as f32 + 0.5 - cy;
+                    let qx = px.abs() - bx;
+                    let qy = py.abs() - by;
+                    let ax = qx.max(0.0);
+                    let ay = qy.max(0.0);
+                    let outside = (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r;
+                    // negative inside; coverage ramps across 1px at the boundary
+                    let coverage = (0.5 - outside).clamp(0.0, 1.0) * alpha;
+                    if coverage > 0.0 {
+                        self.put(x, y, color, coverage);
+                    }
+                }
+            }
+        }
+    }
+
+    fn patch_colors(patch: &OverlayPatch) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        let fallback = match patch.kind {
+            OverlayPatchKind::Text => [255, 0, 0],
+            OverlayPatchKind::Callout => [255, 170, 0],
+            OverlayPatchKind::Outline => [0, 170, 255],
+            OverlayPatchKind::ImagePatch => [255, 0, 170],
+            OverlayPatchKind::Glint => [255, 235, 80],
+            OverlayPatchKind::Quiz => [120, 200, 255],
+            OverlayPatchKind::Diagram => [180, 160, 255],
+        };
+        let style = patch.style;
+        let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
+        // Cards default to a dark translucent surface: painting the accent color as the
+        // background floods the screen with saturated opaque rectangles that violate the
+        // background-integration requirement. The accent is for edges/highlights.
+        let background_fallback = match patch.kind {
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => [22, 26, 34],
+            _ => fallback,
+        };
+        let background = style.and_then(|st| st.background_rgb).unwrap_or(background_fallback);
+        let text = style.and_then(|st| st.text_rgb).unwrap_or([255, 255, 255]);
+        (accent, background, text)
+    }
+
+    fn composite_patch(
+        surface: &mut FrameSurface,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = RECT {
+            left: patch_rect.x - origin_x,
+            top: patch_rect.y - origin_y,
+            right: patch_rect.x - origin_x + patch_rect.width,
+            bottom: patch_rect.y - origin_y + patch_rect.height,
+        };
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = patch_rect.x + patch_rect.width / 2 - origin_x;
+                let start_y = patch_rect.y + patch_rect.height / 2 - origin_y;
+                surface.bresenham(start_x, start_y, target_x - origin_x, target_y - origin_y, accent, opacity);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                // 1px frame borders, matching the retired GDI FrameRect geometry exactly.
+                surface.fill_span(rect.left, rect.top, rect.right, rect.top + 1, accent, opacity);
+                surface.fill_span(rect.left, rect.bottom - 1, rect.right, rect.bottom, accent, opacity);
+                surface.fill_span(rect.left, rect.top, rect.left + 1, rect.bottom, accent, opacity);
+                surface.fill_span(rect.right - 1, rect.top, rect.right, rect.bottom, accent, opacity);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8
+                    && rect.bottom - rect.top > 8
+                {
+                    let inner = RECT {
+                        left: rect.left + 3,
+                        top: rect.top + 3,
+                        right: rect.right - 3,
+                        bottom: rect.bottom - 3,
+                    };
+                    surface.fill_span(inner.left, inner.top, inner.right, inner.top + 1, accent, opacity);
+                    surface.fill_span(inner.left, inner.bottom - 1, inner.right, inner.bottom, accent, opacity);
+                    surface.fill_span(inner.left, inner.top, inner.left + 1, inner.bottom, accent, opacity);
+                    surface.fill_span(inner.right - 1, inner.top, inner.right, inner.bottom, accent, opacity);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout | OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+                let radius = (rect.bottom - rect.top).clamp(8, 24);
+                surface.rounded_rect(&rect, radius, background, opacity);
+                // Text coverage comes from a GDI-rendered white-on-black scratch mask so
+                // font antialiasing is preserved; see composite_text_mask.
+                if !patch.content.is_empty() {
+                    composite_text_mask(surface, patch, &rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                if let Some(payload) = &patch.image_pixels {
+                    composite_image(surface, &rect, payload, opacity);
+                } else {
+                    let radius = (rect.bottom - rect.top).clamp(8, 24);
+                    surface.rounded_rect(&rect, radius, background, opacity);
+                }
+            }
+        }
+    }
+
+    fn composite_image(surface: &mut FrameSurface, rect: &RECT, payload: &crate::protocol::ImagePayload, opacity: f32) {
+        let dst_w = (rect.right - rect.left).max(1);
+        let dst_h = (rect.bottom - rect.top).max(1);
+        let src_w = payload.width as i32;
+        let src_h = payload.height as i32;
+        if src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        for y in 0..dst_h {
+            let sy = (y * src_h / dst_h).min(src_h - 1);
+            for x in 0..dst_w {
+                let sx = (x * src_w / dst_w).min(src_w - 1);
+                let src_idx = ((sy * src_w + sx) * 4) as usize;
+                if src_idx + 3 >= payload.bgra.len() {
+                    continue;
+                }
+                let b = payload.bgra[src_idx];
+                let g = payload.bgra[src_idx + 1];
+                let r = payload.bgra[src_idx + 2];
+                let a = payload.bgra[src_idx + 3];
+                let coverage = (a as f32 / 255.0) * opacity;
+                surface.put(rect.left + x, rect.top + y, [r, g, b], coverage);
+            }
+        }
+    }
+
+    /// Renders the patch text into a temporary white-on-black GDI scratch and transfers
+    /// it as premultiplied colored coverage. This keeps full font antialiasing while the
+    /// rest of the frame is composited in software.
+    fn composite_text_mask(
+        surface: &mut FrameSurface,
+        patch: &OverlayPatch,
+        rect: &RECT,
+        text_color: [u8; 3],
+        opacity: f32,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+            DeleteObject, FillRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH,
+            TRANSPARENT,
+        };
+        use windows::Win32::Foundation::COLORREF;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 2 || h <= 2 || w > 4096 || h > 4096 {
+            return;
+        }
+        unsafe {
+            let memdc = CreateCompatibleDC(None);
+            if memdc.is_invalid() {
+                return;
+            }
+            let screen_dc = surface_screen_dc();
+            let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+            release_screen_dc(screen_dc);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(memdc);
+                return;
+            }
+            let old = SelectObject(memdc, bitmap.into());
+            // blacken the scratch
+            let black = CreateSolidBrush(COLORREF(0));
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
+            FillRect(memdc, &full, HBRUSH(black.0));
+            let _ = DeleteObject(black.into());
+            SetBkMode(memdc, TRANSPARENT);
+            SetTextColor(memdc, COLORREF(0x00ff_ffff));
+            let text: Vec<u16> = patch.content.encode_utf16().collect();
+            let inset_x = (w / 12).clamp(6, 14);
+            let inset_y = (h / 8).clamp(4, 10);
+            let _ = TextOutW(memdc, inset_x, inset_y, &text);
+            // copy scratch back out of the dc so it can be read; GDI bitmap memory is not
+            // directly accessible for CreateCompatibleBitmap, so BitBlt into the frame DC
+            // is not an option — instead read pixels with GetDIBits below.
+            let _ = SelectObject(memdc, old);
+            read_text_mask(memdc, bitmap, w, h, |mx, my, coverage| {
+                if coverage > 0.0 {
+                    surface.put(rect.left + mx, rect.top + my, text_color, coverage * opacity);
+                }
+            });
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memdc);
+        }
+    }
+
+    /// Short-lived screen DC for compatible bitmap creation; callers must release it.
+    fn surface_screen_dc() -> windows::Win32::Graphics::Gdi::HDC {
+        unsafe { windows::Win32::Graphics::Gdi::GetDC(None) }
+    }
+
+    fn release_screen_dc(hdc: windows::Win32::Graphics::Gdi::HDC) {
+        unsafe {
+            windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc);
+        }
+    }
+
+    fn read_text_mask<F: FnMut(i32, i32, f32)>(
+        memdc: windows::Win32::Graphics::Gdi::HDC,
+        bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+        w: i32,
+        h: i32,
+        mut emit: F,
+    ) {
+        use windows::Win32::Graphics::Gdi::{
+            GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        let stride = ((w * 3 + 3) / 4) * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let lines = GetDIBits(
+                memdc,
+                bitmap,
+                0,
+                h as u32,
+                Some(buf.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                return;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * stride + x * 3) as usize;
+                let intensity = buf[idx].max(buf[idx + 1]).max(buf[idx + 2]);
+                if intensity > 0 {
+                    emit(x, y, intensity as f32 / 255.0);
+                }
+            }
+        }
+    }
+
+    /// Compose all patches into the offscreen backbuffer as premultiplied alpha and
+    /// Direct2D rendering of one patch through the hardware backend (issue #67 P0-2).
+    /// Mirrors composite_patch semantics exactly: same leader geometry, same rects,
+    /// same colors — only the rasterizer changes.
+    fn composite_patch_d2d(
+        painter: &crate::overlay_d2d::D2dPainter,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        use crate::overlay_d2d::rectf_pub;
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = rectf_pub(
+            patch_rect.x - origin_x,
+            patch_rect.y - origin_y,
+            patch_rect.x - origin_x + patch_rect.width,
+            patch_rect.y - origin_y + patch_rect.height,
+        );
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = (patch_rect.x + patch_rect.width / 2 - origin_x) as f32;
+                let start_y = (patch_rect.y + patch_rect.height / 2 - origin_y) as f32;
+                painter.line(start_x, start_y, (target_x - origin_x) as f32, (target_y - origin_y) as f32, accent, opacity, 1.0);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                painter.frame(rect, accent, opacity, 1.0);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8.0
+                    && rect.bottom - rect.top > 8.0
+                {
+                    let inner = rectf_pub(
+                        (rect.left + 3.0) as i32,
+                        (rect.top + 3.0) as i32,
+                        (rect.right - 3.0) as i32,
+                        (rect.bottom - 3.0) as i32,
+                    );
+                    painter.frame(inner, accent, opacity, 1.0);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                let mut drawn = false;
+                if let Some(payload) = &patch.image_pixels {
+                    drawn = painter.image(payload, rect, opacity);
+                }
+                if !drawn {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
+            }
+            OverlayPatchKind::Quiz => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if let Some(quiz) = &patch.quiz {
+                    let card = crate::protocol::Rect {
+                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
+                    };
+                    // Question strip.
+                    let qrect = rectf_pub(
+                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
+                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
+                    );
+                    if quiz.question.is_empty() {
+                        painter.text(&patch.content, qrect, text_color, opacity);
+                    } else {
+                        painter.text(&quiz.question, qrect, text_color, opacity);
+                    }
+                    let selected = quiz_selection_for(&patch.id);
+                    for (index, option) in quiz.options.iter().enumerate() {
+                        let row = quiz_option_row_rect(&card, index);
+                        let rrect = rectf_pub(
+                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
+                        );
+                        if selected.iter().any(|s| s == &option.id) {
+                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
+                        } else {
+                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
+                        }
+                        painter.text(&option.label, rrect, text_color, opacity);
+                    }
+                } else if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::Diagram => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                let mut drawn = false;
+                if let Some(diagram) = &patch.diagram {
+                    if diagram.format == "svg" {
+                        if let Some(svg) = diagram.content.as_deref() {
+                            let w = (rect.right - rect.left).max(1.0) as u32;
+                            let h = (rect.bottom - rect.top).max(1.0) as u32;
+                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
+                                // Aspect-correct placement (issue #72): the rasterizer already
+                                // fit-preserved the SVG aspect ratio, so the bitmap can be
+                                // narrower/shorter than the card in one dimension — center it
+                                // instead of stretching circles into ellipses.
+                                let cx = (rect.left + rect.right) / 2.0;
+                                let cy = (rect.top + rect.bottom) / 2.0;
+                                let half_w = pixels.width as f32 / 2.0;
+                                let half_h = pixels.height as f32 / 2.0;
+                                let dest = rectf_pub(
+                                    (cx - half_w) as i32,
+                                    (cy - half_h) as i32,
+                                    (cx + half_w) as i32,
+                                    (cy + half_h) as i32,
+                                );
+                                drawn = painter.image(&pixels, dest, opacity);
+                            }
+                        }
+                    }
+                }
+                if !drawn && !patch.content.is_empty() {
+                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
+                    // the WebView2 composition layer hosts their JS layout engines.
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+
+        }
+    }
+
+    /// L1-owned components (issue #73/#81): when the WebView2 host page is live it renders
+    /// quiz/diagram content itself — the native rasterizer must not double-draw the same
+    /// patch. Hit-region registration is geometry-driven and unaffected by suppression.
+    fn l1_owns_patch(patch: &OverlayPatch) -> bool {
+        // issue #83: ownership is tracked by patch id at forward time — covers every
+        // forwarded component kind, not just quiz/diagram field presence.
+        crate::webview2_layer::is_live() && crate::webview2_layer::l1_owns_id(&patch.id)
+    }
+
+    fn composite_patch_dcomp(
+        painter: &mut crate::overlay_dcomp::DcompPipeline,
+        patch: &OverlayPatch,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        if l1_owns_patch(patch) {
+            return;
+        }
+        use crate::overlay_dcomp::rectf as rectf_pub;
+        let patch_rect = resolved_patch_rect(patch);
+        let rect = rectf_pub(
+            patch_rect.x - origin_x,
+            patch_rect.y - origin_y,
+            patch_rect.x - origin_x + patch_rect.width,
+            patch_rect.y - origin_y + patch_rect.height,
+        );
+        let (accent, background, text_color) = patch_colors(patch);
+        let opacity = patch
+            .style
+            .and_then(|st| st.opacity)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(target) = patch.leader_to {
+            if let Some((target_x, target_y)) = resolved_leader_point(patch, target) {
+                let start_x = (patch_rect.x + patch_rect.width / 2 - origin_x) as f32;
+                let start_y = (patch_rect.y + patch_rect.height / 2 - origin_y) as f32;
+                painter.line(start_x, start_y, (target_x - origin_x) as f32, (target_y - origin_y) as f32, accent, opacity, 1.0);
+            }
+        }
+        match patch.kind {
+            OverlayPatchKind::Outline | OverlayPatchKind::Glint => {
+                if patch.kind == OverlayPatchKind::Glint {
+                    // Optical material (issue #68 upgrade 1): the attention glint renders as a
+                    // GPU Gaussian-blurred luminous wash behind the crisp frame, so it reads as
+                    // light bleeding over the content instead of a hard-edged rectangle.
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.glow(rect, radius, accent, opacity * 0.35, deviation);
+                }
+                painter.frame(rect, accent, opacity, 1.0);
+                if patch.kind == OverlayPatchKind::Glint
+                    && rect.right - rect.left > 8.0
+                    && rect.bottom - rect.top > 8.0
+                {
+                    let inner = rectf_pub(
+                        (rect.left + 3.0) as i32,
+                        (rect.top + 3.0) as i32,
+                        (rect.right - 3.0) as i32,
+                        (rect.bottom - 3.0) as i32,
+                    );
+                    painter.frame(inner, accent, opacity, 1.0);
+                }
+            }
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::ImagePatch => {
+                let mut drawn = false;
+                if let Some(payload) = &patch.image_pixels {
+                    drawn = painter.image(payload, rect, opacity);
+                }
+                if !drawn {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
+            }
+            OverlayPatchKind::Quiz => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                if let Some(quiz) = &patch.quiz {
+                    let card = crate::protocol::Rect {
+                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
+                    };
+                    // Question strip.
+                    let qrect = rectf_pub(
+                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
+                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
+                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
+                    );
+                    if quiz.question.is_empty() {
+                        painter.text(&patch.content, qrect, text_color, opacity);
+                    } else {
+                        painter.text(&quiz.question, qrect, text_color, opacity);
+                    }
+                    let selected = quiz_selection_for(&patch.id);
+                    for (index, option) in quiz.options.iter().enumerate() {
+                        let row = quiz_option_row_rect(&card, index);
+                        let rrect = rectf_pub(
+                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
+                        );
+                        if selected.iter().any(|s| s == &option.id) {
+                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
+                        } else {
+                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
+                        }
+                        painter.text(&option.label, rrect, text_color, opacity);
+                    }
+                } else if !patch.content.is_empty() {
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::Diagram => {
+                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                painter.rounded_fill(rect, radius, background, opacity);
+                let mut drawn = false;
+                if let Some(diagram) = &patch.diagram {
+                    if diagram.format == "svg" {
+                        if let Some(svg) = diagram.content.as_deref() {
+                            let w = (rect.right - rect.left).max(1.0) as u32;
+                            let h = (rect.bottom - rect.top).max(1.0) as u32;
+                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
+                                // Aspect-correct placement (issue #72): the rasterizer already
+                                // fit-preserved the SVG aspect ratio, so the bitmap can be
+                                // narrower/shorter than the card in one dimension — center it
+                                // instead of stretching circles into ellipses.
+                                let cx = (rect.left + rect.right) / 2.0;
+                                let cy = (rect.top + rect.bottom) / 2.0;
+                                let half_w = pixels.width as f32 / 2.0;
+                                let half_h = pixels.height as f32 / 2.0;
+                                let dest = rectf_pub(
+                                    (cx - half_w) as i32,
+                                    (cy - half_h) as i32,
+                                    (cx + half_w) as i32,
+                                    (cy + half_h) as i32,
+                                );
+                                drawn = painter.image(&pixels, dest, opacity);
+                            }
+                        }
+                    }
+                }
+                if !drawn && !patch.content.is_empty() {
+                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
+                    // the WebView2 composition layer hosts their JS layout engines.
+                    painter.text(&patch.content, rect, text_color, opacity);
+                }
+            }
+
+        }
+    }
+
+
+    thread_local! {
+        static D2D_PAINTER: std::cell::RefCell<Option<crate::overlay_d2d::D2dPainter>> =
+            const { std::cell::RefCell::new(None) };
+        static D2D_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DCOMP_PIPELINE: std::cell::RefCell<Option<crate::overlay_dcomp::DcompPipeline>> =
+            const { std::cell::RefCell::new(None) };
+        static DCOMP_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DCOMP_LAST_DROP_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
+    /// UpdateLayeredWindow and DComp are mutually exclusive on one window (MSDN),
+    /// and the swapchain supplies per-pixel alpha without the layered style.
+    unsafe fn strip_layered_style(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & (WS_EX_LAYERED.0 as isize) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE};
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    unsafe fn restore_layered_style(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & (WS_EX_LAYERED.0 as isize) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_LAYERED.0 as isize));
+            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE};
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// present atomically. The compositor is pure software over the DIB memory, so
+    /// per-pixel alpha is exact and black text/portal pixels render normally.
+    /// Hash of everything that affects a patch's pixels — position excluded so a
+    /// pure move becomes a compositor SetOffset instead of a redraw (issue #68
+    /// upgrade 1). Size stays in the key: a resize must redraw.
+    fn patch_content_key(patch: &OverlayPatch) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut norm = patch.clone();
+        norm.rect.x = 0;
+        norm.rect.y = 0;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(s) = serde_json::to_string(&norm) {
+            s.hash(&mut h);
+        }
+        // #[serde(skip)] fields that still affect what is drawn.
+        norm.quiz_selected.hash(&mut h);
+        norm.ephemeral.hash(&mut h);
+        if let Some(payload) = &patch.image_pixels {
+            payload.bgra.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
+        // Refresh interactive quiz hit regions before any render-path divergence —
+        // the LL mouse hook hit-tests against this snapshot regardless of whether
+        // the DComp or the layered path ends up compositing the frame.
+        #[cfg(windows)]
+        {
+            let quiz_patches: Vec<(String, crate::protocol::Rect, Vec<(String, usize)>, bool)> = patches
+                .iter()
+                .filter(|p| p.kind == OverlayPatchKind::Quiz)
+                .filter_map(|p| {
+                    let quiz = p.quiz.as_ref()?;
+                    let rect = resolved_patch_rect(p);
+                    Some((
+                        p.id.clone(),
+                        rect,
+                        quiz.options.iter().enumerate().map(|(i, o)| (o.id.clone(), i)).collect(),
+                        quiz.multi_select.unwrap_or(false),
+                    ))
+                })
+                .collect();
+            sync_quiz_regions(&quiz_patches);
+        }
+
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, UpdateLayeredWindow, ULW_ALPHA,
+        };
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
+        unsafe {
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width <= 0 || height <= 0 || !ensure_backbuffer(state, width, height) {
+                return;
+            }
+            let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let mut slot = match state.backbuffer.lock() {
+                Ok(slot) => slot,
+                Err(_) => return,
+            };
+            let Some(backbuffer) = slot.as_mut() else {
+                return;
+            };
+            if backbuffer.bits.is_null() {
+                return;
+            }
+            // DirectComposition first (issue #67 P0-2 phase 2): GPU swapchain composited
+            // by the DWM directly — no CPU full-screen clear, no UpdateLayeredWindow copy,
+            // VSync-aligned dirty-rect presents. On any failure the pipeline drops back to
+            // the layered-window path below, restoring WS_EX_LAYERED so the fallback works.
+            let dcomp_ok = DCOMP_PIPELINE.with(|slot| {
+                let ready = DCOMP_INIT_ATTEMPTED.with(|attempted| {
+                    if attempted.get() {
+                        if slot.borrow().is_some() {
+                            return true;
+                        }
+                        // Device loss / transient failure: re-attempt with a 30s backoff
+                        // instead of permanently disabling the GPU path (issue #68).
+                        let dropped = DCOMP_LAST_DROP_MS.with(|c| c.get());
+                        // dropped == 0 means no failure has ever been recorded; only a
+                        // recent failure blocks the retry (issue #69: the first creation
+                        // failure must start the backoff clock, never freeze it at 0).
+                        if dropped != 0 && now_ms().saturating_sub(dropped) < 30_000 {
+                            return false;
+                        }
+                        attempted.set(false);
+                    }
+                    attempted.set(true);
+                    let created = crate::overlay_dcomp::DcompPipeline::create(hwnd, width as u32, height as u32);
+                    let ok = created.is_some();
+                    // L1 transparent WebView2 composition layer skeleton (issue #79 upgrade B):
+                    // mount WebView2 into the DComp tree right after pipeline creation, once
+                    // per process. Non-fatal by design — hosts without the WebView2 runtime
+                    // keep the pure-D2D overlay.
+                    if ok {
+                        static mut WV2_ATTEMPTED: bool = false;
+                        if !WV2_ATTEMPTED {
+                            WV2_ATTEMPTED = true;
+                            if let Some(pipe) = created.as_ref() {
+                                let raw = pipe.l1_visual_raw();
+                                if !raw.is_null() {
+                                    // Must run on this thread: WebView2 callbacks marshal to
+                                    // the creating thread's message pump, and the overlay
+                                    // thread is the one with a permanent pump.
+                                    match crate::webview2_layer::try_create(hwnd.0 as isize, raw) {
+                                        Ok(layer) => {
+                                            // The layer handle owns the controller; leak it
+                                            // deliberately so the WebView lives as long as the
+                                            // overlay window (teardown is process exit).
+                                            std::mem::forget(layer);
+                                            tracing::info!("L1 WebView2 composition layer mounted");
+                                        }
+                                        Err(e) => tracing::warn!("L1 WebView2 layer unavailable, D2D-only fallback: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    *slot.borrow_mut() = created;
+                    if !ok {
+                        // Start the backoff clock on every failed attempt — otherwise a
+                        // first-attempt failure leaves the timestamp at 0 and the retry
+                        // never fires (issue #69).
+                        DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
+                    }
+                    ok
+                });
+                if !ready {
+                    return false;
+                }
+                let mut borrow = slot.borrow_mut();
+                let Some(pipeline) = borrow.as_mut() else {
+                    return false;
+                };
+                if pipeline.width() != width as u32 || pipeline.height() != height as u32 {
+                    if !pipeline.resize(width as u32, height as u32) {
+                        drop(borrow);
+                        *slot.borrow_mut() = None;
+                        DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
+                        return false;
+                    }
+                }
+                let mut dirty: Vec<RECT> = Vec::new();
+                for patch in patches.iter() {
+                    let bounds = leader_aware_patch_bounds(patch);
+                    if bounds.width <= 0 || bounds.height <= 0 {
+                        continue;
+                    }
+                    // Glints bloom past their frame rect through the GPU glow (spread =
+                    // deviation*3); the dirty region must cover the full bloom or the
+                    // flip-model scissor clips it into a hard-edged square.
+                    let expand = if patch.kind == OverlayPatchKind::Glint { 45 } else { 0 };
+                    dirty.push(RECT {
+                        left: bounds.x - origin_x - expand,
+                        top: bounds.y - origin_y - expand,
+                        right: bounds.x - origin_x + bounds.width + expand,
+                        bottom: bounds.y - origin_y + bounds.height + expand,
+                    });
+                }
+                // Prepare glint glow scratches OUTSIDE the frame batch: D2D forbids
+                // retargeting inside BeginDraw/EndDraw, so the blur inputs render in
+                // their own batches up front (issue #71).
+                // GPU breathing glint (issue #79 upgrade A): the first glint per frame is
+                // routed into the dedicated visual whose sinusoidal opacity animation runs
+                // on the compositor with zero per-breath CPU repaints. Additional glints
+                // fall back to static in-frame rendering.
+                pipeline.glint_frame_begin();
+                let mut breathing_glint_routed = false;
+                let mut first_glint_prepare_done = false;
+                for patch in patches.iter() {
+                    if patch.kind == OverlayPatchKind::Glint {
+                        let patch_rect = resolved_patch_rect(patch);
+                        let rect = crate::overlay_dcomp::rectf(
+                            patch_rect.x - origin_x,
+                            patch_rect.y - origin_y,
+                            patch_rect.x - origin_x + patch_rect.width,
+                            patch_rect.y - origin_y + patch_rect.height,
+                        );
+                        let (accent, _, _) = patch_colors(patch);
+                        let opacity = patch.style.and_then(|st| st.opacity).unwrap_or(1.0).clamp(0.0, 1.0);
+                        let w = rect.right - rect.left;
+                        let h = rect.bottom - rect.top;
+                        let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
+                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        let is_first_glint = !first_glint_prepare_done;
+                        first_glint_prepare_done = true;
+                        if !breathing_glint_routed {
+                            breathing_glint_routed = pipeline.set_breathing_glint(
+                                rect.left,
+                                rect.top,
+                                w,
+                                h,
+                                radius,
+                                accent,
+                                opacity,
+                                deviation,
+                            );
+                        }
+                        // The routed glint renders in its own visual; its scratch would be
+                        // wasted work. Extra glints still need theirs for in-frame fallback.
+                        if !(is_first_glint && breathing_glint_routed) {
+                            pipeline.prepare_glow(rect, radius, accent, opacity * 0.35, deviation);
+                        }
+                    }
+                }
+                let mut first_glint_skipped = false;
+                // Per-anchor visual tree (issue #68 upgrade 1): every patch owns a
+                // dedicated visual + small swapchain. Content-identical moves are
+                // SetOffset-only compositor slides; only changed content redraws.
+                let mut all_ok = true;
+                if !pipeline.main_surface_cleared() {
+                    // Blank the legacy full-surface ink frame exactly once — after
+                    // that it presents nothing and all ink lives on patch visuals.
+                    if pipeline.begin_frame() && pipeline.end_frame(&[]) {
+                        pipeline.set_main_surface_cleared();
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                let mut keep: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                if all_ok {
+                    for patch in patches.iter() {
+                        if l1_owns_patch(patch) {
+                            continue;
+                        }
+                        if breathing_glint_routed
+                            && patch.kind == OverlayPatchKind::Glint
+                            && !first_glint_skipped
+                        {
+                            first_glint_skipped = true;
+                            continue; // Lives in the breathing visual this frame.
+                        }
+                        let bounds = leader_aware_patch_bounds(patch);
+                        if bounds.width <= 0 || bounds.height <= 0 {
+                            continue;
+                        }
+                        let (sx, sy) = crate::overlay_dcomp::DcompPipeline::patch_surface_origin(
+                            bounds.x - origin_x,
+                            bounds.y - origin_y,
+                        );
+                        let sw = (bounds.width + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
+                        let sh = (bounds.height + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
+                        let key = patch_content_key(patch);
+                        keep.insert(patch.id.clone());
+                        if pipeline.patch_content_key(&patch.id) == Some(key) {
+                            if !pipeline.patch_set_offset(&patch.id, sx as f32, sy as f32) {
+                                all_ok = false;
+                                break;
+                            }
+                        } else {
+                            if !pipeline.begin_patch_frame(&patch.id, sx, sy, sw, sh) {
+                                all_ok = false;
+                                break;
+                            }
+                            composite_patch_dcomp(pipeline, patch, origin_x, origin_y);
+                            if !pipeline.end_patch_frame(&patch.id, sx, sy, key) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        pipeline.prune_patch_visuals(&keep);
+                    }
+                }
+                pipeline.glint_frame_end();
+                let presented = all_ok;
+                if presented {
+                    strip_layered_style(hwnd);
+                    true
+                } else {
+                    drop(borrow);
+                    *slot.borrow_mut() = None;
+                    DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
+                    false
+                }
+            });
+            if dcomp_ok {
+                return;
+            }
+            restore_layered_style(hwnd);
+
+            // Hardware path first (issue #67 P0-2): Direct2D draws every primitive
+            // antialiased into the same premultiplied DIB. The painter is confined to
+            // the overlay thread and lazily created once; device loss or init failure
+            // drops to the software rasterizer so the overlay can never go dark.
+            let painted_d2d = D2D_PAINTER.with(|slot| {
+                let ready = D2D_INIT_ATTEMPTED.with(|attempted| {
+                    if attempted.get() {
+                        return slot.borrow().is_some();
+                    }
+                    attempted.set(true);
+                    let created = crate::overlay_d2d::D2dPainter::create();
+                    *slot.borrow_mut() = created;
+                    slot.borrow().is_some()
+                });
+                if !ready {
+                    return false;
+                }
+                let borrow = slot.borrow();
+                let Some(painter) = borrow.as_ref() else {
+                    return false;
+                };
+                painter.paint(backbuffer.memdc, width, height, |painter| {
+                    for patch in patches.iter() {
+                        composite_patch_d2d(painter, patch, origin_x, origin_y);
+                    }
+                })
+            });
+            if !painted_d2d {
+                let len = (width * height * 4) as usize;
+                std::ptr::write_bytes(backbuffer.bits, 0, len);
+                let mut surface = FrameSurface {
+                    bits: backbuffer.bits.cast(),
+                    width,
+                    height,
+                };
+                for patch in patches.iter() {
+                    composite_patch(&mut surface, patch, origin_x, origin_y);
+                }
+            }
+            let dst_point = POINT { x: origin_x, y: origin_y };
+            let size = SIZE { cx: width, cy: height };
+            let src_point = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0, // AC_SRC_OVER
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1, // AC_SRC_ALPHA
+            };
+            let ok = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst_point),
+                Some(&size),
+                Some(backbuffer.memdc),
+                Some(&src_point),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            if let Err(err) = ok {
+                eprintln!("[overlay] UpdateLayeredWindow failed: {err}");
+            }
+        }
+    }
+
+    pub enum OverlayCommand {
+        Apply(
+            Box<PaintOperation>,
+            Option<ImagePayload>,
+            Option<mpsc::Sender<()>>,
+        ),
+        CancelEphemeral,
+        Shutdown,
+    }
+
+    #[derive(Clone)]
+    pub struct OverlayCommandSender {
+        tx: mpsc::Sender<OverlayCommand>,
+        thread_id: Arc<AtomicU32>,
+    }
+
+    impl OverlayCommandSender {
+        pub fn send(&self, command: OverlayCommand) -> Result<(), String> {
+            self.tx
+                .send(command)
+                .map_err(|_| "overlay thread is stopped".to_string())?;
+            self.poke();
+            Ok(())
+        }
+
+        fn poke(&self) {
+            let tid = self.thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_INFRAME_COMMAND, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    pub struct OverlayHandle {
+        sender: OverlayCommandSender,
+        join: Option<JoinHandle<Result<(), String>>>,
+    }
+
+    impl OverlayHandle {
+        pub fn spawn() -> Result<Self, String> {
+            let (tx, rx) = mpsc::channel::<OverlayCommand>();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+            let thread_id = Arc::new(AtomicU32::new(0));
+            let thread_id_clone = thread_id.clone();
+            let join = thread::spawn(move || overlay_thread(rx, ready_tx, thread_id_clone));
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Self {
+                    sender: OverlayCommandSender { tx, thread_id },
+                    join: Some(join),
+                }),
+                Ok(Err(err)) => {
+                    let _ = join.join();
+                    Err(err)
+                }
+                Err(_) => Err("timed out waiting for overlay window creation".into()),
+            }
+        }
+
+        pub fn apply(&self, op: PaintOperation) -> Result<(), String> {
+            self.apply_with_image(op, None)
+        }
+
+        pub fn apply_with_image(
+            &self,
+            op: PaintOperation,
+            image_payload: Option<ImagePayload>,
+        ) -> Result<(), String> {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            self.sender.send(OverlayCommand::Apply(
+                Box::new(op),
+                image_payload,
+                Some(ack_tx),
+            ))?;
+            ack_rx
+                .recv_timeout(Duration::from_millis(200))
+                .map_err(|_| "overlay thread did not apply paint within 200ms".to_string())
+        }
+
+        pub fn cancel_ephemeral(&self) -> Result<(), String> {
+            self.sender.send(OverlayCommand::CancelEphemeral)
+        }
+
+        pub fn command_sender(&self) -> OverlayCommandSender {
+            self.sender.clone()
+        }
+
+        pub fn shutdown(mut self) -> Result<(), String> {
+            let _ = self.sender.send(OverlayCommand::Shutdown);
+            if let Some(join) = self.join.take() {
+                join.join()
+                    .map_err(|_| "overlay thread panicked".to_string())??;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OverlayHandle {
+        fn drop(&mut self) {
+            if self.join.is_some() {
+                let _ = self.sender.send(OverlayCommand::Shutdown);
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn overlay_thread(
+        rx: mpsc::Receiver<OverlayCommand>,
+        ready_tx: mpsc::Sender<Result<(), String>>,
+        thread_id: Arc<AtomicU32>,
+    ) -> Result<(), String> {
+        // Direct2D/DirectWrite are COM-based; initialize an STA for the lifetime of the
+        // overlay thread so the hardware painter can initialize (issue #67 P0-2).
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // Warm the shared font database before the first SVG arrives: the background scan
+        // takes 250-800ms, and starting it here means user-facing diagrams almost never
+        // hit the fontless first-render path at all (issue #74).
+        crate::diagram::prewarm_fontdb();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = SetProcessDPIAware();
+        }
+
+        let state = Box::new(OverlayWindowState {
+            backbuffer: Mutex::new(None),
+            patches: Mutex::new(Vec::new()),
+        });
+        let state_ptr = Box::into_raw(state);
+        let hwnd = match create_overlay_window(state_ptr) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                unsafe { drop(Box::from_raw(state_ptr)) };
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        };
+
+        let current_thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        thread_id.store(current_thread_id, Ordering::SeqCst);
+        OVERLAY_THREAD_ID.store(current_thread_id, Ordering::SeqCst);
+        let event_hooks = unsafe {
+            [
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
+            ]
+        };
+        refresh_overlay_region(hwnd, state_ptr);
+        let _ = ready_tx.send(Ok(()));
+
+        let mut should_quit = false;
+        let mut region_dirty = false;
+        let mut message = MSG::default();
+        while !should_quit {
+            let result = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
+            if result <= 0 {
+                break;
+            }
+            if message.message == WM_INFRAME_REGION {
+                region_dirty = true;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            let mut paint_acks = Vec::new();
+            while let Ok(command) = rx.try_recv() {
+                match command {
+                    OverlayCommand::Apply(op, image_payload, ack) => {
+                        if let Some(state) = unsafe { state_ptr.as_ref() } {
+                            let mut patches = state
+                                .patches
+                                .lock()
+                                .map_err(|_| "overlay patch mutex poisoned".to_string())?;
+                            apply_patch_operation_with_image(&mut patches, *op, image_payload);
+                            prune_expired(&mut patches, now_ms());
+                        }
+                        if let Some(ack) = ack {
+                            paint_acks.push(ack);
+                        }
+                        region_dirty = true;
+                    }
+                    OverlayCommand::CancelEphemeral => {
+                        if let Some(state) = unsafe { state_ptr.as_ref() } {
+                            let mut patches = state
+                                .patches
+                                .lock()
+                                .map_err(|_| "overlay patch mutex poisoned".to_string())?;
+                            let owned_ephemeral: Vec<String> = patches
+                                .iter()
+                                .filter(|patch| {
+                                    patch.ephemeral
+                                        && crate::webview2_layer::l1_owns_id(&patch.id)
+                                })
+                                .map(|patch| patch.id.clone())
+                                .collect();
+                            for id in &owned_ephemeral {
+                                crate::webview2_layer::queue_json(
+                                    serde_json::json!({"kind": "lifecycle", "op": "remove", "id": id})
+                                        .to_string(),
+                                );
+                                crate::webview2_layer::l1_unregister(id);
+                            }
+                            patches.retain(|patch| !patch.ephemeral);
+                        }
+                        region_dirty = true;
+                    }
+                    OverlayCommand::Shutdown => should_quit = true,
+                }
+            }
+            if region_dirty {
+                // Collapse bursts: every queued WM_INFRAME_REGION only marks dirty state,
+                // and the recompute below rebuilds the region from live window geometry,
+                // so draining the backlog here turns an N-event burst into one recompute
+                // instead of N (issue #65 P0 storm fix without dropping the final event).
+                loop {
+                    let mut extra = MSG::default();
+                    let has_more = unsafe {
+                        PeekMessageW(&mut extra, None, WM_INFRAME_REGION, WM_INFRAME_REGION, PM_REMOVE)
+                    };
+                    if !has_more.as_bool() {
+                        break;
+                    }
+                }
+                refresh_overlay_region(hwnd, state_ptr);
+                region_dirty = false;
+            }
+            for ack in paint_acks {
+                let _ = ack.send(());
+            }
+            // Forward queued L1 component JSON into the WebView2 host page — overlay
+            // thread only, no-op when the layer is absent (issue #79 upgrade B).
+            crate::webview2_layer::pump_outbox();
+        }
+
+        unsafe {
+            for hook in event_hooks {
+                if !hook.is_invalid() {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            drop(Box::from_raw(state_ptr));
+        }
+        thread_id.store(0, Ordering::SeqCst);
+        OVERLAY_THREAD_ID.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    unsafe extern "system" fn overlay_win_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        // Only whole-window geometry/foreground changes matter for anchoring. Caret,
+        // cursor and child-object events are the overwhelming majority of the storm.
+        const OBJID_WINDOW: i32 = 0;
+        if id_object != OBJID_WINDOW || id_child != 0 {
+            return;
+        }
+        let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            // No dropping throttle here (issue #65 P0 follow-up): the final event of a
+            // geometry burst must never be lost or anchored patches freeze at stale
+            // positions. Burst cost is instead collapsed in the message handler, which
+            // drains queued WM_INFRAME_REGION messages into one recompute.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn platform_request_repaint() {
+        let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn create_overlay_window(state: *mut OverlayWindowState) -> Result<HWND, String> {
+        let class_name = wide("inframe.layer1.overlay");
+        let window_name = wide("inframe layer1 overlay");
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null()).map_err(|err| err.to_string())?;
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wndproc),
+                hInstance: windows::Win32::Foundation::HINSTANCE(module.0),
+                lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(1410) {
+                    return Err(format!("RegisterClassW failed: {err}"));
+                }
+            }
+
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(CLICK_THROUGH_EX_STYLE),
+                PCWSTR::from_raw(class_name.as_ptr()),
+                PCWSTR::from_raw(window_name.as_ptr()),
+                WINDOW_STYLE(OVERLAY_WINDOW_STYLE),
+                x,
+                y,
+                width,
+                height,
+                None,
+                None,
+                Some(windows::Win32::Foundation::HINSTANCE(module.0)),
+                Some(state.cast()),
+            )
+            .map_err(|err| format!("CreateWindowExW failed: {err}"))?;
+
+            // NOTE: SetLayeredWindowAttributes must not be used on this window. MSDN
+            // documents that once it is called for a layered window, every subsequent
+            // UpdateLayeredWindow call fails with ERROR_INVALID_PARAMETER until the
+            // layering style bit is cleared and set again. Transparency is applied
+            // per-present through UpdateLayeredWindow(ULW_COLORKEY) instead.
+            // Build guard (issue #65 P1): the capture-visible escape hatch exists only
+            // for validation harnesses. In release builds the env var is ignored so a
+            // misconfigured host can never silently strip content protection.
+            #[cfg(debug_assertions)]
+            let capture_visible = std::env::var("INFRAME_OVERLAY_CAPTURE_VISIBLE")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                });
+            #[cfg(not(debug_assertions))]
+            let capture_visible = false;
+            if !capture_visible {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                    .map_err(|err| format!("WDA_EXCLUDEFROMCAPTURE failed closed: {err}"))?;
+            }
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            )
+            .map_err(|err| format!("SetWindowPos failed: {err}"))?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Ok(hwnd)
+        }
+    }
+
+    unsafe extern "system" fn overlay_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCCREATE => {
+                let create = &*(lparam.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                // Frames are presented atomically through UpdateLayeredWindow; painting here
+                // would composite non-atomically and flicker, so this handler only validates
+                // the window region if the system ever sends a legacy paint request.
+                let mut paint = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_DESTROY => LRESULT(0),
+            WM_DISPLAYCHANGE => {
+                // Monitor arrangement/resolution changed (issue #83): lparam only
+                // carries the PRIMARY display size — on a multi-monitor setup the
+                // virtual screen can grow a negative origin and both the layered
+                // overlay window and the L1 WebView2 surface must be repositioned
+                // to the real virtual extent or content anchors drift.
+                let (vx, vy, vw, vh) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        vx,
+                        vy,
+                        vw.max(1),
+                        vh.max(1),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+                crate::webview2_layer::resize_bounds(vw.max(1), vh.max(1));
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn hwnd_from_isize(value: isize) -> HWND {
+        HWND(value as *mut core::ffi::c_void)
+    }
+
+    fn host_client_screen_rect(hwnd_value: isize) -> Option<Rect> {
+        if hwnd_value == 0 {
+            return None;
+        }
+        let hwnd = hwnd_from_isize(hwnd_value);
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).ok()?;
+            let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return None;
+            }
+            Some(Rect {
+                x: origin.x,
+                y: origin.y,
+                width: client.right - client.left,
+                height: client.bottom - client.top,
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct LiveScrollState {
+        x_ratio: Option<f32>,
+        y_ratio: Option<f32>,
+        x_view_percent: f32,
+        y_view_percent: f32,
+    }
+
+    fn live_scroll_state(hwnd_value: isize) -> Option<LiveScrollState> {
+        crate::scroll::scroll_state_async(hwnd_value).map(|state| LiveScrollState {
+            x_ratio: state.x_ratio,
+            y_ratio: state.y_ratio,
+            x_view_percent: state.x_view_percent,
+            y_view_percent: state.y_view_percent,
+        })
+    }
+
+    fn scroll_baseline_ratios(
+        patch: &OverlayPatch,
+        scroll: LiveScrollState,
+    ) -> (Option<f32>, Option<f32>) {
+        let anchor = patch
+            .anchor
+            .expect("scroll baseline requires an anchored patch");
+        if anchor.scroll_x_ratio.is_some() && anchor.scroll_y_ratio.is_some() {
+            return (anchor.scroll_x_ratio, anchor.scroll_y_ratio);
+        }
+        type ScrollBaselines = Mutex<std::collections::HashMap<String, (Option<f32>, Option<f32>)>>;
+        static BASELINES: std::sync::OnceLock<ScrollBaselines> = std::sync::OnceLock::new();
+        let cache = BASELINES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut cache) = cache.lock() {
+            if cache.len() > 512 {
+                cache.clear();
+            }
+            let key = format!("{}:{}", patch.id, anchor.hwnd);
+            let entry = cache.entry(key).or_insert((scroll.x_ratio, scroll.y_ratio));
+            (
+                anchor.scroll_x_ratio.or(entry.0),
+                anchor.scroll_y_ratio.or(entry.1),
+            )
+        } else {
+            (
+                anchor.scroll_x_ratio.or(scroll.x_ratio),
+                anchor.scroll_y_ratio.or(scroll.y_ratio),
+            )
+        }
+    }
+
+    fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
+        let Some(anchor) = patch.anchor else {
+            return patch.rect;
+        };
+        let Some(client) = host_client_screen_rect(anchor.hwnd) else {
+            return Rect {
+                x: patch.rect.x,
+                y: patch.rect.y,
+                width: 0,
+                height: 0,
+            };
+        };
+        let (x, y, width, height) = match anchor.coordinate_space {
+            crate::protocol::AnchorCoordinateSpace::ClientPixels => (
+                anchor.rect.x,
+                anchor.rect.y,
+                anchor.rect.width,
+                anchor.rect.height,
+            ),
+            crate::protocol::AnchorCoordinateSpace::ClientNormalized => (
+                anchor.rect.x * client.width as f32,
+                anchor.rect.y * client.height as f32,
+                anchor.rect.width * client.width as f32,
+                anchor.rect.height * client.height as f32,
+            ),
+        };
+        let mut x = x;
+        let mut y = y;
+        // Even when the caller did not know the host's initial scroll position, treat the
+        // first asynchronously observed position as the baseline. This keeps first paint fast
+        // while still making document ink track subsequent scrolling without model refreshes.
+        {
+            if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+                let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
+                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio)
+                {
+                    x -= scroll_delta_px(
+                        anchor_ratio,
+                        current_ratio,
+                        scroll.x_view_percent,
+                        client.width.max(0) as u32,
+                    );
+                }
+                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio)
+                {
+                    y -= scroll_delta_px(
+                        anchor_ratio,
+                        current_ratio,
+                        scroll.y_view_percent,
+                        client.height.max(0) as u32,
+                    );
+                }
+            }
+        }
+        Rect {
+            x: client.x + x.round() as i32,
+            y: client.y + y.round() as i32,
+            width: width.round().max(0.0) as i32,
+            height: height.round().max(0.0) as i32,
+        }
+    }
+
+    fn resolved_leader_point(patch: &OverlayPatch, target: LeaderPoint) -> Option<(i32, i32)> {
+        let Some(anchor) = patch.anchor else {
+            return Some((target.x.round() as i32, target.y.round() as i32));
+        };
+        let client = host_client_screen_rect(anchor.hwnd)?;
+        let (mut x, mut y) = match anchor.coordinate_space {
+            crate::protocol::AnchorCoordinateSpace::ClientPixels => (target.x, target.y),
+            crate::protocol::AnchorCoordinateSpace::ClientNormalized => (
+                target.x * client.width as f32,
+                target.y * client.height as f32,
+            ),
+        };
+        if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+            let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
+                x -= scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.x_view_percent,
+                    client.width.max(0) as u32,
+                );
+            }
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio) {
+                y -= scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.y_view_percent,
+                    client.height.max(0) as u32,
+                );
+            }
+        }
+        Some((client.x + x.round() as i32, client.y + y.round() as i32))
+    }
+
+    fn union_rect(a: Rect, b: Rect) -> Rect {
+        let left = a.x.min(b.x);
+        let top = a.y.min(b.y);
+        let right = (a.x + a.width).max(b.x + b.width);
+        let bottom = (a.y + a.height).max(b.y + b.height);
+        Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    fn leader_aware_patch_bounds(patch: &OverlayPatch) -> Rect {
+        let patch_rect = resolved_patch_rect(patch);
+        let Some(target) = patch.leader_to else {
+            return patch_rect;
+        };
+        let Some((target_x, target_y)) = resolved_leader_point(patch, target) else {
+            return patch_rect;
+        };
+        // A diagonal leader needs its conservative bounding box inside the window region.
+        // The empty pixels remain black/color-keyed transparent, while the 1px stroke is visible.
+        let start_x = patch_rect.x + patch_rect.width / 2;
+        let start_y = patch_rect.y + patch_rect.height / 2;
+        let line_bounds = Rect {
+            x: start_x.min(target_x),
+            y: start_y.min(target_y),
+            width: (start_x - target_x).abs() + 2,
+            height: (start_y - target_y).abs() + 2,
+        };
+        union_rect(patch_rect, line_bounds)
+    }
+
+    fn visible_window_frame_rect(hwnd: HWND) -> Option<Rect> {
+        let mut raw = RECT::default();
+        let dwm_ok = unsafe {
+            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut raw as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut raw) }.is_err() {
+            return None;
+        }
+        let rect = Rect {
+            x: raw.left,
+            y: raw.top,
+            width: raw.right - raw.left,
+            height: raw.bottom - raw.top,
+        };
+        (rect.width > 0 && rect.height > 0).then_some(rect)
+    }
+
+    fn top_level_occluders(target: HWND, overlay: HWND) -> Vec<Rect> {
+        unsafe {
+            let target_root = GetAncestor(target, GA_ROOT);
+            if target_root.0.is_null() {
+                return Vec::new();
+            }
+            let mut occluders = Vec::new();
+            let mut current = GetTopWindow(None).unwrap_or(HWND(std::ptr::null_mut()));
+            while !current.0.is_null() {
+                if current == target_root {
+                    break;
+                }
+                if current != overlay && IsWindowVisible(current).as_bool() {
+                    if let Some(rect) = visible_window_frame_rect(current) {
+                        occluders.push(rect);
+                    }
+                }
+                current = GetWindow(current, GW_HWNDNEXT).unwrap_or(HWND(std::ptr::null_mut()));
+            }
+            occluders
+        }
+    }
+
+    fn visible_host_rects(anchor: crate::protocol::PaintAnchor, overlay: HWND) -> Vec<Rect> {
+        let target = hwnd_from_isize(anchor.hwnd);
+        unsafe {
+            if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+                return Vec::new();
+            }
+        }
+        let Some(base) = host_client_screen_rect(anchor.hwnd) else {
+            return Vec::new();
+        };
+        // Surface-bound ink belongs to the host document rather than the global topmost
+        // layer. Foreground switches hide it even when the new application does not overlap
+        // the host geometrically; partial occlusion of the still-active host is handled by
+        // the Z-order subtraction below. This is the v2 acceptance behavior for Alt+Tab.
+        let target_root = unsafe { GetAncestor(target, GA_ROOT) };
+        // Zero-intrusion testing (debug builds): the override substitutes the daemon's
+        // view of the foreground window so validation never rips real focus from the user.
+        let foreground = if let Some(hwnd) = crate::debug_override::foreground_override() {
+            HWND(hwnd as *mut core::ffi::c_void)
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if foreground.0.is_null() || unsafe { GetAncestor(foreground, GA_ROOT) } != target_root {
+            return Vec::new();
+        }
+        let mut visible = vec![base];
+        for occluder in top_level_occluders(target, overlay) {
+            visible = visible
+                .into_iter()
+                .flat_map(|rect| subtract_rect(rect, occluder))
+                .collect();
+            if visible.is_empty() {
+                break;
+            }
+        }
+        visible
+    }
+
+    fn combine_rect_into_region(
+        region: &mut Option<HRGN>,
+        rect: Rect,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        if rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        let part = unsafe {
+            CreateRectRgn(
+                rect.x - origin_x,
+                rect.y - origin_y,
+                rect.x - origin_x + rect.width,
+                rect.y - origin_y + rect.height,
+            )
+        };
+        if part.is_invalid() {
+            return;
+        }
+        if let Some(existing) = *region {
+            unsafe {
+                let _ = CombineRgn(Some(existing), Some(existing), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+            }
+        } else {
+            *region = Some(part);
+        }
+    }
+
+    /// Diff-and-push L1 component geometry to the host page (issue #83). Runs on
+    /// the overlay thread; queue_json is cheap and the last-sent map is small.
+    fn push_l1_layout_sync(layout: &[(String, i32, i32, i32, i32)]) {
+        use std::collections::HashMap;
+        static LAST_L1_LAYOUT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (i32, i32, i32, i32)>>> =
+            std::sync::OnceLock::new();
+        let map = LAST_L1_LAYOUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut current: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
+        for (id, x, y, w, h) in layout {
+            current.insert(id.clone(), (*x, *y, *w, *h));
+        }
+        let changed = match map.lock() {
+            Ok(mut last) => {
+                if *last == current {
+                    false
+                } else {
+                    *last = current;
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !changed || !crate::webview2_layer::is_live() {
+            return;
+        }
+        // Theme push (issue #83 upgrade B): sample ambient pixels under each
+        // component from the latest WGC frame so the page can adapt glass tint —
+        // hostBgRgb + dark/light polarity ride the same layout_sync envelope.
+        let patches: Vec<serde_json::Value> = layout
+            .iter()
+            .map(|(id, x, y, w, h)| {
+                let theme = sample_component_theme(*x, *y, *w, *h);
+                match theme {
+                    Some((rgb, polarity)) => serde_json::json!({
+                        "id": id, "x": x, "y": y, "width": w, "height": h,
+                        "hostBgRgb": rgb, "hostPolarity": polarity,
+                    }),
+                    None => serde_json::json!({"id": id, "x": x, "y": y, "width": w, "height": h}),
+                }
+            })
+            .collect();
+        crate::webview2_layer::queue_json(
+            serde_json::json!({"kind": "layout_sync", "patches": patches}).to_string(),
+        );
+    }
+
+    /// Average ambient colour under a page-space rect, sampled from the latest
+    /// WGC frame. Returns ([r,g,b], "dark"|"light") or None when no frame is
+    /// available yet. Runs on the overlay thread — pixel reads stay inside the
+    /// shared lock per the zero-copy Arc discipline.
+    #[cfg(windows)]
+    fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<([u8; 3], &'static str)> {
+        let shared = crate::sense::global_capture_shared()?;
+        let pixels = shared.pixels.lock().ok()?;
+        let frame = pixels.as_ref()?;
+        // The WGC frame is primary-monitor space (origin 0,0); page-space rects
+        // are virtual-origin-subtracted, so map back to screen coordinates first.
+        // Components on secondary monitors simply won't sample (rect off-frame).
+        let (vx, vy) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        };
+        let sample = crate::sense::sample_visual_region_bgra(
+            frame.width,
+            frame.height,
+            frame.bgra.as_slice(),
+            crate::protocol::VisualSampleRequest {
+                rect: crate::protocol::Rect {
+                    x: x + vx,
+                    y: y + vy,
+                    width: w,
+                    height: h,
+                },
+                margin_px: 0,
+            },
+        )?;
+        let [r, g, b] = sample.background_rgb;
+        let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+        Some(([r, g, b], if luminance < 128.0 { "dark" } else { "light" }))
+    }
+
+    fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
+        let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+            return;
+        };
+        let patches = {
+            let mut patches = match state.patches.lock() {
+                Ok(patches) => patches,
+                Err(_) => return,
+            };
+            prune_expired(&mut patches, now_ms());
+            // Never hold the patch mutex across UpdateWindow: WM_PAINT is synchronous and
+            // the window procedure needs the same mutex while rasterizing the patches.
+            patches.clone()
+        };
+        let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let mut region: Option<HRGN> = None;
+        // L1 component geometry (issue #83): the host page positions components
+        // from the rect sent at forward time — when the host window moves or the
+        // document scrolls, the resolved rect must be re-pushed or the DOM stays
+        // pinned to stale coordinates. Send page-space rects (virtual-origin
+        // subtracted) only when the layout actually changed.
+        let mut l1_layout: Vec<(String, i32, i32, i32, i32)> = Vec::new();
+        for patch in patches.iter() {
+            let mut patch_rect = leader_aware_patch_bounds(patch);
+            if crate::webview2_layer::l1_owns_id(&patch.id) {
+                // Per-component occlusion culling (issue #84 upgrade A): a fully
+                // covered L1 component is omitted from layout_sync — the host page
+                // marks absent ids hidden, so the DOM stops hit-testing and painting
+                // pixels the user cannot see through the overlay window region.
+                let occluded = patch.anchor.is_some_and(|anchor| {
+                    visible_host_rects(anchor, hwnd)
+                        .iter()
+                        .all(|host_rect| intersect_rect(patch_rect, *host_rect).is_none())
+                });
+                if !occluded {
+                    l1_layout.push((
+                        patch.id.clone(),
+                        patch_rect.x - origin_x,
+                        patch_rect.y - origin_y,
+                        patch_rect.width,
+                        patch_rect.height,
+                    ));
+                }
+            }
+            if patch_rect.width <= 0 || patch_rect.height <= 0 {
+                continue;
+            }
+            // Glint bloom must spill past the frame rect (issue #74): the window region
+            // hard-clips everything DWM composites, so without the same +45 expansion the
+            // dirty-rect pipeline uses, the outer glow is cut off at the window level no
+            // matter how correctly D2D renders it.
+            if patch.kind == OverlayPatchKind::Glint {
+                patch_rect = Rect {
+                    x: patch_rect.x - 45,
+                    y: patch_rect.y - 45,
+                    width: patch_rect.width + 90,
+                    height: patch_rect.height + 90,
+                };
+            }
+            if let Some(anchor) = patch.anchor {
+                for host_rect in visible_host_rects(anchor, hwnd) {
+                    if let Some(part) = intersect_rect(patch_rect, host_rect) {
+                        combine_rect_into_region(&mut region, part, origin_x, origin_y);
+                    }
+                }
+            } else {
+                combine_rect_into_region(&mut region, patch_rect, origin_x, origin_y);
+            }
+        }
+        push_l1_layout_sync(&l1_layout);
+        let region = region.unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
+        let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
+        if result == 0 {
+            unsafe {
+                let _ = DeleteObject(region.into());
+            }
+        }
+        // Present synchronously before acknowledging the paint: the layered bitmap swap is
+        // atomic, so there is no black-key flash between frames, and the first streaming
+        // delta is still visible within one frame because the IPC ack only completes after
+        // UpdateLayeredWindow has already handed the composed frame to the compositor.
+        if let Some(state) = unsafe { state_ptr.as_ref() } {
+            present_frame(hwnd, state, &patches);
+        }
+    }
+
+
+}
+
+#[cfg(windows)]
+pub use platform::{platform_request_repaint, OverlayCommand, OverlayCommandSender, OverlayHandle};
+
+#[cfg(not(windows))]
+pub struct OverlayHandle;
+
+#[cfg(not(windows))]
+impl OverlayHandle {
+    pub fn spawn() -> Result<Self, String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn apply(&self, _op: PaintOperation) -> Result<(), String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn apply_with_image(
+        &self,
+        _op: PaintOperation,
+        _image_payload: Option<ImagePayload>,
+    ) -> Result<(), String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn shutdown(self) -> Result<(), String> {
+        Ok(())
+    }
+}

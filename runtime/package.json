@@ -11,8 +11,15 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-vendor.mjs",
     "test:only": "node --test dist/test/*.test.js",
+    "start:layer1": "node dist/src/layer1-mcp-main.js",
     "test": "npm run build && npm run test:only"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.5.0",
+    "koffi": "^3.5.0",
+    "zod": "4.6.7"
   }
 }

@@ -75,7 +75,55 @@ describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
     assert.ok(Math.abs(ref.targetPoint.x - 960) < 30);
     assert.ok(Math.abs(ref.targetPoint.y - 540) < 30);
   });
+
+
+  it('uses text selection as a high-precision deictic assist before pointer fallback', () => {
+    const engine = new AttentionEngine({ eyeVoiceLeadMs: 200 });
+    engine.ingest({ kind: 'pointer', x: 20, y: 20, ts: 900 });
+    engine.ingest({ kind: 'selection', x: 400, y: 300, ts: 950 });
+    const ref = engine.bindUtterance('这里没看懂', 1100);
+    assert.deepEqual(ref?.targetPoint, { x: 400, y: 300 });
+    const focus = engine.resolveFocus(1000, [{
+      id: 'selected', kind: 'ocr.word', label: 'formula', box: { x: 380, y: 280, width: 50, height: 40 },
+    }, {
+      id: 'pointer', kind: 'ocr.word', label: 'other', box: { x: 10, y: 10, width: 30, height: 20 },
+    }]);
+    assert.equal(focus.selection?.x, 400);
+    assert.equal(focus.resolvedCandidate?.id, 'selected');
+  });
+
 });
+
+
+
+  it('observe sinceTs keeps multi-round model context incremental and constant-size', async () => {
+    const rt = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
+    await rt.start();
+    rt.ingestVoiceEvents([{ text: 'first', kind: 'transcript', startMs: Date.now() - 100, endMs: Date.now() - 90, isFinal: true }]);
+    rt.ingestSceneCandidates([{ id: 'old', kind: 'ocr.word', label: 'old', box: { x: 0, y: 0, width: 10, height: 10 } }]);
+    rt.paint({ op: 'upsert', id: 'old-patch', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'text', content: 'old' });
+    const full = rt.observe({});
+    assert.equal(full.activeOverlays.length, 1);
+    assert.equal(full.voiceEvents?.length, 1);
+    const watermark = Date.now() + 20;
+    // Incremental round: nothing new since the watermark, so collections drain to constant zero.
+    const incremental = rt.observe({ sinceTs: watermark });
+    assert.equal(incremental.activeOverlays.length, 0);
+    assert.equal(incremental.voiceEvents?.length, 0);
+    assert.equal(incremental.spatialObjects?.some((object) => (object as { objectId?: string }).objectId === 'old') ?? false, false);
+    // New event after the watermark is the only thing the model receives.
+    rt.ingestVoiceEvents([{ text: 'second', kind: 'transcript', startMs: watermark + 10, endMs: watermark + 30, isFinal: true }]);
+    const next = rt.observe({ sinceTs: watermark });
+    assert.equal(next.voiceEvents?.length, 1);
+    assert.equal(next.voiceEvents?.[0]?.text, 'second');
+    assert.equal(next.latestUtterance?.text, 'second');
+    // Opt-out flags keep heavy collections out of per-round context entirely.
+    const lean = rt.observe({ includeOverlays: false, includeSpatialObjects: false });
+    assert.equal(lean.activeOverlays.length, 0);
+    assert.equal(lean.spatialObjects?.length, 0);
+    await rt.stop();
+  });
+
 
 describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
   it('enforces fail-closed confirm_writes, rolls back failed previews, and blocks password_field', async () => {
@@ -151,3 +199,47 @@ describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
     await rt.stop();
   });
 });
+
+it('regression saccades expose a one-second cognitive blockage state', async () => {
+  const runtime = new InframeRuntime();
+  await runtime.start();
+  try {
+    const now = Date.now();
+    const xs = [100, 180, 110, 175, 105, 170];
+    xs.forEach((x, index) => runtime.attention.ingest({
+      kind: 'gaze', x, y: 200, confidence: 0.9, sigmaPx: 20, dwellMs: 100, ts: now - 500 + index * 50,
+    }));
+    const observed = runtime.observe({}, now);
+    assert.equal(observed.cognitiveBlockage?.detected, true);
+    assert.equal((observed.cognitiveBlockage?.regressionSaccades ?? 0) >= 2, true);
+    assert.equal((observed.cognitiveBlockage?.expiresTs ?? 0) - now, 1000);
+  } finally {
+    await runtime.stop();
+  }
+});
+
+
+  it('pages recall entries deterministically with offset in memory and SQLite', async () => {
+    const memory = new InMemoryRecallLedger();
+    for (let i = 1; i <= 5; i += 1) {
+      memory.append({ ts: i * 100, kind: 'test', text: `entry-${i}` });
+    }
+    assert.deepEqual(memory.query({ limit: 2, offset: 1 }).map((entry) => entry.text), ['entry-4', 'entry-3']);
+    memory.close();
+
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { openSqliteRecallLedger } = await import('../src/ledger.js');
+    const dir = mkdtempSync(path.join(tmpdir(), 'inframe-recall-'));
+    try {
+      const sqlite = await openSqliteRecallLedger(path.join(dir, 'recall.sqlite'));
+      for (let i = 1; i <= 5; i += 1) {
+        sqlite.append({ ts: i * 100, kind: 'test', text: `entry-${i}` });
+      }
+      assert.deepEqual(sqlite.query({ limit: 2, offset: 1 }).map((entry) => entry.text), ['entry-4', 'entry-3']);
+      sqlite.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });

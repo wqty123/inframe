@@ -216,12 +216,17 @@ export class AttentionEngine {
   private readonly deicticRefs = new RingBuffer<DeicticRef>(32);
 
   private lastPointer: { x: number; y: number; ts: TimestampMs } | null = null;
+  private lastSelection: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastGaze: { x: number; y: number; confidence: number; sigmaPx: number; dwellMs: number; ts: TimestampMs } | null = null;
 
   constructor(options: AttentionEngineOptions = {}) {
     this.windowMs = options.windowMs ?? 30_000;
     this.eyeVoiceLeadMs = options.eyeVoiceLeadMs ?? 200;
-    this.minGazeConfidence = options.minGazeConfidence ?? 0.65;
+    // Unified confidence gating (issue #66 P0): the ExternalGazeStreamAdapter admits
+    // samples at >= 0.18 because real webcam gaze quality scores sit at 0.2-0.4 in
+    // ordinary lighting. The engine default must not contradict that upstream decision —
+    // silent downstream drops at 0.65 previously ate nearly every valid sample.
+    this.minGazeConfidence = options.minGazeConfidence ?? 0.15;
     this.signals = new RingBuffer<AttentionSignal>(options.maxBufferedSignals ?? 4096);
   }
 
@@ -229,6 +234,8 @@ export class AttentionEngine {
     const ts = signal.kind === 'utterance' ? signal.spokenTs : signal.ts;
     if (signal.kind === 'pointer') {
       this.lastPointer = { x: signal.x, y: signal.y, ts };
+    } else if (signal.kind === 'selection') {
+      this.lastSelection = { x: signal.x, y: signal.y, ts };
     } else if (signal.kind === 'gaze') {
       if (signal.confidence < this.minGazeConfidence) return;
       this.lastGaze = {
@@ -268,11 +275,13 @@ export class AttentionEngine {
 
     const point = bestFix
       ? { x: bestFix.cx, y: bestFix.cy }
-      : this.lastPointer
-        ? { x: this.lastPointer.x, y: this.lastPointer.y }
-        : this.lastGaze
-          ? { x: this.lastGaze.x, y: this.lastGaze.y }
-          : null;
+      : this.lastSelection
+        ? { x: this.lastSelection.x, y: this.lastSelection.y }
+        : this.lastPointer
+          ? { x: this.lastPointer.x, y: this.lastPointer.y }
+          : this.lastGaze
+            ? { x: this.lastGaze.x, y: this.lastGaze.y }
+            : null;
     if (!point) return null;
 
     const ref: DeicticRef = {
@@ -291,6 +300,7 @@ export class AttentionEngine {
 
     const activeGaze = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze : null;
     const activePointer = this.lastPointer && nowTs - this.lastPointer.ts <= 10_000 ? { x: this.lastPointer.x, y: this.lastPointer.y } : null;
+    const activeSelection = this.lastSelection && nowTs - this.lastSelection.ts <= 10_000 ? { x: this.lastSelection.x, y: this.lastSelection.y } : null;
 
     let bestCandidate: SceneCandidate | null = null;
     let bestScore = -Infinity;
@@ -308,13 +318,36 @@ export class AttentionEngine {
           activePointer.y >= cand.box.y &&
           activePointer.y <= cand.box.y + cand.box.height;
         const dist = Math.hypot(activePointer.x - cx, activePointer.y - cy);
-        score += inside ? 4.0 : -(dist * dist) / (2 * 60 * 60);
+        // Pointer evidence decays with stillness (issue #66 P0): a mouse parked inside a
+        // control must not permanently outrank an active, confident gaze elsewhere.
+        // Pointer signals only advance their timestamp on movement, so age measures
+        // stillness; after ~2-3s without moving, deliberate gaze wins.
+        const pointerAgeMs = this.lastPointer ? nowTs - this.lastPointer.ts : 10_000;
+        const stillnessDecay = Math.exp(-pointerAgeMs / 1_500);
+        // The ENTIRE pointer term decays with stillness (issue #78): decaying only the
+        // inside-bonus left the quadratic distance penalty at full strength, so a mouse
+        // parked 600px away for 8s still crushed active gaze by 30+ log-odds.
+        score += stillnessDecay * (inside ? 4.0 : -(dist * dist) / (2 * 60 * 60));
+      }
+      if (activeSelection) {
+        hasEvidence = true;
+        const inside =
+          activeSelection.x >= cand.box.x &&
+          activeSelection.x <= cand.box.x + cand.box.width &&
+          activeSelection.y >= cand.box.y &&
+          activeSelection.y <= cand.box.y + cand.box.height;
+        const dist = Math.hypot(activeSelection.x - cx, activeSelection.y - cy);
+        score += inside ? 5.0 : -(dist * dist) / (2 * 45 * 45);
       }
       if (activeGaze) {
         hasEvidence = true;
         const dist = Math.hypot(activeGaze.x - cx, activeGaze.y - cy);
         const sigma = Math.max(15, activeGaze.sigmaPx);
-        score += activeGaze.confidence * (-(dist * dist) / (2 * sigma * sigma));
+        // Gaze-first comparable scale (issue #66 P0): gaze evidence is POSITIVE near the
+        // fixation point, not capped at zero. A confident on-target gaze (~4.5 * conf)
+        // beats a stale pointer once the mouse has been still for a couple of seconds,
+        // while a noisy far-off gaze still goes negative.
+        score += activeGaze.confidence * (4.5 - (dist * dist) / (2 * sigma * sigma));
       }
       if (hasEvidence && score > bestScore) {
         bestScore = score;
@@ -325,6 +358,7 @@ export class AttentionEngine {
     return {
       ts: nowTs,
       pointer: activePointer,
+      selection: activeSelection,
       gaze: activeGaze
         ? {
             x: activeGaze.x,
@@ -339,6 +373,63 @@ export class AttentionEngine {
     };
   }
 
+  /** Recent filtered gaze positions in timestamp order, used for ROI warming and gaze pronouns. */
+  gazeTrail(windowMs: number, nowTs = Date.now()): ReadonlyArray<{ x: number; y: number; confidence: number; ts: TimestampMs }> {
+    return this.signals.toArray()
+      .filter((signal): signal is Extract<AttentionSignal, { kind: 'gaze' }> =>
+        signal.kind === 'gaze' && nowTs - signal.ts <= windowMs)
+      .map((signal) => ({ x: signal.x, y: signal.y, confidence: signal.confidence, ts: signal.ts }));
+  }
+
+  /**
+   * Deterministic local regression-saccade heuristic. It intentionally uses only the
+   * in-memory gaze trail: horizontal direction reversals in a short window indicate
+   * rereading/confusion, while long stable dwell is a weaker blockage signal.
+   */
+  detectCognitiveBlockage(nowTs = Date.now()): {
+    readonly detected: boolean;
+    readonly regressionSaccades: number;
+    readonly dwellMs: number;
+  } {
+    const trail = this.gazeTrail(2_000, nowTs);
+    let reversals = 0;
+    let previousDirection = 0;
+    let previousX: number | undefined;
+    let previousY: number | undefined;
+    let previousTs: TimestampMs | undefined;
+    for (const sample of trail) {
+      if (previousX !== undefined && previousY !== undefined && previousTs !== undefined) {
+        const dt = Math.max(1, sample.ts - previousTs);
+        const dx = sample.x - previousX;
+        const dy = sample.y - previousY;
+        // Ignore tremor/noise; require a meaningful horizontal saccade.
+        if (Math.abs(dx) / dt > 0.12 && Math.abs(dx) > 12) {
+          const direction = Math.sign(dx);
+          // Line-return exclusion (issue #78): normal reading sweeps right, then snaps
+          // back left AND DOWN to the next line. That is fluent reading, not cognitive
+          // blockage — only same-line re-reads (small backward jump, no downward move)
+          // count as regression saccades.
+          const isLineReturn = direction < 0 && (dx < -120 || dy > 10);
+          if (!isLineReturn && previousDirection !== 0 && direction !== previousDirection) reversals += 1;
+          previousDirection = direction;
+        }
+      }
+      previousX = sample.x;
+      previousY = sample.y;
+      previousTs = sample.ts;
+    }
+    const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze.dwellMs : 0;
+    return {
+      detected: reversals >= 3 || dwellMs >= 2_500,
+      regressionSaccades: reversals,
+      dwellMs,
+    };
+  }
+
+  latestDeicticRef(): DeicticRef | null {
+    return this.deicticRefs.toArray().at(-1) ?? null;
+  }
+
   get recentSignalsCount(): number {
     return this.signals.size;
   }
@@ -348,11 +439,18 @@ export class AttentionEngine {
     this.fixations.clear();
     this.deicticRefs.clear();
     this.lastPointer = null;
+    this.lastSelection = null;
     this.lastGaze = null;
   }
 }
 
 export interface ExternalGazeStreamAdapterOptions {
+  /**
+   * Set when the upstream source already performs temporal smoothing and fixation
+   * detection (EyeTrax Kalman + EyeTrackLib I-DT). Skips the local OneEuro filter and
+   * I-DT detector so the two pipelines never double-filter or double-count (issue #66).
+   */
+  readonly upstreamProcessed?: boolean;
   readonly engine: AttentionEngine;
   /** Mandatory pixel dimensions so normalized [0,1] samples never leak into pixel space. */
   readonly screen: ScreenSize;
@@ -372,6 +470,7 @@ export class ExternalGazeStreamAdapter {
   private readonly defaultSigmaPx: number;
   private readonly dwellRadiusPx: number;
 
+  private upstreamProcessed = false;
   private lastTs: TimestampMs | null = null;
   private dwellAnchor: Point | null = null;
   private dwellStartTs: TimestampMs | null = null;
@@ -380,9 +479,14 @@ export class ExternalGazeStreamAdapter {
     if (!(options.screen.width > 0) || !(options.screen.height > 0)) {
       throw new Error('ExternalGazeStreamAdapter requires positive screen dimensions in pixels');
     }
-    this.minConfidence = options.minConfidence ?? 0.65;
+    // OpenSeeFace pupil-heatmap peaks are quality scores, not calibrated correctness
+    // probabilities. Real webcam frames commonly track coherently around 0.2–0.4 in
+    // ordinary lighting; reject only near-loss/blink samples and let sigmaPx carry the
+    // remaining uncertainty into candidate scoring.
+    this.minConfidence = options.minConfidence ?? 0.18;
     this.defaultSigmaPx = options.defaultSigmaPx ?? 65;
     this.dwellRadiusPx = options.dwellRadiusPx ?? 45;
+    this.upstreamProcessed = options.upstreamProcessed ?? false;
   }
 
   pushSample(sample: ExternalGazeSample): boolean {
@@ -412,9 +516,14 @@ export class ExternalGazeStreamAdapter {
       return false;
     }
 
-    const pxX = sample.xNorm * this.options.screen.width;
-    const pxY = sample.yNorm * this.options.screen.height;
-    const filtered = this.filter.filter(pxX, pxY, sample.tsMs);
+    // Virtual-desktop origin offset (issue #78): monitors left/above the primary live at
+    // negative virtual coordinates, so normalized gaze must be translated by the origin
+    // or every sample on multi-monitor layouts lands displaced.
+    const pxX = (this.options.screen.originX ?? 0) + sample.xNorm * this.options.screen.width;
+    const pxY = (this.options.screen.originY ?? 0) + sample.yNorm * this.options.screen.height;
+    const filtered = this.upstreamProcessed
+      ? { x: pxX, y: pxY }
+      : this.filter.filter(pxX, pxY, sample.tsMs);
 
     if (
       this.dwellAnchor === null ||
@@ -426,9 +535,11 @@ export class ExternalGazeStreamAdapter {
     }
     const dwellMs = Math.max(0, sample.tsMs - this.dwellStartTs);
 
-    const fixation = this.detector.push(filtered.x, filtered.y, sample.confidence, sample.tsMs);
-    if (fixation) {
-      this.options.engine.recordFixation(fixation);
+    if (!this.upstreamProcessed) {
+      const fixation = this.detector.push(filtered.x, filtered.y, sample.confidence, sample.tsMs);
+      if (fixation) {
+        this.options.engine.recordFixation(fixation);
+      }
     }
 
     this.options.engine.ingest({

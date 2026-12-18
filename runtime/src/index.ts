@@ -4,3 +4,11 @@ export * from './overlay.js';
 export * from './executor.js';
 export * from './ledger.js';
 export * from './bridge.js';
+export * from './native-layer1.js';
+export * from './layer1-mcp.js';
+
+export * from './spatial.js';
+export * from './spatial-layerfs.js';
+export * from './shared-memory.js';
+
+export * from './trace.js';
