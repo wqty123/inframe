@@ -1672,6 +1672,27 @@ mod platform {
 
     /// present atomically. The compositor is pure software over the DIB memory, so
     /// per-pixel alpha is exact and black text/portal pixels render normally.
+    /// Hash of everything that affects a patch's pixels — position excluded so a
+    /// pure move becomes a compositor SetOffset instead of a redraw (issue #68
+    /// upgrade 1). Size stays in the key: a resize must redraw.
+    fn patch_content_key(patch: &OverlayPatch) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut norm = patch.clone();
+        norm.rect.x = 0;
+        norm.rect.y = 0;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(s) = serde_json::to_string(&norm) {
+            s.hash(&mut h);
+        }
+        // #[serde(skip)] fields that still affect what is drawn.
+        norm.quiz_selected.hash(&mut h);
+        norm.ephemeral.hash(&mut h);
+        if let Some(payload) = &patch.image_pixels {
+            payload.bgra.hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
         // Refresh interactive quiz hit regions before any render-path divergence —
         // the LL mouse hook hit-tests against this snapshot regardless of whether
@@ -1859,19 +1880,68 @@ mod platform {
                     }
                 }
                 let mut first_glint_skipped = false;
-                let presented = if pipeline.begin_frame() {
+                // Per-anchor visual tree (issue #68 upgrade 1): every patch owns a
+                // dedicated visual + small swapchain. Content-identical moves are
+                // SetOffset-only compositor slides; only changed content redraws.
+                let mut all_ok = true;
+                if !pipeline.main_surface_cleared() {
+                    // Blank the legacy full-surface ink frame exactly once — after
+                    // that it presents nothing and all ink lives on patch visuals.
+                    if pipeline.begin_frame() && pipeline.end_frame(&[]) {
+                        pipeline.set_main_surface_cleared();
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                let mut keep: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                if all_ok {
                     for patch in patches.iter() {
-                        if breathing_glint_routed && patch.kind == OverlayPatchKind::Glint && !first_glint_skipped {
+                        if l1_owns_patch(patch) {
+                            continue;
+                        }
+                        if breathing_glint_routed
+                            && patch.kind == OverlayPatchKind::Glint
+                            && !first_glint_skipped
+                        {
                             first_glint_skipped = true;
                             continue; // Lives in the breathing visual this frame.
                         }
-                        composite_patch_dcomp(pipeline, patch, origin_x, origin_y);
+                        let bounds = leader_aware_patch_bounds(patch);
+                        if bounds.width <= 0 || bounds.height <= 0 {
+                            continue;
+                        }
+                        let (sx, sy) = crate::overlay_dcomp::DcompPipeline::patch_surface_origin(
+                            bounds.x - origin_x,
+                            bounds.y - origin_y,
+                        );
+                        let sw = (bounds.width + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
+                        let sh = (bounds.height + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
+                        let key = patch_content_key(patch);
+                        keep.insert(patch.id.clone());
+                        if pipeline.patch_content_key(&patch.id) == Some(key) {
+                            if !pipeline.patch_set_offset(&patch.id, sx as f32, sy as f32) {
+                                all_ok = false;
+                                break;
+                            }
+                        } else {
+                            if !pipeline.begin_patch_frame(&patch.id, sx, sy, sw, sh) {
+                                all_ok = false;
+                                break;
+                            }
+                            composite_patch_dcomp(pipeline, patch, origin_x, origin_y);
+                            if !pipeline.end_patch_frame(&patch.id, sx, sy, key) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
                     }
-                    pipeline.end_frame(&dirty)
-                } else {
-                    false
-                };
+                    if all_ok {
+                        pipeline.prune_patch_visuals(&keep);
+                    }
+                }
                 pipeline.glint_frame_end();
+                let presented = all_ok;
                 if presented {
                     strip_layered_style(hwnd);
                     true

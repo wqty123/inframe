@@ -43,6 +43,17 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
+/// One mounted spatial entity: its own small flip-model swapchain composited by a
+/// dedicated child visual (issue #68 upgrade 1). Moves are SetOffset-only; redraw
+/// happens only when content_key changes.
+struct PatchVisual {
+    visual: IDCompositionVisual,
+    swapchain: IDXGISwapChain1,
+    surf_w: u32,
+    surf_h: u32,
+    content_key: u64,
+}
+
 pub struct DcompPipeline {
     device: IDCompositionDevice,
     #[allow(dead_code)]
@@ -73,6 +84,14 @@ pub struct DcompPipeline {
     glint_visual: Option<IDCompositionVisual>,
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
+    /// Per-anchor visual tree (issue #68 upgrade 1): each spatial entity gets its
+    /// own visual + small swapchain so scroll-following becomes a compositor
+    /// SetOffset — zero redraw, zero tearing.
+    patch_visuals: std::collections::HashMap<String, PatchVisual>,
+    patch_frame_bitmap: Option<ID2D1Bitmap1>,
+    /// One-shot: the legacy full-surface ink swapchain is cleared once after the
+    /// per-anchor tree takes over — after that it presents nothing (issue #68).
+    main_surface_cleared: bool,
     glint_surface_key: Option<(u32, u32, [u8; 3], u8, u16, u8)>,
     glint_frame_key: Option<(i32, i32, u32, u32, [u8; 3], u8, u16, u8)>,
     glint_seen_this_frame: bool,
@@ -317,6 +336,9 @@ impl DcompPipeline {
             glint_visual,
             glint_animation,
             glint_swapchain: None,
+            patch_visuals: std::collections::HashMap::new(),
+            patch_frame_bitmap: None,
+            main_surface_cleared: false,
             glint_surface_key: None,
             glint_frame_key: None,
             glint_seen_this_frame: false,
@@ -525,6 +547,260 @@ impl DcompPipeline {
         }
         self.glint_frame_key = None;
     }
+    // ---------- Per-anchor visual tree (issue #68 upgrade 1) ----------
+
+    /// Surface margin: glint bloom and soft edges spill past the patch frame —
+    /// the per-patch surface must cover the full optical footprint or the spill
+    /// scissor-clips into a hard edge (same +45 the window region uses).
+    pub const PATCH_SURFACE_PAD: i32 = 45;
+
+    /// Surface-space x/y of a patch's visual given its overlay-space frame rect.
+    pub fn patch_surface_origin(x: i32, y: i32) -> (i32, i32) {
+        (x - Self::PATCH_SURFACE_PAD, y - Self::PATCH_SURFACE_PAD)
+    }
+
+    /// Current mounted content key, or None if the patch has no visual yet.
+    pub fn patch_content_key(&self, id: &str) -> Option<u64> {
+        self.patch_visuals.get(id).map(|v| v.content_key)
+    }
+
+    /// Pure compositor-side move: SetOffset only — zero redraw, the DWM slides
+    /// the surface at display refresh (issue #68 upgrade 1 core promise).
+    /// Coordinates are overlay surface space (physical px minus virtual origin).
+    pub fn patch_set_offset(&mut self, id: &str, surf_x: f32, surf_y: f32) -> bool {
+        let Some(pv) = self.patch_visuals.get(id) else { return false };
+        unsafe {
+            if pv.visual.SetOffsetX2(surf_x).is_err()
+                || pv.visual.SetOffsetY2(surf_y).is_err()
+                || self.device.Commit().is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Bind the patch's own backbuffer and open a draw batch. The caller then
+    /// draws in normal overlay-space coordinates — a translate transform routes
+    /// them into this patch-local surface. Returns false on device loss.
+    pub fn begin_patch_frame(
+        &mut self,
+        id: &str,
+        surf_x: i32,
+        surf_y: i32,
+        surf_w: u32,
+        surf_h: u32,
+    ) -> bool {
+        if surf_w == 0 || surf_h == 0 {
+            return false;
+        }
+        // Ensure the visual node exists (insert above the L0 ink holder so patch
+        // surfaces composite in the ink layer of the three-layer tree).
+        if !self.patch_visuals.contains_key(id) {
+            let visual = match unsafe { self.device.CreateVisual() } {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let reference: Option<&IDCompositionVisual> = self.l0_ink_visual.as_ref();
+            let inserted = unsafe {
+                match reference {
+                    Some(ink) => self.visual.AddVisual(&visual, true, ink),
+                    None => self.visual.AddVisual(&visual, false, None),
+                }
+            };
+            if inserted.is_err() {
+                return false;
+            }
+            // Placeholder swapchain — replaced below at the correct size.
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: surf_w,
+                Height: surf_h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swapchain = match unsafe {
+                self.dxgi_factory
+                    .CreateSwapChainForComposition(&self.d3d_unknown, &desc, None)
+            } {
+                Ok(sc) => sc,
+                Err(_) => return false,
+            };
+            self.patch_visuals.insert(
+                id.to_string(),
+                PatchVisual {
+                    visual,
+                    swapchain,
+                    surf_w,
+                    surf_h,
+                    content_key: 0,
+                },
+            );
+        }
+        let Some(pv) = self.patch_visuals.get_mut(id) else {
+            return false;
+        };
+        // Resize: recreate the small swapchain when the surface dimensions changed.
+        if pv.surf_w != surf_w || pv.surf_h != surf_h {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: surf_w,
+                Height: surf_h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            match unsafe {
+                self.dxgi_factory
+                    .CreateSwapChainForComposition(&self.d3d_unknown, &desc, None)
+            } {
+                Ok(sc) => {
+                    pv.swapchain = sc;
+                    pv.surf_w = surf_w;
+                    pv.surf_h = surf_h;
+                }
+                Err(_) => return false,
+            }
+        }
+        unsafe {
+            let Ok(backbuffer) = pv.swapchain.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            let Ok(surface) = backbuffer.cast::<IDXGISurface>() else {
+                return false;
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
+                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bitmap) = self
+                .context
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            else {
+                return false;
+            };
+            self.context.SetTarget(&bitmap);
+            self.patch_frame_bitmap = Some(bitmap);
+            // Route overlay-space drawing into this patch-local surface.
+            let t = windows_numerics::Matrix3x2::translation(-(surf_x as f32), -(surf_y as f32));
+            self.context.SetTransform(&t);
+            self.context.BeginDraw();
+            self.context.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        true
+    }
+
+    /// Close the patch draw batch, present the small surface, and position the
+    /// visual. `content_key` records what was drawn for move-vs-redraw decisions.
+    pub fn end_patch_frame(
+        &mut self,
+        id: &str,
+        surf_x: i32,
+        surf_y: i32,
+        content_key: u64,
+    ) -> bool {
+        unsafe {
+            if self.context.EndDraw(None, None).is_err() {
+                self.context.SetTarget(None);
+                self.patch_frame_bitmap = None;
+                return false;
+            }
+            self.context.SetTarget(None);
+            self.patch_frame_bitmap = None;
+            let identity = windows_numerics::Matrix3x2::identity();
+            self.context.SetTransform(&identity);
+            let Some(pv) = self.patch_visuals.get_mut(id) else {
+                return false;
+            };
+            if pv.swapchain.Present(0, DXGI_PRESENT::default()).is_err() {
+                return false;
+            }
+            let content: Option<windows::core::IUnknown> = pv.swapchain.cast().ok();
+            if let Some(content) = content {
+                if pv.visual.SetContent(&content).is_err() {
+                    return false;
+                }
+            }
+            if pv.visual.SetOffsetX2(surf_x as f32).is_err()
+                || pv.visual.SetOffsetY2(surf_y as f32).is_err()
+            {
+                return false;
+            }
+            pv.content_key = content_key;
+            let _ = self.device.Commit();
+        }
+        true
+    }
+
+    /// Drop visuals whose ids are absent this frame (patch expired/removed).
+    pub fn prune_patch_visuals(&mut self, keep: &std::collections::HashSet<String>) {
+        let stale: Vec<String> = self
+            .patch_visuals
+            .keys()
+            .filter(|id| !keep.contains(*id))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        unsafe {
+            for id in &stale {
+                if let Some(pv) = self.patch_visuals.remove(id) {
+                    let _ = self.visual.RemoveVisual(&pv.visual);
+                }
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
+    /// Hide a patch without dropping its surface (scroll-out / occluded): the
+    /// visual stays mounted so re-show is a SetContent-only compositor op.
+    pub fn main_surface_cleared(&self) -> bool {
+        self.main_surface_cleared
+    }
+
+    pub fn set_main_surface_cleared(&mut self) {
+        self.main_surface_cleared = true;
+    }
+
+    pub fn patch_set_visible(&mut self, id: &str, visible: bool) {
+        let Some(pv) = self.patch_visuals.get(id) else { return };
+        unsafe {
+            if visible {
+                let content: Option<windows::core::IUnknown> = pv.swapchain.cast().ok();
+                if let Some(content) = content {
+                    let _ = pv.visual.SetContent(&content);
+                }
+            } else {
+                let _ = pv.visual.SetContent(None::<&windows::core::IUnknown>);
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -704,6 +980,8 @@ impl DcompPipeline {
                 self.glint_swapchain = None;
                 self.glint_surface_key = None;
                 self.glint_frame_key = None;
+                self.patch_visuals.clear();
+                self.patch_frame_bitmap = None;
                 return false;
             }
             let _ = self.device.Commit();

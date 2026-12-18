@@ -529,13 +529,16 @@ mod platform {
                     request
                         .visual_samples
                         .iter()
-                        .filter_map(|sample| virtual_to_frame(&self.shared, *sample))
                         .filter_map(|sample| {
+                            let frame_rect = virtual_to_frame(&self.shared, sample.rect)?;
                             sample_visual_region_bgra(
                                 frame.width,
                                 frame.height,
                                 frame.bgra.as_slice(),
-                                sample,
+                                crate::protocol::VisualSampleRequest {
+                                    rect: frame_rect,
+                                    margin_px: sample.margin_px,
+                                },
                             )
                         })
                         .collect::<Vec<_>>()
@@ -794,7 +797,7 @@ mod platform {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::ReportOnly,
             ColorFormat::Bgra8,
-            shared,
+            shared.clone(),
         );
         if let Ok(mut slot) = shared.monitor_rect.lock() {
             *slot = monitor_virtual_rect(&monitor);
