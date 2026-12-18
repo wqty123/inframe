@@ -136,19 +136,28 @@ mod platform {
     }
 
     unsafe impl Send for OwnedSharedMemory {}
+
+    // Read-only after publication: payload+header are written once before the entry is
+    // ever shared, so concurrent reads through Arc are data-race free.
+    unsafe impl Sync for OwnedSharedMemory {}
 }
 
 #[cfg(windows)]
 use platform::OwnedSharedMemory;
 
+/// Total byte budget replaces frame-count capping (issue #77): 64 frames of 4K BGRA
+/// pinned up to 2.1GB of page file. A 96MB aggregate budget bounds memory regardless of
+/// frame size mix while comfortably holding several full-screen captures.
 #[cfg(windows)]
-const MAX_LIVE_SHARED_MEMORY_FRAMES: usize = 64;
+const SHARED_MEMORY_BYTE_BUDGET: usize = 96 * 1024 * 1024;
 
 struct BrokerEntry {
     #[cfg(windows)]
     created: Instant,
     #[cfg(windows)]
-    _memory: OwnedSharedMemory,
+    size_bytes: usize,
+    #[cfg(windows)]
+    memory: std::sync::Arc<OwnedSharedMemory>,
 }
 
 pub struct SharedMemoryBroker {
@@ -227,10 +236,11 @@ impl SharedMemoryBroker {
                 .lock()
                 .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
             entries.retain(|_, entry| entry.created.elapsed() < self.ttl);
-            // TTL alone does not bound a burst of portal/capture frames: dozens of
-            // multi-megabyte mappings can be published inside one 30s window. Evict the
-            // oldest live entries so page-file and handle usage remain capped (PR #64).
-            while entries.len() >= MAX_LIVE_SHARED_MEMORY_FRAMES {
+            // Byte-budget eviction (issue #77): evict oldest-first until the incoming
+            // frame fits the aggregate budget, so page-file usage stays bounded no
+            // matter how large individual captures get.
+            let mut live_bytes: usize = entries.values().map(|entry| entry.size_bytes).sum();
+            while live_bytes + size > SHARED_MEMORY_BYTE_BUDGET && !entries.is_empty() {
                 let Some(oldest) = entries
                     .iter()
                     .min_by_key(|(_, entry)| entry.created)
@@ -238,13 +248,16 @@ impl SharedMemoryBroker {
                 else {
                     break;
                 };
-                entries.remove(&oldest);
+                if let Some(evicted) = entries.remove(&oldest) {
+                    live_bytes = live_bytes.saturating_sub(evicted.size_bytes);
+                }
             }
             entries.insert(
                 name,
                 BrokerEntry {
                     created: Instant::now(),
-                    _memory: memory,
+                    size_bytes: size,
+                    memory: std::sync::Arc::new(memory),
                 },
             );
             Ok(descriptor)
@@ -262,11 +275,16 @@ impl SharedMemoryBroker {
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
-            let entries = self
-                .entries
-                .lock()
-                .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
-            Ok(entries.get(name).map(|entry| entry._memory.read()))
+            // Clone the Arc under the lock, copy outside it (issue #77): multi-megabyte
+            // memcpy inside the mutex blocked every concurrent frame publication.
+            let memory = {
+                let entries = self
+                    .entries
+                    .lock()
+                    .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
+                entries.get(name).map(|entry| std::sync::Arc::clone(&entry.memory))
+            };
+            Ok(memory.map(|memory| memory.read()))
         }
         #[cfg(not(windows))]
         {

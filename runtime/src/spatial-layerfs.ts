@@ -274,7 +274,13 @@ export class InMemorySpatialLayerFS {
     if (!fromBranch || !toBranch || fromBranch === toBranch) return false;
     const fromKey = workspaceKey(hostKey, fromBranch);
     const head = this.heads.get(fromKey);
-    if (head) this.heads.set(workspaceKey(hostKey, toBranch), head);
+    if (head) {
+      this.heads.set(workspaceKey(hostKey, toBranch), head);
+      // Branch heads must survive restarts even before the branch's first commit
+      // (issue #76): without this a branch created and never committed vanishes on
+      // process restart.
+      this.persistBranchHead(hostKey, toBranch, head);
+    }
     const source = this.workspaces.get(fromKey);
     if (!head && !source) return false;
     if (source) {
@@ -388,6 +394,7 @@ export class InMemorySpatialLayerFS {
   }
 
   /** Hooks overridden by durable implementations. */
+  protected persistBranchHead(_hostKey: string, _branch: string, _commitId: string): void {}
   protected persistCommit(_commit: SpatialCommit): void {}
   protected persistState(_state: VersionedSpatialState): void {}
   protected persistHistoryBlob(_ref: HistoryBlobRef, _payload: unknown): void {}
@@ -473,6 +480,12 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
         db.exec('ROLLBACK');
         throw err;
       }
+    }
+
+    protected override persistBranchHead(hostKey: string, branch: string, commitId: string): void {
+      db.prepare(`INSERT INTO spatial_heads (host_key, branch, commit_id) VALUES (?, ?, ?)
+        ON CONFLICT(host_key, branch) DO UPDATE SET commit_id = excluded.commit_id`)
+        .run(hostKey, branch, commitId);
     }
 
     protected override persistState(state: VersionedSpatialState): void {

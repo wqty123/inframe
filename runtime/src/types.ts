@@ -95,6 +95,8 @@ export interface ObserveRequest {
   readonly includeOverlays?: boolean;
   /** Set false to omit the spatial object graph (use ROI/speculative context instead). */
   readonly includeSpatialObjects?: boolean;
+  /** Opt-in full workspace entries; default returns lightweight per-workspace summaries only. */
+  readonly includeWorkspaces?: boolean;
 }
 
 export interface VisualSample {

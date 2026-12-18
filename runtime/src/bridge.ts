@@ -511,7 +511,18 @@ export class InframeRuntime {
         ? []
         : since(this.spatialObjects.listActive(nowTs), (object) => object.firstSeenTs),
       visualSamples: this.visualSamples,
-      spatialWorkspaces: this.spatialLayerFS.listStatuses(),
+      // Token-lean default (issue #77): dumping every workspace's full entry list into
+      // each observe call scales linearly with usage and explodes agent context cost.
+      // Summaries carry the state needed for most decisions; full entries are opt-in.
+      spatialWorkspaces: req.includeWorkspaces === true
+        ? this.spatialLayerFS.listStatuses()
+        : this.spatialLayerFS.listStatuses().map((status) => ({
+            hostKey: status.hostKey,
+            branch: status.branch,
+            entryCount: status.entries.length,
+            ...(status.baseCommitId !== undefined ? { baseCommitId: status.baseCommitId } : {}),
+            entries: [],
+          })),
       gazePronouns: this.resolveGazePronouns(nowTs, candidates),
       cognitiveBlockage: {
         detected: blockage.detected,

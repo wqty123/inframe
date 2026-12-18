@@ -137,6 +137,7 @@ const observeInputSchema = z.object({
   waitForUiEventMs: z.number().positive().max(30_000).optional(),
   sinceTs: z.number().nonnegative().optional(),
   includeOverlays: z.boolean().optional(),
+  includeWorkspaces: z.boolean().optional(),
   includeSpatialObjects: z.boolean().optional(),
 }).strict();
 
