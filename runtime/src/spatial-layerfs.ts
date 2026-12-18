@@ -123,7 +123,6 @@ export class InMemorySpatialLayerFS {
   apply(host: SpatialHostRef, op: PaintOp, branch = 'main', nowTs = Date.now()): SpatialWorkspaceStatus {
     this.mount(host, branch, nowTs);
     const workspace = this.workspaces.get(workspaceKey(host.hostKey, branch))!;
-    const before = new Map(workspace.entries);
     if (op.op === 'upsert') {
       const existing = workspace.entries.get(op.id);
       workspace.entries.set(op.id, {
@@ -143,7 +142,54 @@ export class InMemorySpatialLayerFS {
       workspace.undoStack.push(() => {
         if (existing) workspace.entries.set(op.id, existing);
       });
-    } else {
+    } else if (op.op === 'begin') {
+      // Streaming ops must NEVER clear the workspace (issue #76 — data-loss regression):
+      // begin upserts the stream entry under its streamId so spatial commits capture it.
+      const { streamId } = op;
+      const existing = workspace.entries.get(streamId);
+      workspace.entries.set(streamId, {
+        entryId: streamId,
+        op: { op: 'upsert', id: streamId, rect: op.rect, kind: op.kind, content: op.content, ...(op.quiz ? { quiz: op.quiz } : {}), ...(op.diagram ? { diagram: op.diagram } : {}) },
+        createdTs: existing?.createdTs ?? nowTs,
+        updatedTs: nowTs,
+        ...(op.anchor ? { semanticAnchor: `hwnd:${op.anchor.hwnd}` } : {}),
+      });
+    } else if (op.op === 'delta' || op.op === 'ready') {
+      // Merge streaming mutations into the existing entry exactly like the compositor.
+      const { streamId } = op;
+      const existing = workspace.entries.get(streamId);
+      if (existing && existing.op.op === 'upsert') {
+        const prev = existing.op;
+        let content = prev.content;
+        if (op.content !== undefined) content = op.content;
+        if (op.contentDelta !== undefined) content = `${content}${op.contentDelta}`;
+        let diagram = prev.diagram;
+        if (op.diagram !== undefined) {
+          let dContent = diagram?.content;
+          if (op.diagram.content !== undefined) dContent = op.diagram.content;
+          if (op.diagram.contentDelta !== undefined) dContent = `${dContent ?? ''}${op.diagram.contentDelta}`;
+          diagram = {
+            format: op.diagram.format ?? diagram?.format ?? 'svg',
+            ...(dContent !== undefined ? { content: dContent } : {}),
+          };
+        }
+        workspace.entries.set(streamId, {
+          ...existing,
+          op: {
+            ...prev,
+            content,
+            ...(op.rect !== undefined ? { rect: op.rect } : {}),
+            ...(op.kind !== undefined ? { kind: op.kind } : {}),
+            ...(op.quiz !== undefined ? { quiz: op.quiz } : {}),
+            ...(diagram !== undefined ? { diagram } : {}),
+          },
+          updatedTs: nowTs,
+        });
+      }
+    } else if (op.op === 'cancelled') {
+      workspace.entries.delete(op.streamId);
+    } else if (op.op === 'clear_all') {
+      const before = new Map(workspace.entries);
       workspace.entries.clear();
       workspace.undoStack.push(() => {
         workspace.entries = new Map(before);

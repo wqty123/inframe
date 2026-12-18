@@ -50,8 +50,18 @@ fn sha256_file_fingerprint(path: &str) -> Option<String> {
     use std::io::Read;
 
     // UIA sometimes presents a file:// URL rather than a native drive path.
-    let local = if path.to_ascii_lowercase().starts_with("file:///") {
-        let encoded = path.get(8..)?;
+    // Fragments and queries are page-level coordinates, not document identity
+    // (issue #76): `file:///C:/paper.pdf#page=3` is the same document as `#page=5`,
+    // and feeding the fragment into File::open fails outright anyway.
+    let stripped = path
+        .split('#')
+        .next()
+        .unwrap_or(path)
+        .split('?')
+        .next()
+        .unwrap_or(path);
+    let local = if stripped.to_ascii_lowercase().starts_with("file:///") {
+        let encoded = stripped.get(8..)?;
         let bytes = encoded.as_bytes().to_vec();
         let mut decoded = Vec::with_capacity(bytes.len());
         let mut index = 0;
@@ -69,26 +79,60 @@ fn sha256_file_fingerprint(path: &str) -> Option<String> {
         }
         String::from_utf8(decoded).ok()?.replace('/', "\\")
     } else {
-        path.to_string()
+        stripped.to_string()
     };
+    // Fast composite fingerprint (issue #76): hashing the whole file re-read hundreds of
+    // megabytes from disk every 5 seconds on large PDFs. Head+tail+size+mtime is
+    // collision-resistant enough for identity pinning and costs ~zero I/O — and the
+    // result is cached per (path,size,mtime) so unchanged files never even re-read the
+    // head/tail blocks.
+    use std::sync::{Mutex, OnceLock};
+    static PRINT_CACHE: OnceLock<Mutex<std::collections::HashMap<(String, u64, i64), String>>> = OnceLock::new();
+    let meta = std::fs::metadata(&local).ok()?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let cache_key = (local.clone(), size, mtime_ns);
+    let cache = PRINT_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Some(hit.clone());
+        }
+    }
+    use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(&local).ok()?;
     let mut hasher = sha2::Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
+    let mut head = vec![0_u8; 64 * 1024];
+    let head_len = file.read(&mut head).unwrap_or(0);
+    hasher.update(&head[..head_len]);
+    if size > 64 * 1024 {
+        let _ = file.seek(SeekFrom::End(-(64 * 1024)));
+        let mut tail = vec![0_u8; 64 * 1024];
+        let tail_len = file.read(&mut tail).unwrap_or(0);
+        hasher.update(&tail[..tail_len]);
     }
-    Some(format!("sha256:{:x}", hasher.finalize()))
+    hasher.update(size.to_le_bytes());
+    let fingerprint = format!("fp:{:x}", hasher.finalize());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, fingerprint.clone());
+    }
+    Some(fingerprint)
 }
 
 #[cfg(windows)]
 fn stable_url_identity(url: &str) -> String {
-    // URLs are already immutable document coordinates. Keep the identity explicit rather
-    // than pretending a hash of the locator is a content hash.
-    format!("url:{}", url)
+    // Fragments/queries are page-level coordinates, not identity (issue #76): flipping
+    // from #page=1 to #page=5 must not orphan the spatial memory of the same paper.
+    let canonical = url.split('#').next().unwrap_or(url);
+    let canonical = canonical.split('?').next().unwrap_or(canonical);
+    format!("url:{}", canonical)
 }
 
 #[cfg(windows)]
