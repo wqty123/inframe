@@ -154,7 +154,12 @@
   // browser's rendering density only — using it for layout double-shrinks
   // geometry by exactly the display scale factor.
   function layoutScale() {
-    return 1;
+    // Measured ground truth (verification battery, capture-aperture build): a card at
+    // css (300,600) composited at physical (375,750) — exactly devicePixelRatio x — so
+    // WebView2 composition output IS dpi-scaled and layout must divide by dpr. An
+    // earlier "identity mapping" experiment misread a loose visual description as a
+    // position bug; the divide-by-dpr behavior was correct all along.
+    return window.devicePixelRatio || 1;
   }
 
   function cssRect(rect, coordinateSpace) {
@@ -1239,7 +1244,12 @@
         return node;
       }
       case 'live_surface':
-        return renderLiveSurface(component);
+        try {
+          return renderLiveSurface(component);
+        } catch (err) {
+          post({ kind: 'render_error', id: String(component.id ?? ''), error: String(err && err.message ? err.message : err), stack: String(err && err.stack ? err.stack : '').slice(0, 400) });
+          throw err;
+        }
       case 'diagram':
         if (component.diagram?.format === 'mermaid') return renderMermaid(component);
         if (component.diagram?.format === 'katex') return renderMath(component);
