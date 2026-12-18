@@ -430,6 +430,20 @@ export class InframeRuntime {
   ingestUiEvents(events: readonly UiEvent[]): void {
     this.uiEvents.push(...events);
     if (this.uiEvents.length > 128) this.uiEvents.splice(0, this.uiEvents.length - 128);
+    // Live Surface persistence (issue #91 gap 4): final interaction state rides the
+    // debounced release event — it must survive the 30s in-memory ring so a later
+    // recall can rehydrate the exact parametric state the user left behind.
+    for (const event of events) {
+      const name = (event as { event?: string }).event ?? '';
+      if (name === 'liveSurface.state' || name === 'liveSurface.dissolved') {
+        const id = (event as { id?: string }).id ?? 'unknown';
+        this.ledger.append({
+          ts: event.tsMs || Date.now(),
+          kind: 'observe',
+          text: `liveSurface:${id} ${name} ${JSON.stringify(event).slice(0, 2000)}`,
+        });
+      }
+    }
     if (events.length > 0) {
       // Monotonic ingestion sequence (issue #77): wall-clock tsMs can repeat within the
       // same millisecond or jump backwards on clock adjustments, silently losing events
