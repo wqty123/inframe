@@ -1103,6 +1103,40 @@
         component.y = y;
       }
       node.classList.remove('is-layout-hidden');
+      // Arbitrary occlusion mask (issue #89 P2): visibleRects are page-space
+      // physical-pixel fragments of the component not covered by other windows.
+      // Clip to the largest fragment in component-local CSS space — the common
+      // partial-occlusion case is a single rect and becomes pixel-exact.
+      if (Array.isArray(patch.visibleRects)) {
+        if (patch.visibleRects.length === 0) {
+          node.classList.add('is-layout-hidden');
+        } else {
+          let best = null;
+          let bestArea = -1;
+          for (const frag of patch.visibleRects) {
+            const fw = finiteNumber(frag?.width);
+            const fh = finiteNumber(frag?.height);
+            const fx = finiteNumber(frag?.x);
+            const fy = finiteNumber(frag?.y);
+            if (fw === null || fh === null || fx === null || fy === null) continue;
+            const area = fw * fh;
+            if (area > bestArea) { bestArea = area; best = { x: fx, y: fy, width: fw, height: fh }; }
+          }
+          if (best && bestArea > 0) {
+            const left = Math.max(0, (best.x - x) / dpr);
+            const top = Math.max(0, (best.y - y) / dpr);
+            const right = Math.max(0, (best.x + best.width - x) / dpr);
+            const bottom = Math.max(0, (best.y + best.height - y) / dpr);
+            const cw2 = node.offsetWidth || 1;
+            const ch2 = node.offsetHeight || 1;
+            node.style.clipPath = `inset(${top}px ${Math.max(0, cw2 - right)}px ${Math.max(0, ch2 - bottom)}px ${left}px)`;
+          } else {
+            node.style.clipPath = '';
+          }
+        }
+      } else if (node.style.clipPath) {
+        node.style.clipPath = '';
+      }
       // hostBgRgb/hostPolarity are optional per-patch fields (upgrade B); the page
       // keeps working without them — stored for the theme adapter to consume.
       if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined) {
