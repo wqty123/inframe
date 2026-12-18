@@ -501,8 +501,8 @@ mod platform {
                 };
             }
             if !request.visual_samples.is_empty() {
-                if let Some(frame) = self.latest_frame()? {
-                    result.visual_samples = request
+                if let Some(samples) = self.with_latest_frame(|frame| {
+                    request
                         .visual_samples
                         .iter()
                         .filter_map(|sample| {
@@ -513,7 +513,9 @@ mod platform {
                                 *sample,
                             )
                         })
-                        .collect();
+                        .collect::<Vec<_>>()
+                })? {
+                    result.visual_samples = samples;
                 }
             }
             result.hotkey_events = self
@@ -531,6 +533,22 @@ mod platform {
                 .lock()
                 .map_err(|_| "capture pixel mutex poisoned".to_string())
                 .map(|pixels| pixels.clone())
+        }
+
+        /// Locked read access to the latest frame WITHOUT cloning its backing Arc (issue
+        /// #75). Every consumer that clones the Arc out raises the refcount, and the next
+        /// capture-frame `Arc::make_mut` then deep-copies the entire 16MB backing store —
+        /// per frame, forever. Keeping reads inside the lock preserves zero-copy dirty-row
+        /// patching; readers copy out only the pixels they actually need.
+        pub fn with_latest_frame<R>(
+            &self,
+            f: impl FnOnce(&FramePixels) -> R,
+        ) -> Result<Option<R>, String> {
+            self.shared
+                .pixels
+                .lock()
+                .map_err(|_| "capture pixel mutex poisoned".to_string())
+                .map(|pixels| pixels.as_ref().map(f))
         }
 
         pub fn latest_capture_meta(&self) -> Result<Option<CaptureFrameMeta>, String> {
@@ -552,24 +570,22 @@ mod platform {
             &self,
             roi: crate::protocol::Rect,
         ) -> Result<Option<(FramePixels, i32, i32)>, String> {
-            let Some(frame) = self.latest_frame()? else {
+            let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, roi))? else {
                 return Ok(None);
             };
-            Ok(crop_frame_pixels(&frame, roi).map(|cropped| (cropped, roi.x, roi.y)))
+            Ok(cropped.map(|cropped| (cropped, roi.x, roi.y)))
         }
 
         fn ocr_latest(&self, roi: Option<crate::protocol::Rect>) -> Result<Vec<OcrWord>, String> {
-            let pixels = self
-                .shared
-                .pixels
-                .lock()
-                .map_err(|_| "capture pixel mutex poisoned".to_string())?
-                .clone();
-            let Some(pixels) = pixels else {
-                return Ok(Vec::new());
-            };
+            // Copy only what OCR needs while still inside the lock (issue #75): cloning
+            // the backing Arc out of the lock would keep the refcount elevated for the
+            // whole inference, forcing the capture callback's Arc::make_mut into a 16MB
+            // deep copy on every frame. ROI OCR — the hot path — copies just the crop.
             if let Some(roi) = roi {
-                let Some(cropped) = crop_frame_pixels(&pixels, roi) else {
+                let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, roi))? else {
+                    return Ok(Vec::new());
+                };
+                let Some(cropped) = cropped else {
                     return Ok(Vec::new());
                 };
                 let mut words = recognize_ocr(&cropped)?;
@@ -579,6 +595,13 @@ mod platform {
                 }
                 Ok(words)
             } else {
+                let Some(pixels) = self.with_latest_frame(|frame| FramePixels {
+                    width: frame.width,
+                    height: frame.height,
+                    bgra: frame.bgra.clone(),
+                })? else {
+                    return Ok(Vec::new());
+                };
                 recognize_ocr(&pixels)
             }
         }
