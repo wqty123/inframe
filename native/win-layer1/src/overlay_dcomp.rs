@@ -401,7 +401,12 @@ impl DcompPipeline {
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
-                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                // Mirrors the main frame's surface binding exactly (issue #79): flip-model
+                // swapchain backbuffers reject bitmap creation without CANNOT_DRAW — the
+                // flag only forbids using the bitmap as a DrawImage source, which the glint
+                // surface never needs.
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
+                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: core::mem::ManuallyDrop::new(None),
             };
             let surface_bitmap: ID2D1Bitmap1 = match self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
