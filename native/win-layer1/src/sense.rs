@@ -730,15 +730,23 @@ mod platform {
                 Ordering::SeqCst,
             );
             let _ = ready_tx.send(Ok(()));
+            // Blocking message wait (issue #75): PeekMessage+sleep(4ms) burned 250 CPU
+            // wakeups per second forever even with zero hotkeys registered. GetMessageW
+            // sleeps the thread until a real hotkey message — or shutdown's WM_QUIT —
+            // arrives, so idle power cost is exactly zero.
             let mut message = MSG::default();
-            while !stop.load(Ordering::SeqCst) {
-                unsafe {
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
+            loop {
+                let ret = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut message, None, 0, 0) };
+                if ret.0 <= 0 {
+                    break;
                 }
-                thread::sleep(Duration::from_millis(4));
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
             }
             thread_id_out.store(0, Ordering::SeqCst);
         });

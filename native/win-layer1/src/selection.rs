@@ -44,6 +44,12 @@ pub fn text_selection_async() -> TextSelectionState {
     struct SelectionCache {
         state: Option<(Instant, TextSelectionState)>,
         pending: bool,
+        /// Watchdog for hung cross-process UIA calls (issue #75): a wedged PDF reader or
+        /// busy Electron main thread can suspend `get_selection()` indefinitely, and
+        /// without a timeout `pending` would stay true for the daemon's whole lifetime,
+        /// permanently killing selection sensing. After 3s the query is declared lost —
+        /// the leaked thread finishes whenever the far end responds, harmlessly.
+        pending_since: Option<Instant>,
     }
 
     static CACHE: OnceLock<Mutex<SelectionCache>> = OnceLock::new();
@@ -55,8 +61,20 @@ pub fn text_selection_async() -> TextSelectionState {
             .as_ref()
             .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(300))
             .unwrap_or(true);
+        // Self-healing watchdog: a pending query older than 3s is presumed wedged in the
+        // remote process; clear the flag so fresh queries can spawn instead of starving
+        // selection sensing forever.
+        if cache.pending
+            && cache
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= Duration::from_millis(3_000))
+        {
+            cache.pending = false;
+            cache.pending_since = None;
+        }
         if stale && !cache.pending {
             cache.pending = true;
+            cache.pending_since = Some(Instant::now());
             should_refresh = true;
         }
         cache.state.as_ref().map(|(_, state)| state.clone())
