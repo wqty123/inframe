@@ -517,7 +517,11 @@ impl DcompPipeline {
             self.context.BeginDraw();
             self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             self.set_brush(rgb, alpha.clamp(0.0, 1.0));
-            self.context.FillRoundedRectangle(
+            // Ring, not fill: the glow must emanate from the border line only. A filled
+            // shape blurs inward just as much as outward and floods the patch interior
+            // with wash, destroying the zero-presence transparency the compositor
+            // promises (validate-visual-blending glint_interior_transparent).
+            self.context.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: spread as f32,
@@ -529,6 +533,8 @@ impl DcompPipeline {
                     radiusY: radius,
                 },
                 &self.brush,
+                3.0,
+                None,
             );
             if self.context.EndDraw(None, None).is_err() {
                 self.context.SetTarget(None);

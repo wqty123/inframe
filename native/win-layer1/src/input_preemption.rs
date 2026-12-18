@@ -442,6 +442,27 @@ pub fn inject_text_tagged(_text: &str) -> Result<(), String> {
     Err("text injection requires Windows".into())
 }
 
+
+/// Current physical cursor position in virtual-desktop coordinates.
+#[cfg(windows)]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

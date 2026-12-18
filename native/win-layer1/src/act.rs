@@ -485,22 +485,69 @@ mod platform {
         Ok(())
     }
 
+
+    /// Zero-cursor, zero-focus click via UIA InvokePattern (standing rule: no operation
+    /// may steal the mouse or focus). Returns true when an invocable element was found at
+    /// the point and the invocation was dispatched — the caller must NOT fall back to
+    /// physical injection in that case.
+    #[cfg(windows)]
+    fn try_uia_invoke_at(x: i32, y: i32) -> bool {
+        std::panic::catch_unwind(|| -> Option<bool> {
+            let automation = uiautomation::UIAutomation::new().ok()?;
+            let element = automation
+                .element_from_point(uiautomation::types::Point::new(x, y))
+                .ok()?;
+            // Walk up the control chain looking for an invocable element: the exact hit
+            // is often a text leaf inside the button.
+            let mut current = Some(element);
+            for _ in 0..6 {
+                let el = current?;
+                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIInvokePattern>() {
+                    return Some(pattern.invoke().is_ok());
+                }
+                let walker = automation.get_control_view_walker().ok()?;
+                current = walker.get_parent(&el).ok();
+            }
+            None
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    /// Borrow-and-return physical click: the cursor is moved, clicked, and restored in a
+    /// single tight sequence so the user's pointer never visibly jumps. Last resort when
+    /// the target exposes no UIA invoke contract.
+    #[cfg(windows)]
+    fn physical_click_borrowed(x: i32, y: i32, button: &str) -> Result<(), String> {
+        let original = crate::input_preemption::cursor_position().unwrap_or((x, y));
+        crate::input_preemption::inject_mouse_move_tagged(x, y)?;
+        crate::input_preemption::inject_mouse_click_tagged(button)?;
+        crate::input_preemption::inject_mouse_move_tagged(original.0, original.1)?;
+        Ok(())
+    }
+
     fn execute_irreversible(op: &ActionOp) -> Result<(), String> {
         use enigo::{Button, Direction, Keyboard, Mouse};
         let mut enigo = new_enigo()?;
         match op.kind.as_str() {
             "pointer.click" => {
-                if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
-                    crate::input_preemption::inject_mouse_move_tagged(x, y)?;
-                }
                 let button = op
                     .payload
                     .get("button")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("left");
-                // Tagged injection (issue #78): enigo's untagged SendInput self-triggered
-                // the preemption hooks — every daemon-driven input must carry the marker.
-                crate::input_preemption::inject_mouse_click_tagged(button)?;
+                let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
+                if let (Ok(x), Ok(y)) = coords {
+                    // UIA-first execution (standing rule: operations never steal the mouse
+                    // or focus). Physical injection is the borrow-and-return last resort.
+                    if button == "left" && try_uia_invoke_at(x, y) {
+                        return Ok(());
+                    }
+                    physical_click_borrowed(x, y, button)?;
+                } else {
+                    crate::input_preemption::inject_mouse_click_tagged(button)?;
+                }
             }
             "keyboard.text" => {
                 let text = payload_string(op, "text").map_err(|err| err.to_string())?;
