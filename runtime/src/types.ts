@@ -110,7 +110,9 @@ export interface VisualSample {
 
 export interface UiEvent {
   readonly cardId: string;
-  readonly action: 'quiz_submit' | 'chip_expand' | 'dismiss';
+  readonly action: 'quiz_submit' | 'quiz_next' | 'quiz_prev' | 'hint_expand'
+    | 'chart_select' | 'chart_param_change' | 'table_sort' | 'table_edit'
+    | 'chip_expand' | 'dismiss' | string;
   readonly selectedIds?: readonly string[];
   readonly latencyMs?: number;
   readonly tsMs: number;
@@ -263,6 +265,37 @@ interface PaintUpsertFields {
     readonly options: ReadonlyArray<{ readonly id: string; readonly label: string }>;
     readonly multiSelect?: boolean;
     readonly instantFeedback?: boolean;
+    readonly correctIds?: readonly string[];
+    readonly hint?: string;
+    readonly explanation?: string;
+  };
+  /** Multi-question deck rendered by the L1 host page (issue #73). */
+  readonly quizDeck?: {
+    readonly questions: ReadonlyArray<NonNullable<PaintUpsertFields['quiz']>>;
+    readonly currentIndex?: number;
+  };
+  /** Interactive bar/line chart (issue #73). */
+  readonly chart?: {
+    readonly chartType: 'bar' | 'line';
+    readonly series: ReadonlyArray<{ readonly label: string; readonly values: readonly number[] }>;
+    readonly xLabel?: string;
+    readonly yLabel?: string;
+    readonly xCategories?: readonly string[];
+    readonly sourceLabel?: string;
+  };
+  /** Operable table (issue #73). */
+  readonly table?: {
+    readonly columns: readonly string[];
+    readonly rows: ReadonlyArray<readonly string[]>;
+    readonly sortable?: boolean;
+    readonly editable?: boolean;
+  };
+  /** Figure with caption / optical blend (issue #73). */
+  readonly figure?: {
+    readonly format: string;
+    readonly content: string;
+    readonly caption?: string;
+    readonly opticalBlend?: boolean;
   };
 }
 
@@ -301,6 +334,10 @@ export type PaintOp =
       readonly leaderTo?: PaintPoint;
       readonly diagram?: PaintUpsertFields['diagram'];
       readonly quiz?: PaintUpsertFields['quiz'];
+      readonly quizDeck?: PaintUpsertFields['quizDeck'];
+      readonly chart?: PaintUpsertFields['chart'];
+      readonly table?: PaintUpsertFields['table'];
+      readonly figure?: PaintUpsertFields['figure'];
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -319,6 +356,10 @@ export type PaintOp =
       readonly leaderTo?: PaintPoint;
       readonly diagram?: PaintUpsertFields['diagram'];
       readonly quiz?: PaintUpsertFields['quiz'];
+      readonly quizDeck?: PaintUpsertFields['quizDeck'];
+      readonly chart?: PaintUpsertFields['chart'];
+      readonly table?: PaintUpsertFields['table'];
+      readonly figure?: PaintUpsertFields['figure'];
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {

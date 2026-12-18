@@ -79,6 +79,10 @@ export class OverlaySurfaceManager {
           ...(op.leaderTo !== undefined ? { leaderTo: op.leaderTo } : {}),
           ...(op.quiz !== undefined ? { quiz: op.quiz } : {}),
           ...(mergedDiagram !== undefined ? { diagram: mergedDiagram } : {}),
+          ...(op.quizDeck !== undefined ? { quizDeck: op.quizDeck } : {}),
+          ...(op.chart !== undefined ? { chart: op.chart } : {}),
+          ...(op.table !== undefined ? { table: op.table } : {}),
+          ...(op.figure !== undefined ? { figure: op.figure } : {}),
         };
         if (op.op === 'ready') {
           this.streams.set(op.streamId, 'ready');

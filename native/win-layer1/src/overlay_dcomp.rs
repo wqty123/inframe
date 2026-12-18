@@ -59,6 +59,11 @@ pub struct DcompPipeline {
     needs_full_present: bool,
     prev_dirty: Vec<windows::Win32::Foundation::RECT>,
     blur_effect: Option<ID2D1Effect>,
+    hwnd: HWND,
+    /// L0 ink content visual (issue #84): explicit child holding the main swapchain —
+    /// parent-visual content always draws BELOW children, so keeping the swapchain on
+    /// a child is what makes the three-layer order expressible at all.
+    l0_ink_visual: Option<IDCompositionVisual>,
     l1_visual: Option<IDCompositionVisual>,
     dxgi_factory: IDXGIFactory2,
     d3d_unknown: windows::core::IUnknown,
@@ -68,7 +73,7 @@ pub struct DcompPipeline {
     glint_visual: Option<IDCompositionVisual>,
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
-    glint_surface_key: Option<(u32, u32, [u8; 3], u8, u16)>,
+    glint_surface_key: Option<(u32, u32, [u8; 3], u8, u16, u8)>,
     glint_frame_key: Option<(i32, i32, u32, u32, [u8; 3], u8, u16, u8)>,
     glint_seen_this_frame: bool,
     /// Keyed by size+appearance: same-size glints with different colors/alphas must not
@@ -163,20 +168,34 @@ impl DcompPipeline {
                 Err(e) => { tracing::warn!("dcomp init: CreateSwapChainForComposition failed: {e}"); return None; }
             };
             let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
-            if let Err(e) = visual.SetContent(&swapchain_unknown) { tracing::warn!("dcomp init: SetContent failed: {e}"); return None; }
+            // Three-layer explicit visual tree (issue #84): parent-visual content is
+            // always composited BELOW its children, so the root stays an empty
+            // container and the z-order lives entirely in child order —
+            //   l0_ink (main swapchain) → l1_web (WebView2) → l0_top (glint/leaders).
+            // Previously the swapchain sat on the root and L1 was a child, which
+            // forced every rich component to permanently occlude L0 ink/leaders.
+            let l0_ink_visual = match device.CreateVisual() {
+                Ok(v) => Some(v),
+                Err(e) => { tracing::warn!("dcomp init: L0 ink visual creation failed: {e}"); None }
+            };
+            if let Some(ink) = l0_ink_visual.as_ref() {
+                if let Err(e) = ink.SetContent(&swapchain_unknown) { tracing::warn!("dcomp init: SetContent failed: {e}"); return None; }
+                if let Err(e) = visual.AddVisual(ink, false, None) {
+                    tracing::warn!("dcomp init: L0 ink tree insertion failed: {e}");
+                }
+            }
             if let Err(e) = target.SetRoot(&visual) { tracing::warn!("dcomp init: SetRoot failed: {e}"); return None; }
 
             // L1 container visual (issue #79): transparent child visual that hosts the
-            // WebView2 composition controller's swapchain tree. Created eagerly so the
-            // visual exists in the tree from frame one; WebView2 mounts into it when
-            // `webview2_layer::try_create` runs. Inserted below the ink content implicitly
-            // because it carries no content of its own until then.
+            // WebView2 composition controller's swapchain tree — above the L0 ink so
+            // hosted components are never hidden by native ink, below the glint so
+            // the attention halo and leaders stay visible over cards.
             let l1_visual = match device.CreateVisual() {
                 Ok(v) => Some(v),
                 Err(e) => { tracing::warn!("dcomp init: L1 container visual creation failed: {e}"); None }
             };
-            if let Some(l1) = l1_visual.as_ref() {
-                if let Err(e) = visual.AddVisual(l1, false, None) {
+            if let (Some(l1), Some(ink)) = (l1_visual.as_ref(), l0_ink_visual.as_ref()) {
+                if let Err(e) = visual.AddVisual(l1, true, ink) {
                     tracing::warn!("dcomp init: L1 visual tree insertion failed: {e}");
                 }
             }
@@ -290,6 +309,8 @@ impl DcompPipeline {
                 prev_dirty: Vec::new(),
             blur_effect: None,
             glow_scratch: std::collections::HashMap::new(),
+            hwnd,
+            l0_ink_visual,
             l1_visual,
             dxgi_factory: factory,
             d3d_unknown,
@@ -352,8 +373,24 @@ impl DcompPipeline {
             return true; // Nothing moved or changed: the GPU keeps breathing untouched.
         }
 
-        let surface_key = (surf_w, surf_h, rgb, alpha_q, radius_q);
+        let surface_key = (surf_w, surf_h, rgb, alpha_q, radius_q, deviation_q);
         unsafe {
+            // Pure translation fast path (issue #84): identical surface identity →
+            // just move the visual and commit — zero offscreen renders, zero
+            // presents, 120Hz gaze tracking for free.
+            if self.glint_surface_key == Some(surface_key) && self.glint_swapchain.is_some() {
+                if let Err(e) = glint_visual.SetOffsetX2(x - spread as f32) {
+                    tracing::warn!("glint visual: SetOffsetX2 failed: {e}");
+                }
+                if let Err(e) = glint_visual.SetOffsetY2(y - spread as f32) {
+                    tracing::warn!("glint visual: SetOffsetY2 failed: {e}");
+                }
+                if let Err(e) = self.device.Commit() {
+                    tracing::warn!("glint visual: offset commit failed: {e}");
+                }
+                self.glint_frame_key = Some(frame_key);
+                return true;
+            }
             // (Re)create the small swapchain when the surface identity changed.
             if self.glint_surface_key != Some(surface_key) {
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -502,6 +539,30 @@ impl DcompPipeline {
             self.context.SetTarget(None);
             self.frame_bitmap = None;
             let _ = self.context.Flush(None, None);
+            // Issue #84: display-geometry changes can also mean a DPI change —
+            // refresh dpi and rebuild the DWrite format or post-switch text is
+            // scaled wrong (blurry/offset), and drop glint assets so a stale-
+            // device surface is never presented into the resized pipeline.
+            let raw = windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd);
+            self.dpi = if raw == 0 { 96.0 } else { raw as f32 };
+            if let Ok(dwrite) = DWriteCreateFactory::<windows::Win32::Graphics::DirectWrite::IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) {
+                if let Ok(format) = dwrite.CreateTextFormat(
+                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0 * (self.dpi / 96.0).max(1.0),
+                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
+                ) {
+                    let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    self.text_format = format;
+                }
+            }
+            self.glint_swapchain = None;
+            self.glint_surface_key = None;
+            self.glint_frame_key = None;
             if self
                 .swapchain
                 .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0))
@@ -637,7 +698,12 @@ impl DcompPipeline {
                 .swapchain
                 .Present1(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0), &params);
             if hr.is_err() {
-                // Device loss or occlusion churn: caller falls back and retries next frame.
+                // Device loss or occlusion churn (issue #84): drop glint assets bound
+                // to the dying device so the caller's pipeline rebuild never presents
+                // stale-device surfaces.
+                self.glint_swapchain = None;
+                self.glint_surface_key = None;
+                self.glint_frame_key = None;
                 return false;
             }
             let _ = self.device.Commit();

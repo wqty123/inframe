@@ -170,6 +170,14 @@ pub enum PaintOperation {
         quiz: Option<QuizPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram: Option<DiagramPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz_deck: Option<QuizDeckPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chart: Option<ChartPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<TablePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigurePayload>,
     },
     Begin {
         stream_id: String,
@@ -190,6 +198,14 @@ pub enum PaintOperation {
         quiz: Option<QuizPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram: Option<DiagramPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz_deck: Option<QuizDeckPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chart: Option<ChartPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<TablePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigurePayload>,
     },
     Delta {
         stream_id: String,
@@ -213,6 +229,14 @@ pub enum PaintOperation {
         quiz: Option<QuizPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram: Option<DiagramPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz_deck: Option<QuizDeckPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chart: Option<ChartPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<TablePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigurePayload>,
     },
     Ready {
         stream_id: String,
@@ -238,6 +262,14 @@ pub enum PaintOperation {
         quiz: Option<QuizPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram: Option<DiagramPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiz_deck: Option<QuizDeckPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chart: Option<ChartPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<TablePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigurePayload>,
     },
     Cancelled {
         stream_id: String,
@@ -283,6 +315,12 @@ pub struct QuizPayload {
     pub multi_select: Option<bool>,
     #[serde(default)]
     pub instant_feedback: Option<bool>,
+    #[serde(default)]
+    pub correct_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub explanation: Option<String>,
 }
 
 /// Rich vector diagram payload (issue #70). v1 renders `svg` content through the pure-Rust
@@ -321,6 +359,10 @@ pub struct ChartPayload {
     pub x_label: Option<String>,
     #[serde(default)]
     pub y_label: Option<String>,
+    #[serde(default)]
+    pub x_categories: Option<Vec<String>>,
+    #[serde(default)]
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -340,6 +382,8 @@ pub struct TablePayload {
     pub rows: Vec<Vec<String>>,
     #[serde(default)]
     pub sortable: Option<bool>,
+    #[serde(default)]
+    pub editable: Option<bool>,
 }
 
 /// Figure with caption (issue #73): vector/bitmap figure content plus typeset caption,
@@ -352,6 +396,8 @@ pub struct FigurePayload {
     pub content: String,
     #[serde(default)]
     pub caption: Option<String>,
+    #[serde(default)]
+    pub optical_blend: Option<bool>,
 }
 
 /// UI interaction event produced by interactive overlay content (quiz answers, dismissals).
@@ -401,6 +447,14 @@ pub struct OverlayPatch {
     pub quiz: Option<QuizPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagram: Option<DiagramPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz_deck: Option<QuizDeckPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart: Option<ChartPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TablePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure: Option<FigurePayload>,
     /// Option ids the user has selected through passive click hit-testing; rendering
     /// highlights them. Daemon-owned, never round-tripped through paint operations.
     #[serde(default, skip_serializing)]

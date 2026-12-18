@@ -62,7 +62,8 @@ mod platform {
     /// Mouse events queued by the hook thread for the overlay thread to forward —
     /// SendMouseInput is thread-affine to the composition controller's thread.
     /// Fields: (kind, x, y). kind uses COREWEBVIEW2_MOUSE_EVENT_KIND numeric values.
-    static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<(i32, i32, i32)>> =
+    /// (kind, mouseData, x, y) — mouseData carries wheel deltas for 522/526.
+    static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<(i32, i32, i32, i32)>> =
         std::sync::Mutex::new(Vec::new());
 
     pub fn replace_hit_regions(regions: Vec<HitRegion>) {
@@ -88,9 +89,19 @@ mod platform {
     /// Queue a mouse event for forwarding into the WebView2 layer. The overlay
     /// thread drains the queue during its message loop.
     pub fn queue_mouse_forward(kind: i32, x: i32, y: i32) {
+        queue_mouse_forward_data(kind, 0, x, y);
+    }
+
+    /// Wheel variant (issue #84): forwards the signed delta as SendMouseInput's
+    /// mouseData so L1 components scroll natively.
+    pub fn queue_mouse_forward_wheel(kind: i32, delta: i32, x: i32, y: i32) {
+        queue_mouse_forward_data(kind, delta, x, y);
+    }
+
+    fn queue_mouse_forward_data(kind: i32, data: i32, x: i32, y: i32) {
         if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
             if queue.len() < 256 {
-                queue.push((kind, x, y));
+                queue.push((kind, data, x, y));
             }
         }
     }
@@ -118,7 +129,7 @@ mod platform {
         // Forward queued mouse input first — clicks swallowed by the hook are user-visible
         // interactions and must not wait behind paint traffic. Runs on the overlay thread,
         // which owns the composition controller.
-        let forwards: Vec<(i32, i32, i32)> = match MOUSE_FORWARD_QUEUE.lock() {
+        let forwards: Vec<(i32, i32, i32, i32)> = match MOUSE_FORWARD_QUEUE.lock() {
             Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
             _ => Vec::new(),
         };
@@ -132,12 +143,12 @@ mod platform {
                 WV2_COMPOSITION_CONTROLLER.with(|ccell| {
                     let cborrow = ccell.borrow();
                     let Some(composition) = cborrow.as_ref() else { return };
-                    for (kind, x, y) in forwards.iter().copied() {
+                    for (kind, data, x, y) in forwards.iter().copied() {
                         unsafe {
                             if let Err(e) = composition.SendMouseInput(
                                 COREWEBVIEW2_MOUSE_EVENT_KIND(kind),
                                 COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
-                                0,
+                                data as u32,
                                 windows062::Win32::Foundation::POINT { x, y },
                             ) {
                                 tracing::warn!("L1 SendMouseInput forward failed: {e}");
@@ -484,7 +495,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_mouse_forward, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -527,3 +538,6 @@ pub fn l1_clear_owned() {}
 pub fn l1_owns_id(_id: &str) -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn queue_mouse_forward_wheel(_kind: i32, _delta: i32, _x: i32, _y: i32) {}

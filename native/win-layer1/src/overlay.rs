@@ -44,6 +44,10 @@ pub fn patch_from_upsert(
         image_pixels: None,
         quiz,
         diagram,
+        quiz_deck: None,
+        chart: None,
+        table: None,
+        figure: None,
         quiz_selected: Vec::new(),
         ephemeral: false,
     }
@@ -285,11 +289,19 @@ pub fn apply_patch_operation_with_image(
             leader_to,
             quiz,
             diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
                 id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz, diagram,
             );
+            patch.quiz_deck = quiz_deck;
+            patch.chart = chart;
+            patch.table = table;
+            patch.figure = figure;
             patch.image_pixels = image_payload;
             patches.push(patch);
             patches.sort_by_key(|patch| patch.z_index);
@@ -306,11 +318,19 @@ pub fn apply_patch_operation_with_image(
             leader_to,
             quiz,
             diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
                 stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, quiz, diagram,
             );
+            patch.quiz_deck = quiz_deck;
+            patch.chart = chart;
+            patch.table = table;
+            patch.figure = figure;
             patch.image_pixels = image_payload;
             patch.ephemeral = true;
             patches.push(patch);
@@ -328,6 +348,10 @@ pub fn apply_patch_operation_with_image(
             leader_to,
             quiz,
             diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -356,6 +380,18 @@ pub fn apply_patch_operation_with_image(
                 }
                 if let Some(q) = quiz {
                     patch.quiz = Some(q);
+                }
+                if quiz_deck.is_some() {
+                    patch.quiz_deck = quiz_deck;
+                }
+                if chart.is_some() {
+                    patch.chart = chart;
+                }
+                if table.is_some() {
+                    patch.table = table;
+                }
+                if figure.is_some() {
+                    patch.figure = figure;
                 }
                 if let Some(d) = diagram {
                     // Streaming vector content: contentDelta appends onto the accumulated
@@ -394,6 +430,10 @@ pub fn apply_patch_operation_with_image(
             leader_to,
             quiz,
             diagram,
+            quiz_deck,
+            chart,
+            table,
+            figure,
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -414,6 +454,18 @@ pub fn apply_patch_operation_with_image(
                 if let Some(ttl_ms) = ttl_ms {
                     patch.ttl_ms = Some(ttl_ms);
                     patch.created_at = now_ms();
+                }
+                if quiz_deck.is_some() {
+                    patch.quiz_deck = quiz_deck;
+                }
+                if chart.is_some() {
+                    patch.chart = chart;
+                }
+                if table.is_some() {
+                    patch.table = table;
+                }
+                if figure.is_some() {
+                    patch.figure = figure;
                 }
                 if anchor.is_some() {
                     patch.anchor = anchor;

@@ -278,7 +278,19 @@ unsafe fn hook_thread_main() {
                             crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
                         }
                     }
-                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
+                    WM_MOUSEWHEEL => {
+                        // Wheel over an L1 component scrolls the component (issue #84):
+                        // forward + swallow, same contract as clicks — zero focus
+                        // change and the app beneath does not double-scroll. Outside
+                        // regions it is genuine physical input and preempts as before.
+                        if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
+                            let delta = (hook.mouseData >> 16) as i16 as i32;
+                            crate::webview2_layer::queue_mouse_forward_wheel(522, delta, hook.pt.x, hook.pt.y);
+                            return LRESULT(1);
+                        }
+                        note_physical_input("mouse", "physical_mouse_button_or_wheel");
+                    }
+                    WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                         // Interactive-card routing BEFORE preemption bookkeeping (issue #74):
                         // a click consumed by a quiz card is not a physical-input preemption
                         // event — it must neither advance INPUT_EVENT_SEQ nor emit input.nack,
@@ -291,7 +303,7 @@ unsafe fn hook_thread_main() {
                             // Everything outside the regions passes through untouched.
                             if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
                                 crate::webview2_layer::queue_mouse_forward(513, hook.pt.x, hook.pt.y);
-                                QUIZ_CLICK_SWALLOWED.store(1, Ordering::SeqCst);
+                                QUIZ_CLICK_SWALLOWED.store(now_ms() as usize, Ordering::SeqCst);
                                 crate::overlay::request_repaint();
                                 return LRESULT(1);
                             }
@@ -304,7 +316,7 @@ unsafe fn hook_thread_main() {
                             // handling — a contended registry must never stall the global hook.
                             if crate::overlay::quiz_try_handle_click(hook.pt.x, hook.pt.y) {
                                 crate::overlay::request_repaint();
-                                QUIZ_CLICK_SWALLOWED.store(1, Ordering::SeqCst);
+                                QUIZ_CLICK_SWALLOWED.store(now_ms() as usize, Ordering::SeqCst);
                                 return LRESULT(1);
                             }
                         }
@@ -312,6 +324,24 @@ unsafe fn hook_thread_main() {
                             if QUIZ_CLICK_SWALLOWED.swap(0, Ordering::SeqCst) != 0 {
                                 crate::webview2_layer::queue_mouse_forward(514, hook.pt.x, hook.pt.y);
                                 return LRESULT(1);
+                            }
+                        }
+                        // Self-heal (issue #84): a swallowed DOWN whose UP never arrives
+                        // (UIPI blocks the LL hook above our integrity level, or the
+                        // press was interrupted) must not stick forever and eat the
+                        // NEXT unrelated UP — expire the swallow after 2s or when the
+                        // physical button is already released.
+                        if wparam.0 as u32 != WM_LBUTTONUP {
+                            let stamp = QUIZ_CLICK_SWALLOWED.load(Ordering::SeqCst);
+                            if stamp != 0
+                                && (now_ms() as usize - stamp > 2_000
+                                    || unsafe {
+                                        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                            windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+                                        )
+                                    } >= 0)
+                            {
+                                QUIZ_CLICK_SWALLOWED.store(0, Ordering::SeqCst);
                             }
                         }
                         // Reaching here means the input was not consumed by an interactive
@@ -343,7 +373,22 @@ unsafe fn hook_thread_main() {
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
                 if hook.vkCode == u32::from(VK_ESCAPE.0) {
-                    note_physical_input("esc", "physical_escape_key");
+                    // Esc over an L1 component (issue #84): the user is dismissing a
+                    // card popup/hint, not cancelling the streaming layer — forward
+                    // the key to the host page instead of triggering global
+                    // CancelEphemeral. The event still passes through unswallowed;
+                    // only our own preemption bookkeeping is skipped.
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let over_l1 = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                    } && crate::webview2_layer::hit_test(pt.x, pt.y);
+                    if over_l1 {
+                        crate::webview2_layer::queue_json(
+                            serde_json::json!({"kind": "key", "key": "escape"}).to_string(),
+                        );
+                    } else {
+                        note_physical_input("esc", "physical_escape_key");
+                    }
                 } else {
                     note_physical_input("key", "physical_keyboard_input");
                 }

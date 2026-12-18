@@ -71,6 +71,19 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
+### 3.4 Synthetic key notification (daemon → page, issue #84)
+
+When the user presses Escape while the cursor is over a reported hit region, the
+daemon forwards it as JSON (the physical event is never swallowed and daemon
+preemption bookkeeping skips it):
+
+```json
+{ "kind": "key", "key": "escape" }
+```
+
+Intended page behavior: dismiss transient UI inside the hovered component
+(hints, popups, expanded panes). No other key kinds are forwarded today.
+
 ### 3.3 Layout sync (daemon → page, issue #83)
 
 The daemon re-resolves anchored patch geometry on every repaint (host window
