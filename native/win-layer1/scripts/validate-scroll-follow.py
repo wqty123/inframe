@@ -12,6 +12,8 @@ try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     pass
+ctypes.windll.user32.FindWindowExW.restype = ctypes.c_void_p
+ctypes.windll.user32.SendMessageW.restype = ctypes.c_ssize_t
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--hwnd', type=int, required=True)

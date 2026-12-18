@@ -39,6 +39,9 @@ LPARAM64 = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, WPARAM64, LPARAM64)
 user32.DefWindowProcW.restype = ctypes.c_ssize_t
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM64, LPARAM64]
+kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+user32.CreateWindowExW.restype = ctypes.c_void_p
+user32.SendMessageW.restype = ctypes.c_ssize_t
 
 def loword(v): return v & 0xFFFF
 
