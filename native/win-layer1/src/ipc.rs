@@ -716,6 +716,41 @@ impl Layer1Daemon {
             METHOD_CAPTURE_ROI => {
                 match serde_json::from_value::<CaptureRoiRequest>(request.params.clone()) {
                     Ok(params) => match self.sense.latest_roi_frame(params.roi) {
+                        // Multi-monitor gap (issue #75): the WGC session covers one
+                        // monitor — ROIs outside it are a blind spot. BitBlt reads the
+                        // composed virtual screen in the same physical-px space.
+                        Ok(None) | Err(_) if cfg!(windows) => {
+                            #[cfg(windows)]
+                            match crate::bitblt_capture::bitblt_roi(
+                                params.roi.x,
+                                params.roi.y,
+                                params.roi.width,
+                                params.roi.height,
+                            ) {
+                                Ok(frame) => {
+                                    match self.shared_memory.publish(
+                                        "capture-roi",
+                                        "bgra8",
+                                        frame.width,
+                                        frame.height,
+                                        params.roi.x,
+                                        params.roi.y,
+                                        0,
+                                        frame.bgra.as_slice(),
+                                    ) {
+                                        Ok(shared) => RpcResponse::ok(
+                                            id,
+                                            serde_json::to_value(CaptureRoiResult { shared })
+                                                .unwrap_or(Value::Null),
+                                        ),
+                                        Err(err) => RpcResponse::err(id, -32030, err),
+                                    }
+                                }
+                                Err(err) => RpcResponse::err(id, -32023, err),
+                            }
+                            #[cfg(not(windows))]
+                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
+                        }
                         Ok(Some((frame, origin_x, origin_y))) => {
                             let frame_seq = self
                                 .sense
@@ -742,10 +777,6 @@ impl Layer1Daemon {
                                 Err(err) => RpcResponse::err(id, -32030, err),
                             }
                         }
-                        Ok(None) => {
-                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
-                        }
-                        Err(err) => RpcResponse::err(id, -32023, err),
                     },
                     Err(err) => RpcResponse::err(
                         id,

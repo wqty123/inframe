@@ -12,6 +12,7 @@ pub mod document;
 pub mod document_text;
 pub mod marching_squares;
 pub mod monitors;
+pub mod bitblt_capture;
 pub mod window_capture;
 pub mod debug_override;
 pub mod webview2_layer;
