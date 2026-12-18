@@ -552,6 +552,17 @@ mod platform {
                 .map_err(|_| "hotkey event mutex poisoned".to_string())?
                 .drain(..)
                 .collect();
+            // Text selection probe (issue #75): cached snapshot only — the
+            // cross-process UIA query runs on the dedicated worker thread, so this
+            // read is mutex-cheap and never blocks the realtime observe path.
+            let selection = crate::selection::text_selection_async();
+            if let Some(text) = selection.text {
+                result.text_selection = Some(crate::protocol::TextSelectionInfo {
+                    text,
+                    rects: selection.rects,
+                    ts_ms: selection.ts_ms,
+                });
+            }
             Ok(result)
         }
 

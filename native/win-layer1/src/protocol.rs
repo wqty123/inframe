@@ -649,6 +649,11 @@ pub struct PointerSample {
 #[serde(rename_all = "camelCase")]
 pub struct TextSelectionInfo {
     pub text: String,
+    /// Screen-space bounding rectangles per UIA text range `[x, y, w, h]` —
+    /// direct geometry for margin anchoring without OCR fuzzy matching
+    /// (issue #75 upgrade B).
+    #[serde(default)]
+    pub rects: Vec<(i32, i32, i32, i32)>,
     pub ts_ms: u64,
 }
 

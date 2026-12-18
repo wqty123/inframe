@@ -7,31 +7,82 @@
 #[derive(Debug, Clone, Default)]
 pub struct TextSelectionState {
     pub text: Option<String>,
+    /// Screen-space bounding rectangles of the selection ranges (issue #75
+    /// upgrade B): `(x, y, w, h)` per UIA text range — drives margin anchors
+    /// directly instead of fuzzy-matching selected text against OCR word boxes.
+    pub rects: Vec<(i32, i32, i32, i32)>,
     pub ts_ms: u64,
 }
 
 #[cfg(windows)]
-fn query_text_selection_now() -> Option<String> {
-    use uiautomation::patterns::UITextPattern;
-    use uiautomation::UIAutomation;
+fn query_text_selection_now() -> (Option<String>, Vec<(i32, i32, i32, i32)>) {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Ole::{
+        SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+    };
 
-    let automation = UIAutomation::new().ok()?;
-    let focused = automation.get_focused_element().ok()?;
-    let pattern = focused.get_pattern::<UITextPattern>().ok()?;
-    let ranges = pattern.get_selection().ok()?;
-    let mut parts = Vec::new();
-    for range in ranges.into_iter().take(8) {
-        if let Ok(text) = range.get_text(1_024) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_string());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = (|| -> Option<(Option<String>, Vec<(i32, i32, i32, i32)>)> {
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+            let focused = automation.GetFocusedElement().ok()?;
+            let pattern = focused.GetCurrentPattern(UIA_TextPatternId).ok()?;
+            use windows::core::Interface;
+            let text_pattern: IUIAutomationTextPattern =
+                Interface::cast(&pattern).ok()?;
+            let ranges = text_pattern.GetSelection().ok()?;
+            let count = ranges.Length().unwrap_or(0).min(8);
+            let mut parts: Vec<String> = Vec::new();
+            let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+            for index in 0..count {
+                let Ok(range) = ranges.GetElement(index) else { continue };
+                if let Ok(bstr) = range.GetText(1_024) {
+                    let text = String::from_utf16_lossy(&bstr);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+                // GetBoundingRectangles → SAFEARRAY of doubles packed
+                // [x, y, w, h] per rect (issue #75 upgrade B).
+                if let Ok(array) = range.GetBoundingRectangles() {
+                    if !array.is_null() {
+                        let lbound = SafeArrayGetLBound(array, 1).unwrap_or(0);
+                        let ubound = SafeArrayGetUBound(array, 1).unwrap_or(-1);
+                        let len = (ubound - lbound + 1).max(0) as usize;
+                        if len >= 4 {
+                            let mut data = std::ptr::null_mut();
+                            if SafeArrayAccessData(array, &mut data).is_ok() {
+                                let doubles = std::slice::from_raw_parts(data as *const f64, len);
+                                for chunk in doubles.chunks_exact(4).take(16) {
+                                    rects.push((
+                                        chunk[0].round() as i32,
+                                        chunk[1].round() as i32,
+                                        chunk[2].round() as i32,
+                                        chunk[3].round() as i32,
+                                    ));
+                                }
+                                let _ = SafeArrayUnaccessData(array);
+                            }
+                        }
+                    }
+                }
             }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" ").chars().take(1_024).collect())
+            let text = if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" ").chars().take(1_024).collect())
+            };
+            Some((text, rects))
+        })();
+        CoUninitialize();
+        result.unwrap_or((None, Vec::new()))
     }
 }
 
@@ -91,8 +142,10 @@ pub fn text_selection_async() -> TextSelectionState {
     if should_refresh {
         let my_gen = should_refresh_gen;
         std::thread::spawn(move || {
+            let (text, rects) = query_text_selection_now();
             let state = TextSelectionState {
-                text: query_text_selection_now(),
+                text,
+                rects,
                 ts_ms: crate::input_preemption::now_ms(),
             };
             if let Some(cache) = CACHE.get() {

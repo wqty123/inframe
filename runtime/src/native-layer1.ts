@@ -157,6 +157,8 @@ export interface NativePointerSample {
 
 export interface NativeTextSelectionInfo {
   readonly text: string;
+  /** Screen-space `[x, y, w, h]` per UIA text range (issue #75 upgrade B). */
+  readonly rects?: ReadonlyArray<readonly [number, number, number, number]>;
   readonly tsMs: number;
 }
 

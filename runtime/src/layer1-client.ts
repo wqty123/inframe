@@ -686,6 +686,23 @@ export class Layer1RuntimeConnector {
   private ingestTextSelection(native: NativeObserveResult, candidates: readonly SceneCandidate[]): void {
     const selection = native.textSelection?.text.trim();
     if (!selection) return;
+    // Issue #75 upgrade B: when the daemon supplies UIA text-range bounding
+    // rectangles, anchor directly at their union — the OCR fuzzy-match below is
+    // only a fallback for providers that report no geometry.
+    const rects = native.textSelection?.rects;
+    if (rects && rects.length > 0) {
+      const left = Math.min(...rects.map(([x]) => x));
+      const top = Math.min(...rects.map(([, y]) => y));
+      const right = Math.max(...rects.map(([x, , w]) => x + w));
+      const bottom = Math.max(...rects.map(([, y, , h]) => y + h));
+      this.runtime.attention.ingest({
+        kind: 'selection',
+        x: (left + right) / 2,
+        y: (top + bottom) / 2,
+        ts: native.textSelection?.tsMs ?? native.tsMs,
+      });
+      return;
+    }
     const normalize = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase();
     const needle = normalize(selection);
     if (!needle) return;
