@@ -274,18 +274,22 @@ const paintChartSchema = z.object({
   series: z.array(z.object({ label: z.string(), values: z.array(z.number()) }).strict()),
   xLabel: z.string().optional(),
   yLabel: z.string().optional(),
+  xCategories: z.array(z.string()).optional(),
+  sourceLabel: z.string().optional(),
 }).strict();
 
 const paintTableSchema = z.object({
   columns: z.array(z.string()),
   rows: z.array(z.array(z.string())),
   sortable: z.boolean().optional(),
+  editable: z.boolean().optional(),
 }).strict();
 
 const paintFigureSchema = z.object({
   format: z.string().min(1),
   content: z.string(),
   caption: z.string().optional(),
+  opticalBlend: z.boolean().optional(),
 }).strict();
 
 const paintQuizDeckSchema = z.object({
@@ -294,6 +298,9 @@ const paintQuizDeckSchema = z.object({
     options: z.array(z.object({ id: z.string(), label: z.string() }).strict()),
     multiSelect: z.boolean().optional(),
     instantFeedback: z.boolean().optional(),
+    correctIds: z.array(z.string()).optional(),
+    hint: z.string().optional(),
+    explanation: z.string().optional(),
   }).strict()),
   currentIndex: z.number().int().min(0).optional(),
 }).strict();

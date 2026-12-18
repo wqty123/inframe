@@ -97,6 +97,16 @@ fn forward_l1_component(params: &Value) {
             "streamId": params.get("streamId").cloned().unwrap_or(serde_json::Value::Null),
         });
         crate::webview2_layer::queue_json(envelope.to_string());
+        // Keep the L1-owned registry in step (issue #83): remove drops one id,
+        // clear_all/cancel release everything the host may still be showing.
+        match op_name {
+            "remove" => {
+                if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
+                    crate::webview2_layer::l1_unregister(id);
+                }
+            }
+            _ => crate::webview2_layer::l1_clear_owned(),
+        }
         return;
     }
     let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck"]
@@ -104,6 +114,9 @@ fn forward_l1_component(params: &Value) {
         .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if !has_component {
         return;
+    }
+    if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
+        crate::webview2_layer::l1_register(id);
     }
     let envelope = serde_json::json!({
         "kind": "render",

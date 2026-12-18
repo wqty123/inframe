@@ -458,6 +458,24 @@ pub fn apply_patch_operation_with_image(
 }
 
 pub fn prune_expired(patches: &mut Vec<OverlayPatch>, now: u64) {
+    // issue #83: an L1-owned patch expiring natively must also die in the host
+    // page — otherwise its DOM lives on as a ghost the daemon can no longer see.
+    let expired: Vec<String> = patches
+        .iter()
+        .filter(|patch| {
+            patch
+                .ttl_ms
+                .is_some_and(|ttl| now.saturating_sub(patch.created_at) >= ttl)
+                && crate::webview2_layer::l1_owns_id(&patch.id)
+        })
+        .map(|patch| patch.id.clone())
+        .collect();
+    for id in &expired {
+        crate::webview2_layer::queue_json(
+            serde_json::json!({"kind": "lifecycle", "op": "remove", "id": id}).to_string(),
+        );
+        crate::webview2_layer::l1_unregister(id);
+    }
     patches.retain(|patch| {
         patch
             .ttl_ms
@@ -795,7 +813,7 @@ mod platform {
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
         WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
     };
@@ -1410,7 +1428,9 @@ mod platform {
     /// quiz/diagram content itself — the native rasterizer must not double-draw the same
     /// patch. Hit-region registration is geometry-driven and unaffected by suppression.
     fn l1_owns_patch(patch: &OverlayPatch) -> bool {
-        (patch.quiz.is_some() || patch.diagram.is_some()) && crate::webview2_layer::is_live()
+        // issue #83: ownership is tracked by patch id at forward time — covers every
+        // forwarded component kind, not just quiz/diagram field presence.
+        crate::webview2_layer::is_live() && crate::webview2_layer::l1_owns_id(&patch.id)
     }
 
     fn composite_patch_dcomp(
@@ -2102,6 +2122,21 @@ mod platform {
                                 .patches
                                 .lock()
                                 .map_err(|_| "overlay patch mutex poisoned".to_string())?;
+                            let owned_ephemeral: Vec<String> = patches
+                                .iter()
+                                .filter(|patch| {
+                                    patch.ephemeral
+                                        && crate::webview2_layer::l1_owns_id(&patch.id)
+                                })
+                                .map(|patch| patch.id.clone())
+                                .collect();
+                            for id in &owned_ephemeral {
+                                crate::webview2_layer::queue_json(
+                                    serde_json::json!({"kind": "lifecycle", "op": "remove", "id": id})
+                                        .to_string(),
+                                );
+                                crate::webview2_layer::l1_unregister(id);
+                            }
                             patches.retain(|patch| !patch.ephemeral);
                         }
                         region_dirty = true;
@@ -2283,11 +2318,31 @@ mod platform {
             }
             WM_DESTROY => LRESULT(0),
             WM_DISPLAYCHANGE => {
-                // Monitor arrangement/resolution changed: the L1 WebView2 surface must
-                // track the new virtual screen extent or it clips content (issue #81).
-                let width = (lparam.0 & 0xffff) as i32;
-                let height = ((lparam.0 >> 16) & 0xffff) as i32;
-                crate::webview2_layer::resize_bounds(width.max(1), height.max(1));
+                // Monitor arrangement/resolution changed (issue #83): lparam only
+                // carries the PRIMARY display size — on a multi-monitor setup the
+                // virtual screen can grow a negative origin and both the layered
+                // overlay window and the L1 WebView2 surface must be repositioned
+                // to the real virtual extent or content anchors drift.
+                let (vx, vy, vw, vh) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        vx,
+                        vy,
+                        vw.max(1),
+                        vh.max(1),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+                crate::webview2_layer::resize_bounds(vw.max(1), vh.max(1));
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2614,6 +2669,42 @@ mod platform {
         }
     }
 
+    /// Diff-and-push L1 component geometry to the host page (issue #83). Runs on
+    /// the overlay thread; queue_json is cheap and the last-sent map is small.
+    fn push_l1_layout_sync(layout: &[(String, i32, i32, i32, i32)]) {
+        use std::collections::HashMap;
+        static LAST_L1_LAYOUT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (i32, i32, i32, i32)>>> =
+            std::sync::OnceLock::new();
+        let map = LAST_L1_LAYOUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut current: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
+        for (id, x, y, w, h) in layout {
+            current.insert(id.clone(), (*x, *y, *w, *h));
+        }
+        let changed = match map.lock() {
+            Ok(mut last) => {
+                if *last == current {
+                    false
+                } else {
+                    *last = current;
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !changed || !crate::webview2_layer::is_live() {
+            return;
+        }
+        let patches: Vec<serde_json::Value> = layout
+            .iter()
+            .map(|(id, x, y, w, h)| {
+                serde_json::json!({"id": id, "x": x, "y": y, "width": w, "height": h})
+            })
+            .collect();
+        crate::webview2_layer::queue_json(
+            serde_json::json!({"kind": "layout_sync", "patches": patches}).to_string(),
+        );
+    }
+
     fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
         let Some(state) = (unsafe { state_ptr.as_ref() }) else {
             return;
@@ -2631,8 +2722,23 @@ mod platform {
         let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let mut region: Option<HRGN> = None;
+        // L1 component geometry (issue #83): the host page positions components
+        // from the rect sent at forward time — when the host window moves or the
+        // document scrolls, the resolved rect must be re-pushed or the DOM stays
+        // pinned to stale coordinates. Send page-space rects (virtual-origin
+        // subtracted) only when the layout actually changed.
+        let mut l1_layout: Vec<(String, i32, i32, i32, i32)> = Vec::new();
         for patch in patches.iter() {
             let mut patch_rect = leader_aware_patch_bounds(patch);
+            if crate::webview2_layer::l1_owns_id(&patch.id) {
+                l1_layout.push((
+                    patch.id.clone(),
+                    patch_rect.x - origin_x,
+                    patch_rect.y - origin_y,
+                    patch_rect.width,
+                    patch_rect.height,
+                ));
+            }
             if patch_rect.width <= 0 || patch_rect.height <= 0 {
                 continue;
             }
@@ -2658,6 +2764,7 @@ mod platform {
                 combine_rect_into_region(&mut region, patch_rect, origin_x, origin_y);
             }
         }
+        push_l1_layout_sync(&l1_layout);
         let region = region.unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
         let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
         if result == 0 {

@@ -257,8 +257,18 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         // track document scrolling within a frame or two at 30Hz capture. Probing is
         // already isolated on workers so the tighter window costs no realtime latency —
         // the full event-driven UIA subscription remains the follow-up for zero-lag.
+        // issue #83: hosts with a live event subscription get their state from
+        // UIA callbacks — the probe becomes a slow keep-alive (2s) instead of the
+        // 33ms hot path, so a scrolling document doesn't cost a UIA tree scan
+        // every frame.
+        let staleness_ms = SCROLL_SUBSCRIBED_ACTIVE
+            .get()
+            .and_then(|set| set.lock().ok().map(|set| set.contains(&hwnd_value)))
+            .unwrap_or(false)
+        .then_some(2_000)
+            .unwrap_or(33);
         let stale = cached
-            .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(33))
+            .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(staleness_ms))
             .unwrap_or(true);
         // Self-healing watchdog: declare probes older than 1s lost so fresh workers can
         // spawn instead of the hwnd starving forever behind a wedged remote process.
@@ -271,6 +281,19 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         for hwnd in wedged {
             cache.pending.remove(&hwnd);
             cache.pending_since.remove(&hwnd);
+        }
+        // Drop the ACTIVE mark for closed hosts so they return to the 33ms path
+        // if the hwnd is reused; the subscription thread sweeps its keepalive on
+        // the next registration.
+        if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
+            if let Ok(mut set) = active.lock() {
+                set.retain(|hwnd| unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(
+                        Some(windows::Win32::Foundation::HWND(*hwnd as *mut core::ffi::c_void)),
+                    )
+                    .as_bool()
+                });
+            }
         }
         if stale && cache.pending.insert(hwnd_value) {
             cache.pending_since.insert(hwnd_value, Instant::now());
@@ -313,7 +336,13 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-static SCROLL_SUBSCRIPTIONS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static SCROLL_SUBSCRIPTIONS: OnceLock<Mutex<HashMap<isize, StdInstant>>> = OnceLock::new();
+
+/// Hosts with a *live* UIA property-changed subscription. Drives polling backoff
+/// (issue #83): subscribed hosts rely on events and only need a slow keep-alive
+/// probe; unsubscribed/failed hosts keep the 33ms path.
+#[cfg(windows)]
+pub(crate) static SCROLL_SUBSCRIBED_ACTIVE: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
 #[cfg(windows)]
 static SCROLL_SUBMIT: OnceLock<std::sync::mpsc::SyncSender<isize>> = OnceLock::new();
@@ -322,11 +351,19 @@ static SCROLL_SUBMIT: OnceLock<std::sync::mpsc::SyncSender<isize>> = OnceLock::n
 /// subsequent calls for the same hwnd are free.
 #[cfg(windows)]
 fn ensure_scroll_subscription(hwnd_value: isize) {
-    let subscriptions = SCROLL_SUBSCRIPTIONS.get_or_init(|| Mutex::new(HashSet::new()));
+    let subscriptions =
+        SCROLL_SUBSCRIPTIONS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut seen) = subscriptions.lock() {
-        if !seen.insert(hwnd_value) {
+        // Dedupe subscription *attempts* for 30s (issue #83): a failed attempt no
+        // longer blacklists the hwnd forever — the next probe after the window
+        // retries. Live-subscribed hosts short-circuit cheaper further down.
+        if seen
+            .get(&hwnd_value)
+            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(30))
+        {
             return;
         }
+        seen.insert(hwnd_value, StdInstant::now());
     } else {
         return;
     }
@@ -347,25 +384,40 @@ fn ensure_scroll_subscription(hwnd_value: isize) {
 /// and refreshes the timestamp so the entry stays fresh for the whole scroll.
 #[cfg(windows)]
 fn scroll_event_writeback(hwnd_value: isize, axis_is_vertical: bool, percent: f64) {
+    let mut ratio_changed = false;
     if let Some(cache) = SCROLL_CACHE_STATIC.get() {
         if let Ok(mut cache) = cache.lock() {
-            let (ts, previous) = cache
+            let previous = cache
                 .entries
                 .get(&hwnd_value)
-                .copied()
-                .unwrap_or_else(|| (StdInstant::now(), None));
-            let _ = ts;
-            let mut state = previous.unwrap_or_default();
+                .and_then(|(_, state)| *state);
+            // issue #83: a first event with no prior probe must not report 0%
+            // viewport — default to full-window until a real probe fills it in.
+            let mut state = previous.unwrap_or_else(|| ScrollState {
+                x_view_percent: 100.0,
+                y_view_percent: 100.0,
+                ..Default::default()
+            });
             let ratio = (percent / 100.0) as f32;
-            if axis_is_vertical {
-                state.y_ratio = Some(ratio.clamp(0.0, 1.0));
+            let clamped = ratio.clamp(0.0, 1.0);
+            let slot = if axis_is_vertical {
+                &mut state.y_ratio
             } else {
-                state.x_ratio = Some(ratio.clamp(0.0, 1.0));
-            }
+                &mut state.x_ratio
+            };
+            let old = *slot;
+            *slot = Some(clamped);
+            // issue #83: anchored patches follow live scroll — wake a repaint
+            // when the ratio actually moved instead of waiting for the next
+            // 33ms poll cycle.
+            ratio_changed = old.map(|v| (v - clamped).abs() > 1e-4).unwrap_or(true);
             cache
                 .entries
                 .insert(hwnd_value, (StdInstant::now(), Some(state)));
         }
+    }
+    if ratio_changed {
+        crate::overlay::request_repaint();
     }
 }
 
@@ -388,9 +440,17 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
 
     // Keep subscribed elements + handlers alive for the daemon lifetime. Bounded
     // by distinct host hwnd count; entries for dead hosts cost a dead COM stub.
-    let mut keepalive: Vec<(UIElement, UIPropertyChangedEventHandler)> = Vec::new();
+    let mut keepalive: Vec<(isize, UIElement, UIPropertyChangedEventHandler)> = Vec::new();
 
     while let Ok(hwnd_value) = rx.recv() {
+        // Sweep keepalive for dead hosts (issue #83): a closed window's COM stub
+        // is useless, and a reused hwnd must be allowed to re-subscribe cleanly.
+        keepalive.retain(|(hwnd, _, _)| unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsWindow(
+                Some(windows::Win32::Foundation::HWND(*hwnd as *mut core::ffi::c_void)),
+            )
+            .as_bool()
+        });
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), String> {
                 let host = automation
@@ -432,12 +492,18 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
                     )
                     .map_err(|e| format!("AddPropertyChangedEventHandler failed: {e}"))?;
 
-                keepalive.push((scrollable, handler));
+                keepalive.push((hwnd_value, scrollable, handler));
                 Ok(())
             },
         ));
         match registered {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
+                    if let Ok(mut set) = active.lock() {
+                        set.insert(hwnd_value);
+                    }
+                }
+            }
             Ok(Err(e)) => eprintln!(
                 "[inframe-layer1] scroll subscription for hwnd {hwnd_value:#x}: {e}"
             ),

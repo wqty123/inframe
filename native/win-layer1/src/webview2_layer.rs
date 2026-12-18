@@ -171,6 +171,43 @@ mod platform {
         });
     }
 
+    /// Patch ids whose component is rendered by the host page (issue #83): the
+    /// authoritative "L1 owns this" set — covers every forwarded kind
+    /// (quiz/quizDeck/diagram/chart/table/figure) instead of sniffing fields.
+    static L1_OWNED_IDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+
+    fn l1_ids() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        L1_OWNED_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    pub fn l1_register(id: &str) {
+        if !id.is_empty() {
+            if let Ok(mut set) = l1_ids().lock() {
+                set.insert(id.to_string());
+            }
+        }
+    }
+
+    pub fn l1_unregister(id: &str) {
+        if let Ok(mut set) = l1_ids().lock() {
+            set.remove(id);
+        }
+    }
+
+    pub fn l1_clear_owned() {
+        if let Ok(mut set) = l1_ids().lock() {
+            set.clear();
+        }
+    }
+
+    pub fn l1_owns_id(id: &str) -> bool {
+        l1_ids()
+            .lock()
+            .map(|set| set.contains(id))
+            .unwrap_or(false)
+    }
+
     /// True once the host page has signalled readiness — L1-owned rendering is actually
     /// visible, so native fallback rendering of the same component may be suppressed.
     pub fn is_live() -> bool {
@@ -447,7 +484,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, pump_outbox, queue_json, queue_mouse_forward, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_mouse_forward, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -476,3 +513,17 @@ pub fn queue_mouse_forward(_kind: i32, _x: i32, _y: i32) {}
 
 #[cfg(not(windows))]
 pub fn set_visible(_visible: bool) {}
+
+#[cfg(not(windows))]
+pub fn l1_register(_id: &str) {}
+
+#[cfg(not(windows))]
+pub fn l1_unregister(_id: &str) {}
+
+#[cfg(not(windows))]
+pub fn l1_clear_owned() {}
+
+#[cfg(not(windows))]
+pub fn l1_owns_id(_id: &str) -> bool {
+    false
+}

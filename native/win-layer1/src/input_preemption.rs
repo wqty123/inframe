@@ -36,6 +36,9 @@ static KEYBOARD_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic:
 #[cfg(windows)]
 static DRIVER_INJECTION_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Hook-thread hover state for L1 hit-region move forwarding (issue #83).
+static L1_HOVER_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
 static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
     Mutex::new(None);
@@ -253,12 +256,28 @@ unsafe fn hook_thread_main() {
             let driver_ours = hook.flags & LLMHF_INJECTED == 0
                 && DRIVER_INJECTION_PENDING
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                        (n > 0).then_some(n - 1)
+                        // then(|| ..) not then_some(n - 1): the argument is eagerly
+                        // evaluated, so n=0 would compute 0-1 -> underflow panic inside
+                        // a non-unwinding hook callback -> process abort.
+                        (n > 0).then(|| n - 1)
                     })
                     .is_ok();
             if !is_self_injected && !driver_ours && hook.flags & LLMHF_INJECTED == 0 {
                 match wparam.0 as u32 {
-                    WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
+                    WM_MOUSEMOVE => {
+                        note_physical_input("mouse", "physical_mouse_move");
+                        // L1 hover forwarding (issue #83 upgrade A): cursor moves over a
+                        // hosted component are relayed into the WebView so crosshair/glow
+                        // tracking works — the event itself is NEVER swallowed (the
+                        // underlying app still sees the move; zero behavioral change).
+                        // A leave is synthesized once on region exit so the page can
+                        // clear hover state; tracking stays lock-free on the hook path.
+                        let inside = crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y);
+                        let was_inside = L1_HOVER_INSIDE.swap(inside, Ordering::Relaxed);
+                        if inside || was_inside {
+                            crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
+                        }
+                    }
                     WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
                         // Interactive-card routing BEFORE preemption bookkeeping (issue #74):
                         // a click consumed by a quiz card is not a physical-input preemption
@@ -315,7 +334,7 @@ unsafe fn hook_thread_main() {
             let driver_ours = !hook.flags.contains(LLKHF_INJECTED)
                 && DRIVER_INJECTION_PENDING
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                        (n > 0).then_some(n - 1)
+                        (n > 0).then(|| n - 1)
                     })
                     .is_ok();
             if !is_self_injected
@@ -388,7 +407,7 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
         DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = crate::input_backends::interception_mouse_move(x, y) {
             let _ = DRIVER_INJECTION_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n > 0).then_some(n - 1)
+                (n > 0).then(|| n - 1)
             });
             tracing::warn!("interception mouse move failed, falling back to SendInput: {e}");
         } else {
@@ -550,7 +569,7 @@ pub fn inject_key_scancode_tagged(scan: u16, e0: bool, up: bool) -> Result<(), S
         DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = crate::input_backends::interception_key(scan, e0, up) {
             let _ = DRIVER_INJECTION_PENDING
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then_some(n - 1));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1));
             tracing::warn!("interception key failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -597,7 +616,7 @@ pub fn inject_mouse_button_tagged(button: &str, down: bool) -> Result<(), String
         let result = crate::input_backends::interception_button(button, down);
         if let Err(e) = result {
             let _ = DRIVER_INJECTION_PENDING
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then_some(n - 1));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1));
             tracing::warn!("interception button failed, falling back to SendInput: {e}");
         } else {
             return Ok(());

@@ -515,7 +515,15 @@ mod platform {
                     return Some(pattern.select().is_ok());
                 }
                 if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIExpandCollapsePattern>() {
-                    return Some(pattern.expand().is_ok());
+                    // Two-state toggle (issue #83): clicking an already-expanded dropdown
+                    // or tree node must collapse it, not blindly re-expand.
+                    use uiautomation::types::ExpandCollapseState;
+                    let state = pattern.get_state().unwrap_or(ExpandCollapseState::Collapsed);
+                    return Some(if state == ExpandCollapseState::Expanded {
+                        pattern.collapse().is_ok()
+                    } else {
+                        pattern.expand().is_ok()
+                    });
                 }
                 let walker = automation.get_control_view_walker().ok()?;
                 current = walker.get_parent(&el).ok();
