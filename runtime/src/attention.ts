@@ -324,7 +324,10 @@ export class AttentionEngine {
         // stillness; after ~2-3s without moving, deliberate gaze wins.
         const pointerAgeMs = this.lastPointer ? nowTs - this.lastPointer.ts : 10_000;
         const stillnessDecay = Math.exp(-pointerAgeMs / 1_500);
-        score += inside ? 4.0 * stillnessDecay : -(dist * dist) / (2 * 60 * 60);
+        // The ENTIRE pointer term decays with stillness (issue #78): decaying only the
+        // inside-bonus left the quadratic distance penalty at full strength, so a mouse
+        // parked 600px away for 8s still crushed active gaze by 30+ log-odds.
+        score += stillnessDecay * (inside ? 4.0 : -(dist * dist) / (2 * 60 * 60));
       }
       if (activeSelection) {
         hasEvidence = true;
@@ -392,19 +395,27 @@ export class AttentionEngine {
     let reversals = 0;
     let previousDirection = 0;
     let previousX: number | undefined;
+    let previousY: number | undefined;
     let previousTs: TimestampMs | undefined;
     for (const sample of trail) {
-      if (previousX !== undefined && previousTs !== undefined) {
+      if (previousX !== undefined && previousY !== undefined && previousTs !== undefined) {
         const dt = Math.max(1, sample.ts - previousTs);
         const dx = sample.x - previousX;
+        const dy = sample.y - previousY;
         // Ignore tremor/noise; require a meaningful horizontal saccade.
         if (Math.abs(dx) / dt > 0.12 && Math.abs(dx) > 12) {
           const direction = Math.sign(dx);
-          if (previousDirection !== 0 && direction !== previousDirection) reversals += 1;
+          // Line-return exclusion (issue #78): normal reading sweeps right, then snaps
+          // back left AND DOWN to the next line. That is fluent reading, not cognitive
+          // blockage — only same-line re-reads (small backward jump, no downward move)
+          // count as regression saccades.
+          const isLineReturn = direction < 0 && (dx < -120 || dy > 10);
+          if (!isLineReturn && previousDirection !== 0 && direction !== previousDirection) reversals += 1;
           previousDirection = direction;
         }
       }
       previousX = sample.x;
+      previousY = sample.y;
       previousTs = sample.ts;
     }
     const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze.dwellMs : 0;

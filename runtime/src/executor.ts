@@ -10,7 +10,8 @@ export type ExecutorErrorCode =
   | 'PROTECTED_TARGET_BLOCKED'
   | 'CONFIRMATION_REQUIRED'
   | 'CONFIRMATION_REJECTED'
-  | 'PREEMPTED';
+  | 'PREEMPTED'
+  | 'ROLLBACK_PARTIAL';
 
 export class ExecutorError extends Error {
   constructor(
@@ -109,7 +110,16 @@ export class ReversibleExecutor {
 
       await action.commit();
       touched = true;
-      this.committed.push(action);
+      // Only reversible actions enter the rollback stack (issue #78): pushing an
+      // irreversible action meant its guaranteed-to-throw rollback() aborted the whole
+      // LIFO unwind, silently abandoning every reversible action beneath it.
+      if (action.op.irreversible !== true) {
+        this.committed.push(action);
+        // Bounded stack: long sessions must not grow memory without limit.
+        while (this.committed.length > 64) {
+          this.committed.shift();
+        }
+      }
     } catch (err) {
       if (touched) {
         await action.rollback();
@@ -133,10 +143,23 @@ export class ReversibleExecutor {
 
   async rollbackAll(): Promise<number> {
     let count = 0;
+    // Collect per-action failures instead of aborting the chain (issue #78): one wedged
+    // rollback must never strand every reversible action beneath it.
+    const failures: unknown[] = [];
     while (this.committed.length > 0) {
       const action = this.committed.pop()!;
-      await action.rollback();
-      count += 1;
+      try {
+        await action.rollback();
+        count += 1;
+      } catch (err) {
+        failures.push(err);
+      }
+    }
+    if (failures.length > 0) {
+      throw new ExecutorError(
+        'ROLLBACK_PARTIAL',
+        `${failures.length} rollback step(s) failed after ${count} succeeded`,
+      );
     }
     return count;
   }

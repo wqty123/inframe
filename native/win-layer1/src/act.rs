@@ -172,6 +172,10 @@ mod platform {
 
     pub struct ActionExecutor {
         prepared: Mutex<HashMap<String, PreparedAction>>,
+        /// Committed actions awaiting possible rollback (issue #78): commit consumes the
+        /// one-shot prepared token and archives the state here — replaying an old token
+        /// becomes impossible and memory stays bounded.
+        committed: Mutex<std::collections::VecDeque<(String, PreparedAction)>>,
     }
 
     impl Default for ActionExecutor {
@@ -184,6 +188,7 @@ mod platform {
         pub fn new() -> Self {
             Self {
                 prepared: Mutex::new(HashMap::new()),
+                committed: Mutex::new(std::collections::VecDeque::new()),
             }
         }
 
@@ -266,16 +271,23 @@ mod platform {
         }
 
         pub fn commit(&self, token: &str) -> Result<(), String> {
-            let state = {
-                let prepared = self
+            let action = {
+                let mut prepared = self
                     .prepared
                     .lock()
                     .map_err(|_| "prepared action mutex poisoned".to_string())?;
-                let action = prepared
-                    .get(token)
-                    .ok_or_else(|| "unknown prepared action token".to_string())?;
-                clone_state(&action.state)
+                prepared
+                    .remove(token)
+                    .ok_or_else(|| "unknown prepared action token".to_string())?
             };
+            let state = clone_state(&action.state);
+            // Archive for potential rollback in a bounded queue (oldest evicted first).
+            if let Ok(mut committed) = self.committed.lock() {
+                committed.push_back((token.to_string(), action));
+                while committed.len() > 64 {
+                    committed.pop_front();
+                }
+            }
             match state {
                 PreparedState::PointerMove {
                     to_x,
@@ -303,12 +315,26 @@ mod platform {
         }
 
         pub fn rollback(&self, token: &str) -> Result<(), String> {
-            let action = self
-                .prepared
-                .lock()
-                .map_err(|_| "prepared action mutex poisoned".to_string())?
-                .remove(token)
-                .ok_or_else(|| "unknown prepared action token".to_string())?;
+            let action = {
+                let mut committed = self
+                    .committed
+                    .lock()
+                    .map_err(|_| "committed action mutex poisoned".to_string())?;
+                match committed.iter().position(|(t, _)| t == token) {
+                    Some(index) => committed.remove(index).expect("index exists").1,
+                    None => {
+                        // Preview-stage rollback: commit never ran, so no system mutation
+                        // exists to undo — just release the prepared state and report
+                        // success rather than failing the executor's cleanup path.
+                        if let Ok(mut prepared) = self.prepared.lock() {
+                            if prepared.remove(token).is_some() {
+                                return Ok(());
+                            }
+                        }
+                        return Err("unknown committed action token".to_string());
+                    }
+                }
+            };
             match action.state {
                 PreparedState::PointerMove { from_x, from_y, .. } => {
                     crate::input_preemption::inject_mouse_move_tagged(from_x, from_y)?;
@@ -324,6 +350,11 @@ mod platform {
         pub fn discard(&self, token: &str) {
             if let Ok(mut prepared) = self.prepared.lock() {
                 prepared.remove(token);
+            }
+            if let Ok(mut committed) = self.committed.lock() {
+                if let Some(index) = committed.iter().position(|(t, _)| t == token) {
+                    committed.remove(index);
+                }
             }
         }
     }
