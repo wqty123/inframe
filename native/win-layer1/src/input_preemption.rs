@@ -217,20 +217,19 @@ unsafe fn hook_thread_main() {
                 match wparam.0 as u32 {
                     WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
                     WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
-                        note_physical_input("mouse", "physical_mouse_button_or_wheel");
-                        // Zero-focus-loss quiz routing (issue #70): left clicks are
-                        // passively hit-tested against interactive overlay cards. The
-                        // click itself is never consumed — it lands on the app beneath.
+                        // Interactive-card routing BEFORE preemption bookkeeping (issue #74):
+                        // a click consumed by a quiz card is not a physical-input preemption
+                        // event — it must neither advance INPUT_EVENT_SEQ nor emit input.nack,
+                        // otherwise answering a quiz kills a concurrently prepared act.
                         if wparam.0 as u32 == WM_LBUTTONDOWN {
                             // Interactive-card routing (issue #72): when a click lands on a
                             // quiz option the overlay consumes the down/up pair — otherwise
                             // the same click would punch through to the PDF/browser beneath
                             // and trigger link jumps or text-selection damage. Focus is still
                             // never stolen: the window is WS_EX_NOACTIVATE, so swallowing the
-                            // input cannot activate anything. Non-blocking hit-test only —
-                            // a contended registry must never stall the global hook.
-                            if crate::overlay::quiz_hit_test_nonblocking(hook.pt.x, hook.pt.y) {
-                                crate::overlay::quiz_handle_click(hook.pt.x, hook.pt.y);
+                            // input cannot activate anything. Fully non-blocking try_lock
+                            // handling — a contended registry must never stall the global hook.
+                            if crate::overlay::quiz_try_handle_click(hook.pt.x, hook.pt.y) {
                                 crate::overlay::request_repaint();
                                 QUIZ_CLICK_SWALLOWED.store(1, Ordering::SeqCst);
                                 return LRESULT(1);
@@ -241,6 +240,9 @@ unsafe fn hook_thread_main() {
                                 return LRESULT(1);
                             }
                         }
+                        // Reaching here means the input was not consumed by an interactive
+                        // card — genuine physical input that preempts automation.
+                        note_physical_input("mouse", "physical_mouse_button_or_wheel");
                     }
                     _ => {}
                 }

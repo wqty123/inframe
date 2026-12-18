@@ -47,6 +47,25 @@ export class OverlaySurfaceManager {
         if (!existing) break;
         const replacement = op.content ?? existing.content;
         const content = `${replacement}${op.contentDelta ?? ''}`;
+        // Streaming rich payloads (issue #74): quiz/image/leaderTo ride along with
+        // delta/ready, and diagram deltas accumulate exactly like the Rust compositor —
+        // otherwise spatial commits and workspace remounts restore empty shells.
+        const mergedDiagram = (() => {
+          if (op.diagram === undefined) return existing.diagram;
+          const base = existing.diagram ?? { format: op.diagram.format };
+          let mergedContent = base.content;
+          if (op.diagram.content !== undefined) {
+            mergedContent = op.diagram.content;
+          }
+          if (op.diagram.contentDelta !== undefined) {
+            mergedContent = `${mergedContent ?? ''}${op.diagram.contentDelta}`;
+          }
+          return {
+            ...base,
+            format: op.diagram.format ?? base.format,
+            ...(mergedContent !== undefined ? { content: mergedContent } : {}),
+          } as NonNullable<UpsertPaintOp['diagram']>;
+        })();
         const next: UpsertPaintOp = {
           ...existing,
           content,
@@ -56,6 +75,10 @@ export class OverlaySurfaceManager {
           ...(op.anchor !== undefined ? { anchor: op.anchor } : {}),
           ...(op.style !== undefined ? { style: op.style } : {}),
           ...(op.semantics !== undefined ? { semantics: op.semantics } : {}),
+          ...(op.image !== undefined ? { image: op.image } : {}),
+          ...(op.leaderTo !== undefined ? { leaderTo: op.leaderTo } : {}),
+          ...(op.quiz !== undefined ? { quiz: op.quiz } : {}),
+          ...(mergedDiagram !== undefined ? { diagram: mergedDiagram } : {}),
         };
         if (op.op === 'ready') {
           this.streams.set(op.streamId, 'ready');

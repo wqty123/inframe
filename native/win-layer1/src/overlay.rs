@@ -154,40 +154,60 @@ pub fn request_repaint() {}
 /// UiEvent. Pair-consumption of the click itself happens in the hook (issue #72).
 #[cfg(windows)]
 pub fn quiz_handle_click(x: i32, y: i32) {
+    quiz_try_handle_click(x, y);
+}
+
+#[cfg(not(windows))]
+pub fn quiz_handle_click(_x: i32, _y: i32) {}
+
+/// Fully non-blocking click handling for the WH_MOUSE_LL hook path: hit-test, selection
+/// toggle and event enqueue all happen under a single `try_lock` — a contended registry
+/// simply drops the click rather than stalling the global hook until Windows silently
+/// unloads it (issue #74). Returns true when the click hit a quiz option and was consumed.
+#[cfg(not(windows))]
+pub fn quiz_try_handle_click(_x: i32, _y: i32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn quiz_try_handle_click(x: i32, y: i32) -> bool {
+    let Ok(mut reg) = quiz_registry().try_lock() else {
+        return false;
+    };
     let mut hit: Option<(String, String)> = None;
-    if let Ok(mut reg) = quiz_registry().lock() {
-        for region in reg.regions.iter() {
-            if x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom {
-                hit = Some((region.patch_id.clone(), region.option_id.clone()));
-                break;
-            }
-        }
-        if let Some((patch_id, option_id)) = hit {
-            let multi = reg.multi_select.get(&patch_id).copied().unwrap_or(false);
-            let selected = reg.selections.entry(patch_id.clone()).or_default();
-            if selected.contains(&option_id) {
-                // Clicking an active option always deselects it.
-                selected.retain(|o| o != &option_id);
-            } else if multi {
-                selected.push(option_id.clone());
-            } else {
-                selected.clear();
-                selected.push(option_id.clone());
-            }
-            let snapshot = selected.clone();
-            reg.events.push(crate::protocol::UiEvent {
-                card_id: patch_id,
-                action: "quiz_submit".to_string(),
-                selected_ids: Some(snapshot),
-                latency_ms: None,
-                ts_ms: now_ms(),
-            });
-            if reg.events.len() > 64 {
-                let excess = reg.events.len() - 64;
-                reg.events.drain(0..excess);
-            }
+    for region in reg.regions.iter() {
+        if x >= region.rect.left && x < region.rect.right && y >= region.rect.top && y < region.rect.bottom {
+            hit = Some((region.patch_id.clone(), region.option_id.clone()));
+            break;
         }
     }
+    let Some((patch_id, option_id)) = hit else {
+        return false;
+    };
+    let multi = reg.multi_select.get(&patch_id).copied().unwrap_or(false);
+    let selected = reg.selections.entry(patch_id.clone()).or_default();
+    if selected.contains(&option_id) {
+        // Clicking an active option always deselects it.
+        selected.retain(|o| o != &option_id);
+    } else if multi {
+        selected.push(option_id.clone());
+    } else {
+        selected.clear();
+        selected.push(option_id.clone());
+    }
+    let snapshot = selected.clone();
+    reg.events.push(crate::protocol::UiEvent {
+        card_id: patch_id,
+        action: "quiz_submit".to_string(),
+        selected_ids: Some(snapshot),
+        latency_ms: None,
+        ts_ms: now_ms(),
+    });
+    if reg.events.len() > 64 {
+        let excess = reg.events.len() - 64;
+        reg.events.drain(0..excess);
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -1879,6 +1899,10 @@ mod platform {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
+        // Warm the shared font database before the first SVG arrives: the background scan
+        // takes 250-800ms, and starting it here means user-facing diagrams almost never
+        // hit the fontless first-render path at all (issue #74).
+        crate::diagram::prewarm_fontdb();
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = SetProcessDPIAware();
@@ -2486,9 +2510,21 @@ mod platform {
         let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let mut region: Option<HRGN> = None;
         for patch in patches.iter() {
-            let patch_rect = leader_aware_patch_bounds(patch);
+            let mut patch_rect = leader_aware_patch_bounds(patch);
             if patch_rect.width <= 0 || patch_rect.height <= 0 {
                 continue;
+            }
+            // Glint bloom must spill past the frame rect (issue #74): the window region
+            // hard-clips everything DWM composites, so without the same +45 expansion the
+            // dirty-rect pipeline uses, the outer glow is cut off at the window level no
+            // matter how correctly D2D renders it.
+            if patch.kind == OverlayPatchKind::Glint {
+                patch_rect = Rect {
+                    x: patch_rect.x - 45,
+                    y: patch_rect.y - 45,
+                    width: patch_rect.width + 90,
+                    height: patch_rect.height + 90,
+                };
             }
             if let Some(anchor) = patch.anchor {
                 for host_rect in visible_host_rects(anchor, hwnd) {

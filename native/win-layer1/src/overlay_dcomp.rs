@@ -59,7 +59,9 @@ pub struct DcompPipeline {
     needs_full_present: bool,
     prev_dirty: Vec<windows::Win32::Foundation::RECT>,
     blur_effect: Option<ID2D1Effect>,
-    glow_scratch: std::collections::HashMap<(u32, u32), ID2D1Bitmap1>,
+    /// Keyed by size+appearance: same-size glints with different colors/alphas must not
+    /// overwrite each other's scratch texture mid-frame (issue #74).
+    glow_scratch: std::collections::HashMap<(u32, u32, [u8; 3], u8, u16), ID2D1Bitmap1>,
 }
 
 impl DcompPipeline {
@@ -476,8 +478,15 @@ impl DcompPipeline {
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
             return false;
         }
+        let key = (
+            w,
+            h,
+            rgb,
+            (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+            (radius * 2.0) as u16,
+        );
         unsafe {
-            if !self.glow_scratch.contains_key(&(w, h)) {
+            if !self.glow_scratch.contains_key(&key) {
                 if self.glow_scratch.len() > 24 {
                     self.glow_scratch.clear();
                 }
@@ -493,12 +502,12 @@ impl DcompPipeline {
                 };
                 match self.context.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) {
                     Ok(bmp) => {
-                        self.glow_scratch.insert((w, h), bmp);
+                        self.glow_scratch.insert(key, bmp);
                     }
                     Err(_) => return false,
                 }
             }
-            let scratch = match self.glow_scratch.get(&(w, h)) {
+            let scratch = match self.glow_scratch.get(&key) {
                 Some(bmp) => bmp.clone(),
                 None => return false,
             };
@@ -540,7 +549,14 @@ impl DcompPipeline {
             return false;
         }
         unsafe {
-            let scratch = match self.glow_scratch.get(&(w, h)) {
+            let key = (
+                w,
+                h,
+                rgb,
+                (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+                (radius * 2.0) as u16,
+            );
+            let scratch = match self.glow_scratch.get(&key) {
                 Some(bmp) => bmp.clone(),
                 None => return false,
             };
