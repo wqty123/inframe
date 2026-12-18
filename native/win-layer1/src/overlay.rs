@@ -2694,15 +2694,62 @@ mod platform {
         if !changed || !crate::webview2_layer::is_live() {
             return;
         }
+        // Theme push (issue #83 upgrade B): sample ambient pixels under each
+        // component from the latest WGC frame so the page can adapt glass tint —
+        // hostBgRgb + dark/light polarity ride the same layout_sync envelope.
         let patches: Vec<serde_json::Value> = layout
             .iter()
             .map(|(id, x, y, w, h)| {
-                serde_json::json!({"id": id, "x": x, "y": y, "width": w, "height": h})
+                let theme = sample_component_theme(*x, *y, *w, *h);
+                match theme {
+                    Some((rgb, polarity)) => serde_json::json!({
+                        "id": id, "x": x, "y": y, "width": w, "height": h,
+                        "hostBgRgb": rgb, "hostPolarity": polarity,
+                    }),
+                    None => serde_json::json!({"id": id, "x": x, "y": y, "width": w, "height": h}),
+                }
             })
             .collect();
         crate::webview2_layer::queue_json(
             serde_json::json!({"kind": "layout_sync", "patches": patches}).to_string(),
         );
+    }
+
+    /// Average ambient colour under a page-space rect, sampled from the latest
+    /// WGC frame. Returns ([r,g,b], "dark"|"light") or None when no frame is
+    /// available yet. Runs on the overlay thread — pixel reads stay inside the
+    /// shared lock per the zero-copy Arc discipline.
+    #[cfg(windows)]
+    fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<([u8; 3], &'static str)> {
+        let shared = crate::sense::global_capture_shared()?;
+        let pixels = shared.pixels.lock().ok()?;
+        let frame = pixels.as_ref()?;
+        // The WGC frame is primary-monitor space (origin 0,0); page-space rects
+        // are virtual-origin-subtracted, so map back to screen coordinates first.
+        // Components on secondary monitors simply won't sample (rect off-frame).
+        let (vx, vy) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        };
+        let sample = crate::sense::sample_visual_region_bgra(
+            frame.width,
+            frame.height,
+            frame.bgra.as_slice(),
+            crate::protocol::VisualSampleRequest {
+                rect: crate::protocol::Rect {
+                    x: x + vx,
+                    y: y + vy,
+                    width: w,
+                    height: h,
+                },
+                margin_px: 0,
+            },
+        )?;
+        let [r, g, b] = sample.background_rgb;
+        let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+        Some(([r, g, b], if luminance < 128.0 { "dark" } else { "light" }))
     }
 
     fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {

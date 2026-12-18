@@ -80,7 +80,15 @@ move/resize, document scroll) and pushes diffs:
 {
   "kind": "layout_sync",
   "patches": [
-    { "id": "pdf-derivatives-quiz", "x": 960, "y": 280, "width": 520, "height": 300 }
+    {
+      "id": "pdf-derivatives-quiz",
+      "x": 960,
+      "y": 280,
+      "width": 520,
+      "height": 300,
+      "hostBgRgb": [32, 34, 40],
+      "hostPolarity": "dark"
+    }
   ]
 }
 ```
@@ -97,6 +105,11 @@ move/resize, document scroll) and pushes diffs:
   treat as position-away/hidden until the next sync, never remove the DOM.
 - Initial position comes from the `component.rect` on render; layout_sync
   supersedes it on arrival.
+- `hostBgRgb` / `hostPolarity` are optional per-patch fields (upgrade B): the
+  daemon samples the WGC frame under each component and reports the average
+  ambient colour plus a `dark`/`light` polarity. Absent when no capture frame
+  exists yet — the page must keep working without them and may ignore them until
+  its theme adaptation lands.
 
 ### 3.2 Lifecycle (required)
 

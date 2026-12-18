@@ -405,6 +405,16 @@ mod platform {
         hotkey_join: Mutex<Option<JoinHandle<()>>>,
     }
 
+    /// Global handle to the live capture shared state (issue #83 theme push):
+    /// lets the overlay thread sample ambient pixels under L1 components without
+    /// routing through the IPC-owned SenseHandle.
+    static CAPTURE_SHARED_GLOBAL: std::sync::OnceLock<Arc<CaptureShared>> =
+        std::sync::OnceLock::new();
+
+    pub fn global_capture_shared() -> Option<Arc<CaptureShared>> {
+        CAPTURE_SHARED_GLOBAL.get().cloned()
+    }
+
     impl SenseHandle {
         pub fn start() -> Result<Self, String> {
             let shared = Arc::new(CaptureShared {
@@ -412,6 +422,7 @@ mod platform {
                 pixels: Mutex::new(None),
                 frame_seq: AtomicU64::new(0),
             });
+            let _ = CAPTURE_SHARED_GLOBAL.set(shared.clone());
             start_capture(shared.clone())?;
             let hotkey_events = Arc::new(Mutex::new(Vec::new()));
             let hotkey_stop = Arc::new(AtomicBool::new(false));
@@ -1195,7 +1206,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{FramePixels, SenseHandle};
+pub use platform::{global_capture_shared, FramePixels, SenseHandle};
 
 #[cfg(not(windows))]
 #[derive(Clone)]
