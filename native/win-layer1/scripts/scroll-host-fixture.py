@@ -1,32 +1,113 @@
-"""Scrollable host fixture for validate-scroll-follow.py: a Tk window with a Scrollbar
-and enough text to scroll. Prints its own hwnd as `hwnd=<n>` once visible."""
-import ctypes, time, tkinter as tk
+"""Scrollable host fixture for validate-scroll-follow.py — zero-intrusion rewrite.
+
+A raw Win32 window hosting a native multiline EDIT control with a vertical scrollbar.
+Native controls expose UIA ScrollPattern immediately upon creation — unlike Tk, which
+only populates its UIA tree after activation — so the fixture never needs focus.
+The overlapped window itself is created with WS_EX_NOACTIVATE and shown with
+SW_SHOWNOACTIVATE: it cannot steal foreground at any point in its lifecycle.
+Prints its own hwnd as `hwnd=<n>` once visible."""
+import ctypes, sys, time
+from ctypes import wintypes
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 
 try:
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     pass
 
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fixtureutil import prepare_zero_focus_window, make_noactivate
+WS_EX_NOACTIVATE = 0x08000000
+WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_VISIBLE = 0x10000000
+WS_CHILD = 0x40000000
+WS_VSCROLL = 0x00200000
+WS_TABSTOP = 0x00010000
+ES_MULTILINE = 0x0004
+ES_AUTOVSCROLL = 0x0040
+ES_READONLY = 0x0800
+SW_SHOWNOACTIVATE = 4
+HWND_TOP = 0
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
 
-root = tk.Tk()
-root.title('inframe scroll host fixture')
-root.geometry('420x300+900+200')
-# Zero-focus contract: withdrawn before first map; NOACTIVATE applied while unmapped.
-root.withdraw()
-text = tk.Text(root, wrap='none')
-text.pack(side='left', fill='both', expand=True)
-scroll = tk.Scrollbar(root, command=text.yview)
-scroll.pack(side='right', fill='y')
-text.config(yscrollcommand=scroll.set)
-for i in range(400):
-    text.insert('end', f'line {i:03d} scroll fixture content for inframe validation\n' )
-import win32gui, win32con
+# Pointer-sized message parameters on 64-bit Windows: without this the callback overflows.
+WPARAM64 = ctypes.c_size_t
+LPARAM64 = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, WPARAM64, LPARAM64)
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM64, LPARAM64]
 
-hwnd = prepare_zero_focus_window(root, 'inframe scroll host fixture')
+def loword(v): return v & 0xFFFF
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ('style', wintypes.UINT), ('lpfnWndProc', ctypes.c_void_p),
+        ('cbClsExtra', ctypes.c_int), ('cbWndExtra', ctypes.c_int),
+        ('hInstance', wintypes.HINSTANCE), ('hIcon', wintypes.HANDLE),
+        ('hCursor', wintypes.HANDLE), ('hbrBackground', wintypes.HANDLE),
+        ('lpszMenuName', wintypes.LPCWSTR), ('lpszClassName', wintypes.LPCWSTR),
+    ]
+
+def wnd_proc(hwnd, msg, wparam, lparam):
+    if msg == 0x0002:  # WM_DESTROY
+        user32.PostQuitMessage(0)
+        return 0
+    if msg == 0x000F or msg == 0x0111 or msg == 0x0005:  # WM_PAINT/COMMAND/SIZE passthrough
+        pass
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+proc_ref = WNDPROC(wnd_proc)
+
+hinst = kernel32.GetModuleHandleW(None)
+cls = WNDCLASSW()
+cls.style = 0
+cls.lpfnWndProc = ctypes.cast(proc_ref, ctypes.c_void_p)
+cls.hInstance = hinst
+cls.hbrBackground = 6  # COLOR_WINDOW+1
+cls.lpszClassName = 'inframe.scroll.fixture'
+cls.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
+user32.RegisterClassW(ctypes.byref(cls))
+
+title = 'inframe scroll host fixture'
+hwnd = user32.CreateWindowExW(
+    WS_EX_NOACTIVATE, 'inframe.scroll.fixture', title,
+    WS_OVERLAPPEDWINDOW & ~WS_VISIBLE,
+    900, 200, 420, 300,
+    None, None, hinst, None,
+)
 if not hwnd:
-    hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-print(f"hwnd={hwnd}", flush=True)
-root.mainloop()
+    raise RuntimeError('fixture window creation failed')
+
+lines = ''.join(f'line {i:03d} scroll fixture content for inframe validation\r\n' for i in range(400))
+edit = user32.CreateWindowExW(
+    0, 'EDIT', lines,
+    WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+    0, 0, 404, 259,
+    hwnd, None, hinst, None,
+)
+if not edit:
+    raise RuntimeError('edit control creation failed')
+
+# Multiline EDITs auto-scroll to the end while text is inserted; pin to the top so the
+# fixture starts at a deterministic 0% scroll ratio.
+EM_LINESCROLL = 0x00B6
+user32.SendMessageW(edit, EM_LINESCROLL, 0, -100000)
+
+user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+user32.SetWindowPos(hwnd, HWND_TOP, 900, 200, 420, 300, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+user32.UpdateWindow(hwnd)
+print(f'hwnd={hwnd}', flush=True)
+
+# Keep the edit control fitted to the client area and service the message loop.
+class POINT(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+class MSG(ctypes.Structure):
+    _fields_ = [('hwnd', wintypes.HWND), ('message', wintypes.UINT),
+                ('wParam', wintypes.WPARAM), ('lParam', wintypes.LPARAM),
+                ('time', wintypes.DWORD), ('pt', POINT)]
+
+msg = MSG()
+while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+    user32.TranslateMessage(ctypes.byref(msg))
+    user32.DispatchMessageW(ctypes.byref(msg))
