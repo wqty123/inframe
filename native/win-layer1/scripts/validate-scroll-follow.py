@@ -13,7 +13,9 @@ try:
 except Exception:
     pass
 ctypes.windll.user32.FindWindowExW.restype = ctypes.c_void_p
+ctypes.windll.user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p]
 ctypes.windll.user32.SendMessageW.restype = ctypes.c_ssize_t
+ctypes.windll.user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--hwnd', type=int, required=True)

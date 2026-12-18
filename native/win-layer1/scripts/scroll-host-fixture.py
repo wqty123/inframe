@@ -40,8 +40,17 @@ WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, WPA
 user32.DefWindowProcW.restype = ctypes.c_ssize_t
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM64, LPARAM64]
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
 user32.CreateWindowExW.restype = ctypes.c_void_p
+user32.CreateWindowExW.argtypes = [
+    ctypes.c_ulong, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+]
 user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.UpdateWindow.argtypes = [ctypes.c_void_p]
 
 def loword(v): return v & 0xFFFF
 
