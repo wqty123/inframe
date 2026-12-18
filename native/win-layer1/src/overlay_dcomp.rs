@@ -222,7 +222,16 @@ impl DcompPipeline {
                         }
                         Err(e) => tracing::warn!("dcomp init: CreateAnimation failed: {e}"),
                     }
-                    if let Err(e) = unsafe { visual.AddVisual(&gv, true, None) } {
+                    // Explicit z-order reference (issue #81 regression): NULL-reference
+                    // insertAbove semantics are ambiguous — use the L1 visual (or fall back
+                    // to NULL) as the concrete reference so the glint is guaranteed above it.
+                    let insertion = unsafe {
+                        match l1_visual.as_ref() {
+                            Some(l1) => visual.AddVisual(&gv, true, l1),
+                            None => visual.AddVisual(&gv, true, None),
+                        }
+                    };
+                    if let Err(e) = insertion {
                         tracing::warn!("dcomp init: glint visual insertion failed: {e}");
                     } else {
                         glint_visual = Some(gv);
