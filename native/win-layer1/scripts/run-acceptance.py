@@ -37,6 +37,37 @@ def _lock_fresh() -> bool:
         return False
 
 
+# --- User-activity idle gate (hard red line) -------------------------------------
+# The fixture windows and SetForegroundWindow/SetCursorPos probes in this suite steal
+# focus and move the physical cursor BY DESIGN. Running them while the user is at the
+# machine is forbidden. Every agent runs this same script, so the gate is enforced
+# here structurally: refuse to start unless the user has been idle for 5 minutes.
+# Override only for fully unattended machines: --ignore-user-presence.
+import ctypes
+
+
+def user_idle_ms() -> int:
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [('cbSize', ctypes.c_uint), ('dwTime', ctypes.c_ulong)]
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+        return 0
+    return ctypes.windll.kernel32.GetTickCount() - lii.dwTime
+
+
+def enforce_idle_gate(argv, threshold_ms: int = 5 * 60 * 1000) -> None:
+    if '--ignore-user-presence' in argv or os.environ.get('INFRAME_ACCEPTANCE_UNATTENDED') == '1':
+        return
+    idle = user_idle_ms()
+    if idle < threshold_ms:
+        print(json.dumps({
+            'error': 'user-active',
+            'detail': f'user input seen {idle/1000:.0f}s ago; acceptance tests steal focus and move the cursor, so they only run after {threshold_ms//60000}min of idle. Retry later or pass --ignore-user-presence on unattended machines.',
+        }))
+        sys.exit(3)
+
+
 def acquire_suite_lock(max_wait_s: float = 20 * 60) -> None:
     """Wait until no other orchestrator holds the suite lock, then take it.
     The holder refreshes the lock mtime continuously while running."""
@@ -183,6 +214,7 @@ def ensure_capture_visible_daemon():
     return False
 
 def main():
+    enforce_idle_gate(sys.argv)
     report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
     acquire_suite_lock()
     results = {}
