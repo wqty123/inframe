@@ -147,9 +147,18 @@
     return null;
   }
 
+  // Layout scale (issue #73/#91 measured on PMv2 host): the composition
+  // controller's output is NOT DPI-scaled by DWM — one CSS px lands on one
+  // physical composition pixel. Paint/layout coordinates are physical px, so
+  // the correct mapping is identity. window.devicePixelRatio remains the
+  // browser's rendering density only — using it for layout double-shrinks
+  // geometry by exactly the display scale factor.
+  function layoutScale() {
+    return 1;
+  }
+
   function cssRect(rect, coordinateSpace) {
-    const dpr = window.devicePixelRatio || 1;
-    const scale = coordinateSpace === 'viewportCssPixels' ? 1 : dpr;
+    const scale = coordinateSpace === 'viewportCssPixels' ? 1 : layoutScale();
     return {
       x: Number(rect.x) / scale,
       y: Number(rect.y) / scale,
@@ -1178,7 +1187,7 @@
 
   function collectHitRegions() {
     const regions = [];
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = layoutScale(); // hit geometry must match layout space — physical px under identity mapping
     const pushRect = (node, componentId, regionId, action, extra = {}) => {
       const rect = node.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
@@ -1190,7 +1199,7 @@
         y: rect.y,
         width: rect.width,
         height: rect.height,
-        devicePixelRatio: dpr,
+        devicePixelRatio: window.devicePixelRatio || 1,
         physicalX: rect.x * dpr,
         physicalY: rect.y * dpr,
         physicalWidth: rect.width * dpr,
@@ -1249,7 +1258,7 @@
     // position (cheap, no internal relayout). Ids absent from the patch set mean
     // the rect resolved empty — hide, never remove.
     if (!Array.isArray(patches)) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = layoutScale();
     const seen = new Set();
     for (const patch of patches) {
       if (!patch || patch.id === undefined || patch.id === null) continue;
