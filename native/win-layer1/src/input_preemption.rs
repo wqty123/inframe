@@ -28,6 +28,13 @@ static MOUSE_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 static QUIZ_CLICK_SWALLOWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
 static KEYBOARD_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Count of in-flight driver-level (Interception) injected events (issue: CUA system-level
+/// input). Hardware-stack events carry no `dwExtraInfo` tag — indistinguishable from real
+/// input by design — so the hooks skip exactly the number of events we injected, via this
+/// counter. The suppression window is microseconds: a real event squeezing in is lost to
+/// preemption detection but never to delivery.
+#[cfg(windows)]
+static DRIVER_INJECTION_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
 static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
@@ -240,7 +247,16 @@ unsafe fn hook_thread_main() {
             // Precise self-injection filtering: events carrying the daemon's own
             // dwExtraInfo tag are always synthetic-ours regardless of flag quirks.
             let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
-            if !is_self_injected && hook.flags & LLMHF_INJECTED == 0 {
+            // Driver-injected events arrive flag-clean like real hardware; the pending
+            // counter tells our own injections apart. fetch_update-style decrement only
+            // when nonzero so real input never absorbs the accounting.
+            let driver_ours = hook.flags & LLMHF_INJECTED == 0
+                && DRIVER_INJECTION_PENDING
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n > 0).then_some(n - 1)
+                    })
+                    .is_ok();
+            if !is_self_injected && !driver_ours && hook.flags & LLMHF_INJECTED == 0 {
                 match wparam.0 as u32 {
                     WM_MOUSEMOVE => note_physical_input("mouse", "physical_mouse_move"),
                     WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
@@ -284,7 +300,14 @@ unsafe fn hook_thread_main() {
             // Same precise self-injection filter as the mouse hook: synthetic keys
             // carrying the daemon tag must never be misread as physical preemption.
             let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
+            let driver_ours = !hook.flags.contains(LLKHF_INJECTED)
+                && DRIVER_INJECTION_PENDING
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n > 0).then_some(n - 1)
+                    })
+                    .is_ok();
             if !is_self_injected
+                && !driver_ours
                 && !hook.flags.contains(LLKHF_INJECTED)
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
@@ -346,6 +369,20 @@ unsafe fn hook_thread_main() {
 /// so the preemption hooks can tell it apart from physical input exactly.
 #[cfg(windows)]
 pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
+    // CUA backend ladder (issue: system-level input): Interception driver events are
+    // indistinguishable from hardware — preferred whenever the filter driver is
+    // installed; tagged SendInput remains the fallback.
+    if crate::input_backends::interception_available() {
+        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = crate::input_backends::interception_mouse_move(x, y) {
+            let _ = DRIVER_INJECTION_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n > 0).then_some(n - 1)
+            });
+            tracing::warn!("interception mouse move failed, falling back to SendInput: {e}");
+        } else {
+            return Ok(());
+        }
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
@@ -389,6 +426,16 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
 /// INFRAME_INJECTED_TAG so the LL hooks filter it out.
 #[cfg(windows)]
 pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
+    if crate::input_backends::interception_available() {
+        DRIVER_INJECTION_PENDING.fetch_add(2, Ordering::SeqCst);
+        if let Err(e) = crate::input_backends::interception_click(button) {
+            // Release whatever portion did not land.
+            let _ = DRIVER_INJECTION_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
+            tracing::warn!("interception click failed, falling back to SendInput: {e}");
+        } else {
+            return Ok(());
+        }
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -427,6 +474,47 @@ pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
 /// Uses KEYEVENTF_UNICODE so arbitrary text (including CJK) injects without layout mapping.
 #[cfg(windows)]
 pub fn inject_text_tagged(text: &str) -> Result<(), String> {
+    // Driver-level ASCII typing first (hardware-level scan codes); characters that have
+    // no scan-code representation (CJK etc.) fall through to tagged SendInput.
+    let mut remainder: Option<String> = None;
+    if crate::input_backends::interception_available() {
+        // Pre-mark every event the backend is about to emit: 2 per ASCII char plus 2 for
+        // the Shift wrap when the layout needs it.
+        use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+        let mut events: u32 = 0;
+        let mut ascii_only = String::new();
+        let mut leftover = String::new();
+        for ch in text.chars() {
+            let packed: i16 = if ch.is_ascii() {
+                unsafe { VkKeyScanW(ch as u16) }
+            } else {
+                -1
+            };
+            if packed >= 0 {
+                events += 2 + if (packed >> 8) & 1 != 0 { 2 } else { 0 };
+                ascii_only.push(ch);
+            } else {
+                leftover.push(ch);
+            }
+        }
+        DRIVER_INJECTION_PENDING.fetch_add(events, Ordering::SeqCst);
+        match crate::input_backends::interception_text_ascii(&ascii_only) {
+            Ok(0) => {
+                if leftover.is_empty() {
+                    return Ok(());
+                }
+                remainder = Some(leftover);
+            }
+            _ => {
+                // Partial/failed path: drop any residue of marks, then the tagged path
+                // below re-injects the characters the driver could not cover.
+                let _ = DRIVER_INJECTION_PENDING
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
+                remainder = Some(text.to_string());
+            }
+        }
+    }
+    let text = remainder.as_deref().unwrap_or(text);
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     };
