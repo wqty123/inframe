@@ -17,16 +17,43 @@ scroll.pack(side='right', fill='y')
 text.config(yscrollcommand=scroll.set)
 for i in range(400):
     text.insert('end', f'line {i:03d} scroll fixture content for inframe validation\n' )
-root.update()
-hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-# winfo_id is the Tk child; find the top-level window handle through the title lookup instead.
-import win32gui
+# Zero-focus-fixture contract (user red line): the window must NEVER steal activation.
+# WS_EX_NOACTIVATE is applied before the first update()/map so even the initial show
+# cannot take focus; SW_SHOWNOACTIVATE reinforces it for every later restore.
+import win32gui, win32con
+
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
+
+def _deactivate(hwnd):
+    try:
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE)
+    except Exception:
+        pass
+
 found = []
 
 def enum(h, _):
-    if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h) == 'inframe scroll host fixture':
+    if win32gui.GetWindowText(h) == 'inframe scroll host fixture':
         found.append(h)
 
 win32gui.EnumWindows(enum, None)
-print(f"hwnd={found[0] if found else hwnd}", flush=True)
+for h in found:
+    _deactivate(h)
+
+root.update()
+
+# The initial map may precede the style bit on some Tk versions; reapply post-map and
+# strip activation again defensively. Never call SetForegroundWindow anywhere here.
+win32gui.EnumWindows(enum, None)
+for h in found:
+    _deactivate(h)
+    try:
+        win32gui.ShowWindow(h, win32con.SW_SHOWNOACTIVATE)
+    except Exception:
+        pass
+
+hwnd = found[0] if found else (ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id())
+print(f"hwnd={hwnd}", flush=True)
 root.mainloop()
