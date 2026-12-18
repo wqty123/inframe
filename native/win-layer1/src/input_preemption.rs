@@ -427,6 +427,41 @@ unsafe fn hook_thread_main() {
                 && !hook.flags.contains(LLKHF_INJECTED)
                 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
+                // Spatial ink typing (issue #96): when ink is active every keystroke
+                // routes into the page editor — swallowed so the host underneath
+                // never sees them. Enter/Esc are handled inside the page (submit /
+                // undo); the daemon only needs to forward faithfully.
+                if crate::spatial_ink::ink_active() {
+                    let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    crate::spatial_ink::ink_forward_key(hook.vkCode, down);
+                    return LRESULT(1);
+                }
+                // Space guard: a spacebar press with no editable text context opens
+                // ink at the cursor — consumed so it never reaches the desktop/PDF.
+                // Trigger policy (issue #96): `space` per spec default; `alt_space` for
+                // hosts where bare space is meaningful (video pause); `off` disables.
+                let ink_trigger_ok = match std::env::var("INFRAME_INK_TRIGGER")
+                    .unwrap_or_else(|_| "space".to_string())
+                    .as_str()
+                {
+                    "off" => false,
+                    "alt_space" => unsafe {
+                        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                            windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32,
+                        ) < 0
+                    },
+                    _ => true,
+                };
+                if hook.vkCode == u32::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0)
+                    && ink_trigger_ok
+                    && !crate::spatial_ink::foreground_is_text_editable()
+                {
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                        crate::spatial_ink::ink_activate_at(pt.x, pt.y);
+                    }
+                    return LRESULT(1);
+                }
                 if hook.vkCode == u32::from(VK_ESCAPE.0) {
                     // Esc over an L1 component (issue #84): the user is dismissing a
                     // card popup/hint, not cancelling the streaming layer — forward

@@ -115,6 +115,9 @@ export interface UiEvent {
     | 'chip_expand' | 'dismiss' | string;
   readonly selectedIds?: readonly string[];
   readonly latencyMs?: number;
+  /** Structured payload for rich interactions — issue #96 spatialInkPrompt carries
+   * `{ anchors: [{id,text,x,y,tsMs}], submitTrigger, submittedAtMs }`. */
+  readonly data?: unknown;
   readonly tsMs: number;
 }
 

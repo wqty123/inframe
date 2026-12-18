@@ -410,6 +410,10 @@ pub struct UiEvent {
     pub selected_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    /// Structured payload for rich interactions (issue #96 spatialInkPrompt anchors,
+    /// live-surface state). Additive — legacy card events simply omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
     pub ts_ms: u64,
 }
 

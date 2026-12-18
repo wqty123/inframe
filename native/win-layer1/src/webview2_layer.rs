@@ -471,6 +471,26 @@ mod platform {
                                     PAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
                                     tracing::info!("L1 host page ready — flushing buffered messages");
                                 }
+                                if kind == "ink_state" {
+                                    // Page reports editor lifecycle — keeps the daemon hook
+                                    // routing in sync even if activation races a disconnect.
+                                    let active = value.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    crate::spatial_ink::ink_set_active(active);
+                                }
+                                if kind == "spatialInkPrompt" {
+                                    let anchors = value.get("anchors").cloned().unwrap_or(serde_json::Value::Null);
+                                    let trigger = value.get("submitTrigger").and_then(|v| v.as_str()).unwrap_or("enter").to_string();
+                                    crate::overlay::emit_ui_event_data(
+                                        "spatial-ink".to_string(),
+                                        "spatialInkPrompt".to_string(),
+                                        None,
+                                        Some(serde_json::json!({
+                                            "anchors": anchors,
+                                            "submitTrigger": trigger,
+                                            "submittedAtMs": value.get("submittedAtMs").cloned().unwrap_or(serde_json::Value::Null),
+                                        })),
+                                    );
+                                }
                                 if kind == "quiz_submit" || kind == "interaction" {
                                     let card_id = value
                                         .get("cardId")

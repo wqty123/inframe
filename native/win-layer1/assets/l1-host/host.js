@@ -1440,6 +1440,138 @@
     });
   }
 
+  // -----------------------------------------------------------------------
+  // Spatial ink typing (issue #96): frameless anywhere-typing. Blocks are bare
+  // transparent spans — no card, no background, no border; text prints straight
+  // onto the host visual. Key input arrives as ink_key JSON (daemon LL hook);
+  // v1 supports ASCII printable + editing keys. Enter submits every uncommitted
+  // block as one spatialInkPrompt; Esc removes the newest block.
+  // -----------------------------------------------------------------------
+  const inkState = {
+    blocks: [], // {id, x, y, text, node, tsMs}
+    shift: false,
+    seq: 0,
+  };
+
+  const VK_CHAR_MAP = {
+    186: [';', ':'], 187: ['=', '+'], 188: [',', '<'], 189: ['-', '_'], 190: ['.', '>'],
+    191: ['/', '?'], 192: ['`', '~'], 219: ['[', '{'], 220: ['\\', '|'], 221: [']', '}'], 222: ["'", '"'],
+  };
+
+  function vkToChar(vk, shift) {
+    if (vk >= 65 && vk <= 90) {
+      const base = String.fromCharCode(vk + 32);
+      return shift ? base.toUpperCase() : base;
+    }
+    if (vk >= 48 && vk <= 57) {
+      const shifted = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+      return shift ? shifted[vk - 48] : String.fromCharCode(vk);
+    }
+    if (vk >= 96 && vk <= 105) return String.fromCharCode(vk - 96 + 48); // numpad
+    if (vk === 32) return ' ';
+    const pair = VK_CHAR_MAP[vk];
+    if (pair) return shift ? pair[1] : pair[0];
+    return null;
+  }
+
+  function inkRenderBlock(block) {
+    // Zero-chrome ink: transparent text with a dual-tone shadow pair so it stays
+    // readable over light paper AND dark wallpaper without any backing box.
+    const textNode = block.node.firstChild;
+    if (textNode) textNode.textContent = block.text;
+  }
+
+  function inkActivate(message) {
+    const dpr = layoutScale();
+    const x = finiteNumber(message.x);
+    const y = finiteNumber(message.y);
+    if (x === null || y === null) return;
+    const node = el('div', 'l1-ink-block');
+    node.appendChild(document.createTextNode(''));
+    const caret = el('span', 'l1-ink-caret');
+    node.appendChild(caret);
+    // Composition output is dpi-scaled: css position = physical / dpr.
+    node.style.left = `${x / dpr}px`;
+    node.style.top = `${y / dpr}px`;
+    root.appendChild(node);
+    for (const block of inkState.blocks) {
+      block.node.classList.add('is-pending');
+    }
+    const block = {
+      id: `ink-${++inkState.seq}`,
+      x,
+      y,
+      text: '',
+      node,
+      tsMs: tsMs(),
+    };
+    inkState.blocks.push(block);
+  }
+
+  function inkDeactivate(notify) {
+    for (const block of inkState.blocks) {
+      block.node.remove();
+    }
+    inkState.blocks = [];
+    if (notify) {
+      post({ kind: 'ink_state', active: false });
+    }
+  }
+
+  function inkSubmit() {
+    const anchors = inkState.blocks
+      .filter((block) => block.text.trim().length > 0)
+      .map((block) => ({ id: block.id, text: block.text, x: block.x, y: block.y, tsMs: block.tsMs }));
+    if (anchors.length > 0) {
+      post({
+        kind: 'spatialInkPrompt',
+        anchors,
+        submittedAtMs: tsMs(),
+        submitTrigger: 'enter',
+      });
+    }
+    inkDeactivate(false);
+    post({ kind: 'ink_state', active: false });
+  }
+
+  function inkUndoLast() {
+    const block = inkState.blocks.pop();
+    if (!block) {
+      inkDeactivate(false);
+      post({ kind: 'ink_state', active: false });
+      return;
+    }
+    block.node.remove();
+    if (inkState.blocks.length === 0) {
+      post({ kind: 'ink_state', active: false });
+    }
+  }
+
+  function inkKey(message) {
+    const vk = Number(message.vk);
+    const down = message.down === true;
+    if (!Number.isFinite(vk)) return;
+    if (vk === 16) {
+      inkState.shift = down;
+      return;
+    }
+    if (!down) return;
+    if (vk === 13) { inkSubmit(); return; }
+    if (vk === 27) { inkUndoLast(); return; }
+    const block = inkState.blocks[inkState.blocks.length - 1];
+    if (!block) return;
+    if (vk === 8) {
+      block.text = block.text.slice(0, -1);
+      inkRenderBlock(block);
+      return;
+    }
+    const ch = vkToChar(vk, inkState.shift);
+    if (ch !== null && block.text.length < 500) {
+      block.text += ch;
+      inkRenderBlock(block);
+    }
+  }
+
   function handleLayoutSync(patches) {
     // protocol.md §3.3: daemon pushes resolved-rect diffs in page-space physical
     // pixels. Reposition via translate3d against the component's mount-time CSS
@@ -1608,6 +1740,15 @@
       }
       case 'lifecycle':
         handleLifecycle(message);
+        break;
+      case 'ink_activate':
+        inkActivate(message);
+        break;
+      case 'ink_key':
+        inkKey(message);
+        break;
+      case 'ink_deactivate':
+        inkDeactivate(true);
         break;
       case 'layout_sync':
         handleLayoutSync(message.patches);

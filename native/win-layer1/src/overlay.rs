@@ -158,12 +158,18 @@ pub fn request_repaint() {}
 /// hit-test path and the L1 WebView2 host page's reverse channel (issue #79).
 #[cfg(windows)]
 pub fn emit_ui_event(card_id: String, action: String, selected_ids: Option<Vec<String>>) {
+    emit_ui_event_data(card_id, action, selected_ids, None);
+}
+
+#[cfg(windows)]
+pub fn emit_ui_event_data(card_id: String, action: String, selected_ids: Option<Vec<String>>, data: Option<serde_json::Value>) {
     if let Ok(mut reg) = quiz_registry().lock() {
         reg.events.push(crate::protocol::UiEvent {
             card_id,
             action,
             selected_ids,
             latency_ms: None,
+            data,
             ts_ms: now_ms(),
         });
         if reg.events.len() > 64 {
@@ -227,6 +233,7 @@ pub fn quiz_try_handle_click(x: i32, y: i32) -> bool {
         action: "quiz_submit".to_string(),
         selected_ids: Some(snapshot),
         latency_ms: None,
+        data: None,
         ts_ms: now_ms(),
     });
     if reg.events.len() > 64 {
