@@ -84,6 +84,11 @@ input:focus-visible,
   min-width: 120px;
   min-height: 32px;
   pointer-events: none;
+  /* Boundary containment (issue #97): paint payloads are model/content-controlled —
+     nothing inside a component may escape its declared rect. overflow clips visual
+     overflow; the translate3d transform on positioned nodes already makes this box
+     the containing block for any position:fixed descendant. */
+  overflow: hidden;
   contain: layout style;
   font-size: calc(14px * var(--l1-font-scale));
 }

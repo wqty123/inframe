@@ -1081,6 +1081,28 @@ mod platform {
         // in the same instant. No polling, no powershell, no zombies.
         #[cfg(windows)]
         let child_job = crate::host::create_child_job().ok();
+        // Graceful disconnect degradation (issue #97): any exit path — client crash,
+        // write timeout, read error, panic-unwind through ? — must return the host to
+        // 100% native input pass-through. A dead client can never complete its drag or
+        // click, so capture state is always safe to reset; prepared act tokens are
+        // connection-scoped intent and die with the connection. Hit regions are NOT
+        // cleared here: they mirror on-screen components, which are durable spatial
+        // artifacts by design — a runtime restart rebinds them rather than ghosting.
+        struct DisconnectCleanup {
+            daemon: Arc<Layer1Daemon>,
+        }
+        impl Drop for DisconnectCleanup {
+            fn drop(&mut self) {
+                crate::input_preemption::reset_interaction_capture_state();
+                if let Ok(mut sequences) = self.daemon.prepared_input_sequences.lock() {
+                    sequences.clear();
+                }
+                tracing::info!("IPC client disconnected — input capture state and prepared tokens reset");
+            }
+        }
+        let _disconnect_cleanup = DisconnectCleanup {
+            daemon: Arc::clone(&daemon),
+        };
         let (read_half, mut write_half) = tokio::io::split(pipe);
         let mut lines = BufReader::new(read_half).lines();
         while let Some(line) = lines

@@ -48,6 +48,17 @@ static L1_DRAG_SINCE_MS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// #84): per-stroke accounting stays exact even for multi-stroke humanized
 /// sequences — injectors no longer pre-book events.
 #[cfg(windows)]
+/// Disconnect degradation (issue #97): when a control client vanishes mid-drag or
+/// mid-click, its capture state must not keep swallowing the user's physical input.
+/// Idempotent — safe to call on every pipe disconnect regardless of which client it was.
+pub fn reset_interaction_capture_state() {
+    #[cfg(windows)]
+    {
+        L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
+        QUIZ_CLICK_SWALLOWED.store(0, Ordering::SeqCst);
+    }
+}
+
 pub fn note_driver_injection_sent(count: u32) {
     DRIVER_INJECTION_PENDING.fetch_add(count, Ordering::SeqCst);
 }

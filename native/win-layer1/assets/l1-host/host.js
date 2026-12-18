@@ -759,28 +759,39 @@
     return wrap;
   }
 
+  // Whitelist sanitization (issue #97): DOMPurify (MIT, vendored offline) replaces
+  // the old blacklist — covering xlink:href/formaction/style-escape and SVG vectors.
+  // FORBID_TAGS keeps the component inside its declared rect: nothing may escape
+  // into fixed/overlay positioning contexts or inject document-level style.
   function sanitizeHtml(html) {
-    const template = document.createElement('template');
-    template.innerHTML = String(html ?? '');
-    const blocked = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'BASE', 'FOREIGNOBJECT']);
-    const walk = (node) => {
-      for (const child of [...node.children]) {
-        if (blocked.has(child.tagName)) {
-          child.remove();
-          continue;
-        }
-        for (const attr of [...child.attributes]) {
-          const name = attr.name.toLowerCase();
-          const value = attr.value.trim().toLowerCase();
-          if (name.startsWith('on') || name === 'srcdoc' || value.startsWith('javascript:') || value.startsWith('data:text/html')) {
-            child.removeAttribute(attr.name);
-          }
-        }
-        walk(child);
-      }
-    };
-    walk(template.content);
-    return template.innerHTML;
+    const input = String(html ?? '');
+    if (typeof DOMPurify !== 'undefined' && DOMPurify.sanitize) {
+      return DOMPurify.sanitize(input, {
+        FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'select', 'button', 'audio', 'video', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
+        FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'style'],
+        ALLOW_DATA_ATTR: false,
+        SAFE_FOR_TEMPLATES: true,
+      });
+    }
+    // Fallback when the vendored bundle is missing: strip everything risky by
+    // dropping the payload entirely rather than rendering unsanitized HTML —
+    // fail closed, never half-clean.
+    return '';
+  }
+
+  // SVG-flavored sanitization for mermaid/figure output: same whitelist engine but
+  // keeps SVG primitives while still stripping scripts, events and foreignObject.
+  function sanitizeSvg(svg) {
+    const input = String(svg ?? '');
+    if (typeof DOMPurify !== 'undefined' && DOMPurify.sanitize) {
+      return DOMPurify.sanitize(input, {
+        USE_PROFILES: { svg: true, svgFilters: true },
+        FORBID_TAGS: ['foreignObject', 'style'],
+        FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href'],
+        ALLOW_DATA_ATTR: false,
+      });
+    }
+    return '';
   }
 
   function renderFigure(component) {
@@ -793,7 +804,9 @@
     img.alt = String(spec.alt ?? spec.caption ?? component.content ?? 'figure');
     let imageError = '';
     if (format === 'svg' || content.trimStart().startsWith('<svg')) {
-      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`;
+      // Sanitize before encoding (issue #97): svg can carry script/foreignObject —
+      // inside an <img> it is inert anyway, but defense in depth costs nothing.
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizeSvg(content))}`;
     } else if (/^data:image\//i.test(content) || /^(\.\/|\/)/.test(content)) {
       img.src = content;
     } else if (/^(png|jpe?g|gif|webp|bmp)$/.test(format) && /^[a-z0-9+/=\r\n]+$/i.test(content) && content.length > 32) {
@@ -864,7 +877,7 @@
       if (!wrap.isConnected) return;
       wrap.textContent = '';
       const container = document.createElement('div');
-      container.innerHTML = result.svg;
+      container.innerHTML = sanitizeSvg(result.svg);
       wrap.appendChild(container);
       queueHitReport();
     }).catch((error) => {
