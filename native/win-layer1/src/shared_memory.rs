@@ -228,31 +228,40 @@ impl SharedMemoryBroker {
                 // kernel-object churn on the steady-state publish path.
                 // Nothing fits: create a fresh slot while under both the slot-count
                 // and byte budgets, else recycle the oldest slot's name generation.
-                let pick = slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| slot.capacity >= size)
-                    .min_by_key(|(_, slot)| slot.last_published)
-                    .map(|(idx, _)| idx);
+                // Ring discipline: prefer creating a fresh slot until the pool is
+                // full — clients need the TTL window to open+read a publication
+                // before its slot is recycled. Only once at slot-capacity or
+                // byte-budget do we reuse the least-recently-published slot that
+                // fits, giving ~RING_SLOTS intervening frames of read slack.
+                let live_bytes: usize =
+                    slots.iter().map(|slot| slot.capacity).sum();
+                let pool_full = slots.len() >= SHARED_MEMORY_RING_SLOTS
+                    || live_bytes + size > SHARED_MEMORY_BYTE_BUDGET;
+                let pick = if pool_full {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, slot)| slot.capacity >= size)
+                        .min_by_key(|(_, slot)| slot.last_published)
+                        .map(|(idx, _)| idx)
+                } else {
+                    None
+                };
                 let idx = match pick {
                     Some(idx) => idx,
                     None => {
-                        let live_bytes: usize =
-                            slots.iter().map(|slot| slot.capacity).sum();
-                        let can_grow = slots.len() < SHARED_MEMORY_RING_SLOTS
-                            && live_bytes + size <= SHARED_MEMORY_BYTE_BUDGET;
-                        // Budget or slot cap reached: recycle the oldest slot outright —
-                        // even if it is undersized, the pool must always admit the
-                        // newest frame or a giant payload could starve the ring forever.
-                        let idx = if can_grow {
-                            slots.len()
-                        } else {
+                        // Pool full but no slot fits: recycle the oldest slot
+                        // outright — even if undersized, the pool must always admit
+                        // the newest frame or a giant payload could starve the ring.
+                        let idx = if pool_full {
                             slots
                                 .iter()
                                 .enumerate()
                                 .min_by_key(|(_, slot)| slot.last_published)
                                 .map(|(idx, _)| idx)
                                 .unwrap_or(0)
+                        } else {
+                            slots.len()
                         };
                         let generation =
                             NEXT_RING_GENERATION.fetch_add(1, Ordering::Relaxed);
