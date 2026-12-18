@@ -5,7 +5,6 @@
 //! memory-mapping API, avoiding multi-megabyte Base64 JSON messages.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(windows)]
@@ -14,7 +13,6 @@ use std::time::{Duration, Instant};
 pub const SHARED_MEMORY_MAGIC: u32 = 0x494e_4652; // "INFR"
 pub const SHARED_MEMORY_VERSION: u32 = 1;
 pub const SHARED_MEMORY_HEADER_BYTES: usize = 64;
-static NEXT_SHARED_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +104,7 @@ mod platform {
             bytes
         }
 
-        pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
+        pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
             if offset + bytes.len() > self.size {
                 return Err(format!(
                     "shared memory payload {} at offset {} exceeds mapping {}",
@@ -151,17 +149,25 @@ use platform::OwnedSharedMemory;
 #[cfg(windows)]
 const SHARED_MEMORY_BYTE_BUDGET: usize = 96 * 1024 * 1024;
 
-struct BrokerEntry {
-    #[cfg(windows)]
-    created: Instant,
-    #[cfg(windows)]
-    size_bytes: usize,
-    #[cfg(windows)]
+/// Pre-allocated ring pool slot (issue #77 upgrade): a stable-named mapping reused
+/// across publications so steady-state publishing costs zero CreateFileMappingW/
+/// MapViewOfFile kernel churn. A slot is regenerated (new unique name) only when a
+/// payload exceeds its capacity or it is evicted for budget.
+#[cfg(windows)]
+struct RingSlot {
+    name: String,
+    capacity: usize,
     memory: std::sync::Arc<OwnedSharedMemory>,
+    last_published: Instant,
 }
 
+#[cfg(windows)]
+const SHARED_MEMORY_RING_SLOTS: usize = 8;
+static NEXT_RING_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 pub struct SharedMemoryBroker {
-    entries: Mutex<HashMap<String, BrokerEntry>>,
+    #[cfg(windows)]
+    slots: Mutex<Vec<RingSlot>>,
     #[cfg(windows)]
     ttl: Duration,
 }
@@ -175,7 +181,8 @@ impl Default for SharedMemoryBroker {
 impl SharedMemoryBroker {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            slots: Mutex::new(Vec::new()),
             #[cfg(windows)]
             ttl: Duration::from_secs(30),
         }
@@ -198,24 +205,10 @@ impl SharedMemoryBroker {
         if payload.len() > u32::MAX as usize - SHARED_MEMORY_HEADER_BYTES {
             return Err("shared memory payload is too large".into());
         }
-        let id = NEXT_SHARED_MEMORY_ID.fetch_add(1, Ordering::Relaxed);
-        let name = format!("Local\\inframe-{prefix}-{}-{id}", std::process::id());
         let size = SHARED_MEMORY_HEADER_BYTES + payload.len();
-        let descriptor = SharedMemoryDescriptor {
-            name: name.clone(),
-            size_bytes: size as u64,
-            header_bytes: SHARED_MEMORY_HEADER_BYTES as u32,
-            width,
-            height,
-            origin_x,
-            origin_y,
-            format: format.to_string(),
-            frame_seq,
-        };
 
         #[cfg(windows)]
         {
-            let mut memory = OwnedSharedMemory::create(&name, size)?;
             let header = encode_shared_memory_header(
                 width,
                 height,
@@ -224,47 +217,112 @@ impl SharedMemoryBroker {
                 payload.len() as u32,
                 frame_seq,
             );
-            // Write in two parts with no intermediate concatenated Vec (issue #65 P1):
-            // payload bytes first, then the header LAST with a release fence. A reader
-            // that validates the header's magic/seq therefore can never observe a new
-            // header paired with stale payload bytes — the dangling-read window is closed.
+            let name = {
+                let mut slots = self
+                    .slots
+                    .lock()
+                    .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
+                // TTL retire first: stale slots free capacity for reuse below.
+                slots.retain(|slot| slot.last_published.elapsed() < self.ttl);
+                // Pick the least-recently-published slot big enough to reuse — zero
+                // kernel-object churn on the steady-state publish path.
+                // Nothing fits: create a fresh slot while under both the slot-count
+                // and byte budgets, else recycle the oldest slot's name generation.
+                let pick = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.capacity >= size)
+                    .min_by_key(|(_, slot)| slot.last_published)
+                    .map(|(idx, _)| idx);
+                let idx = match pick {
+                    Some(idx) => idx,
+                    None => {
+                        let live_bytes: usize =
+                            slots.iter().map(|slot| slot.capacity).sum();
+                        let can_grow = slots.len() < SHARED_MEMORY_RING_SLOTS
+                            && live_bytes + size <= SHARED_MEMORY_BYTE_BUDGET;
+                        // Budget or slot cap reached: recycle the oldest slot outright —
+                        // even if it is undersized, the pool must always admit the
+                        // newest frame or a giant payload could starve the ring forever.
+                        let idx = if can_grow {
+                            slots.len()
+                        } else {
+                            slots
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, slot)| slot.last_published)
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(0)
+                        };
+                        let generation =
+                            NEXT_RING_GENERATION.fetch_add(1, Ordering::Relaxed);
+                        // Grow/recycle with a NEW unique name — a client holding the
+                        // previous mapping keeps its (stale but consistent) pages
+                        // instead of seeing the object swapped under it.
+                        let name = format!(
+                            "Local\\inframe-{prefix}-{}-s{idx}-g{generation}",
+                            std::process::id()
+                        );
+                        let memory = OwnedSharedMemory::create(&name, size)?;
+                        let slot = RingSlot {
+                            name,
+                            capacity: size,
+                            memory: std::sync::Arc::new(memory),
+                            last_published: Instant::now(),
+                        };
+                        if idx == slots.len() {
+                            slots.push(slot);
+                        } else {
+                            slots[idx] = slot;
+                        }
+                        idx
+                    }
+                };
+                let slot = &mut slots[idx];
+                slot.last_published = Instant::now();
+                slot.name.clone()
+            };
+
+            // Publish into the picked slot (seqlock discipline):
+            // 1. poison the header magic so any in-flight reader rejects the frame,
+            // 2. copy payload, 3. release-fence, 4. write the full valid header last.
+            // A reader validating magic/width/height/seq can never observe a new
+            // header paired with stale payload bytes.
+            let memory = {
+                let slots = self
+                    .slots
+                    .lock()
+                    .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
+                slots
+                    .iter()
+                    .find(|slot| slot.name == name)
+                    .map(|slot| std::sync::Arc::clone(&slot.memory))
+                    .ok_or_else(|| "ring slot vanished during publish".to_string())?
+            };
+            // SAFETY: slots are exclusively owned through the broker mutex while
+            // publishing; readers hold their own Arc and only ever read.
+            memory.write_at(0, &[0u8; 4])?;
+            std::sync::atomic::fence(Ordering::Release);
             memory.write_at(SHARED_MEMORY_HEADER_BYTES, payload)?;
             std::sync::atomic::fence(Ordering::Release);
             memory.write_at(0, &header)?;
-            let mut entries = self
-                .entries
-                .lock()
-                .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
-            entries.retain(|_, entry| entry.created.elapsed() < self.ttl);
-            // Byte-budget eviction (issue #77): evict oldest-first until the incoming
-            // frame fits the aggregate budget, so page-file usage stays bounded no
-            // matter how large individual captures get.
-            let mut live_bytes: usize = entries.values().map(|entry| entry.size_bytes).sum();
-            while live_bytes + size > SHARED_MEMORY_BYTE_BUDGET && !entries.is_empty() {
-                let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.created)
-                    .map(|(name, _)| name.clone())
-                else {
-                    break;
-                };
-                if let Some(evicted) = entries.remove(&oldest) {
-                    live_bytes = live_bytes.saturating_sub(evicted.size_bytes);
-                }
-            }
-            entries.insert(
+
+            let descriptor = SharedMemoryDescriptor {
                 name,
-                BrokerEntry {
-                    created: Instant::now(),
-                    size_bytes: size,
-                    memory: std::sync::Arc::new(memory),
-                },
-            );
+                size_bytes: size as u64,
+                header_bytes: SHARED_MEMORY_HEADER_BYTES as u32,
+                width,
+                height,
+                origin_x,
+                origin_y,
+                format: format.to_string(),
+                frame_seq,
+            };
             Ok(descriptor)
         }
         #[cfg(not(windows))]
         {
-            let _ = (descriptor, payload);
+            let _ = (payload, prefix, format, width, height, origin_x, origin_y, frame_seq);
             Err("Windows CreateFileMapping shared memory is only available on Windows".into())
         }
     }
@@ -278,11 +336,14 @@ impl SharedMemoryBroker {
             // Clone the Arc under the lock, copy outside it (issue #77): multi-megabyte
             // memcpy inside the mutex blocked every concurrent frame publication.
             let memory = {
-                let entries = self
-                    .entries
+                let slots = self
+                    .slots
                     .lock()
                     .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
-                entries.get(name).map(|entry| std::sync::Arc::clone(&entry.memory))
+                slots
+                    .iter()
+                    .find(|slot| slot.name == name)
+                    .map(|slot| std::sync::Arc::clone(&slot.memory))
             };
             Ok(memory.map(|memory| memory.read()))
         }
@@ -294,10 +355,17 @@ impl SharedMemoryBroker {
     }
 
     pub fn retained_count(&self) -> usize {
-        self.entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or(0)
+        #[cfg(windows)]
+        {
+            self.slots
+                .lock()
+                .map(|slots| slots.len())
+                .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
     }
 }
 
