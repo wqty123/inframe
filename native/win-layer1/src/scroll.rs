@@ -303,8 +303,209 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
     cached
 }
 
+// ---------------------------------------------------------------------------
+// Event-driven scroll tracking (issue #70 upgrade): after the first successful
+// probe discovers a scrollable UIA element inside a host, a dedicated COM thread
+// subscribes to its ScrollPercent property changes. Live ratio updates then land
+// in the cache with zero polling — the 33ms probe remains only as the
+// cold-start/discovery path and the fallback for plain Win32 scrollbar hosts
+// that never raise UIA events.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+static SCROLL_SUBSCRIPTIONS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+#[cfg(windows)]
+static SCROLL_SUBMIT: OnceLock<std::sync::mpsc::SyncSender<isize>> = OnceLock::new();
+
+/// Request an event subscription for a host after a successful probe. Deduped —
+/// subsequent calls for the same hwnd are free.
+#[cfg(windows)]
+fn ensure_scroll_subscription(hwnd_value: isize) {
+    let subscriptions = SCROLL_SUBSCRIPTIONS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut seen) = subscriptions.lock() {
+        if !seen.insert(hwnd_value) {
+            return;
+        }
+    } else {
+        return;
+    }
+    let sender = SCROLL_SUBMIT.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<isize>(64);
+        std::thread::Builder::new()
+            .name("inframe-scroll-events".to_string())
+            .spawn(move || scroll_subscription_thread(rx))
+            .expect("scroll subscription thread spawn");
+        tx
+    });
+    // A full queue means the thread is backed up; dropping the request is safe —
+    // polling fallback keeps working and the next successful probe retries.
+    let _ = sender.try_send(hwnd_value);
+}
+
+/// Partial cache update from a live UIA event: patches only the reported axis
+/// and refreshes the timestamp so the entry stays fresh for the whole scroll.
+#[cfg(windows)]
+fn scroll_event_writeback(hwnd_value: isize, axis_is_vertical: bool, percent: f64) {
+    if let Some(cache) = SCROLL_CACHE_STATIC.get() {
+        if let Ok(mut cache) = cache.lock() {
+            let (ts, previous) = cache
+                .entries
+                .get(&hwnd_value)
+                .copied()
+                .unwrap_or_else(|| (StdInstant::now(), None));
+            let _ = ts;
+            let mut state = previous.unwrap_or_default();
+            let ratio = (percent / 100.0) as f32;
+            if axis_is_vertical {
+                state.y_ratio = Some(ratio.clamp(0.0, 1.0));
+            } else {
+                state.x_ratio = Some(ratio.clamp(0.0, 1.0));
+            }
+            cache
+                .entries
+                .insert(hwnd_value, (StdInstant::now(), Some(state)));
+        }
+    }
+}
+
+/// Dedicated COM thread owning every scroll-percent subscription. A wedged
+/// remote provider can only stall subscription *setup* here — live events for
+/// already-registered elements still arrive on UIA worker threads, and the
+/// polling cache remains untouched.
+#[cfg(windows)]
+fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
+    use uiautomation::events::CustomPropertyChangedEventHandlerFn;
+    use uiautomation::types::{Handle as UiaHandle, TreeScope, UIProperty};
+    use uiautomation::variants::{Value, Variant};
+    use uiautomation::events::UIPropertyChangedEventHandler;
+    use uiautomation::{UIAutomation, UIElement};
+
+    let automation = match UIAutomation::new() {
+        Ok(automation) => automation,
+        Err(_) => return,
+    };
+
+    // Keep subscribed elements + handlers alive for the daemon lifetime. Bounded
+    // by distinct host hwnd count; entries for dead hosts cost a dead COM stub.
+    let mut keepalive: Vec<(UIElement, UIPropertyChangedEventHandler)> = Vec::new();
+
+    while let Ok(hwnd_value) = rx.recv() {
+        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), String> {
+                let host = automation
+                    .element_from_handle(UiaHandle::from(hwnd_value))
+                    .map_err(|e| format!("element_from_handle failed: {e}"))?;
+                let scrollable = find_scrollable_element(&automation, hwnd_value, &host)
+                    .ok_or_else(|| "no scrollable element under host".to_string())?;
+
+                let hwnd = hwnd_value;
+                let handler_fn: Box<CustomPropertyChangedEventHandlerFn> = Box::new(
+                    move |_sender: &UIElement, property: UIProperty, new_value: Variant| {
+                        let percent = match new_value.get_value() {
+                            Ok(Value::R8(v)) => v,
+                            Ok(Value::R4(v)) => v as f64,
+                            Ok(Value::I4(v)) => v as f64,
+                            _ => return Ok(()),
+                        };
+                        let vertical = property == UIProperty::ScrollVerticalScrollPercent;
+                        let horizontal =
+                            property == UIProperty::ScrollHorizontalScrollPercent;
+                        if vertical || horizontal {
+                            scroll_event_writeback(hwnd, vertical, percent);
+                        }
+                        Ok(())
+                    },
+                );
+                let handler = UIPropertyChangedEventHandler::from(handler_fn);
+
+                automation
+                    .add_property_changed_event_handler(
+                        &scrollable,
+                        TreeScope::Element,
+                        None,
+                        &handler,
+                        &[
+                            UIProperty::ScrollHorizontalScrollPercent,
+                            UIProperty::ScrollVerticalScrollPercent,
+                        ],
+                    )
+                    .map_err(|e| format!("AddPropertyChangedEventHandler failed: {e}"))?;
+
+                keepalive.push((scrollable, handler));
+                Ok(())
+            },
+        ));
+        match registered {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!(
+                "[inframe-layer1] scroll subscription for hwnd {hwnd_value:#x}: {e}"
+            ),
+            Err(_) => eprintln!(
+                "[inframe-layer1] scroll subscription panicked for hwnd {hwnd_value:#x}"
+            ),
+        }
+    }
+}
+
+/// Find a scrollable element inside the host: client-center point hit, then an
+/// ancestor walk bounded by the host runtime id — mirrors the probe strategy.
+#[cfg(windows)]
+fn find_scrollable_element(
+    automation: &uiautomation::UIAutomation,
+    hwnd_value: isize,
+    host: &uiautomation::UIElement,
+) -> Option<uiautomation::UIElement> {
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::Point;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let hwnd = HWND(hwnd_value as *mut core::ffi::c_void);
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let mut center = POINT {
+        x: (rect.right - rect.left) / 2,
+        y: (rect.bottom - rect.top) / 2,
+    };
+    if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
+        return None;
+    }
+    let hit = automation
+        .element_from_point(Point::new(center.x, center.y))
+        .ok()?;
+    let host_runtime = host.get_runtime_id().unwrap_or_default();
+    let mut current = Some(hit);
+    for _ in 0..14 {
+        let element = current?;
+        if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
+            if scroll_state_from_pattern(&pattern).is_some() {
+                return Some(element);
+            }
+        }
+        let runtime = element.get_runtime_id().unwrap_or_default();
+        if !runtime.is_empty() && runtime == host_runtime {
+            break;
+        }
+        let walker = automation.get_control_view_walker().ok()?;
+        current = walker.get_parent(&element).ok();
+        if current.is_none() {
+            break;
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
+    // A successful probe proves the host exposes UIA scroll info — hook live
+    // percent-change events so the ratio stays current with zero polling.
+    if state.is_some() {
+        ensure_scroll_subscription(hwnd_value);
+    }
     if let Some(cache) = SCROLL_CACHE_STATIC.get() {
         if let Ok(mut cache) = cache.lock() {
             cache.entries.insert(hwnd_value, (StdInstant::now(), state));
