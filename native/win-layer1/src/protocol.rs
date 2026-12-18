@@ -795,6 +795,10 @@ mod tests {
             leader_to: None,
             quiz: None,
             diagram: None,
+            quiz_deck: None,
+            chart: None,
+            table: None,
+            figure: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -817,6 +821,10 @@ mod tests {
             leader_to: Some(LeaderPoint { x: 5.0, y: 6.0 }),
             quiz: None,
             diagram: None,
+            quiz_deck: None,
+            chart: None,
+            table: None,
+            figure: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);

@@ -659,6 +659,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         apply_patch_operation(
@@ -676,6 +680,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -707,6 +715,10 @@ mod tests {
                 leader_to: Some(LeaderPoint { x: 40.0, y: 2.0 }),
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
@@ -724,6 +736,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         assert_eq!(patches[0].content, "a+b");
@@ -743,6 +759,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         assert_eq!(patches[0].content, "a+b+c");
@@ -785,6 +805,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
             Some(image.clone()),
         );
@@ -803,6 +827,10 @@ mod tests {
                 leader_to: None,
                 quiz: None,
                 diagram: None,
+                quiz_deck: None,
+                chart: None,
+                table: None,
+                figure: None,
             },
         );
         assert_eq!(patches[0].image_pixels, Some(image));
