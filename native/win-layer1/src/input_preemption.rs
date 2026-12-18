@@ -39,6 +39,14 @@ static DRIVER_INJECTION_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomi
 /// Hook-thread hover state for L1 hit-region move forwarding (issue #83).
 static L1_HOVER_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Called by the interception backend AFTER each successful stroke send (issue
+/// #84): per-stroke accounting stays exact even for multi-stroke humanized
+/// sequences — injectors no longer pre-book events.
+#[cfg(windows)]
+pub fn note_driver_injection_sent(count: u32) {
+    DRIVER_INJECTION_PENDING.fetch_add(count, Ordering::SeqCst);
+}
+
 type PhysicalInputCancelCallback = Arc<dyn Fn() + Send + Sync>;
 static PHYSICAL_INPUT_CANCEL_CALLBACK: Mutex<Option<PhysicalInputCancelCallback>> =
     Mutex::new(None);
@@ -449,11 +457,7 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
     // indistinguishable from hardware — preferred whenever the filter driver is
     // installed; tagged SendInput remains the fallback.
     if crate::input_backends::interception_available() {
-        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = crate::input_backends::interception_mouse_move(x, y) {
-            let _ = DRIVER_INJECTION_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n > 0).then(|| n - 1)
-            });
+        if let Err(e) = crate::input_backends::interception_mouse_move_humanized(x, y) {
             tracing::warn!("interception mouse move failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -503,10 +507,7 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
 #[cfg(windows)]
 pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
     if crate::input_backends::interception_available() {
-        DRIVER_INJECTION_PENDING.fetch_add(2, Ordering::SeqCst);
         if let Err(e) = crate::input_backends::interception_click(button) {
-            // Release whatever portion did not land.
-            let _ = DRIVER_INJECTION_PENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
             tracing::warn!("interception click failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -550,11 +551,7 @@ pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
 #[cfg(windows)]
 pub fn inject_scroll_tagged(delta_y: i32, delta_x: i32) -> Result<(), String> {
     if crate::input_backends::interception_available() {
-        let events = (delta_y != 0) as u32 + (delta_x != 0) as u32;
-        DRIVER_INJECTION_PENDING.fetch_add(events, Ordering::SeqCst);
         if let Err(e) = crate::input_backends::interception_scroll(delta_y, delta_x) {
-            let _ = DRIVER_INJECTION_PENDING
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
             tracing::warn!("interception scroll failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -611,10 +608,7 @@ pub fn inject_scroll_tagged(delta_y: i32, delta_x: i32) -> Result<(), String> {
 #[cfg(windows)]
 pub fn inject_key_scancode_tagged(scan: u16, e0: bool, up: bool) -> Result<(), String> {
     if crate::input_backends::interception_available() {
-        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = crate::input_backends::interception_key(scan, e0, up) {
-            let _ = DRIVER_INJECTION_PENDING
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1));
             tracing::warn!("interception key failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -657,11 +651,8 @@ pub fn inject_key_scancode_tagged(scan: u16, e0: bool, up: bool) -> Result<(), S
 #[cfg(windows)]
 pub fn inject_mouse_button_tagged(button: &str, down: bool) -> Result<(), String> {
     if crate::input_backends::interception_available() {
-        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
         let result = crate::input_backends::interception_button(button, down);
         if let Err(e) = result {
-            let _ = DRIVER_INJECTION_PENDING
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1));
             tracing::warn!("interception button failed, falling back to SendInput: {e}");
         } else {
             return Ok(());
@@ -711,10 +702,10 @@ pub fn inject_text_tagged(text: &str) -> Result<(), String> {
     // no scan-code representation (CJK etc.) fall through to tagged SendInput.
     let mut remainder: Option<String> = None;
     if crate::input_backends::interception_available() {
-        // Pre-mark every event the backend is about to emit: 2 per ASCII char plus 2 for
-        // the Shift wrap when the layout needs it.
+        // Split ASCII (driver-typed, per-stroke pending counted at send) from
+        // characters with no scan-code representation (CJK) that fall through to
+        // the tagged SendInput path below.
         use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
-        let mut events: u32 = 0;
         let mut ascii_only = String::new();
         let mut leftover = String::new();
         for ch in text.chars() {
@@ -724,13 +715,11 @@ pub fn inject_text_tagged(text: &str) -> Result<(), String> {
                 -1
             };
             if packed >= 0 {
-                events += 2 + if (packed >> 8) & 1 != 0 { 2 } else { 0 };
                 ascii_only.push(ch);
             } else {
                 leftover.push(ch);
             }
         }
-        DRIVER_INJECTION_PENDING.fetch_add(events, Ordering::SeqCst);
         match crate::input_backends::interception_text_ascii(&ascii_only) {
             Ok(0) => {
                 if leftover.is_empty() {
@@ -739,10 +728,6 @@ pub fn inject_text_tagged(text: &str) -> Result<(), String> {
                 remainder = Some(leftover);
             }
             _ => {
-                // Partial/failed path: drop any residue of marks, then the tagged path
-                // below re-injects the characters the driver could not cover.
-                let _ = DRIVER_INJECTION_PENDING
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
                 remainder = Some(text.to_string());
             }
         }

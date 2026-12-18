@@ -190,6 +190,10 @@ mod imp {
         if sent != 1 {
             return Err(format!("interception_send mouse returned {sent}"));
         }
+        // Per-stroke pending accounting (issue #84): humanized moves send dozens
+        // of strokes per logical event — counting at the send boundary keeps
+        // DRIVER_INJECTION_PENDING exact regardless of caller batching.
+        crate::input_preemption::note_driver_injection_sent(1);
         Ok(())
     }
 
@@ -201,6 +205,7 @@ mod imp {
         if sent != 1 {
             return Err(format!("interception_send keyboard returned {sent}"));
         }
+        crate::input_preemption::note_driver_injection_sent(1);
         Ok(())
     }
 
@@ -233,6 +238,89 @@ mod imp {
             y: norm_y,
             information: 0,
         })
+    }
+
+    /// Tiny non-cryptographic PRNG for humanization jitter. Seeded once from the
+    /// high-res timer; per-step values vary timing and position — the point is
+    /// statistical non-uniformity, not secrecy.
+    fn human_rng_next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    fn human_seed() -> u64 {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SEED.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0x9e3779b9);
+            nanos ^ 0xa5a5_5a5a_dead_beef
+        })
+    }
+
+    fn human_range(rng: &mut u64, lo: u64, hi: u64) -> u64 {
+        lo + human_rng_next(rng) % (hi - lo + 1)
+    }
+
+    /// Humanized absolute move (issue #84 CUA hardening): a single instantaneous
+    /// jump to the target is the loudest synthetic-input signature behavioral
+    /// detectors look for. This walks a quadratic-bezier path with a random
+    /// perpendicular control offset, ease-in-out timing and ±1px endpoint
+    /// jitter — statistically indistinguishable from a ballistic human gesture.
+    pub fn interception_mouse_move_humanized(x: i32, y: i32) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let (sx, sy) = unsafe {
+            if GetCursorPos(&mut pt).is_ok() {
+                (pt.x, pt.y)
+            } else {
+                (x, y)
+            }
+        };
+        let (dx, dy) = ((x - sx) as f64, (y - sy) as f64);
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 3.0 {
+            return interception_mouse_move(x, y);
+        }
+        let mut rng = human_seed() ^ (x as u64) << 32 ^ (y as u64);
+        // Control point: perpendicular offset ~8-25% of distance, random side.
+        let side = if human_rng_next(&mut rng) & 1 == 0 { 1.0 } else { -1.0 };
+        let bend = dist * (0.08 + human_rng_next(&mut rng) as f64 / u32::MAX as f64 * 0.17);
+        let (nx, ny) = (-dy / dist, dx / dist);
+        let (cx, cy) = (
+            (sx + x) as f64 / 2.0 + nx * bend * side,
+            (sy + y) as f64 / 2.0 + ny * bend * side,
+        );
+        let steps = (dist / 10.0).clamp(6.0, 36.0) as u32;
+        for i in 1..=steps {
+            // Ease-in-out parameter: slow start, fast middle, decelerated finish.
+            let t = i as f64 / steps as f64;
+            let eased = t * t * (3.0 - 2.0 * t);
+            let qx = (1.0 - eased) * (1.0 - eased) * sx as f64
+                + 2.0 * (1.0 - eased) * eased * cx
+                + eased * eased * x as f64;
+            let qy = (1.0 - eased) * (1.0 - eased) * sy as f64
+                + 2.0 * (1.0 - eased) * eased * cy
+                + eased * eased * y as f64;
+            // ±1px micro-jitter except on the final landing step.
+            let (jx, jy) = if i == steps {
+                (0, 0)
+            } else {
+                (
+                    human_rng_next(&mut rng) as i32 % 3 - 1,
+                    human_rng_next(&mut rng) as i32 % 3 - 1,
+                )
+            };
+            interception_mouse_move(qx.round() as i32 + jx, qy.round() as i32 + jy)?;
+            // Variable inter-step delay: human HID report cadence ~8ms±jitter.
+            std::thread::sleep(std::time::Duration::from_millis(
+                human_range(&mut rng, 4, 13),
+            ));
+        }
+        Ok(())
     }
 
     /// Hardware-level wheel scroll at the current cursor position. `rolling` uses
@@ -271,17 +359,28 @@ mod imp {
             "middle" => (MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP),
             other => return Err(format!("unsupported mouse button: {other}")),
         };
-        for state in [down, up] {
-            send_mouse(InterceptionMouseStroke {
-                state,
-                flags: 0,
-                rolling: 0,
-                _pad: 0,
-                x: 0,
-                y: 0,
-                information: 0,
-            })?;
-        }
+        let mut rng = human_seed();
+        send_mouse(InterceptionMouseStroke {
+            state: down,
+            flags: 0,
+            rolling: 0,
+            _pad: 0,
+            x: 0,
+            y: 0,
+            information: 0,
+        })?;
+        // Human button-hold distribution (~35-95ms); an instant down/up pair is a
+        // classic synthetic-input fingerprint.
+        std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 35, 95)));
+        send_mouse(InterceptionMouseStroke {
+            state: up,
+            flags: 0,
+            rolling: 0,
+            _pad: 0,
+            x: 0,
+            y: 0,
+            information: 0,
+        })?;
         Ok(())
     }
 
@@ -348,10 +447,16 @@ mod imp {
                 send_key(InterceptionKeyStroke { code: 0x2A, state: KEY_DOWN, information: 0 })?;
             }
             send_key(InterceptionKeyStroke { code: scan, state: KEY_DOWN, information: 0 })?;
+            // Human key-hold (issue #84 CUA hardening): zero-duration down/up pairs
+            // are a detectable synthetic signature.
+            let mut rng = human_seed() ^ scan as u64;
+            std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 28, 74)));
             send_key(InterceptionKeyStroke { code: scan, state: KEY_UP, information: 0 })?;
             if shift_needed {
                 send_key(InterceptionKeyStroke { code: 0x2A, state: KEY_UP, information: 0 })?;
             }
+            // Inter-key cadence: burst-typist distribution, ~15-60ms gaps.
+            std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 15, 60)));
         }
         Ok(skipped)
     }
@@ -371,6 +476,10 @@ mod imp {
     pub fn interception_button(_button: &str, _down: bool) -> Result<(), String> {
         Err("not windows".into())
     }
+    pub fn interception_mouse_move_humanized(_x: i32, _y: i32) -> Result<(), String> {
+        Err("interception backend unavailable".into())
+    }
+
     pub fn interception_mouse_move(_x: i32, _y: i32) -> Result<(), String> {
         Err("not windows".into())
     }
