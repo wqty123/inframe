@@ -1719,6 +1719,13 @@ mod platform {
                 // Prepare glint glow scratches OUTSIDE the frame batch: D2D forbids
                 // retargeting inside BeginDraw/EndDraw, so the blur inputs render in
                 // their own batches up front (issue #71).
+                // GPU breathing glint (issue #79 upgrade A): the first glint per frame is
+                // routed into the dedicated visual whose sinusoidal opacity animation runs
+                // on the compositor with zero per-breath CPU repaints. Additional glints
+                // fall back to static in-frame rendering.
+                pipeline.glint_frame_begin();
+                let mut breathing_glint_routed = false;
+                let mut first_glint_prepare_done = false;
                 for patch in patches.iter() {
                     if patch.kind == OverlayPatchKind::Glint {
                         let patch_rect = resolved_patch_rect(patch);
@@ -1734,17 +1741,41 @@ mod platform {
                         let h = rect.bottom - rect.top;
                         let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
                         let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                        pipeline.prepare_glow(rect, radius, accent, opacity * 0.35, deviation);
+                        let is_first_glint = !first_glint_prepare_done;
+                        first_glint_prepare_done = true;
+                        if !breathing_glint_routed {
+                            breathing_glint_routed = pipeline.set_breathing_glint(
+                                rect.left,
+                                rect.top,
+                                w,
+                                h,
+                                radius,
+                                accent,
+                                opacity,
+                                deviation,
+                            );
+                        }
+                        // The routed glint renders in its own visual; its scratch would be
+                        // wasted work. Extra glints still need theirs for in-frame fallback.
+                        if !(is_first_glint && breathing_glint_routed) {
+                            pipeline.prepare_glow(rect, radius, accent, opacity * 0.35, deviation);
+                        }
                     }
                 }
+                let mut first_glint_skipped = false;
                 let presented = if pipeline.begin_frame() {
                     for patch in patches.iter() {
+                        if breathing_glint_routed && patch.kind == OverlayPatchKind::Glint && !first_glint_skipped {
+                            first_glint_skipped = true;
+                            continue; // Lives in the breathing visual this frame.
+                        }
                         composite_patch_dcomp(pipeline, patch, origin_x, origin_y);
                     }
                     pipeline.end_frame(&dirty)
                 } else {
                     false
                 };
+                pipeline.glint_frame_end();
                 if presented {
                     strip_layered_style(hwnd);
                     true

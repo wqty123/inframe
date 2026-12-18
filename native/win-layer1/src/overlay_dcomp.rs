@@ -32,13 +32,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT_PARAMETERS,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -60,6 +60,17 @@ pub struct DcompPipeline {
     prev_dirty: Vec<windows::Win32::Foundation::RECT>,
     blur_effect: Option<ID2D1Effect>,
     l1_visual: Option<IDCompositionVisual>,
+    dxgi_factory: IDXGIFactory2,
+    d3d_unknown: windows::core::IUnknown,
+    /// Dedicated per-glint visual (issue #79 upgrade A): the attention glint's glow is
+    /// rendered once into a small standalone swapchain mounted here, and the breathing
+    /// pulse is a GPU-side sinusoidal opacity animation — zero CPU repaints per breath.
+    glint_visual: Option<IDCompositionVisual>,
+    glint_animation: Option<IDCompositionAnimation>,
+    glint_swapchain: Option<IDXGISwapChain1>,
+    glint_surface_key: Option<(u32, u32, [u8; 3], u8, u16)>,
+    glint_frame_key: Option<(i32, i32, u32, u32, [u8; 3], u8, u16, u8)>,
+    glint_seen_this_frame: bool,
     /// Keyed by size+appearance: same-size glints with different colors/alphas must not
     /// overwrite each other's scratch texture mid-frame (issue #74).
     glow_scratch: std::collections::HashMap<(u32, u32, [u8; 3], u8, u16), ID2D1Bitmap1>,
@@ -170,6 +181,56 @@ impl DcompPipeline {
                 }
             }
 
+            // Breathing glint visual + sinusoidal opacity animation (issue #79 upgrade A):
+            // the pulse runs entirely on the compositor GPU thread — no per-breath CPU
+            // repaint, no dirty rect churn. Inserted above the ink content.
+            let mut glint_visual = None;
+            let mut glint_animation = None;
+            match device.CreateVisual() {
+                Ok(gv) => {
+                    match device.CreateAnimation() {
+                        Ok(anim) => {
+                            let configured = unsafe {
+                                // A sinusoidal segment oscillates indefinitely on its own —
+                                // no repeat segment needed (and a negative repeat duration
+                                // is E_INVALIDARG). Frequency 0.3Hz, amplitude 0.28 around
+                                // bias 0.72: the glint breathes between 44% and 100% alpha.
+                                anim.Reset()
+                                    .and_then(|()| anim.AddSinusoidal(0.0, 0.72, 0.28, 0.30, 0.0))
+                                    .and_then(|()| anim.End(1.0e9, 0.72))
+                            };
+                            match configured {
+                                Ok(()) => {
+                                    // Animated opacity lives on the effect group assigned to
+                                    // the visual, not on the visual itself (DComp object model).
+                                    match device.CreateEffectGroup() {
+                                        Ok(effect_group) => {
+                                            let attached = unsafe {
+                                                effect_group.SetOpacity(&anim)
+                                                    .and_then(|()| gv.SetEffect(&effect_group))
+                                            };
+                                            if let Err(e) = attached {
+                                                tracing::warn!("dcomp init: glint opacity effect attach failed: {e}");
+                                            }
+                                        }
+                                        Err(e) => tracing::warn!("dcomp init: CreateEffectGroup failed: {e}"),
+                                    }
+                                    glint_animation = Some(anim);
+                                }
+                                Err(e) => tracing::warn!("dcomp init: glint animation curve failed: {e}"),
+                            }
+                        }
+                        Err(e) => tracing::warn!("dcomp init: CreateAnimation failed: {e}"),
+                    }
+                    if let Err(e) = unsafe { visual.AddVisual(&gv, true, None) } {
+                        tracing::warn!("dcomp init: glint visual insertion failed: {e}");
+                    } else {
+                        glint_visual = Some(gv);
+                    }
+                }
+                Err(e) => tracing::warn!("dcomp init: glint visual creation failed: {e}"),
+            }
+
             if let Err(e) = device.Commit() { tracing::warn!("dcomp init: Commit failed: {e}"); return None; }
 
             // The device context binds directly to swapchain back buffers; D2D draws
@@ -221,6 +282,14 @@ impl DcompPipeline {
             blur_effect: None,
             glow_scratch: std::collections::HashMap::new(),
             l1_visual,
+            dxgi_factory: factory,
+            d3d_unknown,
+            glint_visual,
+            glint_animation,
+            glint_swapchain: None,
+            glint_surface_key: None,
+            glint_frame_key: None,
+            glint_seen_this_frame: false,
             })
         }
     }
@@ -237,6 +306,173 @@ impl DcompPipeline {
             Some(v) => windows::core::Interface::as_raw(v) as *mut core::ffi::c_void,
             None => core::ptr::null_mut(),
         }
+    }
+
+    /// Reset the per-frame glint sighting flag. Call before compositing a frame's patches.
+    pub fn glint_frame_begin(&mut self) {
+        self.glint_seen_this_frame = false;
+    }
+
+    /// Route the frame's attention glint into the dedicated breathing visual (issue #79
+    /// upgrade A). Must run OUTSIDE the frame's BeginDraw/EndDraw batch — it retargets
+    /// the device context when the glow surface needs re-rendering. Coordinates are
+    /// frame-origin-relative, same as the main compositing pass. Only the first glint
+    /// per frame wins; extras fall back to in-frame rendering by the caller.
+    pub fn set_breathing_glint(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
+        if self.glint_seen_this_frame {
+            return false;
+        }
+        let Some(glint_visual) = self.glint_visual.clone() else {
+            tracing::warn!("glint visual: breathing visual unavailable, static fallback");
+            return false;
+        };
+        self.glint_seen_this_frame = true;
+        tracing::debug!("glint visual: routing ({x},{y} {w}x{h})");
+
+        let spread = (deviation * 3.0).ceil() as i32;
+        let surf_w = ((w.ceil() as i32 + spread * 2).max(1)) as u32;
+        let surf_h = ((h.ceil() as i32 + spread * 2).max(1)) as u32;
+        if surf_w == 0 || surf_h == 0 || surf_w > 4096 || surf_h > 4096 {
+            return false;
+        }
+        let alpha_q = (alpha.clamp(0.0, 1.0) * 15.0).round() as u8;
+        let radius_q = (radius * 2.0) as u16;
+        let deviation_q = (deviation * 4.0) as u8;
+        let frame_key = (x as i32, y as i32, surf_w, surf_h, rgb, alpha_q, radius_q, deviation_q);
+        if self.glint_frame_key == Some(frame_key) {
+            return true; // Nothing moved or changed: the GPU keeps breathing untouched.
+        }
+
+        let surface_key = (surf_w, surf_h, rgb, alpha_q, radius_q);
+        unsafe {
+            // (Re)create the small swapchain when the surface identity changed.
+            if self.glint_surface_key != Some(surface_key) {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: surf_w,
+                    Height: surf_h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags: 0,
+                };
+                let swapchain = match self.dxgi_factory.CreateSwapChainForComposition(&self.d3d_unknown, &desc, None) {
+                    Ok(sc) => sc,
+                    Err(e) => {
+                        tracing::warn!("glint visual: swapchain creation failed: {e}");
+                        return false;
+                    }
+                };
+                self.glint_swapchain = Some(swapchain);
+                self.glint_surface_key = Some(surface_key);
+            }
+            let Some(swapchain) = self.glint_swapchain.clone() else { return false };
+
+            // Render the glow + crisp frame into the small surface in one standalone batch.
+            let backbuffer: ID3D11Texture2D = match swapchain.GetBuffer(0) {
+                Ok(b) => b,
+                Err(e) => { tracing::warn!("glint visual: GetBuffer failed: {e}"); return false; }
+            };
+            let surface: IDXGISurface = match backbuffer.cast() {
+                Ok(s) => s,
+                Err(e) => { tracing::warn!("glint visual: surface cast failed: {e}"); return false; }
+            };
+            // Inside the small surface the shape sits at (spread, spread) so the Gaussian
+            // spill lands exactly within the surface bounds — glow() positions its output
+            // at rect - spread, i.e. the surface origin.
+            let rect = D2D_RECT_F {
+                left: spread as f32,
+                top: spread as f32,
+                right: spread as f32 + w,
+                bottom: spread as f32 + h,
+            };
+            if !self.prepare_glow(rect, radius, rgb, alpha * 0.35, deviation) {
+                tracing::warn!("glint visual: prepare_glow failed");
+                return false;
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: core::mem::ManuallyDrop::new(None),
+            };
+            let surface_bitmap: ID2D1Bitmap1 = match self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
+                Ok(b) => b,
+                Err(e) => { tracing::warn!("glint visual: CreateBitmapFromDxgiSurface failed: {e}"); return false; }
+            };
+            self.context.SetTarget(&surface_bitmap);
+            self.context.BeginDraw();
+            self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            self.glow(rect, radius, rgb, alpha * 0.35, deviation);
+            self.frame(rect, rgb, alpha, 1.0);
+            if w > 8.0 && h > 8.0 {
+                let inner = D2D_RECT_F {
+                    left: rect.left + 3.0,
+                    top: rect.top + 3.0,
+                    right: rect.right - 3.0,
+                    bottom: rect.bottom - 3.0,
+                };
+                self.frame(inner, rgb, alpha, 1.0);
+            }
+            if let Err(e) = self.context.EndDraw(None, None) {
+                tracing::warn!("glint visual: EndDraw failed: {e:?}");
+                self.context.SetTarget(None);
+                return false;
+            }
+            self.context.SetTarget(None);
+            let present_hr = swapchain.Present(0, DXGI_PRESENT::default());
+            if present_hr.is_err() {
+                tracing::warn!("glint visual: present failed: {present_hr}");
+                return false;
+            }
+
+            // Mount the surface and position the visual — compositor-side from here on.
+            let content: Option<windows::core::IUnknown> = swapchain.cast().ok();
+            if let Some(content) = content {
+                if let Err(e) = glint_visual.SetContent(&content) {
+                    tracing::warn!("glint visual: SetContent failed: {e}");
+                    return false;
+                }
+            }
+            if let Err(e) = glint_visual.SetOffsetX2(x - spread as f32) {
+                tracing::warn!("glint visual: SetOffsetX2 failed: {e}");
+            }
+            if let Err(e) = glint_visual.SetOffsetY2(y - spread as f32) {
+                tracing::warn!("glint visual: SetOffsetY2 failed: {e}");
+            }
+            if let Err(e) = self.device.Commit() {
+                tracing::warn!("glint visual: commit failed: {e}");
+            }
+            tracing::info!("glint visual: breathing surface mounted at ({},{})", x - spread as f32, y - spread as f32);
+            self.glint_frame_key = Some(frame_key);
+        }
+        true
+    }
+
+    /// Hide the breathing visual when no glint appeared in the frame. Call after the
+    /// frame's patches are composited.
+    pub fn glint_frame_end(&mut self) {
+        if self.glint_seen_this_frame {
+            return;
+        }
+        if self.glint_frame_key.is_none() {
+            return; // Already clear — avoid redundant DComp churn.
+        }
+        if let Some(glint_visual) = self.glint_visual.as_ref() {
+            unsafe {
+                let _ = glint_visual.SetContent(None::<&windows::core::IUnknown>);
+                let _ = self.device.Commit();
+            }
+        }
+        self.glint_frame_key = None;
     }
     pub fn height(&self) -> u32 {
         self.height
