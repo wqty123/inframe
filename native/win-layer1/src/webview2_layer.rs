@@ -28,6 +28,49 @@ mod platform {
     use windows062::core::Interface;
     use windows062::Win32::Foundation::{E_POINTER, HWND};
 
+    thread_local! {
+        static WV2_WEBVIEW: std::cell::RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Cross-thread render outbox: IPC handlers on any thread queue component JSON here,
+    /// the overlay thread drains it inside its message loop and posts into the page.
+    /// WebView2 objects may only be touched on the creating thread, which is why the
+    /// indirection exists.
+    static WV2_OUTBOX: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
+    pub fn queue_json(json: String) {
+        if let Ok(mut outbox) = WV2_OUTBOX.lock() {
+            // Bound the queue: a wedged overlay thread must not grow memory without limit.
+            if outbox.len() < 256 {
+                outbox.push(json);
+            }
+        }
+    }
+
+    /// Drain the outbox into the live WebView2. Must be called on the overlay thread
+    /// (the thread that ran `try_create`); a no-op everywhere else and when the layer
+    /// is absent or outbox empty.
+    pub fn pump_outbox() {
+        let drained: Vec<String> = match WV2_OUTBOX.lock() {
+            Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
+            _ => return,
+        };
+        WV2_WEBVIEW.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(webview) = borrow.as_ref() else { return };
+            for json in drained {
+                let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    if let Err(e) = webview.PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr())) {
+                        tracing::warn!("L1 host page postMessage failed: {e}");
+                    }
+                }
+            }
+        });
+    }
+
     /// Live composition-layer state. Dropping the controller tears the WebView down, so the
     /// layer handle is intentionally leaked into the overlay's lifetime for now — the slice
     /// lives and dies with the overlay window itself.
@@ -128,15 +171,26 @@ mod platform {
                 })
                 .map_err(|err| format!("transparent background failed: {err}"))?;
 
-            // Minimal slice content: a transparent placeholder page proving the pipeline.
-            // Real components (quiz/chart/table/figure) land on top of this skeleton.
             let webview = controller2
                 .CoreWebView2()
                 .map_err(|err| format!("CoreWebView2 accessor failed: {err}"))?;
-            let blank = wide("data:text/html,<html><body style='background:transparent'></body></html>");
+
+            // Prefer the bundled L1 host page (assets/l1-host/index.html, issue #73 rich
+            // components); fall back to a transparent placeholder when assets are absent.
+            let url = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|p| p.join("assets").join("l1-host").join("index.html")))
+                .filter(|path| path.exists())
+                .map(|path| format!("file:///{}", path.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|| "data:text/html,<html><body style='background:transparent'></body></html>".to_string());
+            let url_wide = wide(&url);
             webview
-                .Navigate(windows062::core::PCWSTR::from_raw(blank.as_ptr()))
+                .Navigate(windows062::core::PCWSTR::from_raw(url_wide.as_ptr()))
                 .map_err(|err| format!("initial navigation failed: {err}"))?;
+
+            WV2_WEBVIEW.with(|cell| {
+                *cell.borrow_mut() = Some(webview);
+            });
 
             tracing::info!("L1 transparent WebView2 composition layer initialized");
             Ok(WebView2Layer {
@@ -147,7 +201,13 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{try_create, WebView2Layer};
+pub use platform::{pump_outbox, queue_json, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
+
+#[cfg(not(windows))]
+pub fn pump_outbox() {}
+
+#[cfg(not(windows))]
+pub fn queue_json(_json: String) {}

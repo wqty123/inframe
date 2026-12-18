@@ -79,6 +79,24 @@ pub struct Layer1Daemon {
     last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
 }
 
+/// Forward rich component payloads (quiz/diagram/chart/table/figure) to the L1 WebView2
+/// host page as `{"kind":"render","component":...}` JSON (issue #79 upgrade B bridge).
+/// The D2D native rendering path stays the fallback/primary until the host page reports
+/// readiness; this is additive, lossless, and a no-op when no rich payload is present.
+fn forward_l1_component(params: &Value) {
+    let has_component = ["quiz", "diagram", "chart", "table", "figure"]
+        .iter()
+        .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    if !has_component {
+        return;
+    }
+    let envelope = serde_json::json!({
+        "kind": "render",
+        "component": params,
+    });
+    crate::webview2_layer::queue_json(envelope.to_string());
+}
+
 fn decode_paint_image_payload(
     params: &Value,
     broker: &crate::shared_memory::SharedMemoryBroker,
@@ -423,7 +441,10 @@ impl Layer1Daemon {
                         match decode_paint_image_payload(&request.params, &self.shared_memory)
                             .and_then(|image| self.overlay.apply_with_image(op, image))
                         {
-                            Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
+                            Ok(()) => {
+                                forward_l1_component(&request.params);
+                                RpcResponse::ok(id, serde_json::json!({"ok": true}))
+                            }
                             Err(err) => RpcResponse::err(id, -32011, err),
                         }
                     }

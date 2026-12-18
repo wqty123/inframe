@@ -2052,6 +2052,9 @@ mod platform {
             for ack in paint_acks {
                 let _ = ack.send(());
             }
+            // Forward queued L1 component JSON into the WebView2 host page — overlay
+            // thread only, no-op when the layer is absent (issue #79 upgrade B).
+            crate::webview2_layer::pump_outbox();
         }
 
         unsafe {
