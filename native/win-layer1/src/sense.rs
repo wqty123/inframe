@@ -239,6 +239,12 @@ mod platform {
         pub meta: Mutex<Option<CaptureFrameMeta>>,
         pub pixels: Mutex<Option<FramePixels>>,
         pub frame_seq: AtomicU64,
+        /// Virtual-desktop rect of the monitor this WGC session is capturing
+        /// (issue #75): sampling APIs must subtract this origin before indexing
+        /// frame pixels — frame space is monitor-local, requests are virtual.
+        pub monitor_rect: Mutex<Option<crate::protocol::Rect>>,
+        /// Raw HMONITOR of the captured monitor for the follow thread.
+        pub monitor_handle: std::sync::atomic::AtomicIsize,
     }
 
     struct CaptureHandler {
@@ -421,9 +427,16 @@ mod platform {
                 meta: Mutex::new(None),
                 pixels: Mutex::new(None),
                 frame_seq: AtomicU64::new(0),
+                monitor_rect: Mutex::new(None),
+                monitor_handle: std::sync::atomic::AtomicIsize::new(0),
             });
             let _ = CAPTURE_SHARED_GLOBAL.set(shared.clone());
             start_capture(shared.clone())?;
+            // Follow the foreground window across monitors (issue #75): when the
+            // observed app moves to a different display, restart the WGC session
+            // there so sense/伴读 keeps working on secondary screens.
+            let follow_shared = shared.clone();
+            std::thread::spawn(move || monitor_follow_loop(follow_shared));
             let hotkey_events = Arc::new(Mutex::new(Vec::new()));
             let hotkey_stop = Arc::new(AtomicBool::new(false));
             let hotkey_thread_id = Arc::new(AtomicU32::new(0));
@@ -516,12 +529,13 @@ mod platform {
                     request
                         .visual_samples
                         .iter()
+                        .filter_map(|sample| virtual_to_frame(&self.shared, *sample))
                         .filter_map(|sample| {
                             sample_visual_region_bgra(
                                 frame.width,
                                 frame.height,
                                 frame.bgra.as_slice(),
-                                *sample,
+                                sample,
                             )
                         })
                         .collect::<Vec<_>>()
@@ -581,7 +595,13 @@ mod platform {
             &self,
             roi: crate::protocol::Rect,
         ) -> Result<Option<(FramePixels, i32, i32)>, String> {
-            let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, roi))? else {
+            // Virtual-desktop ROI -> captured monitor frame space (issue #75).
+            let Some(frame_roi) = virtual_to_frame(&self.shared, roi) else {
+                return Ok(None);
+            };
+            let Some(cropped) =
+                self.with_latest_frame(|frame| crop_frame_pixels(frame, frame_roi))?
+            else {
                 return Ok(None);
             };
             Ok(cropped.map(|cropped| (cropped, roi.x, roi.y)))
@@ -593,7 +613,10 @@ mod platform {
             // whole inference, forcing the capture callback's Arc::make_mut into a 16MB
             // deep copy on every frame. ROI OCR — the hot path — copies just the crop.
             if let Some(roi) = roi {
-                let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, roi))? else {
+                let Some(frame_roi) = virtual_to_frame(&self.shared, roi) else {
+                    return Ok(Vec::new());
+                };
+                let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, frame_roi))? else {
                     return Ok(Vec::new());
                 };
                 let Some(cropped) = cropped else {
@@ -664,9 +687,99 @@ mod platform {
         SLOT.get_or_init(|| Mutex::new(None))
     }
 
+    /// Pick the WGC target monitor: the display holding the foreground window
+    /// (the observed app), falling back to the primary monitor (issue #75).
+    fn pick_capture_monitor() -> Result<Monitor, String> {
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.0.is_null() {
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.0.is_null() {
+                return Ok(Monitor::from_raw_hmonitor(hmon.0 as *mut core::ffi::c_void));
+            }
+        }
+        Monitor::primary().map_err(|err| format!("primary monitor unavailable: {err}"))
+    }
+
+    fn monitor_virtual_rect(monitor: &Monitor) -> Option<crate::protocol::Rect> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let ok = unsafe {
+            GetMonitorInfoW(HMONITOR(monitor.as_raw_hmonitor() as *mut core::ffi::c_void), &mut info)
+        };
+        if !ok.as_bool() {
+            return None;
+        }
+        Some(crate::protocol::Rect {
+            x: info.rcMonitor.left,
+            y: info.rcMonitor.top,
+            width: info.rcMonitor.right - info.rcMonitor.left,
+            height: info.rcMonitor.bottom - info.rcMonitor.top,
+        })
+    }
+
+    /// Re-evaluate the foreground window's monitor once a second; on change,
+    /// restart capture on the new monitor (issue #75 multi-monitor follow).
+    fn monitor_follow_loop(shared: Arc<CaptureShared>) {
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let hwnd = unsafe { GetForegroundWindow() };
+            if hwnd.0.is_null() {
+                continue;
+            }
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if hmon.0.is_null() {
+                continue;
+            }
+            let current = shared.monitor_handle.load(Ordering::Relaxed);
+            if current == hmon.0 as isize {
+                continue;
+            }
+            tracing::info!("foreground moved to another monitor — restarting WGC capture");
+            // Stop the old session before starting the new one.
+            if let Ok(mut slot) = capture_control_slot().lock() {
+                if let Some(guard) = slot
+                    .take()
+                    .and_then(|boxed| boxed.downcast::<CaptureControlGuard>().ok())
+                {
+                    (guard.stop)();
+                }
+            }
+            if let Err(err) = start_capture(shared.clone()) {
+                tracing::warn!("multi-monitor capture restart failed: {err}");
+            }
+        }
+    }
+
+    /// Map a virtual-desktop rect into the captured monitor's frame space.
+    /// Out-of-bounds returns None — explicit MonitorMismatch, never a silent
+    /// wrong-monitor sample (issue #75).
+    fn virtual_to_frame(
+        shared: &CaptureShared,
+        roi: crate::protocol::Rect,
+    ) -> Option<crate::protocol::Rect> {
+        let mrect = shared.monitor_rect.lock().ok().and_then(|g| *g)?;
+        let x1 = (roi.x - mrect.x).max(0);
+        let y1 = (roi.y - mrect.y).max(0);
+        let x2 = (roi.x + roi.width - mrect.x).min(mrect.width);
+        let y2 = (roi.y + roi.height - mrect.y).min(mrect.height);
+        if x2 <= x1 || y2 <= y1 {
+            return None;
+        }
+        Some(crate::protocol::Rect {
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+        })
+    }
+
     fn start_capture(shared: Arc<CaptureShared>) -> Result<(), String> {
-        let monitor =
-            Monitor::primary().map_err(|err| format!("primary monitor unavailable: {err}"))?;
+        let monitor = pick_capture_monitor()?;
         let width = monitor
             .width()
             .map_err(|err| format!("monitor width unavailable: {err}"))?;
@@ -683,6 +796,12 @@ mod platform {
             ColorFormat::Bgra8,
             shared,
         );
+        if let Ok(mut slot) = shared.monitor_rect.lock() {
+            *slot = monitor_virtual_rect(&monitor);
+        }
+        shared
+            .monitor_handle
+            .store(monitor.as_raw_hmonitor() as isize, Ordering::Relaxed);
         let control = CaptureHandler::start_free_threaded(settings).map_err(|err| {
             format!("Windows Graphics Capture failed to start ({width}x{height}): {err}")
         })?;
