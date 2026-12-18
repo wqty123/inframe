@@ -1625,6 +1625,34 @@ mod platform {
                     attempted.set(true);
                     let created = crate::overlay_dcomp::DcompPipeline::create(hwnd, width as u32, height as u32);
                     let ok = created.is_some();
+                    // L1 transparent WebView2 composition layer skeleton (issue #79 upgrade B):
+                    // mount WebView2 into the DComp tree right after pipeline creation, once
+                    // per process. Non-fatal by design — hosts without the WebView2 runtime
+                    // keep the pure-D2D overlay.
+                    if ok {
+                        static mut WV2_ATTEMPTED: bool = false;
+                        if !WV2_ATTEMPTED {
+                            WV2_ATTEMPTED = true;
+                            if let Some(pipe) = created.as_ref() {
+                                let raw = pipe.l1_visual_raw();
+                                if !raw.is_null() {
+                                    // Must run on this thread: WebView2 callbacks marshal to
+                                    // the creating thread's message pump, and the overlay
+                                    // thread is the one with a permanent pump.
+                                    match crate::webview2_layer::try_create(hwnd.0 as isize, raw) {
+                                        Ok(layer) => {
+                                            // The layer handle owns the controller; leak it
+                                            // deliberately so the WebView lives as long as the
+                                            // overlay window (teardown is process exit).
+                                            std::mem::forget(layer);
+                                            tracing::info!("L1 WebView2 composition layer mounted");
+                                        }
+                                        Err(e) => tracing::warn!("L1 WebView2 layer unavailable, D2D-only fallback: {e}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     *slot.borrow_mut() = created;
                     if !ok {
                         // Start the backoff clock on every failed attempt — otherwise a

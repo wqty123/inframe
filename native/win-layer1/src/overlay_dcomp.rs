@@ -59,6 +59,7 @@ pub struct DcompPipeline {
     needs_full_present: bool,
     prev_dirty: Vec<windows::Win32::Foundation::RECT>,
     blur_effect: Option<ID2D1Effect>,
+    l1_visual: Option<IDCompositionVisual>,
     /// Keyed by size+appearance: same-size glints with different colors/alphas must not
     /// overwrite each other's scratch texture mid-frame (issue #74).
     glow_scratch: std::collections::HashMap<(u32, u32, [u8; 3], u8, u16), ID2D1Bitmap1>,
@@ -153,6 +154,22 @@ impl DcompPipeline {
             let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
             if let Err(e) = visual.SetContent(&swapchain_unknown) { tracing::warn!("dcomp init: SetContent failed: {e}"); return None; }
             if let Err(e) = target.SetRoot(&visual) { tracing::warn!("dcomp init: SetRoot failed: {e}"); return None; }
+
+            // L1 container visual (issue #79): transparent child visual that hosts the
+            // WebView2 composition controller's swapchain tree. Created eagerly so the
+            // visual exists in the tree from frame one; WebView2 mounts into it when
+            // `webview2_layer::try_create` runs. Inserted below the ink content implicitly
+            // because it carries no content of its own until then.
+            let l1_visual = match device.CreateVisual() {
+                Ok(v) => Some(v),
+                Err(e) => { tracing::warn!("dcomp init: L1 container visual creation failed: {e}"); None }
+            };
+            if let Some(l1) = l1_visual.as_ref() {
+                if let Err(e) = visual.AddVisual(l1, false, None) {
+                    tracing::warn!("dcomp init: L1 visual tree insertion failed: {e}");
+                }
+            }
+
             if let Err(e) = device.Commit() { tracing::warn!("dcomp init: Commit failed: {e}"); return None; }
 
             // The device context binds directly to swapchain back buffers; D2D draws
@@ -203,12 +220,23 @@ impl DcompPipeline {
                 prev_dirty: Vec::new(),
             blur_effect: None,
             glow_scratch: std::collections::HashMap::new(),
+            l1_visual,
             })
         }
     }
 
     pub fn width(&self) -> u32 {
         self.width
+    }
+
+    /// Raw COM pointer of the L1 container visual, for the one deliberate cross-crate
+    /// boundary into the WebView2 layer (COM vtables are ABI-stable across crate versions).
+    /// Returns null when the container visual could not be created.
+    pub fn l1_visual_raw(&self) -> *mut core::ffi::c_void {
+        match self.l1_visual.as_ref() {
+            Some(v) => windows::core::Interface::as_raw(v) as *mut core::ffi::c_void,
+            None => core::ptr::null_mut(),
+        }
     }
     pub fn height(&self) -> u32 {
         self.height
