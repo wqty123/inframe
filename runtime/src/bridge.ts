@@ -321,6 +321,13 @@ export class InframeRuntime {
   private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now(), liveHwnd?: number): void {
     for (const entry of status.entries) {
       this.applyOverlayUntracked(this.rebindSpatialEntryOp(status.hostKey, entry.op, liveHwnd), nowTs);
+      // Register restored entries with their owning host (issue #77): without this a
+      // later `remove` falls back to hostKey 'screen' and the card survives forever in
+      // the document's real workspace as a zombie that resurrects on every remount.
+      this.spatialHostByPaintId.set(entry.entryId, {
+        hostKey: status.hostKey,
+        ...(liveHwnd !== undefined ? { hwnd: liveHwnd } : {}),
+      });
     }
   }
 

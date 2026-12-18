@@ -443,10 +443,20 @@ export function registerInframeMcpTools(
       const uiWaitMs = args.waitForUiEventMs ?? 0;
       const baseline = runtime.latestVoiceEventStamp();
       const uiBaseline = runtime.latestUiEventStamp();
-      if (waitMs > 0) {
+      // Multiplexed wakeup (issue #77): waiting for voice THEN ui events serially meant
+      // a user answering a quiz in the first second still waited out the full voice
+      // timeout (or vice versa). Race both waiters; if the first finisher was a timeout
+      // the other promise still gets its full window.
+      if (waitMs > 0 && uiWaitMs > 0) {
+        const voiceWait = runtime.waitForVoiceEvent(baseline, waitMs);
+        const uiWait = runtime.waitForUiEvent(uiBaseline, uiWaitMs);
+        const first = await Promise.race([voiceWait, uiWait]);
+        if (!first) {
+          await Promise.race([voiceWait, uiWait]);
+        }
+      } else if (waitMs > 0) {
         await runtime.waitForVoiceEvent(baseline, waitMs);
-      }
-      if (uiWaitMs > 0) {
+      } else if (uiWaitMs > 0) {
         await runtime.waitForUiEvent(uiBaseline, uiWaitMs);
       }
       const { waitForVoiceMs: _waitForVoiceMs, waitForUiEventMs: _waitForUiEventMs, ...request } = args;
@@ -643,6 +653,28 @@ export function registerInframeMcpTools(
             mutation.style = { ...(current.style ?? {}), ...payload.style as Record<string, unknown> };
           }
           if (Object.keys(mutation).length === 0) throw new Error(`${op.kind} did not specify a local mutation`);
+          // Anchor-sync (issue #77): moving or dragging an anchored card must move its
+          // semantic anchor with it — otherwise the native compositor re-projects the
+          // patch from the stale anchor.rect on the very next frame and the card snaps
+          // back to its original position.
+          if (mutation.rect && current.anchor) {
+            const nextRect = mutation.rect as { x: number; y: number; width: number; height: number };
+            const dx = nextRect.x - current.rect.x;
+            const dy = nextRect.y - current.rect.y;
+            mutation.anchor = {
+              ...current.anchor,
+              ...(current.anchor.rect
+                ? {
+                    rect: {
+                      x: current.anchor.rect.x + dx,
+                      y: current.anchor.rect.y + dy,
+                      width: current.anchor.rect.width,
+                      height: current.anchor.rect.height,
+                    },
+                  }
+                : {}),
+            };
+          }
           const updated = paintOpSchema.parse({ ...current, ...mutation });
           const sunk = options.paintSink ? await options.paintSink(updated as PaintOp) : undefined;
           runtime.paint((sunk ?? updated) as PaintOp, nowTs);
