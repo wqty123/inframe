@@ -466,7 +466,18 @@ mod platform {
                     .clone();
             }
             if request.include_ocr {
-                result.ocr_words = self.ocr_latest(request.roi)?;
+                // OCR degradation must never kill the whole observe cycle: UIA,
+                // foreground tracking, input events and gaze all matter more than
+                // word boxes. A broken WinRT OCR component (observed E_NOINTERFACE
+                // on some Windows Insider builds) degrades to zero words instead
+                // of erroring the pipe call.
+                match self.ocr_latest(request.roi) {
+                    Ok(words) => result.ocr_words = words,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "OCR degraded — observe continues without word boxes");
+                        result.ocr_words = Vec::new();
+                    }
+                }
             }
             if request.include_uia {
                 result.uia = if let Some(roi) = request.roi {
@@ -1261,25 +1272,19 @@ mod platform {
         {
             return Err("capture pixel buffer has invalid dimensions".into());
         }
-        let buffer = Buffer::Create(pixels.bgra.len() as u32)
-            .map_err(|err| format!("OCR buffer allocation failed: {err}"))?;
-        buffer
-            .SetLength(pixels.bgra.len() as u32)
-            .map_err(|err| format!("OCR buffer length failed: {err}"))?;
-        let access: IMemoryBufferByteAccess = buffer
-            .cast()
-            .map_err(|err| format!("OCR byte access failed: {err}"))?;
-        unsafe {
-            let mut target = std::ptr::null_mut::<u8>();
-            let mut capacity = 0u32;
-            access
-                .GetBuffer(&mut target, &mut capacity)
-                .map_err(|err| format!("OCR memory access failed: {err}"))?;
-            if target.is_null() || (capacity as usize) < pixels.bgra.len() {
-                return Err("OCR memory buffer capacity is too small".into());
-            }
-            std::ptr::copy_nonoverlapping(pixels.bgra.as_ptr(), target, pixels.bgra.len());
-        }
+        // Pixel upload WITHOUT IMemoryBufferByteAccess (machine-level workaround):
+        // the COM byte-access interface is broken on some Windows Insider builds
+        // (E_NOINTERFACE observed on 10.0.26300 even for the reference object).
+        // DataWriter::WriteBytes + DetachBuffer assembles the same IBuffer through
+        // pure WinRT calls — no raw COM interface cast anywhere.
+        let writer = windows::Storage::Streams::DataWriter::new()
+            .map_err(|err| format!("OCR data writer creation failed: {err}"))?;
+        writer
+            .WriteBytes(&pixels.bgra)
+            .map_err(|err| format!("OCR pixel upload failed: {err}"))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|err| format!("OCR buffer detach failed: {err}"))?;
         let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
