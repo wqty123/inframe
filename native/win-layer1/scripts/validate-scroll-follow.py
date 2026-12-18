@@ -155,6 +155,9 @@ try:
         'anchor':{'hwnd':hwnd,'coordinateSpace':'clientNormalized','rect':{'x':.45,'y':.45,'width':.1,'height':.05}},
         'style':{'backgroundRgb':[255,0,255],'textRgb':[255,255,255],'accentRgb':[255,0,255]},
     })
+    # UIA probing can take several seconds; re-pin immediately before the pixel oracle
+    # in case another topmost window reordered itself while the probe was running.
+    z_pinned = pin_below_overlay()
     cr = win32gui.GetClientRect(hwnd)
     left, top = win32gui.ClientToScreen(hwnd, (0, 0))
     cw, ch = cr[2] - cr[0], cr[3] - cr[1]
