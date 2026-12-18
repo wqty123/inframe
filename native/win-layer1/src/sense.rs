@@ -1117,8 +1117,20 @@ mod platform {
             BitmapAlphaMode::Ignore,
         )
         .map_err(|err| format!("OCR SoftwareBitmap conversion failed: {err}"))?;
-        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|err| format!("Windows.Media.Ocr unavailable for profile languages: {err}"))?;
+        // Cached engine (issue #75): TryCreateFromUserProfileLanguages re-activates the
+        // WinRT pipeline on every call — recognize_ocr runs per OCR request, so the
+        // engine is built once per thread and reused.
+        thread_local! {
+            static OCR_ENGINE: std::cell::RefCell<Option<OcrEngine>> = const { std::cell::RefCell::new(None) };
+        }
+        let engine = OCR_ENGINE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = OcrEngine::TryCreateFromUserProfileLanguages().ok();
+            }
+            slot.clone()
+        })
+        .ok_or_else(|| "Windows.Media.Ocr unavailable for profile languages".to_string())?;
         let operation = engine
             .RecognizeAsync(&bitmap)
             .map_err(|err| format!("OCR RecognizeAsync failed: {err}"))?;

@@ -137,7 +137,19 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     use uiautomation::types::{Handle as UiaHandle, TreeScope, UIProperty};
     use uiautomation::UIAutomation;
 
-    let automation = UIAutomation::new().ok()?;
+    // Thread-local UIA reuse (issue #76): the persistent worker reuses one COM apartment
+    // and automation instance across every probe instead of spinning up a fresh cross-
+    // process marshaling layer 30 times a second.
+    thread_local! {
+        static UIA_INSTANCE: std::cell::RefCell<Option<UIAutomation>> = const { std::cell::RefCell::new(None) };
+    }
+    let automation = UIA_INSTANCE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = UIAutomation::new().ok();
+        }
+        slot.clone()
+    })?;
     if let Some(state) = query_uia_scroll_state_by_point(&automation, hwnd_value) {
         return Some(state);
     }
@@ -211,25 +223,33 @@ pub fn query_scroll_state(_hwnd_value: isize) -> Option<()> {
 }
 
 #[cfg(windows)]
+use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
+use std::time::Instant as StdInstant;
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct ScrollCache {
+    pub(crate) entries: HashMap<isize, (StdInstant, Option<ScrollState>)>,
+    pub(crate) pending: HashSet<isize>,
+    /// Watchdog timestamps for in-flight probes (issue #76): a wedged cross-process
+    /// UIA call never completes, and without expiry the hwnd's scroll tracking would
+    /// freeze for the daemon's whole lifetime. After 1s the probe is declared lost.
+    pub(crate) pending_since: HashMap<isize, StdInstant>,
+}
+
+#[cfg(windows)]
+pub(crate) static SCROLL_CACHE_STATIC: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
+
+#[cfg(windows)]
 /// Non-blocking last-known scroll state. A missing/stale entry refreshes on a worker so
 /// neither IPC nor overlay rendering ever waits on a cross-process UIA tree scan.
 pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
-    use std::collections::{HashMap, HashSet};
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    #[derive(Default)]
-    struct ScrollCache {
-        entries: HashMap<isize, (Instant, Option<ScrollState>)>,
-        pending: HashSet<isize>,
-        /// Watchdog timestamps for in-flight probes (issue #76): a wedged cross-process
-        /// UIA call never completes, and without expiry the hwnd's scroll tracking would
-        /// freeze for the daemon's whole lifetime. After 1s the probe is declared lost.
-        pending_since: HashMap<isize, Instant>,
-    }
-
-    static CACHE: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(ScrollCache::default()));
+    let cache = SCROLL_CACHE_STATIC.get_or_init(|| Mutex::new(ScrollCache::default()));
     let mut should_refresh = false;
     let cached = if let Ok(mut cache) = cache.lock() {
         let cached = cache.entries.get(&hwnd_value).copied();
@@ -261,24 +281,56 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         None
     };
     if should_refresh {
-        std::thread::spawn(move || {
-            // A panic inside the UIA probe must never leak out of the worker: the pending
-            // entry would never be cleared, permanently poisoning this hwnd into a
-            // last-known-None state. Probe failures are still cached so the realtime
-            // caller retries on the next staleness window instead of hot-looping UIA.
-            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
-                .unwrap_or_else(|_| {
-                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
-                    None
-                });
-            if let Some(cache) = CACHE.get() {
-                if let Ok(mut cache) = cache.lock() {
-                    cache.entries.insert(hwnd_value, (Instant::now(), state));
-                    cache.pending.remove(&hwnd_value);
-                    cache.pending_since.remove(&hwnd_value);
-                }
-            }
-        });
+        // Persistent worker thread (issue #76): spawning a fresh OS thread plus a fresh
+        // COM/UIA apartment per 33ms query produced a 30Hz creation/teardown storm for
+        // as long as a PDF was foreground. One long-lived worker drains probe requests
+        // from a channel and reuses its UIA instance across queries.
+        scroll_worker().send(hwnd_value);
     }
     cached
 }
+
+/// Persistent scroll-probe worker (issue #76). The thread owns a single COM apartment
+/// and UIA instance for its entire lifetime; probes serialize through one channel,
+/// which is fine because the active foreground document rarely exceeds one tracked hwnd.
+#[cfg(windows)]
+fn scroll_worker() -> &'static std::sync::mpsc::Sender<isize> {
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static SENDER: OnceLock<mpsc::Sender<isize>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<isize>();
+        std::thread::spawn(move || {
+            // STA for the lifetime of the worker: UIA cross-process marshaling requires it.
+            unsafe {
+                use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            while let Ok(hwnd_value) = rx.recv() {
+                // A panic inside the UIA probe must never kill the worker: the pending
+                // entry would never clear, permanently poisoning this hwnd.
+                let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
+                    .unwrap_or_else(|_| {
+                        eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
+                        None
+                    });
+                // Write back into the shared cache through the same structure the reader uses.
+                scroll_cache_writeback(hwnd_value, state);
+            }
+        });
+        tx
+    })
+}
+
+#[cfg(windows)]
+fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
+    if let Some(cache) = SCROLL_CACHE_STATIC.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.entries.insert(hwnd_value, (StdInstant::now(), state));
+            cache.pending.remove(&hwnd_value);
+            cache.pending_since.remove(&hwnd_value);
+        }
+    }
+}
+
