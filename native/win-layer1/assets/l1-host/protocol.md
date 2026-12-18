@@ -113,12 +113,13 @@ Host-surface adaptation may be sent either as a global message or embedded in a 
 
 CSS variable contract:
 
-- `--host-bg-rgb`: comma-separated RGB triplet, for example `246, 241, 231`; used as `rgb(var(--host-bg-rgb) / alpha)`;
-- `--host-polarity`: `light` or `dark`; mirrored to `document.documentElement.dataset.polarity` for CSS selectors;
+- `--host-bg-rgb`: comma-separated RGB triplet, for example `246, 241, 231`; because the triplet is comma-separated it must be consumed as `rgba(var(--host-bg-rgb), alpha)`, not the space/slash modern `rgb()` form;
+- `--host-polarity`: `light` or `dark`; mirrored to `document.documentElement.dataset.polarity` or the owning component's `data-polarity` for CSS selectors;
 - `--l1-accent-rgb`: accent RGB triplet derived from `style.accentRgb` or the theme message;
+- `--l1-ink-rgb`: text/ink triplet normally selected from polarity, overridden only when `style.textRgb` is explicitly supplied;
 - `--l1-font-scale`: numeric scale clamped to `0.75..1.5`.
 
-`html` and `body` are always transparent. `style.backgroundRgb` from the existing `OverlayStyle` paint contract is treated as host background input, not as an opaque card fill. If polarity is absent it is inferred from background luminance.
+`html` and `body` are always transparent. `style.backgroundRgb` from the existing `OverlayStyle` paint contract is treated as host background input, not as an opaque card fill. If polarity is absent it is inferred from background luminance. Component-level `style` values are scoped to that component and never mutate the global theme used by other components. Glass surfaces use a neutral dark/light `--l1-panel-rgb` rather than copying the host hue, so a red/bright host document can influence polarity and optical blending without turning the component into an opaque colored rectangle.
 
 ## 4. Component payload alignment
 
@@ -218,11 +219,14 @@ After every render, mutation, resize, image load, or font load the page reports 
       "physicalHeight": 300,
       "consumesPointer": true
     }
+  ],
+  "rects": [
+    { "x": 960, "y": 280, "width": 520, "height": 300 }
   ]
 }
 ```
 
-`x/y/width/height` are WebView viewport CSS pixels. `physicalX/physicalY/physicalWidth/physicalHeight` are convenience values multiplied by the current `devicePixelRatio`; the daemon should treat CSS coordinates plus DPR as authoritative and round only at the final Win32 hit-test boundary.
+`regions[].x/y/width/height` are WebView viewport CSS pixels. `physicalX/physicalY/physicalWidth/physicalHeight` are convenience values multiplied by the current `devicePixelRatio`; the daemon should treat CSS coordinates plus DPR as authoritative and round only at the final Win32 hit-test boundary. The sibling `rects` array is the pre-rounded physical-screen-pixel fast-path shape consumed by the daemon's global mouse hook; `regions` remains the rich routing/metadata form.
 
 Every interactive component emits a `component_frame` region covering its full interactive surface. Individual controls additionally emit regions with the same `data-hit-action` names as the interaction actions (`quiz_select_option`, `chart_inspect`, `table_sort`, and so on). The daemon can use these rectangles to decide when to forward mouse input to WebView2 versus letting it pass through to the host application.
 

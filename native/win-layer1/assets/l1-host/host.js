@@ -105,6 +105,30 @@
     if (options.rerender) renderAll();
   }
 
+  function applyComponentTheme(element, component) {
+    const style = isPlainObject(component.style) ? component.style : {};
+    const host = isPlainObject(component.host) ? component.host : {};
+    const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
+    if (rgbInput !== undefined) {
+      const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
+      const polarity = host.hostPolarity ?? host.polarity ?? polarityForRgb(hostBgRgb);
+      element.style.setProperty('--host-bg-rgb', hostBgRgb.join(', '));
+      element.style.setProperty('--host-polarity', polarity === 'light' ? 'light' : 'dark');
+      element.dataset.polarity = polarity === 'light' ? 'light' : 'dark';
+    } else {
+      element.dataset.polarity = state.theme.polarity;
+    }
+    if (style.accentRgb !== undefined || host.accentRgb !== undefined) {
+      const accentRgb = normalizeRgb(host.accentRgb ?? style.accentRgb, state.theme.accentRgb);
+      element.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
+    }
+    if (style.textRgb !== undefined) {
+      element.style.setProperty('--l1-ink-rgb', normalizeRgb(style.textRgb, state.theme.polarity === 'light' ? [22, 28, 38] : [242, 247, 255]).join(', '));
+    }
+    const fontScale = Number(host.fontScale ?? component.fontScale);
+    if (Number.isFinite(fontScale)) element.style.setProperty('--l1-font-scale', String(clamp(fontScale, 0.75, 1.5)));
+  }
+
   function paintId(component) {
     return String(component.id ?? component.streamId ?? component.cardId ?? '');
   }
@@ -141,6 +165,9 @@
     element.style.top = `${css.y}px`;
     element.style.width = `${Math.max(1, css.width)}px`;
     element.style.height = `${Math.max(1, css.height)}px`;
+    element.classList.toggle('is-compact-x', css.width < 430);
+    element.classList.toggle('is-compact-y', css.height < 245);
+    element.classList.toggle('is-micro-y', css.height < 175);
     if (component.zIndex !== undefined) element.style.zIndex = String(Number(component.zIndex) || 0);
   }
 
@@ -484,7 +511,7 @@
 
   function renderChart(component) {
     const spec = normalizeChart(component);
-    const wrap = el('div', 'l1-chart l1-interactive');
+    const wrap = el('div', 'l1-chart l1-surface l1-interactive');
     if (!spec.series.length) {
       wrap.appendChild(el('div', 'l1-error', 'chart payload contains no series values'));
       return wrap;
@@ -879,7 +906,7 @@
     section.dataset.componentId = component.id;
     section.dataset.componentType = component.type;
     if (interactiveTypes.has(component.type) || component.type === 'html_fragment') section.classList.add('l1-interactive-host');
-    applyTheme({ style: component.style, ...(isPlainObject(component.host) ? component.host : {}) }, { rerender: false });
+    applyComponentTheme(section, component);
     applyPosition(section, component);
     try {
       section.appendChild(buildContent(component));
@@ -887,6 +914,28 @@
       section.appendChild(el('div', 'l1-error', `L1 render failed: ${error?.message ?? error}`));
     }
     return section;
+  }
+
+  function scheduleQuizFit(section) {
+    requestAnimationFrame(() => {
+      if (!section.isConnected) return;
+      const content = section.querySelector('.l1-quiz');
+      if (!content) return;
+      content.style.zoom = '';
+      const width = section.clientWidth;
+      const height = section.clientHeight;
+      if (!width || !height) return;
+      const priorHeight = content.style.height;
+      content.style.height = 'auto';
+      const neededWidth = Math.max(content.scrollWidth, content.offsetWidth);
+      const neededHeight = Math.max(content.scrollHeight, content.offsetHeight);
+      content.style.height = priorHeight;
+      const scale = Math.min(1, width / Math.max(1, neededWidth), height / Math.max(1, neededHeight));
+      if (scale < 0.985) {
+        content.style.zoom = String(Math.max(0.55, scale));
+      }
+      queueHitReport();
+    });
   }
 
   function mountComponent(rawComponent) {
@@ -898,6 +947,7 @@
     const existing = root.querySelector(selector);
     if (existing) existing.replaceWith(node);
     else root.appendChild(node);
+    if (component.type === 'quiz_card') scheduleQuizFit(node);
     queueHitReport();
   }
 
@@ -941,6 +991,7 @@
     for (const component of components) {
       const node = buildComponent(component);
       root.appendChild(node);
+      if (component.type === 'quiz_card') scheduleQuizFit(node);
     }
     queueHitReport();
   }
@@ -985,12 +1036,21 @@
   }
 
   function sendHitRegions() {
+    const regions = collectHitRegions();
     post({
       kind: 'hit_regions',
       coordinateSpace: 'viewportCssPixels',
       devicePixelRatio: window.devicePixelRatio || 1,
       tsMs: tsMs(),
-      regions: collectHitRegions(),
+      regions,
+      // Daemon-side hook fast path: physical-screen-pixel rectangles in a flat
+      // x/y/width/height shape. `regions` retains the richer routing metadata.
+      rects: regions.filter((region) => region.consumesPointer !== false).map((region) => ({
+        x: Math.round(region.physicalX),
+        y: Math.round(region.physicalY),
+        width: Math.max(1, Math.round(region.physicalWidth)),
+        height: Math.max(1, Math.round(region.physicalHeight)),
+      })),
     });
   }
 

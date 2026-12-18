@@ -75,6 +75,14 @@ def main():
         './host.js',
     ))
     checks['transparent_background'] = 'background: transparent' in css and '--host-bg-rgb' in css and '--host-polarity' in css
+    checks['css_rgb_var_alpha_syntax'] = not re.search(r'rgb\(var\(--[\w-]+\)\s*/', css)
+    checks['visual_regression_tokens'] = all(token in css + js for token in (
+        '--l1-panel-rgb',
+        'l1-chart l1-surface',
+        'is-compact-x',
+        'is-compact-y',
+        'scheduleQuizFit',
+    ))
     checks['csp_lockdown'] = all(token in index for token in (
         'Content-Security-Policy',
         "script-src 'self'",
@@ -106,6 +114,7 @@ def main():
         "op === 'remove'",
         "op === 'cancel'",
         "kind: 'hit_regions'",
+        'rects: regions.filter',
         "kind: action === 'quiz_submit' ? 'quiz_submit' : 'interaction'",
         'quizDeck',
         'chartType',
