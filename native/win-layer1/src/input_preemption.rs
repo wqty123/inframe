@@ -470,6 +470,163 @@ pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Wheel scroll injection — Interception driver first, tagged SendInput fallback.
+#[cfg(windows)]
+pub fn inject_scroll_tagged(delta_y: i32, delta_x: i32) -> Result<(), String> {
+    if crate::input_backends::interception_available() {
+        let events = (delta_y != 0) as u32 + (delta_x != 0) as u32;
+        DRIVER_INJECTION_PENDING.fetch_add(events, Ordering::SeqCst);
+        if let Err(e) = crate::input_backends::interception_scroll(delta_y, delta_x) {
+            let _ = DRIVER_INJECTION_PENDING
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |_| Some(0));
+            tracing::warn!("interception scroll failed, falling back to SendInput: {e}");
+        } else {
+            return Ok(());
+        }
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    };
+    let mut inputs = Vec::new();
+    if delta_y != 0 {
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta_y as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                },
+            },
+        });
+    }
+    if delta_x != 0 {
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta_x as u32,
+                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    time: 0,
+                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                },
+            },
+        });
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent as usize != inputs.len() {
+            return Err(format!("SendInput injected {sent}/{} scroll events", inputs.len()));
+        }
+    }
+    Ok(())
+}
+
+/// Single key press/release by scan code — Interception driver first, tagged SendInput
+/// fallback. Used by keyboard.press chords.
+#[cfg(windows)]
+pub fn inject_key_scancode_tagged(scan: u16, e0: bool, up: bool) -> Result<(), String> {
+    if crate::input_backends::interception_available() {
+        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = crate::input_backends::interception_key(scan, e0, up) {
+            let _ = DRIVER_INJECTION_PENDING
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then_some(n - 1));
+            tracing::warn!("interception key failed, falling back to SendInput: {e}");
+        } else {
+            return Ok(());
+        }
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    };
+    let mut flags = KEYEVENTF_SCANCODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if e0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INFRAME_INJECTED_TAG,
+            },
+        },
+    };
+    unsafe {
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent != 1 {
+            return Err(format!("SendInput injected {sent}/1 key events"));
+        }
+    }
+    Ok(())
+}
+
+/// Split-phase button injection for drags: press without release. Interception driver
+/// first, tagged SendInput fallback.
+#[cfg(windows)]
+pub fn inject_mouse_button_tagged(button: &str, down: bool) -> Result<(), String> {
+    if crate::input_backends::interception_available() {
+        DRIVER_INJECTION_PENDING.fetch_add(1, Ordering::SeqCst);
+        let result = crate::input_backends::interception_button(button, down);
+        if let Err(e) = result {
+            let _ = DRIVER_INJECTION_PENDING
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then_some(n - 1));
+            tracing::warn!("interception button failed, falling back to SendInput: {e}");
+        } else {
+            return Ok(());
+        }
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEINPUT,
+    };
+    let flags = match (button, down) {
+        ("left", true) => MOUSEEVENTF_LEFTDOWN,
+        ("left", false) => MOUSEEVENTF_LEFTUP,
+        ("right", true) => MOUSEEVENTF_RIGHTDOWN,
+        ("right", false) => MOUSEEVENTF_RIGHTUP,
+        ("middle", true) => MOUSEEVENTF_MIDDLEDOWN,
+        ("middle", false) => MOUSEEVENTF_MIDDLEUP,
+        (other, _) => return Err(format!("unsupported mouse button: {other}")),
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INFRAME_INJECTED_TAG,
+            },
+        },
+    };
+    unsafe {
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent != 1 {
+            return Err(format!("SendInput injected {sent}/1 button events"));
+        }
+    }
+    Ok(())
+}
+
 /// Tagged Unicode text injection (issue #78): same self-preemption rationale as clicks.
 /// Uses KEYEVENTF_UNICODE so arbitrary text (including CJK) injects without layout mapping.
 #[cfg(windows)]

@@ -563,6 +563,110 @@ mod platform {
         .unwrap_or(false)
     }
 
+    /// Key name → PS/2 scan code (set 1) for CUA keyboard.press chords. `e0` marks
+    /// extended keys. Covers the standard computer-use action set: navigation, editing,
+    /// modifiers and function keys.
+    #[cfg(windows)]
+    fn key_scan(name: &str) -> Option<(u16, bool)> {
+        let n = name.trim().to_ascii_lowercase();
+        let direct: (u16, bool) = match n.as_str() {
+            "esc" | "escape" => (0x01, false),
+            "backspace" => (0x0E, false),
+            "tab" => (0x0F, false),
+            "enter" | "return" => (0x1C, false),
+            "ctrl" | "control" | "lctrl" => (0x1D, false),
+            "rctrl" => (0x1D, true),
+            "shift" | "lshift" => (0x2A, false),
+            "rshift" => (0x36, false),
+            "alt" | "lalt" => (0x38, false),
+            "ralt" | "altgr" => (0x38, true),
+            "space" => (0x39, false),
+            "capslock" => (0x3A, false),
+            "f1" => (0x3B, false),
+            "f2" => (0x3C, false),
+            "f3" => (0x3D, false),
+            "f4" => (0x3E, false),
+            "f5" => (0x3F, false),
+            "f6" => (0x40, false),
+            "f7" => (0x41, false),
+            "f8" => (0x42, false),
+            "f9" => (0x43, false),
+            "f10" => (0x44, false),
+            "f11" => (0x57, false),
+            "f12" => (0x58, false),
+            "printscreen" | "prtsc" => (0x37, true),
+            "scrolllock" => (0x46, false),
+            "pause" => (0x45, false),
+            "insert" => (0x52, true),
+            "delete" | "del" => (0x53, true),
+            "home" => (0x47, true),
+            "end" => (0x4F, true),
+            "pageup" | "pgup" => (0x49, true),
+            "pagedown" | "pgdn" => (0x51, true),
+            "up" => (0x48, true),
+            "down" => (0x50, true),
+            "left" => (0x4B, true),
+            "right" => (0x4D, true),
+            "win" | "meta" | "super" | "lwin" => (0x5B, true),
+            "rwin" => (0x5C, true),
+            "menu" | "apps" => (0x5D, true),
+            "numlock" => (0x45, false),
+            _ => {
+                // Single printable characters go through layout-aware mapping.
+                if n.chars().count() == 1 {
+                    let ch = n.chars().next()?;
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
+                    };
+                    let packed: i16 = unsafe { VkKeyScanW(ch as u16) };
+                    if packed < 0 {
+                        return None;
+                    }
+                    let vk = (packed & 0xff) as u32;
+                    let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16;
+                    if scan == 0 {
+                        return None;
+                    }
+                    (scan, false)
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(direct)
+    }
+
+    fn modifier_scan(name: &str) -> Option<(u16, bool)> {
+        key_scan(name)
+    }
+
+    /// Press a key chord like "ctrl+c" or "alt+tab": modifiers down, main key tap,
+    /// modifiers up — hardware-level through the backend ladder.
+    #[cfg(windows)]
+    fn execute_key_chord(spec: &str) -> Result<(), String> {
+        let parts: Vec<&str> = spec.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err("keyboard.press keys spec is empty".into());
+        }
+        let (main, modifiers) = parts.split_last().unwrap();
+        let mut mod_scans = Vec::new();
+        for modifier in modifiers {
+            let scan = modifier_scan(modifier)
+                .ok_or_else(|| format!("unknown modifier key: {modifier}"))?;
+            mod_scans.push(scan);
+        }
+        let (scan, e0) = key_scan(main).ok_or_else(|| format!("unknown key: {main}"))?;
+        for (mod_scan, mod_e0) in &mod_scans {
+            crate::input_preemption::inject_key_scancode_tagged(*mod_scan, *mod_e0, false)?;
+        }
+        crate::input_preemption::inject_key_scancode_tagged(scan, e0, false)?;
+        crate::input_preemption::inject_key_scancode_tagged(scan, e0, true)?;
+        for (mod_scan, mod_e0) in mod_scans.iter().rev() {
+            crate::input_preemption::inject_key_scancode_tagged(*mod_scan, *mod_e0, true)?;
+        }
+        Ok(())
+    }
+
     /// Borrow-and-return physical click: the cursor is moved, clicked, and restored in a
     /// single tight sequence so the user's pointer never visibly jumps. Last resort when
     /// the target exposes no UIA invoke contract.
@@ -615,6 +719,60 @@ mod platform {
                     return Err("keyboard.text target rejected UIA value injection (read-only or protected); refusing to blind-type into the foreground window".to_string());
                 }
                 crate::input_preemption::inject_text_tagged(&text)?;
+            }
+            "keyboard.press" => {
+                let keys = payload_string(op, "keys").map_err(|err| err.to_string())?;
+                execute_key_chord(&keys)?;
+            }
+            "pointer.scroll" => {
+                let delta_y = op
+                    .payload
+                    .get("deltaY")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let delta_x = op
+                    .payload
+                    .get("deltaX")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0) as i32;
+                // Wheel deltas use the WHEEL_DELTA(120) convention; treat small values as
+                // notch counts and scale them.
+                let scale = |v: i32| {
+                    if v.abs() < 120 { v * 120 } else { v }
+                };
+                // Optional targeting: scroll at specific coordinates borrows the cursor,
+                // matching the click contract; coordinate-free scroll goes to the pointer's
+                // current position.
+                let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
+                if let (Ok(x), Ok(y)) = coords {
+                    let original = crate::input_preemption::cursor_position().unwrap_or((x, y));
+                    crate::input_preemption::inject_mouse_move_tagged(x, y)?;
+                    crate::input_preemption::inject_scroll_tagged(scale(delta_y), scale(delta_x))?;
+                    crate::input_preemption::inject_mouse_move_tagged(original.0, original.1)?;
+                } else {
+                    crate::input_preemption::inject_scroll_tagged(scale(delta_y), scale(delta_x))?;
+                }
+            }
+            "pointer.drag" => {
+                let from_x = payload_i32(op, "fromX").map_err(|err| err.to_string())?;
+                let from_y = payload_i32(op, "fromY").map_err(|err| err.to_string())?;
+                let to_x = payload_i32(op, "toX").map_err(|err| err.to_string())?;
+                let to_y = payload_i32(op, "toY").map_err(|err| err.to_string())?;
+                // Borrowed drag: press at source, step the pointer along a short
+                // interpolated path (drag-and-drop needs intermediate moves), release at
+                // target, restore the original cursor position.
+                let original = crate::input_preemption::cursor_position().unwrap_or((from_x, from_y));
+                crate::input_preemption::inject_mouse_move_tagged(from_x, from_y)?;
+                crate::input_preemption::inject_mouse_button_tagged("left", true)?;
+                const STEPS: i32 = 8;
+                for step in 1..=STEPS {
+                    let ix = from_x + (to_x - from_x) * step / STEPS;
+                    let iy = from_y + (to_y - from_y) * step / STEPS;
+                    crate::input_preemption::inject_mouse_move_tagged(ix, iy)?;
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                crate::input_preemption::inject_mouse_button_tagged("left", false)?;
+                crate::input_preemption::inject_mouse_move_tagged(original.0, original.1)?;
             }
             kind => return Err(format!("unsupported irreversible action kind: {kind}")),
         }

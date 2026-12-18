@@ -63,6 +63,8 @@ mod imp {
     const MOUSE_MIDDLE_DOWN: u16 = 0x010;
     const MOUSE_MIDDLE_UP: u16 = 0x020;
     const MOVE_ABSOLUTE: u16 = 0x001;
+    const MOUSE_WHEEL: u16 = 0x400;
+    const MOUSE_HWHEEL: u16 = 0x800;
 
     type CreateContextFn = unsafe extern "system" fn() -> InterceptionContext;
     type DestroyContextFn = unsafe extern "system" fn(InterceptionContext);
@@ -233,6 +235,34 @@ mod imp {
         })
     }
 
+    /// Hardware-level wheel scroll at the current cursor position. `rolling` uses
+    /// the WHEEL_DELTA (120) convention — positive is away-from-user.
+    pub fn interception_scroll(dy: i32, dx: i32) -> Result<(), String> {
+        if dy != 0 {
+            send_mouse(InterceptionMouseStroke {
+                state: MOUSE_WHEEL,
+                flags: 0,
+                rolling: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                _pad: 0,
+                x: 0,
+                y: 0,
+                information: 0,
+            })?;
+        }
+        if dx != 0 {
+            send_mouse(InterceptionMouseStroke {
+                state: MOUSE_HWHEEL,
+                flags: 0,
+                rolling: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                _pad: 0,
+                x: 0,
+                y: 0,
+                information: 0,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Hardware-level click at the current cursor position.
     pub fn interception_click(button: &str) -> Result<(), String> {
         let (down, up) = match button {
@@ -253,6 +283,28 @@ mod imp {
             })?;
         }
         Ok(())
+    }
+
+    /// Hardware-level split button phase for drags: down or up only.
+    pub fn interception_button(button: &str, down: bool) -> Result<(), String> {
+        let state = match (button, down) {
+            ("left", true) => MOUSE_LEFT_DOWN,
+            ("left", false) => MOUSE_LEFT_UP,
+            ("right", true) => MOUSE_RIGHT_DOWN,
+            ("right", false) => MOUSE_RIGHT_UP,
+            ("middle", true) => MOUSE_MIDDLE_DOWN,
+            ("middle", false) => MOUSE_MIDDLE_UP,
+            (other, _) => return Err(format!("unsupported mouse button: {other}")),
+        };
+        send_mouse(InterceptionMouseStroke {
+            state,
+            flags: 0,
+            rolling: 0,
+            _pad: 0,
+            x: 0,
+            y: 0,
+            information: 0,
+        })
     }
 
     /// Hardware-level key press (scan code). `scan` is the PS/2 set-1 scan code;
@@ -312,6 +364,12 @@ pub use imp::*;
 mod imp {
     pub fn interception_available() -> bool {
         false
+    }
+    pub fn interception_scroll(_dy: i32, _dx: i32) -> Result<(), String> {
+        Err("not windows".into())
+    }
+    pub fn interception_button(_button: &str, _down: bool) -> Result<(), String> {
+        Err("not windows".into())
     }
     pub fn interception_mouse_move(_x: i32, _y: i32) -> Result<(), String> {
         Err("not windows".into())
