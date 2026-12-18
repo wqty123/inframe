@@ -598,6 +598,12 @@ export interface Layer1RuntimeConnectorOptions {
  * paint/act primitives over the same local IPC connection.
  */
 export class Layer1RuntimeConnector {
+  // Background-traffic pipe (issue #93): the daemon serves a pool of concurrent pipe
+  // instances, but a single shared connection head-of-line blocks model-facing calls
+  // behind the 40ms long-poll, gaze prewarm OCR and portal refreshes. When provided,
+  // all background sensing traffic rides this second independent connection while
+  // paint/act/windowInfo keep the fast control connection to themselves.
+  private bg!: Layer1Rpc;
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
   private gazeAdapter: ExternalGazeStreamAdapter | null = null;
@@ -643,7 +649,10 @@ export class Layer1RuntimeConnector {
     readonly runtime: InframeRuntime,
     readonly client: Layer1Rpc,
     private readonly options: Layer1RuntimeConnectorOptions = {},
-  ) {}
+    backgroundClient?: Layer1Rpc,
+  ) {
+    this.bg = backgroundClient ?? client;
+  }
 
   private rememberHostClientGeometry(info: NativeWindowInfo | undefined): void {
     if (!info || info.clientX === undefined || info.clientY === undefined || !info.clientWidth || !info.clientHeight) return;
@@ -701,7 +710,7 @@ export class Layer1RuntimeConnector {
       if (!sourceRect || sourceRect.width <= 0 || sourceRect.height <= 0) continue;
       this.portalLastRefreshTs.set(patch.id, now);
       this.portalRefreshInFlight.add(patch.id);
-      void this.client.captureRoi(sourceRect).then((shared) => {
+      void this.bg.captureRoi(sourceRect).then((shared) => {
         if (shared.format !== 'bgra8') return;
         const current = this.runtime.overlay.get(patch.id);
         if (!current || current.semantics?.role !== 'portal') return;
@@ -1077,7 +1086,7 @@ export class Layer1RuntimeConnector {
 
   async syncOnce(includeScene = true): Promise<NativeObserveResult> {
     const captureStart = performance.now();
-    const native = await this.client.observe({
+    const native = await this.bg.observe({
       includeUia: includeScene,
       includeOcr: includeScene,
       includeCaptureMeta: true,
@@ -1306,7 +1315,7 @@ export class Layer1RuntimeConnector {
       const timer = setTimeout(() => reject(new Error('speculative warm timeout')), 1_200);
       timer.unref();
     });
-    void Promise.race([this.client.observe({
+    void Promise.race([this.bg.observe({
       includeUia: true,
       includeOcr: true,
       includeCaptureMeta: false,
@@ -1501,7 +1510,7 @@ export class Layer1RuntimeConnector {
       // half of segmentation — kick it off the moment attention resolves a
       // candidate so the later segment request is decoder-only (<5ms).
       const key = `${Math.round(candidateBox.x)}:${Math.round(candidateBox.y)}:${Math.round(candidateBox.width)}:${Math.round(candidateBox.height)}`;
-      if (this.lastPrewarmKey !== key && typeof (this.client as { aiPrewarm?: unknown }).aiPrewarm === 'function') {
+      if (this.lastPrewarmKey !== key && typeof (this.bg as { aiPrewarm?: unknown }).aiPrewarm === 'function') {
         this.lastPrewarmKey = key;
         const roi = {
           x: Math.max(0, Math.round(candidateBox.x - 64)),
@@ -1509,7 +1518,7 @@ export class Layer1RuntimeConnector {
           width: Math.round(candidateBox.width + 128),
           height: Math.round(candidateBox.height + 128),
         };
-        void (this.client as unknown as { aiPrewarm(r?: typeof roi): Promise<void> }).aiPrewarm(roi).catch(() => {});
+        void (this.bg as unknown as { aiPrewarm(r?: typeof roi): Promise<void> }).aiPrewarm(roi).catch(() => {});
       }
       return [{ rect: candidateBox, marginPx: 64 }];
     }

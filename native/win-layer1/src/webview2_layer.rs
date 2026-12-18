@@ -429,8 +429,14 @@ mod platform {
                                 let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
                                 tracing::debug!(kind, bytes = message.len(), payload = %message.chars().take(500).collect::<String>(), "L1 host reverse message");
                                 if kind == "hit_regions" {
+                                    // Field is `regions` per protocol.md (the daemon used to read
+                                    // `rects` — a mismatch that silently dropped every region and
+                                    // killed all L1 interaction routing). Coordinates must be
+                                    // PHYSICAL pixels to hit-test against hook.pt, so prefer the
+                                    // physical fields the page includes and fall back to css x/y.
                                     let regions = value
-                                        .get("rects")
+                                        .get("regions")
+                                        .or_else(|| value.get("rects"))
                                         .and_then(|v| v.as_array())
                                         .map(|arr| {
                                             arr.iter()
@@ -440,16 +446,25 @@ mod platform {
                                                             v.as_f64().or_else(|| v.as_i64().map(|n| n as f64))
                                                         })
                                                     };
+                                                    let x = num("physicalX").or_else(|| num("x"))?;
+                                                    let y = num("physicalY").or_else(|| num("y"))?;
+                                                    let width = num("physicalWidth")
+                                                        .or_else(|| num("width"))
+                                                        .or_else(|| num("w"))?;
+                                                    let height = num("physicalHeight")
+                                                        .or_else(|| num("height"))
+                                                        .or_else(|| num("h"))?;
                                                     Some(HitRegion {
-                                                        x: num("x")? as i32,
-                                                        y: num("y")? as i32,
-                                                        width: num("width").or_else(|| num("w"))? as i32,
-                                                        height: num("height").or_else(|| num("h"))? as i32,
+                                                        x: x as i32,
+                                                        y: y as i32,
+                                                        width: width as i32,
+                                                        height: height as i32,
                                                     })
                                                 })
                                                 .collect::<Vec<_>>()
                                         })
                                         .unwrap_or_default();
+                                    tracing::debug!(count = regions.len(), "L1 hit regions replaced");
                                     replace_hit_regions(regions);
                                 }
                                 if kind == "host_ready" {

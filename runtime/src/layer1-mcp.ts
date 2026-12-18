@@ -97,12 +97,17 @@ export async function startLayer1McpRuntime(
   const runtime = new InframeRuntime(options.runtime);
   await runtime.start();
   const client = new WindowsLayer1IpcClient(options.client);
+  // Independent background connection (issue #93): the daemon accepts concurrent pipe
+  // instances — sensing traffic (long-poll observe, gaze prewarm OCR, portal refresh)
+  // gets its own so a 100-500ms OCR inference can never head-of-line block a model's
+  // paint/act call sitting behind it on the control connection.
+  const backgroundClient = new WindowsLayer1IpcClient(options.client);
   const connector = new Layer1RuntimeConnector(runtime, client, {
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.observe !== undefined ? { observe: options.observe } : {}),
     ...(options.reflexInk !== undefined ? { reflexInk: options.reflexInk } : {}),
     ...(options.gaze !== undefined ? { gaze: options.gaze } : {}),
-  });
+  }, backgroundClient);
   runtime.setSpatialOverlayListener(async (op) => {
     const prepared = await connector.preparePaintOp(op);
     await connector.paintNativeOnly(prepared);
