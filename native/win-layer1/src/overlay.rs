@@ -2928,13 +2928,24 @@ mod platform {
         for patch in patches.iter() {
             let mut patch_rect = leader_aware_patch_bounds(patch);
             if crate::webview2_layer::l1_owns_id(&patch.id) {
-                l1_layout.push((
-                    patch.id.clone(),
-                    patch_rect.x - origin_x,
-                    patch_rect.y - origin_y,
-                    patch_rect.width,
-                    patch_rect.height,
-                ));
+                // Per-component occlusion culling (issue #84 upgrade A): a fully
+                // covered L1 component is omitted from layout_sync — the host page
+                // marks absent ids hidden, so the DOM stops hit-testing and painting
+                // pixels the user cannot see through the overlay window region.
+                let occluded = patch.anchor.is_some_and(|anchor| {
+                    visible_host_rects(anchor, hwnd)
+                        .iter()
+                        .all(|host_rect| intersect_rect(patch_rect, *host_rect).is_none())
+                });
+                if !occluded {
+                    l1_layout.push((
+                        patch.id.clone(),
+                        patch_rect.x - origin_x,
+                        patch_rect.y - origin_y,
+                        patch_rect.width,
+                        patch_rect.height,
+                    ));
+                }
             }
             if patch_rect.width <= 0 || patch_rect.height <= 0 {
                 continue;
