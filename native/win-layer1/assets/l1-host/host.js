@@ -1066,8 +1066,13 @@
     const spec = component.liveSurface ?? component.live_surface ?? {};
     const wrap = el('div', 'l1-live-surface l1-interactive');
     const canvas = el('canvas', 'l1-live-canvas');
-    const width = Math.max(120, Number(component.width ?? component.rect?.width ?? 320) - 16);
-    const height = Math.max(80, Number(component.height ?? component.rect?.height ?? 200) - 16);
+    // component.rect arrives in PHYSICAL pixels (hit-test space); the page layout
+    // divides by devicePixelRatio for css placement, so the canvas must too — raw
+    // physical values overflow the element (clipped by overflow:hidden) and push
+    // the slider rows out of the visible area.
+    const unitScale = layoutScale();
+    const width = Math.max(120, Number(component.width ?? (component.rect?.width ? component.rect.width / unitScale : undefined) ?? 320) - 16);
+    const height = Math.max(80, Number(component.height ?? (component.rect?.height ? component.rect.height / unitScale : undefined) ?? 200) - 16);
     // HiDPI backing store (issue #93): canvas raster at devicePixelRatio or curves
     // blur on scaled displays; the ctx transform keeps drawing coordinates in CSS px.
     const canvasDpr = window.devicePixelRatio || 1;
