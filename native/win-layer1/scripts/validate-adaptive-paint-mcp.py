@@ -1,3 +1,6 @@
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 """Validates cursor-driven paper/background adaptive overlay styling through real MCP+WGC sampling."""
 import ctypes, json, time, urllib.request, urllib.error, tkinter as tk
 import win32gui, win32api, win32con
@@ -105,12 +108,12 @@ def foreground(hwnd):
         try: win32gui.SetForegroundWindow(hwnd)
         except Exception: pass
 
-root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white')
+root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white'); root.withdraw()
 # Zero-intrusion fixture contract (user red line): visible via topmost, NEVER activated.
 # The adaptive sampler reads physical screen pixels, so z-order visibility is all that
 # matters — foreground focus is not required and must never be taken.
 root.attributes('-topmost', True)
-root.update()
+prepare_zero_focus_window(root, title, topmost=True)
 hwnd=win32gui.FindWindow(None,title)
 try:
     exstyle=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)

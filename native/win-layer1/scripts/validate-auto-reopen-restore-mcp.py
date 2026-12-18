@@ -1,3 +1,6 @@
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 """Acceptance harness for automatic semantic-document reopen restoration.
 
 Creates a controlled host window, annotates it through MCP, commits the spatial workspace,
@@ -5,8 +8,46 @@ destroys/recreates the same logical document window with a new HWND, then verifi
 runtime remounts the branch and rebinds the anchor within 100ms of foreground restoration.
 """
 import ctypes, json, time, urllib.request, urllib.error, tkinter as tk
-import win32gui, win32con
+import win32gui, win32con, win32file
 from PIL import ImageGrab
+
+bs = chr(92)
+PIPE_PATH = bs * 2 + '.' + bs + 'pipe' + bs + 'inframe-layer1-v2'
+
+class Pipe:
+    def __init__(self):
+        self.h = None
+        for _ in range(30):
+            try:
+                self.h = win32file.CreateFile(PIPE_PATH, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)
+                break
+            except Exception:
+                time.sleep(0.1)
+        if self.h is None:
+            raise RuntimeError('pipe unavailable')
+        self.buf = b''
+        self.next_id = 1
+    def read_line(self, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if b'\n' in self.buf:
+                line, self.buf = self.buf.split(b'\n', 1)
+                return line
+            hr, data = win32file.ReadFile(self.h, 65536)
+            if hr != 0:
+                raise RuntimeError(f'pipe read error {hr}')
+            self.buf += data
+        raise TimeoutError('pipe timeout')
+    def rpc(self, method, params=None, timeout=3.0):
+        ident = self.next_id
+        self.next_id += 1
+        win32file.WriteFile(self.h, (json.dumps({'jsonrpc':'2.0','id':ident,'method':method,'params':params or {}})+'\n').encode())
+        while True:
+            msg = json.loads(self.read_line(timeout))
+            if msg.get('id') == ident:
+                if msg.get('error'):
+                    raise RuntimeError(f"{msg['error'].get('code')}: {msg['error'].get('message')}")
+                return msg.get('result')
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -54,14 +95,25 @@ TITLE='inframe-reopen-acceptance.pdf - TestReader'
 HOSTKEY='uia-host:TkTopLevel:'+TITLE
 X,Y,W,H=760,340,360,240
 
+pipe = Pipe()
+
 def create_host():
     root=tk.Tk()
     root.title(TITLE); root.geometry(f'{W}x{H}+{X}+{Y}'); root.configure(bg='white')
+    root.withdraw()
     label=tk.Label(root,text='reopen acceptance host',bg='white',fg='black')
     label.place(x=30,y=30)
-    root.update(); time.sleep(.08)
+    prepare_zero_focus_window(root, TITLE); time.sleep(.08)
     hwnd=win32gui.FindWindow(None,TITLE)
-    foreground(hwnd); root.update(); time.sleep(.08)
+    # Zero-intrusion contract: the host never takes real focus; the daemon-view foreground
+    # override supplies the transitions the runtime connector needs to observe.
+    try:
+        exstyle=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
+        win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,exstyle|0x08000000)
+        win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
+    except Exception: pass
+    pipe.rpc('layer1.debugSetForegroundOverride',{'hwnd':hwnd})
+    root.update(); time.sleep(.08)
     return root,hwnd
 
 def find_overlay(obs):
@@ -80,6 +132,10 @@ try:
     }})
     tool('inframe.act',{'action':{'id':'commit-reopen','kind':'spatial.commit','summary':'commit reopen annotation','irreversible':False,'payload':{'hostKey':HOSTKEY,'label':'base'}}})
     root.destroy(); root=None
+    # Clearing the override returns the daemon's view to the real foreground — from the
+    # connector's perspective the document host lost foreground to another application.
+    try: pipe.rpc('layer1.debugSetForegroundOverride',{})
+    except Exception: pass
     time.sleep(.24)  # foreground must move to another host so the connector observes the transition
     root,new_hwnd=create_host()
     started=time.perf_counter()
@@ -105,6 +161,8 @@ try:
     }
     result={'pass':all(checks.values()),'checks':checks,'oldHwnd':old_hwnd,'newHwnd':new_hwnd,'restoreMs':None if elapsed_ms is None else round(elapsed_ms,3),'pixel':color,'overlay':rebound}
 finally:
+    try: pipe.rpc('layer1.debugSetForegroundOverride',{},timeout=1.0)
+    except Exception: pass
     try: tool('inframe.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
     try:

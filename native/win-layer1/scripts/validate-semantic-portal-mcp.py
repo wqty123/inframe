@@ -1,3 +1,6 @@
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 """End-to-end MCP validation that spatial.portal materializes a real zero-copy image slice.
 
 Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1. The script creates a controlled
@@ -5,7 +8,7 @@ two-color host surface, captures it through layer1.capture.roi shared memory ins
 portal action, then verifies that the rendered destination patch contains the same pixels.
 """
 import ctypes, json, time, tkinter as tk, urllib.request, urllib.error
-import win32gui
+import win32gui, win32con
 from PIL import ImageGrab
 
 try:
@@ -46,12 +49,13 @@ def blueish(c): return c[2] > 150 and c[2] > c[0] + 60 and c[2] > c[1] + 60
 root = tk.Tk()
 root.title('inframe semantic portal source')
 root.geometry('220x140+360+260')
+root.withdraw()
 root.attributes('-topmost', True)
 canvas = tk.Canvas(root, width=220, height=140, highlightthickness=0, bd=0)
 canvas.pack(fill='both', expand=True)
 canvas.create_rectangle(0, 0, 110, 140, fill='#ff0000', outline='')
 canvas.create_rectangle(110, 0, 220, 140, fill='#0000ff', outline='')
-root.update()
+prepare_zero_focus_window(root, 'inframe semantic portal source', topmost=True)
 time.sleep(0.25)
 root.update()
 
@@ -60,6 +64,13 @@ try:
     hwnd = win32gui.FindWindow(None, 'inframe semantic portal source')
     if not hwnd:
         raise RuntimeError('controlled source window not found')
+    # Zero-intrusion fixture: visible via topmost, never activated.
+    try:
+        exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, exstyle | 0x08000000)
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+    except Exception:
+        pass
     left, top = win32gui.ClientToScreen(hwnd, (0, 0))
     cr = win32gui.GetClientRect(hwnd)
     cw, ch = cr[2] - cr[0], cr[3] - cr[1]

@@ -1,5 +1,8 @@
 import ctypes, json, time, tkinter as tk
 import win32file, win32con, win32gui
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -41,10 +44,17 @@ root=tk.Tk()
 title=f'inframe-nack-host-{int(time.time()*1000)}'
 root.title(title)
 root.geometry('320x220+520+320')
-root.update()
+root.withdraw()
+prepare_zero_focus_window(root, title)
 time.sleep(0.2)
 hwnd=win32gui.FindWindow(None,title)
 if not hwnd: raise RuntimeError('host not found')
+# Zero-intrusion fixture: never allow activation even if the initial map already raced us.
+try:
+    exstyle=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
+    win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,exstyle|0x08000000)
+    win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
+except Exception: pass
 rect=win32gui.GetClientRect(hwnd)
 x0,y0=win32gui.ClientToScreen(hwnd,(0,0))
 x=x0+(rect[2]-rect[0])//2

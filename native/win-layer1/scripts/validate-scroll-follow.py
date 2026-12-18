@@ -102,8 +102,9 @@ def foreground(hwnd):
 
 try:
     # Anchored ink intentionally hides while the host is not the foreground window (issue
-    # #35 focus-tracking behavior), so the fixture must own foreground before pixel asserts.
-    foreground(hwnd)
+    # #35 focus-tracking behavior). Zero-intrusion: the daemon-view foreground override
+    # supplies that state without ever touching the user's real foreground.
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': hwnd})
     time.sleep(0.3)
     # First windowInfo intentionally starts the asynchronous cross-process UIA probe. The
     # probe scans the full UIA subtree and can take several seconds on dense trees (the
@@ -174,6 +175,10 @@ try:
         'client': [left, top, cw, ch],
     }
 finally:
+    try:
+        pipe.rpc('layer1.debugSetForegroundOverride', {}, timeout=1.0)
+    except Exception:
+        pass
     try:
         pipe.rpc('layer1.paint', {'op':'clear_all'})
     except Exception:

@@ -214,7 +214,6 @@ def ensure_capture_visible_daemon():
     return False
 
 def main():
-    enforce_idle_gate(sys.argv)
     report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
     acquire_suite_lock()
     results = {}

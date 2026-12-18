@@ -1,5 +1,8 @@
 import ctypes, json, time, tkinter as tk
 import win32file, win32con, win32gui, win32api
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 
 # Match the daemon's per-monitor physical pixel coordinate space before creating windows.
 try:
@@ -158,9 +161,10 @@ root = tk.Tk()
 title = f'inframe-foreground-host-{int(time.time() * 1000)}'
 root.title(title)
 root.geometry('560x420+240+160')
+root.withdraw()
 root.configure(bg='white')
 tk.Label(root, text='Inframe foreground validation host', bg='white', fg='black', font=('Segoe UI', 14)).place(x=40, y=40)
-root.update()
+prepare_zero_focus_window(root, title)
 time.sleep(0.25)
 host = win32gui.FindWindow(None, title)
 if not host:
@@ -172,9 +176,10 @@ other = tk.Toplevel(root)
 other_title = title + '-other-app'
 other.title(other_title)
 other.geometry('500x360+980+220')
+other.withdraw()
 other.configure(bg='#202020')
 tk.Label(other, text='foreground switch target', bg='#202020', fg='white').pack(pady=30)
-other.update()
+prepare_zero_focus_window(other, other_title)
 time.sleep(0.2)
 other_hwnd = win32gui.FindWindow(None, other_title)
 if not other_hwnd:

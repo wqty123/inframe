@@ -1,5 +1,8 @@
 import ctypes, json, time, tkinter as tk
 import win32file, win32con, win32gui, win32api
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from fixtureutil import prepare_zero_focus_window, make_noactivate
 
 # Match the daemon's per-monitor physical pixel coordinate space before creating windows.
 try:
@@ -169,20 +172,28 @@ root = tk.Tk()
 title = f'inframe-anchor-host-{int(time.time() * 1000)}'
 root.title(title)
 root.geometry('560x420+240+160')
+root.withdraw()
 root.configure(bg='white')
 label = tk.Label(root, text='Inframe anchor validation host', bg='white', fg='black', font=('Segoe UI', 14))
 label.place(x=40, y=40)
-root.update()
+prepare_zero_focus_window(root, title)
 time.sleep(0.3)
 host = win32gui.FindWindow(None, title)
 if not host:
     raise RuntimeError('host hwnd not found')
 win32gui.MoveWindow(host, 240, 160, 560, 420, True)
-root.update()
-set_foreground(host)
+# Zero-intrusion fixture contract: NOACTIVATE so the window never takes focus, and the
+# daemon-view foreground override supplies what the visibility logic needs.
+try:
+    exstyle = win32gui.GetWindowLong(host, win32con.GWL_EXSTYLE)
+    win32gui.SetWindowLong(host, win32con.GWL_EXSTYLE, exstyle | 0x08000000)
+    win32gui.ShowWindow(host, win32con.SW_SHOWNOACTIVATE)
+except Exception:
+    pass
 root.update()
 
 pipe = Pipe()
+pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
 result = {'host': host}
 try:
     pipe.rpc('layer1.paint', {'op': 'clear_all'})
@@ -259,14 +270,18 @@ try:
     hidden = region_rects(overlay).get('bbox')
     result['minimizeHide'] = {'actual': hidden, 'pass': not hidden_intersects}
 
-    win32gui.ShowWindow(host, win32con.SW_RESTORE)
-    set_foreground(host)
+    win32gui.ShowWindow(host, win32con.SW_SHOWNOACTIVATE)
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
     root.update()
     restored_pass = wait_region_has_rect(overlay, moved_expected, tolerance=7)
     restored = next((rect for rect in region_all(overlay, 0) if approx_rect(moved_expected, rect, 7)), region_rects(overlay).get('bbox'))
     result['restore'] = {'expected': moved_expected, 'actual': restored, 'pass': restored_pass}
     result['pass'] = all(item.get('pass') for item in (result['initial'], result['move'], result['partialOcclusion'], result['minimizeHide'], result['restore']))
 finally:
+    try:
+        pipe.rpc('layer1.debugSetForegroundOverride', {}, timeout=1.0)
+    except Exception:
+        pass
     try:
         pipe.rpc('layer1.paint', {'op': 'clear_all'}, timeout=1.0)
     except Exception:
