@@ -754,6 +754,13 @@ impl Layer1Daemon {
                     ),
                 }
             }
+            "layer1.monitors" => {
+                RpcResponse::ok(
+                    id,
+                    serde_json::to_value(crate::monitors::enumerate_monitors())
+                        .unwrap_or(Value::Null),
+                )
+            }
             "layer1.childSession.probe" => {
                 // Child Session environment self-check (issue #90 PoC DoD-1).
                 RpcResponse::ok(
