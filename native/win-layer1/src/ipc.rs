@@ -202,40 +202,10 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
 }
 
 #[cfg(windows)]
-static DEBUG_CURSOR_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-
-/// Debug-build-only cursor override (zero-intrusion testing): validation harnesses need
-/// the pointer sample at exact fixture coordinates, but moving the physical cursor steals
-/// the user's mouse. The override substitutes synthetic coordinates into pointer samples
-/// only — no real input is affected, release builds never expose the setter.
-#[cfg(all(windows, debug_assertions))]
-fn set_debug_cursor_override(x: Option<i32>, y: Option<i32>) {
-    use std::sync::atomic::Ordering;
-    match (x, y) {
-        (Some(x), Some(y)) => {
-            let packed = ((x as u32 as u64) << 32) | (y as u32 as u64);
-            DEBUG_CURSOR_OVERRIDE.store(packed, Ordering::Relaxed);
-        }
-        _ => DEBUG_CURSOR_OVERRIDE.store(u64::MAX, Ordering::Relaxed),
-    }
-}
-
-#[cfg(windows)]
-fn debug_cursor_override() -> Option<(i32, i32)> {
-    use std::sync::atomic::Ordering;
-    let packed = DEBUG_CURSOR_OVERRIDE.load(Ordering::Relaxed);
-    if packed == u64::MAX {
-        None
-    } else {
-        Some(((packed >> 32) as u32 as i32, (packed & 0xffff_ffff) as u32 as i32))
-    }
-}
-
-#[cfg(windows)]
 fn query_pointer_sample() -> Option<PointerSample> {
     let mut point = windows::Win32::Foundation::POINT::default();
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
-    if let Some((x, y)) = debug_cursor_override() {
+    if let Some((x, y)) = crate::debug_override::cursor_override() {
         point.x = x;
         point.y = y;
     }
@@ -259,7 +229,11 @@ fn query_pointer_sample() -> Option<PointerSample> {
 
 #[cfg(windows)]
 fn query_foreground_window_info() -> Option<WindowInfo> {
-    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let foreground = if let Some(hwnd) = crate::debug_override::foreground_override() {
+        windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)
+    } else {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+    };
     if foreground.0.is_null() {
         None
     } else {
@@ -404,12 +378,24 @@ impl Layer1Daemon {
                 crate::overlay::quiz_handle_click(x, y);
                 RpcResponse::ok(id, serde_json::json!({"ok": true}))
             }
+            "layer1.debugSetForegroundOverride" => {
+                #[cfg(all(windows, debug_assertions))]
+                {
+                    let hwnd = request.params.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+                    crate::debug_override::set_foreground_override(hwnd);
+                    RpcResponse::ok(id, serde_json::json!({"ok": true}))
+                }
+                #[cfg(not(all(windows, debug_assertions)))]
+                {
+                    RpcResponse::err(id, -32042, "debugSetForegroundOverride is unavailable in release builds")
+                }
+            }
             "layer1.debugSetCursorOverride" => {
                 #[cfg(all(windows, debug_assertions))]
                 {
                     let x = request.params.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
                     let y = request.params.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
-                    set_debug_cursor_override(x, y);
+                    crate::debug_override::set_cursor_override(x.zip(y));
                     RpcResponse::ok(id, serde_json::json!({"ok": true}))
                 }
                 #[cfg(not(all(windows, debug_assertions)))]

@@ -2445,7 +2445,13 @@ mod platform {
         // the host geometrically; partial occlusion of the still-active host is handled by
         // the Z-order subtraction below. This is the v2 acceptance behavior for Alt+Tab.
         let target_root = unsafe { GetAncestor(target, GA_ROOT) };
-        let foreground = unsafe { GetForegroundWindow() };
+        // Zero-intrusion testing (debug builds): the override substitutes the daemon's
+        // view of the foreground window so validation never rips real focus from the user.
+        let foreground = if let Some(hwnd) = crate::debug_override::foreground_override() {
+            HWND(hwnd as *mut core::ffi::c_void)
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
         if foreground.0.is_null() || unsafe { GetAncestor(foreground, GA_ROOT) } != target_root {
             return Vec::new();
         }

@@ -145,6 +145,15 @@ def set_foreground(hwnd):
         except Exception:
             pass
 
+def make_noactivate(hwnd):
+    """Zero-intrusion fixture contract: visible without EVER taking foreground focus."""
+    try:
+        exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, exstyle | 0x08000000)  # WS_EX_NOACTIVATE
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+    except Exception:
+        pass
+
 root = tk.Tk()
 title = f'inframe-foreground-host-{int(time.time() * 1000)}'
 root.title(title)
@@ -156,7 +165,7 @@ time.sleep(0.25)
 host = win32gui.FindWindow(None, title)
 if not host:
     raise RuntimeError('host hwnd not found')
-set_foreground(host)
+make_noactivate(host)
 root.update()
 
 other = tk.Toplevel(root)
@@ -170,10 +179,14 @@ time.sleep(0.2)
 other_hwnd = win32gui.FindWindow(None, other_title)
 if not other_hwnd:
     raise RuntimeError('other hwnd not found')
+make_noactivate(other_hwnd)
 
 pipe = Pipe()
 result = {'host': host, 'other': other_hwnd}
 try:
+    # Establish the daemon-view foreground BEFORE painting: the initial visibility check
+    # requires the host to read as foreground, and the real user focus never participates.
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
     pipe.rpc('layer1.paint', {'op': 'clear_all'})
     pipe.rpc('layer1.paint', {
         'op': 'upsert',
@@ -194,18 +207,24 @@ try:
 
     # Alt+Tab acceptance: the host loses foreground, even if the new application does not
     # geometrically cover it. Surface ink must disappear instead of floating over the new task.
-    set_foreground(other_hwnd)
+    # Zero-intrusion: the foreground TRANSITION is synthesized inside the daemon's view only;
+    # the user's real foreground never moves (debug-build override channel).
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': other_hwnd})
     other.update()
     root.update()
     hidden = wait_region_bbox(overlay, lambda rect: rect is None or rect.get('width', 0) == 0 or rect.get('height', 0) == 0)
     result['foregroundSwitchHide'] = {'actual': hidden, 'pass': hidden is None or hidden.get('width', 0) == 0 or hidden.get('height', 0) == 0}
 
-    set_foreground(host)
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
     root.update()
     restored = wait_region_bbox(overlay, lambda rect: rect is not None and rect.get('width', 0) > 0 and rect.get('height', 0) > 0)
     result['restoreToHost'] = {'actual': restored, 'pass': restored is not None and restored.get('width', 0) > 0 and restored.get('height', 0) > 0}
     result['pass'] = all(item.get('pass') for item in (result['initialVisible'], result['foregroundSwitchHide'], result['restoreToHost']))
 finally:
+    try:
+        pipe.rpc('layer1.debugSetForegroundOverride', {}, timeout=1.0)
+    except Exception:
+        pass
     try:
         pipe.rpc('layer1.paint', {'op': 'clear_all'}, timeout=1.0)
     except Exception:
