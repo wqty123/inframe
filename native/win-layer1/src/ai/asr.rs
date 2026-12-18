@@ -77,6 +77,18 @@ pub fn extract_deictic_events(
         if start < occupied_until {
             continue;
         }
+        // SentencePiece word boundary (issue #89 P1): pieces not prefixed with
+        // ▁ are CONTINUATIONS of the previous word — starting a scan there
+        // matches substrings inside larger English words (false deictic
+        // triggers). CJK pieces carry no such marker, so the guard only applies
+        // to ASCII word pieces after the first token.
+        if start > 0 {
+            let piece = tokens.get(start).map(String::as_str).unwrap_or("");
+            let ascii_piece = piece.chars().any(|c| c.is_ascii_alphabetic());
+            if ascii_piece && !piece.starts_with('▁') {
+                continue;
+            }
+        }
         let mut phrase = String::new();
         let mut matched: Option<(String, usize)> = None;
         for (end, token) in tokens
@@ -786,11 +798,15 @@ impl SherpaStreamingAsr {
         Ok(events
             .into_iter()
             .filter(|event| {
+                // Drift-tolerant dedupe (issue #89 P1): streaming re-decodes shift
+                // end_ms slightly, so keying on the exact end timestamp re-emitted
+                // the same deictic word twice. Token onsets are stable across
+                // passes — kind+text+start identifies the event.
                 self.emitted_event_keys.insert((
                     event.kind.clone(),
                     event.text.clone(),
                     event.start_ms,
-                    event.end_ms,
+                    0u64,
                 ))
             })
             .collect())

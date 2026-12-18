@@ -2139,12 +2139,19 @@ mod platform {
         }
 
         pub fn shutdown(mut self) -> Result<(), String> {
-            let _ = self.sender.send(OverlayCommand::Shutdown);
+            self.signal_shutdown();
             if let Some(join) = self.join.take() {
                 join.join()
                     .map_err(|_| "overlay thread panicked".to_string())??;
             }
             Ok(())
+        }
+
+        /// Signal-only shutdown usable through a shared reference: the overlay
+        /// thread exits on the command; joining is best-effort ownership paths
+        /// only (issue #89 — daemon teardown must never be skipped).
+        pub fn signal_shutdown(&self) {
+            let _ = self.sender.send(OverlayCommand::Shutdown);
         }
     }
 
@@ -3019,4 +3026,6 @@ impl OverlayHandle {
     pub fn shutdown(self) -> Result<(), String> {
         Ok(())
     }
+
+    pub fn signal_shutdown(&self) {}
 }

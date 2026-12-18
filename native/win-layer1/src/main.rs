@@ -3,6 +3,10 @@
 //! Exposes click-through overlay painting, WGC/UIA/OCR/hotkey sensing, and reversible OS
 //! actions over newline-delimited JSON-RPC on `\\.\pipe\inframe-layer1-v2`.
 
+// Zero-popup red line (issue #89 P0): release builds must be a GUI-subsystem
+// binary — without this, launching the daemon spawns a black console window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::sync::Arc;
 use win_layer1::ipc::{run_ipc_server, Layer1Daemon};
 use win_layer1::protocol::PIPE_NAME;
@@ -13,6 +17,14 @@ async fn main() {
     // repeats this defensively, but capture/UIA/hotkey threads can start racing it, so the
     // binary entrypoint establishes PerMonitorV2 first: every Win32 rect, UIA bounding box
     // and WGC pixel then share one physical-pixel coordinate space on mixed-DPI desktops.
+    // Tracing initializes FIRST (issue #89 P0): initializing it after the DPI/Job
+    // setup silently dropped every early warning those paths emitted.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
     let dpi_ok = win_layer1::host::enable_dpi_awareness();
     if !dpi_ok {
         tracing::warn!("Per-Monitor-V2 DPI awareness unavailable; coordinates may be virtualised");
@@ -28,12 +40,6 @@ async fn main() {
             None
         }
     };
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
 
     let daemon = match Layer1Daemon::start() {
         Ok(daemon) => Arc::new(daemon),
@@ -64,8 +70,13 @@ async fn main() {
         })
         .expect("spawn ipc thread");
     let result = ipc.join().unwrap_or_else(|_| Err("ipc thread panicked".to_string()));
-    if let Ok(daemon) = Arc::try_unwrap(daemon) {
-        daemon.shutdown();
+    // Unconditional shutdown (issue #89 P0): Arc::try_unwrap fails whenever any
+    // background thread still holds a daemon reference — which is the NORMAL
+    // case — so the old path silently skipped shutdown and leaked capture/AI
+    // workers on every exit.
+    match Arc::try_unwrap(daemon) {
+        Ok(daemon) => daemon.shutdown(),
+        Err(daemon) => daemon.shutdown_shared(),
     }
     if let Err(err) = result {
         tracing::error!(error = %err, "win-layer1 daemon stopped with error");

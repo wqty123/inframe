@@ -78,10 +78,31 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(dbPath);
   try {
+    // Tokenizer migration (issue #89): a pre-existing unicode61 FTS table makes
+    // CREATE IF NOT EXISTS a silent no-op, leaving CJK recall blind. Detect the
+    // legacy table by its SQL text and rebuild it empty — recall entries are
+    // re-indexed below via the trigger path on next append; the rebuild is a
+    // one-time cost.
+    try {
+      const existing = db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='recall_entries_fts'",
+      ).get() as { sql?: string } | undefined;
+      if (existing?.sql && !existing.sql.includes('trigram')) {
+        db.exec(`
+          DROP TABLE recall_entries_fts;
+          DELETE FROM sqlite_sequence WHERE name = 'recall_entries_fts';
+        `);
+      }
+    } catch {
+      // Probe failure must never block startup.
+    }
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA locking_mode = EXCLUSIVE;
+      -- Standard WAL concurrency (issue #89 P0): locking_mode=EXCLUSIVE made
+      -- concurrent MCP clients crash with SQLITE_BUSY; WAL + busy_timeout gives
+      -- cross-process readers/writers snapshot isolation with bounded waiting.
+      PRAGMA busy_timeout = 5000;
       BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS recall_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,10 +112,13 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         region_json TEXT,
         metadata_json TEXT
       );
+      -- trigram tokenizer (issue #89 P1): unicode61 never segments Chinese, so
+      -- recall was blind to CJK keywords; trigram matches CJK substrings.
       CREATE VIRTUAL TABLE IF NOT EXISTS recall_entries_fts USING fts5(
         text,
         content='recall_entries',
-        content_rowid='id'
+        content_rowid='id',
+        tokenize='trigram'
       );
       CREATE TRIGGER IF NOT EXISTS recall_entries_ai AFTER INSERT ON recall_entries BEGIN
         INSERT INTO recall_entries_fts(rowid, text) VALUES (new.id, new.text);

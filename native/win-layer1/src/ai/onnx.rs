@@ -84,10 +84,30 @@ impl OnnxRuntimeHost {
         if let Some(device_id) = config.device_id {
             directml = directml.with_device_id(device_id);
         }
-        let environment = builder
+        let dml_result = builder
             .with_execution_providers([directml.build()])
-            .build()
-            .map_err(AiError::from)?;
+            .build();
+        let environment = match dml_result {
+            Ok(environment) => environment,
+            Err(err) => {
+                // CPU fallback (issue #89 P1): a missing/broken DirectML device must
+                // degrade inference to the CPU provider instead of killing vision AI
+                // outright — slow beats dead.
+                tracing::warn!(error = %err, "DirectML execution provider unavailable; falling back to CPU");
+                let cpu_builder = match &config.library_path {
+                    Some(path) => ort::init_from(path).map_err(|e| {
+                        AiError::OnnxRuntime(format!("failed to load {}: {e}", path.display()))
+                    })?,
+                    None => ort::init_from("onnxruntime.dll").map_err(|e| {
+                        AiError::OnnxRuntime(format!("failed to load onnxruntime.dll: {e}"))
+                    })?,
+                };
+                cpu_builder
+                    .with_execution_providers([ort::ep::CPU::default().build()])
+                    .build()
+                    .map_err(AiError::from)?
+            }
+        };
         Ok(Self { environment })
     }
 
@@ -116,6 +136,15 @@ impl OnnxRuntimeHost {
             .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
         let mut builder = builder
             .with_inter_op_spinning(false)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        // DirectML stability contract (issue #89 P1, Microsoft DirectML EP docs):
+        // memory pattern optimization and parallel execution mode must be OFF or
+        // the EP can corrupt/misorder inference on some drivers.
+        let mut builder = builder
+            .with_memory_pattern(false)
+            .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
+        builder = builder
+            .with_parallel_execution(false)
             .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
         builder.commit_from_file(model_path).map_err(AiError::from)
     }
@@ -327,7 +356,7 @@ pub fn resize_frame_fast(
     out_width: u32,
     out_height: u32,
 ) -> AiResult<Vec<u8>> {
-    use fast_image_resize::images::Image;
+    use fast_image_resize::images::{Image, ImageRef};
     use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     frame.validate()?;
@@ -345,6 +374,24 @@ pub fn resize_frame_fast(
             )))
         }
     };
+    // Borrowed source view (issue #89 P1): from_vec_u8 copied the entire frame —
+    // 33MB per 4K BGRA capture, per inference. ImageRef keeps the source
+    // zero-copy; only the (much smaller) output is allocated. A rare misaligned
+    // capture buffer falls back to one owned copy rather than failing inference.
+    let aligned = ImageRef::new(frame.width, frame.height, frame.pixels, pixel_type).is_ok();
+    if aligned {
+        let src = ImageRef::new(frame.width, frame.height, frame.pixels, pixel_type)
+            .map_err(|err| AiError::InvalidInput(format!("resize source image invalid: {err}")))?;
+        let mut dst = Image::new(out_width, out_height, pixel_type);
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
+            fast_image_resize::FilterType::Bilinear,
+        ));
+        resizer
+            .resize(&src, &mut dst, &options)
+            .map_err(|err| AiError::InvalidInput(format!("fast resize failed: {err}")))?;
+        return Ok(dst.into_vec());
+    }
     let src = Image::from_vec_u8(
         frame.width,
         frame.height,

@@ -58,3 +58,13 @@ const shutdown = (): void => {
 };
 process.once('SIGINT', shutdown);
 process.once('SIGTERM', shutdown);
+
+if (useStdio) {
+  // Zombie prevention (issue #89 P0): in stdio mode the host owns our stdin
+  // pipe — when the host exits or crashes, the pipe breaks and stdin emits
+  // end/close. Without this the MCP server lingers as a zombie holding the
+  // camera, SQLite and the daemon connection.
+  process.stdin.once('end', shutdown);
+  process.stdin.once('close', shutdown);
+  process.stdin.resume();
+}

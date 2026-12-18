@@ -87,7 +87,17 @@ export async function openWindowsSharedMemory(
     throw new Error(`MapViewOfFile failed for ${descriptor.name}`);
   }
   const memory = kernel32.view(address, descriptor.sizeBytes);
-  const header = parseSharedMemoryHeader(memory);
+  // Handle-leak fix (issue #89 P0): a corrupt/foreign mapping throws out of the
+  // header parse — without the try/catch both the OS handle and the mapping
+  // leaked per failure. Everything after MapViewOfFile is guarded.
+  let header: SharedMemoryHeader;
+  try {
+    header = parseSharedMemoryHeader(memory);
+  } catch (err) {
+    kernel32.UnmapViewOfFile(address);
+    kernel32.CloseHandle(handle);
+    throw err;
+  }
   if (header.payloadBytes + descriptor.headerBytes > memory.byteLength) {
     kernel32.UnmapViewOfFile(address);
     kernel32.CloseHandle(handle);

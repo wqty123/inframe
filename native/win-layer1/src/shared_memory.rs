@@ -52,8 +52,12 @@ pub fn encode_shared_memory_header(
 mod platform {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+        PAGE_READWRITE,
     };
 
     pub struct OwnedSharedMemory {
@@ -70,15 +74,42 @@ mod platform {
             let mut wide = name.encode_utf16().collect::<Vec<_>>();
             wide.push(0);
             unsafe {
+                // Current-user-only DACL (issue #89 P0): NULL security attributes
+                // inherit the process token default — explicit SDDL locks the
+                // mapping to the creator owner so other local users/sessions
+                // cannot snoop published screen frames.
+                // D:P(A;;GA;;;OW) = protected DACL, generic-all for owner only.
+                let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
+                let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+                let mut attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: std::ptr::null_mut(),
+                    bInheritHandle: false.into(),
+                };
+                let mut attrs_ptr: Option<*const SECURITY_ATTRIBUTES> = None;
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR::from_raw(sddl.as_ptr()),
+                    1, // SDDL_REVISION_1
+                    &mut sd,
+                    None,
+                )
+                .is_ok()
+                {
+                    attrs.lpSecurityDescriptor = sd.0;
+                    attrs_ptr = Some(&attrs);
+                }
                 let handle = CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
-                    None,
+                    attrs_ptr,
                     PAGE_READWRITE,
                     0,
                     size as u32,
                     PCWSTR::from_raw(wide.as_ptr()),
                 )
                 .map_err(|err| format!("CreateFileMappingW failed for {name}: {err}"))?;
+                if !sd.0.is_null() {
+                    let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+                }
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
                 if view.Value.is_null() {
                     let _ = CloseHandle(handle);

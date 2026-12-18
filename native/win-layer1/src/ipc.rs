@@ -751,6 +751,16 @@ impl Layer1Daemon {
         self.sense.latest_frame()
     }
 
+    /// Best-effort shared teardown (issue #89 P0): when background threads still
+    /// hold daemon references, Arc::try_unwrap fails — this signals every
+    /// subsystem through &self so shutdown is never skipped entirely.
+    pub fn shutdown_shared(&self) {
+        self.input_preemption.shutdown();
+        self.ai.shutdown();
+        self.sense.shutdown();
+        self.overlay.signal_shutdown();
+    }
+
     pub fn shutdown(self) {
         self.input_preemption.shutdown();
         self.ai.shutdown();
