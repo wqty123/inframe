@@ -21,6 +21,36 @@ def make_noactivate(hwnd):
         pass
 
 
+def pin_below_overlay(hwnd):
+    """Place a validation host in the topmost band immediately below inframe's overlay.
+
+    Ordinary user windows otherwise remain above a non-activating fixture and occlude it
+    before the test even starts (especially with a maximized browser). Joining the
+    topmost band is validation-only z-order manipulation: activation is never involved.
+    The overlay stays above the fixture so anchored ink remains visible, while normal
+    desktop windows stay below the fixture and cannot invalidate the visibility oracle.
+    """
+    try:
+        overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+        insert_after = overlay if overlay else win32con.HWND_TOPMOST
+        win32gui.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE; also restores a minimized fixture
+        win32gui.SetWindowPos(
+            hwnd, insert_after, 0, 0, 0, 0,
+            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
+            win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+        )
+        if not overlay:
+            return False
+        ordered = []
+        def collect(window, _):
+            ordered.append(window)
+            return True
+        win32gui.EnumWindows(collect, None)
+        return ordered.index(overlay) < ordered.index(hwnd)
+    except Exception:
+        return False
+
+
 def prepare_zero_focus_window(root, title, topmost=False):
     """Withdraw a freshly created Tk window, apply NOACTIVATE, then show it.
 
@@ -55,4 +85,5 @@ def prepare_zero_focus_window(root, title, topmost=False):
         pass
     if hwnd:
         make_noactivate(hwnd)
+        pin_below_overlay(hwnd)
     return hwnd
