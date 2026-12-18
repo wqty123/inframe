@@ -783,7 +783,7 @@ mod platform {
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
-        WM_PAINT, WNDCLASSW,
+        WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
     };
 
     const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
@@ -2258,6 +2258,14 @@ mod platform {
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),
+            WM_DISPLAYCHANGE => {
+                // Monitor arrangement/resolution changed: the L1 WebView2 surface must
+                // track the new virtual screen extent or it clips content (issue #81).
+                let width = (lparam.0 & 0xffff) as i32;
+                let height = ((lparam.0 >> 16) & 0xffff) as i32;
+                crate::webview2_layer::resize_bounds(width.max(1), height.max(1));
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }

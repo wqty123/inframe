@@ -502,8 +502,20 @@ mod platform {
             let mut current = Some(element);
             for _ in 0..6 {
                 let el = current?;
+                // Issue #81: cover the full zero-cursor click surface — buttons expose
+                // Invoke, checkboxes Toggle, list items SelectionItem, tree/dropdown nodes
+                // ExpandCollapse. Try all four before climbing to the parent.
                 if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIInvokePattern>() {
                     return Some(pattern.invoke().is_ok());
+                }
+                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UITogglePattern>() {
+                    return Some(pattern.toggle().is_ok());
+                }
+                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UISelectionItemPattern>() {
+                    return Some(pattern.select().is_ok());
+                }
+                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIExpandCollapsePattern>() {
+                    return Some(pattern.expand().is_ok());
                 }
                 let walker = automation.get_control_view_walker().ok()?;
                 current = walker.get_parent(&el).ok();
