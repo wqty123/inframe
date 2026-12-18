@@ -90,6 +90,13 @@ export interface InframeRuntimeOptions {
 export class InframeRuntime {
   readonly attention = new AttentionEngine();
   readonly overlay = new OverlaySurfaceManager();
+  private readonly overlayEvictionWired = (() => {
+    // TTL-expired overlay cards must leave the spatial object graph too —
+    // otherwise ghost nodes keep polluting relations and growing the O(N^2)
+    // matrix (issue #85).
+    this.overlay.onEvict((surfaceId) => this.spatialObjects.evictOverlaySurface(surfaceId));
+    return true;
+  })();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
   readonly spatialObjects = new SpatialObjectGraph();

@@ -12,6 +12,16 @@ type StreamStatus = 'open' | 'ready';
 export class OverlaySurfaceManager {
   private readonly layers = new Map<string, UpsertPaintOp>();
   private readonly streams = new Map<string, StreamStatus>();
+  /** TTL-expired surface ids since the last drain — consumers (spatial object
+   * graph) sync deletions so ghost cards stop inflating the relation matrix. */
+  private readonly evictedIds: string[] = [];
+  private evictionListener: ((surfaceId: string) => void) | null = null;
+
+  /** Immediate eviction notification — keeps the spatial object graph in sync
+   * even when nothing drains the queue promptly. */
+  onEvict(listener: (surfaceId: string) => void): void {
+    this.evictionListener = listener;
+  }
 
   apply(op: PaintOp, nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
     switch (op.op) {
@@ -115,10 +125,17 @@ export class OverlaySurfaceManager {
       .map(([streamId]) => streamId);
   }
 
+  /** Surface ids evicted since the previous drain (TTL expiry). */
+  drainEvictions(): readonly string[] {
+    return this.evictedIds.splice(0, this.evictedIds.length);
+  }
+
   listActive(nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
     for (const [id, item] of this.layers.entries()) {
       if (item.ttlMs !== undefined && item.createdAt !== undefined && nowTs - item.createdAt >= item.ttlMs) {
         this.layers.delete(id);
+        this.evictedIds.push(id);
+        this.evictionListener?.(id);
       }
     }
     return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));

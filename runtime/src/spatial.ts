@@ -43,6 +43,10 @@ function area(rect: Rect): number {
 /** Stateful spatial object graph for multi-turn object references and local edits. */
 export class SpatialObjectGraph {
   private readonly objects = new Map<string, MutableSpatialObject>();
+  /** Streaming paint deltas arrive per-token; recomputing the O(N^2) relation
+   * matrix on each one stalls the event loop (issue #85). Mutations only mark
+   * the graph dirty — the matrix rebuilds lazily once per read. */
+  private relationsDirty = false;
 
   constructor(private readonly staleAfterMs = 10_000) {}
 
@@ -61,7 +65,7 @@ export class SpatialObjectGraph {
         relations: {},
       }, nowTs);
     }
-    this.recomputeRelations();
+    this.relationsDirty = true;
   }
 
   updateFromPaint(op: PaintOp, nowTs = Date.now(), materialized?: PaintUpsertOp): void {
@@ -69,14 +73,17 @@ export class SpatialObjectGraph {
       for (const [id, object] of this.objects) {
         if (object.source === 'overlay') this.objects.delete(id);
       }
+      this.relationsDirty = true;
       return;
     }
     if (op.op === 'remove') {
       this.objects.delete(`overlay:${op.id}`);
+      this.relationsDirty = true;
       return;
     }
     if (op.op === 'cancelled') {
       this.objects.delete(`overlay:${op.streamId}`);
+      this.relationsDirty = true;
       return;
     }
     const layer = op.op === 'upsert' ? op : materialized;
@@ -93,25 +100,46 @@ export class SpatialObjectGraph {
       lastSeenTs: nowTs,
       relations: {},
     }, nowTs);
+    this.relationsDirty = true;
+  }
+
+  /** Drop a spatial object by overlay surface id — invoked when the overlay
+   * manager evicts a TTL-expired card so ghost nodes stop polluting relations
+   * and inflating the O(N^2) matrix (issue #85). */
+  evictOverlaySurface(surfaceId: string): void {
+    if (this.objects.delete(`overlay:${surfaceId}`)) {
+      this.relationsDirty = true;
+    }
+  }
+
+  private recomputeIfDirty(): void {
+    if (!this.relationsDirty) return;
+    this.relationsDirty = false;
     this.recomputeRelations();
   }
 
   listActive(nowTs = Date.now()): readonly SpatialObject[] {
+    let pruned = false;
     for (const [id, object] of this.objects) {
       if (object.source !== 'overlay' && nowTs - object.lastSeenTs > this.staleAfterMs) {
         this.objects.delete(id);
+        pruned = true;
       }
     }
+    if (pruned) this.relationsDirty = true;
+    this.recomputeIfDirty();
     return [...this.objects.values()].map((object) => ({ ...object }));
   }
 
   get(objectId: string): SpatialObject | undefined {
+    this.recomputeIfDirty();
     const object = this.objects.get(objectId);
     return object ? { ...object } : undefined;
   }
 
   clear(): void {
     this.objects.clear();
+    this.relationsDirty = false;
   }
 
   private upsert(next: MutableSpatialObject, nowTs: TimestampMs): void {

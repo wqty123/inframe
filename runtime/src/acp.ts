@@ -206,6 +206,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export interface AcpTransport {
+  /** OS process id when the transport owns a child process (stdio transports). */
+  readonly pid?: number | undefined;
   send(message: AcpJsonRpcMessage): void;
   onMessage(handler: (message: unknown) => void): void;
   onClose(handler: (error?: Error) => void): void;
@@ -220,6 +222,12 @@ class LineFramer {
 
   push(chunk: string): void {
     this.buffer += chunk;
+    // Hard cap (issue #86): a misbehaving agent streaming newline-less output
+    // would otherwise grow this buffer without bound until the process OOMs.
+    // Keep the tail so post-truncation framing still resynchronizes.
+    if (this.buffer.length > 16 * 1024 * 1024) {
+      this.buffer = this.buffer.slice(-1024 * 1024);
+    }
     for (;;) {
       const idx = this.buffer.indexOf('\n');
       if (idx === -1) break;
@@ -377,6 +385,10 @@ export class AcpProcessTransport implements AcpTransport {
       this.child.stderr.setEncoding('utf8');
       this.child.stderr.on('data', (chunk: string) => {
         this.stderrBuffer += chunk;
+        // Rolling 64KB cap (issue #86): stderr spam must not OOM the bridge.
+        if (this.stderrBuffer.length > 64 * 1024) {
+          this.stderrBuffer = this.stderrBuffer.slice(-32 * 1024);
+        }
         for (;;) {
           const idx = this.stderrBuffer.indexOf('\n');
           if (idx === -1) break;
@@ -573,7 +585,7 @@ interface PendingRequest {
   readonly method: string;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 class AcpRpcMethodError extends Error {
@@ -766,6 +778,21 @@ export class AcpClient {
         this.diagnostic('[acp] ignored malformed session/update notification');
         return;
       }
+      // Active-streaming heartbeat renewal (issue #86): a static 60s timeout
+      // kills long streaming prompts mid-flight even though the agent is
+      // healthy and producing output. Every session/update proves liveness, so
+      // pending prompt timers restart — the timeout now measures SILENCE, not
+      // total duration.
+      const timeoutMs = this.options.requestTimeoutMs ?? 60_000;
+      for (const [pendingId, entry] of this.pending) {
+        if (entry.method !== 'session/prompt') continue;
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          if (this.pending.delete(pendingId)) {
+            entry.reject(new AcpError('ACP_REQUEST_TIMEOUT', `ACP request "session/prompt" timed out after ${timeoutMs}ms of inactivity`));
+          }
+        }, timeoutMs);
+      }
       try {
         this.options.onSessionUpdate?.(params as unknown as AcpSessionUpdateNotification);
       } catch (err) {
@@ -788,6 +815,12 @@ export class AcpClient {
           if (!isRecord(params) || typeof params.sessionId !== 'string' || typeof params.path !== 'string') {
             throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/read_text_file requires sessionId and path');
           }
+          // Absolute-path enforcement (issue #86): unvalidated relative or
+          // traversal paths would let a compromised agent read/write arbitrary
+          // host files through this bridge.
+          if (!isAbsolute(params.path)) {
+            throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/read_text_file path must be absolute');
+          }
           const content = await this.options.readTextFile(params as unknown as AcpReadTextFileRequest);
           result = { content } satisfies AcpReadTextFileResponse;
           break;
@@ -803,6 +836,9 @@ export class AcpClient {
             typeof params.content !== 'string'
           ) {
             throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/write_text_file requires sessionId, path and content');
+          }
+          if (isRecord(params) && typeof params.path === 'string' && !isAbsolute(params.path)) {
+            throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/write_text_file path must be absolute');
           }
           await this.options.writeTextFile(params as unknown as AcpWriteTextFileRequest);
           result = {};
@@ -1095,6 +1131,11 @@ export interface AcpHandoffOptions {
     readonly additionalDirectories?: readonly string[];
   };
   readonly client?: AcpClientOptions;
+  /** Optional process-tree adoption hook (issue #86): callers that have a
+   * Windows Job Object (the win-layer1 daemon) pass their trackProcess here so
+   * the agent child is kernel-collected when the host dies instead of leaking
+   * as an orphan. */
+  readonly trackProcess?: (pid: number) => void | Promise<void>;
 }
 
 export interface AcpHandoff {
@@ -1113,6 +1154,15 @@ export async function startAcpHandoff(options: AcpHandoffOptions): Promise<AcpHa
     await client.connect(transport);
     const initializeResult = await client.initialize();
     const newSessionResult = await client.newSession(options.session);
+    const pid = transport.pid;
+    if (typeof pid === 'number' && pid > 0 && options.trackProcess) {
+      try {
+        await options.trackProcess(pid);
+      } catch {
+        // Best-effort adoption: job membership is a hardening layer, not a
+        // session requirement.
+      }
+    }
     let closed = false;
     return {
       client,

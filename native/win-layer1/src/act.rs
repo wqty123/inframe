@@ -120,7 +120,6 @@ mod tests {
 mod platform {
     use super::{payload_i32, payload_string, validate_action};
     use crate::protocol::ActionOp;
-    use enigo::Mouse;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
@@ -203,8 +202,8 @@ mod platform {
                 "pointer.move" => {
                     let to_x = payload_i32(op, "x").map_err(|err| err.to_string())?;
                     let to_y = payload_i32(op, "y").map_err(|err| err.to_string())?;
-                    let enigo = new_enigo()?;
-                    let (from_x, from_y) = enigo.location().map_err(|err| err.to_string())?;
+                    let (from_x, from_y) = crate::input_preemption::cursor_position()
+                        .unwrap_or((to_x, to_y));
                     PreparedState::PointerMove {
                         from_x,
                         from_y,
@@ -696,8 +695,6 @@ mod platform {
     }
 
     fn execute_irreversible(op: &ActionOp) -> Result<(), String> {
-        use enigo::{Button, Direction, Keyboard, Mouse};
-        let mut enigo = new_enigo()?;
         match op.kind.as_str() {
             "pointer.click" => {
                 let button = op
@@ -802,10 +799,6 @@ mod platform {
             hash = hash.wrapping_mul(0x100000001b3);
         }
         hash
-    }
-
-    fn new_enigo() -> Result<enigo::Enigo, String> {
-        enigo::Enigo::new(&enigo::Settings::default()).map_err(|err| err.to_string())
     }
 
     fn wide(text: &str) -> Vec<u16> {

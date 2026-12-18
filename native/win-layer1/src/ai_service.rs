@@ -354,6 +354,10 @@ pub struct AiService {
     stop: Arc<AtomicBool>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     mobile_sam: Mutex<Option<MobileSam>>,
+    /// Last encoded ROI embedding, keyed by FNV hash of its pixels + dimensions
+    /// (issue #85): the encoder pass is ~95% of segment cost (80-150ms); repeat
+    /// point prompts on the same PDF figure decode in <5ms.
+    sam_embedding_cache: Mutex<Option<(u64, u32, u32, crate::ai::vision::SamImageEmbedding)>>,
     omni_parser: Mutex<Option<OmniParserDetector>>,
 }
 
@@ -406,6 +410,7 @@ impl AiService {
             stop,
             workers: Mutex::new(Vec::new()),
             mobile_sam: Mutex::new(None),
+            sam_embedding_cache: Mutex::new(None),
             omni_parser: Mutex::new(None),
         };
         service.spawn_workers();
@@ -637,10 +642,36 @@ impl AiService {
         let sam = guard
             .as_mut()
             .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
-        let embedding = sam.encode_image(frame).map_err(|err| {
-            self.record_vision_error(err.to_string());
-            err.to_string()
-        })?;
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in frame.pixels {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let embedding = {
+            let cache_hit = self
+                .sam_embedding_cache
+                .lock()
+                .ok()
+                .and_then(|cache| {
+                    cache.as_ref().and_then(|(h, w, hgt, emb)| {
+                        (*h == hash && *w == frame.width && *hgt == frame.height)
+                            .then(|| (*emb).clone())
+                    })
+                });
+            match cache_hit {
+                Some(embedding) => embedding,
+                None => {
+                    let embedding = sam.encode_image(frame).map_err(|err| {
+                        self.record_vision_error(err.to_string());
+                        err.to_string()
+                    })?;
+                    if let Ok(mut cache) = self.sam_embedding_cache.lock() {
+                        *cache = Some((hash, frame.width, frame.height, embedding.clone()));
+                    }
+                    embedding
+                }
+            }
+        };
         let mask = sam
             .segment_point(
                 &embedding,
@@ -907,25 +938,43 @@ fn run_asr_pipeline(
     let mut trailing_silence_samples = 0_usize;
     let mut interleaved = Vec::with_capacity((source_rate as usize / 10).max(channels));
     let mut streaming_resampler = StreamingResampler::new(source_rate, target_rate);
+    // Consecutive iterations that observed input stream errors. A wedged or
+    // invalidated device (headphone unplug, bluetooth switch) reports errors
+    // forever — erroring out hands control to asr_worker_loop, which rebuilds
+    // the stream against the new default device (issue #85).
+    let mut error_streak = 0_u32;
     while !stop.load(Ordering::SeqCst) {
-        interleaved.clear();
+        // Drain new samples into the persistent buffer WITHOUT clearing it
+        // first (issue #85): clearing after a non-aligned length silently
+        // dropped the tail sample and permanently phase-shifted L/R channels
+        // by half a frame on multi-channel microphones. Only whole frames are
+        // consumed; the partial tail carries into the next iteration.
         while let Some(sample) = audio_consumer.try_pop() {
             interleaved.push(sample);
         }
-        if interleaved.is_empty() {
+        let frame_count = interleaved.len() / channels;
+        if frame_count == 0 {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
         {
             let input_errors = input_error_count.swap(0, Ordering::Relaxed);
             if input_errors > 0 {
+                error_streak = error_streak.saturating_add(1);
                 let detail = last_input_error
                     .lock()
                     .map(|slot| slot.clone())
                     .unwrap_or_default();
                 tracing::warn!(count = input_errors, error = %detail, "microphone input stream errors");
+                if error_streak >= 5 {
+                    return Err(AiError::InvalidConfig(
+                        format!("microphone input device lost ({detail}); rebinding default input"),
+                    ));
+                }
+            } else {
+                error_streak = 0;
             }
-            let frame_count = interleaved.len() / channels;
+            let consumed = frame_count * channels;
             let mut mono = Vec::with_capacity(frame_count);
             for frame in 0..frame_count {
                 let mut sum = 0.0f32;
@@ -934,6 +983,7 @@ fn run_asr_pipeline(
                 }
                 mono.push(sum / channels as f32);
             }
+            interleaved.drain(..consumed);
             let samples = streaming_resampler.push(&mono);
             if samples.is_empty() {
                 continue;

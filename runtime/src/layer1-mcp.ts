@@ -8,6 +8,7 @@ import {
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
 
 function isBareCommand(executable: string): boolean {
@@ -120,10 +121,30 @@ export async function startLayer1McpRuntime(
     // Calibration is upstream-owned: run eyetrax_calibrate.py once; the persisted model is
     // picked up automatically. No hand-rolled calibration glue exists anywhere anymore.
     if (!sidecarDisabled) {
+      // Module-anchored resolution (issue #86): MCP hosts (Claude Desktop,
+      // Cursor, ACP clients) launch this server with arbitrary working
+      // directories — probing relative to process.cwd() silently disabled eye
+      // tracking with zero diagnostics. Resolve against import.meta.url like
+      // every other module asset instead.
+      const moduleDir = fileURLToPath(new URL('.', import.meta.url));
       const pythonExe = process.env.INFRAME_GAZE_PYTHON
-        ?? probeEyetraxPython();
+        ?? probeEyetraxPython(moduleDir);
+      // The compiled file lives at dist/src/layer1-mcp.js in the repo layout but
+      // flattening/packaging can shift the relative depth — probe upward.
+      const scriptCandidates = [
+        join(moduleDir, '..', '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+        join(moduleDir, '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+        join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
+      ];
+      const fallbackScript = join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
       const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
-        ?? join(process.cwd(), '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
+        ?? scriptCandidates.find((candidate) => existsSync(candidate))
+        ?? fallbackScript;
+      if (!existsSync(scriptPath)) {
+        console.error(`[layer1-mcp] gaze sidecar script not found at ${scriptPath} — eye tracking disabled`);
+      } else if (!eyetraxPythonAvailable(pythonExe)) {
+        console.error(`[layer1-mcp] no python with EyeTrax found (probed ${pythonExe}) — eye tracking disabled`);
+      }
       if (eyetraxPythonAvailable(pythonExe) && existsSync(scriptPath)) {
         gazeSidecar = new GazeSidecar({
           pythonExe,

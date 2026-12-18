@@ -16,6 +16,9 @@ export interface GazeSidecarSample {
   yNorm: number;
   confidence: number;
   sourceSigmaPx: number;
+  /** True when the raw prediction fell outside the virtual desktop and was
+   * clamped — calibration drift signal, consumers may discount the sample. */
+  offScreen?: boolean;
 }
 
 export interface SidecarFixation {
@@ -127,7 +130,19 @@ export class GazeSidecar {
       const yNorm = Number(event.yNorm);
       const confidence = Number(event.confidence ?? 1);
       if (![tsMs, xNorm, yNorm, confidence].every(Number.isFinite)) return;
-      this.options.onSample({ tsMs, xNorm, yNorm, confidence, sourceSigmaPx: 60 });
+      // DPI-adaptive uncertainty + offScreen passthrough (issue #85): the fixed
+      // 60px sigma disconnected the error radius from physical pixels on 4K/200%
+      // screens, and the offScreen flag was dropped even though the sidecar
+      // already computes it honestly.
+      const sigmaPx = Math.round(60 * Math.max(1, this.screenHeight / 1080));
+      this.options.onSample({
+        tsMs,
+        xNorm,
+        yNorm,
+        confidence,
+        sourceSigmaPx: sigmaPx,
+        ...(event.offScreen !== undefined ? { offScreen: Boolean(event.offScreen) } : {}),
+      });
       return;
     }
     if (type === 'blink') {

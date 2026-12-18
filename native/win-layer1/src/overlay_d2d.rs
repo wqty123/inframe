@@ -17,11 +17,11 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory, IDWriteTextFormat,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{GetDeviceCaps, HDC, LOGPIXELSY};
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
 
@@ -52,8 +52,9 @@ fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
 pub struct D2dPainter {
     dc_target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    text_format: IDWriteTextFormat,
-    #[allow(dead_code)]
+    text_format: std::cell::RefCell<IDWriteTextFormat>,
+    /// DPI the cached text format was built for — recreated on change (issue #86).
+    format_dpi: std::cell::Cell<f32>,
     dwrite: IDWriteFactory,
 }
 
@@ -69,6 +70,11 @@ impl D2dPainter {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
+                // The DC render target inherits the actual window DPI via
+                // BindDC — hardcoding 96 here shrank fallback text to half
+                // size on 200% screens (issue #86). Font size is scaled at
+                // draw time instead; these values are only the creation
+                // placeholder.
                 dpiX: 96.0,
                 dpiY: 96.0,
                 ..Default::default()
@@ -78,26 +84,40 @@ impl D2dPainter {
                 .CreateSolidColorBrush(&color([255, 255, 255], 1.0), None)
                 .ok()?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_format = dwrite
+            let text_format = Self::build_text_format(&dwrite, 96.0)?;
+            tracing::info!("Direct2D/DirectWrite overlay backend initialized");
+            Some(Self {
+                dc_target,
+                brush,
+                text_format: std::cell::RefCell::new(text_format),
+                format_dpi: std::cell::Cell::new(96.0),
+                dwrite,
+            })
+        }
+    }
+
+    fn build_text_format(dwrite: &IDWriteFactory, dpi: f32) -> Option<IDWriteTextFormat> {
+        unsafe {
+            // Font size scales with the real display DPI (issue #86): a fixed 13px
+            // physical size read as half-size text on 200% screens.
+            let font_size = 13.0 * (dpi / 96.0).clamp(0.75, 4.0);
+            let format = dwrite
                 .CreateTextFormat(
                     PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
+                    font_size,
                     PCWSTR::from_raw(wide("zh-cn").as_ptr()),
                 )
                 .ok()?;
-            let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            tracing::info!("Direct2D/DirectWrite overlay backend initialized");
-            Some(Self {
-                dc_target,
-                brush,
-                text_format,
-                dwrite,
-            })
+            // Leading/near alignment (issue #86): centering every multi-line margin
+            // note produced unreadable centered blocks, violating the ink-blend
+            // typography standard — annotations read like document text now.
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            Some(format)
         }
     }
 
@@ -119,6 +139,13 @@ impl D2dPainter {
         };
         if self.dc_target.BindDC(hdc, &bounds).is_err() {
             return false;
+        }
+        let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSY) as f32;
+        if dpi > 0.0 && (dpi - self.format_dpi.get()).abs() > 1.0 {
+            if let Some(format) = Self::build_text_format(&self.dwrite, dpi) {
+                *self.text_format.borrow_mut() = format;
+                self.format_dpi.set(dpi);
+            }
         }
         self.dc_target.BeginDraw();
         self.dc_target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
@@ -172,10 +199,11 @@ impl D2dPainter {
         }
         self.set_brush(rgb, alpha);
         let utf16 = wide(content);
+        let text_format = self.text_format.borrow();
         unsafe {
             let _ = self.dc_target.DrawText(
                 &utf16[..utf16.len().saturating_sub(1)],
-                &self.text_format,
+                &*text_format,
                 &rect,
                 &self.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,

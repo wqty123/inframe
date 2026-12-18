@@ -286,6 +286,7 @@ impl Default for MobileSamConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct SamImageEmbedding {
     pub(crate) shape: Vec<i64>,
     pub(crate) data: Vec<f32>,
@@ -337,8 +338,13 @@ impl MobileSam {
     ) -> AiResult<SegmentationMask> {
         let scale_x = embedding.resized_width as f32 / embedding.original_width.max(1) as f32;
         let scale_y = embedding.resized_height as f32 / embedding.original_height.max(1) as f32;
-        let embedding_tensor =
-            Tensor::from_array((embedding.shape.clone(), embedding.data.clone()))?;
+        // Zero-copy binding (issue #86): cloning the [1,256,64,64] embedding cost
+        // ~4MB of memory bandwidth per decode for zero benefit — the tensor only
+        // needs to borrow the cached data for the duration of the decoder run.
+        let embedding_tensor = ort::value::TensorRef::from_array_view((
+            embedding.shape.clone(),
+            embedding.data.as_slice(),
+        ))?;
         let point_coords = Tensor::from_array((
             vec![1_i64, 1, 2],
             vec![point.x * scale_x, point.y * scale_y],
@@ -418,6 +424,9 @@ pub(crate) fn decode_mask_shape(shape: &[i64], len: usize) -> AiResult<(usize, u
     Ok((width, height, count, stride))
 }
 
+/// Bilinear f32 mask resampling (issue #86): nearest-neighbor upscaling turned
+/// 256x256 SAM masks into 4x4 stair-stepped jaggies; bilinear keeps sub-pixel
+/// edge gradients so the optical contour hugs the real shape.
 pub fn resize_mask_nearest(
     input: &[f32],
     width: usize,
@@ -431,11 +440,26 @@ pub fn resize_mask_nearest(
     if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
         return out;
     }
+    let sample = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, width as isize - 1) as usize;
+        let cy = y.clamp(0, height as isize - 1) as usize;
+        input.get(cy * width + cx).copied().unwrap_or(0.0)
+    };
+    let scale_x = width as f32 / out_width as f32;
+    let scale_y = height as f32 / out_height as f32;
     for y in 0..out_height {
-        let src_y = y * height / out_height;
+        // Center-aligned sampling: output pixel centers map back into source
+        // space half a texel shifted, matching standard bilinear resize.
+        let src_y = (y as f32 + 0.5) * scale_y - 0.5;
+        let y0 = src_y.floor() as isize;
+        let fy = src_y - y0 as f32;
         for x in 0..out_width {
-            let src_x = x * width / out_width;
-            out[y * out_width + x] = input.get(src_y * width + src_x).copied().unwrap_or(0.0);
+            let src_x = (x as f32 + 0.5) * scale_x - 0.5;
+            let x0 = src_x.floor() as isize;
+            let fx = src_x - x0 as f32;
+            let top = sample(x0, y0) * (1.0 - fx) + sample(x0 + 1, y0) * fx;
+            let bottom = sample(x0, y0 + 1) * (1.0 - fx) + sample(x0 + 1, y0 + 1) * fx;
+            out[y * out_width + x] = top * (1.0 - fy) + bottom * fy;
         }
     }
     out
@@ -724,21 +748,34 @@ impl OmniParserDetector {
             return Ok(
                 nms_detections(detections, self.config.nms_iou, self.config.max_boxes)
                     .into_iter()
-                    .map(|detection| DesktopElement {
-                        label: "interactable_region".into(),
-                        score: detection.score,
-                        x: detection.x1.max(0.0),
-                        y: detection.y1.max(0.0),
-                        width: (detection.x2 - detection.x1).max(0.0),
-                        height: (detection.y2 - detection.y1).max(0.0),
+                    .map(|detection| {
+                        // Clamp BOTH edges before deriving width/height (issue #86):
+                        // clamping only x1 while keeping the unclamped width pushed
+                        // the right edge |x1| pixels too far right.
+                        let fw = frame.width as f32;
+                        let fh = frame.height as f32;
+                        let x1 = detection.x1.clamp(0.0, fw);
+                        let y1 = detection.y1.clamp(0.0, fh);
+                        let x2 = detection.x2.clamp(0.0, fw);
+                        let y2 = detection.y2.clamp(0.0, fh);
+                        DesktopElement {
+                            label: "interactable_region".into(),
+                            score: detection.score,
+                            x: x1,
+                            y: y1,
+                            width: (x2 - x1).max(0.0),
+                            height: (y2 - y1).max(0.0),
+                        }
                     })
                     .collect(),
             );
         }
 
-        // Compatibility path for older detector exports with postprocessing baked into the graph.
-        let scale_x = frame.width as f32 / transform.input_width as f32;
-        let scale_y = frame.height as f32 / transform.input_height as f32;
+        // Compatibility path for older detector exports with postprocessing baked
+        // into the graph. Output coordinates live in letterbox input space: the
+        // uniform scale plus gray padding must be INVERTED ((c - pad) / scale) —
+        // the naive input_width/frame.width ratio drifts with the aspect ratio and
+        // offsets every detection on 16:9 desktops and tall PDF columns (issue #86).
         if outputs.len() >= 3 {
             let (_box_shape, boxes) = outputs[0].try_extract_tensor::<f32>()?;
             let (_score_shape, scores) = outputs[1].try_extract_tensor::<f32>()?;
@@ -753,8 +790,7 @@ impl OmniParserDetector {
                 boxes,
                 scores,
                 &labels,
-                scale_x,
-                scale_y,
+                transform,
                 self.config.score_threshold,
             );
         }
@@ -764,7 +800,7 @@ impl OmniParserDetector {
             ));
         }
         let (_shape, rows) = outputs[0].try_extract_tensor::<f32>()?;
-        parse_row_detections(rows, scale_x, scale_y, self.config.score_threshold)
+        parse_row_detections(rows, transform, self.config.score_threshold)
     }
 }
 
@@ -772,8 +808,7 @@ pub(crate) fn parse_separate_detections(
     boxes: &[f32],
     scores: &[f32],
     labels: &[f32],
-    scale_x: f32,
-    scale_y: f32,
+    transform: LetterboxTransform,
     threshold: f32,
 ) -> AiResult<Vec<DesktopElement>> {
     if boxes.len() < scores.len() * 4 {
@@ -789,20 +824,27 @@ pub(crate) fn parse_separate_detections(
             continue;
         }
         let box_start = index * 4;
-        let x1 = boxes[box_start] * scale_x;
-        let y1 = boxes[box_start + 1] * scale_y;
-        let x2 = boxes[box_start + 2] * scale_x;
-        let y2 = boxes[box_start + 3] * scale_y;
+        // Letterbox inverse projection (issue #86): subtract padding BEFORE
+        // dividing by the uniform scale, then clamp both edges before deriving
+        // width/height.
+        let xa = (boxes[box_start] - transform.pad_x) / transform.scale;
+        let ya = (boxes[box_start + 1] - transform.pad_y) / transform.scale;
+        let xb = (boxes[box_start + 2] - transform.pad_x) / transform.scale;
+        let yb = (boxes[box_start + 3] - transform.pad_y) / transform.scale;
+        let x1 = xa.min(xb).max(0.0);
+        let y1 = ya.min(yb).max(0.0);
+        let x2 = xa.max(xb).max(0.0);
+        let y2 = ya.max(yb).max(0.0);
         out.push(DesktopElement {
             label: labels
                 .get(index)
                 .map(|label| format!("class_{}", *label as i64))
                 .unwrap_or_else(|| "element".into()),
             score,
-            x: x1.min(x2),
-            y: y1.min(y2),
-            width: (x2 - x1).abs(),
-            height: (y2 - y1).abs(),
+            x: x1,
+            y: y1,
+            width: (x2 - x1).max(0.0),
+            height: (y2 - y1).max(0.0),
         });
     }
     Ok(out)
@@ -810,8 +852,7 @@ pub(crate) fn parse_separate_detections(
 
 pub(crate) fn parse_row_detections(
     rows: &[f32],
-    scale_x: f32,
-    scale_y: f32,
+    transform: LetterboxTransform,
     threshold: f32,
 ) -> AiResult<Vec<DesktopElement>> {
     let mut out = Vec::new();
@@ -820,17 +861,22 @@ pub(crate) fn parse_row_detections(
         if score < threshold {
             continue;
         }
-        let x1 = row[0] * scale_x;
-        let y1 = row[1] * scale_y;
-        let x2 = row[2] * scale_x;
-        let y2 = row[3] * scale_y;
+        // Letterbox inverse projection (issue #86) — see parse_separate_detections.
+        let xa = (row[0] - transform.pad_x) / transform.scale;
+        let ya = (row[1] - transform.pad_y) / transform.scale;
+        let xb = (row[2] - transform.pad_x) / transform.scale;
+        let yb = (row[3] - transform.pad_y) / transform.scale;
+        let x1 = xa.min(xb).max(0.0);
+        let y1 = ya.min(yb).max(0.0);
+        let x2 = xa.max(xb).max(0.0);
+        let y2 = ya.max(yb).max(0.0);
         out.push(DesktopElement {
             label: format!("class_{}", row[5] as i64),
             score,
-            x: x1.min(x2),
-            y: y1.min(y2),
-            width: (x2 - x1).abs(),
-            height: (y2 - y1).abs(),
+            x: x1,
+            y: y1,
+            width: (x2 - x1).max(0.0),
+            height: (y2 - y1).max(0.0),
         });
     }
     Ok(out)
