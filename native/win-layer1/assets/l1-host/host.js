@@ -1274,8 +1274,18 @@
       if (w !== null && h !== null) {
         const cw = Math.max(1, w / dpr);
         const ch = Math.max(1, h / dpr);
-        if (Math.abs(node.offsetWidth - cw) > 1) node.style.width = `${cw}px`;
-        if (Math.abs(node.offsetHeight - ch) > 1) node.style.height = `${ch}px`;
+        // No offsetWidth/offsetHeight reads on this hot path (issue #92): layout
+        // reads force synchronous reflow inside every layout_sync frame. The
+        // applied size is tracked in dataset instead — patch width/height is
+        // authoritative so nothing else can diverge the node's box.
+        if (node.dataset.layoutW !== String(cw)) {
+          node.style.width = `${cw}px`;
+          node.dataset.layoutW = String(cw);
+        }
+        if (node.dataset.layoutH !== String(ch)) {
+          node.style.height = `${ch}px`;
+          node.dataset.layoutH = String(ch);
+        }
       }
       const component = state.components.get(id);
       if (component) {
@@ -1291,27 +1301,33 @@
         if (patch.visibleRects.length === 0) {
           node.classList.add('is-layout-hidden');
         } else {
-          let best = null;
-          let bestArea = -1;
+          // Multi-fragment occlusion (issue #92): L-shaped partial occlusion
+          // cannot be expressed as a single inset — the largest-rect shortcut
+          // blacked out the rest. A single path() with one subpath per visible
+          // fragment is the exact union (nonzero fill), still zero DOM churn.
+          const cw2 = Math.max(1, Number(node.dataset.layoutW) || (finiteNumber(patch.width) ?? 0) / dpr || 1);
+          const ch2 = Math.max(1, Number(node.dataset.layoutH) || (finiteNumber(patch.height) ?? 0) / dpr || 1);
+          const subpaths = [];
           for (const frag of patch.visibleRects) {
             const fw = finiteNumber(frag?.width);
             const fh = finiteNumber(frag?.height);
             const fx = finiteNumber(frag?.x);
             const fy = finiteNumber(frag?.y);
-            if (fw === null || fh === null || fx === null || fy === null) continue;
-            const area = fw * fh;
-            if (area > bestArea) { bestArea = area; best = { x: fx, y: fy, width: fw, height: fh }; }
+            if (fw === null || fh === null || fx === null || fy === null || fw <= 0 || fh <= 0) continue;
+            const left = Math.min(cw2, Math.max(0, (fx - x) / dpr));
+            const top = Math.min(ch2, Math.max(0, (fy - y) / dpr));
+            const right = Math.min(cw2, Math.max(0, (fx + fw - x) / dpr));
+            const bottom = Math.min(ch2, Math.max(0, (fy + fh - y) / dpr));
+            if (right - left <= 0.5 || bottom - top <= 0.5) continue;
+            subpaths.push(
+              `M${left.toFixed(2)} ${top.toFixed(2)}h${(right - left).toFixed(2)}v${(bottom - top).toFixed(2)}h${(-(right - left)).toFixed(2)}z`,
+            );
           }
-          if (best && bestArea > 0) {
-            const left = Math.max(0, (best.x - x) / dpr);
-            const top = Math.max(0, (best.y - y) / dpr);
-            const right = Math.max(0, (best.x + best.width - x) / dpr);
-            const bottom = Math.max(0, (best.y + best.height - y) / dpr);
-            const cw2 = node.offsetWidth || 1;
-            const ch2 = node.offsetHeight || 1;
-            node.style.clipPath = `inset(${top}px ${Math.max(0, cw2 - right)}px ${Math.max(0, ch2 - bottom)}px ${left}px)`;
-          } else {
+          if (subpaths.length === 0) {
+            node.classList.add('is-layout-hidden');
             node.style.clipPath = '';
+          } else {
+            node.style.clipPath = `path("${subpaths.join(' ')}")`;
           }
         }
       } else if (node.style.clipPath) {

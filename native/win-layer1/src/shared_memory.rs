@@ -66,6 +66,47 @@ mod platform {
         size: usize,
     }
 
+    /// Resolves the process token's real user SID into a protected DACL that grants
+    /// generic-all to exactly that account (same-user processes only).
+    fn current_user_sddl() -> Option<String> {
+        use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_ptr = windows::core::PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr).ok()?;
+            let sid = sid_ptr.to_string().ok()?;
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                sid_ptr.as_ptr() as *mut core::ffi::c_void,
+            )));
+            Some(format!("D:P(A;;GA;;;{sid})"))
+        }
+    }
+
     impl OwnedSharedMemory {
         pub fn create(name: &str, size: usize) -> Result<Self, String> {
             if size == 0 || size > u32::MAX as usize {
@@ -74,12 +115,14 @@ mod platform {
             let mut wide = name.encode_utf16().collect::<Vec<_>>();
             wide.push(0);
             unsafe {
-                // Current-user-only DACL (issue #89 P0): NULL security attributes
-                // inherit the process token default — explicit SDDL locks the
-                // mapping to the creator owner so other local users/sessions
-                // cannot snoop published screen frames.
-                // D:P(A;;GA;;;OW) = protected DACL, generic-all for owner only.
-                let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
+                // Current-user-only DACL (issue #89 P0, hardened in #92): lock the
+                // mapping to the caller's real User SID — `OW` (S-1-3-4 owner
+                // rights) only covers the object owner and can deny a Node
+                // runtime sibling process; an explicit user SID grants every
+                // same-user process regardless of ownership attribution.
+                let sddl_text = current_user_sddl()
+                    .unwrap_or_else(|| "D:P(A;;GA;;;OW)".to_string());
+                let sddl: Vec<u16> = format!("{sddl_text}\0").encode_utf16().collect();
                 let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
                 let mut attrs = SECURITY_ATTRIBUTES {
                     nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

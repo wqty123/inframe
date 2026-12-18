@@ -83,6 +83,7 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     // legacy table by its SQL text and rebuild it empty — recall entries are
     // re-indexed below via the trigger path on next append; the rebuild is a
     // one-time cost.
+    let migratedFromLegacy = false;
     try {
       const existing = db.prepare(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='recall_entries_fts'",
@@ -92,6 +93,7 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
           DROP TABLE recall_entries_fts;
           DELETE FROM sqlite_sequence WHERE name = 'recall_entries_fts';
         `);
+        migratedFromLegacy = true;
       }
     } catch {
       // Probe failure must never block startup.
@@ -128,6 +130,19 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       END;
       COMMIT;
     `);
+    // FTS rebuild (issue #92): a migration drops the index but leaves entries in
+    // the content table — without 'rebuild', pre-migration memory is permanently
+    // invisible to recall. Also rebuild when the index count diverges from the
+    // content table (partial corruption/aborted migrations).
+    try {
+      const entriesCount = (db.prepare('SELECT COUNT(*) AS n FROM recall_entries').get() as { n: number }).n;
+      const ftsCount = (db.prepare('SELECT COUNT(*) AS n FROM recall_entries_fts').get() as { n: number }).n;
+      if (migratedFromLegacy || entriesCount !== ftsCount) {
+        db.exec("INSERT INTO recall_entries_fts(recall_entries_fts) VALUES('rebuild');");
+      }
+    } catch {
+      // Rebuild failure must never block startup; recall degrades to LIKE below.
+    }
   } catch (err) {
     db.close();
     throw err;
@@ -171,15 +186,19 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       }
       const needle = q.text?.trim();
       let sql: string;
-      if (needle && needle.length >= 2) {
+      // trigram requires >= 3 characters (issue #92): 1-2 char queries — every
+      // short CJK keyword like "微信"/"公式" — silently MATCH nothing, so they
+      // must take the parameterized LIKE path with %/_ escaped.
+      if (needle && needle.length >= 3) {
         const quoted = `"${needle.replaceAll('"', '""')}"`;
         clauses.push('recall_entries_fts MATCH ?');
         params.push(quoted);
         sql = `SELECT e.* FROM recall_entries e JOIN recall_entries_fts ON e.id = recall_entries_fts.rowid`;
       } else {
         if (needle) {
-          clauses.push('e.text LIKE ?');
-          params.push(`%${needle}%`);
+          const escaped = needle.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+          clauses.push("e.text LIKE ? ESCAPE '\\'");
+          params.push(`%${escaped}%`);
         }
         sql = `SELECT e.* FROM recall_entries e`;
       }
