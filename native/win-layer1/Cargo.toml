@@ -5,6 +5,7 @@ edition = "2021"
 description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
 
 [dependencies]
+arc-swap = "1"
 libloading = "0.8"
 ort = { version = "2.0.0-rc.15", default-features = false, features = [
   "api-24",

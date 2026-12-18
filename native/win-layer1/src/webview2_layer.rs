@@ -57,7 +57,6 @@ mod platform {
         pub height: i32,
     }
 
-    static HIT_REGIONS: std::sync::Mutex<Vec<HitRegion>> = std::sync::Mutex::new(Vec::new());
 
     /// Mouse events queued by the hook thread for the overlay thread to forward —
     /// SendMouseInput is thread-affine to the composition controller's thread.
@@ -67,23 +66,24 @@ mod platform {
         std::sync::Mutex::new(Vec::new());
 
     pub fn replace_hit_regions(regions: Vec<HitRegion>) {
-        if let Ok(mut guard) = HIT_REGIONS.lock() {
-            guard.clear();
-            guard.extend(regions.into_iter().take(512));
-        }
+        // Unified claim snapshot (issue #97): regions become TTL'd claims read
+        // lock-free by the hook thread — the static mutex copy is dropped.
+        let claims = regions
+            .into_iter()
+            .map(|r| crate::claims::HitRegionClaim {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                owner: "runtime",
+            })
+            .collect();
+        crate::claims::replace_hit_regions(claims);
     }
 
     /// Non-blocking hit test safe for the global hook path.
     pub fn hit_test(x: i32, y: i32) -> bool {
-        match HIT_REGIONS.try_lock() {
-            Ok(regions) => regions.iter().any(|region| {
-                x >= region.x
-                    && x < region.x + region.width
-                    && y >= region.y
-                    && y < region.y + region.height
-            }),
-            Err(_) => false,
-        }
+        crate::claims::hit_test(x, y)
     }
 
     /// Queue a mouse event for forwarding into the WebView2 layer. The overlay

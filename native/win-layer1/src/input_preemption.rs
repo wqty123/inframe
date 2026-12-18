@@ -25,7 +25,6 @@ static HOOK_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 #[cfg(windows)]
 static MOUSE_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
-static QUIZ_CLICK_SWALLOWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(windows)]
 static KEYBOARD_HOOK_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Count of in-flight driver-level (Interception) injected events (issue: CUA system-level
@@ -42,7 +41,6 @@ static L1_HOVER_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// region, every move is forwarded AND swallowed until the up — slider/node
 /// drags must not leak into the document underneath even when the cursor races
 /// outside the control. Stores the capture timestamp (ms), 0 = inactive.
-static L1_DRAG_SINCE_MS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Called by the interception backend AFTER each successful stroke send (issue
 /// #84): per-stroke accounting stays exact even for multi-stroke humanized
@@ -54,8 +52,8 @@ static L1_DRAG_SINCE_MS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 pub fn reset_interaction_capture_state() {
     #[cfg(windows)]
     {
-        L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
-        QUIZ_CLICK_SWALLOWED.store(0, Ordering::SeqCst);
+        crate::claims::clear_drag();
+        crate::claims::clear_swallow();
     }
 }
 
@@ -313,22 +311,11 @@ unsafe fn hook_thread_main() {
                         // Drag capture (issue #91 gap 2): moves during an L1 drag are
                         // swallowed so the PDF underneath never sees stray selection
                         // drags — even when the cursor leaves the control bounds.
-                        if L1_DRAG_SINCE_MS.load(Ordering::Relaxed) != 0 {
-                            // Self-heal: button physically released without a visible UP
-                            // (UIPI edge) releases capture after 2s.
-                            let since = L1_DRAG_SINCE_MS.load(Ordering::Relaxed);
-                            if now_ms() as usize - since > 2_000
-                                && unsafe {
-                                    windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                        windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
-                                    )
-                                } >= 0
-                            {
-                                L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
-                            } else {
-                                crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
-                                return LRESULT(1);
-                            }
+                        if crate::claims::drag_active() {
+                            // TTL self-heal is built into the claim (issue #97): a
+                            // stuck drag expires instead of holding the mouse hostage.
+                            crate::webview2_layer::queue_mouse_forward(512, hook.pt.x, hook.pt.y);
+                            return LRESULT(1);
                         }
                     }
                     WM_MOUSEWHEEL => {
@@ -356,8 +343,8 @@ unsafe fn hook_thread_main() {
                             // Everything outside the regions passes through untouched.
                             if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
                                 crate::webview2_layer::queue_mouse_forward(513, hook.pt.x, hook.pt.y);
-                                QUIZ_CLICK_SWALLOWED.store(now_ms() as usize, Ordering::SeqCst);
-                                L1_DRAG_SINCE_MS.store(now_ms() as usize, Ordering::Relaxed);
+                                crate::claims::note_swallow();
+                                crate::claims::note_drag();
                                 crate::overlay::request_repaint();
                                 return LRESULT(1);
                             }
@@ -370,35 +357,20 @@ unsafe fn hook_thread_main() {
                             // handling — a contended registry must never stall the global hook.
                             if crate::overlay::quiz_try_handle_click(hook.pt.x, hook.pt.y) {
                                 crate::overlay::request_repaint();
-                                QUIZ_CLICK_SWALLOWED.store(now_ms() as usize, Ordering::SeqCst);
+                                crate::claims::note_swallow();
                                 return LRESULT(1);
                             }
                         }
                         if wparam.0 as u32 == WM_LBUTTONUP {
-                            L1_DRAG_SINCE_MS.store(0, Ordering::Relaxed);
-                            if QUIZ_CLICK_SWALLOWED.swap(0, Ordering::SeqCst) != 0 {
+                            crate::claims::clear_drag();
+                            if crate::claims::take_swallow() {
                                 crate::webview2_layer::queue_mouse_forward(514, hook.pt.x, hook.pt.y);
                                 return LRESULT(1);
                             }
                         }
-                        // Self-heal (issue #84): a swallowed DOWN whose UP never arrives
-                        // (UIPI blocks the LL hook above our integrity level, or the
-                        // press was interrupted) must not stick forever and eat the
-                        // NEXT unrelated UP — expire the swallow after 2s or when the
-                        // physical button is already released.
-                        if wparam.0 as u32 != WM_LBUTTONUP {
-                            let stamp = QUIZ_CLICK_SWALLOWED.load(Ordering::SeqCst);
-                            if stamp != 0
-                                && (now_ms() as usize - stamp > 2_000
-                                    || unsafe {
-                                        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                            windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
-                                        )
-                                    } >= 0)
-                            {
-                                QUIZ_CLICK_SWALLOWED.store(0, Ordering::SeqCst);
-                            }
-                        }
+                        // Self-heal is now the claim TTL itself (issue #97): a swallowed
+                        // DOWN whose UP never arrives expires inside swallow_pending()
+                        // instead of sticking — no hook-side manual reaper needed.
                         // Reaching here means the input was not consumed by an interactive
                         // card — genuine physical input that preempts automation.
                         note_physical_input("mouse", "physical_mouse_button_or_wheel");

@@ -19,7 +19,9 @@ static INK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INK_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn ink_active() -> bool {
-    INK_ACTIVE.load(Ordering::Relaxed)
+    // Unified claim snapshot (issue #97): the hook reads ink state from the same
+    // lock-free snapshot as every other input claim.
+    crate::claims::ink_active()
 }
 
 /// Active ink anchor points in physical screen coordinates (issue #96 window-region
@@ -54,6 +56,7 @@ fn ink_clear_points() {
 pub fn ink_set_active(active: bool) {
     INK_ACTIVE.store(active, Ordering::Relaxed);
     INK_SINCE_MS.store(if active { crate::input_preemption::now_ms() } else { 0 }, Ordering::Relaxed);
+    crate::claims::set_ink(active);
 }
 
 /// Fast editable-context probe (<1ms, hook-safe): the foreground thread owning a

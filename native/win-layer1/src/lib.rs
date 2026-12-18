@@ -8,6 +8,7 @@ pub mod ai;
 pub mod ai_service;
 pub mod diagram;
 pub mod child_session;
+pub mod claims;
 pub mod document;
 pub mod document_text;
 pub mod marching_squares;
