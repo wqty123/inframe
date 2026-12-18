@@ -776,3 +776,8 @@ input:focus-visible,
     animation-duration: .01ms !important;
   }
 }
+
+/* layout_sync §3.3: rect resolved empty (host scrolled out of view) — hide, never remove */
+.l1-component.is-layout-hidden {
+  visibility: hidden;
+}

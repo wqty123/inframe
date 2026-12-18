@@ -1063,6 +1063,60 @@
     });
   }
 
+  function handleLayoutSync(patches) {
+    // protocol.md §3.3: daemon pushes resolved-rect diffs in page-space physical
+    // pixels. Reposition via translate3d against the component's mount-time CSS
+    // position (cheap, no internal relayout). Ids absent from the patch set mean
+    // the rect resolved empty — hide, never remove.
+    if (!Array.isArray(patches)) return;
+    const dpr = window.devicePixelRatio || 1;
+    const seen = new Set();
+    for (const patch of patches) {
+      if (!patch || patch.id === undefined || patch.id === null) continue;
+      const id = String(patch.id);
+      seen.add(id);
+      const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
+      if (!node) continue;
+      const x = finiteNumber(patch.x);
+      const y = finiteNumber(patch.y);
+      if (x === null || y === null) continue;
+      if (node.dataset.layoutBaseX === undefined) {
+        const component = state.components.get(id);
+        const rect = rectFor(component ?? {});
+        if (!rect) continue;
+        const css = cssRect(rect, component?.rectCoordinateSpace);
+        node.dataset.layoutBaseX = String(css.x);
+        node.dataset.layoutBaseY = String(css.y);
+      }
+      node.style.transform = `translate3d(${x / dpr - Number(node.dataset.layoutBaseX)}px, ${y / dpr - Number(node.dataset.layoutBaseY)}px, 0)`;
+      const w = finiteNumber(patch.width);
+      const h = finiteNumber(patch.height);
+      if (w !== null && h !== null) {
+        const cw = Math.max(1, w / dpr);
+        const ch = Math.max(1, h / dpr);
+        if (Math.abs(node.offsetWidth - cw) > 1) node.style.width = `${cw}px`;
+        if (Math.abs(node.offsetHeight - ch) > 1) node.style.height = `${ch}px`;
+      }
+      const component = state.components.get(id);
+      if (component) {
+        component.x = x;
+        component.y = y;
+      }
+      node.classList.remove('is-layout-hidden');
+      // hostBgRgb/hostPolarity are optional per-patch fields (upgrade B); the page
+      // keeps working without them — stored for the theme adapter to consume.
+      if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined) {
+        node.dataset.hostPolarity = String(patch.hostPolarity ?? '');
+      }
+    }
+    for (const id of state.components.keys()) {
+      if (seen.has(id)) continue;
+      const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
+      if (node) node.classList.add('is-layout-hidden');
+    }
+    queueHitReport();
+  }
+
   function parseMessage(data) {
     if (typeof data === 'string') {
       try {
@@ -1097,6 +1151,15 @@
       case 'lifecycle':
         handleLifecycle(message);
         break;
+      case 'layout_sync':
+        handleLayoutSync(message.patches);
+        break;
+      case 'key': {
+        // §3.4: daemon forwards swallowed-elsewhere keys (e.g. Esc over a hit
+        // region). Current semantics: Esc cancels any in-progress component
+        // interaction — for now a no-op hook point kept for the quiz overlay.
+        break;
+      }
       case 'theme':
         applyTheme(message.theme ?? message, { rerender: true });
         break;
