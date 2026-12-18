@@ -71,6 +71,33 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
+### 3.3 Layout sync (daemon → page, issue #83)
+
+The daemon re-resolves anchored patch geometry on every repaint (host window
+move/resize, document scroll) and pushes diffs:
+
+```json
+{
+  "kind": "layout_sync",
+  "patches": [
+    { "id": "pdf-derivatives-quiz", "x": 960, "y": 280, "width": 520, "height": 300 }
+  ]
+}
+```
+
+- `x/y/width/height` are physical screen pixels in **page space** — virtual-screen
+  origin already subtracted by the daemon, so multi-monitor negative origins need
+  no correction on the page.
+- The message fires only when the rect set actually changed; a scroll generates
+  one per paint refresh.
+- The page MUST reposition the matching component DOM by `id` — `transform:
+  translate3d(...)` on the component root is the intended mechanism (cheap, no
+  relayout of the component internals). Ids absent from `patches` mean the
+  component's rect resolved to empty (e.g. host scrolled fully out of view);
+  treat as position-away/hidden until the next sync, never remove the DOM.
+- Initial position comes from the `component.rect` on render; layout_sync
+  supersedes it on arrival.
+
 ### 3.2 Lifecycle (required)
 
 The daemon forwards paint lifecycle operations as control envelopes rather than render envelopes:
