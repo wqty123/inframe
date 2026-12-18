@@ -87,10 +87,12 @@ fn forward_l1_component(params: &Value) {
     let op_name = params.get("op").and_then(|v| v.as_str()).unwrap_or("");
     // Lifecycle operations must reach the host page too (issue #81): otherwise removed
     // or expired components linger on screen as ghost DOM forever.
-    if op_name == "remove" || op_name == "clear_all" || op_name == "cancel" {
+    // The runtime wire terminus is spelled `cancelled` (streaming protocol) — accept
+    // both spellings or stream teardown leaks ghost DOM in the host page.
+    if op_name == "remove" || op_name == "clear_all" || op_name == "cancel" || op_name == "cancelled" {
         let envelope = serde_json::json!({
             "kind": "lifecycle",
-            "op": op_name,
+            "op": if op_name == "cancelled" { "cancel" } else { op_name },
             "id": params.get("id").cloned().unwrap_or(serde_json::Value::Null),
             "streamId": params.get("streamId").cloned().unwrap_or(serde_json::Value::Null),
         });
