@@ -84,7 +84,7 @@ pub struct Layer1Daemon {
 /// The D2D native rendering path stays the fallback/primary until the host page reports
 /// readiness; this is additive, lossless, and a no-op when no rich payload is present.
 fn forward_l1_component(params: &Value) {
-    let has_component = ["quiz", "diagram", "chart", "table", "figure"]
+    let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck"]
         .iter()
         .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if !has_component {

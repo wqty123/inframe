@@ -267,6 +267,37 @@ const paintQuizSchema = z.object({
   instantFeedback: z.boolean().optional(),
 }).strict();
 
+// Issue #73 rich L1 components: rendered by the WebView2 host page, types documented
+// in native/win-layer1/src/protocol.rs (QuizDeckPayload/ChartPayload/TablePayload/FigurePayload).
+const paintChartSchema = z.object({
+  chartType: z.enum(['bar', 'line']),
+  series: z.array(z.object({ label: z.string(), values: z.array(z.number()) }).strict()),
+  xLabel: z.string().optional(),
+  yLabel: z.string().optional(),
+}).strict();
+
+const paintTableSchema = z.object({
+  columns: z.array(z.string()),
+  rows: z.array(z.array(z.string())),
+  sortable: z.boolean().optional(),
+}).strict();
+
+const paintFigureSchema = z.object({
+  format: z.string().min(1),
+  content: z.string(),
+  caption: z.string().optional(),
+}).strict();
+
+const paintQuizDeckSchema = z.object({
+  questions: z.array(z.object({
+    question: z.string(),
+    options: z.array(z.object({ id: z.string(), label: z.string() }).strict()),
+    multiSelect: z.boolean().optional(),
+    instantFeedback: z.boolean().optional(),
+  }).strict()),
+  currentIndex: z.number().int().min(0).optional(),
+}).strict();
+
 const upsertPaintOpSchema = z.object({
   op: z.literal('upsert'),
   id: z.string().min(1),
@@ -282,6 +313,10 @@ const upsertPaintOpSchema = z.object({
   image: paintImageSourceSchema.optional(),
   diagram: paintDiagramSchema.optional(),
   quiz: paintQuizSchema.optional(),
+  chart: paintChartSchema.optional(),
+  table: paintTableSchema.optional(),
+  figure: paintFigureSchema.optional(),
+  quizDeck: paintQuizDeckSchema.optional(),
   leaderTo: paintPointSchema.optional(),
 }).strict();
 
@@ -298,6 +333,10 @@ const streamPaintMutationShape = {
   leaderTo: paintPointSchema.optional(),
   diagram: paintDiagramSchema.optional(),
   quiz: paintQuizSchema.optional(),
+  chart: paintChartSchema.optional(),
+  table: paintTableSchema.optional(),
+  figure: paintFigureSchema.optional(),
+  quizDeck: paintQuizDeckSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -317,6 +356,10 @@ const paintOpSchema = z.discriminatedUnion('op', [
     leaderTo: paintPointSchema.optional(),
     diagram: paintDiagramSchema.optional(),
     quiz: paintQuizSchema.optional(),
+    chart: paintChartSchema.optional(),
+    table: paintTableSchema.optional(),
+    figure: paintFigureSchema.optional(),
+    quizDeck: paintQuizDeckSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),

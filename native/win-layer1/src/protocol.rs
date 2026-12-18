@@ -298,6 +298,62 @@ pub struct DiagramPayload {
     pub content_delta: Option<String>,
 }
 
+/// Multi-question quiz deck (issue #73): sequential interactive questioning rendered by
+/// the L1 host page with per-question timing and keyboard navigation. `current_index`
+/// tracks deck progress so agent-driven advancement and user navigation stay consistent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizDeckPayload {
+    pub questions: Vec<QuizPayload>,
+    #[serde(default)]
+    pub current_index: Option<u32>,
+}
+
+/// Interactive chart (issue #73): bar/line series rendered by the L1 host page with
+/// hover values and click-to-zoom semantics flowing back through uiEvents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartPayload {
+    /// "bar" | "line"
+    pub chart_type: String,
+    pub series: Vec<ChartSeries>,
+    #[serde(default)]
+    pub x_label: Option<String>,
+    #[serde(default)]
+    pub y_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartSeries {
+    pub label: String,
+    /// Numeric values in x order; categories come from `x_categories` when present.
+    pub values: Vec<f64>,
+}
+
+/// Operable table (issue #73): column headers + row data, sortable/filterable in the L1
+/// host page; row click/select interactions flow back through uiEvents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TablePayload {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    #[serde(default)]
+    pub sortable: Option<bool>,
+}
+
+/// Figure with caption (issue #73): vector/bitmap figure content plus typeset caption,
+/// positioned by the same anchor machinery as every other patch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FigurePayload {
+    /// svg / png-reference by image payload name / mermaid / katex
+    pub format: String,
+    pub content: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
 /// UI interaction event produced by interactive overlay content (quiz answers, dismissals).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
