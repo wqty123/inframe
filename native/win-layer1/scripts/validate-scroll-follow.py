@@ -66,7 +66,10 @@ def pin_below_overlay():
     win32gui.SetWindowPos(hwnd, overlay, 0, 0, 0, 0,
                           win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
                           win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
-    return True
+    try:
+        return win32gui.GetWindow(overlay, win32con.GW_HWNDNEXT) == hwnd
+    except Exception:
+        return False
 
 def set_scroll(percent):
     """Drive the fixture's native EDIT scrollbar through win32 messages.
