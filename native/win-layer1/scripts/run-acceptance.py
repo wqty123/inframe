@@ -306,7 +306,9 @@ def main():
     }
     release_suite_lock()
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    # JSON evidence must remain machine-readable off Windows too; cp936 is the locale
+    # default on the validation host and would otherwise make the report invalid UTF-8.
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
     print(json.dumps({'pass': report['pass'], 'passed': len(passed), 'failed': failed, 'report': str(report_path)}, indent=2))
     return 0 if report['pass'] else 1
 
