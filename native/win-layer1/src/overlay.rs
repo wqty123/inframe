@@ -1406,12 +1406,22 @@ mod platform {
         }
     }
 
+    /// L1-owned components (issue #73/#81): when the WebView2 host page is live it renders
+    /// quiz/diagram content itself — the native rasterizer must not double-draw the same
+    /// patch. Hit-region registration is geometry-driven and unaffected by suppression.
+    fn l1_owns_patch(patch: &OverlayPatch) -> bool {
+        (patch.quiz.is_some() || patch.diagram.is_some()) && crate::webview2_layer::is_live()
+    }
+
     fn composite_patch_dcomp(
         painter: &mut crate::overlay_dcomp::DcompPipeline,
         patch: &OverlayPatch,
         origin_x: i32,
         origin_y: i32,
     ) {
+        if l1_owns_patch(patch) {
+            return;
+        }
         use crate::overlay_dcomp::rectf as rectf_pub;
         let patch_rect = resolved_patch_rect(patch);
         let rect = rectf_pub(

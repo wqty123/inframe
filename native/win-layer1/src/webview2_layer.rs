@@ -83,6 +83,12 @@ mod platform {
         });
     }
 
+    /// True once the host page has signalled readiness — L1-owned rendering is actually
+    /// visible, so native fallback rendering of the same component may be suppressed.
+    pub fn is_live() -> bool {
+        PAGE_READY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Resize the L1 surface to match the virtual screen (display change / overlay resize).
     /// Overlay-thread only.
     pub fn resize_bounds(width: i32, height: i32) {
@@ -326,7 +332,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{pump_outbox, queue_json, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{is_live, pump_outbox, queue_json, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -339,6 +345,11 @@ pub fn queue_json(_json: String) {}
 
 #[cfg(not(windows))]
 pub fn resize_bounds(_width: i32, _height: i32) {}
+
+#[cfg(not(windows))]
+pub fn is_live() -> bool {
+    false
+}
 
 #[cfg(not(windows))]
 pub fn set_visible(_visible: bool) {}
