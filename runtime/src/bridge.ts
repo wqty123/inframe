@@ -599,6 +599,21 @@ export class InframeRuntime {
     });
   }
 
+  /**
+   * PDF text-layer direct ingestion (issue #89 P2): exact document text lands in
+   * the recall ledger once per document — OCR never reaches this fidelity.
+   */
+  recordDocumentText(hostKey: string, text: string, nowTs = Date.now()): void {
+    this.assertActive();
+    const trimmed = text.replace(/\s+/g, ' ').trim();
+    if (trimmed.length === 0) return;
+    this.ledger.append({
+      ts: nowTs,
+      kind: 'observe',
+      text: `document:${hostKey} ${trimmed.slice(0, 8000)}`,
+    });
+  }
+
   /** Primitive 4: `inframe.recall` */
   recall(query: RecallQuery): readonly RecallEntry[] {
     this.assertActive();

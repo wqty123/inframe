@@ -89,6 +89,29 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return (await this.call('layer1.observe', req)) as NativeObserveResult;
   }
 
+  /** Gaze-prewarm (issue #89 P2): encoder pass runs at fixation time so the
+   * actual segment request hits the embedding cache (<5ms decode-only). */
+  async aiPrewarm(roi?: { x: number; y: number; width: number; height: number }): Promise<void> {
+    await this.call('layer1.ai.prewarm', roi ? { roi } : {});
+  }
+
+  /** PDF text-layer direct read (issue #89 P2): exact text without OCR. */
+  async documentText(params: { path?: string; uri?: string; pages?: number[] }): Promise<{
+    path: string;
+    pageCount: number;
+    pages: number[];
+    text: string;
+    textLayerEmpty: boolean;
+  }> {
+    return (await this.call('layer1.documentText', params)) as {
+      path: string;
+      pageCount: number;
+      pages: number[];
+      text: string;
+      textLayerEmpty: boolean;
+    };
+  }
+
   async windowInfo(hwnd: number): Promise<NativeWindowInfo> {
     return (await this.call('layer1.windowInfo', { hwnd })) as NativeWindowInfo;
   }
@@ -1368,9 +1391,38 @@ export class Layer1RuntimeConnector {
     this.paintL0Glint('l0:cognitive-hint', point, 900, now);
   }
 
+  private lastDocumentTextKey: string | null = null;
+
+  /**
+   * When the foreground window is a local PDF, read its embedded text layer once
+   * per document instead of relying on OCR — exact characters, zero inference cost
+   * (issue #89 P2). Image-only PDFs report textLayerEmpty and OCR stays the source.
+   */
+  private maybeIngestDocumentText(info: NativeWindowInfo | undefined): void {
+    const uri = info?.documentUri;
+    if (!uri) return;
+    const hash = info?.documentHash ?? uri;
+    if (this.lastDocumentTextKey === hash) return;
+    const lower = uri.split(/[?#]/)[0]?.toLowerCase() ?? '';
+    const isLocalPdf = lower.endsWith('.pdf') && !lower.startsWith('http');
+    if (!isLocalPdf) return;
+    this.lastDocumentTextKey = hash;
+    const hostKey = `hash:${hash}`;
+    if (typeof this.client.documentText !== "function") return;
+    void this.client.documentText({ uri })
+      .then((result) => {
+        if (!result.textLayerEmpty) this.runtime.recordDocumentText(hostKey, result.text);
+      })
+      .catch(() => {
+        // Not a readable/parseable PDF (or path resolution failed) — the OCR
+        // pipeline remains the source of truth for this document.
+      });
+  }
+
   private maybeAutoMountSpatialHost(native: NativeObserveResult): void {
     const info = native.foregroundWindow;
     if (!info) return;
+    this.maybeIngestDocumentText(info);
     const hostKey = info.documentHash
       ? `hash:${info.documentHash}`
       : inferStableHostKey({
@@ -1398,10 +1450,26 @@ export class Layer1RuntimeConnector {
     void this.runtime.flushSpatialOverlaySync();
   }
 
+  private lastPrewarmKey: string | null = null;
+
   private visualSampleRequests(): NativeVisualSampleRequest[] {
     const focus = this.runtime.attention.resolveFocus(Date.now());
     const candidateBox = focus.resolvedCandidate?.box;
     if (candidateBox && candidateBox.width > 0 && candidateBox.height > 0) {
+      // Gaze/fixation prewarm (issue #89 P2): the SAM encoder is the expensive
+      // half of segmentation — kick it off the moment attention resolves a
+      // candidate so the later segment request is decoder-only (<5ms).
+      const key = `${Math.round(candidateBox.x)}:${Math.round(candidateBox.y)}:${Math.round(candidateBox.width)}:${Math.round(candidateBox.height)}`;
+      if (this.lastPrewarmKey !== key && typeof (this.client as { aiPrewarm?: unknown }).aiPrewarm === 'function') {
+        this.lastPrewarmKey = key;
+        const roi = {
+          x: Math.max(0, Math.round(candidateBox.x - 64)),
+          y: Math.max(0, Math.round(candidateBox.y - 64)),
+          width: Math.round(candidateBox.width + 128),
+          height: Math.round(candidateBox.height + 128),
+        };
+        void (this.client as unknown as { aiPrewarm(r?: typeof roi): Promise<void> }).aiPrewarm(roi).catch(() => {});
+      }
       return [{ rect: candidateBox, marginPx: 64 }];
     }
     const point = focus.gaze ?? focus.pointer ?? focus.deicticRefs.at(-1)?.targetPoint;

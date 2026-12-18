@@ -197,7 +197,16 @@ export interface NativeWindowInfo {
   readonly scrollYViewPercent?: number;
 }
 
+export interface DocumentTextResult {
+  readonly path: string;
+  readonly pageCount: number;
+  readonly pages: readonly number[];
+  readonly text: string;
+  readonly textLayerEmpty: boolean;
+}
+
 export interface Layer1Rpc {
+  documentText?(params: { path?: string; uri?: string; pages?: number[] }): Promise<DocumentTextResult>;
   observe(req?: NativeObserveRequest): Promise<NativeObserveResult>;
   windowInfo(hwnd: number): Promise<NativeWindowInfo>;
   paint(op: PaintOp): Promise<void>;

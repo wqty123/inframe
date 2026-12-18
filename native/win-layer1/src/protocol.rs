@@ -705,6 +705,11 @@ pub struct AiSegmentRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AiSegmentResult {
     pub mask: SegmentationMaskRle,
+    /// Vector halo contours (issue #89 P2): Marching Squares extraction over the
+    /// mask — smooth screen-space polygons the overlay/host page can render as a
+    /// crisp vector halo instead of a blocky raster mask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contours: Vec<crate::marching_squares::MaskContour>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -736,6 +741,9 @@ pub struct AiSegmentSharedResult {
     /// the result without deserializing or copying the mask bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<Rect>,
+    /// Vector halo contours (issue #89 P2) — same extraction as AiSegmentResult.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contours: Vec<crate::marching_squares::MaskContour>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

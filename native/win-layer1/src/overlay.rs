@@ -2828,14 +2828,15 @@ mod platform {
 
     /// Diff-and-push L1 component geometry to the host page (issue #83). Runs on
     /// the overlay thread; queue_json is cheap and the last-sent map is small.
-    fn push_l1_layout_sync(layout: &[(String, i32, i32, i32, i32)]) {
+    fn push_l1_layout_sync(layout: &[(String, i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>)]) {
         use std::collections::HashMap;
-        static LAST_L1_LAYOUT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (i32, i32, i32, i32)>>> =
+        type LayoutEntry = (i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>);
+        static LAST_L1_LAYOUT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, LayoutEntry>>> =
             std::sync::OnceLock::new();
         let map = LAST_L1_LAYOUT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let mut current: HashMap<String, (i32, i32, i32, i32)> = HashMap::new();
-        for (id, x, y, w, h) in layout {
-            current.insert(id.clone(), (*x, *y, *w, *h));
+        let mut current: HashMap<String, LayoutEntry> = HashMap::new();
+        for (id, x, y, w, h, fragments) in layout {
+            current.insert(id.clone(), (*x, *y, *w, *h, fragments.clone()));
         }
         let changed = match map.lock() {
             Ok(mut last) => {
@@ -2856,14 +2857,24 @@ mod platform {
         // hostBgRgb + dark/light polarity ride the same layout_sync envelope.
         let patches: Vec<serde_json::Value> = layout
             .iter()
-            .map(|(id, x, y, w, h)| {
+            .map(|(id, x, y, w, h, fragments)| {
                 let theme = sample_component_theme(*x, *y, *w, *h);
+                let visible: Vec<serde_json::Value> = fragments
+                    .iter()
+                    .map(|(fx, fy, fw, fh)| {
+                        serde_json::json!({"x": fx, "y": fy, "width": fw, "height": fh})
+                    })
+                    .collect();
                 match theme {
                     Some((rgb, polarity)) => serde_json::json!({
                         "id": id, "x": x, "y": y, "width": w, "height": h,
                         "hostBgRgb": rgb, "hostPolarity": polarity,
+                        "visibleRects": visible,
                     }),
-                    None => serde_json::json!({"id": id, "x": x, "y": y, "width": w, "height": h}),
+                    None => serde_json::json!({
+                        "id": id, "x": x, "y": y, "width": w, "height": h,
+                        "visibleRects": visible,
+                    }),
                 }
             })
             .collect();
@@ -2931,26 +2942,41 @@ mod platform {
         // document scrolls, the resolved rect must be re-pushed or the DOM stays
         // pinned to stale coordinates. Send page-space rects (virtual-origin
         // subtracted) only when the layout actually changed.
-        let mut l1_layout: Vec<(String, i32, i32, i32, i32)> = Vec::new();
+        // Visible sub-rects ride layout_sync (issue #89 P2 arbitrary occlusion mask):
+        // window occlusion is polygonal, not binary — the page receives the exact
+        // visible fragments of each component so it can apply clip-path instead of
+        // painting pixels hidden behind other windows.
+        let mut l1_layout: Vec<(String, i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>)> = Vec::new();
         for patch in patches.iter() {
             let mut patch_rect = leader_aware_patch_bounds(patch);
             if crate::webview2_layer::l1_owns_id(&patch.id) {
-                // Per-component occlusion culling (issue #84 upgrade A): a fully
-                // covered L1 component is omitted from layout_sync — the host page
-                // marks absent ids hidden, so the DOM stops hit-testing and painting
-                // pixels the user cannot see through the overlay window region.
-                let occluded = patch.anchor.is_some_and(|anchor| {
-                    visible_host_rects(anchor, hwnd)
-                        .iter()
-                        .all(|host_rect| intersect_rect(patch_rect, *host_rect).is_none())
-                });
-                if !occluded {
+                let visible_fragments: Vec<(i32, i32, i32, i32)> = patch
+                    .anchor
+                    .map(|anchor| {
+                        visible_host_rects(anchor, hwnd)
+                            .iter()
+                            .filter_map(|host_rect| intersect_rect(patch_rect, *host_rect))
+                            .map(|r| {
+                                (r.x - origin_x, r.y - origin_y, r.width, r.height)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        vec![(
+                            patch_rect.x - origin_x,
+                            patch_rect.y - origin_y,
+                            patch_rect.width,
+                            patch_rect.height,
+                        )]
+                    });
+                if !visible_fragments.is_empty() {
                     l1_layout.push((
                         patch.id.clone(),
                         patch_rect.x - origin_x,
                         patch_rect.y - origin_y,
                         patch_rect.width,
                         patch_rect.height,
+                        visible_fragments,
                     ));
                 }
             }

@@ -8,6 +8,8 @@ pub mod ai;
 pub mod ai_service;
 pub mod diagram;
 pub mod document;
+pub mod document_text;
+pub mod marching_squares;
 pub mod debug_override;
 pub mod webview2_layer;
 pub mod input_backends;

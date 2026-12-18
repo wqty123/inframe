@@ -69,7 +69,7 @@ pub fn rle_mask_bounds(
 pub struct Layer1Daemon {
     pub overlay: crate::overlay::OverlayHandle,
     pub sense: crate::sense::SenseHandle,
-    pub ai: AiService,
+    pub ai: std::sync::Arc<AiService>,
     pub shared_memory: crate::shared_memory::SharedMemoryBroker,
     pub input_preemption: crate::input_preemption::InputPreemptionMonitor,
     #[cfg(windows)]
@@ -337,7 +337,7 @@ impl Layer1Daemon {
         Ok(Self {
             overlay,
             sense,
-            ai: AiService::start_from_env(),
+            ai: std::sync::Arc::new(AiService::start_from_env()),
             shared_memory: crate::shared_memory::SharedMemoryBroker::new(),
             input_preemption,
             #[cfg(windows)]
@@ -464,6 +464,45 @@ impl Layer1Daemon {
                 match crate::input_preemption::debug_simulate_physical_input(kind) {
                     Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
                     Err(err) => RpcResponse::err(id, -32040, err),
+                }
+            }
+            "layer1.documentText" => {
+                // PDF text-layer direct read (issue #89 P2): exact text without OCR.
+                // `path` may be omitted when `uri` is a document URI the daemon can
+                // resolve locally.
+                let path = request
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        request
+                            .params
+                            .get("uri")
+                            .and_then(|v| v.as_str())
+                            .and_then(crate::document_text::local_pdf_path)
+                    });
+                let pages: Vec<u32> = request
+                    .params
+                    .get("pages")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                    .unwrap_or_default();
+                match path {
+                    Some(path) => {
+                        match crate::document_text::pdf_text_result(&path, &pages) {
+                            Ok(result) => RpcResponse::ok(
+                                id,
+                                serde_json::to_value(result).unwrap_or(Value::Null),
+                            ),
+                            Err(err) => RpcResponse::err(id, -32050, err),
+                        }
+                    }
+                    None => RpcResponse::err(
+                        id,
+                        -32602,
+                        "layer1.documentText requires a local PDF path or resolvable document uri",
+                    ),
                 }
             }
             METHOD_PAINT => {
@@ -616,6 +655,30 @@ impl Layer1Daemon {
                     ),
                 }
             }
+            "layer1.ai.prewarm" => {
+                // Gaze-prewarm (issue #89 P2): encoder pass runs at fixation time so
+                // the actual segment request hits cache. Fire-and-forget semantics —
+                // prewarm never errors the caller; a failure just means the later
+                // segment pays full cost.
+                let roi = request
+                    .params
+                    .get("roi")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<crate::protocol::Rect>(v).ok());
+                match self.latest_screen_frame() {
+                    Ok(Some(frame)) => {
+                        let ai = std::sync::Arc::clone(&self.ai);
+                        let width = frame.width;
+                        let height = frame.height;
+                        let bgra = frame.bgra.clone();
+                        std::thread::spawn(move || {
+                            let _ = ai.prewarm_roi_bgra(width, height, bgra.as_slice(), roi);
+                        });
+                        RpcResponse::ok(id, serde_json::json!({"ok": true, "queued": true}))
+                    }
+                    _ => RpcResponse::ok(id, serde_json::json!({"ok": true, "queued": false})),
+                }
+            }
             METHOD_AI_SEGMENT => {
                 match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
                     Ok(params) => match self.latest_screen_frame() {
@@ -628,11 +691,14 @@ impl Layer1Daemon {
                             params.threshold,
                             params.roi,
                         ) {
-                            Ok(mask) => RpcResponse::ok(
-                                id,
-                                serde_json::to_value(AiSegmentResult { mask })
-                                    .unwrap_or(Value::Null),
-                            ),
+                            Ok(mask) => {
+                                let contours = crate::marching_squares::extract_contours(&mask);
+                                RpcResponse::ok(
+                                    id,
+                                    serde_json::to_value(AiSegmentResult { mask, contours })
+                                        .unwrap_or(Value::Null),
+                                )
+                            }
                             Err(err) => RpcResponse::err(id, -32024, err),
                         },
                         Ok(None) => {
@@ -719,6 +785,7 @@ impl Layer1Daemon {
                                             predicted_iou: mask.predicted_iou,
                                             foreground_pixels: mask.foreground_pixels,
                                             bounds: rle_mask_bounds(&mask),
+                                            contours: crate::marching_squares::extract_contours(&mask),
                                         })
                                         .unwrap_or(Value::Null),
                                     ),

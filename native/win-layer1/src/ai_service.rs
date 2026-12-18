@@ -561,6 +561,103 @@ impl AiService {
     /// ROI-first point segmentation. Cropping happens before encoder inference, so a
     /// 512x512 deictic ROI never pays full-screen MobileSAM encoder cost.
     #[allow(clippy::too_many_arguments)]
+    /// Gaze-prewarm (issue #89 P2, original #85 Upgrade A): when the user's gaze
+    /// fixates, the runtime calls this with the ROI it will later segment. The
+    /// expensive ViT encoder pass runs NOW in the background; the later segment
+    /// call hits the embedding cache and only pays the <5ms decoder.
+    pub fn prewarm_roi_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        roi: Option<crate::protocol::Rect>,
+    ) -> Result<(), String> {
+        if !self.config.enable_vision {
+            return Ok(());
+        }
+        let runtime = match self.runtime.as_ref() {
+            Some(runtime) => runtime,
+            None => return Ok(()),
+        };
+        let cropped = if let Some(roi) = roi {
+            Some(
+                crate::ai::crop_image_frame(
+                    ImageFrame {
+                        width,
+                        height,
+                        format: PixelFormat::Bgra8,
+                        pixels: bgra,
+                    },
+                    roi.x as f32,
+                    roi.y as f32,
+                    roi.width as f32,
+                    roi.height as f32,
+                    1.0,
+                )
+                .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
+        let frame = if let Some(crop) = cropped.as_ref() {
+            ImageFrame {
+                width: crop.width,
+                height: crop.height,
+                format: crop.format,
+                pixels: crop.pixels.as_slice(),
+            }
+        } else {
+            ImageFrame {
+                width,
+                height,
+                format: PixelFormat::Bgra8,
+                pixels: bgra,
+            }
+        };
+        let mut guard = self
+            .mobile_sam
+            .lock()
+            .map_err(|_| "MobileSAM mutex poisoned".to_string())?;
+        if guard.is_none() {
+            match MobileSam::create(runtime, self.config.mobile_sam.clone()) {
+                Ok(sam) => *guard = Some(sam),
+                Err(err) => {
+                    self.record_vision_error(err.to_string());
+                    return Err(err.to_string());
+                }
+            }
+        }
+        let sam = guard
+            .as_mut()
+            .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in frame.pixels {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let already_cached = self
+            .sam_embedding_cache
+            .lock()
+            .ok()
+            .and_then(|cache| {
+                cache.as_ref().and_then(|(h, w, hgt, _)| {
+                    (*h == hash && *w == frame.width && *hgt == frame.height).then_some(())
+                })
+            })
+            .is_some();
+        if already_cached {
+            return Ok(());
+        }
+        let embedding = sam.encode_image(frame).map_err(|err| {
+            self.record_vision_error(err.to_string());
+            err.to_string()
+        })?;
+        if let Ok(mut cache) = self.sam_embedding_cache.lock() {
+            *cache = Some((hash, frame.width, frame.height, embedding));
+        }
+        Ok(())
+    }
+
     pub fn segment_point_roi_bgra(
         &self,
         width: u32,

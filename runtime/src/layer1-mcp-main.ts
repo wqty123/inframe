@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { startAcpHandoff, type AcpHandoff } from './acp.js';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
@@ -50,11 +51,50 @@ if (useStdio) {
   console.error(`inframe Layer1 MCP runtime listening at ${handle.url}`);
 }
 
+// ACP agent Job Object wiring (issue #89 P2 / original #86): when the operator
+// configures INFRAME_ACP_AGENT_COMMAND, the runtime drives that agent over ACP
+// and adopts its process into the win-layer1 connection-scoped Job Object via
+// layer1.trackProcess — daemon death kernel-collects the agent, zero orphans.
+let acpHandoff: AcpHandoff | null = null;
+const acpCommand = process.env.INFRAME_ACP_AGENT_COMMAND;
+if (acpCommand) {
+  try {
+    const acpArgs = (process.env.INFRAME_ACP_AGENT_ARGS ?? '')
+      .split(' ')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    const acpCwd = process.env.INFRAME_ACP_AGENT_CWD ?? process.cwd();
+    acpHandoff = await startAcpHandoff({
+      agent: {
+        command: acpCommand,
+        args: acpArgs,
+        cwd: acpCwd,
+        stderr: 'pipe',
+      },
+      session: {
+        cwd: acpCwd,
+        // The agent gets inframe's own perception/actuation tools as an MCP
+        // server so the Sense-Focus-Agent-Act loop closes inside one process
+        // tree.
+        mcpServers: useStdio
+          ? []
+          : [{ type: "http", name: "inframe", url: handle.url ?? "", headers: [] }],
+      },
+      trackProcess: (pid) => handle.client.trackProcess(pid),
+    });
+    console.error(`inframe ACP agent attached (session ${acpHandoff.sessionId})`);
+  } catch (error) {
+    console.error(`inframe ACP agent startup failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 const shutdown = (): void => {
-  void handle.close().then(() => process.exit(0), (error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  void (acpHandoff ? acpHandoff.close().catch(() => {}) : Promise.resolve())
+    .then(() => handle.close())
+    .then(() => process.exit(0), (error) => {
+      console.error(error);
+      process.exit(1);
+    });
 };
 process.once('SIGINT', shutdown);
 process.once('SIGTERM', shutdown);
