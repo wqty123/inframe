@@ -618,6 +618,13 @@ export class Layer1RuntimeConnector {
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
+  // Hot windowInfo cache (issue #93): every anchored paint used to pay a synchronous
+  // cross-process UIA scroll query (30-300ms) before dispatch. The 40ms observe poll
+  // already returns the foreground host's full NativeWindowInfo — scroll ratios,
+  // documentHash, client geometry — so cache it per hwnd and serve paint-time anchor
+  // baselines from memory. 800ms freshness bounds baseline staleness: the native side
+  // tracks live scroll deltas afterwards, so only paint-time anchoring needs the value.
+  private readonly windowInfoHotCache = new Map<number, { info: NativeWindowInfo; tsMs: number }>();
   private readonly hostClientGeometryByHwnd = new Map<number, { x: number; y: number; width: number; height: number; tsMs: number }>();
   private lastForegroundHostKey: string | null = null;
   private previousPointerLeftDown = false;
@@ -909,14 +916,22 @@ export class Layer1RuntimeConnector {
   private async withStableHostIdentity(op: PaintOp): Promise<PaintOp> {
     if ((op.op !== 'upsert' && op.op !== 'begin') || !op.anchor) return op;
     let info: NativeWindowInfo | undefined;
-    try {
-      // windowInfo intentionally includes the host's current UIA scroll position. Capture it
-      // once at paint time as the anchor baseline; afterwards the native overlay subtracts
-      // live scroll movement without any model/context refreshes.
-      info = await this.client.windowInfo(op.anchor.hwnd);
-      this.rememberHostClientGeometry(info);
-    } catch {
-      info = undefined;
+    const hot = this.windowInfoHotCache.get(op.anchor.hwnd);
+    if (hot && Date.now() - hot.tsMs <= 800) {
+      // 0ms memory hit (issue #93): skips the synchronous cross-process UIA query that
+      // used to add 30-300ms to every single anchored paint call.
+      info = hot.info;
+    } else {
+      try {
+        // windowInfo intentionally includes the host's current UIA scroll position. Capture it
+        // once at paint time as the anchor baseline; afterwards the native overlay subtracts
+        // live scroll movement without any model/context refreshes.
+        info = await this.client.windowInfo(op.anchor.hwnd);
+        this.rememberHostClientGeometry(info);
+        this.windowInfoHotCache.set(op.anchor.hwnd, { info, tsMs: Date.now() });
+      } catch {
+        info = undefined;
+      }
     }
 
     // Stateful spatial edits mutate the screen-space overlay rect but intentionally keep
@@ -1075,6 +1090,15 @@ export class Layer1RuntimeConnector {
     const captureMs = performance.now() - captureStart;
     this.rememberStableHostKeys(native);
     this.rememberHostClientGeometry(native.foregroundWindow);
+    if (native.foregroundWindow) {
+      this.windowInfoHotCache.delete(native.foregroundWindow.hwnd);
+      this.windowInfoHotCache.set(native.foregroundWindow.hwnd, { info: native.foregroundWindow, tsMs: Date.now() });
+      while (this.windowInfoHotCache.size > 32) {
+        const oldest = this.windowInfoHotCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.windowInfoHotCache.delete(oldest);
+      }
+    }
     this.maybeAutoMountSpatialHost(native);
     if (native.capture) {
       if (

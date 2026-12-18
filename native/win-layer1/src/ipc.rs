@@ -490,7 +490,7 @@ impl Layer1Daemon {
                     .unwrap_or_default();
                 match path {
                     Some(path) => {
-                        match crate::document_text::pdf_text_result(&path, &pages) {
+                        match crate::document_text::pdf_text_result_cached(&path, &pages) {
                             Ok(result) => RpcResponse::ok(
                                 id,
                                 serde_json::to_value(result).unwrap_or(Value::Null),
@@ -715,6 +715,39 @@ impl Layer1Daemon {
             }
             METHOD_CAPTURE_ROI => {
                 match serde_json::from_value::<CaptureRoiRequest>(request.params.clone()) {
+                    // `renderer: "gdi"` forces the BitBlt path even where WGC covers the
+                    // region: BitBlt reads the DWM-composited output (what the user actually
+                    // sees, including WebView2 composition content that WGC cannot capture),
+                    // which makes it the automated visual-verification channel for L1 cards.
+                    Ok(params) if params.renderer.as_deref() == Some("gdi") => {
+                        match crate::bitblt_capture::bitblt_roi(
+                            params.roi.x,
+                            params.roi.y,
+                            params.roi.width.max(0) as u32,
+                            params.roi.height.max(0) as u32,
+                        ) {
+                            Ok(frame) => {
+                                match self.shared_memory.publish(
+                                    "capture-roi",
+                                    "bgra8",
+                                    frame.width,
+                                    frame.height,
+                                    params.roi.x,
+                                    params.roi.y,
+                                    0,
+                                    frame.bgra.as_slice(),
+                                ) {
+                                    Ok(shared) => RpcResponse::ok(
+                                        id,
+                                        serde_json::to_value(CaptureRoiResult { shared })
+                                            .unwrap_or(Value::Null),
+                                    ),
+                                    Err(err) => RpcResponse::err(id, -32030, err),
+                                }
+                            }
+                            Err(err) => RpcResponse::err(id, -32023, err),
+                        }
+                    }
                     Ok(params) => match self.sense.latest_roi_frame(params.roi) {
                         // Multi-monitor gap (issue #75): the WGC session covers one
                         // monitor — ROIs outside it are a blind spot. BitBlt reads the

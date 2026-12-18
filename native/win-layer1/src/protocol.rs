@@ -723,6 +723,9 @@ pub struct AiDetectElementsRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CaptureRoiRequest {
     pub roi: Rect,
+    /// Optional capture backend override; currently only "gdi" is recognized.
+    #[serde(default)]
+    pub renderer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

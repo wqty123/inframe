@@ -99,3 +99,44 @@ fn percent_decode(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+/// Memoized PDF extraction (issue #94): lopdf parsing is synchronous and heavy
+/// (up to 200 pages), and the IPC handler that calls it is on the single control
+/// loop. Companions re-read the same document constantly while painting, so cache
+/// per (path, mtime+len fingerprint, pages key) — repeat reads become ~0ms and
+/// only the first extraction per document version ever blocks.
+pub fn pdf_text_result_cached(path: &str, pages: &[u32]) -> Result<DocumentTextResult, String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, DocumentTextResult>>> = OnceLock::new();
+    let fingerprint = match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{path}|{}|{mtime}|{pages:?}", meta.len())
+        }
+        Err(err) => return Err(format!("pdf stat failed: {err}")),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&fingerprint) {
+            return Ok(hit.clone());
+        }
+    }
+    let result = pdf_text_result(path, pages)?;
+    if let Ok(mut guard) = cache.lock() {
+        // Bound memory: 8 cached documents is plenty for companion workloads and
+        // keeps multi-MB text layers from accumulating forever.
+        if guard.len() >= 8 {
+            let first_key = guard.keys().next().cloned();
+            if let Some(key) = first_key {
+                guard.remove(&key);
+            }
+        }
+        guard.insert(fingerprint, result.clone());
+    }
+    Ok(result)
+}

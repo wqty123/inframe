@@ -103,29 +103,37 @@ fn query_uia_scroll_state_by_point(
     let hit = automation
         .element_from_point(Point::new(center.x, center.y))
         .ok()?;
-    // Walk upward from the hit element, stopping at the host boundary, testing each
-    // ancestor for a genuinely scrollable pattern.
+    // Occlusion-safe hit validation (issue #95): when another window covers the host
+    // center, element_from_point returns the COVERING window's tree — eagerly accepting
+    // its scroll pattern would misattribute a foreign scrollbar to the occluded host
+    // and break spatial anchoring. Walk the full chain first and only trust patterns
+    // on elements proven to live inside the host boundary.
+    let runtime_id_host = host_element.get_runtime_id().unwrap_or_default();
+    let walker = automation.get_control_view_walker().ok();
+    let mut chain: Vec<uiautomation::UIElement> = Vec::new();
     let mut current = Some(hit);
+    let mut inside_host = false;
     for _ in 0..14 {
-        let element = current?;
-        if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
-            if let Some(state) = scroll_state_from_pattern(&pattern) {
-                return Some(state);
-            }
-        }
+        let Some(element) = current else { break };
         let runtime_id_hit = element.get_runtime_id().unwrap_or_default();
-        let runtime_id_host = host_element.get_runtime_id().unwrap_or_default();
-        if !runtime_id_hit.is_empty() && runtime_id_hit == runtime_id_host {
+        let is_host = !runtime_id_hit.is_empty() && runtime_id_hit == runtime_id_host;
+        chain.push(element);
+        if is_host {
+            inside_host = true;
             break;
         }
-        // Parent walk via a raw tree walker restricted to the control view.
-        let walker = automation.get_control_view_walker().ok();
-        current = match walker {
-            Some(walker) => walker.get_parent(&element).ok(),
+        current = match &walker {
+            Some(walker) => walker.get_parent(chain.last()?).ok(),
             None => None,
         };
-        if current.is_none() {
-            break;
+    }
+    if inside_host {
+        for element in &chain {
+            if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
+                if let Some(state) = scroll_state_from_pattern(&pattern) {
+                    return Some(state);
+                }
+            }
         }
     }
     None
@@ -304,26 +312,63 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         None
     };
     if should_refresh {
+        scroll_probe_pool_dispatch(hwnd_value);
+    }
+    cached
+}
+
+// ---------------------------------------------------------------------------
+// Bounded persistent probe pool (issue #95): per-query thread spawning cost an OS
+// thread create+destroy per probe (~30/s for one unsubscribed foreground host) and
+// made the thread_local UIA instance reuse worthless. A fixed pool of 3 workers —
+// each a permanent thread with its own warm COM apartment — keeps the wedged-probe
+// isolation of the per-thread design (a stuck cross-process call blocks only its own
+// slot) while eliminating the churn entirely. Dispatch is round-robin; per-hwnd
+// dedup already happens via cache.pending, so a wedged slot can at most delay
+// distinct-hwnd probes queued behind it until the 1s watchdog re-arms them.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn scroll_probe_pool_dispatch(hwnd_value: isize) {
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    const POOL_SIZE: usize = 3;
+    static POOL: OnceLock<Vec<Sender<isize>>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let pool = POOL.get_or_init(|| {
+        (0..POOL_SIZE)
+            .map(|worker| {
+                let (tx, rx) = channel::<isize>();
+                std::thread::Builder::new()
+                    .name(format!("scroll-probe-{worker}"))
+                    .spawn(move || {
+                        while let Ok(hwnd) = rx.recv() {
+                            // A panic inside the UIA probe must never leak out of the
+                            // worker: the pending entry would never be cleared,
+                            // permanently poisoning this hwnd. Probe failures are still
+                            // cached so the caller retries on the next staleness window.
+                            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd))
+                                .unwrap_or_else(|_| {
+                                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd:#x}");
+                                    None
+                                });
+                            scroll_cache_writeback(hwnd, state);
+                        }
+                    })
+                    .ok();
+                tx
+            })
+            .collect()
+    });
+    let idx = NEXT.fetch_add(1, AtomicOrdering::Relaxed) % POOL_SIZE;
+    // If the channel is disconnected (worker died — should never happen because panics
+    // are caught), fall back to a one-shot thread so the probe is never silently lost.
+    if pool[idx].send(hwnd_value).is_err() {
         std::thread::spawn(move || {
-            // A panic inside the UIA probe must never leak out of the worker: the pending
-            // entry would never be cleared, permanently poisoning this hwnd into a
-            // last-known-None state. Probe failures are still cached so the realtime
-            // caller retries on the next staleness window instead of hot-looping UIA.
-            //
-            // Probe isolation note (issue #76 follow-up): a persistent single STA worker
-            // was tried and reverted — one wedged cross-process COM call head-of-line
-            // blocked every other hwnd behind it. Per-query threads cost more but a wedged
-            // probe never stalls the others; the 1s watchdog bounds the leak, and the
-            // event-driven UIA subscription (zero polling) remains the planned endgame.
-            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value))
-                .unwrap_or_else(|_| {
-                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd_value:#x}");
-                    None
-                });
+            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value)).unwrap_or(None);
             scroll_cache_writeback(hwnd_value, state);
         });
     }
-    cached
 }
 
 // ---------------------------------------------------------------------------

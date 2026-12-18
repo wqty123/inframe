@@ -84,10 +84,16 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
             }
         }
     }
-    // Chain segments into closed polygons by endpoint adjacency.
+    // Chain segments into closed polygons by endpoint adjacency (issue #94):
+    // endpoint-keyed hash join turns the O(S^2) brute-force scan into O(S).
     let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut used = vec![false; segments.len()];
     let quantize = |p: (f32, f32)| ((p.0 * 2.0).round() as i64, (p.1 * 2.0).round() as i64);
+    let mut endpoints: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        endpoints.entry(quantize(seg.0)).or_default().push(idx);
+        endpoints.entry(quantize(seg.1)).or_default().push(idx);
+    }
     for start in 0..segments.len() {
         if used[start] {
             continue;
@@ -96,21 +102,22 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
         let mut chain = vec![segments[start].0, segments[start].1];
         loop {
             let tail = *chain.last().unwrap();
+            if quantize(tail) == quantize(chain[0]) {
+                break; // closed
+            }
             let tail_key = quantize(tail);
             let mut found = false;
-            for next in 0..segments.len() {
-                if used[next] {
-                    continue;
-                }
-                let (a, b) = segments[next];
-                if quantize(a) == tail_key {
-                    chain.push(b);
-                    used[next] = true;
-                    found = true;
-                    break;
-                }
-                if quantize(b) == tail_key {
-                    chain.push(a);
+            if let Some(candidates) = endpoints.get(&tail_key) {
+                for &next in candidates {
+                    if used[next] {
+                        continue;
+                    }
+                    let (a, b) = segments[next];
+                    if quantize(a) == tail_key {
+                        chain.push(b);
+                    } else {
+                        chain.push(a);
+                    }
                     used[next] = true;
                     found = true;
                     break;
@@ -118,9 +125,6 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
             }
             if !found {
                 break;
-            }
-            if quantize(*chain.last().unwrap()) == quantize(chain[0]) {
-                break; // closed
             }
         }
         if chain.len() >= 8 {
@@ -130,7 +134,35 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
     polylines
         .into_iter()
         .map(|poly| {
-            let simplified = rdp_simplify(&poly, 1.2);
+            // Closed-contour RDP (issue #94): classic open-polyline RDP anchors first/last,
+            // which for a closed ring (first==last) degenerates the chord to a point and
+            // either keeps every vertex or chops the closure arbitrarily. Rotate the ring
+            // to start at the vertex farthest from the centroid — a stable extremal anchor —
+            // then simplify; the closure survives because that anchor is a real contour point.
+            let closed = poly.len() > 3
+                && (poly[0].0 - poly[poly.len() - 1].0).abs() < 0.01
+                && (poly[0].1 - poly[poly.len() - 1].1).abs() < 0.01;
+            let simplified = if closed {
+                let ring = &poly[..poly.len() - 1];
+                let cx = ring.iter().map(|p| p.0).sum::<f32>() / ring.len() as f32;
+                let cy = ring.iter().map(|p| p.1).sum::<f32>() / ring.len() as f32;
+                let anchor = ring
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        ((a.0 - cx).powi(2) + (a.1 - cy).powi(2))
+                            .partial_cmp(&((b.0 - cx).powi(2) + (b.1 - cy).powi(2)))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let mut rotated: Vec<(f32, f32)> = ring[anchor..].to_vec();
+                rotated.extend_from_slice(&ring[..anchor]);
+                rotated.push(rotated[0]);
+                rdp_simplify(&rotated, 1.2)
+            } else {
+                rdp_simplify(&poly, 1.2)
+            };
             let mut points = Vec::with_capacity(simplified.len() * 2);
             let mut area = 0f32;
             for i in 0..simplified.len() {
