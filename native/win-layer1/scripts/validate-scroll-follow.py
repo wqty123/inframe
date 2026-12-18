@@ -48,6 +48,26 @@ def magenta_count(box):
     img = ImageGrab.grab(box)
     return sum(1 for r, g, b in img.getdata() if r > 170 and b > 150 and g < 140)
 
+def pin_below_overlay():
+    """Keep the topmost fixture immediately beneath the topmost overlay.
+
+    Windows separates topmost and non-topmost z-order bands. The fixture is topmost
+    solely so this insertion can actually place it in the overlay's band; remaining
+    below the overlay keeps ink visible while normal desktop windows cannot occlude it.
+    """
+    deadline = time.time() + 4
+    overlay = 0
+    while time.time() < deadline and not overlay:
+        overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+        if not overlay:
+            time.sleep(0.1)
+    if not overlay:
+        return False
+    win32gui.SetWindowPos(hwnd, overlay, 0, 0, 0, 0,
+                          win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
+                          win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+    return True
+
 def set_scroll(percent):
     """Drive the fixture's native EDIT scrollbar through win32 messages.
 
@@ -79,6 +99,7 @@ def set_scroll(percent):
 pipe = Pipe()
 result = None
 initial_ratio = None
+z_pinned = None
 
 def foreground(hwnd):
     kernel32 = ctypes.windll.kernel32
@@ -101,6 +122,7 @@ try:
     # #35 focus-tracking behavior). Zero-intrusion: the daemon-view foreground override
     # supplies that state without ever touching the user's real foreground.
     pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': hwnd})
+    z_pinned = pin_below_overlay()
     time.sleep(0.3)
     # First windowInfo intentionally starts the asynchronous cross-process UIA probe. The
     # probe scans the full UIA subtree and can take several seconds on dense trees (the
@@ -169,6 +191,7 @@ try:
         'expectedDy': expected_dy,
         'center': [cx, cy],
         'client': [left, top, cw, ch],
+        'zPinnedBelowOverlay': z_pinned,
     }
 finally:
     try:

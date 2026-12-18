@@ -250,8 +250,10 @@ def main():
             results[name] = run([PYTHON, str(ROOT / name)])
         except Exception as err:
             results[name] = {'ok': False, 'pass': False, 'error': str(err)[:300]}
-    # Scroll-follow needs a live scrollable host window with a real UIA ScrollPattern;
-    # spawn the WPF fixture, read its hwnd file, validate, then close the fixture.
+    # Scroll-follow needs a live scrollable host window with a real UIA ScrollPattern.
+    # The native win32 EDIT fixture is zero-intrusion and writes its hwnd file itself;
+    # the legacy WPF fixture stays in the normal z-order band and does not expose the
+    # EDIT control this validator drives through EM_LINESCROLL.
     print('[run] validate-scroll-follow.py', flush=True)
     hwnd_file = WORK_ROOT / 'scroll-host-hwnd.txt'
     try:
@@ -261,7 +263,7 @@ def main():
     fixture_env = dict(os.environ)
     fixture_env['INFRAME_SCROLL_HWND_FILE'] = str(hwnd_file)
     fixture = subprocess.Popen(
-        ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'scroll-host-fixture.ps1')],
+        [PYTHON, str(ROOT / 'scroll-host-fixture.py')],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env=fixture_env,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
