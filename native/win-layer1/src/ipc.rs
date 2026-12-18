@@ -781,6 +781,42 @@ impl Layer1Daemon {
                                 Err(err) => RpcResponse::err(id, -32023, err),
                             }
                         }
+                        // Cross-monitor ROI spanning (issue #75): virtual_to_frame clips
+                        // silently — a size mismatch means part of the request lies
+                        // outside the WGC monitor. BitBlt covers the whole virtual
+                        // screen uniformly, so prefer it over a partial answer.
+                        Ok(Some((frame, _, _)))
+                            if frame.width != params.roi.width.max(0) as u32
+                                || frame.height != params.roi.height.max(0) as u32 =>
+                        {
+                            match crate::bitblt_capture::bitblt_roi(
+                                params.roi.x,
+                                params.roi.y,
+                                params.roi.width.max(0) as u32,
+                                params.roi.height.max(0) as u32,
+                            ) {
+                                Ok(frame) => {
+                                    match self.shared_memory.publish(
+                                        "capture-roi",
+                                        "bgra8",
+                                        frame.width,
+                                        frame.height,
+                                        params.roi.x,
+                                        params.roi.y,
+                                        0,
+                                        frame.bgra.as_slice(),
+                                    ) {
+                                        Ok(shared) => RpcResponse::ok(
+                                            id,
+                                            serde_json::to_value(CaptureRoiResult { shared })
+                                                .unwrap_or(Value::Null),
+                                        ),
+                                        Err(err) => RpcResponse::err(id, -32030, err),
+                                    }
+                                }
+                                Err(err) => RpcResponse::err(id, -32023, err),
+                            }
+                        }
                         Ok(Some((frame, origin_x, origin_y))) => {
                             let frame_seq = self
                                 .sense
