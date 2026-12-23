@@ -19,6 +19,12 @@ export class InMemoryRecallLedger implements RecallLedger {
   private nextId = 1;
   private closed = false;
 
+  constructor(private readonly maxEntries = 10_000) {
+    if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
+      throw new Error(`maxEntries must be a positive integer, got ${maxEntries}`);
+    }
+  }
+
   append(input: {
     readonly ts: TimestampMs;
     readonly kind: string;
@@ -36,6 +42,11 @@ export class InMemoryRecallLedger implements RecallLedger {
       ...(input.metadata ? { metadata: input.metadata } : {}),
     };
     this.entries.push(entry);
+    // Bounded ring (issue #92/#111): ephemeral sessions previously grew the ledger
+    // without limit for the whole process lifetime.
+    if (this.entries.length > this.maxEntries) {
+      this.entries.splice(0, this.entries.length - this.maxEntries);
+    }
     return entry;
   }
 
@@ -89,11 +100,13 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='recall_entries_fts'",
       ).get() as { sql?: string } | undefined;
       if (existing?.sql && !existing.sql.includes('trigram')) {
-        db.exec(`
-          DROP TABLE recall_entries_fts;
-          DELETE FROM sqlite_sequence WHERE name = 'recall_entries_fts';
-        `);
+        db.exec('DROP TABLE IF EXISTS recall_entries_fts;');
         migratedFromLegacy = true;
+        try {
+          db.exec("DELETE FROM sqlite_sequence WHERE name = 'recall_entries_fts';");
+        } catch {
+          // sqlite_sequence may not exist on a fresh/empty database.
+        }
       }
     } catch {
       // Probe failure must never block startup.
@@ -114,6 +127,10 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         region_json TEXT,
         metadata_json TEXT
       );
+      -- Recall ordering index (issue #92/#111): kind-filtered queries sorted by
+      -- (ts DESC, id DESC) previously scanned the whole table.
+      CREATE INDEX IF NOT EXISTS recall_entries_kind_ts_id ON recall_entries(kind, ts DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS recall_entries_ts_id ON recall_entries(ts DESC, id DESC);
       -- trigram tokenizer (issue #89 P1): unicode61 never segments Chinese, so
       -- recall was blind to CJK keywords; trigram matches CJK substrings.
       CREATE VIRTUAL TABLE IF NOT EXISTS recall_entries_fts USING fts5(
@@ -148,9 +165,51 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     throw err;
   }
 
-  const insertStmt = db.prepare(
+  // Statement cache (issue #92/#111): query() previously recompiled SQL on every call.
+  const stmtCache = new Map<string, ReturnType<typeof db.prepare>>();
+  const prepared = (sql: string) => {
+    let stmt = stmtCache.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      stmtCache.set(sql, stmt);
+    }
+    return stmt;
+  };
+  const insertStmt = prepared(
     'INSERT INTO recall_entries (ts, kind, text, region_json, metadata_json) VALUES (?, ?, ?, ?, ?)',
   );
+
+  // Memory hot ring (issue #92/#111): when every row since open/clear fits in the
+  // ring, filter/kind/time queries are answered without touching SQLite at all.
+  const HOT_CAPACITY = 128;
+  const hotRing: RecallEntry[] = [];
+  let hotComplete = false;
+  try {
+    const existingRows = (prepared('SELECT COUNT(*) AS n FROM recall_entries').get() as { n: number }).n;
+    hotComplete = existingRows === 0;
+  } catch {
+    hotComplete = false;
+  }
+
+  const queryHot = (q: RecallQuery, needle: string | undefined): readonly RecallEntry[] | undefined => {
+    if (!hotComplete || needle) return undefined;
+    const limit = q.limit ?? 50;
+    const offset = q.offset ?? 0;
+    const out: RecallEntry[] = [];
+    let skipped = 0;
+    for (let i = hotRing.length - 1; i >= 0 && out.length < limit; i -= 1) {
+      const entry = hotRing[i]!;
+      if (q.kind && entry.kind !== q.kind) continue;
+      if (q.sinceTs !== undefined && entry.ts < q.sinceTs) continue;
+      if (q.untilTs !== undefined && entry.ts > q.untilTs) continue;
+      if (skipped < offset) {
+        skipped += 1;
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  };
 
   let closed = false;
   return {
@@ -159,7 +218,7 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       const regionJson = input.region ? JSON.stringify(input.region) : null;
       const metaJson = input.metadata ? JSON.stringify(input.metadata) : null;
       const res = insertStmt.run(input.ts, input.kind, input.text, regionJson, metaJson);
-      return {
+      const entry: RecallEntry = {
         id: Number(res.lastInsertRowid),
         ts: input.ts,
         kind: input.kind,
@@ -167,6 +226,14 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         ...(input.region ? { region: input.region } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       };
+      if (hotComplete) {
+        hotRing.push(entry);
+        if (hotRing.length > HOT_CAPACITY) {
+          hotRing.shift();
+          hotComplete = false;
+        }
+      }
+      return entry;
     },
     query(q) {
       if (closed) throw new Error('SqliteRecallLedger is closed');
@@ -185,6 +252,8 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
         params.push(q.untilTs);
       }
       const needle = q.text?.trim();
+      const hotResult = queryHot(q, needle);
+      if (hotResult) return hotResult;
       let sql: string;
       // trigram requires >= 3 characters (issue #92): 1-2 char queries — every
       // short CJK keyword like "微信"/"公式" — silently MATCH nothing, so they
@@ -206,7 +275,7 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       sql += ' ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?';
       params.push(q.limit ?? 50, q.offset ?? 0);
 
-      const rows = db.prepare(sql).all(...params) as Array<{
+      const rows = prepared(sql).all(...params) as Array<{
         id: number;
         ts: number;
         kind: string;
@@ -226,10 +295,13 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     clear() {
       if (closed) throw new Error('SqliteRecallLedger is closed');
       db.exec('BEGIN IMMEDIATE; DELETE FROM recall_entries; COMMIT;');
+      hotRing.length = 0;
+      hotComplete = true;
     },
     close() {
       if (closed) return;
       closed = true;
+      stmtCache.clear();
       db.close();
     },
   };

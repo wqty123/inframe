@@ -177,6 +177,8 @@ pub fn emit_ui_event_data(card_id: String, action: String, selected_ids: Option<
             reg.events.drain(0..overflow);
         }
     }
+    // Event-driven observe (issue #98): wake long-poll waiters immediately.
+    crate::ipc::notify_observe_event();
 }
 
 #[cfg(not(windows))]
@@ -240,6 +242,8 @@ pub fn quiz_try_handle_click(x: i32, y: i32) -> bool {
         let excess = reg.events.len() - 64;
         reg.events.drain(0..excess);
     }
+    drop(reg);
+    crate::ipc::notify_observe_event();
     true
 }
 
@@ -300,6 +304,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            ..
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
@@ -329,6 +334,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            ..
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
@@ -359,6 +365,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -441,6 +448,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
                 if let Some(rect) = rect {
@@ -670,6 +678,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         apply_patch_operation(
@@ -691,6 +702,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -726,6 +740,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
@@ -747,6 +764,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         assert_eq!(patches[0].content, "a+b");
@@ -770,6 +790,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         assert_eq!(patches[0].content, "a+b+c");
@@ -816,6 +839,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
             Some(image.clone()),
         );
@@ -838,6 +864,9 @@ mod tests {
                 chart: None,
                 table: None,
                 figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
             },
         );
         assert_eq!(patches[0].image_pixels, Some(image));
@@ -896,11 +925,12 @@ mod platform {
         GetClientRect, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        GWL_EXSTYLE, WS_EX_TRANSPARENT,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
         WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
     };
@@ -916,6 +946,11 @@ mod platform {
         // in WM_PAINT visibly flickers (black key flash between frames); composing offscreen
         // and presenting atomically eliminates it.
         backbuffer: Mutex<Option<OverlayBackbuffer>>,
+        /// Monotonic per-patch content version (issue #108): bumped whenever a paint
+        /// operation mutates a patch so the DComp content key never has to clone and
+        /// JSON-serialize the whole patch (or hash multi-megabyte image buffers) per frame.
+        content_versions: Mutex<std::collections::HashMap<String, u64>>,
+        next_content_version: AtomicU64,
     }
 
     struct OverlayBackbuffer {
@@ -1204,7 +1239,21 @@ mod platform {
                     surface.fill_span(inner.right - 1, inner.top, inner.right, inner.bottom, accent, opacity);
                 }
             }
-            OverlayPatchKind::Text | OverlayPatchKind::Callout | OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+            OverlayPatchKind::Text | OverlayPatchKind::Callout => {
+                // Frameless ink by default (issue #108): an unstyled Text/Callout must not
+                // paint a saturated red/orange solid box over the user's screen. Only an
+                // explicit background_rgb opts into a filled card.
+                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                    let radius = (rect.bottom - rect.top).clamp(8, 24);
+                    surface.rounded_rect(&rect, radius, background, opacity);
+                }
+                // Text coverage comes from a GDI-rendered white-on-black scratch mask so
+                // font antialiasing is preserved; see composite_text_mask.
+                if !patch.content.is_empty() {
+                    composite_text_mask(surface, patch, &rect, text_color, opacity);
+                }
+            }
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
                 let radius = (rect.bottom - rect.top).clamp(8, 24);
                 surface.rounded_rect(&rect, radius, background, opacity);
                 // Text coverage comes from a GDI-rendered white-on-black scratch mask so
@@ -1378,6 +1427,7 @@ mod platform {
         patch: &OverlayPatch,
         origin_x: i32,
         origin_y: i32,
+        content_key: u64,
     ) {
         use crate::overlay_d2d::rectf_pub;
         let patch_rect = resolved_patch_rect(patch);
@@ -1420,8 +1470,11 @@ mod platform {
                 }
             }
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
+                // Frameless ink by default (issue #108) — fill only when explicitly styled.
+                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
                 if !patch.content.is_empty() {
                     painter.text(&patch.content, rect, text_color, opacity);
                 }
@@ -1429,7 +1482,7 @@ mod platform {
             OverlayPatchKind::ImagePatch => {
                 let mut drawn = false;
                 if let Some(payload) = &patch.image_pixels {
-                    drawn = painter.image(payload, rect, opacity);
+                    drawn = painter.image_for_patch(&patch.id, content_key, payload, rect, opacity);
                 }
                 if !drawn {
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
@@ -1496,7 +1549,7 @@ mod platform {
                                     (cx + half_w) as i32,
                                     (cy + half_h) as i32,
                                 );
-                                drawn = painter.image(&pixels, dest, opacity);
+                                drawn = painter.image_for_patch(&patch.id, content_key, &pixels, dest, opacity);
                             }
                         }
                     }
@@ -1580,8 +1633,11 @@ mod platform {
                 }
             }
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
+                // Frameless ink by default (issue #108) — fill only when explicitly styled.
+                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    painter.rounded_fill(rect, radius, background, opacity);
+                }
                 if !patch.content.is_empty() {
                     painter.text(&patch.content, rect, text_color, opacity);
                 }
@@ -1707,23 +1763,20 @@ mod platform {
 
     /// present atomically. The compositor is pure software over the DIB memory, so
     /// per-pixel alpha is exact and black text/portal pixels render normally.
-    /// Hash of everything that affects a patch's pixels — position excluded so a
-    /// pure move becomes a compositor SetOffset instead of a redraw (issue #68
-    /// upgrade 1). Size stays in the key: a resize must redraw.
-    fn patch_content_key(patch: &OverlayPatch) -> u64 {
+    /// Content key for a patch (issue #108): derived from the per-patch paint version
+    /// plus geometry that affects rasterization — position excluded so a pure move is a
+    /// compositor SetOffset instead of a redraw (issue #68 upgrade 1). Replaces the old
+    /// per-frame `patch.clone()` + `serde_json::to_string` + image byte hashing, which
+    /// serialized the whole patch (and hashed multi-megabyte payloads) on every frame.
+    fn patch_content_key(patch: &OverlayPatch, content_version: u64) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut norm = patch.clone();
-        norm.rect.x = 0;
-        norm.rect.y = 0;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Ok(s) = serde_json::to_string(&norm) {
-            s.hash(&mut h);
-        }
-        // #[serde(skip)] fields that still affect what is drawn.
-        norm.quiz_selected.hash(&mut h);
-        norm.ephemeral.hash(&mut h);
-        if let Some(payload) = &patch.image_pixels {
-            payload.bgra.hash(&mut h);
+        content_version.hash(&mut h);
+        patch.rect.width.hash(&mut h);
+        patch.rect.height.hash(&mut h);
+        if patch.kind == OverlayPatchKind::Quiz {
+            // Selection changes are daemon-owned (not a paint op) and still must redraw.
+            quiz_selection_for(&patch.id).hash(&mut h);
         }
         h.finish()
     }
@@ -1757,24 +1810,19 @@ mod platform {
         };
         use windows::Win32::Foundation::SIZE;
         use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
+        let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let content_versions: std::collections::HashMap<String, u64> = state
+            .content_versions
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default();
         unsafe {
-            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if width <= 0 || height <= 0 || !ensure_backbuffer(state, width, height) {
-                return;
-            }
-            let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let mut slot = match state.backbuffer.lock() {
-                Ok(slot) => slot,
-                Err(_) => return,
-            };
-            let Some(backbuffer) = slot.as_mut() else {
-                return;
-            };
-            if backbuffer.bits.is_null() {
-                return;
-            }
             // DirectComposition first (issue #67 P0-2 phase 2): GPU swapchain composited
             // by the DWM directly — no CPU full-screen clear, no UpdateLayeredWindow copy,
             // VSync-aligned dirty-rect presents. On any failure the pipeline drops back to
@@ -1952,7 +2000,8 @@ mod platform {
                         );
                         let sw = (bounds.width + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
                         let sh = (bounds.height + 2 * crate::overlay_dcomp::DcompPipeline::PATCH_SURFACE_PAD) as u32;
-                        let key = patch_content_key(patch);
+                        let version = content_versions.get(&patch.id).copied().unwrap_or(0);
+                        let key = patch_content_key(patch, version);
                         keep.insert(patch.id.clone());
                         if pipeline.patch_content_key(&patch.id) == Some(key) {
                             if !pipeline.patch_set_offset(&patch.id, sx as f32, sy as f32) {
@@ -1992,6 +2041,23 @@ mod platform {
             }
             restore_layered_style(hwnd);
 
+            // The full-virtual-screen 32bpp DIB (~66MB at 4K) is only needed for the
+            // layered fallback (issue #108). Allocate it lazily here — after the DComp
+            // path has returned — never on the GPU path.
+            if !ensure_backbuffer(state, width, height) {
+                return;
+            }
+            let mut slot = match state.backbuffer.lock() {
+                Ok(slot) => slot,
+                Err(_) => return,
+            };
+            let Some(backbuffer) = slot.as_mut() else {
+                return;
+            };
+            if backbuffer.bits.is_null() {
+                return;
+            }
+
             // Hardware path first (issue #67 P0-2): Direct2D draws every primitive
             // antialiased into the same premultiplied DIB. The painter is confined to
             // the overlay thread and lazily created once; device loss or init failure
@@ -2015,7 +2081,9 @@ mod platform {
                 };
                 painter.paint(backbuffer.memdc, width, height, |painter| {
                     for patch in patches.iter() {
-                        composite_patch_d2d(painter, patch, origin_x, origin_y);
+                        let version = content_versions.get(&patch.id).copied().unwrap_or(0);
+                        let key = patch_content_key(patch, version);
+                        composite_patch_d2d(painter, patch, origin_x, origin_y, key);
                     }
                 })
             });
@@ -2058,13 +2126,28 @@ mod platform {
     }
 
     pub enum OverlayCommand {
-        Apply(
-            Box<PaintOperation>,
-            Option<ImagePayload>,
-            Option<mpsc::Sender<()>>,
-        ),
+        Apply(Box<PaintOperation>, Option<ImagePayload>),
         CancelEphemeral,
         Shutdown,
+    }
+
+    /// How a paint operation affects the per-patch content version table (issue #108).
+    enum PatchVersionEffect {
+        Bump(String),
+        Remove(String),
+        Clear,
+    }
+
+    fn patch_version_effect(op: &PaintOperation) -> PatchVersionEffect {
+        match op {
+            PaintOperation::Upsert { id, .. } => PatchVersionEffect::Bump(id.clone()),
+            PaintOperation::Begin { stream_id, .. }
+            | PaintOperation::Delta { stream_id, .. }
+            | PaintOperation::Ready { stream_id, .. } => PatchVersionEffect::Bump(stream_id.clone()),
+            PaintOperation::Cancelled { stream_id } => PatchVersionEffect::Remove(stream_id.clone()),
+            PaintOperation::Remove { id } => PatchVersionEffect::Remove(id.clone()),
+            PaintOperation::ClearAll => PatchVersionEffect::Clear,
+        }
     }
 
     #[derive(Clone)]
@@ -2126,15 +2209,10 @@ mod platform {
             op: PaintOperation,
             image_payload: Option<ImagePayload>,
         ) -> Result<(), String> {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            self.sender.send(OverlayCommand::Apply(
-                Box::new(op),
-                image_payload,
-                Some(ack_tx),
-            ))?;
-            ack_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| "overlay thread did not apply paint within 200ms".to_string())
+            // Enqueue-and-return (issue #108): the IPC ack must not block the caller on a
+            // paint ACK from the overlay thread. Ordering is preserved by the command queue
+            // and the overlay thread presents after draining it.
+            self.sender.send(OverlayCommand::Apply(Box::new(op), image_payload))
         }
 
         pub fn cancel_ephemeral(&self) -> Result<(), String> {
@@ -2200,6 +2278,8 @@ mod platform {
         let state = Box::new(OverlayWindowState {
             backbuffer: Mutex::new(None),
             patches: Mutex::new(Vec::new()),
+            content_versions: Mutex::new(std::collections::HashMap::new()),
+            next_content_version: AtomicU64::new(0),
         });
         let state_ptr = Box::into_raw(state);
         let hwnd = match create_overlay_window(state_ptr) {
@@ -2263,20 +2343,37 @@ mod platform {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            let mut paint_acks = Vec::new();
             while let Ok(command) = rx.try_recv() {
                 match command {
-                    OverlayCommand::Apply(op, image_payload, ack) => {
+                    OverlayCommand::Apply(op, image_payload) => {
                         if let Some(state) = unsafe { state_ptr.as_ref() } {
+                            let effect = patch_version_effect(&op);
                             let mut patches = state
                                 .patches
                                 .lock()
                                 .map_err(|_| "overlay patch mutex poisoned".to_string())?;
                             apply_patch_operation_with_image(&mut patches, *op, image_payload);
                             prune_expired(&mut patches, now_ms());
-                        }
-                        if let Some(ack) = ack {
-                            paint_acks.push(ack);
+                            if let Ok(mut versions) = state.content_versions.lock() {
+                                match effect {
+                                    PatchVersionEffect::Bump(id) => {
+                                        let next = state
+                                            .next_content_version
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1;
+                                        versions.insert(id, next);
+                                    }
+                                    PatchVersionEffect::Remove(id) => {
+                                        versions.remove(&id);
+                                    }
+                                    PatchVersionEffect::Clear => versions.clear(),
+                                }
+                                if versions.len() > patches.len().saturating_mul(2).max(64) {
+                                    let live: std::collections::HashSet<&str> =
+                                        patches.iter().map(|p| p.id.as_str()).collect();
+                                    versions.retain(|id, _| live.contains(id.as_str()));
+                                }
+                            }
                         }
                         region_dirty = true;
                     }
@@ -2305,8 +2402,17 @@ mod platform {
                         }
                         region_dirty = true;
                     }
-                    OverlayCommand::Shutdown => should_quit = true,
+                    OverlayCommand::Shutdown => {
+                        should_quit = true;
+                        break;
+                    }
                 }
+            }
+            if should_quit {
+                // Exit promptly (issue #108): never recompute the region, present, or pump
+                // queued host JSON after a shutdown command — teardown races with window
+                // destruction otherwise.
+                break;
             }
             if region_dirty {
                 // Collapse bursts: every queued WM_INFRAME_REGION only marks dirty state,
@@ -2324,9 +2430,6 @@ mod platform {
                 }
                 refresh_overlay_region(hwnd, state_ptr);
                 region_dirty = false;
-            }
-            for ack in paint_acks {
-                let _ = ack.send(());
             }
             // Forward queued L1 component JSON into the WebView2 host page — overlay
             // thread only, no-op when the layer is absent (issue #79 upgrade B).
@@ -2507,6 +2610,10 @@ mod platform {
                     )
                 };
                 crate::webview2_layer::resize_bounds(vw.max(1), vh.max(1));
+                // Recompute the window region and repaint for the new virtual extent
+                // (issue #108): without this the layered window keeps the stale region
+                // and content stays clipped at the old monitor arrangement.
+                platform_request_repaint();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2572,10 +2679,14 @@ mod platform {
         static BASELINES: std::sync::OnceLock<ScrollBaselines> = std::sync::OnceLock::new();
         let cache = BASELINES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut cache) = cache.lock() {
-            if cache.len() > 512 {
-                cache.clear();
-            }
             let key = format!("{}:{}", patch.id, anchor.hwnd);
+            // Bounded eviction (issue #108): clearing the whole map on overflow throws
+            // away every live scroll baseline at once. Drop one unrelated entry instead.
+            if cache.len() >= 512 && !cache.contains_key(&key) {
+                if let Some(evict) = cache.keys().next().cloned() {
+                    cache.remove(&evict);
+                }
+            }
             let entry = cache.entry(key).or_insert((scroll.x_ratio, scroll.y_ratio));
             (
                 anchor.scroll_x_ratio.or(entry.0),
@@ -2754,7 +2865,28 @@ mod platform {
                 if current == target_root {
                     break;
                 }
-                if current != overlay && IsWindowVisible(current).as_bool() {
+                // Invisible UWP/Store shells stay "visible" but are DWM-cloaked off-screen,
+                // and click-through overlays opt out of hit-testing; both must not be treated
+                // as occluding the host (issue #108).
+                let cloaked = {
+                    let mut value: u32 = 0;
+                    windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                        current,
+                        windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                        (&mut value as *mut u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                        && value != 0
+                };
+                let transparent = (GetWindowLongPtrW(current, GWL_EXSTYLE)
+                    & (WS_EX_TRANSPARENT.0 as isize))
+                    != 0;
+                if current != overlay
+                    && !cloaked
+                    && !transparent
+                    && IsWindowVisible(current).as_bool()
+                {
                     if let Some(rect) = visible_window_frame_rect(current) {
                         occluders.push(rect);
                     }
@@ -2897,7 +3029,9 @@ mod platform {
     #[cfg(windows)]
     fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<([u8; 3], &'static str)> {
         let shared = crate::sense::global_capture_shared()?;
-        let pixels = shared.pixels.lock().ok()?;
+        // Lock-free hot snapshot (issue #108): theme sampling never contends with the
+        // WGC capture callback's dirty-row patching.
+        let pixels = shared.pixels.load();
         let frame = pixels.as_ref()?;
         // The WGC frame is primary-monitor space (origin 0,0); page-space rects
         // are virtual-origin-subtracted, so map back to screen coordinates first.

@@ -139,49 +139,77 @@ fn stable_url_identity(url: &str) -> String {
 fn query_document_identity_now(hwnd_value: isize) -> Option<DocumentIdentity> {
     use uiautomation::patterns::UIValuePattern;
     use uiautomation::types::Handle as UiaHandle;
+    use uiautomation::types::ControlType;
     use uiautomation::UIAutomation;
 
+    /// Recursively walks the top shell looking for the address bar / document path.
+    /// Only shallow chrome controls (Edit/ComboBox outside a Document subtree) are
+    /// trusted (issue #104): page content and document bodies can contain editable
+    /// text fields holding arbitrary URLs or file-like strings, which would let
+    /// `hostKey` hijack a document identity. Password inputs are always skipped.
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         walker: &uiautomation::UITreeWalker,
         element: &uiautomation::UIElement,
-        depth: usize,
+        level: usize,
+        max_level: usize,
+        under_document: bool,
         budget: &mut usize,
         best: &mut Option<(u8, String)>,
     ) {
-        if *budget == 0 {
+        if *budget == 0 || level > max_level {
             return;
         }
         *budget -= 1;
-        if let Ok(pattern) = element.get_pattern::<UIValuePattern>() {
-            if let Ok(value) = pattern.get_value() {
-                if let Some(uri) = plausible_document_uri(&value) {
-                    let rank = if uri.to_ascii_lowercase().starts_with("http") {
-                        3
-                    } else if uri.to_ascii_lowercase().starts_with("file") {
-                        2
-                    } else {
-                        1
-                    };
-                    if best
-                        .as_ref()
-                        .map(|(best_rank, _)| rank > *best_rank)
-                        .unwrap_or(true)
-                    {
-                        *best = Some((rank, uri));
+        let control_type = element.get_control_type().ok();
+        let is_document = matches!(control_type, Some(ControlType::Document));
+        let shell_role = matches!(control_type, Some(ControlType::Edit | ControlType::ComboBox));
+        if shell_role && !under_document && !is_document {
+            // Never read a selection/value out of a password box; an errored
+            // `IsPassword` query fails closed (treated as protected).
+            let is_password = element.is_password().unwrap_or(true);
+            if !is_password {
+                if let Ok(pattern) = element.get_pattern::<UIValuePattern>() {
+                    if let Ok(value) = pattern.get_value() {
+                        if let Some(uri) = plausible_document_uri(&value) {
+                            let rank = if uri.to_ascii_lowercase().starts_with("http") {
+                                3
+                            } else if uri.to_ascii_lowercase().starts_with("file") {
+                                2
+                            } else {
+                                1
+                            };
+                            if best
+                                .as_ref()
+                                .map(|(best_rank, _)| rank > *best_rank)
+                                .unwrap_or(true)
+                            {
+                                *best = Some((rank, uri));
+                            }
+                        }
                     }
                 }
             }
         }
-        if depth == 0 || *budget == 0 {
+        if level == max_level || *budget == 0 {
             return;
         }
+        let children_under_document = under_document || is_document;
         if let Ok(child) = walker.get_first_child(element) {
             let mut current = Some(child);
             while let Some(item) = current {
                 if *budget == 0 {
                     break;
                 }
-                walk(walker, &item, depth - 1, budget, best);
+                walk(
+                    walker,
+                    &item,
+                    level + 1,
+                    max_level,
+                    children_under_document,
+                    budget,
+                    best,
+                );
                 current = walker.get_next_sibling(&item).ok();
             }
         }
@@ -196,7 +224,8 @@ fn query_document_identity_now(hwnd_value: isize) -> Option<DocumentIdentity> {
     // and element count: this is identity metadata, not a full UIA scene scan.
     let mut budget = 160_usize;
     let mut best = None;
-    walk(&walker, &root, 8, &mut budget, &mut best);
+    // Top-shell bound: address bars/path boxes live within a few levels of the root.
+    walk(&walker, &root, 0, 5, false, &mut budget, &mut best);
     let (_, uri) = best?;
     let lower = uri.to_ascii_lowercase();
     let hash = if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -211,44 +240,116 @@ fn query_document_identity_now(hwnd_value: isize) -> Option<DocumentIdentity> {
 }
 
 /// Non-blocking last-known document identity. Refreshes at most every five seconds per hwnd.
+/// Queries run on one resident COM MTA worker (issue #104) instead of a fresh OS
+/// thread per refresh; a 3s pending watchdog lets a wedged cross-process UIA call be
+/// abandoned so it can never block refreshes for that hwnd forever.
 #[cfg(windows)]
 pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
+    use std::sync::mpsc::{self, Sender};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct DocumentCache {
         entries: HashMap<isize, (Instant, Option<DocumentIdentity>)>,
-        pending: HashSet<isize>,
+        /// hwnd -> (queued_at, generation) for an in-flight query.
+        pending: HashMap<isize, (Instant, u64)>,
+        next_generation: u64,
     }
 
     static CACHE: OnceLock<Mutex<DocumentCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(DocumentCache::default()));
-    let mut should_refresh = false;
-    let cached = if let Ok(mut cache) = cache.lock() {
+    static WORKER: OnceLock<Mutex<Option<Sender<(isize, u64)>>>> = OnceLock::new();
+    fn cache() -> &'static Mutex<DocumentCache> {
+        CACHE.get_or_init(|| Mutex::new(DocumentCache::default()))
+    }
+    fn worker_slot() -> &'static Mutex<Option<Sender<(isize, u64)>>> {
+        WORKER.get_or_init(|| Mutex::new(None))
+    }
+    fn store(hwnd: isize, generation: u64, state: Option<DocumentIdentity>) {
+        if let Ok(mut cache) = cache().lock() {
+            // Generation guard: a wedged query that completes after its watchdog fired
+            // must not overwrite or clear the replacement query's state.
+            if cache.pending.get(&hwnd).map(|(_, gen)| *gen) == Some(generation) {
+                cache.pending.remove(&hwnd);
+                cache.entries.insert(hwnd, (Instant::now(), state));
+            }
+        }
+    }
+    fn dispatch(hwnd: isize, generation: u64) -> bool {
+        let mut slot = match worker_slot().lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(tx) = slot.as_ref() {
+            if tx.send((hwnd, generation)).is_ok() {
+                return true;
+            }
+            *slot = None;
+        }
+        let (tx, rx) = mpsc::channel::<(isize, u64)>();
+        let spawned = std::thread::Builder::new()
+            .name("inframe-document-uia".into())
+            .spawn(move || {
+                let initialized = unsafe {
+                    windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_MULTITHREADED,
+                    )
+                    .is_ok()
+                };
+                while let Ok((hwnd, generation)) = rx.recv() {
+                    let state = query_document_identity_now(hwnd);
+                    store(hwnd, generation, state);
+                }
+                if initialized {
+                    unsafe { windows::Win32::System::Com::CoUninitialize(); }
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                let _ = tx.send((hwnd, generation));
+                *slot = Some(tx);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    let mut request: Option<(isize, u64)> = None;
+    let cached = if let Ok(mut cache) = cache().lock() {
+        // Pending 3s watchdog (issue #104): clear a wedged query so a fresh one can be
+        // queued. The stale worker result is ignored by the generation check.
+        let stale_pending = cache
+            .pending
+            .get(&hwnd_value)
+            .is_some_and(|(queued, _)| queued.elapsed() >= Duration::from_secs(3));
+        if stale_pending {
+            cache.pending.remove(&hwnd_value);
+        }
         let cached = cache.entries.get(&hwnd_value).cloned();
         let stale = cached
             .as_ref()
             .map(|(ts, _)| ts.elapsed() >= Duration::from_secs(5))
             .unwrap_or(true);
-        if stale && cache.pending.insert(hwnd_value) {
-            should_refresh = true;
+        if stale && !cache.pending.contains_key(&hwnd_value) {
+            cache.next_generation = cache.next_generation.wrapping_add(1);
+            let generation = cache.next_generation;
+            cache.pending.insert(hwnd_value, (Instant::now(), generation));
+            request = Some((hwnd_value, generation));
         }
         cached.and_then(|(_, state)| state)
     } else {
         None
     };
-    if should_refresh {
-        std::thread::spawn(move || {
-            let state = query_document_identity_now(hwnd_value);
-            if let Some(cache) = CACHE.get() {
-                if let Ok(mut cache) = cache.lock() {
-                    cache.entries.insert(hwnd_value, (Instant::now(), state));
-                    cache.pending.remove(&hwnd_value);
+    if let Some((hwnd, generation)) = request {
+        if !dispatch(hwnd, generation) {
+            if let Ok(mut cache) = cache().lock() {
+                if cache.pending.get(&hwnd).map(|(_, gen)| *gen) == Some(generation) {
+                    cache.pending.remove(&hwnd);
                 }
             }
-        });
+        }
     }
     cached
 }

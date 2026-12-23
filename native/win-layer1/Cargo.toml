@@ -84,7 +84,8 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# NOTE: do not set `panic = "abort"` here: IPC/UIA/lopdf boundaries rely on
+# `catch_unwind` to isolate a single failing request (issue #104).
 
 # Verification profile (validation harnesses only): release speed with
 # debug_assertions so INFRAME_OVERLAY_CAPTURE_VISIBLE can open the capture

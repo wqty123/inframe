@@ -47,10 +47,30 @@ export class SpatialObjectGraph {
    * matrix on each one stalls the event loop (issue #85). Mutations only mark
    * the graph dirty — the matrix rebuilds lazily once per read. */
   private relationsDirty = false;
+  /** Highest scheduling timestamp seen by the graph; used when `get()` prunes expired
+   * nodes without an explicit clock argument (avoids mixing synthetic/test clocks with Date.now). */
+  private lastObservedNowTs = 0;
 
   constructor(private readonly staleAfterMs = 10_000) {}
 
-  updateFromCandidates(candidates: readonly SceneCandidate[], nowTs = Date.now()): void {
+  private observeClock(nowTs: number): void {
+    if (Number.isFinite(nowTs) && nowTs > this.lastObservedNowTs) this.lastObservedNowTs = nowTs;
+  }
+
+  updateFromCandidates(candidates: readonly SceneCandidate[], nowTs = Date.now(), hwnd?: number): void {
+    this.observeClock(nowTs);
+    // Ghost-node isolation by hwnd (issue #103/#116): when a fresh scene snapshot is
+    // attributed to a window, nodes previously seen for that same window but absent
+    // from the snapshot are evicted immediately, without touching other windows.
+    if (hwnd !== undefined) {
+      const incoming = new Set(candidates.map((candidate) => candidate.id));
+      for (const [id, object] of this.objects) {
+        if (object.source !== 'overlay' && object.hwnd === hwnd && !incoming.has(id)) {
+          this.objects.delete(id);
+          this.relationsDirty = true;
+        }
+      }
+    }
     for (const candidate of candidates) {
       const source = candidate.kind.startsWith('uia.') ? 'uia' : candidate.kind.startsWith('ocr.') ? 'ocr' : 'detected_element';
       this.upsert({
@@ -60,6 +80,7 @@ export class SpatialObjectGraph {
         label: candidate.label,
         box: candidate.box,
         ...(candidate.text !== undefined ? { text: candidate.text } : {}),
+        ...(hwnd !== undefined ? { hwnd } : {}),
         firstSeenTs: nowTs,
         lastSeenTs: nowTs,
         relations: {},
@@ -69,6 +90,7 @@ export class SpatialObjectGraph {
   }
 
   updateFromPaint(op: PaintOp, nowTs = Date.now(), materialized?: PaintUpsertOp): void {
+    this.observeClock(nowTs);
     if (op.op === 'clear_all') {
       for (const [id, object] of this.objects) {
         if (object.source === 'overlay') this.objects.delete(id);
@@ -112,13 +134,19 @@ export class SpatialObjectGraph {
     }
   }
 
-  private recomputeIfDirty(): void {
-    if (!this.relationsDirty) return;
-    this.relationsDirty = false;
-    this.recomputeRelations();
+  /** Evict every node belonging to a closed window handle (ghost-node isolation). */
+  evictHwnd(hwnd: number): void {
+    let removed = false;
+    for (const [id, object] of this.objects) {
+      if (object.hwnd === hwnd) {
+        this.objects.delete(id);
+        removed = true;
+      }
+    }
+    if (removed) this.relationsDirty = true;
   }
 
-  listActive(nowTs = Date.now()): readonly SpatialObject[] {
+  private pruneExpired(nowTs: TimestampMs): boolean {
     let pruned = false;
     for (const [id, object] of this.objects) {
       if (object.source !== 'overlay' && nowTs - object.lastSeenTs > this.staleAfterMs) {
@@ -127,11 +155,28 @@ export class SpatialObjectGraph {
       }
     }
     if (pruned) this.relationsDirty = true;
+    return pruned;
+  }
+
+  private recomputeIfDirty(): void {
+    if (!this.relationsDirty) return;
+    this.relationsDirty = false;
+    this.recomputeRelations();
+  }
+
+  listActive(nowTs = Date.now()): readonly SpatialObject[] {
+    this.observeClock(nowTs);
+    this.pruneExpired(nowTs);
     this.recomputeIfDirty();
     return [...this.objects.values()].map((object) => ({ ...object }));
   }
 
-  get(objectId: string): SpatialObject | undefined {
+  get(objectId: string, nowTs?: number): SpatialObject | undefined {
+    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    this.observeClock(effectiveNow);
+    // `get()` now honors TTL expiry too (issue #103/#116): a stale object used to
+    // remain retrievable forever if nothing called listActive().
+    this.pruneExpired(effectiveNow);
     this.recomputeIfDirty();
     const object = this.objects.get(objectId);
     return object ? { ...object } : undefined;
@@ -146,6 +191,7 @@ export class SpatialObjectGraph {
     const existing = this.objects.get(next.objectId);
     this.objects.set(next.objectId, {
       ...next,
+      ...(existing?.hwnd !== undefined && next.hwnd === undefined ? { hwnd: existing.hwnd } : {}),
       firstSeenTs: existing?.firstSeenTs ?? nowTs,
       lastSeenTs: nowTs,
     });

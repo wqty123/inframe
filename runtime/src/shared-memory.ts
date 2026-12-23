@@ -2,6 +2,8 @@ import type { NativeSharedMemoryDescriptor } from './native-layer1.js';
 
 export const SHARED_MEMORY_MAGIC = 0x494e_4652; // "INFR"
 export const SHARED_MEMORY_VERSION = 1;
+/** Byte offset of the native publish seqlock counter (issue #103, shared_memory.rs). */
+export const SHARED_MEMORY_SEQLOCK_OFFSET = 36;
 
 export interface SharedMemoryHeader {
   readonly width: number;
@@ -19,6 +21,8 @@ export interface SharedMemoryView {
   readonly memory: ArrayBuffer;
   /** Zero-copy payload view after the fixed header. */
   readonly payload: Uint8Array;
+  /** Seqlock generation sampled when this view was validated (issue #103). */
+  readonly seqlock?: number;
   close(): void;
 }
 
@@ -40,17 +44,72 @@ async function loadKernel32MemoryApi(): Promise<Kernel32MemoryApi> {
   if (process.platform !== 'win32') {
     throw new Error('Windows CreateFileMapping shared memory can only be opened on win32');
   }
-  kernel32Promise ??= import('koffi').then(({ default: koffi }) => {
-    const kernel32 = koffi.load('kernel32.dll');
-    return {
-      view: (address: unknown, size: number) => koffi.view(address, size),
-      OpenFileMappingW: kernel32.func('__stdcall', 'OpenFileMappingW', 'void *', ['uint32', 'int', 'str16']),
-      MapViewOfFile: kernel32.func('__stdcall', 'MapViewOfFile', 'void *', ['void *', 'uint32', 'uint32', 'uint32', 'size_t']),
-      UnmapViewOfFile: kernel32.func('__stdcall', 'UnmapViewOfFile', 'int', ['void *']),
-      CloseHandle: kernel32.func('__stdcall', 'CloseHandle', 'int', ['void *']),
-    } as Kernel32MemoryApi;
-  });
-  return kernel32Promise;
+  if (!kernel32Promise) {
+    kernel32Promise = import('koffi').then(({ default: koffi }) => {
+      const kernel32 = koffi.load('kernel32.dll');
+      return {
+        view: (address: unknown, size: number) => koffi.view(address, size),
+        OpenFileMappingW: kernel32.func('__stdcall', 'OpenFileMappingW', 'void *', ['uint32', 'int', 'str16']),
+        MapViewOfFile: kernel32.func('__stdcall', 'MapViewOfFile', 'void *', ['void *', 'uint32', 'uint32', 'uint32', 'size_t']),
+        UnmapViewOfFile: kernel32.func('__stdcall', 'UnmapViewOfFile', 'int', ['void *']),
+        CloseHandle: kernel32.func('__stdcall', 'CloseHandle', 'int', ['void *']),
+      } as Kernel32MemoryApi;
+    });
+  }
+  const pending = kernel32Promise;
+  try {
+    return await pending;
+  } catch (err) {
+    // Issue #103: a transient koffi load failure must not poison the cache forever.
+    if (kernel32Promise === pending) kernel32Promise = null;
+    throw err;
+  }
+}
+
+/** Reads the native seqlock counter from the reserved header bytes (32-bit LE). */
+export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
+  if (memory.byteLength < SHARED_MEMORY_SEQLOCK_OFFSET + 4) return 0;
+  return new DataView(memory).getUint32(SHARED_MEMORY_SEQLOCK_OFFSET, true);
+}
+
+function descriptorFrameSeq(descriptor: NativeSharedMemoryDescriptor): bigint {
+  const value = descriptor.frameSeq;
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error(`invalid shared memory descriptor frameSeq: ${String(value)}`);
+  }
+  return BigInt(value);
+}
+
+/**
+ * Re-verifies the header after a payload scan (issue #103/#116 torn-read guard): the
+ * native publisher may overwrite the ring slot while Node is reading it. A stable read
+ * requires an even seqlock before and after, plus frameSeq/geometry matching the
+ * control-plane descriptor.
+ */
+export function assertSharedMemoryFrameStable(view: SharedMemoryView): void {
+  const current = parseSharedMemoryHeader(view.memory);
+  const expectedSeq = descriptorFrameSeq(view.descriptor);
+  if (current.frameSeq !== view.header.frameSeq || current.frameSeq !== expectedSeq) {
+    throw new Error(
+      `shared memory frame changed while reading (descriptor=${expectedSeq}, header=${current.frameSeq})`,
+    );
+  }
+  if (
+    current.width !== view.header.width ||
+    current.height !== view.header.height ||
+    current.originX !== view.header.originX ||
+    current.originY !== view.header.originY ||
+    current.payloadBytes !== view.header.payloadBytes
+  ) {
+    throw new Error('shared memory header changed while reading (torn read)');
+  }
+  const seqlock = readSharedMemorySeqlock(view.memory);
+  if ((seqlock & 1) !== 0) {
+    throw new Error('shared memory publish in flight while reading (torn read)');
+  }
+  if (view.seqlock !== undefined && seqlock !== view.seqlock) {
+    throw new Error('shared memory frame overwritten while reading (torn read)');
+  }
 }
 
 export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader {
@@ -124,21 +183,43 @@ export async function openValidatedWindowsSharedMemory(
   descriptor: NativeSharedMemoryDescriptor,
   expectedFormat?: string,
 ): Promise<SharedMemoryView> {
-  const view = await openWindowsSharedMemory(descriptor);
   if (expectedFormat && descriptor.format !== expectedFormat) {
-    view.close();
     throw new Error(`unexpected shared memory format "${descriptor.format}", expected "${expectedFormat}"`);
   }
-  if (
-    view.header.width !== descriptor.width ||
-    view.header.height !== descriptor.height ||
-    view.header.originX !== descriptor.originX ||
-    view.header.originY !== descriptor.originY
-  ) {
+  const expectedSeq = descriptorFrameSeq(descriptor);
+  const view = await openWindowsSharedMemory(descriptor);
+  try {
+    const seqlock = readSharedMemorySeqlock(view.memory);
+    // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
+    // a newer (or older) frame with different geometry, which must be rejected, not read.
+    if ((seqlock & 1) !== 0 || view.header.frameSeq !== expectedSeq) {
+      throw new Error(
+        `shared memory header frameSeq ${view.header.frameSeq} does not match descriptor frameSeq ${expectedSeq}`,
+      );
+    }
+    if (
+      view.header.width !== descriptor.width ||
+      view.header.height !== descriptor.height ||
+      view.header.originX !== descriptor.originX ||
+      view.header.originY !== descriptor.originY
+    ) {
+      throw new Error('shared memory header does not match its control-plane descriptor');
+    }
+    if (readSharedMemorySeqlock(view.memory) !== seqlock) {
+      throw new Error('shared memory frame was republished while opening (torn read)');
+    }
+    return {
+      descriptor,
+      header: view.header,
+      memory: view.memory,
+      payload: view.payload,
+      seqlock,
+      close: view.close,
+    };
+  } catch (err) {
     view.close();
-    throw new Error('shared memory header does not match its control-plane descriptor');
+    throw err;
   }
-  return view;
 }
 
 /** Compute foreground bounds by scanning the mapped mask view in place; no payload copy is made. */
@@ -149,20 +230,41 @@ export function mask8BoundsFromSharedPayload(view: SharedMemoryView): {
   readonly height: number;
 } | undefined {
   const { width, height, originX, originY } = view.header;
+  // width === 0 would make index % width / index / width produce NaN forever.
+  if (width <= 0 || height <= 0) return undefined;
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (let index = 0; index < view.payload.length; index += 1) {
-    if (view.payload[index] === 0) continue;
+  const payload = view.payload;
+  const length = payload.length;
+  const consider = (index: number): void => {
     const x = index % width;
     const y = Math.floor(index / width);
     if (x < minX) minX = x;
     if (y < minY) minY = y;
     if (x > maxX) maxX = x;
     if (y > maxY) maxY = y;
+  };
+  let index = 0;
+  // BigUint64Array scan (issue #103/#116): all-zero 8-byte words are skipped in one
+  // comparison instead of eight byte loads, which matters for full-screen masks.
+  if (payload.byteOffset % 8 === 0 && length >= 8) {
+    const words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
+    for (let wordIndex = 0; wordIndex < words.length; wordIndex += 1) {
+      if (words[wordIndex] === 0n) continue;
+      const base = wordIndex * 8;
+      for (let byte = 0; byte < 8; byte += 1) {
+        if (payload[base + byte] !== 0) consider(base + byte);
+      }
+    }
+    index = words.length * 8;
+  }
+  for (; index < length; index += 1) {
+    if (payload[index] !== 0) consider(index);
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return undefined;
+  assertSharedMemoryFrameStable(view);
   return {
     x: minX + originX,
     y: minY + originY,
@@ -186,7 +288,30 @@ export function mask8RleFromSharedPayload(view: SharedMemoryView): {
   let current = false;
   let run = 0;
   let foregroundPixels = 0;
-  for (const value of view.payload) {
+  const payload = view.payload;
+  const length = payload.length;
+  const ALL_ONES_8 = 0x0101_0101_0101_0101n;
+  let words: BigUint64Array | null = null;
+  if (payload.byteOffset % 8 === 0 && length >= 8) {
+    words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
+  }
+  for (let index = 0; index < length; index += 1) {
+    if (words && index % 8 === 0 && index + 8 <= length) {
+      const word = words[index / 8]!;
+      if (word === 0n || word === ALL_ONES_8) {
+        const bit = word === ALL_ONES_8;
+        if (bit !== current) {
+          counts.push(run);
+          run = 0;
+          current = bit;
+        }
+        run += 8;
+        if (bit) foregroundPixels += 8;
+        index += 7;
+        continue;
+      }
+    }
+    const value = payload[index]!;
     const bit = value !== 0;
     if (bit) foregroundPixels += 1;
     if (bit === current) {
@@ -198,6 +323,7 @@ export function mask8RleFromSharedPayload(view: SharedMemoryView): {
     }
   }
   counts.push(run);
+  assertSharedMemoryFrameStable(view);
   return {
     width: view.header.width,
     height: view.header.height,
@@ -207,4 +333,3 @@ export function mask8RleFromSharedPayload(view: SharedMemoryView): {
     foregroundPixels,
   };
 }
-

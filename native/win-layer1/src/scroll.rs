@@ -109,6 +109,7 @@ fn query_uia_scroll_state_by_point(
     // and break spatial anchoring. Walk the full chain first and only trust patterns
     // on elements proven to live inside the host boundary.
     let runtime_id_host = host_element.get_runtime_id().unwrap_or_default();
+    let process_id_host = host_element.get_process_id().unwrap_or(0);
     let walker = automation.get_control_view_walker().ok();
     let mut chain: Vec<uiautomation::UIElement> = Vec::new();
     let mut current = Some(hit);
@@ -116,7 +117,15 @@ fn query_uia_scroll_state_by_point(
     for _ in 0..14 {
         let Some(element) = current else { break };
         let runtime_id_hit = element.get_runtime_id().unwrap_or_default();
-        let is_host = !runtime_id_hit.is_empty() && runtime_id_hit == runtime_id_host;
+        let process_id_hit = element.get_process_id().unwrap_or(0);
+        // Both the automation runtime id AND the owning process must match the
+        // target hwnd (issue #95). A covering window can share a UIA provider shape
+        // or expose a stale runtime id; a PID mismatch must never contribute a
+        // foreign scrollbar reading to the occluded host.
+        let is_host = process_id_host != 0
+            && process_id_hit == process_id_host
+            && !runtime_id_hit.is_empty()
+            && runtime_id_hit == runtime_id_host;
         chain.push(element);
         if is_host {
             inside_host = true;
@@ -164,6 +173,7 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     let element = automation
         .element_from_handle(UiaHandle::from(hwnd_value))
         .ok()?;
+    let host_process_id = element.get_process_id().unwrap_or(0);
     // Browser/PDF top-level HWNDs often do not expose ScrollPattern themselves; the
     // scrollable document is a descendant pane. There may also be several scrollable panes
     // (for example browser sidebars plus the main document), so select the largest genuinely
@@ -180,6 +190,12 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     }
     let mut best: Option<(i64, ScrollState)> = None;
     for candidate in candidates {
+        // Descendants discovered through the host element should stay in the host
+        // process; a cross-process child (embedded browser/provider) is not the
+        // occluded host's own scrollbar (issue #95).
+        if host_process_id != 0 && candidate.get_process_id().unwrap_or(0) != host_process_id {
+            continue;
+        }
         let Ok(pattern) = candidate.get_pattern::<UIScrollPattern>() else {
             continue;
         };
@@ -246,6 +262,18 @@ pub(crate) struct ScrollCache {
     /// UIA call never completes, and without expiry the hwnd's scroll tracking would
     /// freeze for the daemon's whole lifetime. After 1s the probe is declared lost.
     pub(crate) pending_since: HashMap<isize, StdInstant>,
+    /// Consecutive probes that found no scrollable surface, per hwnd. Drives the
+    /// exponential backoff so non-scrollable windows do not burn a UIA tree scan
+    /// every 33ms (issue #95).
+    pub(crate) no_scroll_streak: HashMap<isize, u32>,
+}
+
+/// Exponential backoff for windows with no observed scroll surface (issue #95):
+/// 33ms * 2^streak, capped at 2s (the subscribed keep-alive cadence).
+#[cfg(windows)]
+fn no_scroll_backoff_ms(streak: u32) -> u64 {
+    let shift = streak.min(6);
+    (33_u64.saturating_mul(1_u64 << shift)).min(2_000)
 }
 
 #[cfg(windows)]
@@ -269,12 +297,19 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         // UIA callbacks — the probe becomes a slow keep-alive (2s) instead of the
         // 33ms hot path, so a scrolling document doesn't cost a UIA tree scan
         // every frame.
-        let staleness_ms = SCROLL_SUBSCRIBED_ACTIVE
+        let subscribed = SCROLL_SUBSCRIBED_ACTIVE
             .get()
             .and_then(|set| set.lock().ok().map(|set| set.contains(&hwnd_value)))
-            .unwrap_or(false)
-        .then_some(2_000)
-            .unwrap_or(33);
+            .unwrap_or(false);
+        let no_scroll = cached.map(|(_, state)| state.is_none()).unwrap_or(false);
+        let staleness_ms = if subscribed {
+            2_000
+        } else if no_scroll {
+            let streak = cache.no_scroll_streak.get(&hwnd_value).copied().unwrap_or(1);
+            no_scroll_backoff_ms(streak)
+        } else {
+            33
+        };
         let stale = cached
             .map(|(ts, _)| ts.elapsed() >= Duration::from_millis(staleness_ms))
             .unwrap_or(true);
@@ -459,6 +494,7 @@ fn scroll_event_writeback(hwnd_value: isize, axis_is_vertical: bool, percent: f6
             cache
                 .entries
                 .insert(hwnd_value, (StdInstant::now(), Some(state)));
+            cache.no_scroll_streak.remove(&hwnd_value);
         }
     }
     if ratio_changed {
@@ -589,22 +625,41 @@ fn find_scrollable_element(
         .element_from_point(Point::new(center.x, center.y))
         .ok()?;
     let host_runtime = host.get_runtime_id().unwrap_or_default();
+    let host_pid = host.get_process_id().unwrap_or(0);
+    let walker = automation.get_control_view_walker().ok();
+    // Walk the element-from-point chain UP to the host FIRST, verifying both runtime
+    // id and process id (issue #95). Only patterns on elements proven inside the host
+    // may be accepted: a covering window's scrollbar at the same screen point must
+    // never be attributed to the occluded host.
+    let mut chain: Vec<uiautomation::UIElement> = Vec::new();
     let mut current = Some(hit);
+    let mut inside_host = false;
     for _ in 0..14 {
-        let element = current?;
+        let Some(element) = current else { break };
+        let runtime = element.get_runtime_id().unwrap_or_default();
+        let process_id = element.get_process_id().unwrap_or(0);
+        let is_host = host_pid != 0
+            && process_id == host_pid
+            && !host_runtime.is_empty()
+            && runtime == host_runtime;
+        chain.push(element);
+        if is_host {
+            inside_host = true;
+            break;
+        }
+        current = match &walker {
+            Some(walker) => walker.get_parent(chain.last()?).ok(),
+            None => None,
+        };
+    }
+    if !inside_host {
+        return None;
+    }
+    for element in chain {
         if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
             if scroll_state_from_pattern(&pattern).is_some() {
                 return Some(element);
             }
-        }
-        let runtime = element.get_runtime_id().unwrap_or_default();
-        if !runtime.is_empty() && runtime == host_runtime {
-            break;
-        }
-        let walker = automation.get_control_view_walker().ok()?;
-        current = walker.get_parent(&element).ok();
-        if current.is_none() {
-            break;
         }
     }
     None
@@ -619,6 +674,12 @@ fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
     }
     if let Some(cache) = SCROLL_CACHE_STATIC.get() {
         if let Ok(mut cache) = cache.lock() {
+            if state.is_some() {
+                cache.no_scroll_streak.remove(&hwnd_value);
+            } else {
+                let streak = cache.no_scroll_streak.entry(hwnd_value).or_insert(0);
+                *streak = streak.saturating_add(1);
+            }
             cache.entries.insert(hwnd_value, (StdInstant::now(), state));
             cache.pending.remove(&hwnd_value);
             cache.pending_since.remove(&hwnd_value);
@@ -626,3 +687,17 @@ fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
     }
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    use super::no_scroll_backoff_ms;
+
+    #[test]
+    fn no_scroll_backoff_grows_exponentially_and_caps() {
+        assert_eq!(no_scroll_backoff_ms(0), 33);
+        assert_eq!(no_scroll_backoff_ms(1), 66);
+        assert_eq!(no_scroll_backoff_ms(2), 132);
+        assert_eq!(no_scroll_backoff_ms(4), 528);
+        assert_eq!(no_scroll_backoff_ms(6), 2_000);
+        assert_eq!(no_scroll_backoff_ms(50), 2_000);
+    }
+}

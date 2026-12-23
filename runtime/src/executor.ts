@@ -73,15 +73,17 @@ export class ReversibleExecutor {
 
     const gen = this.preemptGeneration;
     await action.prepare();
-    if (this.preemptGeneration !== gen) {
-      throw new ExecutorError('PREEMPTED', `Action "${action.op.id}" preempted during prepare`);
-    }
-
-    let touched = false;
+    // Issue #105/#112: prepare() has handed us a native PreparedAction token. From
+    // this instant every exit path — preemption, rejection, preview/commit failure —
+    // must release it through rollback(); leaking it strands prepared native state.
+    let committed = false;
     try {
+      if (this.preemptGeneration !== gen) {
+        throw new ExecutorError('PREEMPTED', `Action "${action.op.id}" preempted during prepare`);
+      }
+
       if (withPreview && action.preview) {
         await action.preview();
-        touched = true;
       }
 
       if (this.preemptGeneration !== gen) {
@@ -109,7 +111,7 @@ export class ReversibleExecutor {
       }
 
       await action.commit();
-      touched = true;
+      committed = true;
       // Only reversible actions enter the rollback stack (issue #78): pushing an
       // irreversible action meant its guaranteed-to-throw rollback() aborted the whole
       // LIFO unwind, silently abandoning every reversible action beneath it.
@@ -121,8 +123,16 @@ export class ReversibleExecutor {
         }
       }
     } catch (err) {
-      if (touched) {
-        await action.rollback();
+      if (!committed) {
+        try {
+          await action.rollback();
+        } catch (rollbackErr) {
+          // The original failure (rejection / preemption / partial commit) is the
+          // actionable error. Keep it, but preserve the rollback failure for diagnosis.
+          if (err instanceof Error && rollbackErr instanceof Error && err.cause === undefined) {
+            (err as { cause?: unknown }).cause = rollbackErr;
+          }
+        }
       }
       throw err;
     }

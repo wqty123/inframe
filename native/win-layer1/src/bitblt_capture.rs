@@ -15,7 +15,7 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        CAPTUREBLT, SRCCOPY,
     };
     use windows::Win32::Foundation::HWND;
 
@@ -39,7 +39,20 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
             return Err("CreateCompatibleBitmap failed".into());
         }
         let old = SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ(bitmap.0));
-        let ok = BitBlt(mem_dc, 0, 0, width as i32, height as i32, Some(screen_dc), x, y, SRCCOPY);
+        // CAPTUREBLT includes layered/transparent windows (the overlay itself and
+        // other DWM-composited surfaces) in the capture; plain SRCCOPY leaves holes
+        // wherever a WS_EX_LAYERED window sits over the ROI (issue #102/#105).
+        let ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(screen_dc),
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
         if ok.is_err() {
             let _ = SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ(old.0));
             let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(bitmap.0));

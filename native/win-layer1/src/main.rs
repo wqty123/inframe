@@ -11,6 +11,20 @@ use std::sync::Arc;
 use win_layer1::ipc::{run_ipc_server, Layer1Daemon};
 use win_layer1::protocol::PIPE_NAME;
 
+/// Parses `--parent-pid <pid>` / `--parent-pid=<pid>` (issue #110/#116).
+fn parse_parent_pid<I: IntoIterator<Item = String>>(args: I) -> Option<u32> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--parent-pid" {
+            return iter.next().and_then(|value| value.trim().parse::<u32>().ok()).filter(|pid| *pid > 0);
+        }
+        if let Some(value) = arg.strip_prefix("--parent-pid=") {
+            return value.trim().parse::<u32>().ok().filter(|pid| *pid > 0);
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() {
     // DPI awareness must be process-wide before any coordinate query. The overlay thread
@@ -28,6 +42,15 @@ async fn main() {
     let dpi_ok = win_layer1::host::enable_dpi_awareness();
     if !dpi_ok {
         tracing::warn!("Per-Monitor-V2 DPI awareness unavailable; coordinates may be virtualised");
+    }
+
+    // Parent watchdog (issue #110/#116): when launched with --parent-pid, exit as soon
+    // as that process dies so the daemon can never outlive its runtime as an orphan.
+    if let Some(parent_pid) = parse_parent_pid(std::env::args().skip(1)) {
+        match win_layer1::host::spawn_parent_watchdog(parent_pid) {
+            Ok(()) => tracing::info!(parent_pid, "parent process watchdog armed"),
+            Err(err) => tracing::warn!(parent_pid, error = %err, "parent process watchdog unavailable"),
+        }
     }
 
     let _job_guard = match win_layer1::host::install_kill_on_close_job() {
@@ -81,5 +104,30 @@ async fn main() {
     if let Err(err) = result {
         tracing::error!(error = %err, "win-layer1 daemon stopped with error");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_parent_pid;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_separate_and_inline_parent_pid() {
+        assert_eq!(parse_parent_pid(args(&["--parent-pid", "4321"])), Some(4321));
+        assert_eq!(parse_parent_pid(args(&["--parent-pid=4321"])), Some(4321));
+        assert_eq!(parse_parent_pid(args(&["--other", "x", "--parent-pid", "77"])), Some(77));
+    }
+
+    #[test]
+    fn ignores_missing_or_invalid_parent_pid() {
+        assert_eq!(parse_parent_pid(args(&[])), None);
+        assert_eq!(parse_parent_pid(args(&["--parent-pid"])), None);
+        assert_eq!(parse_parent_pid(args(&["--parent-pid", "not-a-pid"])), None);
+        assert_eq!(parse_parent_pid(args(&["--parent-pid", "0"])), None);
+        assert_eq!(parse_parent_pid(args(&["--parent-pid=-1"])), None);
     }
 }

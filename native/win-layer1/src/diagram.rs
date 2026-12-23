@@ -5,9 +5,10 @@
 
 use crate::protocol::ImagePayload;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The system font database is scanned once on a background thread — never on the render
 /// thread. Scanning `C:\Windows\Fonts` inline costs 250-800ms per SVG cache miss
@@ -91,31 +92,119 @@ pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Option<(ImagePayload
     ))
 }
 
-/// Content-addressed raster cache: diagrams repaint at frame rate during anchor tracking,
-/// and re-parsing/re-rasterizing the same SVG every frame would burn the CPU budget the
-/// dirty-rect pipeline just saved. Keyed by content hash + output size, capped small.
-pub fn rasterize_svg_cached(svg: &str, width: u32, height: u32) -> Option<ImagePayload> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<(u64, u32, u32), ImagePayload>>> = OnceLock::new();
+/// Small bounded LRU: diagrams repaint at frame rate during anchor tracking, so hits
+/// must stay cheap while the cache still evicts least-recently-used documents instead
+/// of wiping everything on overflow (issue #102/#105).
+struct LruCache<K, V> {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = clock;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.clock = self.clock.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (self.clock, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+const CACHE_CAPACITY: usize = 24;
+
+fn svg_cache_key(svg: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     svg.hash(&mut hasher);
-    let key = (hasher.finish(), width, height);
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    hasher.finish()
+}
+
+/// Content-addressed raster cache: diagrams repaint at frame rate during anchor tracking,
+/// and re-parsing/re-rasterizing the same SVG every frame would burn the CPU budget the
+/// dirty-rect pipeline just saved. Keyed by content hash + output size.
+///
+/// Rasterization runs OUTSIDE the cache lock (issue #102/#105): a slow first render of a
+/// large/untrusted SVG must never stall the overlay or other anchors' cache lookups.
+pub fn rasterize_svg_cached(svg: &str, width: u32, height: u32) -> Option<ImagePayload> {
+    static CACHE: OnceLock<Mutex<LruCache<(u64, u32, u32), ImagePayload>>> = OnceLock::new();
+    let key = (svg_cache_key(svg), width, height);
+    let cache = CACHE.get_or_init(|| Mutex::new(LruCache::new(CACHE_CAPACITY)));
     if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(&key) {
-            return Some(hit.clone());
+            return Some(hit);
         }
-        let (rendered, fonts_ready) = rasterize_svg(svg, width, height)?;
-        // Never cache a fontless render: the poisoned first frame would otherwise be
-        // served forever even after the font database warms up (issue #74).
-        if fonts_ready {
-            if guard.len() > 24 {
-                guard.clear();
-            }
+    }
+    let (rendered, fonts_ready) = rasterize_svg(svg, width, height)?;
+    // Never cache a fontless render: the poisoned first frame would otherwise be
+    // served forever even after the font database warms up (issue #74).
+    if fonts_ready {
+        if let Ok(mut guard) = cache.lock() {
             guard.insert(key, rendered.clone());
         }
-        Some(rendered)
-    } else {
-        rasterize_svg(svg, width, height).map(|(rendered, _)| rendered)
+    }
+    Some(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_least_recently_used_not_oldest_inserted() {
+        let mut cache: LruCache<u32, u32> = LruCache::new(2);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        // Touch 1 so 2 becomes the least-recently-used entry.
+        assert_eq!(cache.get(&1), Some(10));
+        cache.insert(3, 30);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&3), Some(30));
+    }
+
+    #[test]
+    fn lru_reinsert_same_key_updates_without_evicting() {
+        let mut cache: LruCache<u32, u32> = LruCache::new(2);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        cache.insert(1, 11);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), Some(11));
+        assert_eq!(cache.get(&2), Some(20));
+    }
+
+    #[test]
+    fn svg_cache_key_is_content_sensitive_and_stable() {
+        assert_eq!(svg_cache_key("<svg/>"), svg_cache_key("<svg/>"));
+        assert_ne!(svg_cache_key("<svg/>"), svg_cache_key("<svg> </svg>"));
     }
 }

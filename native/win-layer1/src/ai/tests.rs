@@ -111,17 +111,28 @@ mod tests {
 
     #[test]
     fn mask_resize_preserves_nearest_values() {
+        // Bilinear center-aligned upscale (issue #86 replaced nearest-neighbor):
+        // edge rows blend with the clamped source border.
         let resized = resize_mask_nearest(&[0.0, 1.0, 0.5, 0.25], 2, 2, 4, 4);
         assert_eq!(resized[0], 0.0);
-        assert_eq!(resized[1], 0.0);
-        assert_eq!(resized[2], 1.0);
+        assert_eq!(resized[1], 0.25);
+        assert_eq!(resized[2], 0.75);
         assert_eq!(resized[15], 0.25);
+        // Interior sample (2,2) blends the source (0.5/0.25) with the clamped border.
+        assert!((resized[2 * 4 + 2] - 0.421875).abs() < 1e-6, "interior={}", resized[2 * 4 + 2]);
     }
 
     #[test]
     fn row_detection_parser_filters_scores() {
         let rows = vec![0.0, 0.0, 10.0, 20.0, 0.7, 3.0, 1.0, 1.0, 2.0, 2.0, 0.1, 4.0];
-        let detections = parse_row_detections(&rows, 2.0, 2.0, 0.5).unwrap();
+        let transform = LetterboxTransform {
+            scale: 0.5,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            input_width: 64,
+            input_height: 64,
+        };
+        let detections = parse_row_detections(&rows, transform, 0.5).unwrap();
         assert_eq!(detections.len(), 1);
         assert_eq!(detections[0].label, "class_3");
         assert_eq!(detections[0].width, 20.0);

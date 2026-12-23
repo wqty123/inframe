@@ -4,9 +4,15 @@ Usage: start the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1, pass a visible s
 host HWND, then run `python validate-scroll-follow.py --hwnd <hwnd>`. The script temporarily
 scrolls the host by one percent and restores the original position.
 """
-import argparse, ctypes, json, os, subprocess, time
-import win32con, win32file, win32gui
+import argparse, ctypes, json, os, subprocess, sys, time
+import win32con, win32gui
 from PIL import ImageGrab
+
+_sys_dir = os.path.dirname(os.path.abspath(__file__))
+if _sys_dir not in sys.path:
+    sys.path.insert(0, _sys_dir)
+from pipe_client import PipeClient, install_json_excepthook
+install_json_excepthook('validate-scroll-follow.py')
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -22,35 +28,9 @@ parser.add_argument('--hwnd', type=int, required=True)
 args = parser.parse_args()
 hwnd = args.hwnd
 
-bs = chr(92)
-PIPE = bs * 2 + '.' + bs + 'pipe' + bs + 'inframe-layer1-v2'
-
-class Pipe:
-    def __init__(self):
-        self.h = win32file.CreateFile(PIPE, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)
-        self.buf = b''
-        self.next_id = 0
-    def rpc(self, method, params=None, timeout=4):
-        self.next_id += 1
-        win32file.WriteFile(self.h, (json.dumps({'jsonrpc':'2.0','id':self.next_id,'method':method,'params':params or {}}) + '\n').encode())
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b'\n' in self.buf:
-                line, self.buf = self.buf.split(b'\n', 1)
-                msg = json.loads(line)
-                if msg.get('id') == self.next_id:
-                    if 'error' in msg: raise RuntimeError(msg['error'])
-                    return msg.get('result')
-            else:
-                hr, data = win32file.ReadFile(self.h, 65536)
-                if hr: raise RuntimeError(f'pipe read failed: {hr}')
-                self.buf += data
-        raise TimeoutError(method)
-    def close(self): win32file.CloseHandle(self.h)
-
 def magenta_count(box):
     # tobytes avoids Pillow's deprecated getdata API and keeps machine-readable stderr clean.
-    data = ImageGrab.grab(box).convert('RGB').tobytes()
+    data = ImageGrab.grab(box, all_screens=True).convert('RGB').tobytes()
     return sum(
         1 for i in range(0, len(data), 3)
         if data[i] > 170 and data[i + 2] > 150 and data[i + 1] < 140
@@ -120,7 +100,6 @@ def set_scroll(percent, view_percent=None):
         user32.SendMessageW(edit, EM_LINESCROLL, 0, delta)
     time.sleep(0.15)
 
-pipe = Pipe()
 result = None
 initial_ratio = None
 z_pinned = None
@@ -129,22 +108,7 @@ z_pinned = None
 # is a fresh document-anchoring experiment and therefore uses a fresh patch identity.
 patch_id = f'validate-scroll-follow-{os.getpid()}-{time.time_ns()}'
 
-def foreground(hwnd):
-    kernel32 = ctypes.windll.kernel32
-    user32 = ctypes.windll.user32
-    current = kernel32.GetCurrentThreadId()
-    fg = user32.GetForegroundWindow()
-    fg_thread = user32.GetWindowThreadProcessId(fg, None)
-    attached = False
-    if fg_thread and fg_thread != current:
-        attached = bool(user32.AttachThreadInput(current, fg_thread, True))
-    try:
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-    finally:
-        if attached:
-            user32.AttachThreadInput(current, fg_thread, False)
-
+pipe = PipeClient()
 try:
     # Anchored ink intentionally hides while the host is not the foreground window (issue
     # #35 focus-tracking behavior). Zero-intrusion: the daemon-view foreground override

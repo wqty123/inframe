@@ -21,9 +21,7 @@ use crate::ai::SherpaSileroVad;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-#[cfg(windows)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 #[cfg(windows)]
@@ -354,11 +352,69 @@ pub struct AiService {
     stop: Arc<AtomicBool>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     mobile_sam: Mutex<Option<MobileSam>>,
-    /// Last encoded ROI embedding, keyed by FNV hash of its pixels + dimensions
-    /// (issue #85): the encoder pass is ~95% of segment cost (80-150ms); repeat
-    /// point prompts on the same PDF figure decode in <5ms.
-    sam_embedding_cache: Mutex<Option<(u64, u32, u32, crate::ai::vision::SamImageEmbedding)>>,
+    /// LRU cache of encoded ROI embeddings as shared Arcs (issue #106): the encoder
+    /// pass is ~95% of segment cost (80-150ms); repeat point prompts on the same
+    /// PDF figure decode in <5ms without cloning the ~4MB embedding.
+    sam_embedding_cache: Mutex<SamEmbeddingCache>,
+    /// Monotonic generation for latest-wins prewarm (issue #106): a slow prewarm
+    /// that was superseded by a newer request must not publish its stale embedding.
+    prewarm_generation: AtomicU64,
     omni_parser: Mutex<Option<OmniParserDetector>>,
+}
+
+/// Content-addressed identity for a cached embedding. The frame pixels are hashed
+/// (FNV-1a) and combined with dimensions + the requested ROI: equivalent to
+/// `(frame_seq, roi)` for cache hits, without requiring the IPC layer to plumb a
+/// frame sequence through the prewarm API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SamEmbeddingKey {
+    hash: u64,
+    width: u32,
+    height: u32,
+    roi: Option<(i32, i32, i32, i32)>,
+}
+
+impl SamEmbeddingKey {
+    fn new(hash: u64, width: u32, height: u32, roi: Option<crate::protocol::Rect>) -> Self {
+        Self {
+            hash,
+            width,
+            height,
+            roi: roi.map(|r| (r.x, r.y, r.width, r.height)),
+        }
+    }
+}
+
+type SamEmbeddingRef = Arc<crate::ai::vision::SamImageEmbedding>;
+
+/// Small bounded true-LRU for SAM embeddings (capacity 4 ≈ 16MB worst case).
+struct SamEmbeddingCache {
+    capacity: usize,
+    entries: Vec<(SamEmbeddingKey, SamEmbeddingRef)>,
+}
+
+impl SamEmbeddingCache {
+    fn new(capacity: usize) -> Self {
+        Self { capacity: capacity.max(1), entries: Vec::new() }
+    }
+
+    fn get(&mut self, key: &SamEmbeddingKey) -> Option<SamEmbeddingRef> {
+        let index = self.entries.iter().position(|(candidate, _)| candidate == key)?;
+        let entry = self.entries.remove(index);
+        let value = Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: SamEmbeddingKey, value: SamEmbeddingRef) {
+        if let Some(index) = self.entries.iter().position(|(candidate, _)| *candidate == key) {
+            self.entries.remove(index);
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
 }
 
 impl AiService {
@@ -410,7 +466,8 @@ impl AiService {
             stop,
             workers: Mutex::new(Vec::new()),
             mobile_sam: Mutex::new(None),
-            sam_embedding_cache: Mutex::new(None),
+            sam_embedding_cache: Mutex::new(SamEmbeddingCache::new(4)),
+            prewarm_generation: AtomicU64::new(0),
             omni_parser: Mutex::new(None),
         };
         service.spawn_workers();
@@ -614,10 +671,34 @@ impl AiService {
                 pixels: bgra,
             }
         };
-        let mut guard = self
-            .mobile_sam
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in frame.pixels {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let key = SamEmbeddingKey::new(hash, frame.width, frame.height, roi);
+        let already_cached = self
+            .sam_embedding_cache
             .lock()
-            .map_err(|_| "MobileSAM mutex poisoned".to_string())?;
+            .ok()
+            .and_then(|mut cache| cache.get(&key))
+            .is_some();
+        if already_cached {
+            return Ok(());
+        }
+        // Latest-wins prewarm (issue #106): never block the segment path on a busy
+        // SAM session, and skip work that a newer request has already superseded.
+        let generation = self.prewarm_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut guard = match self.mobile_sam.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("MobileSAM mutex poisoned".to_string())
+            }
+        };
+        if self.prewarm_generation.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
         if guard.is_none() {
             match MobileSam::create(runtime, self.config.mobile_sam.clone()) {
                 Ok(sam) => *guard = Some(sam),
@@ -630,30 +711,14 @@ impl AiService {
         let sam = guard
             .as_mut()
             .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
-        let mut hash = 0xcbf29ce484222325_u64;
-        for byte in frame.pixels {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let already_cached = self
-            .sam_embedding_cache
-            .lock()
-            .ok()
-            .and_then(|cache| {
-                cache.as_ref().and_then(|(h, w, hgt, _)| {
-                    (*h == hash && *w == frame.width && *hgt == frame.height).then_some(())
-                })
-            })
-            .is_some();
-        if already_cached {
-            return Ok(());
-        }
         let embedding = sam.encode_image(frame).map_err(|err| {
             self.record_vision_error(err.to_string());
             err.to_string()
         })?;
-        if let Ok(mut cache) = self.sam_embedding_cache.lock() {
-            *cache = Some((hash, frame.width, frame.height, embedding));
+        if self.prewarm_generation.load(Ordering::Acquire) == generation {
+            if let Ok(mut cache) = self.sam_embedding_cache.lock() {
+                cache.insert(key, Arc::new(embedding));
+            }
         }
         Ok(())
     }
@@ -744,17 +809,13 @@ impl AiService {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x100000001b3);
         }
+        let key = SamEmbeddingKey::new(hash, frame.width, frame.height, roi);
         let embedding = {
             let cache_hit = self
                 .sam_embedding_cache
                 .lock()
                 .ok()
-                .and_then(|cache| {
-                    cache.as_ref().and_then(|(h, w, hgt, emb)| {
-                        (*h == hash && *w == frame.width && *hgt == frame.height)
-                            .then(|| (*emb).clone())
-                    })
-                });
+                .and_then(|mut cache| cache.get(&key));
             match cache_hit {
                 Some(embedding) => embedding,
                 None => {
@@ -762,8 +823,9 @@ impl AiService {
                         self.record_vision_error(err.to_string());
                         err.to_string()
                     })?;
+                    let embedding = Arc::new(embedding);
                     if let Ok(mut cache) = self.sam_embedding_cache.lock() {
-                        *cache = Some((hash, frame.width, frame.height, embedding.clone()));
+                        cache.insert(key, Arc::clone(&embedding));
                     }
                     embedding
                 }
@@ -771,7 +833,7 @@ impl AiService {
         };
         let mask = sam
             .segment_point(
-                &embedding,
+                embedding.as_ref(),
                 PointPrompt {
                     x: prompt_x,
                     y: prompt_y,
@@ -976,11 +1038,8 @@ fn run_asr_pipeline(
     // glitch into a repeating overrun. Count errors here and emit a throttled summary in
     // the worker loop instead.
     let input_error_count = Arc::new(AtomicU64::new(0));
-    let last_input_error = Arc::new(std::sync::Mutex::new(String::new()));
     let err_count_f32 = Arc::clone(&input_error_count);
     let err_count_i16 = Arc::clone(&input_error_count);
-    let last_err_f32 = Arc::clone(&last_input_error);
-    let last_err_i16 = Arc::clone(&last_input_error);
     let stream = match sample_format {
         SampleFormat::F32 => {
             device.build_input_stream(
@@ -990,10 +1049,10 @@ fn run_asr_pipeline(
                     let _ = audio_producer.push_iter(data.iter().copied());
                 },
                 move |err| {
+                    // Realtime error callback (issue #106): atomic increment only —
+                    // no mutex lock or error-string allocation on the audio thread.
+                    let _ = err;
                     err_count_f32.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut slot) = last_err_f32.lock() {
-                        *slot = err.to_string();
-                    }
                 },
                 None,
             )
@@ -1007,10 +1066,8 @@ fn run_asr_pipeline(
                         .push_iter(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 },
                 move |err| {
+                    let _ = err;
                     err_count_i16.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut slot) = last_err_i16.lock() {
-                        *slot = err.to_string();
-                    }
                 },
                 None,
             )
@@ -1041,6 +1098,20 @@ fn run_asr_pipeline(
     // the stream against the new default device (issue #85).
     let mut error_streak = 0_u32;
     while !stop.load(Ordering::SeqCst) {
+        // Hot-plug detection (issue #106): check the error counter BEFORE the
+        // frame_count == 0 early-continue. A lost/invalidated device stops delivering
+        // frames, so the old ordering made error_streak unreachable and the worker
+        // spun forever instead of rebinding to the new default microphone.
+        let input_errors = input_error_count.swap(0, Ordering::Relaxed);
+        if input_errors > 0 {
+            error_streak = error_streak.saturating_add(1);
+            tracing::warn!(count = input_errors, "microphone input stream errors");
+            if error_streak >= 5 {
+                return Err(AiError::InvalidConfig(format!(
+                    "microphone input device lost ({input_errors} stream errors; streak {error_streak}); rebinding default input"
+                )));
+            }
+        }
         // Drain new samples into the persistent buffer WITHOUT clearing it
         // first (issue #85): clearing after a non-aligned length silently
         // dropped the tail sample and permanently phase-shifted L/R channels
@@ -1054,23 +1125,10 @@ fn run_asr_pipeline(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
+        if input_errors == 0 {
+            error_streak = 0;
+        }
         {
-            let input_errors = input_error_count.swap(0, Ordering::Relaxed);
-            if input_errors > 0 {
-                error_streak = error_streak.saturating_add(1);
-                let detail = last_input_error
-                    .lock()
-                    .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                tracing::warn!(count = input_errors, error = %detail, "microphone input stream errors");
-                if error_streak >= 5 {
-                    return Err(AiError::InvalidConfig(
-                        format!("microphone input device lost ({detail}); rebinding default input"),
-                    ));
-                }
-            } else {
-                error_streak = 0;
-            }
             let consumed = frame_count * channels;
             let mut mono = Vec::with_capacity(frame_count);
             for frame in 0..frame_count {

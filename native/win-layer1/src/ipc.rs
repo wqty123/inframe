@@ -15,55 +15,161 @@ use crate::protocol::{
 use serde_json::Value;
 #[cfg(windows)]
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Maximum bytes accepted for one NDJSON request line (issue #112). `BufReader::lines()`
+/// grows a line until newline with no bound: a client (or corrupted stream) that never
+/// sends `\n` could allocate until the daemon OOMs. Oversized lines are rejected and the
+/// connection is dropped with the partial buffer freed.
+const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Promptness bound for the `observe` long-poll wait when a producer does not signal the
+/// wakeup bus. Producers that call [`notify_observe_event`] wake the waiter immediately.
+const OBSERVE_EVENT_FALLBACK_WAIT: Duration = Duration::from_millis(10);
+
+/// Event-driven wakeup for long-polling `layer1.observe` calls (issues #98/#112).
+///
+/// `observe(waitEventsMs)` used to poll every 1ms and only watched ASR/hotkeys — it could
+/// not notice `ui_events` or `input_nacks` arriving, and burned a wakeup per millisecond
+/// per waiting caller. Producers call [`notify_observe_event`], which bumps an atomic
+/// epoch and wakes all waiters on a condition variable. `notify_observe_event` never
+/// blocks (no mutex acquisition), so it is safe from the low-level input hook thread.
+struct ObserveEventBus {
+    epoch: AtomicU64,
+    wake: std::sync::Condvar,
+    wait_lock: Mutex<()>,
+}
+
+impl ObserveEventBus {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            wake: std::sync::Condvar::new(),
+            wait_lock: Mutex::new(()),
+        }
+    }
+
+    fn notify(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+        // `notify_all` may be called without holding the mutex and never blocks.
+        self.wake.notify_all();
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn wait_timeout(&self, observed: u64, timeout: Duration) -> u64 {
+        if self.epoch() != observed {
+            return self.epoch();
+        }
+        let guard = match self.wait_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Re-check under the mutex so a notify that raced the first load is not lost.
+        if self.epoch() != observed {
+            return self.epoch();
+        }
+        let (guard, _) = match self.wake.wait_timeout(guard, timeout) {
+            Ok(result) => result,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        drop(guard);
+        self.epoch()
+    }
+}
+
+static OBSERVE_EVENT_BUS: ObserveEventBus = ObserveEventBus::new();
+
+/// Wakes every in-flight `layer1.observe(waitEventsMs)` long-poll. Non-blocking and safe
+/// to call from any thread, including the low-level input hook thread.
+pub(crate) fn notify_observe_event() {
+    OBSERVE_EVENT_BUS.notify();
+}
+
+fn observe_event_epoch() -> u64 {
+    OBSERVE_EVENT_BUS.epoch()
+}
+
+fn observe_event_wait(observed: u64, timeout: Duration) -> u64 {
+    OBSERVE_EVENT_BUS.wait_timeout(observed, timeout)
+}
 
 pub fn decode_rle_mask8(mask: &crate::ai_service::SegmentationMaskRle) -> Vec<u8> {
-    let total = mask.width as usize * mask.height as usize;
+    let total = (mask.width as usize).saturating_mul(mask.height as usize);
+    if total == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(total);
     let mut foreground = false;
     for count in &mask.counts {
+        if out.len() >= total {
+            break;
+        }
         let value = if foreground { 1u8 } else { 0u8 };
-        out.extend(std::iter::repeat_n(value, *count as usize));
+        // Clamp to the declared geometry: a corrupt run list must never allocate past
+        // width*height (issue #112).
+        let remaining = total - out.len();
+        let run = (*count as usize).min(remaining);
+        out.extend(std::iter::repeat_n(value, run));
         foreground = !foreground;
     }
     out.resize(total, 0);
-    out.truncate(total);
     out
 }
 
 pub fn rle_mask_bounds(
     mask: &crate::ai_service::SegmentationMaskRle,
 ) -> Option<crate::protocol::Rect> {
+    // O(runs) bounds (issue #112): the old code walked every foreground *pixel*, which
+    // is O(width*height) for a full-frame mask. A run spans at most two partial rows,
+    // so its bounding box follows directly from its start/end linear indices.
+    let width = mask.width as usize;
+    let total = width.checked_mul(mask.height as usize)?;
+    if width == 0 || total == 0 {
+        return None;
+    }
     let mut index = 0usize;
     let mut foreground = false;
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
+    // (min_x, min_y, max_x, max_y) in mask-local pixels.
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
     for count in &mask.counts {
-        if foreground {
-            for position in index..index + *count as usize {
-                let x = (position % mask.width as usize) as i32 + mask.origin_x;
-                let y = (position / mask.width as usize) as i32 + mask.origin_y;
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
+        if index >= total {
+            break;
         }
-        index += *count as usize;
+        let run_len = (*count as usize).min(total - index);
+        if foreground && run_len > 0 {
+            let last = index + run_len - 1;
+            let start_row = index / width;
+            let end_row = last / width;
+            let (run_min_x, run_max_x) = if start_row == end_row {
+                (index % width, last % width)
+            } else {
+                (0, width - 1)
+            };
+            bounds = Some(match bounds {
+                None => (run_min_x, start_row, run_max_x, end_row),
+                Some((min_x, min_y, max_x, max_y)) => (
+                    min_x.min(run_min_x),
+                    min_y.min(start_row),
+                    max_x.max(run_max_x),
+                    max_y.max(end_row),
+                ),
+            });
+        }
+        index = index.saturating_add(run_len);
         foreground = !foreground;
     }
-    if min_x == i32::MAX {
-        None
-    } else {
-        Some(crate::protocol::Rect {
-            x: min_x,
-            y: min_y,
-            width: max_x - min_x + 1,
-            height: max_y - min_y + 1,
-        })
-    }
+    let (min_x, min_y, max_x, max_y) = bounds?;
+    Some(crate::protocol::Rect {
+        x: mask.origin_x.saturating_add(min_x as i32),
+        y: mask.origin_y.saturating_add(min_y as i32),
+        width: (max_x - min_x + 1).min(i32::MAX as usize) as i32,
+        height: (max_y - min_y + 1).min(i32::MAX as usize) as i32,
+    })
 }
 
 pub struct Layer1Daemon {
@@ -75,8 +181,160 @@ pub struct Layer1Daemon {
     #[cfg(windows)]
     pub actions: crate::act::ActionExecutor,
     #[cfg(windows)]
-    prepared_input_sequences: Mutex<HashMap<String, u64>>,
+    prepared_input_sequences: Mutex<HashMap<String, PreparedInputState>>,
+    /// Unique id handed to every accepted IPC connection (issue #97/#98). Prepared
+    /// actions and interaction state are owned per connection so one client's
+    /// disconnect can never tear down another client's in-flight state.
+    #[cfg(windows)]
+    next_client_id: AtomicU64,
+    /// `client_id` of the connection that last claimed drag/ink interaction state
+    /// (0 = unowned). Disconnect cleanup only resets input capture when it matches.
+    #[cfg(windows)]
+    interaction_owner: AtomicU64,
     last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct PreparedInputState {
+    /// `input_preemption::sequence()` sampled when the action was prepared; a later
+    /// sequence means physical input preempted the prepared action before commit.
+    baseline_sequence: u64,
+    /// Connection that prepared the token (reclaimed when that connection drops).
+    client_id: u64,
+}
+
+// ---- Single-slot latest-wins prewarm worker (issue #112) ----
+//
+// `layer1.ai.prewarm` used to spawn one OS thread per request and clone the whole
+// full-screen BGRA frame each time — a fixation storm created dozens of threads all
+// warming the encoder at once. One persistent worker now drains a single latest-wins
+// slot: a newer request simply replaces an unstarted older one.
+struct PrewarmJob {
+    ai: Arc<AiService>,
+    frame: crate::sense::FramePixels,
+    roi: Option<crate::protocol::Rect>,
+}
+
+struct PrewarmSlot {
+    latest: Mutex<Option<PrewarmJob>>,
+    running: std::sync::atomic::AtomicBool,
+}
+
+static PREWARM_SLOT: std::sync::OnceLock<PrewarmSlot> = std::sync::OnceLock::new();
+
+fn prewarm_slot() -> &'static PrewarmSlot {
+    PREWARM_SLOT.get_or_init(|| PrewarmSlot {
+        latest: Mutex::new(None),
+        running: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+fn queue_prewarm_job(job: PrewarmJob) -> bool {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let slot = prewarm_slot();
+    let Ok(mut latest) = slot.latest.lock() else {
+        return false;
+    };
+    *latest = Some(job);
+    drop(latest);
+    if slot
+        .running
+        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_err()
+    {
+        // An existing worker will pick the newly published slot on its next iteration.
+        return true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("inframe-prewarm".into())
+        .spawn(|| prewarm_worker(slot));
+    if spawned.is_err() {
+        slot.running.store(false, AtomicOrdering::Release);
+        return false;
+    }
+    true
+}
+
+fn prewarm_worker(slot: &'static PrewarmSlot) {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    loop {
+        let job = slot.latest.lock().ok().and_then(|mut latest| latest.take());
+        if let Some(job) = job {
+            let _ = job.ai.prewarm_roi_bgra(
+                job.frame.width,
+                job.frame.height,
+                &job.frame.bgra,
+                job.roi,
+            );
+            continue;
+        }
+        slot.running.store(false, AtomicOrdering::Release);
+        // Close the wakeup race: a request may have landed between `take()` and the
+        // `running = false` store. Re-check and re-arm if so.
+        let pending = slot.latest.lock().map(|latest| latest.is_some()).unwrap_or(false);
+        if pending
+            && slot
+                .running
+                .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+}
+
+/// Intersects `roi` with a desktop rectangle, returning `None` when nothing remains.
+/// Pure helper so edge clipping is unit-testable without a live desktop.
+pub(crate) fn clip_rect_to_bounds(
+    roi: crate::protocol::Rect,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<crate::protocol::Rect> {
+    if roi.width <= 0 || roi.height <= 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let left = roi.x.max(x);
+    let top = roi.y.max(y);
+    let right = roi.x.saturating_add(roi.width).min(x.saturating_add(width));
+    let bottom = roi.y.saturating_add(roi.height).min(y.saturating_add(height));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(crate::protocol::Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+/// Clips a capture ROI to the virtual desktop before selecting a capture backend
+/// (issue #112): an ROI that merely touches the desktop edge used to produce a smaller
+/// WGC frame, which was misread as a cross-monitor ROI and forced a BitBlt fallback.
+#[cfg(windows)]
+fn clip_roi_to_virtual_desktop(roi: crate::protocol::Rect) -> Option<crate::protocol::Rect> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        clip_rect_to_bounds(
+            roi,
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn clip_roi_to_virtual_desktop(roi: crate::protocol::Rect) -> Option<crate::protocol::Rect> {
+    Some(roi)
 }
 
 /// Forward rich component payloads (quiz/diagram/chart/table/figure) to the L1 WebView2
@@ -319,9 +577,6 @@ impl Layer1Daemon {
         };
         #[cfg(windows)]
         {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            use std::sync::Arc;
-
             let overlay_sender = overlay.command_sender();
             let last_cancel_ms = Arc::new(AtomicU64::new(0));
             crate::input_preemption::set_physical_input_cancel_callback(Arc::new(move || {
@@ -344,6 +599,10 @@ impl Layer1Daemon {
             actions: crate::act::ActionExecutor::new(),
             #[cfg(windows)]
             prepared_input_sequences: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            next_client_id: AtomicU64::new(1),
+            #[cfg(windows)]
+            interaction_owner: AtomicU64::new(0),
             last_emitted_pointer: Mutex::new(None),
         })
     }
@@ -366,27 +625,67 @@ impl Layer1Daemon {
         }
     }
 
+    /// Handles one RPC for a direct (non-pipe) caller. Connectionless callers use
+    /// client id 0, which is never recorded as the interaction owner.
     pub fn handle_rpc(
         &self,
         request: &RpcRequest,
         shutdown: &tokio::sync::watch::Sender<bool>,
     ) -> RpcResponse {
+        self.handle_rpc_for_client(request, shutdown, 0)
+    }
+
+    /// Handles one RPC on behalf of the pipe connection identified by `client_id`
+    /// (issue #97/#98): prepared tokens and interaction ownership are attributed to
+    /// that connection so disconnect cleanup only reclaims this client's state.
+    pub fn handle_rpc_for_client(
+        &self,
+        request: &RpcRequest,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+        client_id: u64,
+    ) -> RpcResponse {
+        #[cfg(not(windows))]
+        let _ = client_id;
         let id = request.id.unwrap_or(0);
         match request.method.as_str() {
             METHOD_OBSERVE => {
                 match serde_json::from_value::<ObserveRequest>(request.params.clone()) {
                     Ok(params) => {
+                        // Events observed while waiting are held here and merged into
+                        // the final result so draining them never loses them.
+                        let mut prefetched_ui_events: Vec<crate::protocol::UiEvent> = Vec::new();
+                        let mut prefetched_input_nacks: Vec<crate::protocol::InputNackEvent> = Vec::new();
                         if params.wait_events_ms > 0 {
                             let started = std::time::Instant::now();
                             let budget =
                                 std::time::Duration::from_millis(params.wait_events_ms.min(250));
-                            while started.elapsed() < budget {
-                                if self.ai.status().buffered_asr_events > 0
+                            let mut epoch = observe_event_epoch();
+                            loop {
+                                // Drain into locals every iteration: ui_events and
+                                // input_nacks must end the long-poll too (they were
+                                // previously ignored by the 1ms poll — issue #112).
+                                prefetched_ui_events.extend(crate::overlay::drain_ui_events());
+                                prefetched_input_nacks.extend(self.input_preemption.drain());
+                                if !prefetched_ui_events.is_empty()
+                                    || !prefetched_input_nacks.is_empty()
+                                    || self.ai.status().buffered_asr_events > 0
                                     || self.sense.has_pending_hotkeys()
                                 {
                                     break;
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+                                    break;
+                                };
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                // Event-driven wait (issues #98/#112): producers call
+                                // notify_observe_event(); the short bounded timeout is a
+                                // fallback for producers not yet wired to the bus.
+                                epoch = observe_event_wait(
+                                    epoch,
+                                    remaining.min(OBSERVE_EVENT_FALLBACK_WAIT),
+                                );
                             }
                         }
                         match self.sense.observe(&params) {
@@ -395,8 +694,10 @@ impl Layer1Daemon {
                                 result.pointer = query_pointer_sample()
                                     .and_then(|sample| self.throttle_pointer_sample(sample));
                                 result.asr_word_events = self.ai.drain_asr_events();
-                                result.input_nacks = self.input_preemption.drain();
-                                result.ui_events = crate::overlay::drain_ui_events();
+                                result.input_nacks = prefetched_input_nacks;
+                                result.input_nacks.extend(self.input_preemption.drain());
+                                result.ui_events = prefetched_ui_events;
+                                result.ui_events.extend(crate::overlay::drain_ui_events());
                                 result.ai_status = Some(self.ai.status());
                                 RpcResponse::ok(
                                     id,
@@ -467,22 +768,33 @@ impl Layer1Daemon {
                 }
             }
             "layer1.debugHostMessage" => {
-                // Host-page loopback test channel: queue a raw JSON message into the
-                // L1 host page exactly as the production paths do — lets probes verify
-                // ink/quiz/live-surface rendering without physical input.
+                // Debug-build-only host-page loopback test channel (issues #100/#117):
+                // raw JSON injection into the L1 host page is compiled out of release
+                // builds entirely — it must not be reachable from production IPC.
                 // ink_activate must flow through the daemon-side activation path:
                 // zero-chrome ink requires window-region reservations (SetWindowRgn
                 // clips everything outside patch geometry), which only ink_activate_at
                 // registers. Raw-queueing it would test a path that can never work.
-                let msg = request.params.get("message").cloned().unwrap_or(Value::Null);
-                if msg.get("kind").and_then(|k| k.as_str()) == Some("ink_activate") {
-                    let x = msg.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let y = msg.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    crate::spatial_ink::ink_activate_at(x, y);
-                } else {
-                    crate::webview2_layer::queue_json(msg.to_string());
+                #[cfg(all(windows, debug_assertions))]
+                {
+                    let msg = request.params.get("message").cloned().unwrap_or(Value::Null);
+                    if msg.get("kind").and_then(|k| k.as_str()) == Some("ink_activate") {
+                        let x = msg.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let y = msg.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        crate::spatial_ink::ink_activate_at(x, y);
+                    } else {
+                        crate::webview2_layer::queue_json(msg.to_string());
+                    }
+                    RpcResponse::ok(id, serde_json::json!({"ok": true}))
                 }
-                RpcResponse::ok(id, serde_json::json!({"ok": true}))
+                #[cfg(not(all(windows, debug_assertions)))]
+                {
+                    RpcResponse::err(
+                        id,
+                        -32043,
+                        "debugHostMessage is unavailable in release builds",
+                    )
+                }
             }
             "layer1.documentText" => {
                 // PDF text-layer direct read (issue #89 P2): exact text without OCR.
@@ -531,6 +843,8 @@ impl Layer1Daemon {
                         {
                             Ok(()) => {
                                 forward_l1_component(&request.params);
+                                #[cfg(windows)]
+                                self.claim_interaction_owner(client_id);
                                 RpcResponse::ok(id, serde_json::json!({"ok": true}))
                             }
                             Err(err) => RpcResponse::err(id, -32011, err),
@@ -562,8 +876,15 @@ impl Layer1Daemon {
                     Ok(op) => match self.actions.prepare(&op) {
                         Ok(token) => {
                             if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
-                                sequences.insert(token.clone(), self.input_preemption.sequence());
+                                sequences.insert(
+                                    token.clone(),
+                                    PreparedInputState {
+                                        baseline_sequence: self.input_preemption.sequence(),
+                                        client_id,
+                                    },
+                                );
                             }
+                            self.claim_interaction_owner(client_id);
                             RpcResponse::ok(
                                 id,
                                 serde_json::to_value(ActPrepareResult { token })
@@ -590,14 +911,21 @@ impl Layer1Daemon {
                 if token.is_empty() {
                     return RpcResponse::err(id, -32602, "missing token");
                 }
+                let baseline = self
+                    .prepared_input_sequences
+                    .lock()
+                    .ok()
+                    .and_then(|sequences| sequences.get(&token).map(|state| state.baseline_sequence));
                 let preempted = request.method.as_str() == METHOD_ACT_COMMIT
-                    && self
-                        .prepared_input_sequences
-                        .lock()
-                        .ok()
-                        .and_then(|sequences| sequences.get(&token).copied())
-                        .is_some_and(|baseline| baseline != self.input_preemption.sequence());
+                    && baseline.is_some_and(|baseline| baseline != self.input_preemption.sequence());
                 if preempted {
+                    // Preempted actions are dead: drop the native prepared state and the
+                    // bookkeeping entry so a later rollback/retry cannot leak either
+                    // (issues #105/#112).
+                    if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+                        sequences.remove(&token);
+                    }
+                    self.actions.discard(&token);
                     return RpcResponse {
                         jsonrpc: "2.0".into(),
                         id,
@@ -618,7 +946,14 @@ impl Layer1Daemon {
                     _ => self.actions.rollback(&token),
                 };
                 match result {
-                    Ok(()) => RpcResponse::ok(id, serde_json::json!({"ok": true})),
+                    Ok(()) => {
+                        if request.method.as_str() != METHOD_ACT_PREVIEW {
+                            if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+                                sequences.remove(&token);
+                            }
+                        }
+                        RpcResponse::ok(id, serde_json::json!({"ok": true}))
+                    }
                     Err(err) if err.contains("input.nack") => RpcResponse {
                         jsonrpc: "2.0".into(),
                         id,
@@ -632,7 +967,16 @@ impl Layer1Daemon {
                             })),
                         }),
                     },
-                    Err(err) => RpcResponse::err(id, -32013, err),
+                    Err(err) => {
+                        // commit/rollback consume or discard the token; keep the
+                        // bookkeeping map free of stale entries. Preview keeps it.
+                        if request.method.as_str() != METHOD_ACT_PREVIEW {
+                            if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+                                sequences.remove(&token);
+                            }
+                        }
+                        RpcResponse::err(id, -32013, err)
+                    }
                 }
             }
             METHOD_AI_STATUS => RpcResponse::ok(
@@ -685,14 +1029,17 @@ impl Layer1Daemon {
                     .and_then(|v| serde_json::from_value::<crate::protocol::Rect>(v).ok());
                 match self.latest_screen_frame() {
                     Ok(Some(frame)) => {
-                        let ai = std::sync::Arc::clone(&self.ai);
-                        let width = frame.width;
-                        let height = frame.height;
-                        let bgra = frame.bgra.clone();
-                        std::thread::spawn(move || {
-                            let _ = ai.prewarm_roi_bgra(width, height, bgra.as_slice(), roi);
+                        // Single-slot latest-wins worker (issue #112): no per-request
+                        // thread storm and no unbounded queue of full-frame clones.
+                        let queued = queue_prewarm_job(PrewarmJob {
+                            ai: std::sync::Arc::clone(&self.ai),
+                            frame,
+                            roi,
                         });
-                        RpcResponse::ok(id, serde_json::json!({"ok": true, "queued": true}))
+                        RpcResponse::ok(
+                            id,
+                            serde_json::json!({"ok": true, "queued": queued}),
+                        )
                     }
                     _ => RpcResponse::ok(id, serde_json::json!({"ok": true, "queued": false})),
                 }
@@ -733,135 +1080,79 @@ impl Layer1Daemon {
             }
             METHOD_CAPTURE_ROI => {
                 match serde_json::from_value::<CaptureRoiRequest>(request.params.clone()) {
-                    // `renderer: "gdi"` forces the BitBlt path even where WGC covers the
-                    // region: BitBlt reads the DWM-composited output (what the user actually
-                    // sees, including WebView2 composition content that WGC cannot capture),
-                    // which makes it the automated visual-verification channel for L1 cards.
-                    Ok(params) if params.renderer.as_deref() == Some("gdi") => {
-                        match crate::bitblt_capture::bitblt_roi(
-                            params.roi.x,
-                            params.roi.y,
-                            params.roi.width.max(0) as u32,
-                            params.roi.height.max(0) as u32,
-                        ) {
-                            Ok(frame) => {
-                                match self.shared_memory.publish(
-                                    "capture-roi",
-                                    "bgra8",
+                    Ok(params) => {
+                        // Clip to the virtual desktop first (issue #112): an ROI that
+                        // touches or passes the desktop edge used to yield a smaller WGC
+                        // frame, which was misread as a cross-monitor ROI and forced a
+                        // BitBlt fallback even on single-screen setups.
+                        let Some(roi) = clip_roi_to_virtual_desktop(params.roi) else {
+                            return RpcResponse::err(
+                                id,
+                                -32602,
+                                "layer1.capture.roi lies outside the virtual desktop",
+                            );
+                        };
+                        // `renderer: "gdi"` forces the BitBlt path even where WGC covers the
+                        // region: BitBlt reads the DWM-composited output (what the user actually
+                        // sees, including WebView2 composition content that WGC cannot capture),
+                        // which makes it the automated visual-verification channel for L1 cards.
+                        let bitblt_response = |id: u64| -> RpcResponse {
+                            match crate::bitblt_capture::bitblt_roi(
+                                roi.x,
+                                roi.y,
+                                roi.width as u32,
+                                roi.height as u32,
+                            ) {
+                                Ok(frame) => self.publish_roi_response(
+                                    id,
                                     frame.width,
                                     frame.height,
-                                    params.roi.x,
-                                    params.roi.y,
+                                    roi.x,
+                                    roi.y,
                                     0,
-                                    frame.bgra.as_slice(),
-                                ) {
-                                    Ok(shared) => RpcResponse::ok(
-                                        id,
-                                        serde_json::to_value(CaptureRoiResult { shared })
-                                            .unwrap_or(Value::Null),
-                                    ),
-                                    Err(err) => RpcResponse::err(id, -32030, err),
-                                }
+                                    &frame.bgra,
+                                ),
+                                Err(err) => RpcResponse::err(id, -32023, err),
                             }
-                            Err(err) => RpcResponse::err(id, -32023, err),
+                        };
+                        if params.renderer.as_deref() == Some("gdi") {
+                            return bitblt_response(id);
+                        }
+                        match self.sense.latest_roi_frame(roi) {
+                            // Multi-monitor gap (issue #75): the WGC session covers one
+                            // monitor — ROIs outside it are a blind spot. BitBlt reads the
+                            // composed virtual screen in the same physical-px space.
+                            Ok(None) | Err(_) => bitblt_response(id),
+                            // Cross-monitor ROI spanning (issue #75): virtual_to_frame clips
+                            // silently — a size mismatch means part of the request lies
+                            // outside the WGC monitor. BitBlt covers the whole virtual
+                            // screen uniformly, so prefer it over a partial answer.
+                            Ok(Some((frame, _, _)))
+                                if frame.width != roi.width as u32
+                                    || frame.height != roi.height as u32 =>
+                            {
+                                bitblt_response(id)
+                            }
+                            Ok(Some((frame, origin_x, origin_y))) => {
+                                let frame_seq = self
+                                    .sense
+                                    .latest_capture_meta()
+                                    .ok()
+                                    .flatten()
+                                    .map(|meta| meta.frame_seq)
+                                    .unwrap_or(0);
+                                self.publish_roi_response(
+                                    id,
+                                    frame.width,
+                                    frame.height,
+                                    origin_x,
+                                    origin_y,
+                                    frame_seq,
+                                    &frame.bgra,
+                                )
+                            }
                         }
                     }
-                    Ok(params) => match self.sense.latest_roi_frame(params.roi) {
-                        // Multi-monitor gap (issue #75): the WGC session covers one
-                        // monitor — ROIs outside it are a blind spot. BitBlt reads the
-                        // composed virtual screen in the same physical-px space.
-                        Ok(None) | Err(_) => {
-                            match crate::bitblt_capture::bitblt_roi(
-                                params.roi.x,
-                                params.roi.y,
-                                params.roi.width.max(0) as u32,
-                                params.roi.height.max(0) as u32,
-                            ) {
-                                Ok(frame) => {
-                                    match self.shared_memory.publish(
-                                        "capture-roi",
-                                        "bgra8",
-                                        frame.width,
-                                        frame.height,
-                                        params.roi.x,
-                                        params.roi.y,
-                                        0,
-                                        frame.bgra.as_slice(),
-                                    ) {
-                                        Ok(shared) => RpcResponse::ok(
-                                            id,
-                                            serde_json::to_value(CaptureRoiResult { shared })
-                                                .unwrap_or(Value::Null),
-                                        ),
-                                        Err(err) => RpcResponse::err(id, -32030, err),
-                                    }
-                                }
-                                Err(err) => RpcResponse::err(id, -32023, err),
-                            }
-                        }
-                        // Cross-monitor ROI spanning (issue #75): virtual_to_frame clips
-                        // silently — a size mismatch means part of the request lies
-                        // outside the WGC monitor. BitBlt covers the whole virtual
-                        // screen uniformly, so prefer it over a partial answer.
-                        Ok(Some((frame, _, _)))
-                            if frame.width != params.roi.width.max(0) as u32
-                                || frame.height != params.roi.height.max(0) as u32 =>
-                        {
-                            match crate::bitblt_capture::bitblt_roi(
-                                params.roi.x,
-                                params.roi.y,
-                                params.roi.width.max(0) as u32,
-                                params.roi.height.max(0) as u32,
-                            ) {
-                                Ok(frame) => {
-                                    match self.shared_memory.publish(
-                                        "capture-roi",
-                                        "bgra8",
-                                        frame.width,
-                                        frame.height,
-                                        params.roi.x,
-                                        params.roi.y,
-                                        0,
-                                        frame.bgra.as_slice(),
-                                    ) {
-                                        Ok(shared) => RpcResponse::ok(
-                                            id,
-                                            serde_json::to_value(CaptureRoiResult { shared })
-                                                .unwrap_or(Value::Null),
-                                        ),
-                                        Err(err) => RpcResponse::err(id, -32030, err),
-                                    }
-                                }
-                                Err(err) => RpcResponse::err(id, -32023, err),
-                            }
-                        }
-                        Ok(Some((frame, origin_x, origin_y))) => {
-                            let frame_seq = self
-                                .sense
-                                .latest_capture_meta()
-                                .ok()
-                                .flatten()
-                                .map(|meta| meta.frame_seq)
-                                .unwrap_or(0);
-                            match self.shared_memory.publish(
-                                "capture-roi",
-                                "bgra8",
-                                frame.width,
-                                frame.height,
-                                origin_x,
-                                origin_y,
-                                frame_seq,
-                                frame.bgra.as_slice(),
-                            ) {
-                                Ok(shared) => RpcResponse::ok(
-                                    id,
-                                    serde_json::to_value(CaptureRoiResult { shared })
-                                        .unwrap_or(Value::Null),
-                                ),
-                                Err(err) => RpcResponse::err(id, -32030, err),
-                            }
-                        }
-                    },
                     Err(err) => RpcResponse::err(
                         id,
                         -32602,
@@ -999,6 +1290,100 @@ impl Layer1Daemon {
         self.sense.latest_frame()
     }
 
+    /// Async RPC entry point used by the pipe loop for handlers that can await
+    /// without holding an IPC worker: `layer1.documentText` offloads lopdf parsing to
+    /// Tokio's blocking pool (issues #94/#104/#119) so a large PDF never stalls the
+    /// control loop. Every other method falls back to the synchronous dispatcher.
+    pub async fn handle_rpc_async_for_client(
+        &self,
+        request: &RpcRequest,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+        client_id: u64,
+    ) -> RpcResponse {
+        if request.method == "layer1.documentText" {
+            return handle_document_text_async(request).await;
+        }
+        self.handle_rpc_for_client(request, shutdown, client_id)
+    }
+
+    /// Publishes a captured ROI frame to shared memory and wraps it in the RPC
+    /// response shape shared by the WGC and BitBlt capture paths.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_roi_response(
+        &self,
+        id: u64,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        frame_seq: u64,
+        bgra: &[u8],
+    ) -> RpcResponse {
+        match self.shared_memory.publish(
+            "capture-roi",
+            "bgra8",
+            width,
+            height,
+            origin_x,
+            origin_y,
+            frame_seq,
+            bgra,
+        ) {
+            Ok(shared) => RpcResponse::ok(
+                id,
+                serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null),
+            ),
+            Err(err) => RpcResponse::err(id, -32030, err),
+        }
+    }
+
+    /// Records `client_id` as the owner of drag/ink interaction state. Connectionless
+    /// callers (client id 0) never take ownership.
+    #[cfg(windows)]
+    fn claim_interaction_owner(&self, client_id: u64) {
+        if client_id != 0 {
+            self.interaction_owner
+                .store(client_id, Ordering::Release);
+        }
+    }
+
+    /// Reclaims everything owned by a disconnected pipe connection (issue #97/#98):
+    /// only that connection's prepared tokens are discarded from the executor, and
+    /// drag/ink capture state is reset only when this connection owned it — another
+    /// client's in-flight actions and drags are untouched. Returns the number of
+    /// prepared tokens reclaimed.
+    #[cfg(windows)]
+    fn release_client_session(&self, client_id: u64) -> usize {
+        let mut released_tokens = Vec::new();
+        if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+            sequences.retain(|token, state| {
+                if state.client_id == client_id {
+                    released_tokens.push(token.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for token in &released_tokens {
+            self.actions.discard(token);
+        }
+        let owner = self.interaction_owner.load(Ordering::Acquire);
+        if owner == client_id || owner == 0 {
+            crate::input_preemption::reset_interaction_capture_state();
+            if crate::spatial_ink::ink_active() {
+                crate::spatial_ink::ink_deactivate();
+            }
+            let _ = self.interaction_owner.compare_exchange(
+                owner,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        released_tokens.len()
+    }
+
     /// Best-effort shared teardown (issue #89 P0): when background threads still
     /// hold daemon references, Arc::try_unwrap fails — this signals every
     /// subsystem through &self so shutdown is never skipped entirely.
@@ -1031,6 +1416,45 @@ pub fn parse_request(line: &str) -> Result<RpcRequest, serde_json::Error> {
     serde_json::from_str(line)
 }
 
+/// Shared async implementation of `layer1.documentText`: resolves the local PDF path
+/// from `path` or a document `uri`, then runs cached extraction on the blocking pool.
+async fn handle_document_text_async(request: &RpcRequest) -> RpcResponse {
+    let id = request.id.unwrap_or(0);
+    let path = request
+        .params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            request
+                .params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .and_then(crate::document_text::local_pdf_path)
+        });
+    let pages: Vec<u32> = request
+        .params
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+    match path {
+        Some(path) => match crate::document_text::pdf_text_result_cached_async(path, pages).await {
+            Ok(result) => RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null)),
+            Err(err) => RpcResponse::err(id, -32050, err),
+        },
+        None => RpcResponse::err(
+            id,
+            -32602,
+            "layer1.documentText requires a local PDF path or resolvable document uri",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,6 +1467,81 @@ mod tests {
         assert_eq!(decoded.method, METHOD_PAINT);
         let response = RpcResponse::ok(3, serde_json::json!({"ok":true}));
         assert!(encode_response(&response).unwrap().contains("\"ok\":true"));
+    }
+
+    fn mask(width: u32, height: u32, counts: Vec<u32>) -> crate::ai_service::SegmentationMaskRle {
+        crate::ai_service::SegmentationMaskRle {
+            width,
+            height,
+            origin_x: -2,
+            origin_y: 3,
+            threshold: 0.5,
+            predicted_iou: 0.9,
+            counts,
+            foreground_pixels: 0,
+        }
+    }
+
+    #[test]
+    fn rle_mask_bounds_is_run_based_and_handles_multi_row_runs() {
+        // width 8, height 4: fg [3..7) on row 0 and fg [27..32) on row 3.
+        let bounds = rle_mask_bounds(&mask(8, 4, vec![3, 4, 20, 5])).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (1, 3, 5, 4));
+
+        // A run crossing a row boundary spans the full row width: fg [0..10) covers
+        // row 0 entirely and row 1 columns 0..1.
+        let bounds = rle_mask_bounds(&mask(8, 4, vec![0, 10, 22])).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (-2, 3, 8, 2));
+
+        // Empty mask / zero width / all-background mask have no bounds.
+        assert!(rle_mask_bounds(&mask(8, 4, vec![32])).is_none());
+        assert!(rle_mask_bounds(&mask(0, 4, vec![4])).is_none());
+        assert!(rle_mask_bounds(&mask(8, 4, vec![])).is_none());
+
+        // Corrupt run counts are clamped to the declared geometry (no unbounded walk).
+        let bounds = rle_mask_bounds(&mask(8, 4, vec![0, 4, 1_000_000])).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (-2, 3, 4, 1));
+        let bounds = rle_mask_bounds(&mask(8, 4, vec![0, 0, 3, 2])).unwrap();
+        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (1, 3, 2, 1));
+        assert!(rle_mask_bounds(&mask(u32::MAX, u32::MAX, vec![1])).is_none());
+    }
+
+    #[test]
+    fn decode_rle_mask8_clamps_corrupt_counts_to_geometry() {
+        let decoded = decode_rle_mask8(&mask(4, 2, vec![1, 2, 100, 4]));
+        assert_eq!(decoded.len(), 8);
+        // bg 1, fg 2, then the oversized bg run is clamped to the remaining 5 pixels;
+        // the trailing run is ignored once the mask is full.
+        assert_eq!(decoded, vec![0, 1, 1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn clip_rect_to_bounds_trims_edges_and_rejects_outside_rois() {
+        use crate::protocol::Rect;
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        // Single-monitor edge overshoot: clipped to the desktop instead of falling back.
+        assert_eq!(
+            clip_rect_to_bounds(rect(-100, -50, 500, 300), 0, 0, 1920, 1080),
+            Some(rect(0, 0, 400, 250))
+        );
+        assert_eq!(
+            clip_rect_to_bounds(rect(1800, 1000, 500, 200), 0, 0, 1920, 1080),
+            Some(rect(1800, 1000, 120, 80))
+        );
+        // Negative-origin secondary display.
+        assert_eq!(
+            clip_rect_to_bounds(rect(-2000, 10, 300, 100), -1920, 0, 1920, 1080),
+            Some(rect(-1920, 10, 220, 100))
+        );
+        // Completely outside / degenerate requests are rejected.
+        assert_eq!(clip_rect_to_bounds(rect(2000, 0, 100, 100), 0, 0, 1920, 1080), None);
+        assert_eq!(clip_rect_to_bounds(rect(0, 0, 0, 10), 0, 0, 1920, 1080), None);
+        assert_eq!(clip_rect_to_bounds(rect(0, 0, 10, 10), 0, 0, 0, 0), None);
+        // Saturating arithmetic must not overflow on extreme coordinates.
+        assert_eq!(
+            clip_rect_to_bounds(rect(i32::MAX - 1, 0, 100, 10), 0, 0, 100, 100),
+            None
+        );
     }
 }
 
@@ -1091,7 +1590,7 @@ mod platform {
             // a daemon whose pipe vanishes while the process stays alive is the worst
             // possible failure mode (observed on real hardware — process "Responding"
             // yet clients get ERROR_FILE_NOT_FOUND).
-            let server = match ServerOptions::new().create(crate::protocol::PIPE_NAME) {
+            let server = match create_restricted_pipe_server() {
                 Ok(server) => server,
                 Err(err) => {
                     tracing::warn!(error = %err, "named pipe creation failed; retrying");
@@ -1123,110 +1622,302 @@ mod platform {
         }
     }
 
+    /// Exact method name for child-process registration (matched on the parsed method,
+    /// never on raw line substrings — issue #112).
+    const TRACK_PROCESS_METHOD: &str = "layer1.trackProcess";
+
+    /// Creates one named-pipe server instance with a DACL bound to the daemon's real
+    /// process-token User SID and remote clients rejected (issue #112). Fail-closed:
+    /// an SDDL conversion error aborts creation instead of falling back to the default
+    /// named-pipe descriptor (which also grants access to Everyone/anonymous).
+    fn create_restricted_pipe_server(
+    ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::SECURITY_ATTRIBUTES;
+        let sddl = crate::shared_memory::current_user_sddl()?;
+        let sddl_wide: Vec<u16> = format!("{sddl}\0").encode_utf16().collect();
+        let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl_wide.as_ptr()),
+                1, // SDDL_REVISION_1
+                &mut sd,
+                None,
+            )
+            .map_err(|err| format!("pipe DACL conversion failed: {err}"))?;
+            struct SecurityDescriptorGuard(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+            impl Drop for SecurityDescriptorGuard {
+                fn drop(&mut self) {
+                    if !self.0 .0.is_null() {
+                        unsafe {
+                            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(self.0 .0)));
+                        }
+                    }
+                }
+            }
+            let _sd_guard = SecurityDescriptorGuard(sd);
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let mut options = ServerOptions::new();
+            options.reject_remote_clients(true);
+            // SAFETY: `attrs` is a valid SECURITY_ATTRIBUTES whose descriptor stays alive
+            // for the duration of this call (guarded above).
+            options
+                .create_with_security_attributes_raw(
+                    crate::protocol::PIPE_NAME,
+                    &mut attrs as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+                )
+                .map_err(|err| format!("CreateNamedPipeW failed: {err}"))
+        }
+    }
+
+    enum BoundedLine {
+        Line(String),
+        Eof,
+        TooLarge,
+        InvalidUtf8,
+    }
+
+    /// Reads one `\n`-terminated line with a hard byte cap (issue #112). Unlike
+    /// `Lines::next_line`, an endless line can never grow the buffer past
+    /// [`MAX_IPC_LINE_BYTES`]: once the cap would be exceeded the caller gets
+    /// `TooLarge` and the partial buffer is dropped.
+    async fn read_line_bounded<R>(reader: &mut R) -> std::io::Result<BoundedLine>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(BoundedLine::Eof);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+                if buf.len().saturating_add(pos) > MAX_IPC_LINE_BYTES {
+                    return Ok(BoundedLine::TooLarge);
+                }
+                buf.extend_from_slice(&available[..pos]);
+                reader.consume(pos + 1);
+                break;
+            }
+            if buf.len().saturating_add(available.len()) > MAX_IPC_LINE_BYTES {
+                return Ok(BoundedLine::TooLarge);
+            }
+            buf.extend_from_slice(available);
+            let consumed = available.len();
+            reader.consume(consumed);
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        match String::from_utf8(buf) {
+            Ok(line) => Ok(BoundedLine::Line(line)),
+            Err(_) => Ok(BoundedLine::InvalidUtf8),
+        }
+    }
+
+    async fn write_response_line(
+        write_half: &mut tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>,
+        response: &RpcResponse,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let mut encoded =
+            encode_response(response).map_err(|err| format!("IPC encode failed: {err}"))?;
+        encoded.push('\n');
+        tokio::time::timeout(timeout, write_half.write_all(encoded.as_bytes()))
+            .await
+            .map_err(|_| "IPC write timed out; dropping frozen client".to_string())?
+            .map_err(|err| format!("IPC write failed: {err}"))
+    }
+
+    fn track_process_response(
+        request: &RpcRequest,
+        child_job: Option<&crate::host::JobGuard>,
+    ) -> RpcResponse {
+        let id = request.id.unwrap_or(0);
+        let pid = request
+            .params
+            .get("pid")
+            .and_then(Value::as_u64)
+            // Defense-in-depth (handoff item): reject malformed or suicidal
+            // registrations before the u32 cast — pid 0 is not a process, a cast
+            // truncation would job-assign an unrelated process, and registering
+            // the daemon itself would make any client disconnect kill the daemon.
+            .filter(|pid| {
+                *pid != 0 && *pid <= u32::MAX as u64 && *pid as u32 != std::process::id()
+            });
+        let Some(pid) = pid else {
+            return RpcResponse::err(id, -32602, "layer1.trackProcess requires a valid pid");
+        };
+        let result = child_job
+            .ok_or_else(|| "child job unavailable".to_string())
+            .and_then(|job| crate::host::assign_pid_to_job(job, pid as u32));
+        match &result {
+            Ok(()) => tracing::info!(pid, "child process joined connection-scoped job"),
+            Err(err) => tracing::warn!(pid, error = %err, "trackProcess failed"),
+        }
+        RpcResponse::ok(id, serde_json::json!({ "tracked": result.is_ok() }))
+    }
+
     async fn handle_pipe_client(
         pipe: tokio::net::windows::named_pipe::NamedPipeServer,
         daemon: Arc<Layer1Daemon>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Result<(), String> {
+        // Connection-scoped identity (issue #97/#98): prepared tokens, drag capture and
+        // ink state are attributed to this client id, so its disconnect reclaims only
+        // what it owns and never clears another client's state.
+        let client_id = daemon.next_client_id.fetch_add(1, Ordering::Relaxed);
         // Child-process herding (issue #68): the client may register spawned helper
         // processes (eyetrax sidecar, calibration scripts) via layer1.trackProcess.
         // They join a kill-on-close job owned by this connection; when the client
         // disconnects — crash, restart, or clean exit — the kernel reaps them all
         // in the same instant. No polling, no powershell, no zombies.
-        #[cfg(windows)]
-        let child_job = crate::host::create_child_job().ok();
+        let child_job = crate::host::create_child_job().ok().map(Arc::new);
         // Graceful disconnect degradation (issue #97): any exit path — client crash,
         // write timeout, read error, panic-unwind through ? — must return the host to
-        // 100% native input pass-through. A dead client can never complete its drag or
-        // click, so capture state is always safe to reset; prepared act tokens are
-        // connection-scoped intent and die with the connection. Hit regions are NOT
-        // cleared here: they mirror on-screen components, which are durable spatial
-        // artifacts by design — a runtime restart rebinds them rather than ghosting.
+        // 100% native input pass-through for the state this connection owned. Hit
+        // regions are NOT cleared here: they mirror on-screen components, which are
+        // durable spatial artifacts by design — a runtime restart rebinds them rather
+        // than ghosting.
         struct DisconnectCleanup {
             daemon: Arc<Layer1Daemon>,
+            client_id: u64,
         }
         impl Drop for DisconnectCleanup {
             fn drop(&mut self) {
-                crate::input_preemption::reset_interaction_capture_state();
-                if let Ok(mut sequences) = self.daemon.prepared_input_sequences.lock() {
-                    sequences.clear();
-                }
-                tracing::info!("IPC client disconnected — input capture state and prepared tokens reset");
+                let released = self.daemon.release_client_session(self.client_id);
+                tracing::info!(
+                    client_id = self.client_id,
+                    prepared_tokens = released,
+                    "IPC client disconnected — released connection-scoped tokens and input state"
+                );
             }
         }
         let _disconnect_cleanup = DisconnectCleanup {
             daemon: Arc::clone(&daemon),
+            client_id,
         };
         let (read_half, mut write_half) = tokio::io::split(pipe);
-        let mut lines = BufReader::new(read_half).lines();
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .map_err(|err| format!("IPC read failed: {err}"))?
-        {
+        let mut lines = BufReader::new(read_half);
+        loop {
+            let line = match read_line_bounded(&mut lines)
+                .await
+                .map_err(|err| format!("IPC read failed: {err}"))?
+            {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLarge => {
+                    // Reject and drop: the partial line buffer is freed with this scope
+                    // and DisconnectCleanup reclaims the connection's resources.
+                    let response = RpcResponse::err(
+                        0,
+                        -32700,
+                        format!("IPC request line exceeds {MAX_IPC_LINE_BYTES} bytes"),
+                    );
+                    let _ =
+                        write_response_line(&mut write_half, &response, Duration::from_secs(1))
+                            .await;
+                    return Err(format!(
+                        "IPC request line exceeded {MAX_IPC_LINE_BYTES} bytes; dropped client"
+                    ));
+                }
+                BoundedLine::InvalidUtf8 => {
+                    return Err("IPC request line is not valid UTF-8; dropped client".into());
+                }
+                BoundedLine::Line(line) => line,
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            #[cfg(windows)]
-            let tracked = if line.contains("\"layer1.trackProcess\"") {
-                serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("params").and_then(|p| p.get("pid")).and_then(|p| p.as_u64()))
-                    // Defense-in-depth (handoff item): reject malformed or suicidal
-                    // registrations before the u32 cast — pid 0 is not a process, a cast
-                    // truncation would job-assign an unrelated process, and registering
-                    // the daemon itself would make any client disconnect kill the daemon.
-                    .filter(|pid| {
-                        *pid != 0
-                            && *pid <= u32::MAX as u64
-                            && *pid as u32 != std::process::id()
-                    })
-                    .map(|pid| {
-                        let result = child_job
-                            .as_ref()
-                            .ok_or_else(|| "child job unavailable".to_string())
-                            .and_then(|job| crate::host::assign_pid_to_job(job, pid as u32));
-                        match &result {
-                            Ok(()) => tracing::info!(pid, "child process joined connection-scoped job"),
-                            Err(err) => tracing::warn!(pid, error = %err, "trackProcess failed"),
-                        }
-                        result.is_ok()
-                    })
-            } else {
-                None
-            };
-            let daemon = daemon.clone();
-            let shutdown_tx = shutdown_tx.clone();
-            let response = if let Some(ok) = tracked {
-                let id = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
-                    .unwrap_or(0);
-                RpcResponse::ok(id, serde_json::json!({ "tracked": ok }))
-            } else {
-            tokio::task::spawn_blocking(move || match parse_request(&line) {
-                Ok(request) => daemon.handle_rpc(&request, &shutdown_tx),
+            // Single JSON parse per request; the parsed method routes trackProcess
+            // exactly (issues #98/#112 — the old raw-line substring check misrouted
+            // requests whose payload happened to mention `layer1.trackProcess`).
+            let parsed = tokio::task::spawn_blocking(move || parse_request(&line))
+                .await
+                .map_err(|err| format!("IPC parser join failed: {err}"))?;
+            let response = match parsed {
+                Ok(request) => {
+                    if request.method == TRACK_PROCESS_METHOD {
+                        track_process_response(&request, child_job.as_deref())
+                    } else if request.method == "layer1.documentText" {
+                        // Async handler (issues #94/#104/#119): lopdf parsing runs on
+                        // Tokio's blocking pool instead of occupying the IPC worker.
+                        daemon
+                            .handle_rpc_async_for_client(&request, &shutdown_tx, client_id)
+                            .await
+                    } else {
+                        let daemon = daemon.clone();
+                        let shutdown_tx = shutdown_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            daemon.handle_rpc_for_client(&request, &shutdown_tx, client_id)
+                        })
+                        .await
+                        .map_err(|err| format!("IPC worker join failed: {err}"))?
+                    }
+                }
                 Err(err) => RpcResponse::err(0, -32700, format!("parse error: {err}")),
-            })
-            .await
-            .map_err(|err| format!("IPC worker join failed: {err}"))?
             };
-            let mut encoded =
-                encode_response(&response).map_err(|err| format!("IPC encode failed: {err}"))?;
-            encoded.push('\n');
             // A write that cannot complete within a few seconds means the client is
             // frozen or dead-but-not-closed (suspended process, jammed event loop).
             // Dropping the connection then is a feature, not a failure: it releases the
             // connection-scoped Job Object so the kernel reaps that client's helpers.
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                write_half.write_all(encoded.as_bytes()),
-            )
-            .await
-            .map_err(|_| "IPC write timed out; dropping frozen client".to_string())?
-            .map_err(|err| format!("IPC write failed: {err}"))?;
+            write_response_line(&mut write_half, &response, Duration::from_secs(5)).await?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn read_line_bounded_enforces_cap_and_handles_eof() {
+            let data = b"{\"a\":1}\nsecond\r\n".as_slice();
+            let mut reader = BufReader::new(data);
+            match read_line_bounded(&mut reader).await.unwrap() {
+                BoundedLine::Line(line) => assert_eq!(line, "{\"a\":1}"),
+                _ => panic!("expected first line"),
+            }
+            match read_line_bounded(&mut reader).await.unwrap() {
+                BoundedLine::Line(line) => assert_eq!(line, "second"),
+                _ => panic!("expected second line without CR"),
+            }
+            assert!(matches!(
+                read_line_bounded(&mut reader).await.unwrap(),
+                BoundedLine::Eof
+            ));
+
+            // One byte past the cap without a newline -> rejected, buffer is bounded.
+            let huge = vec![b'x'; MAX_IPC_LINE_BYTES + 1];
+            let mut reader = BufReader::new(huge.as_slice());
+            assert!(matches!(
+                read_line_bounded(&mut reader).await.unwrap(),
+                BoundedLine::TooLarge
+            ));
+            // Exactly at the cap followed by a newline is accepted.
+            let mut exact = vec![b'y'; MAX_IPC_LINE_BYTES];
+            exact.push(b'\n');
+            let mut reader = BufReader::new(exact.as_slice());
+            match read_line_bounded(&mut reader).await.unwrap() {
+                BoundedLine::Line(line) => assert_eq!(line.len(), MAX_IPC_LINE_BYTES),
+                _ => panic!("expected a line at exactly the cap"),
+            }
+            // Invalid UTF-8 is reported separately instead of being lossy-parsed.
+            let invalid = [0xff_u8, 0xfe, b'\n'];
+            let mut reader = BufReader::new(invalid.as_slice());
+            assert!(matches!(
+                read_line_bounded(&mut reader).await.unwrap(),
+                BoundedLine::InvalidUtf8
+            ));
+        }
     }
 }
 

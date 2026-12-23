@@ -178,6 +178,12 @@ pub enum PaintOperation {
         table: Option<TablePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         figure: Option<FigurePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_surface: Option<LiveSurfacePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_mode: Option<SurfaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
     },
     Begin {
         stream_id: String,
@@ -206,6 +212,12 @@ pub enum PaintOperation {
         table: Option<TablePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         figure: Option<FigurePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_surface: Option<LiveSurfacePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_mode: Option<SurfaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
     },
     Delta {
         stream_id: String,
@@ -237,6 +249,12 @@ pub enum PaintOperation {
         table: Option<TablePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         figure: Option<FigurePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_surface: Option<LiveSurfacePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_mode: Option<SurfaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
     },
     Ready {
         stream_id: String,
@@ -270,6 +288,12 @@ pub enum PaintOperation {
         table: Option<TablePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         figure: Option<FigurePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_surface: Option<LiveSurfacePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface_mode: Option<SurfaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f32>,
     },
     Cancelled {
         stream_id: String,
@@ -398,6 +422,61 @@ pub struct FigurePayload {
     pub caption: Option<String>,
     #[serde(default)]
     pub optical_blend: Option<bool>,
+}
+
+/// One slider control of a Live Surface (issue #91): the host page recomputes the
+/// parametric curve locally at display refresh from these controls — no LLM round trip.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSurfaceSlider {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+}
+
+/// One draggable node of a Live Surface (issue #91).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSurfaceNode {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Live Surface payload (issue #91): parametric curve + sliders / draggable nodes
+/// rendered and recomputed locally by the L1 host page. All fields are optional so a
+/// minimal `{ expression }` surface is valid; `xRange` is a two-element `[min, max]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSurfacePayload {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sliders: Vec<LiveSurfaceSlider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_range: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<LiveSurfaceNode>,
+}
+
+/// How a paint surface blends with the host content underneath (issue #99).
+/// `margin` keeps the default glass surface; `replace_in_place` erases the dead pixels
+/// underneath with a paper-matched opaque backdrop + feathered edges.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMode {
+    Margin,
+    ReplaceInPlace,
 }
 
 /// UI interaction event produced by interactive overlay content (quiz answers, dismissals).
@@ -819,6 +898,9 @@ mod tests {
             chart: None,
             table: None,
             figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -845,6 +927,9 @@ mod tests {
             chart: None,
             table: None,
             figure: None,
+            live_surface: None,
+            surface_mode: None,
+            opacity: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);
@@ -884,6 +969,78 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn live_surface_surface_mode_and_opacity_roundtrip_on_every_paint_variant() {
+        let live_surface = serde_json::json!({
+            "expression": "a * sin(b * x)",
+            "xRange": [-6.28, 6.28],
+            "sliders": [
+                {"id": "a", "label": "Amplitude", "min": 0.1, "max": 5.0, "step": 0.1, "value": 1.0},
+                {"id": "b"}
+            ],
+            "nodes": [{"id": "n0", "x": 1.5, "y": -0.5, "label": "peak"}]
+        });
+        let cases = vec![
+            serde_json::json!({"op": "upsert", "id": "ls", "rect": {"x":0,"y":0,"width":320,"height":200}, "kind": "diagram", "content": ""}),
+            serde_json::json!({"op": "begin", "streamId": "ls", "rect": {"x":0,"y":0,"width":320,"height":200}, "kind": "diagram", "content": ""}),
+            serde_json::json!({"op": "delta", "streamId": "ls"}),
+            serde_json::json!({"op": "ready", "streamId": "ls"}),
+        ];
+        for mut case in cases {
+            let op = case["op"].as_str().unwrap().to_string();
+            case["liveSurface"] = live_surface.clone();
+            case["surfaceMode"] = serde_json::json!("replace_in_place");
+            case["opacity"] = serde_json::json!(0.82);
+            let parsed: PaintOperation = serde_json::from_value(case.clone()).unwrap();
+            let serialized = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(
+                serialized["liveSurface"], live_surface,
+                "{op}: liveSurface must round-trip under its camelCase wire name"
+            );
+            assert_eq!(
+                serialized["surfaceMode"], "replace_in_place",
+                "{op}: surfaceMode must round-trip under its camelCase wire name"
+            );
+            let opacity = serialized["opacity"].as_f64().unwrap();
+            assert!((opacity - 0.82).abs() < 1e-6, "{op}: opacity must round-trip");
+            // The Rust snake_case field names must never leak onto the wire.
+            assert!(serialized.get("live_surface").is_none());
+            assert!(serialized.get("surface_mode").is_none());
+            let again: PaintOperation = serde_json::from_value(serialized).unwrap();
+            assert_eq!(again, parsed);
+            match parsed {
+                PaintOperation::Upsert { live_surface: Some(spec), surface_mode: Some(SurfaceMode::ReplaceInPlace), opacity: Some(opacity), .. }
+                | PaintOperation::Begin { live_surface: Some(spec), surface_mode: Some(SurfaceMode::ReplaceInPlace), opacity: Some(opacity), .. }
+                | PaintOperation::Delta { live_surface: Some(spec), surface_mode: Some(SurfaceMode::ReplaceInPlace), opacity: Some(opacity), .. }
+                | PaintOperation::Ready { live_surface: Some(spec), surface_mode: Some(SurfaceMode::ReplaceInPlace), opacity: Some(opacity), .. } => {
+                    assert_eq!(spec.expression.as_deref(), Some("a * sin(b * x)"));
+                    assert_eq!(spec.x_range, Some([-6.28, 6.28]));
+                    assert_eq!(spec.sliders.len(), 2);
+                    assert_eq!(spec.sliders[0].label.as_deref(), Some("Amplitude"));
+                    assert_eq!(spec.sliders[1].value, None);
+                    assert_eq!(spec.nodes.len(), 1);
+                    assert_eq!(spec.nodes[0].label.as_deref(), Some("peak"));
+                    assert!((opacity - 0.82).abs() < 1e-6);
+                }
+                other => panic!("unexpected shape for {op}: {other:?}"),
+            }
+        }
+        // Legacy payloads without the new fields still parse and omit them on the wire.
+        let legacy: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "p", "rect": {"x":0,"y":0,"width":1,"height":1}, "kind": "text", "content": "hi"
+        }))
+        .unwrap();
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("liveSurface").is_none());
+        assert!(legacy_json.get("surfaceMode").is_none());
+        assert!(legacy_json.get("opacity").is_none());
+        // Unknown surface modes are rejected by strict deserialization.
+        let bad = serde_json::from_value::<PaintOperation>(serde_json::json!({
+            "op": "upsert", "id": "p", "rect": {"x":0,"y":0,"width":1,"height":1}, "kind": "text", "content": "hi", "surfaceMode": "bogus"
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]

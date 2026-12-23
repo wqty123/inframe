@@ -11,7 +11,10 @@
 mod platform {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
     use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -56,15 +59,37 @@ mod platform {
         ) -> Result<(), Self::Error> {
             let width = frame.width();
             let height = frame.height();
-            let buffer = frame.buffer()?;
-            let mut padded = Vec::new();
-            let bgra = buffer.as_nopadding_buffer(&mut padded);
+            // Copy the mapped staging buffer once, honoring the real D3D row pitch
+            // (issue #93). `as_nopadding_buffer` compacted a padded frame into a
+            // temporary Vec and `to_vec` copied it a second time.
+            let mut buffer = frame.buffer()?;
+            let row_pitch = buffer.row_pitch() as usize;
+            let raw = buffer.as_raw_buffer();
+            let bytes_per_row = width as usize * 4;
+            let required_raw = row_pitch
+                .saturating_mul(height.saturating_sub(1) as usize)
+                .saturating_add(bytes_per_row);
+            if width == 0 || height == 0 || raw.len() < required_raw {
+                return Ok(());
+            }
+            let mut bgra = vec![0u8; width as usize * height as usize * 4];
+            if row_pitch == bytes_per_row {
+                let copy_len = bgra.len();
+                bgra.copy_from_slice(&raw[..copy_len]);
+            } else {
+                for y in 0..height as usize {
+                    let src = y * row_pitch;
+                    let dst = y * bytes_per_row;
+                    bgra[dst..dst + bytes_per_row]
+                        .copy_from_slice(&raw[src..src + bytes_per_row]);
+                }
+            }
             let seq = self.state.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             if let Ok(mut latest) = self.state.latest.lock() {
                 *latest = Some(WindowFrame {
                     width,
                     height,
-                    bgra: Arc::new(bgra.to_vec()),
+                    bgra: Arc::new(bgra),
                     frame_seq: seq,
                     captured_at_ms: crate::overlay::now_ms(),
                 });
@@ -89,6 +114,13 @@ mod platform {
     /// window session runs at a time — the daemon's monitor-wide capture owns
     /// the general case; this is the targeted occlusion-immune channel.
     pub fn ensure_window_capture(hwnd: isize) -> Result<Arc<WindowCaptureState>, String> {
+        if hwnd == 0
+            || unsafe {
+                !IsWindow(Some(HWND(hwnd as *mut core::ffi::c_void))).as_bool()
+            }
+        {
+            return Err(format!("window capture target {hwnd:#x} is not a valid window"));
+        }
         let mut guard = active_slot()
             .lock()
             .map_err(|_| "window capture slot poisoned".to_string())?;
@@ -99,6 +131,9 @@ mod platform {
         }
         // Retarget: stop the previous session.
         if let Some(active) = guard.take() {
+            if let Ok(mut latest) = active.state.latest.lock() {
+                *latest = None;
+            }
             (active.stop)();
         }
         // Exact hwnd binding (issue #93): title substring matching could capture the
@@ -114,7 +149,10 @@ mod platform {
             CursorCaptureSettings::WithoutCursor,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Include,
-            MinimumUpdateIntervalSettings::Default,
+            // Throttle occluded-window frames to ~10fps (issue #93): the channel feeds
+            // periodic AI/perception reads, not a live mirror; full refresh-rate copies
+            // waste bandwidth for no visible benefit.
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(100)),
             DirtyRegionSettings::ReportOnly,
             ColorFormat::Bgra8,
             state.clone(),
@@ -152,6 +190,11 @@ mod platform {
     pub fn shutdown_window_capture() {
         if let Ok(mut guard) = active_slot().lock() {
             if let Some(active) = guard.take() {
+                // Release the captured frame and stop the WGC session together so a
+                // daemon shutdown never leaves a stale multi-MB frame resident (issue #93).
+                if let Ok(mut latest) = active.state.latest.lock() {
+                    *latest = None;
+                }
                 (active.stop)();
             }
         }

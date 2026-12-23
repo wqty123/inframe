@@ -11,7 +11,8 @@ def idle_ms():
     lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
         return 0
-    return ctypes.windll.kernel32.GetTickCount() - lii.dwTime
+    # GetTickCount wraps at 49.7 days; mask to 32 bits so idle stays non-negative.
+    return (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF
 
 threshold = 300_000
 for i, a in enumerate(sys.argv):

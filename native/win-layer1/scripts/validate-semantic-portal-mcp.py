@@ -7,9 +7,14 @@ Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1. The script creates a cont
 two-color host surface, captures it through layer1.capture.roi shared memory inside the
 portal action, then verifies that the rendered destination patch contains the same pixels.
 """
-import ctypes, json, time, tkinter as tk, urllib.request, urllib.error
+import ctypes, json, sys, time, tkinter as tk, urllib.request, urllib.error
 import win32gui, win32con
 from PIL import ImageGrab
+
+def _json_excepthook(exc_type, exc, _tb):
+    print(json.dumps({'pass': False, 'error': f'{exc_type.__name__}: {exc}'[:400]}), flush=True)
+    raise SystemExit(1)
+sys.excepthook = _json_excepthook
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -41,8 +46,13 @@ def tool(name, args, timeout=8):
         raise RuntimeError(result)
     return (result or {}).get('structuredContent', result)
 
-def pixel(box, xy):
-    return ImageGrab.grab(box).getpixel(xy)[:3]
+def region_mean(box, xy, radius=4):
+    """Mean RGB over a small screen-space region (multi-monitor aware, noise-resistant)."""
+    x = box[0] + xy[0]
+    y = box[1] + xy[1]
+    data = ImageGrab.grab((x - radius, y - radius, x + radius + 1, y + radius + 1), all_screens=True).convert('RGB').tobytes()
+    n = max(1, len(data) // 3)
+    return tuple(round(sum(data[i + c] for i in range(0, len(data), 3)) / n, 1) for c in range(3))
 def redish(c): return c[0] > 150 and c[0] > c[1] + 60 and c[0] > c[2] + 60
 def blueish(c): return c[2] > 150 and c[2] > c[0] + 60 and c[2] > c[1] + 60
 
@@ -65,20 +75,15 @@ try:
     if not hwnd:
         raise RuntimeError('controlled source window not found')
     # Zero-intrusion fixture: visible via topmost, never activated.
-    try:
-        exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, exstyle | 0x08000000)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-    except Exception:
-        pass
+    make_noactivate(root)
     left, top = win32gui.ClientToScreen(hwnd, (0, 0))
     cr = win32gui.GetClientRect(hwnd)
     cw, ch = cr[2] - cr[0], cr[3] - cr[1]
     source = {'x': left + 20, 'y': top + 20, 'width': 160, 'height': 80}
     target = {'x': left + 360, 'y': top + 20, 'width': 160, 'height': 80}
     bbox = (target['x'] - 4, target['y'] - 4, target['x'] + target['width'] + 4, target['y'] + target['height'] + 4)
-    before_left = pixel(bbox, (24, 24))
-    before_right = pixel(bbox, (124, 24))
+    before_left = region_mean(bbox, (24, 24))
+    before_right = region_mean(bbox, (124, 24))
 
     rpc('initialize', {'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'portal-validation','version':'1'}})
     tool('inframe.paint', {'op':{'op':'clear_all'}})
@@ -95,8 +100,8 @@ try:
         },
     }}, timeout=10)
     time.sleep(0.25)
-    after_left = pixel(bbox, (24, 24))
-    after_right = pixel(bbox, (124, 24))
+    after_left = region_mean(bbox, (24, 24))
+    after_right = region_mean(bbox, (124, 24))
     result = {
         'pass': redish(after_left) and blueish(after_right) and not (redish(before_left) and blueish(before_right)),
         'before': {'left': before_left, 'right': before_right},

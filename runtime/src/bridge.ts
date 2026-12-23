@@ -40,6 +40,13 @@ import type {
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
 
+/** Compact paint acknowledgement for hot-path callers (issue #93/#105). */
+export interface PaintAck {
+  readonly ok: true;
+  readonly op: PaintOp['op'];
+  readonly paintId?: string;
+}
+
 /**
  * Strict loopback validation for local MCP Streamable HTTP bridges.
  * Explicitly validates 4 IPv4 octets in 127.0.0.0/8 so domains like `127.evil.com`
@@ -110,6 +117,9 @@ export class InframeRuntime {
   private readonly spatialHwndByHostKey = new Map<string, number>();
   private readonly inputNacks: InputNackEvent[] = [];
   private readonly voiceEvents: VoiceEvent[] = [];
+  /** Monotonic voice-event sequence (issue #95/#106): wall-clock/emitted stamps can
+   * repeat or jump backwards, making `waitForVoiceEvent` wake spuriously or hang. */
+  private voiceEventSeq = 0;
   private readonly voiceEventListeners = new Set<() => void>();
   private readonly uiEvents: UiEvent[] = [];
   private readonly uiEventListeners = new Set<() => void>();
@@ -177,9 +187,9 @@ export class InframeRuntime {
   }
 
   /** Replace the current native scene candidate snapshot used when callers do not pass explicit candidates. */
-  ingestSceneCandidates(candidates: readonly SceneCandidate[]): void {
+  ingestSceneCandidates(candidates: readonly SceneCandidate[], hwnd?: number): void {
     this.sceneCandidates = [...candidates];
-    this.spatialObjects.updateFromCandidates(candidates);
+    this.spatialObjects.updateFromCandidates(candidates, Date.now(), hwnd);
   }
 
   /** Cache daemon-side paper/background measurements for adaptive rendering decisions. */
@@ -193,12 +203,23 @@ export class InframeRuntime {
     this.speculativeContext = context;
   }
 
-  private resolveGazePronouns(nowTs: TimestampMs, candidates: readonly SceneCandidate[]): readonly GazePronounBinding[] {
-    const trail = this.attention.gazeTrail(5_000, nowTs);
+  private resolveGazePronouns(
+    trail: ReadonlyArray<{ x: number; y: number; confidence: number; ts: TimestampMs }>,
+    candidates: readonly SceneCandidate[],
+  ): readonly GazePronounBinding[] {
     if (trail.length === 0) return [];
+    // Leaf-first (issue #95/#103): a gaze point inside both a container (window/panel)
+    // and its child control must resolve to the smallest-area leaf, not whichever
+    // candidate happens to be listed first (usually the top-level window).
+    const ordered = candidates.length <= 1
+      ? candidates
+      : candidates
+          .map((candidate, index) => ({ candidate, index, area: Math.max(0, candidate.box.width) * Math.max(0, candidate.box.height) }))
+          .sort((a, b) => a.area - b.area || a.index - b.index)
+          .map((entry) => entry.candidate);
     const stats = new Map<string, { candidate: SceneCandidate; lastGazeTs: TimestampMs; sampleCount: number }>();
     for (const sample of trail) {
-      const hit = candidates.find((candidate) =>
+      const hit = ordered.find((candidate) =>
         sample.x >= candidate.box.x &&
         sample.x <= candidate.box.x + candidate.box.width &&
         sample.y >= candidate.box.y &&
@@ -223,7 +244,7 @@ export class InframeRuntime {
     }));
   }
 
-  private assertActive(): void {
+  assertActive(): void {
     if (this.state !== 'ACTIVE') {
       throw new Error(`InframeRuntime is not ACTIVE (current state: ${this.state})`);
     }
@@ -302,7 +323,7 @@ export class InframeRuntime {
   }
 
   private applyOverlayUntracked(op: PaintOp, nowTs = Date.now()): void {
-    this.overlay.apply(op, nowTs);
+    this.overlay.applyFast(op, nowTs);
     const materialized = op.op === 'clear_all'
       ? undefined
       : this.overlay.get('id' in op ? op.id : op.streamId);
@@ -414,12 +435,18 @@ export class InframeRuntime {
     this.voiceEvents.push(...events);
     if (this.voiceEvents.length > 128) this.voiceEvents.splice(0, this.voiceEvents.length - 128);
     if (events.length > 0) {
+      this.voiceEventSeq += events.length;
       for (const listener of [...this.voiceEventListeners]) listener();
     }
   }
 
+  /** Monotonic voice-event watermark for `waitForVoiceEvent` (issue #95/#106). */
   latestVoiceEventStamp(): number {
-    return this.voiceEvents.reduce((latest, event) => Math.max(latest, event.emittedTsMs ?? event.endMs), 0);
+    return this.voiceEventSeq;
+  }
+
+  latestVoiceEventSeq(): number {
+    return this.voiceEventSeq;
   }
 
   /** UI interaction events from interactive overlay content (quiz answers, chip expands,
@@ -485,8 +512,8 @@ export class InframeRuntime {
     });
   }
 
-  waitForVoiceEvent(afterStamp: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-    if (this.latestVoiceEventStamp() > afterStamp) return Promise.resolve(true);
+  waitForVoiceEvent(afterSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.latestVoiceEventSeq() > afterSeq) return Promise.resolve(true);
     if (signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       let settled = false;
@@ -500,7 +527,7 @@ export class InframeRuntime {
         resolve(value);
       };
       const listener = () => {
-        if (this.latestVoiceEventStamp() > afterStamp) finish(true);
+        if (this.latestVoiceEventSeq() > afterSeq) finish(true);
       };
       const onAbort = () => finish(false);
       this.voiceEventListeners.add(listener);
@@ -517,7 +544,11 @@ export class InframeRuntime {
     }
     const candidates = req.candidates ?? this.sceneCandidates;
     const focus = this.attention.resolveFocus(nowTs, candidates);
-    const blockage = this.attention.detectCognitiveBlockage(nowTs);
+    // One shared gaze trail per observe (issue #95/#103): priming, pronouns and
+    // cognitive-blockage detection all read the same ring snapshot instead of
+    // scanning/materializing the signal buffer three times.
+    const gazeTrail = this.attention.gazeTrail(5_000, nowTs);
+    const blockage = this.attention.detectCognitiveBlockage(nowTs, gazeTrail);
     if (req.intent) {
       this.ledger.append({
         ts: nowTs,
@@ -548,21 +579,15 @@ export class InframeRuntime {
       latencyTraces: since(this.traces.listRecent(8), (trace) => trace.updatedTs),
       spatialObjects: req.includeSpatialObjects === false
         ? []
-        : since(this.spatialObjects.listActive(nowTs), (object) => object.firstSeenTs),
+        : since(this.spatialObjects.listActive(nowTs), (object) => object.lastSeenTs),
       visualSamples: this.visualSamples,
       // Token-lean default (issue #77): dumping every workspace's full entry list into
       // each observe call scales linearly with usage and explodes agent context cost.
       // Summaries carry the state needed for most decisions; full entries are opt-in.
       spatialWorkspaces: req.includeWorkspaces === true
         ? this.spatialLayerFS.listStatuses()
-        : this.spatialLayerFS.listStatuses().map((status) => ({
-            hostKey: status.hostKey,
-            branch: status.branch,
-            entryCount: status.entries.length,
-            ...(status.baseCommitId !== undefined ? { baseCommitId: status.baseCommitId } : {}),
-            entries: [],
-          })),
-      gazePronouns: this.resolveGazePronouns(nowTs, candidates),
+        : this.spatialLayerFS.listStatusSummaries(),
+      gazePronouns: this.resolveGazePronouns(gazeTrail, candidates),
       cognitiveBlockage: {
         detected: blockage.detected,
         regressionSaccades: blockage.regressionSaccades,
@@ -578,28 +603,44 @@ export class InframeRuntime {
 
   /** Primitive 2: `inframe.paint` */
   paint(op: PaintOp, nowTs = Date.now()): readonly PaintOp[] {
+    this.applyPaint(op, nowTs);
+    return this.overlay.listActive(nowTs);
+  }
+
+  /** Hot-path paint: applies via zero-copy overlay/layerfs paths and returns a compact
+   * ack instead of re-serializing the full active overlay set (issue #93/#105). */
+  paintFast(op: PaintOp, nowTs = Date.now()): PaintAck {
+    const targetId = this.applyPaint(op, nowTs);
+    return {
+      ok: true,
+      op: op.op,
+      ...(targetId !== undefined ? { paintId: targetId } : {}),
+    };
+  }
+
+  private applyPaint(op: PaintOp, nowTs: number): string | undefined {
     this.assertActive();
-    const active = this.overlay.apply(op, nowTs);
+    this.overlay.applyFast(op, nowTs);
     const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
     const materialized = targetId ? this.overlay.get(targetId) : undefined;
     this.spatialObjects.updateFromPaint(op, nowTs, materialized);
     const isL0 = targetId?.startsWith('l0:') === true;
     if (!isL0) {
       if (op.op === 'clear_all') {
-        for (const status of this.spatialLayerFS.listStatuses()) {
-          this.spatialLayerFS.apply({ hostKey: status.hostKey }, op, status.branch, nowTs);
+        for (const status of this.spatialLayerFS.listStatusSummaries()) {
+          this.spatialLayerFS.applyFast({ hostKey: status.hostKey }, op, status.branch, nowTs);
         }
       } else if (op.op === 'upsert' || op.op === 'remove') {
         const host = this.spatialHostForPaint(op);
-        this.spatialLayerFS.apply(host, op, this.spatialBranch(host.hostKey), nowTs);
+        this.spatialLayerFS.applyFast(host, op, this.spatialBranch(host.hostKey), nowTs);
       } else if (op.op === 'ready' && materialized) {
         // A stream is ephemeral while tokens are arriving; only the ready snapshot
         // enters durable Spatial LayerFS history.
         const host = this.spatialHostForPaint(materialized);
-        this.spatialLayerFS.apply(host, materialized, this.spatialBranch(host.hostKey), nowTs);
+        this.spatialLayerFS.applyFast(host, materialized, this.spatialBranch(host.hostKey), nowTs);
       }
     }
-    return active;
+    return targetId;
   }
 
   /** Primitive 3: `inframe.act` */

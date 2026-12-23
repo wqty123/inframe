@@ -191,6 +191,7 @@ mod tests {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use arc_swap::{ArcSwap, ArcSwapOption};
     use crate::overlay::now_ms;
     use crate::protocol::{CaptureFrameMeta, DirtyRect, HotkeyEvent, OcrWord, Rect, UiaNode};
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -235,9 +236,24 @@ mod platform {
         pub bgra: Arc<Vec<u8>>,
     }
 
+    /// Latest background-OCR result published as a lock-free hot snapshot (issue #93).
+    #[derive(Clone, Default)]
+    pub struct OcrHot {
+        pub frame_seq: u64,
+        pub computed_at_ms: u64,
+        pub words: Vec<OcrWord>,
+    }
+
     pub struct CaptureShared {
         pub meta: Mutex<Option<CaptureFrameMeta>>,
-        pub pixels: Mutex<Option<FramePixels>>,
+        /// Lock-free latest-frame snapshot (issue #108): readers (theme sampling, visual
+        /// sampling, OCR worker) load an Arc without taking a mutex; the capture callback
+        /// patches dirty rows via Arc::make_mut.
+        pub pixels: ArcSwapOption<FramePixels>,
+        /// OCR result hot snapshot, refreshed off the observe hot path (issue #93).
+        pub ocr_hot: ArcSwap<OcrHot>,
+        /// Set by observe when OCR words are requested; consumed by the OCR worker.
+        pub ocr_wanted: AtomicBool,
         pub frame_seq: AtomicU64,
         /// Virtual-desktop rect of the monitor this WGC session is capturing
         /// (issue #75): sampling APIs must subtract this origin before indexing
@@ -283,32 +299,75 @@ mod platform {
                 .unwrap_or_default();
             let frame_seq = self.shared.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
 
-            let buffer = frame.buffer()?;
-            let mut padded_copy = Vec::new();
-            let bgra = buffer.as_nopadding_buffer(&mut padded_copy);
+            let mut buffer = frame.buffer()?;
+            let row_pitch = buffer.row_pitch() as usize;
+            let raw = buffer.as_raw_buffer();
+            let bytes_per_row = width as usize * 4;
+            let required_raw = row_pitch
+                .saturating_mul(height.saturating_sub(1) as usize)
+                .saturating_add(bytes_per_row);
 
-            // Keep a persistent full-frame backing store and copy only WGC dirty rows into it.
-            // Copying every 4K/1600p frame wholesale at display refresh rate would consume
-            // hundreds of MB/s of memory bandwidth even when the user is doing nothing; the
-            // reflex path only needs the changed pixels plus a coherent latest snapshot.
-            if let Ok(mut pixels) = self.shared.pixels.lock() {
+            // Copy dirty rows straight out of the mapped staging texture using the real
+            // D3D row pitch (issue #93). The old `as_nopadding_buffer` path first compacted
+            // the entire padded frame into a temporary Vec (a full 1–2GB/s copy at refresh
+            // rate) only for this function to copy the rows again. Now untouched rows are
+            // never read and the alpha-free contiguous backing store stays coherent.
+            if width > 0 && height > 0 && raw.len() >= required_raw {
                 let required_len = width as usize * height as usize * 4;
-                let reusable = pixels.as_mut().is_some_and(|existing| {
-                    existing.width == width
-                        && existing.height == height
-                        && existing.bgra.len() == required_len
-                });
-                if reusable && dirty_rects.is_empty() {
+                let current = self.shared.pixels.load_full();
+                let mut frame_pixels = match current {
+                    Some(existing) => match Arc::try_unwrap(existing) {
+                        Ok(owned)
+                            if owned.width == width
+                                && owned.height == height
+                                && owned.bgra.len() == required_len =>
+                        {
+                            owned
+                        }
+                        Ok(_) => FramePixels {
+                            width,
+                            height,
+                            bgra: Arc::new(vec![0u8; required_len]),
+                        },
+                        Err(shared) => {
+                            // A reader holds the snapshot: copy-on-write the backing store.
+                            let mut copy = (*shared).clone();
+                            if copy.width != width
+                                || copy.height != height
+                                || copy.bgra.len() != required_len
+                            {
+                                copy = FramePixels {
+                                    width,
+                                    height,
+                                    bgra: Arc::new(vec![0u8; required_len]),
+                                };
+                            }
+                            copy
+                        }
+                    },
+                    None => FramePixels {
+                        width,
+                        height,
+                        bgra: Arc::new(vec![0u8; required_len]),
+                    },
+                };
+                let target = Arc::make_mut(&mut frame_pixels.bgra);
+                if dirty_rects.is_empty() {
                     // WGC contract: an EMPTY dirty-region list means the whole frame is
                     // new (not "nothing changed") — skipping the copy here silently freezes
                     // the snapshot during full-frame updates like video playback (issue #65 P1).
-                    let existing = pixels.as_mut().expect("checked reusable frame");
-                    let target = Arc::make_mut(&mut existing.bgra);
-                    let copy_len = target.len().min(bgra.len());
-                    target[..copy_len].copy_from_slice(&bgra[..copy_len]);
-                } else if reusable && !dirty_rects.is_empty() {
-                    let existing = pixels.as_mut().expect("checked reusable frame");
-                    let target = Arc::make_mut(&mut existing.bgra);
+                    if row_pitch == bytes_per_row {
+                        let copy_len = target.len().min(raw.len());
+                        target[..copy_len].copy_from_slice(&raw[..copy_len]);
+                    } else {
+                        for y in 0..height as usize {
+                            let src = y * row_pitch;
+                            let dst = y * bytes_per_row;
+                            target[dst..dst + bytes_per_row]
+                                .copy_from_slice(&raw[src..src + bytes_per_row]);
+                        }
+                    }
+                } else {
                     for rect in &dirty_rects {
                         let x0 = rect.x.max(0) as u32;
                         let y0 = rect.y.max(0) as u32;
@@ -319,18 +378,14 @@ mod platform {
                         }
                         let row_bytes = (x1 - x0) as usize * 4;
                         for y in y0..y1 {
-                            let offset = (y as usize * width as usize + x0 as usize) * 4;
-                            target[offset..offset + row_bytes]
-                                .copy_from_slice(&bgra[offset..offset + row_bytes]);
+                            let src = y as usize * row_pitch + x0 as usize * 4;
+                            let dst = (y as usize * width as usize + x0 as usize) * 4;
+                            target[dst..dst + row_bytes]
+                                .copy_from_slice(&raw[src..src + row_bytes]);
                         }
                     }
-                } else if !reusable {
-                    *pixels = Some(FramePixels {
-                        width,
-                        height,
-                        bgra: Arc::new(bgra.to_vec()),
-                    });
                 }
+                self.shared.pixels.store(Some(Arc::new(frame_pixels)));
             }
 
             if let Ok(mut meta) = self.shared.meta.lock() {
@@ -409,6 +464,10 @@ mod platform {
         hotkey_stop: Arc<AtomicBool>,
         hotkey_thread_id: Arc<AtomicU32>,
         hotkey_join: Mutex<Option<JoinHandle<()>>>,
+        follow_stop: Arc<AtomicBool>,
+        follow_join: Mutex<Option<JoinHandle<()>>>,
+        ocr_stop: Arc<AtomicBool>,
+        ocr_join: Mutex<Option<JoinHandle<()>>>,
     }
 
     /// Global handle to the live capture shared state (issue #83 theme push):
@@ -425,7 +484,9 @@ mod platform {
         pub fn start() -> Result<Self, String> {
             let shared = Arc::new(CaptureShared {
                 meta: Mutex::new(None),
-                pixels: Mutex::new(None),
+                pixels: ArcSwapOption::from(None),
+                ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
+                ocr_wanted: AtomicBool::new(false),
                 frame_seq: AtomicU64::new(0),
                 monitor_rect: Mutex::new(None),
                 monitor_handle: std::sync::atomic::AtomicIsize::new(0),
@@ -436,15 +497,32 @@ mod platform {
             // observed app moves to a different display, restart the WGC session
             // there so sense/伴读 keeps working on secondary screens.
             let follow_shared = shared.clone();
-            std::thread::spawn(move || monitor_follow_loop(follow_shared));
+            let follow_stop = Arc::new(AtomicBool::new(false));
+            let follow_stop_thread = follow_stop.clone();
+            let follow_join = std::thread::spawn(move || {
+                monitor_follow_loop(follow_shared, follow_stop_thread)
+            });
+            // Background OCR worker (issue #93): recognize on the latest hot snapshot and
+            // publish words into an ArcSwap so observe never blocks on WinRT OCR.
+            let ocr_stop = Arc::new(AtomicBool::new(false));
+            let ocr_stop_thread = ocr_stop.clone();
+            let ocr_shared = shared.clone();
+            let ocr_join = std::thread::spawn(move || ocr_worker_loop(ocr_shared, ocr_stop_thread));
             let hotkey_events = Arc::new(Mutex::new(Vec::new()));
             let hotkey_stop = Arc::new(AtomicBool::new(false));
             let hotkey_thread_id = Arc::new(AtomicU32::new(0));
-            let hotkey_join = start_hotkeys(
+            let hotkey_join = match start_hotkeys(
                 hotkey_events.clone(),
                 hotkey_stop.clone(),
                 hotkey_thread_id.clone(),
-            )?;
+            ) {
+                Ok(join) => join,
+                Err(err) => {
+                    follow_stop.store(true, Ordering::SeqCst);
+                    ocr_stop.store(true, Ordering::SeqCst);
+                    return Err(err);
+                }
+            };
             Ok(Self {
                 shared,
                 uia_roi_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -452,6 +530,10 @@ mod platform {
                 hotkey_stop,
                 hotkey_thread_id,
                 hotkey_join: Mutex::new(Some(hotkey_join)),
+                follow_stop,
+                follow_join: Mutex::new(Some(follow_join)),
+                ocr_stop,
+                ocr_join: Mutex::new(Some(ocr_join)),
             })
         }
 
@@ -466,18 +548,15 @@ mod platform {
                     .clone();
             }
             if request.include_ocr {
-                // OCR degradation must never kill the whole observe cycle: UIA,
-                // foreground tracking, input events and gaze all matter more than
-                // word boxes. A broken WinRT OCR component (observed E_NOINTERFACE
-                // on some Windows Insider builds) degrades to zero words instead
-                // of erroring the pipe call.
-                match self.ocr_latest(request.roi) {
-                    Ok(words) => result.ocr_words = words,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "OCR degraded — observe continues without word boxes");
-                        result.ocr_words = Vec::new();
-                    }
+                // OCR lives off the observe hot path (issue #93): kick the background
+                // worker and read the ArcSwap hot snapshot without blocking on WinRT.
+                self.shared.ocr_wanted.store(true, Ordering::Release);
+                let hot = self.shared.ocr_hot.load();
+                let mut words = hot.words.clone();
+                if let Some(roi) = request.roi {
+                    words.retain(|word| rect_intersects(word.rect, roi));
                 }
+                result.ocr_words = words;
             }
             if request.include_uia {
                 result.uia = if let Some(roi) = request.roi {
@@ -578,27 +657,18 @@ mod platform {
         }
 
         pub fn latest_frame(&self) -> Result<Option<FramePixels>, String> {
-            self.shared
-                .pixels
-                .lock()
-                .map_err(|_| "capture pixel mutex poisoned".to_string())
-                .map(|pixels| pixels.clone())
+            Ok(self.shared.pixels.load_full().map(|frame| (*frame).clone()))
         }
 
-        /// Locked read access to the latest frame WITHOUT cloning its backing Arc (issue
-        /// #75). Every consumer that clones the Arc out raises the refcount, and the next
-        /// capture-frame `Arc::make_mut` then deep-copies the entire 16MB backing store —
-        /// per frame, forever. Keeping reads inside the lock preserves zero-copy dirty-row
-        /// patching; readers copy out only the pixels they actually need.
+        /// Read access to the latest frame (issue #108): loads the ArcSwap hot snapshot
+        /// without taking a mutex. Readers copy out only the pixels they need so the
+        /// capture callback's dirty-row `Arc::make_mut` stays in place.
         pub fn with_latest_frame<R>(
             &self,
             f: impl FnOnce(&FramePixels) -> R,
         ) -> Result<Option<R>, String> {
-            self.shared
-                .pixels
-                .lock()
-                .map_err(|_| "capture pixel mutex poisoned".to_string())
-                .map(|pixels| pixels.as_ref().map(f))
+            let guard = self.shared.pixels.load();
+            Ok(guard.as_ref().map(|frame| f(frame.as_ref())))
         }
 
         pub fn latest_capture_meta(&self) -> Result<Option<CaptureFrameMeta>, String> {
@@ -632,44 +702,21 @@ mod platform {
             Ok(cropped.map(|cropped| (cropped, roi.x, roi.y)))
         }
 
-        fn ocr_latest(&self, roi: Option<crate::protocol::Rect>) -> Result<Vec<OcrWord>, String> {
-            // Copy only what OCR needs while still inside the lock (issue #75): cloning
-            // the backing Arc out of the lock would keep the refcount elevated for the
-            // whole inference, forcing the capture callback's Arc::make_mut into a 16MB
-            // deep copy on every frame. ROI OCR — the hot path — copies just the crop.
-            if let Some(roi) = roi {
-                let Some(frame_roi) = virtual_to_frame(&self.shared, roi) else {
-                    return Ok(Vec::new());
-                };
-                let Some(cropped) = self.with_latest_frame(|frame| crop_frame_pixels(frame, frame_roi))? else {
-                    return Ok(Vec::new());
-                };
-                let Some(cropped) = cropped else {
-                    return Ok(Vec::new());
-                };
-                let mut words = recognize_ocr(&cropped)?;
-                for word in &mut words {
-                    word.rect.x += roi.x;
-                    word.rect.y += roi.y;
-                }
-                Ok(words)
-            } else {
-                // Deep-copy into an INDEPENDENT buffer (issue #80): cloning the Arc would
-                // keep its refcount >= 2 for the whole 50-200ms inference, forcing the WGC
-                // capture thread's Arc::make_mut into a full-frame copy on EVERY frame in
-                // that window. One upfront copy is strictly cheaper than the storm.
-                let Some(pixels) = self.with_latest_frame(|frame| FramePixels {
-                    width: frame.width,
-                    height: frame.height,
-                    bgra: Arc::new(frame.bgra.as_slice().to_vec()),
-                })? else {
-                    return Ok(Vec::new());
-                };
-                recognize_ocr(&pixels)
-            }
-        }
-
         pub fn shutdown(&self) {
+            // Stop the monitor-follow and OCR workers first (issue #93): they must not
+            // restart or re-target the WGC capture after shutdown stopped it.
+            self.follow_stop.store(true, Ordering::SeqCst);
+            if let Ok(mut join) = self.follow_join.lock() {
+                if let Some(join) = join.take() {
+                    let _ = join.join();
+                }
+            }
+            self.ocr_stop.store(true, Ordering::SeqCst);
+            if let Ok(mut join) = self.ocr_join.lock() {
+                if let Some(join) = join.take() {
+                    let _ = join.join();
+                }
+            }
             if let Ok(mut slot) = capture_control_slot().lock() {
                 if let Some(guard) = slot.take() {
                     if let Ok(guard) = guard.downcast::<CaptureControlGuard>() {
@@ -696,6 +743,8 @@ mod platform {
     impl Drop for SenseHandle {
         fn drop(&mut self) {
             self.hotkey_stop.store(true, Ordering::SeqCst);
+            self.follow_stop.store(true, Ordering::SeqCst);
+            self.ocr_stop.store(true, Ordering::SeqCst);
         }
     }
 
@@ -747,11 +796,20 @@ mod platform {
 
     /// Re-evaluate the foreground window's monitor once a second; on change,
     /// restart capture on the new monitor (issue #75 multi-monitor follow).
-    fn monitor_follow_loop(shared: Arc<CaptureShared>) {
+    fn monitor_follow_loop(shared: Arc<CaptureShared>, stop: Arc<AtomicBool>) {
         use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        while !stop.load(Ordering::Acquire) {
+            // Sleep in short slices so shutdown joins promptly (issue #93).
+            for _ in 0..10 {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             let hwnd = unsafe { GetForegroundWindow() };
             if hwnd.0.is_null() {
                 continue;
@@ -765,6 +823,9 @@ mod platform {
                 continue;
             }
             tracing::info!("foreground moved to another monitor — restarting WGC capture");
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             // Stop the old session before starting the new one.
             if let Ok(mut slot) = capture_control_slot().lock() {
                 if let Some(guard) = slot
@@ -774,9 +835,72 @@ mod platform {
                     (guard.stop)();
                 }
             }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             if let Err(err) = start_capture(shared.clone()) {
                 tracing::warn!("multi-monitor capture restart failed: {err}");
             }
+        }
+    }
+
+    /// Background OCR worker (issue #93): recognizes the latest captured frame and
+    /// publishes words into an ArcSwap hot snapshot. observe() only kicks the worker and
+    /// reads the snapshot, so the realtime pipe never blocks on WinRT OCR.
+    fn ocr_worker_loop(shared: Arc<CaptureShared>, stop: Arc<AtomicBool>) {
+        let mut recognized_seq = 0u64;
+        while !stop.load(Ordering::Acquire) {
+            for _ in 0..5 {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if !shared.ocr_wanted.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            let seq = shared.frame_seq.load(Ordering::Relaxed);
+            if seq == 0 || seq == recognized_seq {
+                continue;
+            }
+            let Some(frame) = shared.pixels.load_full() else {
+                continue;
+            };
+            // Copy once and release the hot snapshot before the (100–300ms) OCR call so
+            // the capture callback's dirty-row patching is not forced into per-frame COW.
+            let pixels = FramePixels {
+                width: frame.width,
+                height: frame.height,
+                bgra: Arc::new(frame.bgra.as_slice().to_vec()),
+            };
+            drop(frame);
+            let origin = shared
+                .monitor_rect
+                .lock()
+                .ok()
+                .and_then(|rect| *rect)
+                .map(|rect| (rect.x, rect.y))
+                .unwrap_or((0, 0));
+            let mut words = match recognize_ocr(&pixels) {
+                Ok(words) => words,
+                Err(err) => {
+                    tracing::warn!(error = %err, "background OCR degraded — publishing empty words");
+                    Vec::new()
+                }
+            };
+            for word in &mut words {
+                word.rect.x += origin.0;
+                word.rect.y += origin.1;
+            }
+            recognized_seq = seq;
+            shared.ocr_hot.store(Arc::new(OcrHot {
+                frame_seq: seq,
+                computed_at_ms: now_ms(),
+                words,
+            }));
         }
     }
 
@@ -905,6 +1029,7 @@ mod platform {
                         ts_ms: now_ms(),
                     });
                 }
+                crate::ipc::notify_observe_event();
             }));
 
             thread_id_out.store(
@@ -962,13 +1087,9 @@ mod platform {
         })
     }
 
-    fn create_uia_cache_request(
-        automation: &UIAutomation,
-        depth: usize,
-    ) -> Result<uiautomation::core::UICacheRequest, String> {
-        let request = automation
-            .create_cache_request()
-            .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
+    fn register_uia_cache_properties(
+        request: &uiautomation::core::UICacheRequest,
+    ) -> Result<(), String> {
         for property in [
             UIProperty::RuntimeId,
             UIProperty::Name,
@@ -990,6 +1111,17 @@ mod platform {
                 .add_property(property)
                 .map_err(|err| format!("UIA cache property registration failed: {err}"))?;
         }
+        Ok(())
+    }
+
+    fn create_uia_cache_request(
+        automation: &UIAutomation,
+        depth: usize,
+    ) -> Result<uiautomation::core::UICacheRequest, String> {
+        let request = automation
+            .create_cache_request()
+            .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
+        register_uia_cache_properties(&request)?;
         // A zero-depth ROI hit needs only one cross-process batch. Deeper explicit scans use
         // the subtree cache so child/property reads do not become one COM round trip per node.
         request
@@ -1010,6 +1142,30 @@ mod platform {
             } else {
                 ElementMode::Full
             })
+            .map_err(|err| format!("UIA cache element mode registration failed: {err}"))?;
+        Ok(request)
+    }
+
+    /// Desktop-tree cache request (issue #93): the full-desktop walk batches every
+    /// property read per node through UIA's cross-process cache instead of issuing one
+    /// live COM property round trip per field per element.
+    fn create_desktop_cache_request(
+        automation: &UIAutomation,
+        depth: usize,
+    ) -> Result<uiautomation::core::UICacheRequest, String> {
+        let request = automation
+            .create_cache_request()
+            .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
+        register_uia_cache_properties(&request)?;
+        request
+            .set_tree_scope(if depth == 0 {
+                TreeScope::Children
+            } else {
+                TreeScope::Subtree
+            })
+            .map_err(|err| format!("UIA cache scope registration failed: {err}"))?;
+        request
+            .set_element_mode(ElementMode::Full)
             .map_err(|err| format!("UIA cache element mode registration failed: {err}"))?;
         Ok(request)
     }
@@ -1082,18 +1238,20 @@ mod platform {
 
     fn collect_uia(depth: usize, max_nodes: usize) -> Result<Vec<UiaNode>, String> {
         with_ui_automation(|automation| {
+            let cache_request = create_desktop_cache_request(automation, depth)?;
             let root = automation
-                .get_root_element()
+                .get_root_element_build_cache(&cache_request)
                 .map_err(|err| format!("UIA root unavailable: {err}"))?;
-            let walker = automation
-                .create_tree_walker()
-                .map_err(|err| format!("UIA tree walker failed: {err}"))?;
             let mut budget = max_nodes;
-            let mut nodes = Vec::new();
-            if let Ok(first) = walker.get_first_child(&root) {
-                collect_siblings(&walker, first, depth, &mut budget, &mut nodes);
-            }
-            Ok(nodes)
+            let mut root_node = element_to_node_cached(&root);
+            // One extra level on the root yields its top-level children at depth 0,
+            // matching the old walker semantics.
+            collect_cached_children(&root, depth + 1, &mut budget, &mut root_node);
+            Ok(root_node
+                .children
+                .into_iter()
+                .filter(|node| !is_own_overlay_node(node))
+                .collect())
         })
     }
 
@@ -1115,6 +1273,9 @@ mod platform {
             }
             *budget -= 1;
             let mut child_node = element_to_node_cached(&child);
+            if is_own_overlay_node(&child_node) {
+                continue;
+            }
             collect_cached_children(&child, depth - 1, budget, &mut child_node);
             node.children.push(child_node);
         }

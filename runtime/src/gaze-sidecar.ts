@@ -45,8 +45,13 @@ export interface GazeSidecarOptions {
 export class GazeSidecar {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private buffer = '';
+  private discardingOversizedLine = false;
   private screenWidth = 0;
   private screenHeight = 0;
+
+  /** Hard cap for one NDJSON stdout line (issue #106/#115): a runaway helper that
+   * never emits a newline must not grow the runtime heap without bound. */
+  private static readonly MAX_STDOUT_LINE_BYTES = 1_048_576;
 
   constructor(private readonly options: GazeSidecarOptions) {}
 
@@ -70,12 +75,34 @@ export class GazeSidecar {
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       this.buffer += chunk;
+      if (this.discardingOversizedLine) {
+        const newline = this.buffer.indexOf('\n');
+        if (newline < 0) {
+          this.buffer = '';
+          return;
+        }
+        this.buffer = this.buffer.slice(newline + 1);
+        this.discardingOversizedLine = false;
+      }
       for (;;) {
         const newline = this.buffer.indexOf('\n');
         if (newline < 0) break;
+        if (newline > GazeSidecar.MAX_STDOUT_LINE_BYTES) {
+          // Complete but oversized line: drop it without JSON-parsing or retaining it.
+          this.buffer = this.buffer.slice(newline + 1);
+          this.options.onError?.(`gaze sidecar stdout line exceeded ${GazeSidecar.MAX_STDOUT_LINE_BYTES} bytes; dropped`);
+          continue;
+        }
         const line = this.buffer.slice(0, newline).trim();
         this.buffer = this.buffer.slice(newline + 1);
         if (line) this.handleLine(line);
+      }
+      if (this.buffer.length > GazeSidecar.MAX_STDOUT_LINE_BYTES) {
+        // Drop the incomplete oversized line and discard everything until the next
+        // newline so subsequent valid events can still be parsed.
+        this.buffer = '';
+        this.discardingOversizedLine = true;
+        this.options.onError?.(`gaze sidecar stdout line exceeded ${GazeSidecar.MAX_STDOUT_LINE_BYTES} bytes; dropped`);
       }
     });
     let errBuf = '';
@@ -102,7 +129,10 @@ export class GazeSidecar {
     // Windows, and the delayed kill only covers a noncompliant helper. No legacy
     // synchronous powershell/WMI scan belongs on this latency-sensitive path (#68).
     child.stdin.end();
-    const killTimer = setTimeout(() => child.kill(), 250);
+    // Give the stdin-EOF watchdog a realistic startup grace window: on a loaded
+    // machine spawn + first event-loop turn can exceed 250ms, and killing sooner
+    // masks the graceful exit code with a forced-termination null.
+    const killTimer = setTimeout(() => child.kill(), 1_500);
     killTimer.unref();
   }
 
@@ -119,8 +149,8 @@ export class GazeSidecar {
     }
     const type = event.type;
     if (type === 'status') {
-      if (typeof event.screenWidth === 'number') this.screenWidth = event.screenWidth;
-      if (typeof event.screenHeight === 'number') this.screenHeight = event.screenHeight;
+      if (typeof event.screenWidth === 'number' && Number.isFinite(event.screenWidth)) this.screenWidth = event.screenWidth;
+      if (typeof event.screenHeight === 'number' && Number.isFinite(event.screenHeight)) this.screenHeight = event.screenHeight;
       this.options.onStatus?.(String(event.state ?? 'unknown'), event);
       return;
     }
@@ -146,17 +176,20 @@ export class GazeSidecar {
       return;
     }
     if (type === 'blink') {
-      this.options.onBlink?.(Number(event.tsMs));
+      const tsMs = Number(event.tsMs);
+      // Reject missing/NaN timestamps instead of leaking them into attention timing (#106/#115).
+      if (!Number.isFinite(tsMs)) return;
+      this.options.onBlink?.(tsMs);
       return;
     }
     if (type === 'fixation') {
-      this.options.onFixation?.({
-        startMs: Number(event.startMs),
-        endMs: Number(event.endMs),
-        cx: Number(event.cx),
-        cy: Number(event.cy),
-        durMs: Number(event.durMs),
-      });
+      const startMs = Number(event.startMs);
+      const endMs = Number(event.endMs);
+      const cx = Number(event.cx);
+      const cy = Number(event.cy);
+      const durMs = Number(event.durMs);
+      if (![startMs, endMs, cx, cy, durMs].every(Number.isFinite)) return;
+      this.options.onFixation?.({ startMs, endMs, cx, cy, durMs });
     }
   }
 }

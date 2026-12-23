@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { PermissionMode } from './types.js';
@@ -41,6 +42,141 @@ export class AcpError extends Error {
   ) {
     super(message);
     this.name = 'AcpError';
+  }
+}
+
+/**
+ * Parses INFRAME_ACP_AGENT_ARGS. A JSON string array is the canonical, lossless form
+ * (issue #117); otherwise a quote-aware shell-like split is used so quoted paths with
+ * spaces survive instead of the old `.split(' ')` tearing them apart. Backslashes in
+ * unquoted Windows paths stay literal unless they escape whitespace, a quote, or
+ * another backslash.
+ */
+export function parseAcpAgentArgs(raw: string | undefined): string[] {
+  const text = (raw ?? '').trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!Array.isArray(parsed) || !parsed.every((entry) => typeof entry === 'string')) {
+        throw new Error('INFRAME_ACP_AGENT_ARGS JSON must be an array of strings');
+      }
+      return [...(parsed as string[])];
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('INFRAME_ACP_AGENT_ARGS JSON')) throw err;
+      // Not valid JSON: fall through to quote-aware splitting.
+    }
+  }
+  const args: string[] = [];
+  let current = '';
+  let started = false;
+  let quote: '"' | "'" | null = null;
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        index += 1;
+        continue;
+      }
+      if (ch === '\\' && quote === '"' && index + 1 < text.length) {
+        const next = text[index + 1]!;
+        if (next === '"' || next === '\\') {
+          current += next;
+          index += 2;
+          continue;
+        }
+      }
+      current += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+      index += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        args.push(current);
+        current = '';
+        started = false;
+      }
+      index += 1;
+      continue;
+    }
+    if (ch === '\\' && index + 1 < text.length) {
+      const next = text[index + 1]!;
+      if (/\s/.test(next) || next === '"' || next === "'" || next === '\\') {
+        current += next;
+        started = true;
+        index += 2;
+        continue;
+      }
+    }
+    current += ch;
+    started = true;
+    index += 1;
+  }
+  if (quote) throw new Error('INFRAME_ACP_AGENT_ARGS has an unterminated quote');
+  if (started) args.push(current);
+  return args;
+}
+
+/**
+ * Reads `--name=value` or `--name value` from an argv slice. `argValue()` in the CLI
+ * entry used to return the following `--flag` when a value was omitted (issue #117).
+ */
+export function readCliOptionValue(argv: readonly string[], name: string): string | undefined {
+  const flag = `--${name}`;
+  const prefix = `${flag}=`;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]!;
+    if (arg.startsWith(prefix)) return arg.slice(prefix.length);
+    if (arg === flag) {
+      const next = argv[index + 1];
+      if (next === undefined || next.startsWith('--')) return undefined;
+      return next;
+    }
+  }
+  return undefined;
+}
+
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32';
+
+function canonicalForCompare(value: string): string {
+  const normalized = resolve(value);
+  return CASE_INSENSITIVE_PATHS ? normalized.toLowerCase() : normalized;
+}
+
+function isPathInsideRoot(root: string, target: string): boolean {
+  const rel = relative(canonicalForCompare(root), canonicalForCompare(target));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+/**
+ * Resolves symlinks for the longest existing prefix of `target` and re-appends any
+ * missing trailing components. Existing symlinks/junctions pointing outside a session
+ * root therefore cannot be used to escape it, while a not-yet-created file path can
+ * still be checked against the real directory it would be written into.
+ */
+async function resolveRealPathThroughMissingTail(target: string): Promise<string | null> {
+  let current = resolve(target);
+  const missingTail: string[] = [];
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return missingTail.length === 0 ? real : join(real, ...missingTail.reverse());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
+      const parent = dirname(current);
+      if (parent === current) return null;
+      missingTail.push(basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -583,6 +719,8 @@ export interface AcpClientOptions {
 
 interface PendingRequest {
   readonly method: string;
+  /** Session this request belongs to (session/prompt); used to scope heartbeat renewals. */
+  readonly sessionId?: string;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -623,6 +761,8 @@ export class AcpClient {
   private nextId = 1;
   private readonly pending = new Map<AcpJsonRpcId, PendingRequest>();
   private initializeResult: AcpInitializeResult | null = null;
+  /** Session-authorized filesystem roots, captured from session/new (issue #106). */
+  private readonly sessionRoots = new Map<string, readonly string[]>();
   private readonly cancelling = new Set<string>();
   private readonly cancelWaiters = new Map<string, Set<() => void>>();
   private closePromise: Promise<void> | null = null;
@@ -676,7 +816,7 @@ export class AcpClient {
     return this.initializeResult;
   }
 
-  private request<T>(method: string, params: unknown): Promise<T> {
+  private request<T>(method: string, params: unknown, sessionId?: string): Promise<T> {
     let transport: AcpTransport;
     try {
       transport = this.requireTransport();
@@ -694,6 +834,7 @@ export class AcpClient {
       }, timeoutMs);
       this.pending.set(id, {
         method,
+        ...(sessionId !== undefined ? { sessionId } : {}),
         resolve: (value) => resolve(value as T),
         reject,
         timer,
@@ -784,8 +925,12 @@ export class AcpClient {
       // pending prompt timers restart — the timeout now measures SILENCE, not
       // total duration.
       const timeoutMs = this.options.requestTimeoutMs ?? 60_000;
+      const sessionId = isRecord(params) && typeof params.sessionId === 'string' ? params.sessionId : undefined;
+      // Heartbeat renewal is scoped to the session that produced the update (issue #106):
+      // a streaming update from one session must never keep another session's prompt alive.
       for (const [pendingId, entry] of this.pending) {
         if (entry.method !== 'session/prompt') continue;
+        if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => {
           if (this.pending.delete(pendingId)) {
@@ -804,6 +949,40 @@ export class AcpClient {
     this.diagnostic(`[acp] ignored notification method "${method}"`);
   }
 
+  /** Rejects paths outside the requesting session's cwd/additionalDirectories (issue #106). */
+  private async assertSessionPathAllowed(method: string, sessionId: string, rawPath: string): Promise<string> {
+    const roots = this.sessionRoots.get(sessionId);
+    if (!roots || roots.length === 0) {
+      throw new AcpRpcMethodError(
+        ACP_ERROR_CODES.invalidParams,
+        `${method} session "${sessionId}" has no authorized filesystem roots`,
+      );
+    }
+    if (rawPath.includes('\0')) {
+      throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, `${method} path contains a NUL byte`);
+    }
+    if (!isAbsolute(rawPath)) {
+      throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, `${method} path must be absolute`);
+    }
+    const realTarget = await resolveRealPathThroughMissingTail(rawPath);
+    if (!realTarget) {
+      throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, `${method} path could not be resolved`);
+    }
+    for (const root of roots) {
+      let realRoot: string;
+      try {
+        realRoot = await realpath(root);
+      } catch {
+        continue;
+      }
+      if (isPathInsideRoot(realRoot, realTarget)) return realTarget;
+    }
+    throw new AcpRpcMethodError(
+      ACP_ERROR_CODES.invalidParams,
+      `${method} path escapes the session-authorized directories`,
+    );
+  }
+
   private async handleAgentRequest(id: AcpJsonRpcId, method: string, params: unknown): Promise<void> {
     try {
       let result: unknown;
@@ -815,13 +994,14 @@ export class AcpClient {
           if (!isRecord(params) || typeof params.sessionId !== 'string' || typeof params.path !== 'string') {
             throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/read_text_file requires sessionId and path');
           }
-          // Absolute-path enforcement (issue #86): unvalidated relative or
-          // traversal paths would let a compromised agent read/write arbitrary
-          // host files through this bridge.
-          if (!isAbsolute(params.path)) {
-            throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/read_text_file path must be absolute');
-          }
-          const content = await this.options.readTextFile(params as unknown as AcpReadTextFileRequest);
+          // Real-path enforcement (issue #106): absolute paths alone are not enough —
+          // `..` traversal and symlink/junction escapes can still leave the authorized
+          // session directories, so resolve the real target and confine it to the roots.
+          const realPath = await this.assertSessionPathAllowed(method, params.sessionId, params.path);
+          const content = await this.options.readTextFile({
+            ...(params as unknown as AcpReadTextFileRequest),
+            path: realPath,
+          });
           result = { content } satisfies AcpReadTextFileResponse;
           break;
         }
@@ -837,10 +1017,11 @@ export class AcpClient {
           ) {
             throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/write_text_file requires sessionId, path and content');
           }
-          if (isRecord(params) && typeof params.path === 'string' && !isAbsolute(params.path)) {
-            throw new AcpRpcMethodError(ACP_ERROR_CODES.invalidParams, 'fs/write_text_file path must be absolute');
-          }
-          await this.options.writeTextFile(params as unknown as AcpWriteTextFileRequest);
+          const realPath = await this.assertSessionPathAllowed(method, params.sessionId, params.path);
+          await this.options.writeTextFile({
+            ...(params as unknown as AcpWriteTextFileRequest),
+            path: realPath,
+          });
           result = {};
           break;
         }
@@ -1062,6 +1243,7 @@ export class AcpClient {
     if (!isRecord(result) || typeof result.sessionId !== 'string' || result.sessionId.length === 0) {
       throw new AcpError('ACP_PROTOCOL_ERROR', 'Agent returned a malformed session/new response (missing sessionId)');
     }
+    this.sessionRoots.set(result.sessionId, [request.cwd, ...(request.additionalDirectories ?? [])]);
     return result as unknown as AcpNewSessionResult;
   }
 
@@ -1076,7 +1258,7 @@ export class AcpClient {
     this.cancelling.delete(sessionId);
     const request: AcpPromptRequest = { sessionId, prompt: [{ type: 'text', text }] };
     try {
-      const result = await this.request<unknown>('session/prompt', request);
+      const result = await this.request<unknown>('session/prompt', request, sessionId);
       if (!isRecord(result) || typeof result.stopReason !== 'string') {
         throw new AcpError('ACP_PROTOCOL_ERROR', 'Agent returned a malformed session/prompt response (missing stopReason)');
       }

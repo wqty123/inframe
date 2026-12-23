@@ -23,6 +23,11 @@ if str(SCRIPT_DIR) not in sys.path:
 import eyetrax_calibrate  # noqa: E402
 import eyetrax_sidecar  # noqa: E402
 
+def _json_excepthook(exc_type, exc, _tb):
+    print(json.dumps({'pass': False, 'error': f'{exc_type.__name__}: {exc}'[:400]}), flush=True)
+    raise SystemExit(1)
+sys.excepthook = _json_excepthook
+
 
 class LinearProbe:
     """Small ridge-regression probe with the same train/predict/save_model contract
@@ -180,7 +185,12 @@ def coordinate_space_check():
             return False
 
     result = {
-        'calibrationAwarenessBeforeScreenQuery': ordered_before(cal_source, 'enable_per_monitor_v2_dpi_awareness()', 'get_screen_size()'),
+        # Issue #119: calibration now resolves the virtual desktop (multi-monitor real
+        # origin/size) instead of the primary-only get_screen_size(). The awareness call
+        # must still precede that geometry query.
+        'calibrationAwarenessBeforeScreenQuery': ordered_before(cal_source, 'enable_per_monitor_v2_dpi_awareness()', 'virtual_screen_geometry()'),
+        'calibrationUsesVirtualDesktopOrigin': 'origin_x, origin_y, sw, sh = virtual_screen_geometry()' in cal_source and 'origin_x=origin_x' in cal_source,
+        'calibrationFailsOnInsufficientPointSamples': 'insufficient-point-samples' in cal_source and 'min_point_samples' in cal_source,
         'sidecarAwarenessBeforeScreenQuery': ordered_before(sidecar_source, 'enable_per_monitor_v2_dpi_awareness()', 'get_screen_size()'),
         'windowsProbe': False,
     }
@@ -228,6 +238,10 @@ def main() -> int:
         failures.append('production CV must deepcopy only the regression model, not the MediaPipe estimator')
     if not coordinateSpace['calibrationAwarenessBeforeScreenQuery']:
         failures.append('calibration queries screen size before enabling physical-pixel DPI awareness')
+    if not coordinateSpace['calibrationUsesVirtualDesktopOrigin']:
+        failures.append('calibration does not span the real virtual-desktop origin/size across monitors')
+    if not coordinateSpace['calibrationFailsOnInsufficientPointSamples']:
+        failures.append('calibration can silently continue past a point with too few samples')
     if not coordinateSpace['sidecarAwarenessBeforeScreenQuery']:
         failures.append('sidecar queries screen size before enabling physical-pixel DPI awareness')
     if coordinateSpace.get('windowsProbe') and not coordinateSpace.get('physicalPixelMatch'):

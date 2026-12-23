@@ -4,6 +4,21 @@ type UpsertPaintOp = PaintUpsertOp;
 
 type StreamStatus = 'open' | 'ready';
 
+/** Rich streaming fields shared by `delta`/`ready` (issues #93/#102/#105/#115/#116). */
+type StreamExtras = {
+  readonly quizDeck?: UpsertPaintOp['quizDeck'];
+  readonly chart?: UpsertPaintOp['chart'];
+  readonly table?: UpsertPaintOp['table'];
+  readonly figure?: UpsertPaintOp['figure'];
+  readonly liveSurface?: UpsertPaintOp['liveSurface'];
+  readonly surfaceMode?: UpsertPaintOp['surfaceMode'];
+  readonly opacity?: UpsertPaintOp['opacity'];
+  readonly ttlMs?: number;
+};
+
+/** Bound the TTL-eviction backlog so a long-running layout cannot grow it without limit. */
+const MAX_EVICTED_IDS = 1024;
+
 /**
  * Tracks all active patches on the full-desktop click-through transparent overlay.
  * Streaming operations materialize as ordinary upsert layers on every begin/delta,
@@ -24,6 +39,16 @@ export class OverlaySurfaceManager {
   }
 
   apply(op: PaintOp, nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
+    this.applyFast(op, nowTs);
+    return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+  }
+
+  /**
+   * Apply and expire without materializing/sorting the full layer list. The paint
+   * hot path only needs side effects plus a single `get(targetId)` (issue #93/#105):
+   * returning every active overlay on every token doubled the JSON payload.
+   */
+  applyFast(op: PaintOp, nowTs: TimestampMs = Date.now()): void {
     switch (op.op) {
       case 'clear_all':
         this.layers.clear();
@@ -55,6 +80,7 @@ export class OverlaySurfaceManager {
         if (this.streams.get(op.streamId) === 'ready') break;
         const existing = this.layers.get(op.streamId);
         if (!existing) break;
+        const extras = op as unknown as StreamExtras;
         const replacement = op.content ?? existing.content;
         const content = `${replacement}${op.contentDelta ?? ''}`;
         // Streaming rich payloads (issue #74): quiz/image/leaderTo ride along with
@@ -89,17 +115,21 @@ export class OverlaySurfaceManager {
           ...(op.leaderTo !== undefined ? { leaderTo: op.leaderTo } : {}),
           ...(op.quiz !== undefined ? { quiz: op.quiz } : {}),
           ...(mergedDiagram !== undefined ? { diagram: mergedDiagram } : {}),
-          ...(op.quizDeck !== undefined ? { quizDeck: op.quizDeck } : {}),
-          ...(op.chart !== undefined ? { chart: op.chart } : {}),
-          ...(op.table !== undefined ? { table: op.table } : {}),
-          ...(op.figure !== undefined ? { figure: op.figure } : {}),
+          ...(extras.quizDeck !== undefined ? { quizDeck: extras.quizDeck } : {}),
+          ...(extras.chart !== undefined ? { chart: extras.chart } : {}),
+          ...(extras.table !== undefined ? { table: extras.table } : {}),
+          ...(extras.figure !== undefined ? { figure: extras.figure } : {}),
+          ...(extras.liveSurface !== undefined ? { liveSurface: extras.liveSurface } : {}),
+          ...(extras.surfaceMode !== undefined ? { surfaceMode: extras.surfaceMode } : {}),
+          ...(extras.opacity !== undefined ? { opacity: extras.opacity } : {}),
+          ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
         };
         if (op.op === 'ready') {
           this.streams.set(op.streamId, 'ready');
           const finalized: UpsertPaintOp = {
             ...next,
-            ...(op.ttlMs !== undefined ? { ttlMs: op.ttlMs } : {}),
-            createdAt: op.ttlMs !== undefined ? nowTs : (next.createdAt ?? nowTs),
+            ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
+            createdAt: extras.ttlMs !== undefined ? nowTs : (next.createdAt ?? nowTs),
           };
           this.layers.set(op.streamId, finalized);
         } else {
@@ -112,7 +142,7 @@ export class OverlaySurfaceManager {
         this.streams.delete(op.streamId);
         break;
     }
-    return this.listActive(nowTs);
+    this.evictExpired(nowTs);
   }
 
   get(id: string): UpsertPaintOp | undefined {
@@ -131,14 +161,28 @@ export class OverlaySurfaceManager {
   }
 
   listActive(nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
+    this.evictExpired(nowTs);
+    return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+  }
+
+  private evictExpired(nowTs: TimestampMs): void {
     for (const [id, item] of this.layers.entries()) {
       if (item.ttlMs !== undefined && item.createdAt !== undefined && nowTs - item.createdAt >= item.ttlMs) {
         this.layers.delete(id);
+        // Recycle stream bookkeeping alongside the layer (issue #105): TTL-expired
+        // completed/abandoned streams otherwise leaked in `streams` forever.
+        this.streams.delete(id);
         this.evictedIds.push(id);
+        if (this.evictedIds.length > MAX_EVICTED_IDS) {
+          this.evictedIds.splice(0, this.evictedIds.length - MAX_EVICTED_IDS);
+        }
         this.evictionListener?.(id);
       }
     }
-    return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+    // Drop any stream status whose layer vanished through another path.
+    for (const streamId of this.streams.keys()) {
+      if (!this.layers.has(streamId)) this.streams.delete(streamId);
+    }
   }
 
   clear(): void {

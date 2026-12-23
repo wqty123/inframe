@@ -11,68 +11,35 @@ Usage:
 import argparse
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
-import win32con
-import win32file
+_sys_dir = os.path.dirname(os.path.abspath(__file__))
+if _sys_dir not in sys.path:
+    sys.path.insert(0, _sys_dir)
+from pipe_client import PipeClient, install_json_excepthook
+install_json_excepthook('record-zero-app-presence.py')
 
-PIPE = r'\\.\pipe\inframe-layer1-v2'
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
 
 
-class Pipe:
-    def __init__(self):
-        self.handle = None
-        for _ in range(40):
-            try:
-                self.handle = win32file.CreateFile(
-                    PIPE,
-                    win32con.GENERIC_READ | win32con.GENERIC_WRITE,
-                    0,
-                    None,
-                    win32con.OPEN_EXISTING,
-                    0,
-                    None,
-                )
-                break
-            except Exception:
-                time.sleep(0.1)
-        if self.handle is None:
-            raise RuntimeError('layer1 pipe unavailable')
-        self.buffer = b''
-        self.next_id = 1
-
-    def read_line(self, timeout=3):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b'\n' in self.buffer:
-                line, self.buffer = self.buffer.split(b'\n', 1)
-                return line
-            hr, data = win32file.ReadFile(self.handle, 65536)
-            if hr:
-                raise RuntimeError(f'pipe read error {hr}')
-            self.buffer += data
-        raise TimeoutError('layer1 pipe timeout')
-
-    def rpc(self, method, params=None, timeout=3):
-        ident = self.next_id
-        self.next_id += 1
-        payload = json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params or {}}) + '\n'
-        win32file.WriteFile(self.handle, payload.encode())
-        while True:
-            msg = json.loads(self.read_line(timeout))
-            if msg.get('id') == ident:
-                if 'error' in msg:
-                    raise RuntimeError(msg['error'])
-                return msg.get('result')
-
-    def close(self):
-        win32file.CloseHandle(self.handle)
+def l1_structural_probe() -> dict:
+    """Static fallback probe for the frameless L1 WebView2 surface (issue #113/#120)."""
+    host = Path(__file__).resolve().parents[1] / 'assets' / 'l1-host'
+    try:
+        css = (host / 'host.css').read_text(encoding='utf-8')
+    except Exception as exc:
+        return {'ok': False, 'error': str(exc)}
+    checks = {
+        'l1SurfaceFramelessDefaults': '.l1-surface' in css and 'background: transparent' in css and 'border-radius: 0' in css,
+        'noBackdropFilter': 'backdrop-filter: none' in css,
+    }
+    return {'ok': all(checks.values()), 'checks': checks}
 
 
-def paint_probe(pipe: Pipe, ttl_ms: int) -> None:
+def paint_probe(pipe, ttl_ms: int) -> bool:
     pipe.rpc('layer1.paint', {'op': 'clear_all'})
     pipe.rpc('layer1.paint', {
         'op': 'upsert',
@@ -93,6 +60,25 @@ def paint_probe(pipe: Pipe, ttl_ms: int) -> None:
         'ttlMs': ttl_ms,
         'style': {'accentRgb': [255, 235, 80]},
     })
+    # L1 frameless component probe (issue #113/#120): paint a rich quiz component so the
+    # composition-hosted L1 surface (if ready) is part of the recorded evidence.
+    try:
+        pipe.rpc('layer1.paint', {
+            'op': 'upsert',
+            'id': 'zero-presence-video-l1-quiz',
+            'kind': 'quiz',
+            'content': '',
+            'rect': {'x': 760, 'y': 420, 'width': 240, 'height': 140},
+            'ttlMs': ttl_ms,
+            'quiz': {
+                'question': 'zero presence probe',
+                'options': [{'id': 'a', 'label': 'A'}, {'id': 'b', 'label': 'B'}],
+                'correctIds': ['a'],
+            },
+        })
+        return True
+    except Exception:
+        return False
 
 
 def main() -> int:
@@ -108,12 +94,13 @@ def main() -> int:
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    pipe = Pipe()
+    pipe = PipeClient()
     writer = None
     frames = 0
     started = time.perf_counter()
     painted = False
     cleared = False
+    l1_painted = False
     try:
         first = ImageGrab.grab(all_screens=True)
         width, height = first.size
@@ -130,7 +117,7 @@ def main() -> int:
         while time.perf_counter() - started < args.seconds:
             elapsed = time.perf_counter() - started
             if not painted and elapsed >= 0.8:
-                paint_probe(pipe, int((args.seconds - elapsed + 1.0) * 1000))
+                l1_painted = paint_probe(pipe, int((args.seconds - elapsed + 1.0) * 1000))
                 painted = True
             if not cleared and elapsed >= max(2.0, args.seconds - 1.2):
                 pipe.rpc('layer1.paint', {'op': 'clear_all'})
@@ -156,12 +143,16 @@ def main() -> int:
 
     duration = time.perf_counter() - started
     size_bytes = output.stat().st_size if output.is_file() else 0
+    l1_structural = l1_structural_probe()
     result = {
         'pass': frames >= int(args.seconds * args.fps * 0.65) and size_bytes > 10_000 and painted,
         'output': str(output),
         'frames': frames,
         'durationSeconds': round(duration, 2),
         'sizeBytes': size_bytes,
+        'l1ProbePainted': l1_painted,
+        'l1ProbeStructural': l1_structural,
+        'l1ZeroPresence': 'L1 WebView2 is hosted in the overlay DComp tree; no top-level component window is created. Structural frameless CSS probe included.',
         'note': 'diagnostic capture-visible recording; pair with validate-zero-app-presence.py for style/focus proof',
     }
     print(json.dumps(result, indent=2))

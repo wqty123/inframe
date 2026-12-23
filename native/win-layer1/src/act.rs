@@ -122,7 +122,7 @@ mod platform {
     use crate::protocol::ActionOp;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::System::Com::{
@@ -237,12 +237,12 @@ mod platform {
                         undo,
                     }
                 }
-                "pointer.click" | "keyboard.text" => {
-                    PreparedState::Irreversible(with_prepared_target_hwnd(op))
-                }
-                "keyboard.press" | "pointer.scroll" | "pointer.drag" => {
-                    PreparedState::Irreversible(op.clone())
-                }
+                // Issue #101: every irreversible input kind snapshots its target window
+                // at prepare time (explicit `targetHwnd`, the window under the press/
+                // scroll point, or the foreground window for keyboard input) so commit
+                // can refuse if focus/occlusion moved in between.
+                "pointer.click" | "keyboard.text" | "keyboard.press" | "pointer.scroll"
+                | "pointer.drag" => PreparedState::Irreversible(with_prepared_target_hwnd(op)),
                 kind => return Err(format!("unsupported action kind: {kind}")),
             };
             let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -456,13 +456,36 @@ mod platform {
 
     fn with_prepared_target_hwnd(op: &ActionOp) -> ActionOp {
         let mut op = op.clone();
-        if op.kind == "pointer.click" && payload_isize(&op, "targetHwnd").is_none() {
-            if let (Ok(x), Ok(y)) = (payload_i32(&op, "x"), payload_i32(&op, "y")) {
-                if let Some(hwnd) = window_hwnd_at_point(x, y) {
-                    op.payload
-                        .insert("targetHwnd".into(), serde_json::json!(hwnd));
+        if payload_isize(&op, "targetHwnd").is_some() {
+            return op;
+        }
+        // Issue #101: resolve the target the action will actually land on. Pointer
+        // actions use their press/scroll point; keyboard actions have no point and
+        // target whichever top-level window currently owns the foreground.
+        let point = match op.kind.as_str() {
+            "pointer.click" | "pointer.scroll" => {
+                match (payload_i32(&op, "x"), payload_i32(&op, "y")) {
+                    (Ok(x), Ok(y)) => Some((x, y)),
+                    _ => None,
                 }
             }
+            "pointer.drag" => match (payload_i32(&op, "fromX"), payload_i32(&op, "fromY")) {
+                (Ok(x), Ok(y)) => Some((x, y)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let hwnd = match point {
+            Some((x, y)) => window_hwnd_at_point(x, y),
+            None if op.kind.starts_with("keyboard.") => {
+                let foreground = unsafe { GetForegroundWindow() };
+                (!foreground.0.is_null()).then_some(foreground.0 as isize)
+            }
+            None => None,
+        };
+        if let Some(hwnd) = hwnd {
+            op.payload
+                .insert("targetHwnd".into(), serde_json::json!(hwnd));
         }
         op
     }
@@ -472,110 +495,437 @@ mod platform {
             return Ok(());
         };
         let target = hwnd_from_isize(target_hwnd);
-        if op.kind == "pointer.click" {
-            if let (Ok(x), Ok(y)) = (payload_i32(op, "x"), payload_i32(op, "y")) {
-                return ensure_pointer_target_valid(x, y, Some(target_hwnd));
+        // Issue #101: targetHwnd validation covers every irreversible input kind — not
+        // just click/text. The check runs against the point the action actually uses
+        // (press/scroll point, or the current pointer for coordinate-free scrolls).
+        match op.kind.as_str() {
+            "pointer.click" | "pointer.scroll" => {
+                let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
+                let at = match coords {
+                    (Ok(x), Ok(y)) => Some((x, y)),
+                    // Coordinate-free click/scroll lands at the current pointer.
+                    _ => crate::input_preemption::cursor_position(),
+                };
+                if let Some((x, y)) = at {
+                    return ensure_pointer_target_valid(x, y, Some(target_hwnd));
+                }
+                if !target_root_is_valid(target) {
+                    let reason = "pointer target window is no longer valid".to_string();
+                    note_target_invalid(&reason);
+                    return Err(format!("input.nack: {reason}"));
+                }
+                Ok(())
             }
-        }
-        if op.kind == "keyboard.text" {
-            let foreground = unsafe { GetForegroundWindow() };
-            if target_root_is_valid(target)
-                && !foreground.0.is_null()
-                && same_top_level_window(foreground, target)
-            {
-                return Ok(());
+            "pointer.drag" => {
+                let (Ok(x), Ok(y)) = (payload_i32(op, "fromX"), payload_i32(op, "fromY"))
+                else {
+                    return Ok(());
+                };
+                // The drag starts where the button goes down; the drop destination may
+                // legitimately be another window, so only the press point is validated.
+                ensure_pointer_target_valid(x, y, Some(target_hwnd))
             }
-            let reason = "keyboard target window lost foreground validity".to_string();
-            note_target_invalid(&reason);
-            return Err(format!("input.nack: {reason}"));
+            "keyboard.text" | "keyboard.press" => {
+                let foreground = unsafe { GetForegroundWindow() };
+                if target_root_is_valid(target)
+                    && !foreground.0.is_null()
+                    && same_top_level_window(foreground, target)
+                {
+                    return Ok(());
+                }
+                let reason = "keyboard target window lost foreground validity".to_string();
+                note_target_invalid(&reason);
+                Err(format!("input.nack: {reason}"))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
 
-    /// Zero-cursor, zero-focus click via UIA InvokePattern (standing rule: no operation
-    /// may steal the mouse or focus). Returns true when an invocable element was found at
-    /// the point and the invocation was dispatched — the caller must NOT fall back to
-    /// physical injection in that case.
-    #[cfg(windows)]
-    fn try_uia_invoke_at(x: i32, y: i32) -> bool {
-        std::panic::catch_unwind(|| -> Option<bool> {
-            let automation = uiautomation::UIAutomation::new().ok()?;
-            let element = automation
-                .element_from_point(uiautomation::types::Point::new(x, y))
-                .ok()?;
-            // Walk up the control chain looking for an invocable element: the exact hit
-            // is often a text leaf inside the button.
-            let mut current = Some(element);
-            for _ in 0..6 {
-                let el = current?;
-                // Issue #81: cover the full zero-cursor click surface — buttons expose
-                // Invoke, checkboxes Toggle, list items SelectionItem, tree/dropdown nodes
-                // ExpandCollapse. Try all four before climbing to the parent.
-                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIInvokePattern>() {
-                    return Some(pattern.invoke().is_ok());
-                }
-                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UITogglePattern>() {
-                    return Some(pattern.toggle().is_ok());
-                }
-                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UISelectionItemPattern>() {
-                    return Some(pattern.select().is_ok());
-                }
-                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIExpandCollapsePattern>() {
-                    // Two-state toggle (issue #83): clicking an already-expanded dropdown
-                    // or tree node must collapse it, not blindly re-expand.
-                    use uiautomation::types::ExpandCollapseState;
-                    let state = pattern.get_state().unwrap_or(ExpandCollapseState::Collapsed);
-                    return Some(if state == ExpandCollapseState::Expanded {
-                        pattern.collapse().is_ok()
+    /// Outcome of a zero-cursor UIA click probe (issue #101).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UiaInvokeOutcome {
+        /// A UIA pattern was invoked on the element; the caller must not fall back.
+        Invoked,
+        /// No invocable element was found (or the probe could not run within its
+        /// budget): the caller may use the physical borrow-and-return fallback.
+        NotInvocable,
+        /// The hit element is protected (password/secure) or disabled. A physical
+        /// fallback is forbidden — borrowing the mouse would click a control that must
+        /// not be automated or that cannot be clicked.
+        Refused,
+    }
+
+    /// Reply types carried back from the resident UIA worker thread.
+    enum UiaReply {
+        Invoke(UiaInvokeOutcome),
+        Scroll(bool),
+        Value(bool),
+    }
+
+    enum UiaCommand {
+        InvokeAt {
+            x: i32,
+            y: i32,
+        },
+        ScrollAt {
+            x: i32,
+            y: i32,
+            delta_y: i32,
+            delta_x: i32,
+        },
+        SetValueAt {
+            x: i32,
+            y: i32,
+            text: String,
+        },
+    }
+
+    struct UiaJob {
+        command: UiaCommand,
+        reply: std::sync::mpsc::SyncSender<UiaReply>,
+    }
+
+    struct UiaProbeWorker {
+        jobs: Mutex<std::sync::mpsc::SyncSender<UiaJob>>,
+    }
+
+    /// Issue #101: UIA probes run on one resident COM (MTA) worker thread instead of
+    /// creating a fresh `UIAutomation` (and COM apartment) on every click. Callers wait
+    /// at most `UIA_PROBE_TIMEOUT`; a stuck target trips a short breaker so clicks do
+    /// not each pay the full timeout while the cross-process call is wedged.
+    static UIA_WORKER: OnceLock<Option<UiaProbeWorker>> = OnceLock::new();
+    static UIA_BREAKER_OPEN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    const UIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+    const UIA_BREAKER_COOLDOWN_MS: u64 = 500;
+
+    fn trip_uia_breaker() {
+        let until = crate::overlay::now_ms().saturating_add(UIA_BREAKER_COOLDOWN_MS);
+        UIA_BREAKER_OPEN_UNTIL_MS.store(until, Ordering::Release);
+    }
+
+    fn uia_worker() -> Option<&'static UiaProbeWorker> {
+        UIA_WORKER.get_or_init(spawn_uia_worker).as_ref()
+    }
+
+    fn spawn_uia_worker() -> Option<UiaProbeWorker> {
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<UiaJob>(1);
+        let spawned = std::thread::Builder::new()
+            .name("inframe-uia-act".to_string())
+            .spawn(move || uia_worker_main(job_rx));
+        match spawned {
+            Ok(_) => Some(UiaProbeWorker {
+                jobs: Mutex::new(job_tx),
+            }),
+            Err(err) => {
+                tracing::warn!("failed to spawn resident UIA act worker: {err}");
+                None
+            }
+        }
+    }
+
+    fn uia_worker_main(job_rx: std::sync::mpsc::Receiver<UiaJob>) {
+        let automation = match uiautomation::UIAutomation::new() {
+            Ok(automation) => Some(automation),
+            Err(err) => {
+                tracing::warn!("resident UIA act worker failed to initialize: {err}");
+                None
+            }
+        };
+        while let Ok(job) = job_rx.recv() {
+            let reply = match job.command {
+                UiaCommand::InvokeAt { x, y } => UiaReply::Invoke(
+                    automation
+                        .as_ref()
+                        .map_or(UiaInvokeOutcome::NotInvocable, |automation| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                uia_invoke_at(automation, x, y)
+                            }))
+                            .unwrap_or(UiaInvokeOutcome::NotInvocable)
+                        }),
+                ),
+                UiaCommand::ScrollAt {
+                    x,
+                    y,
+                    delta_y,
+                    delta_x,
+                } => UiaReply::Scroll(automation.as_ref().is_some_and(|automation| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        uia_scroll_at(automation, x, y, delta_y, delta_x)
+                    }))
+                    .unwrap_or(false)
+                })),
+                UiaCommand::SetValueAt { x, y, text } => UiaReply::Value(
+                    automation.as_ref().is_some_and(|automation| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            uia_set_value_at(automation, x, y, &text)
+                        }))
+                        .unwrap_or(false)
+                    }),
+                ),
+            };
+            let _ = job.reply.send(reply);
+        }
+    }
+
+    /// Send one probe to the resident COM worker and wait at most 50ms for the reply.
+    fn send_uia_command(command: UiaCommand) -> Option<UiaReply> {
+        if crate::overlay::now_ms() < UIA_BREAKER_OPEN_UNTIL_MS.load(Ordering::Acquire) {
+            return None;
+        }
+        let worker = uia_worker()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<UiaReply>(1);
+        let job = UiaJob {
+            command,
+            reply: reply_tx,
+        };
+        let queued = match worker.jobs.lock() {
+            // Non-blocking send: a full queue means a previous probe is still wedged
+            // inside the cross-process UIA call — trip the breaker instead of piling up.
+            Ok(jobs) => jobs.try_send(job).is_ok(),
+            Err(_) => false,
+        };
+        if !queued {
+            trip_uia_breaker();
+            return None;
+        }
+        match reply_rx.recv_timeout(UIA_PROBE_TIMEOUT) {
+            Ok(reply) => {
+                UIA_BREAKER_OPEN_UNTIL_MS.store(0, Ordering::Release);
+                Some(reply)
+            }
+            Err(_) => {
+                trip_uia_breaker();
+                None
+            }
+        }
+    }
+
+    /// Run on the resident COM worker: walk the control chain and invoke the first
+    /// invocable pattern. Protected or disabled controls stop the walk with `Refused`.
+    fn uia_invoke_at(
+        automation: &uiautomation::UIAutomation,
+        x: i32,
+        y: i32,
+    ) -> UiaInvokeOutcome {
+        use uiautomation::patterns::{
+            UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITogglePattern,
+        };
+        use uiautomation::types::ExpandCollapseState;
+
+        let Ok(element) = automation.element_from_point(uiautomation::types::Point::new(x, y))
+        else {
+            return UiaInvokeOutcome::NotInvocable;
+        };
+        let Ok(walker) = automation.get_control_view_walker() else {
+            return UiaInvokeOutcome::NotInvocable;
+        };
+        // Walk up the control chain looking for an invocable element: the exact hit
+        // is often a text leaf inside the button.
+        let mut current = Some(element);
+        for _ in 0..6 {
+            let Some(el) = current else { break };
+            // Hard boundaries (issue #101): password/secure fields and disabled
+            // controls are refused, not physically clicked as a "fallback".
+            if el.is_password().unwrap_or(false) || !el.is_enabled().unwrap_or(true) {
+                return UiaInvokeOutcome::Refused;
+            }
+            // Issue #81: cover the full zero-cursor click surface — buttons expose
+            // Invoke, checkboxes Toggle, list items SelectionItem, tree/dropdown nodes
+            // ExpandCollapse. Try all four before climbing to the parent.
+            if let Ok(pattern) = el.get_pattern::<UIInvokePattern>() {
+                return if pattern.invoke().is_ok() {
+                    UiaInvokeOutcome::Invoked
+                } else {
+                    UiaInvokeOutcome::NotInvocable
+                };
+            }
+            if let Ok(pattern) = el.get_pattern::<UITogglePattern>() {
+                return if pattern.toggle().is_ok() {
+                    UiaInvokeOutcome::Invoked
+                } else {
+                    UiaInvokeOutcome::NotInvocable
+                };
+            }
+            if let Ok(pattern) = el.get_pattern::<UISelectionItemPattern>() {
+                return if pattern.select().is_ok() {
+                    UiaInvokeOutcome::Invoked
+                } else {
+                    UiaInvokeOutcome::NotInvocable
+                };
+            }
+            if let Ok(pattern) = el.get_pattern::<UIExpandCollapsePattern>() {
+                // Two-state toggle (issue #83): clicking an already-expanded dropdown
+                // or tree node must collapse it, not blindly re-expand.
+                let state = pattern.get_state().unwrap_or(ExpandCollapseState::Collapsed);
+                let invoked = if state == ExpandCollapseState::Expanded {
+                    pattern.collapse().is_ok()
+                } else {
+                    pattern.expand().is_ok()
+                };
+                return if invoked {
+                    UiaInvokeOutcome::Invoked
+                } else {
+                    UiaInvokeOutcome::NotInvocable
+                };
+            }
+            current = walker.get_parent(&el).ok();
+        }
+        UiaInvokeOutcome::NotInvocable
+    }
+
+    /// Run on the resident COM worker: prefer the target's ScrollPattern over physical
+    /// wheel input (issue #101). Returns true when the scroll was dispatched through UIA.
+    fn uia_scroll_at(
+        automation: &uiautomation::UIAutomation,
+        x: i32,
+        y: i32,
+        delta_y: i32,
+        delta_x: i32,
+    ) -> bool {
+        use uiautomation::patterns::UIScrollPattern;
+        use uiautomation::types::ScrollAmount;
+
+        fn wheel_notches(delta: i32) -> u32 {
+            let magnitude = delta.unsigned_abs();
+            // Same notch convention as the physical wheel path: values below 120 are
+            // already notch counts; larger values are WHEEL_DELTA multiples.
+            let notches = if magnitude < 120 {
+                magnitude
+            } else {
+                (magnitude + 119) / 120
+            };
+            notches.min(10)
+        }
+
+        let vertical_notches = wheel_notches(delta_y);
+        let horizontal_notches = wheel_notches(delta_x);
+        if vertical_notches == 0 && horizontal_notches == 0 {
+            return false;
+        }
+        let Ok(element) = automation.element_from_point(uiautomation::types::Point::new(x, y))
+        else {
+            return false;
+        };
+        let Ok(walker) = automation.get_control_view_walker() else {
+            return false;
+        };
+        let mut current = Some(element);
+        for _ in 0..8 {
+            let Some(el) = current else { break };
+            if let Ok(pattern) = el.get_pattern::<UIScrollPattern>() {
+                let can_vertical = vertical_notches == 0
+                    || pattern.is_vertically_scrollable().unwrap_or(false);
+                let can_horizontal = horizontal_notches == 0
+                    || pattern.is_horizontally_scrollable().unwrap_or(false);
+                if can_vertical && can_horizontal {
+                    // A positive wheel delta scrolls content up → UIA Decrement.
+                    let vertical = if delta_y > 0 {
+                        ScrollAmount::SmallDecrement
+                    } else if delta_y < 0 {
+                        ScrollAmount::SmallIncrement
                     } else {
-                        pattern.expand().is_ok()
-                    });
+                        ScrollAmount::NoAmount
+                    };
+                    let horizontal = if delta_x > 0 {
+                        ScrollAmount::SmallIncrement
+                    } else if delta_x < 0 {
+                        ScrollAmount::SmallDecrement
+                    } else {
+                        ScrollAmount::NoAmount
+                    };
+                    let mut dispatched = true;
+                    for _ in 0..vertical_notches {
+                        if pattern.scroll(ScrollAmount::NoAmount, vertical).is_err() {
+                            dispatched = false;
+                            break;
+                        }
+                    }
+                    if dispatched {
+                        for _ in 0..horizontal_notches {
+                            if pattern.scroll(horizontal, ScrollAmount::NoAmount).is_err() {
+                                dispatched = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Either the pattern scrolled the view or the call failed; in both
+                    // cases there is nothing further to climb for — on failure the
+                    // caller falls back to the physical wheel.
+                    return dispatched;
                 }
-                let walker = automation.get_control_view_walker().ok()?;
-                current = walker.get_parent(&el).ok();
             }
-            None
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+            current = walker.get_parent(&el).ok();
+        }
+        false
     }
 
-    /// Zero-cursor, zero-focus text entry via UIA ValuePattern (issue #80: the production
-    /// act engine must never steal the mouse or focus). Returns true when a value-bearing
-    /// element was found at the point and the text was set — the caller must NOT fall back
-    /// to physical injection in that case.
-    #[cfg(windows)]
-    fn try_uia_set_value_at(x: i32, y: i32, text: &str) -> bool {
-        std::panic::catch_unwind(|| -> Option<bool> {
-            let automation = uiautomation::UIAutomation::new().ok()?;
-            let element = automation
-                .element_from_point(uiautomation::types::Point::new(x, y))
-                .ok()?;
-            let mut current = Some(element);
-            for _ in 0..6 {
-                let el = current?;
-                // Password fields are a hard boundary (issue #81): never write into them
-                // through automation, and report the protection verdict distinctly so the
-                // caller cannot fall back to physical keystrokes either.
-                if el.is_password().unwrap_or(false) {
-                    return Some(false);
-                }
-                if let Ok(pattern) = el.get_pattern::<uiautomation::patterns::UIValuePattern>() {
-                    if pattern.is_readonly().unwrap_or(false) {
-                        return Some(false);
-                    }
-                    return Some(pattern.set_value(text).is_ok());
-                }
-                let walker = automation.get_control_view_walker().ok()?;
-                current = walker.get_parent(&el).ok();
+    /// Run on the resident COM worker: zero-cursor, zero-focus text entry via the UIA
+    /// ValuePattern (issue #80). Password/readonly/disabled targets return false so the
+    /// caller refuses instead of blind-typing into the foreground window.
+    fn uia_set_value_at(
+        automation: &uiautomation::UIAutomation,
+        x: i32,
+        y: i32,
+        text: &str,
+    ) -> bool {
+        use uiautomation::patterns::UIValuePattern;
+
+        let Ok(element) = automation.element_from_point(uiautomation::types::Point::new(x, y))
+        else {
+            return false;
+        };
+        let Ok(walker) = automation.get_control_view_walker() else {
+            return false;
+        };
+        let mut current = Some(element);
+        for _ in 0..6 {
+            let Some(el) = current else { break };
+            // Password fields are a hard boundary (issue #81): never write into them
+            // through automation, and report the protection verdict distinctly so the
+            // caller cannot fall back to physical keystrokes either.
+            if el.is_password().unwrap_or(false) || !el.is_enabled().unwrap_or(true) {
+                return false;
             }
-            None
-        })
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+            if let Ok(pattern) = el.get_pattern::<UIValuePattern>() {
+                if pattern.is_readonly().unwrap_or(false) {
+                    return false;
+                }
+                return pattern.set_value(text).is_ok();
+            }
+            current = walker.get_parent(&el).ok();
+        }
+        false
+    }
+
+    fn try_uia_invoke_at(x: i32, y: i32) -> UiaInvokeOutcome {
+        match send_uia_command(UiaCommand::InvokeAt { x, y }) {
+            Some(UiaReply::Invoke(outcome)) => outcome,
+            _ => UiaInvokeOutcome::NotInvocable,
+        }
+    }
+
+    fn try_uia_scroll_at(x: i32, y: i32, delta_y: i32, delta_x: i32) -> bool {
+        matches!(
+            send_uia_command(UiaCommand::ScrollAt {
+                x,
+                y,
+                delta_y,
+                delta_x
+            }),
+            Some(UiaReply::Scroll(true))
+        )
+    }
+
+    fn try_uia_set_value_at(x: i32, y: i32, text: &str) -> bool {
+        matches!(
+            send_uia_command(UiaCommand::SetValueAt {
+                x,
+                y,
+                text: text.to_string(),
+            }),
+            Some(UiaReply::Value(true))
+        )
     }
 
     /// Key name → PS/2 scan code (set 1) for CUA keyboard.press chords. `e0` marks
@@ -694,6 +1044,44 @@ mod platform {
         Ok(())
     }
 
+    /// RAII left-button release for drags (issue #101): once the button-down has been
+    /// injected, every exit — step injection error, physical-input preemption, panic
+    /// unwinding — must release it, otherwise the desktop is left with a stuck button.
+    struct ButtonReleaseGuard {
+        button: &'static str,
+        armed: bool,
+    }
+
+    impl ButtonReleaseGuard {
+        fn new(button: &'static str) -> Self {
+            Self {
+                button,
+                armed: true,
+            }
+        }
+
+        /// Explicit release. On failure the guard stays armed so `Drop` retries once.
+        fn release(mut self) -> Result<(), String> {
+            let result = crate::input_preemption::inject_mouse_button_tagged(self.button, false);
+            if result.is_ok() {
+                self.armed = false;
+            }
+            result
+        }
+    }
+
+    impl Drop for ButtonReleaseGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Err(err) =
+                    crate::input_preemption::inject_mouse_button_tagged(self.button, false)
+                {
+                    tracing::warn!(error = %err, "failed to release drag button after abort");
+                }
+            }
+        }
+    }
+
     fn execute_irreversible(op: &ActionOp) -> Result<(), String> {
         match op.kind.as_str() {
             "pointer.click" => {
@@ -705,9 +1093,19 @@ mod platform {
                 let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
                 if let (Ok(x), Ok(y)) = coords {
                     // UIA-first execution (standing rule: operations never steal the mouse
-                    // or focus). Physical injection is the borrow-and-return last resort.
-                    if button == "left" && try_uia_invoke_at(x, y) {
-                        return Ok(());
+                    // or focus). Physical injection is the borrow-and-return last resort —
+                    // but only when UIA did not positively refuse a protected/disabled
+                    // control (issue #101).
+                    if button == "left" {
+                        match try_uia_invoke_at(x, y) {
+                            UiaInvokeOutcome::Invoked => return Ok(()),
+                            UiaInvokeOutcome::Refused => {
+                                return Err(format!(
+                                    "pointer.click target at ({x},{y}) is a protected or disabled control; refusing physical fallback"
+                                ));
+                            }
+                            UiaInvokeOutcome::NotInvocable => {}
+                        }
                     }
                     physical_click_borrowed(x, y, button)?;
                 } else {
@@ -757,6 +1155,20 @@ mod platform {
                 // matching the click contract; coordinate-free scroll goes to the pointer's
                 // current position.
                 let coords = (payload_i32(op, "x"), payload_i32(op, "y"));
+                // UIA ScrollPattern first (issue #101): zero cursor movement and no
+                // synthetic wheel when the target exposes a scrollable pattern. A
+                // coordinate-free scroll probes whatever sits under the pointer.
+                if delta_y != 0 || delta_x != 0 {
+                    let probe = match coords {
+                        (Ok(x), Ok(y)) => Some((x, y)),
+                        _ => crate::input_preemption::cursor_position(),
+                    };
+                    if let Some((x, y)) = probe {
+                        if try_uia_scroll_at(x, y, delta_y, delta_x) {
+                            return Ok(());
+                        }
+                    }
+                }
                 if let (Ok(x), Ok(y)) = coords {
                     let original = crate::input_preemption::cursor_position().unwrap_or((x, y));
                     crate::input_preemption::inject_mouse_move_tagged(x, y)?;
@@ -775,16 +1187,30 @@ mod platform {
                 // interpolated path (drag-and-drop needs intermediate moves), release at
                 // target, restore the original cursor position.
                 let original = crate::input_preemption::cursor_position().unwrap_or((from_x, from_y));
+                let preempt_baseline = crate::input_preemption::physical_input_seq();
                 crate::input_preemption::inject_mouse_move_tagged(from_x, from_y)?;
+                if crate::input_preemption::physical_input_seq() != preempt_baseline {
+                    // Physical input interrupted the approach before the press: never
+                    // start a drag the user did not intend.
+                    let _ = crate::input_preemption::inject_mouse_move_tagged(original.0, original.1);
+                    return Ok(());
+                }
                 crate::input_preemption::inject_mouse_button_tagged("left", true)?;
+                // From here on the left button is held: the guard releases it on every
+                // exit path (issue #101).
+                let guard = ButtonReleaseGuard::new("left");
                 const STEPS: i32 = 8;
                 for step in 1..=STEPS {
+                    if crate::input_preemption::physical_input_seq() != preempt_baseline {
+                        tracing::info!("pointer.drag aborted mid-flight: physical input preempted");
+                        break;
+                    }
                     let ix = from_x + (to_x - from_x) * step / STEPS;
                     let iy = from_y + (to_y - from_y) * step / STEPS;
                     crate::input_preemption::inject_mouse_move_tagged(ix, iy)?;
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
-                crate::input_preemption::inject_mouse_button_tagged("left", false)?;
+                guard.release()?;
                 crate::input_preemption::inject_mouse_move_tagged(original.0, original.1)?;
             }
             kind => return Err(format!("unsupported irreversible action kind: {kind}")),
@@ -925,6 +1351,67 @@ mod platform {
                 .SetPosition(undo.position)
                 .map_err(|err| format!("wallpaper position rollback failed: {err}"))?;
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod platform_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn irreversible_op(kind: &str, payload: serde_json::Value) -> ActionOp {
+            ActionOp {
+                id: "a".into(),
+                kind: kind.into(),
+                summary: "test".into(),
+                target_kind: None,
+                irreversible: true,
+                payload: payload.as_object().cloned().unwrap_or_default(),
+            }
+        }
+
+        fn assert_invalid_target_refused(op: &ActionOp) {
+            let err = ensure_irreversible_target_valid(op)
+                .expect_err("stale/invalid targetHwnd must be refused");
+            assert!(err.contains("input.nack"), "{}: {err}", op.kind);
+        }
+
+        #[test]
+        fn target_validation_covers_keyboard_press_pointer_scroll_and_drag() {
+            let stale = json!(0x7fff_fff0isize);
+            assert_invalid_target_refused(&irreversible_op(
+                "keyboard.press",
+                json!({"keys": "ctrl+c", "targetHwnd": stale}),
+            ));
+            assert_invalid_target_refused(&irreversible_op(
+                "pointer.scroll",
+                json!({"deltaY": 1, "x": 10, "y": 10, "targetHwnd": stale}),
+            ));
+            // Coordinate-free scrolls land at the current pointer position and must
+            // still reject a stale target.
+            assert_invalid_target_refused(&irreversible_op(
+                "pointer.scroll",
+                json!({"deltaY": 1, "targetHwnd": stale}),
+            ));
+            assert_invalid_target_refused(&irreversible_op(
+                "pointer.drag",
+                json!({"fromX": 10, "fromY": 10, "toX": 50, "toY": 50, "targetHwnd": stale}),
+            ));
+        }
+
+        #[test]
+        fn prepare_snapshot_keeps_explicit_target_for_newly_covered_kinds() {
+            for (kind, payload) in [
+                ("keyboard.press", json!({"keys": "enter", "targetHwnd": 42})),
+                ("pointer.scroll", json!({"deltaY": 1, "x": 1, "y": 1, "targetHwnd": 42})),
+                (
+                    "pointer.drag",
+                    json!({"fromX": 1, "fromY": 1, "toX": 2, "toY": 2, "targetHwnd": 42}),
+                ),
+            ] {
+                let prepared = with_prepared_target_hwnd(&irreversible_op(kind, payload));
+                assert_eq!(payload_isize(&prepared, "targetHwnd"), Some(42), "{kind}");
+            }
         }
     }
 }

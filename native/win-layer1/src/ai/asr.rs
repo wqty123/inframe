@@ -64,6 +64,27 @@ pub(crate) fn clean_token(token: &str) -> String {
     token.replace('▁', " ").trim().to_string()
 }
 
+/// True when a candidate phrase is a whole SentencePiece word, not a substring of a
+/// longer ASCII word (issue #107). A match must start at a `▁` word boundary (checked
+/// by the caller) and end before a continuation piece — the next piece starts with an
+/// ASCII alphanumeric character and has no `▁` marker. CJK pieces carry no marker, so
+/// the end-boundary rule applies only to matches that contain ASCII letters.
+fn ends_on_word_boundary(tokens: &[String], end: usize, text: &str) -> bool {
+    if !text.chars().any(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    match tokens.get(end + 1).map(String::as_str) {
+        None => true,
+        Some(next) => {
+            next.starts_with('▁')
+                || !next
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        }
+    }
+}
+
 /// Extracts deictic phrases from sherpa token streams. This intentionally scans short token
 /// windows because BPE/CJK tokenization does not map one-to-one to spoken deictic words.
 pub fn extract_deictic_events(
@@ -112,9 +133,9 @@ pub fn extract_deictic_events(
             phrase.push_str(&part);
             let compact = phrase.replace(' ', "");
             let spaced = phrase.trim().to_string();
-            if is_deictic_word(&compact) {
+            if is_deictic_word(&compact) && ends_on_word_boundary(tokens, end, &compact) {
                 matched = Some((compact, end));
-            } else if is_deictic_word(&spaced) {
+            } else if is_deictic_word(&spaced) && ends_on_word_boundary(tokens, end, &spaced) {
                 matched = Some((spaced, end));
             }
         }
@@ -822,8 +843,18 @@ impl Drop for SherpaStreamingAsr {
     }
 }
 
-/// Loads sherpa-onnx once for the process. Store the result in a `Box::leak` or static owner and
-/// pass the reference to `SherpaStreamingAsr::create`; ASR sessions borrow it for their lifetime.
+/// Loads sherpa-onnx once for the process and caches it in a `OnceLock` (issue #107)
+/// instead of leaking each call's `Box` (which re-loaded the DLL on every call). ASR
+/// sessions borrow the returned `'static` reference for their lifetime.
 pub fn load_sherpa_api(path: impl AsRef<Path>) -> AiResult<&'static SherpaApi> {
-    Ok(Box::leak(Box::new(SherpaApi::load(path)?)))
+    static SHERPA_API: std::sync::OnceLock<SherpaApi> = std::sync::OnceLock::new();
+    if let Some(api) = SHERPA_API.get() {
+        return Ok(api);
+    }
+    let loaded = SherpaApi::load(path)?;
+    // Another thread may have won the race; keep the first loaded instance and drop ours.
+    let _ = SHERPA_API.set(loaded);
+    SHERPA_API
+        .get()
+        .ok_or_else(|| AiError::Sherpa("sherpa-onnx API cache unavailable".into()))
 }

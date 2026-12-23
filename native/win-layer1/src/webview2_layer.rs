@@ -7,7 +7,13 @@
 //!   WS_EX_NOACTIVATE and z-order occlusion clipping for free.
 //! - `DefaultBackgroundColor` is fully transparent so page content blends into the host
 //!   document like ink; host surface colors flow in through CSS variables (follow-up).
-//! - Mouse input is not forwarded in this slice; the overlay stays 100% click-through.
+//! - Mouse input for interactive components is forwarded through SendMouseInput with
+//!   virtual-desktop-relative coordinates and live MK_* modifier flags.
+//!
+//! Planned follow-ups (documented, not required for the current slice): serve the L1
+//! host page through `SetVirtualHostNameToFolderMapping` instead of a `file:///` URL
+//! (stable origin for CSP/storage), and use `CreateSharedBuffer` for large component
+//! payloads instead of JSON web messages.
 //!
 //! Crate version seam: `webview2-com` pins windows 0.61/0.62 while the daemon uses 0.101.
 //! COM interfaces are ABI-stable vtables, so the boundary crosses as raw pointers only.
@@ -15,18 +21,18 @@
 
 #[cfg(windows)]
 mod platform {
-    use std::sync::mpsc;
+    use std::borrow::Cow;
 
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2CompositionController,
-        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment3,
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2CompositionController,
+        ICoreWebView2Controller2, ICoreWebView2Environment3,
     };
     use webview2_com::{
         CreateCoreWebView2CompositionControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler,
     };
     use windows062::core::Interface;
-    use windows062::Win32::Foundation::{E_POINTER, HWND};
+    use windows062::Win32::Foundation::HWND;
 
     thread_local! {
         static WV2_WEBVIEW: std::cell::RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2>> =
@@ -35,6 +41,28 @@ mod platform {
             const { std::cell::RefCell::new(None) };
         static WV2_COMPOSITION_CONTROLLER: std::cell::RefCell<Option<ICoreWebView2CompositionController>> =
             const { std::cell::RefCell::new(None) };
+        /// Managed WebMessageReceived subscription (issue #110): owns the token and
+        /// removes the handler when the overlay thread (and with it this TLS) goes
+        /// away, instead of leaking the COM registration for process lifetime.
+        static WV2_SUBSCRIPTION: std::cell::RefCell<Option<WebMessageSubscription>> =
+            const { std::cell::RefCell::new(None) };
+        /// True once asynchronous creation has been dispatched (guards duplicate
+        /// try_create calls while the environment/controller callbacks are in flight).
+        static WV2_CREATE_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// RAII wrapper for the WebView2 event token returned by add_WebMessageReceived.
+    struct WebMessageSubscription {
+        webview: ICoreWebView2,
+        token: i64,
+    }
+
+    impl Drop for WebMessageSubscription {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.webview.remove_WebMessageReceived(self.token);
+            }
+        }
     }
 
     /// Page-readiness gate (issue #81): messages posted before the host page signals
@@ -64,6 +92,12 @@ mod platform {
     /// (kind, mouseData, x, y) — mouseData carries wheel deltas for 522/526.
     static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<(i32, i32, i32, i32)>> =
         std::sync::Mutex::new(Vec::new());
+
+    const MOUSE_FORWARD_QUEUE_CAPACITY: usize = 256;
+    const OUTBOX_CAPACITY: usize = 256;
+    /// WM_LBUTTONUP: must never be dropped by a full queue or the page stays stuck
+    /// in a pressed/dragging state (issue #110).
+    const MOUSE_KIND_LBUTTON_UP: i32 = 514;
 
     pub fn replace_hit_regions(regions: Vec<HitRegion>) {
         // Unified claim snapshot (issue #97): regions become TTL'd claims read
@@ -99,33 +133,202 @@ mod platform {
     }
 
     fn queue_mouse_forward_data(kind: i32, data: i32, x: i32, y: i32) {
+        // Hook coordinates are virtual-screen physical pixels; WebView2 expects
+        // client coordinates relative to the L1 surface (which spans the virtual
+        // desktop from its origin). Subtract the virtual origin consistently so
+        // monitors left/above the primary (negative origin) hit the right components
+        // (issue #110).
+        let (origin_x, origin_y) = virtual_origin();
+        let item = (
+            kind,
+            data,
+            surface_coord(x, origin_x),
+            surface_coord(y, origin_y),
+        );
         let mut queued = false;
         if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
-            if queue.len() < 256 {
-                queue.push((kind, data, x, y));
-                queued = true;
-            }
+            queued = push_mouse_forward(&mut queue, item);
         }
         if queued {
             crate::overlay::request_repaint();
         }
     }
 
+    /// Subtract the virtual-desktop origin from a physical screen coordinate.
+    fn surface_coord(value: i32, origin: i32) -> i32 {
+        value.saturating_sub(origin)
+    }
+
+    fn virtual_origin() -> (i32, i32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            )
+        }
+    }
+
+    // MK_* button/modifier bits; identical to COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS.
+    const MK_LBUTTON: i32 = 0x0001;
+    const MK_RBUTTON: i32 = 0x0002;
+    const MK_SHIFT: i32 = 0x0004;
+    const MK_CONTROL: i32 = 0x0008;
+    const MK_MBUTTON: i32 = 0x0010;
+    const MK_XBUTTON1: i32 = 0x0020;
+    const MK_XBUTTON2: i32 = 0x0040;
+
+    /// Snapshot the physical MK_* modifier/button state for SendMouseInput (issue
+    /// #110): without it every forwarded click reaches the page with Shift/Ctrl and
+    /// multi-select modifiers cleared, breaking shift-click and drag state.
+    fn current_mk_flags() -> i32 {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
+            VK_XBUTTON1, VK_XBUTTON2,
+        };
+        let down = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+            (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0
+        };
+        let mut flags = 0;
+        if down(VK_LBUTTON) {
+            flags |= MK_LBUTTON;
+        }
+        if down(VK_RBUTTON) {
+            flags |= MK_RBUTTON;
+        }
+        if down(VK_SHIFT) {
+            flags |= MK_SHIFT;
+        }
+        if down(VK_CONTROL) {
+            flags |= MK_CONTROL;
+        }
+        if down(VK_MBUTTON) {
+            flags |= MK_MBUTTON;
+        }
+        if down(VK_XBUTTON1) {
+            flags |= MK_XBUTTON1;
+        }
+        if down(VK_XBUTTON2) {
+            flags |= MK_XBUTTON2;
+        }
+        flags
+    }
+
+    fn push_mouse_forward(
+        queue: &mut Vec<(i32, i32, i32, i32)>,
+        item: (i32, i32, i32, i32),
+    ) -> bool {
+        if queue.len() < MOUSE_FORWARD_QUEUE_CAPACITY {
+            queue.push(item);
+            return true;
+        }
+        if item.0 != MOUSE_KIND_LBUTTON_UP {
+            return false;
+        }
+        // Critical event on a full queue: evict an older non-critical entry so the
+        // button-up is delivered (and the ring never needs to grow unboundedly).
+        if let Some(position) = queue
+            .iter()
+            .position(|entry| entry.0 != MOUSE_KIND_LBUTTON_UP)
+        {
+            queue.remove(position);
+            queue.push(item);
+            return true;
+        }
+        // Every queued entry is critical: deliver rather than lose the release.
+        queue.push(item);
+        true
+    }
+
+    /// True for outbox messages that must survive a full queue (issue #110):
+    /// lifecycle remove/clear and ink teardown are safety-critical — dropping them
+    /// leaves ghost DOM or a stuck ink session in the host page.
+    fn is_critical_outbox_message(json: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+            return false;
+        };
+        let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let op = value.get("op").and_then(|o| o.as_str()).unwrap_or("");
+        match kind {
+            "ink_deactivate" | "remove" | "clear" | "clear_all" => true,
+            "lifecycle" => matches!(op, "remove" | "clear" | "clear_all" | "cancel" | "cancelled"),
+            _ => false,
+        }
+    }
+
+    /// Extract the component payload of a host `interaction` event (issue #110/#113).
+    /// The page may put it under "data" and/or at the top level alongside envelope
+    /// fields; prefer "data" (non-null) and otherwise strip the envelope keys.
+    fn interaction_payload(value: &serde_json::Value) -> Option<serde_json::Value> {
+        if let Some(data) = value.get("data") {
+            if !data.is_null() {
+                return Some(data.clone());
+            }
+        }
+        let object = value.as_object()?;
+        let mut payload = serde_json::Map::new();
+        for (key, entry) in object {
+            if matches!(
+                key.as_str(),
+                "kind" | "cardId" | "card_id" | "action" | "selectedIds" | "selected_ids" | "data"
+            ) {
+                continue;
+            }
+            payload.insert(key.clone(), entry.clone());
+        }
+        if payload.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(payload))
+        }
+    }
+
+    fn push_outbox_message(outbox: &mut Vec<Cow<'static, str>>, message: Cow<'static, str>) -> bool {
+        if outbox.len() < OUTBOX_CAPACITY {
+            outbox.push(message);
+            return true;
+        }
+        if !is_critical_outbox_message(&message) {
+            return false;
+        }
+        if let Some(position) = outbox
+            .iter()
+            .position(|queued| !is_critical_outbox_message(queued))
+        {
+            outbox.remove(position);
+            outbox.push(message);
+            return true;
+        }
+        // All queued messages are critical: never drop a remove/clear/ink teardown.
+        outbox.push(message);
+        true
+    }
+
     /// Cross-thread render outbox: IPC handlers on any thread queue component JSON here,
     /// the overlay thread drains it inside its message loop and posts into the page.
     /// WebView2 objects may only be touched on the creating thread, which is why the
     /// indirection exists.
-    static WV2_OUTBOX: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static WV2_OUTBOX: std::sync::Mutex<Vec<Cow<'static, str>>> = std::sync::Mutex::new(Vec::new());
 
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
     pub fn queue_json(json: String) {
+        enqueue_outbox(Cow::Owned(json));
+    }
+
+    /// Zero-allocation variant for static JSON (e.g. the Esc forward constant on the
+    /// global keyboard hook path, issue #111/#125): borrows the literal instead of
+    /// allocating a String per key event.
+    pub fn queue_static_json(json: &'static str) {
+        enqueue_outbox(Cow::Borrowed(json));
+    }
+
+    fn enqueue_outbox(message: Cow<'static, str>) {
         let mut queued = false;
         if let Ok(mut outbox) = WV2_OUTBOX.lock() {
-            // Bound the queue: a wedged overlay thread must not grow memory without limit.
-            if outbox.len() < 256 {
-                outbox.push(json);
-                queued = true;
-            }
+            // Bound the queue but never drop critical teardown events (issue #110).
+            queued = push_outbox_message(&mut outbox, message);
         }
         if queued {
             // The overlay thread sleeps in GetMessageW between paints — without a wake
@@ -156,11 +359,12 @@ mod platform {
                 WV2_COMPOSITION_CONTROLLER.with(|ccell| {
                     let cborrow = ccell.borrow();
                     let Some(composition) = cborrow.as_ref() else { return };
+                    let virtual_keys = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(current_mk_flags());
                     for (kind, data, x, y) in forwards.iter().copied() {
                         unsafe {
                             if let Err(e) = composition.SendMouseInput(
                                 COREWEBVIEW2_MOUSE_EVENT_KIND(kind),
-                                COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
+                                virtual_keys,
                                 data as u32,
                                 windows062::Win32::Foundation::POINT { x, y },
                             ) {
@@ -174,10 +378,10 @@ mod platform {
         }
         // Hold everything until the page signals readiness (issue #81): draining into a
         // scriptless page silently destroys the first paint batch.
-        if !PAGE_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        if !PAGE_READY.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let drained: Vec<String> = match WV2_OUTBOX.lock() {
+        let drained: Vec<Cow<'static, str>> = match WV2_OUTBOX.lock() {
             Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
             _ => return,
         };
@@ -189,7 +393,7 @@ mod platform {
             };
             tracing::debug!(count = drained.len(), "L1 pump: posting to host page");
             for json in drained {
-                let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
+                let wide: Vec<u16> = json.as_ref().encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
                     if let Err(e) = webview.PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr())) {
                         tracing::warn!("L1 host page postMessage failed: {e}");
@@ -271,96 +475,134 @@ mod platform {
         });
     }
 
-    /// Live composition-layer state. Dropping the controller tears the WebView down, so the
-    /// layer handle is intentionally leaked into the overlay's lifetime for now — the slice
-    /// lives and dies with the overlay window itself.
+    /// Live composition-layer handle (issue #110): creation is asynchronous, so this
+    /// handle only confirms a creation request was accepted; the controller/webview
+    /// live in overlay-thread TLS once the async callbacks complete.
     pub struct WebView2Layer {
-        _controller: ICoreWebView2CompositionController,
+        _private: (),
     }
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Create the transparent composition-hosted WebView2 inside the overlay's DComp tree.
-    /// Must be called on the overlay UI thread (it owns the message pump WebView2 callbacks
-    /// marshal to). `root_visual_raw` is the daemon's `IDCompositionVisual` pointer for the
-    /// L1 container visual; COM vtables are ABI-stable so the cross-crate-version pointer
-    /// pass is sound — the WebView2 only ever AddRef/Release/calls through the vtable.
-    ///
-    /// Errors are non-fatal by design: hosts without the WebView2 runtime simply fall back
-    /// to the pure-D2D overlay, so callers log and continue.
+    /// Kick off transparent composition-hosted WebView2 creation inside the overlay's
+    /// DComp tree (issue #110). Returns immediately — environment/controller creation
+    /// is fully asynchronous and completes on the overlay thread's message pump, so
+    /// present_frame() is never blocked by WebView2 cold start. Must be called on the
+    /// overlay UI thread. `root_visual_raw` is the daemon's `IDCompositionVisual`
+    /// pointer for the L1 container visual; COM vtables are ABI-stable so the
+    /// cross-crate-version pointer pass is sound — we AddRef and hold it until the
+    /// asynchronous SetRootVisualTarget call.
     pub fn try_create(
         overlay_hwnd: isize,
         root_visual_raw: *mut core::ffi::c_void,
     ) -> Result<WebView2Layer, String> {
+        if overlay_hwnd == 0 || root_visual_raw.is_null() {
+            return Err("invalid overlay window or L1 visual pointer".into());
+        }
+        if WV2_CREATE_STARTED.with(|started| started.replace(true)) {
+            return Ok(WebView2Layer { _private: () });
+        }
+        let visual = unsafe {
+            let raw = windows062::core::IUnknown::from_raw(root_visual_raw as *mut _);
+            let held = raw.clone();
+            std::mem::forget(raw);
+            held
+        };
+        match start_environment_creation(overlay_hwnd, visual) {
+            Ok(()) => Ok(WebView2Layer { _private: () }),
+            Err(err) => {
+                WV2_CREATE_STARTED.with(|started| started.set(false));
+                Err(err)
+            }
+        }
+    }
+
+    fn start_environment_creation(
+        parent_raw: isize,
+        visual: windows062::core::IUnknown,
+    ) -> Result<(), String> {
+        // Explicit user-data folder (issue #81): null makes WebView2 write beside the
+        // executable, which is read-only under Program Files and lock-conflicts across
+        // concurrent test runs.
+        let udf = std::env::var("LOCALAPPDATA")
+            .map(|dir| format!("{dir}\\Inframe\\WebView2"))
+            .unwrap_or_else(|_| "C:\\Temp\\Inframe\\WebView2".to_string());
+        let udf_wide = wide(&udf);
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |error_code, environment| {
+                if let Err(err) = error_code {
+                    tracing::warn!("webview2 environment creation failed: {err}");
+                    return Ok(());
+                }
+                let Some(environment) = environment else {
+                    tracing::warn!("webview2 environment creation returned null");
+                    return Ok(());
+                };
+                let environment3: ICoreWebView2Environment3 = match environment.cast() {
+                    Ok(env) => env,
+                    Err(err) => {
+                        tracing::warn!("ICoreWebView2Environment3 unavailable (runtime too old): {err}");
+                        return Ok(());
+                    }
+                };
+                let parent = HWND(parent_raw as *mut core::ffi::c_void);
+                let visual_for_controller = visual.clone();
+                let controller_handler =
+                    CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
+                        move |error_code, controller| {
+                            if let Err(err) = error_code {
+                                tracing::warn!("webview2 composition controller creation failed: {err}");
+                                return Ok(());
+                            }
+                            let Some(controller) = controller else {
+                                tracing::warn!("webview2 composition controller creation returned null");
+                                return Ok(());
+                            };
+                            if let Err(err) =
+                                finish_controller_setup(controller, parent, visual_for_controller)
+                            {
+                                tracing::warn!("L1 WebView2 composition controller setup failed: {err}");
+                            }
+                            Ok(())
+                        },
+                    ));
+                if let Err(err) = unsafe {
+                    environment3.CreateCoreWebView2CompositionController(parent, &controller_handler)
+                } {
+                    tracing::warn!("composition controller creation dispatch failed: {err}");
+                }
+                Ok(())
+            },
+        ));
         unsafe {
-            let parent = HWND(overlay_hwnd as *mut core::ffi::c_void);
+            CreateCoreWebView2EnvironmentWithOptions(
+                windows062::core::PCWSTR::null(),
+                windows062::core::PCWSTR::from_raw(udf_wide.as_ptr()),
+                None,
+                &handler,
+            )
+            .map_err(|err| format!("webview2 environment creation dispatch failed: {err}"))?;
+        }
+        Ok(())
+    }
 
-            let environment = {
-                let (tx, rx) = mpsc::channel();
-                CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-                    Box::new(|handler| {
-                        // Explicit user-data folder (issue #81): null makes WebView2 write
-                        // beside the executable, which is read-only under Program Files and
-                        // lock-conflicts across concurrent test runs.
-                        let udf = std::env::var("LOCALAPPDATA")
-                            .map(|dir| format!("{dir}\\Inframe\\WebView2"))
-                            .unwrap_or_else(|_| "C:\\Temp\\Inframe\\WebView2".to_string());
-                        let udf_wide: Vec<u16> = udf.encode_utf16().chain(std::iter::once(0)).collect();
-                        CreateCoreWebView2EnvironmentWithOptions(
-                            windows062::core::PCWSTR::null(),
-                            windows062::core::PCWSTR::from_raw(udf_wide.as_ptr()),
-                            None,
-                            &handler,
-                        )
-                        .map_err(webview2_com::Error::WindowsError)
-                    }),
-                    Box::new(move |error_code, environment| {
-                        error_code?;
-                        tx.send(environment.ok_or_else(|| windows062::core::Error::from(E_POINTER)))
-                            .map_err(|_| windows062::core::Error::from(E_POINTER))?;
-                        Ok(())
-                    }),
-                )
-                .map_err(|err| format!("webview2 environment creation dispatch failed: {err}"))?;
-                webview2_com::wait_with_pump(rx)
-                    .map_err(|err| format!("webview2 environment creation failed: {err}"))?
-                    .map_err(|err| format!("webview2 environment result error: {err}"))?
-            };
-
-            let environment3: ICoreWebView2Environment3 = environment
-                .cast()
-                .map_err(|err| format!("ICoreWebView2Environment3 unavailable (runtime too old): {err}"))?;
-
-            let controller = {
-                let (tx, rx) = mpsc::channel();
-                CreateCoreWebView2CompositionControllerCompletedHandler::wait_for_async_operation(
-                    Box::new(move |handler| {
-                        environment3
-                            .CreateCoreWebView2CompositionController(parent, &handler)
-                            .map_err(webview2_com::Error::WindowsError)
-                    }),
-                    Box::new(move |error_code, controller| {
-                        error_code?;
-                        tx.send(controller.ok_or_else(|| windows062::core::Error::from(E_POINTER)))
-                            .map_err(|_| windows062::core::Error::from(E_POINTER))?;
-                        Ok(())
-                    }),
-                )
-                .map_err(|err| format!("composition controller dispatch failed: {err}"))?;
-                webview2_com::wait_with_pump(rx)
-                    .map_err(|err| format!("composition controller creation failed: {err}"))?
-                    .map_err(|err| format!("composition controller result error: {err}"))?
-            };
-
+    /// Finish mounting the composition controller into the overlay's DComp tree. Runs
+    /// asynchronously on the overlay thread from the controller-created callback.
+    fn finish_controller_setup(
+        controller: ICoreWebView2CompositionController,
+        _parent: HWND,
+        visual_unknown: windows062::core::IUnknown,
+    ) -> Result<(), String> {
+        unsafe {
             // Hand the L1 container visual to WebView2. The visual was created by the
             // daemon's own DComp device — same device, same thread — so the composition
-            // controller can mount its swapchain tree underneath.
-            let visual_unknown = windows062::core::IUnknown::from_raw(root_visual_raw as *mut _);
-            let visual_result = controller.SetRootVisualTarget(&visual_unknown);
-            std::mem::forget(visual_unknown);
-            visual_result
+            // controller can mount its swapchain tree underneath. `visual_unknown` is
+            // our own held reference and is released when this function returns;
+            // SetRootVisualTarget keeps its own AddRef.
+            controller
+                .SetRootVisualTarget(&visual_unknown)
                 .map_err(|err| format!("SetRootVisualTarget failed: {err}"))?;
 
             // True transparency: page content composes over the host document like ink.
@@ -393,16 +635,14 @@ mod platform {
             // Bounds + visibility (issue #81): a fresh composition controller defaults to
             // a 0x0 invisible rect — without this nothing ever reaches the screen. The
             // overlay spans the full virtual screen, so the L1 surface matches it.
-            let (vw, vh) = unsafe {
-                (
-                    windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                        windows::Win32::UI::WindowsAndMessaging::SM_CXVIRTUALSCREEN,
-                    ),
-                    windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                        windows::Win32::UI::WindowsAndMessaging::SM_CYVIRTUALSCREEN,
-                    ),
-                )
-            };
+            let (vw, vh) = (
+                windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows::Win32::UI::WindowsAndMessaging::SM_CXVIRTUALSCREEN,
+                ),
+                windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows::Win32::UI::WindowsAndMessaging::SM_CYVIRTUALSCREEN,
+                ),
+            );
             let bounds = windows062::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
@@ -434,7 +674,6 @@ mod platform {
             // layer, same as the controller.
             let handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
                 if let Some(args) = args {
-                    unsafe {
                         let mut raw = windows062::core::PWSTR::null();
                         if args.WebMessageAsJson(&mut raw).is_ok() && !raw.is_null() {
                             let message = webview2_com::take_pwstr(raw);
@@ -481,8 +720,12 @@ mod platform {
                                     replace_hit_regions(regions);
                                 }
                                 if kind == "host_ready" {
-                                    PAGE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    PAGE_READY.store(true, std::sync::atomic::Ordering::Release);
                                     tracing::info!("L1 host page ready — flushing buffered messages");
+                                    // Flush queued paint/lifecycle messages immediately instead of
+                                    // waiting for the next paint/wakeup tick (issue #110): the first
+                                    // batch is no longer starved behind an idle message loop.
+                                    pump_outbox();
                                 }
                                 if kind == "ink_state" {
                                     // Page reports editor lifecycle — keeps the daemon hook
@@ -521,34 +764,193 @@ mod platform {
                                         .or_else(|| value.get("selected_ids"))
                                         .and_then(|v| v.as_array())
                                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
-                                    crate::overlay::emit_ui_event(card_id, action, selected);
+                                    if kind == "interaction" {
+                                        // New host page events carry their component payload at
+                                        // the top level and/or under "data" (issue #110/#113):
+                                        // forward it instead of dropping everything but ids.
+                                        let data = interaction_payload(&value);
+                                        crate::overlay::emit_ui_event_data(card_id, action, selected, data);
+                                    } else {
+                                        // Legacy quiz_submit keeps its original contract.
+                                        crate::overlay::emit_ui_event(card_id, action, selected);
+                                    }
                                 }
                             }
                         }
-                    }
                 }
                 Ok(())
             }));
             let mut token: i64 = 0;
-            if let Err(err) = unsafe { webview.add_WebMessageReceived(&handler, &mut token) } {
-                tracing::warn!("L1 WebMessageReceived subscription failed: {err}");
+            match webview.add_WebMessageReceived(&handler, &mut token) {
+                Ok(()) => {
+                    // Own the COM subscription token (issue #110): when the overlay
+                    // thread TLS drops, remove_WebMessageReceived releases the handler
+                    // registration instead of leaking it for process lifetime.
+                    WV2_SUBSCRIPTION.with(|cell| {
+                        *cell.borrow_mut() = Some(WebMessageSubscription {
+                            webview: webview.clone(),
+                            token,
+                        });
+                    });
+                }
+                Err(err) => tracing::warn!("L1 WebMessageReceived subscription failed: {err}"),
             }
-            std::mem::forget(handler);
+            // No mem::forget: the WebView2 event source holds its own COM reference to
+            // the handler; dropping our local reference here avoids leaking the object.
 
             WV2_WEBVIEW.with(|cell| {
                 *cell.borrow_mut() = Some(webview);
             });
 
+
+
             tracing::info!("L1 transparent WebView2 composition layer initialized");
-            Ok(WebView2Layer {
-                _controller: controller,
-            })
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn interaction_payload_prefers_data_and_falls_back_to_top_level() {
+            let with_data: serde_json::Value = serde_json::json!({
+                "kind": "interaction",
+                "cardId": "c1",
+                "action": "select",
+                "selectedIds": ["a"],
+                "value": 7,
+                "data": {"value": 9, "index": 2}
+            });
+            assert_eq!(
+                interaction_payload(&with_data),
+                Some(serde_json::json!({"value": 9, "index": 2}))
+            );
+
+            let top_level: serde_json::Value = serde_json::json!({
+                "kind": "interaction",
+                "cardId": "c1",
+                "action": "select",
+                "selectedIds": ["a"],
+                "value": 7,
+                "index": 2
+            });
+            assert_eq!(
+                interaction_payload(&top_level),
+                Some(serde_json::json!({"value": 7, "index": 2}))
+            );
+
+            let envelope_only: serde_json::Value = serde_json::json!({
+                "kind": "interaction",
+                "cardId": "c1",
+                "action": "select"
+            });
+            assert_eq!(interaction_payload(&envelope_only), None);
+        }
+
+        #[test]
+        fn surface_coord_subtracts_negative_virtual_origin() {
+            assert_eq!(surface_coord(-2000, -1920), -80);
+            assert_eq!(surface_coord(100, -1920), 2020);
+            assert_eq!(surface_coord(100, 0), 100);
+        }
+
+        #[test]
+        fn surface_coord_saturates_instead_of_overflowing() {
+            assert_eq!(surface_coord(i32::MIN, i32::MAX), i32::MIN);
+            assert_eq!(surface_coord(i32::MAX, i32::MIN), i32::MAX);
+        }
+
+        #[test]
+        fn full_mouse_queue_keeps_lbutton_up() {
+            let mut queue: Vec<(i32, i32, i32, i32)> = Vec::new();
+            for i in 0..MOUSE_FORWARD_QUEUE_CAPACITY {
+                assert!(push_mouse_forward(&mut queue, (512, 0, i as i32, 0)));
+            }
+            // Non-critical move is dropped when full.
+            assert!(!push_mouse_forward(&mut queue, (512, 0, 999, 999)));
+            // Button-up evicts an older move and is delivered.
+            assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 5, 5)));
+            assert_eq!(queue.len(), MOUSE_FORWARD_QUEUE_CAPACITY);
+            assert_eq!(queue.last().map(|e| e.0), Some(MOUSE_KIND_LBUTTON_UP));
+        }
+
+        #[test]
+        fn full_mouse_queue_of_ups_never_drops_an_up() {
+            let mut queue: Vec<(i32, i32, i32, i32)> = Vec::new();
+            for _ in 0..MOUSE_FORWARD_QUEUE_CAPACITY {
+                assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 0, 0)));
+            }
+            assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 1, 0)));
+            assert_eq!(queue.len(), MOUSE_FORWARD_QUEUE_CAPACITY + 1);
+            assert!(queue.iter().all(|e| e.0 == MOUSE_KIND_LBUTTON_UP));
+        }
+
+        #[test]
+        fn critical_outbox_messages_are_recognized() {
+            assert!(is_critical_outbox_message(r#"{"kind":"ink_deactivate"}"#));
+            assert!(is_critical_outbox_message(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#));
+            assert!(is_critical_outbox_message(r#"{"kind":"lifecycle","op":"clear_all"}"#));
+            assert!(is_critical_outbox_message(r#"{"kind":"lifecycle","op":"cancel"}"#));
+            assert!(!is_critical_outbox_message(r#"{"kind":"render","component":{}}"#));
+            assert!(!is_critical_outbox_message("not json"));
+        }
+
+        #[test]
+        fn full_outbox_never_drops_remove_clear_or_ink_deactivate() {
+            let mut outbox: Vec<Cow<'static, str>> = Vec::new();
+            for i in 0..OUTBOX_CAPACITY {
+                assert!(push_outbox_message(
+                    &mut outbox,
+                    Cow::Owned(format!(r#"{{"kind":"render","i":{i}}}"#))
+                ));
+            }
+            // Ordinary paint traffic is dropped under pressure.
+            assert!(!push_outbox_message(
+                &mut outbox,
+                Cow::Borrowed(r#"{"kind":"render","component":{}}"#)
+            ));
+            // Critical control messages evict older render traffic and survive.
+            assert!(push_outbox_message(
+                &mut outbox,
+                Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#)
+            ));
+            assert!(push_outbox_message(
+                &mut outbox,
+                Cow::Borrowed(r#"{"kind":"lifecycle","op":"clear_all"}"#)
+            ));
+            assert!(push_outbox_message(
+                &mut outbox,
+                Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#)
+            ));
+            assert_eq!(outbox.len(), OUTBOX_CAPACITY);
+            assert!(is_critical_outbox_message(outbox.last().unwrap()));
+            assert!(outbox.iter().any(|m| m.contains("\"clear_all\"")));
+            assert!(outbox.iter().any(|m| m.contains("ink_deactivate")));
+        }
+
+        #[test]
+        fn full_outbox_of_only_critical_messages_keeps_all() {
+            let mut outbox: Vec<Cow<'static, str>> = Vec::new();
+            for _ in 0..OUTBOX_CAPACITY {
+                assert!(push_outbox_message(
+                    &mut outbox,
+                    Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#)
+                ));
+            }
+            assert!(push_outbox_message(
+                &mut outbox,
+                Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"z"}"#)
+            ));
+            assert_eq!(outbox.len(), OUTBOX_CAPACITY + 1);
+            assert!(outbox.last().unwrap().contains("remove"));
         }
     }
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_static_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -558,6 +960,9 @@ pub fn pump_outbox() {}
 
 #[cfg(not(windows))]
 pub fn queue_json(_json: String) {}
+
+#[cfg(not(windows))]
+pub fn queue_static_json(_json: &'static str) {}
 
 #[cfg(not(windows))]
 pub fn resize_bounds(_width: i32, _height: i32) {}

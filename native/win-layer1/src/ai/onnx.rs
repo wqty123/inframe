@@ -84,30 +84,18 @@ impl OnnxRuntimeHost {
         if let Some(device_id) = config.device_id {
             directml = directml.with_device_id(device_id);
         }
-        let dml_result = builder
-            .with_execution_providers([directml.build()])
-            .build();
-        let environment = match dml_result {
-            Ok(environment) => environment,
-            Err(err) => {
-                // CPU fallback (issue #89 P1): a missing/broken DirectML device must
-                // degrade inference to the CPU provider instead of killing vision AI
-                // outright — slow beats dead.
-                tracing::warn!(error = %err, "DirectML execution provider unavailable; falling back to CPU");
-                let cpu_builder = match &config.library_path {
-                    Some(path) => ort::init_from(path).map_err(|e| {
-                        AiError::OnnxRuntime(format!("failed to load {}: {e}", path.display()))
-                    })?,
-                    None => ort::init_from("onnxruntime.dll").map_err(|e| {
-                        AiError::OnnxRuntime(format!("failed to load onnxruntime.dll: {e}"))
-                    })?,
-                };
-                cpu_builder
-                    .with_execution_providers([ort::ep::CPU::default().build()])
-                    .build()
-                    .map_err(AiError::from)?
-            }
-        };
+        // Ordered EP chain (issue #107): DirectML first, CPU second in the SAME
+        // environment. The old code retried ort::init_from + build(CPU) after a
+        // DirectML failure, but the global ORT environment can only be created once,
+        // so the fallback always failed and vision AI died with it. With both
+        // providers registered, ORT falls back per-node when DirectML cannot init.
+        let environment = builder
+            .with_execution_providers([directml.build(), ort::ep::CPU::default().build()])
+            .build()
+            .map_err(|err| {
+                tracing::warn!(error = %err, "ONNX Runtime environment creation failed (DirectML -> CPU chain)");
+                AiError::from(err)
+            })?;
         Ok(Self { environment })
     }
 
@@ -357,13 +345,19 @@ pub fn resize_frame_fast(
     out_height: u32,
 ) -> AiResult<Vec<u8>> {
     use fast_image_resize::images::{Image, ImageRef};
-    use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
+    use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions};
 
     frame.validate()?;
     if out_width == 0 || out_height == 0 {
         return Err(AiError::InvalidConfig(
             "resize target dimensions must be nonzero".into(),
         ));
+    }
+    // Equal-size fast path (issue #107): skip the resampler entirely when the
+    // requested output already matches the source (e.g. 1024px capture vs MobileSAM
+    // longest_side=1024), avoiding a full identity resample of the frame.
+    if out_width == frame.width && out_height == frame.height {
+        return Ok(frame.pixels.to_vec());
     }
     let pixel_type = match frame.format.bytes_per_pixel() {
         3 => PixelType::U8x3,
@@ -374,6 +368,15 @@ pub fn resize_frame_fast(
             )))
         }
     };
+    // The Resizer (and its thread-local scratch) is reused across calls (issue #107)
+    // instead of allocating a fresh resizer per inference.
+    thread_local! {
+        static FRAME_RESIZER: std::cell::RefCell<fast_image_resize::Resizer> =
+            std::cell::RefCell::new(fast_image_resize::Resizer::new());
+    }
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
+        fast_image_resize::FilterType::Bilinear,
+    ));
     // Borrowed source view (issue #89 P1): from_vec_u8 copied the entire frame —
     // 33MB per 4K BGRA capture, per inference. ImageRef keeps the source
     // zero-copy; only the (much smaller) output is allocated. A rare misaligned
@@ -383,12 +386,8 @@ pub fn resize_frame_fast(
         let src = ImageRef::new(frame.width, frame.height, frame.pixels, pixel_type)
             .map_err(|err| AiError::InvalidInput(format!("resize source image invalid: {err}")))?;
         let mut dst = Image::new(out_width, out_height, pixel_type);
-        let mut resizer = Resizer::new();
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
-            fast_image_resize::FilterType::Bilinear,
-        ));
-        resizer
-            .resize(&src, &mut dst, &options)
+        FRAME_RESIZER
+            .with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &options))
             .map_err(|err| AiError::InvalidInput(format!("fast resize failed: {err}")))?;
         return Ok(dst.into_vec());
     }
@@ -400,12 +399,8 @@ pub fn resize_frame_fast(
     )
     .map_err(|err| AiError::InvalidInput(format!("resize source image invalid: {err}")))?;
     let mut dst = Image::new(out_width, out_height, pixel_type);
-    let mut resizer = Resizer::new();
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
-        fast_image_resize::FilterType::Bilinear,
-    ));
-    resizer
-        .resize(&src, &mut dst, &options)
+    FRAME_RESIZER
+        .with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &options))
         .map_err(|err| AiError::InvalidInput(format!("fast resize failed: {err}")))?;
     Ok(dst.into_vec())
 }

@@ -1,12 +1,12 @@
 {
   "id": "inframe.screen-layer",
-  "version": "0.2.0-draft",
+  "version": "2.0.0",
   "displayName": "inframe",
   "description": "Agent-agnostic Layer 1 screen companion with first-class attention input, in-place rendering, and persistent visual policies.",
   "runtime": {
     "lifecycle": "bound_to_agent",
-    "entry": "dist/plugin-entry.mjs",
-    "nativeDaemon": "native/win-layer1/inframe-daemon.exe"
+    "entry": "runtime/dist/src/layer1-mcp-main.js",
+    "nativeDaemon": "native/win-layer1/target/release/win-layer1.exe"
   },
   "capabilities": {
     "required": [

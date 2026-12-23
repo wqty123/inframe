@@ -118,6 +118,14 @@ export interface UiEvent {
   /** Structured payload for rich interactions — issue #96 spatialInkPrompt carries
    * `{ anchors: [{id,text,x,y,tsMs}], submitTrigger, submittedAtMs }`. */
   readonly data?: unknown;
+  /** Wire-level event name for host-posted component events (for example
+   * `liveSurface.state` / `liveSurface.dissolved`); native usually mirrors it
+   * into `action` and carries the rest in `data`. */
+  readonly event?: string;
+  readonly id?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly nodes?: readonly unknown[];
+  readonly dissolved?: boolean;
   readonly tsMs: number;
 }
 
@@ -203,6 +211,8 @@ export interface OverlayStyle {
   readonly backgroundRgb?: readonly [number, number, number];
   readonly textRgb?: readonly [number, number, number];
   readonly accentRgb?: readonly [number, number, number];
+  /** Optional patch opacity (0..1) for the premultiplied-alpha compositor. */
+  readonly opacity?: number;
 }
 
 export interface AnchoredRect {
@@ -248,6 +258,8 @@ interface PaintUpsertFields {
   readonly content: string;
   readonly zIndex?: number;
   readonly ttlMs?: number;
+  /** Optional patch opacity (0..1); mirrors protocol.rs top-level opacity. */
+  readonly opacity?: number;
   readonly createdAt?: TimestampMs;
   readonly anchor?: PaintAnchor;
   readonly style?: OverlayStyle;
@@ -353,6 +365,8 @@ export type PaintOp =
       readonly content?: string;
       readonly contentDelta?: string;
       readonly zIndex?: number;
+      readonly ttlMs?: number;
+      readonly opacity?: number;
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
@@ -364,6 +378,8 @@ export type PaintOp =
       readonly chart?: PaintUpsertFields['chart'];
       readonly table?: PaintUpsertFields['table'];
       readonly figure?: PaintUpsertFields['figure'];
+      readonly liveSurface?: PaintUpsertFields['liveSurface'];
+      readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -375,6 +391,7 @@ export type PaintOp =
       readonly contentDelta?: string;
       readonly zIndex?: number;
       readonly ttlMs?: number;
+      readonly opacity?: number;
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
@@ -386,6 +403,8 @@ export type PaintOp =
       readonly chart?: PaintUpsertFields['chart'];
       readonly table?: PaintUpsertFields['table'];
       readonly figure?: PaintUpsertFields['figure'];
+      readonly liveSurface?: PaintUpsertFields['liveSurface'];
+      readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {
