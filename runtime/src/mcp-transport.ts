@@ -161,10 +161,16 @@ const observeInputSchema = z.object({
   includeOverlays: z.boolean().optional(),
   includeWorkspaces: z.boolean().optional(),
   includeSpatialObjects: z.boolean().optional(),
+  // Issue #114 Phase 1: revision cursor, view shaping and spotlight token budget.
+  sinceRev: z.number().int().nonnegative().optional(),
+  viewMode: z.enum(['spotlight', 'delta', 'full']).optional(),
+  tokenBudget: z.number().int().positive().max(10_000).optional(),
 }).strict();
 
 const observeOutputSchema = z.object({
   ts: z.number(),
+  rev: z.number().int().nonnegative(),
+  viewMode: z.enum(['spotlight', 'delta', 'full']),
   focus: z.object({
     ts: z.number(),
     pointer: pointSchema.nullable(),
@@ -178,10 +184,14 @@ const observeOutputSchema = z.object({
     }).strict().nullable(),
     resolvedCandidate: sceneCandidateSchema.nullable(),
     deicticRefs: z.array(deicticRefSchema),
-  }).strict(),
+  }).strict().optional(),
   intent: z.string().optional(),
-  activeOverlays: z.array(z.unknown()),
-  recentSignalsCount: z.number(),
+  // OverlayHandles (spotlight/delta) or full PaintOps (full): both are validated
+  // structurally by the runtime and kept as unknown here to avoid duplicating the
+  // large paint discriminated union in the output schema.
+  activeOverlays: z.array(z.unknown()).optional(),
+  spotlight: z.unknown().optional(),
+  recentSignalsCount: z.number().optional(),
   inputNacks: z.array(z.object({
     seq: z.number(),
     tsMs: z.number(),
@@ -323,6 +333,8 @@ const paintLiveSurfaceSchema = z.object({
     y: z.number(),
     label: z.string().optional(),
   }).strict()).optional(),
+  // Persisted live/original toggle state (issue #91).
+  dissolved: z.boolean().optional(),
 }).strict();
 
 const paintSurfaceModeSchema = z.enum(['margin', 'replace_in_place']);
@@ -476,8 +488,10 @@ const paintInputSchema = z.object({
 
 const paintOutputSchema = z.object({
   ok: z.literal(true),
-  op: z.enum(['upsert', 'begin', 'delta', 'ready', 'cancelled', 'remove', 'clear_all']),
-  paintId: z.string().optional(),
+  // id is omitted for clear_all (there is no single target).
+  id: z.string().optional(),
+  rev: z.number().int().nonnegative(),
+  activeCount: z.number().int().nonnegative(),
 }).strict();
 
 const actionOpSchema = z.object({
@@ -577,7 +591,7 @@ export function registerInframeMcpTools(
     'inframe.observe',
     {
       title: 'Observe desktop focus and attention context',
-      description: 'Resolve gaze/pointer/deictic attention, active overlay state, and optional caller-supplied scene candidates.',
+      description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; viewMode full returns complete PaintOps.',
       inputSchema: observeInputSchema,
       outputSchema: observeOutputSchema,
       annotations: { readOnlyHint: true },
@@ -633,7 +647,7 @@ export function registerInframeMcpTools(
     'inframe.paint',
     {
       title: 'Paint a transparent click-through desktop overlay',
-      description: 'Apply an upsert/remove/clear_all overlay operation and return the active overlay set.',
+      description: 'Apply an upsert/remove/clear_all overlay operation and return a slim ack: { ok, id, rev, activeCount } (id omitted for clear_all).',
       inputSchema: paintInputSchema,
       outputSchema: paintOutputSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -763,6 +777,16 @@ export function registerInframeMcpTools(
           await dispatchPaintToSink(remove);
           runtime.paint(remove, nowTs);
           details = { removed: id };
+        } else if (op.kind === 'spatial.live_surface_reset') {
+          // Issue #91 one-call reset: restore the initial sliders/nodes + undissolved
+          // state, persist through Spatial LayerFS and queue the native repaint.
+          const rawId = typeof payload.id === 'string' ? payload.id : '';
+          const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
+          if (!id) throw new Error('spatial.live_surface_reset requires payload.id');
+          if (!runtime.resetLiveSurface(id, nowTs)) {
+            throw new Error(`spatial.live_surface_reset target "${id}" is not an active live surface`);
+          }
+          details = { paintId: id, reset: true };
         } else if (
           op.kind === 'spatial.move'
           || op.kind === 'spatial.drag'

@@ -97,7 +97,25 @@ export interface ObserveRequest {
   readonly includeSpatialObjects?: boolean;
   /** Opt-in full workspace entries; default returns lightweight per-workspace summaries only. */
   readonly includeWorkspaces?: boolean;
+  /**
+   * Monotonic state revision returned by a previous observe (or paint ack). When set,
+   * fields whose content has not changed since that revision omit their key entirely
+   * (issue #114 Phase 1). Omitted on the first call to request a full baseline.
+   */
+  readonly sinceRev?: number;
+  /**
+   * Observation shape (issue #114 Phase 1):
+   * - `spotlight` (default): token-budgeted three-ring view with lightweight overlay handles;
+   * - `delta`: all legacy fields with lightweight overlay handles (no spotlight trimming);
+   * - `full`: legacy payload, including complete PaintOps for activeOverlays.
+   */
+  readonly viewMode?: ObserveViewMode;
+  /** Total token budget for the default spotlight view (default 400, split 60/25/15;
+   *  normalized into the supported 80..10000 range). */
+  readonly tokenBudget?: number;
 }
+
+export type ObserveViewMode = 'spotlight' | 'delta' | 'full';
 
 export interface VisualSample {
   readonly rect: Rect;
@@ -176,12 +194,149 @@ export interface SpeculativeLocalContext {
   readonly latencyMs?: number;
 }
 
+/**
+ * Lightweight reference to a live overlay (issue #114 Phase 1). `stateHash` is a
+ * deterministic hash over the overlay's paint fields (content, geometry, style,
+ * semantics, quiz/liveSurface payloads, ...) excluding `createdAt` and revision
+ * bookkeeping; `rev` is the state revision at which this state was first observed.
+ * Use `viewMode:'full'` (or `inframe.recall`) when the full PaintOp is needed.
+ */
+export interface OverlayHandle {
+  readonly id: string;
+  readonly kind: PaintUpsertOp['kind'];
+  readonly rect: Rect;
+  readonly rev: number;
+  readonly stateHash: string;
+}
+
+/** Which evidence won the spotlight focus priority contest (issue #114 Phase 1). */
+export type SpotlightFocusPriority =
+  | 'spatial_ink'
+  | 'uia_selection'
+  | 'gaze'
+  | 'pointer'
+  | 'candidate'
+  | 'none';
+
+/** Focus centre chosen by `spatial_ink > uia_selection > gaze > pointer`. */
+export interface SpotlightFocusCenter {
+  readonly priority: SpotlightFocusPriority;
+  readonly x?: number;
+  readonly y?: number;
+  /** Text of the winning Spatial Ink anchor, when that is the focus source. */
+  readonly text?: string;
+}
+
+/** Exact text inside the fovea (within 240px of focus or in the semantic container). */
+export interface SpotlightText {
+  readonly id: string;
+  readonly text: string;
+  readonly box: Rect;
+}
+
+/** Actionable UIA control inside the fovea. `supportedPatterns` is derived
+ * deterministically from the control type because SceneCandidate does not carry
+ * native pattern bits yet (unknown control types report an empty list). */
+export interface SpotlightControl {
+  readonly id: string;
+  readonly role: string;
+  readonly name: string;
+  readonly supportedPatterns: readonly string[];
+  readonly box: Rect;
+}
+
+export interface SpotlightFovea {
+  readonly texts: readonly SpotlightText[];
+  readonly controls: readonly SpotlightControl[];
+}
+
+/** Usable blank page margin on one side of the focused window, in screen pixels. */
+export interface SpotlightFreeMargin {
+  readonly side: 'left' | 'right';
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  /** Mirrors `width` (gutter width in pixels). */
+  readonly px: number;
+}
+
+/** Parafovea window skeleton (document URI/page are only present when runtime has them). */
+export interface SpotlightWindowSkeleton {
+  readonly hwnd?: number;
+  readonly app?: string;
+  readonly title?: string;
+  readonly documentUri?: string;
+  readonly page?: number;
+  readonly box?: Rect;
+  readonly freeMargins: readonly SpotlightFreeMargin[];
+}
+
+export interface SpotlightLandmark {
+  readonly id: string;
+  readonly role: string;
+  readonly label: string;
+  readonly box: Rect;
+}
+
+export interface SpotlightParafovea {
+  readonly window: SpotlightWindowSkeleton;
+  /** Top-5 actionable controls outside the fovea, nearest first. */
+  readonly landmarks: readonly SpotlightLandmark[];
+}
+
+/** One-line handle for a non-focused window (expand on demand via targetHandle/ROI). */
+export interface SpotlightWindowHandle {
+  readonly hwnd: number;
+  readonly app: string;
+  readonly title: string;
+  readonly handle: string;
+}
+
+export interface SpotlightPeriphery {
+  readonly windows: readonly SpotlightWindowHandle[];
+}
+
+/** Nominal ring caps: 60% fovea, 25% parafovea, 15% periphery of `total`. */
+export interface SpotlightBudget {
+  readonly total: number;
+  readonly fovea: number;
+  readonly parafovea: number;
+  readonly periphery: number;
+}
+
+/**
+ * Three-ring attention spotlight (issue #114 Phase 1).
+ * Fovea = exact text + actionable controls within 240px (or the semantic container);
+ * parafovea = focused window skeleton (document/page, freeMargins[], top-5 landmarks);
+ * periphery = other windows as one-line handles. Built deterministically from the
+ * scene candidates/focus/attention/overlay/spatial-object data available to runtime.
+ */
+export interface AttentionSpotlight {
+  readonly focus: SpotlightFocusCenter;
+  readonly budget: SpotlightBudget;
+  /** Estimated tokens of the complete spotlight value (<= budget.total). */
+  readonly usedTokens: number;
+  readonly fovea: SpotlightFovea;
+  readonly parafovea: SpotlightParafovea;
+  readonly periphery: SpotlightPeriphery;
+  /** Present only when the budget forced at least one item to be dropped. */
+  readonly truncated?: boolean;
+}
+
 export interface ObserveResult {
   readonly ts: TimestampMs;
-  readonly focus: FocusFrame;
+  /** Monotonic state revision; pass back as `sinceRev` to omit unchanged fields. */
+  readonly rev: number;
+  readonly viewMode: ObserveViewMode;
+  /** Omitted from the default spotlight view; request `delta`/`full` for the raw frame. */
+  readonly focus?: FocusFrame;
   readonly intent?: string;
-  readonly activeOverlays: readonly PaintOp[];
-  readonly recentSignalsCount: number;
+  /** Full PaintOps in `full`; lightweight OverlayHandles in `spotlight`/`delta`. */
+  readonly activeOverlays?: readonly (PaintOp | OverlayHandle)[];
+  /** Three-ring, token-budgeted view (default `spotlight` mode only). */
+  readonly spotlight?: AttentionSpotlight;
+  readonly recentSignalsCount?: number;
   readonly inputNacks?: readonly InputNackEvent[];
   readonly uiEvents?: readonly UiEvent[];
   readonly voiceEvents?: readonly VoiceEvent[];
@@ -350,6 +505,9 @@ interface PaintUpsertFields {
       readonly y: number;
       readonly label?: string;
     }>;
+    /** Persisted live/original toggle state (issue #91): the host page remounts
+     * dissolved (showing the untouched original pixels) when true. */
+    readonly dissolved?: boolean;
   };
   /** replace_in_place erases dead pixels underneath with a paper-matched opaque
    * backdrop + feathered edges; margin keeps the default glass surface. */
@@ -471,4 +629,12 @@ export interface RecallQuery {
   readonly untilTs?: TimestampMs;
   readonly limit?: number;
   readonly offset?: number;
+}
+
+/** Marching Squares contour returned by native segmentation (issue #89 P2.3).
+ * `points` is a flat even-length `[x0,y0,x1,y1,...]` screen-space vertex list;
+ * `areaPixels` is the contour area in physical pixels. */
+export interface MaskContour {
+  readonly points: readonly number[];
+  readonly areaPixels: number;
 }

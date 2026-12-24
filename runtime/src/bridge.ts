@@ -1,12 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
-import { AttentionEngine } from './attention.js';
+import { AttentionEngine, buildAttentionSpotlight } from './attention.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
+import { applyLiveSurfaceDissolved, applyLiveSurfaceState, copyLiveSurfaceSpec, parseLiveSurfaceEvent, type LiveSurfaceEventUpdate, type LiveSurfaceSpec } from './live-surface-state.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
@@ -22,7 +23,10 @@ import type {
   InputNackEvent,
   ObserveRequest,
   ObserveResult,
+  ObserveViewMode,
+  OverlayHandle,
   PaintOp,
+  PaintUpsertOp,
   PaintImageSource,
   PermissionMode,
   Rect,
@@ -40,11 +44,60 @@ import type {
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
 
-/** Compact paint acknowledgement for hot-path callers (issue #93/#105). */
+/**
+ * Compact paint acknowledgement (issue #93/#105, slimmed by issue #114 Phase 1):
+ * { ok, id, rev, activeCount }. The full active overlay set is never echoed back;
+ * call `observe` (lightweight OverlayHandles) or `viewMode:'full'` when needed.
+ * `id` is omitted for clear_all; `rev` is the monotonic state revision after applying.
+ */
 export interface PaintAck {
   readonly ok: true;
-  readonly op: PaintOp['op'];
-  readonly paintId?: string;
+  readonly id?: string;
+  readonly rev: number;
+  readonly activeCount: number;
+}
+
+/** Observable fields tracked for field-level revision omission (issue #114 Phase 1). */
+type ObserveFieldName =
+  | 'focus'
+  | 'intent'
+  | 'activeOverlays'
+  | 'recentSignalsCount'
+  | 'inputNacks'
+  | 'voiceEvents'
+  | 'latestUtterance'
+  | 'uiEvents'
+  | 'latencyTraces'
+  | 'spatialObjects'
+  | 'visualSamples'
+  | 'spatialWorkspaces'
+  | 'gazePronouns'
+  | 'cognitiveBlockage'
+  | 'speculativeContext'
+  | 'spotlight';
+
+const OBSERVE_FIELD_NAMES: readonly ObserveFieldName[] = [
+  'focus', 'intent', 'activeOverlays', 'recentSignalsCount', 'inputNacks', 'voiceEvents',
+  'latestUtterance', 'uiEvents', 'latencyTraces', 'spatialObjects', 'visualSamples',
+  'spatialWorkspaces', 'gazePronouns', 'cognitiveBlockage', 'speculativeContext', 'spotlight',
+];
+
+/** Deterministic canonical JSON for overlay state hashing (object keys sorted). */
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  const record = value as Record<string, unknown>;
+  return '{' + Object.keys(record).sort().map((key) => JSON.stringify(key) + ':' + stableJson(record[key])).join(',') + '}';
+}
+
+/**
+ * Stable fingerprint of an overlay's content/state (issue #114 Phase 1): all paint
+ * fields except the wall-clock createdAt bookkeeping. 16 hex chars keeps the handle
+ * token-cheap while still distinguishing any relevant state change.
+ */
+export function overlayStateHash(op: PaintUpsertOp): string {
+  const { createdAt: _createdAt, ...rest } = op;
+  return createHash('sha256').update(stableJson(rest)).digest('hex').slice(0, 16);
 }
 
 /**
@@ -130,6 +183,14 @@ export class InframeRuntime {
   private sessionToken: string | null = null;
   private spatialOverlayListener: ((op: PaintOp) => void | Promise<void>) | null = null;
   private spatialOverlaySyncChain: Promise<void> = Promise.resolve();
+  // Issue #114 Phase 1: monotonic revision + per-field digests for sinceRev omission.
+  private stateRev = 0;
+  private readonly fieldRevs = new Map<ObserveFieldName, number>();
+  private readonly fieldDigests = new Map<ObserveFieldName, string>();
+  private readonly overlayStateRevs = new Map<string, { hash: string; rev: number }>();
+  private lastSceneHwnd: number | undefined;
+  /** Original Live Surface specs per paint id, used by resetLiveSurface (issue #91). */
+  private readonly liveSurfaceBaselines = new Map<string, LiveSurfaceSpec>();
 
   constructor(options: InframeRuntimeOptions = {}) {
     this.executor = new ReversibleExecutor({
@@ -190,6 +251,7 @@ export class InframeRuntime {
   ingestSceneCandidates(candidates: readonly SceneCandidate[], hwnd?: number): void {
     this.sceneCandidates = [...candidates];
     this.spatialObjects.updateFromCandidates(candidates, Date.now(), hwnd);
+    if (hwnd !== undefined) this.lastSceneHwnd = hwnd;
   }
 
   /** Cache daemon-side paper/background measurements for adaptive rendering decisions. */
@@ -348,7 +410,13 @@ export class InframeRuntime {
 
   private syncSpatialWorkspace(status: SpatialWorkspaceStatus, nowTs = Date.now(), liveHwnd?: number): void {
     for (const entry of status.entries) {
-      this.applyOverlayUntracked(this.rebindSpatialEntryOp(status.hostKey, entry.op, liveHwnd), nowTs);
+      const rebound = this.rebindSpatialEntryOp(status.hostKey, entry.op, liveHwnd);
+      this.applyOverlayUntracked(rebound, nowTs);
+      // A runtime created after a restart has no in-memory baseline; use the restored
+      // state as its reset anchor without overwriting a baseline already captured.
+      if (rebound.op === 'upsert' && rebound.liveSurface && !this.liveSurfaceBaselines.has(rebound.id)) {
+        this.liveSurfaceBaselines.set(rebound.id, copyLiveSurfaceSpec(rebound.liveSurface as LiveSurfaceSpec));
+      }
       // Register restored entries with their owning host (issue #77): without this a
       // later `remove` falls back to hostKey 'screen' and the card survives forever in
       // the document's real workspace as a zombie that resurrects on every remount.
@@ -462,12 +530,13 @@ export class InframeRuntime {
     // recall can rehydrate the exact parametric state the user left behind.
     for (const event of events) {
       const name = (event as { event?: string }).event ?? '';
-      if (name === 'liveSurface.state' || name === 'liveSurface.dissolved') {
-        const id = (event as { id?: string }).id ?? 'unknown';
+      const liveUpdate = parseLiveSurfaceEvent(event);
+      if (liveUpdate) {
+        this.applyLiveSurfaceUpdate(liveUpdate, event.tsMs || Date.now());
         this.ledger.append({
           ts: event.tsMs || Date.now(),
           kind: 'observe',
-          text: `liveSurface:${id} ${name} ${JSON.stringify(event).slice(0, 2000)}`,
+          text: `liveSurface:${liveUpdate.id} ${liveUpdate.type === 'state' ? 'liveSurface.state' : 'liveSurface.dissolved'} ${JSON.stringify(event).slice(0, 2000)}`,
         });
       }
       if (event.action === 'component_moved' || name === 'component_moved') {
@@ -508,6 +577,30 @@ export class InframeRuntime {
       const host = this.spatialHostByPaintId.get(id) ?? this.spatialHostForPaint(moved);
       this.spatialLayerFS.applyFast(host, moved, this.spatialBranch(host.hostKey), nowTs);
     }
+  }
+
+  /**
+   * Persist a Live Surface state/dissolve update from the host page (issue #91).
+   * The immutable updated op is written to the overlay manager, spatial object graph
+   * and the owning Spatial LayerFS workspace (so remount/rewind/commit carry it), then
+   * queued to the native sink so the daemon's stored patch and the host page's next
+   * render use the same slider/node/dissolved state. Undo history is preserved.
+   */
+  private applyLiveSurfaceUpdate(update: LiveSurfaceEventUpdate, nowTs: number): void {
+    const current = this.overlay.get(update.id);
+    if (!current) return;
+    const next = update.type === 'state'
+      ? applyLiveSurfaceState(current, update)
+      : applyLiveSurfaceDissolved(current, update.dissolved);
+    if (next === current) return;
+    this.overlay.applyFast(next, nowTs);
+    this.spatialObjects.updateFromPaint(next, nowTs, next);
+    if (!update.id.startsWith('l0:')) {
+      const host = this.spatialHostByPaintId.get(update.id) ?? this.spatialHostForPaint(next);
+      this.spatialLayerFS.applyFast(host, next, this.spatialBranch(host.hostKey), nowTs);
+    }
+    this.stateRev += 1;
+    this.queueSpatialOverlayOp(next);
   }
 
   latestUiEventStamp(): number {
@@ -586,44 +679,224 @@ export class InframeRuntime {
     const sinceTs = req.sinceTs;
     const since = <T>(items: readonly T[], tsOf: (item: T) => number): T[] =>
       sinceTs === undefined ? [...items] : items.filter((item) => tsOf(item) >= sinceTs);
-    const overlays = sinceTs === undefined
-      ? [...this.overlay.listActive(nowTs)]
-      : this.overlay.listActive(nowTs).filter((op) => (op.createdAt ?? 0) >= sinceTs);
+    const viewMode: ObserveViewMode = req.viewMode === 'full' || req.viewMode === 'delta' ? req.viewMode : 'spotlight';
+    const sinceRev = req.sinceRev;
+
+    const allActive = this.overlay.listActive(nowTs);
+    const overlays = req.includeOverlays === false
+      ? []
+      : sinceTs === undefined ? [...allActive] : allActive.filter((op) => (op.createdAt ?? 0) >= sinceTs);
     const voiceWindow = this.voiceEvents.filter((event) => nowTs - event.endMs <= 10_000);
-    return {
-      ts: nowTs,
+    const allUiEvents = this.uiEvents.filter((event) => nowTs - event.tsMs <= 30_000);
+    const allSpatialObjects = this.spatialObjects.listActive(nowTs);
+    const inputNacks = since(this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000), (event) => event.tsMs);
+    const voiceEvents = since(voiceWindow, (event) => event.emittedTsMs ?? event.endMs);
+    const transcriptEvents = since(
+      voiceWindow.filter((event) => event.kind === 'transcript'),
+      (event) => event.emittedTsMs ?? event.endMs,
+    );
+    const latestUtterance = transcriptEvents.at(-1);
+    const uiEvents = since(allUiEvents, (event) => event.tsMs);
+    const latencyTraces = since(this.traces.listRecent(8), (trace) => trace.updatedTs);
+    const spatialObjects = req.includeSpatialObjects === false
+      ? []
+      : since(allSpatialObjects, (object) => object.lastSeenTs);
+    // Token-lean default (issue #77): dumping every workspace's full entry list into
+    // each observe call scales linearly with usage and explodes agent context cost.
+    // Summaries carry the state needed for most decisions; full entries are opt-in.
+    const spatialWorkspaces = req.includeWorkspaces === true
+      ? this.spatialLayerFS.listStatuses()
+      : this.spatialLayerFS.listStatusSummaries();
+    const gazePronouns = this.resolveGazePronouns(gazeTrail, candidates);
+    const cognitiveBlockage = {
+      detected: blockage.detected,
+      regressionSaccades: blockage.regressionSaccades,
+      dwellMs: blockage.dwellMs,
+      hint: blockage.detected ? '这里可能需要一点提示' : '',
+      expiresTs: nowTs + 1_000,
+    };
+    const speculativeContext = this.speculativeContext && nowTs - this.speculativeContext.warmedTs <= 2_000
+      ? this.speculativeContext
+      : undefined;
+    const spotlight = buildAttentionSpotlight({
+      focus,
+      candidates,
+      spatialObjects: allSpatialObjects,
+      visualSamples: this.visualSamples,
+      uiEvents: allUiEvents,
+      ...(this.lastSceneHwnd !== undefined ? { hwnd: this.lastSceneHwnd } : {}),
+      ...(req.tokenBudget !== undefined ? { tokenBudget: req.tokenBudget } : {}),
+      ...this.spotlightDocumentContext(this.lastSceneHwnd),
+    });
+
+    // Field-level revision bookkeeping (issue #114 Phase 1). Digests deliberately
+    // ignore volatile wall-clock stamps (focus.ts, expiresTs, spatial lastSeenTs) so
+    // unchanged content keeps its earlier revision and can be omitted by sinceRev.
+    this.refreshObserveRevisions({
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
-      activeOverlays: req.includeOverlays === false ? [] : overlays,
+      activeOverlays: allActive,
       recentSignalsCount: this.attention.recentSignalsCount,
-      inputNacks: since(this.inputNacks.filter((event) => nowTs - event.tsMs <= 5_000), (event) => event.tsMs),
-      voiceEvents: since(voiceWindow, (event) => event.emittedTsMs ?? event.endMs),
-      uiEvents: since(this.uiEvents.filter((event) => nowTs - event.tsMs <= 30_000), (event) => event.tsMs),
-      ...(since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1)
-        ? { latestUtterance: since(voiceWindow.filter((event) => event.kind === 'transcript'), (event) => event.emittedTsMs ?? event.endMs).at(-1) }
-        : {}),
-      latencyTraces: since(this.traces.listRecent(8), (trace) => trace.updatedTs),
-      spatialObjects: req.includeSpatialObjects === false
-        ? []
-        : since(this.spatialObjects.listActive(nowTs), (object) => object.lastSeenTs),
+      inputNacks,
+      voiceEvents,
+      ...(latestUtterance ? { latestUtterance } : {}),
+      uiEvents,
+      latencyTraces,
+      spatialObjects,
       visualSamples: this.visualSamples,
-      // Token-lean default (issue #77): dumping every workspace's full entry list into
-      // each observe call scales linearly with usage and explodes agent context cost.
-      // Summaries carry the state needed for most decisions; full entries are opt-in.
-      spatialWorkspaces: req.includeWorkspaces === true
-        ? this.spatialLayerFS.listStatuses()
-        : this.spatialLayerFS.listStatusSummaries(),
-      gazePronouns: this.resolveGazePronouns(gazeTrail, candidates),
-      cognitiveBlockage: {
-        detected: blockage.detected,
-        regressionSaccades: blockage.regressionSaccades,
-        dwellMs: blockage.dwellMs,
-        hint: blockage.detected ? '这里可能需要一点提示' : '',
-        expiresTs: nowTs + 1_000,
-      },
-      ...(this.speculativeContext && nowTs - this.speculativeContext.warmedTs <= 2_000
-        ? { speculativeContext: this.speculativeContext }
-        : {}),
+      spatialWorkspaces,
+      gazePronouns,
+      cognitiveBlockage,
+      ...(speculativeContext ? { speculativeContext } : {}),
+      spotlight,
+    });
+    const overlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
+    this.refreshOverlayStateRevs(allActive, overlayFieldRev);
+    const overlayHandles: OverlayHandle[] = overlays.map((op) => ({
+      id: op.id,
+      kind: op.kind,
+      rect: op.rect,
+      rev: this.overlayStateRevs.get(op.id)?.rev ?? overlayFieldRev,
+      stateHash: overlayStateHash(op),
+    }));
+
+    const isChanged = (name: ObserveFieldName): boolean =>
+      sinceRev === undefined || (this.fieldRevs.get(name) ?? 0) > sinceRev;
+    const result: Record<string, unknown> = { ts: nowTs, rev: this.stateRev, viewMode };
+    const put = (name: ObserveFieldName, value: unknown): void => {
+      if (value === undefined) return;
+      if (sinceRev !== undefined && !isChanged(name)) return;
+      result[name] = value;
+    };
+    const putFresh = (name: ObserveFieldName, value: unknown, includeWhenFresh: boolean): void => {
+      if (value === undefined) return;
+      if (sinceRev === undefined) {
+        if (!includeWhenFresh) return;
+      } else if (!isChanged(name)) {
+        return;
+      }
+      result[name] = value;
+    };
+
+    if (viewMode === 'full' || viewMode === 'delta') {
+      put('focus', focus);
+      if (req.intent) put('intent', req.intent);
+      put('activeOverlays', viewMode === 'full' ? overlays : overlayHandles);
+      put('recentSignalsCount', this.attention.recentSignalsCount);
+      put('inputNacks', inputNacks);
+      put('voiceEvents', voiceEvents);
+      put('latestUtterance', latestUtterance);
+      put('uiEvents', uiEvents);
+      put('latencyTraces', latencyTraces);
+      put('spatialObjects', spatialObjects);
+      put('visualSamples', this.visualSamples);
+      put('spatialWorkspaces', spatialWorkspaces);
+      put('gazePronouns', gazePronouns);
+      put('cognitiveBlockage', cognitiveBlockage);
+      put('speculativeContext', speculativeContext);
+    } else {
+      // Default spotlight: curated fields only. Heavy raw frames (focus, latency
+      // traces, spatial objects, visual samples, speculative context) can be pulled
+      // with viewMode:'delta'|'full'; empty optional collections are omitted on the
+      // baseline call to keep the steady-state response under the token budget.
+      if (req.intent) put('intent', req.intent);
+      put('spotlight', spotlight);
+      if (req.includeOverlays !== false) put('activeOverlays', overlayHandles);
+      put('recentSignalsCount', this.attention.recentSignalsCount);
+      putFresh('inputNacks', inputNacks, inputNacks.length > 0);
+      putFresh('voiceEvents', voiceEvents, voiceEvents.length > 0);
+      putFresh('latestUtterance', latestUtterance, latestUtterance !== undefined);
+      putFresh('uiEvents', uiEvents, uiEvents.length > 0);
+      putFresh('gazePronouns', gazePronouns, gazePronouns.length > 0);
+      putFresh('spatialWorkspaces', spatialWorkspaces, spatialWorkspaces.length > 0);
+      putFresh('cognitiveBlockage', cognitiveBlockage, cognitiveBlockage.detected);
+    }
+    return result as unknown as ObserveResult;
+  }
+
+  /** Field-specific digest; volatile wall-clock fields are normalized out. */
+  private observeFieldDigest(name: ObserveFieldName, value: unknown): string {
+    if (name === 'activeOverlays' && Array.isArray(value)) {
+      return value.map((op) => overlayStateHash(op as PaintUpsertOp)).join('|');
+    }
+    let canonical: unknown = value;
+    if (name === 'focus' && value && typeof value === 'object') {
+      canonical = { ...(value as Record<string, unknown>), ts: 0 };
+    } else if (name === 'cognitiveBlockage' && value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      canonical = {
+        detected: record.detected,
+        regressionSaccades: record.regressionSaccades,
+        dwellMs: record.dwellMs,
+        hint: record.hint,
+      };
+    } else if (name === 'spatialObjects' && Array.isArray(value)) {
+      canonical = value.map((object) => ({ ...(object as Record<string, unknown>), lastSeenTs: 0 }));
+    }
+    return createHash('sha256').update(stableJson(canonical)).digest('hex').slice(0, 32);
+  }
+
+  /** Bump the monotonic revision once when any observable field digest changed. */
+  private refreshObserveRevisions(fields: Record<string, unknown>): void {
+    const nextDigests = new Map<ObserveFieldName, string>();
+    const changed: ObserveFieldName[] = [];
+    for (const name of OBSERVE_FIELD_NAMES) {
+      const value = fields[name];
+      const digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
+      nextDigests.set(name, digest);
+      if (this.fieldDigests.get(name) !== digest) changed.push(name);
+    }
+    if (changed.length === 0) return;
+    this.stateRev += 1;
+    for (const name of changed) {
+      this.fieldDigests.set(name, nextDigests.get(name) as string);
+      this.fieldRevs.set(name, this.stateRev);
+    }
+  }
+
+  /** Per-overlay state revision: only changed stateHash entries get a new rev. */
+  private refreshOverlayStateRevs(allActive: readonly PaintUpsertOp[], rev: number): void {
+    const seen = new Set<string>();
+    for (const op of allActive) {
+      seen.add(op.id);
+      const hash = overlayStateHash(op);
+      const existing = this.overlayStateRevs.get(op.id);
+      if (!existing || existing.hash !== hash) {
+        this.overlayStateRevs.set(op.id, { hash, rev });
+      }
+    }
+    for (const id of [...this.overlayStateRevs.keys()]) {
+      if (!seen.has(id)) this.overlayStateRevs.delete(id);
+    }
+  }
+
+  /** Best-effort document URI/page for the parafovea window skeleton from runtime state. */
+  private spotlightDocumentContext(hwnd: number | undefined): { documentUri?: string; page?: number } {
+    let documentUri: string | undefined;
+    let page: number | undefined;
+    for (const summary of this.spatialLayerFS.listStatusSummaries()) {
+      const mapped = this.spatialHwndByHostKey.get(summary.hostKey);
+      if (hwnd !== undefined && mapped !== hwnd) continue;
+      const state = this.spatialLayerFS.readState<unknown>(summary.hostKey, summary.branch)?.state;
+      if (state && typeof state === 'object' && !Array.isArray(state)) {
+        const record = state as Record<string, unknown>;
+        if (documentUri === undefined && typeof record.documentUri === 'string' && record.documentUri) {
+          documentUri = record.documentUri;
+        }
+        if (page === undefined && typeof record.page === 'number' && Number.isFinite(record.page)) {
+          page = record.page;
+        }
+      }
+      if (
+        documentUri === undefined && hwnd !== undefined && mapped === hwnd
+        && summary.hostKey !== 'screen' && !summary.hostKey.startsWith('hwnd:')
+      ) {
+        documentUri = summary.hostKey;
+      }
+    }
+    return {
+      ...(documentUri !== undefined ? { documentUri } : {}),
+      ...(page !== undefined ? { page } : {}),
     };
   }
 
@@ -634,18 +907,28 @@ export class InframeRuntime {
   }
 
   /** Hot-path paint: applies via zero-copy overlay/layerfs paths and returns a compact
-   * ack instead of re-serializing the full active overlay set (issue #93/#105). */
+   * ack instead of re-serializing the full active overlay set (issue #93/#105;
+   * issue #114 Phase 1 slims it to ok/id/rev/activeCount). */
   paintFast(op: PaintOp, nowTs = Date.now()): PaintAck {
     const targetId = this.applyPaint(op, nowTs);
     return {
       ok: true,
-      op: op.op,
-      ...(targetId !== undefined ? { paintId: targetId } : {}),
+      ...(targetId !== undefined ? { id: targetId } : {}),
+      rev: this.stateRev,
+      activeCount: this.overlay.listActive(nowTs).length,
     };
   }
 
   private applyPaint(op: PaintOp, nowTs: number): string | undefined {
     this.assertActive();
+    // Capture the initial Live Surface spec before any state event mutates sliders/nodes.
+    if (op.op === 'clear_all') {
+      this.liveSurfaceBaselines.clear();
+    } else if (op.op === 'remove') {
+      this.liveSurfaceBaselines.delete(op.id);
+    } else if (op.op === 'upsert' && op.liveSurface && !this.liveSurfaceBaselines.has(op.id)) {
+      this.liveSurfaceBaselines.set(op.id, copyLiveSurfaceSpec(op.liveSurface as LiveSurfaceSpec));
+    }
     this.overlay.applyFast(op, nowTs);
     const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
     const materialized = targetId ? this.overlay.get(targetId) : undefined;
@@ -666,7 +949,35 @@ export class InframeRuntime {
         this.spatialLayerFS.applyFast(host, materialized, this.spatialBranch(host.hostKey), nowTs);
       }
     }
+    // Issue #114 Phase 1: every applied paint advances the monotonic state revision.
+    this.stateRev += 1;
     return targetId;
+  }
+
+  /**
+   * One-call reset for a Live Surface (issue #91): restore the initial sliders/nodes
+   * and undissolved state captured at first paint, persist to Spatial LayerFS and queue
+   * the native repaint. Returns false when the id is unknown or has no live surface.
+   */
+  resetLiveSurface(id: string, nowTs = Date.now()): boolean {
+    this.assertActive();
+    const current = this.overlay.get(id);
+    const baseline = this.liveSurfaceBaselines.get(id);
+    if (!current || !baseline) return false;
+    const baselineParams: Record<string, number | string | boolean> = {};
+    for (const slider of baseline.sliders ?? []) {
+      if (typeof slider.value === 'number') baselineParams[String(slider.id ?? slider.label ?? 'p')] = slider.value;
+    }
+    const next: PaintUpsertOp = {
+      ...current,
+      liveSurface: copyLiveSurfaceSpec(baseline),
+      ...(Object.keys(baselineParams).length > 0
+        ? { semantics: { ...(current.semantics ?? { role: 'live_surface' }), parameters: baselineParams } }
+        : {}),
+    };
+    this.applyPaint(next, nowTs);
+    this.queueSpatialOverlayOp(next);
+    return true;
   }
 
   /** Primitive 3: `inframe.act` */

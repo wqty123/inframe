@@ -121,9 +121,9 @@ describe('issue #99 — runtime component_moved geometry', () => {
       assert.deepEqual(moved.quiz, before.quiz);
 
       // Later observe sees the moved geometry (not just the event).
-      const observed = runtime.observe({}, 1200);
-      const active = observed.activeOverlays.find((op) => op.op === 'upsert' && op.id === 'quiz-99');
-      assert.ok(active && active.op === 'upsert');
+      const observed = runtime.observe({ viewMode: 'full' }, 1200);
+      const active = observed.activeOverlays?.find((op) => 'op' in op && op.op === 'upsert' && op.id === 'quiz-99');
+      assert.ok(active && 'op' in active && active.op === 'upsert');
       assert.deepEqual(active.rect, MOVED_RECT);
       assert.deepEqual(active.anchor?.rect, MOVED_ANCHOR_RECT);
       assert.equal(active.anchor?.hostKey, HOST_KEY);

@@ -88,9 +88,9 @@ test('gaze mapping and placement honor a negative-origin virtual desktop (#106/#
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   connector.setGazeScreenSize(3840, 1080, -1920, 0);
   connector.pushExternalGazeSample({ tsMs: 100, xNorm: 0.25, yNorm: 0.5, confidence: 0.9, sourceSigmaPx: 20 });
-  const focused = runtime.observe({}, 120);
-  assert.equal(focused.focus.gaze?.x, -960);
-  assert.equal(focused.focus.gaze?.y, 540);
+  const focused = runtime.observe({ viewMode: 'full' }, 120);
+  assert.equal(focused.focus!.gaze?.x, -960);
+  assert.equal(focused.focus!.gaze?.y, 540);
 
   const placed = await chooseWhitespaceRect(
     { x: -1000, y: 10, width: 100, height: 50 },

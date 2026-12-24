@@ -106,7 +106,10 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
         },
       }));
       assert.equal(painted.json.result.structuredContent.ok, true);
-      assert.equal(painted.json.result.structuredContent.paintId, 'patch-1');
+      assert.equal(painted.json.result.structuredContent.id, 'patch-1');
+      assert.equal(painted.json.result.structuredContent.activeCount, 1);
+      assert.equal(typeof painted.json.result.structuredContent.rev, 'number');
+      assert.equal('activeOverlays' in painted.json.result.structuredContent, false);
 
       const observed = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
         name: 'inframe.observe',

@@ -77,7 +77,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
       sidecar.start();
       assert.equal(sidecar.running, true);
       sidecar.stop();
-      for (let i = 0; i < 300 && errors.length === 0; i += 1) {
+      for (let i = 0; i < 600 && errors.length === 0; i += 1) {
         await wait(10);
       }
       assert.match(errors[0] ?? '', /exited with code 0/, 'stdin EOF must let the sidecar watchdog exit cleanly');

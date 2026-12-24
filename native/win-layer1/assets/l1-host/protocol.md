@@ -223,7 +223,118 @@ A Live Surface is a `layer1.paint` operation (any of `upsert`/`begin`/`delta`/`r
 
 ### 4.2 Spatial Ink prompt (issue #96)
 
-While spatial ink is active, the user's typed blocks are anchored to physical screen points. Pressing Enter (or the ink trigger again) submits them as one `spatialInkPrompt` page → daemon message (section 6): `{ kind: "spatialInkPrompt", anchors: [{ id, text, x, y, tsMs }], submittedAtMs, submitTrigger }`. The runtime turns those anchors into annotation components whose coordinates are the supplied screen-space `x`/`y`; Esc removes the newest block and reports `ink_state` with `active:false` when the last one is gone. The daemon activates ink only through `ink_activate_at(x, y)` and the page acknowledges with `ink_state`; the daemon never forwards a synthetic `ink_activate` as raw host JSON in release builds.
+While spatial ink is active, the user's typed blocks are anchored to physical screen
+points. The daemon activates ink only through `ink_activate_at(x, y)`; it posts one
+`ink_activate` message per anchor, and the page acknowledges lifecycle with
+`ink_state`:
+
+```json
+{
+  "kind": "ink_activate",
+  "x": 300,
+  "y": 420,
+  "submitKey": "enter",
+  "triggerMode": "space_on_non_editable",
+  "hostHwnd": 131082
+}
+```
+
+- `x`/`y` remain **page-space physical pixels** (virtual-screen origin already
+  subtracted, the same space as `layout_sync`); the page must not re-add the origin.
+- `submitKey` is `"enter"` (default) or `"ctrl_enter"`, resolved once by the daemon
+  from `INFRAME_INK_SUBMIT` (accepted spellings include `enter`, `return`,
+  `ctrl_enter`, `ctrl+enter`, `control_enter`, `ctrl-return`; anything unknown keeps
+  the Enter default). In `enter` mode Enter submits all uncommitted blocks. In
+  `ctrl_enter` mode plain Enter inserts a newline inside the current block and
+  Ctrl+Enter is the submit chord.
+- `triggerMode` is the resolved `INFRAME_INK_TRIGGER` policy:
+  `"space_on_non_editable"` (default; `space` is an accepted alias),
+  `"double_space"`, `"alt_space"`, or `"off"`.
+  - `space_on_non_editable`: bare Space over non-editable content opens ink. The
+    foreground-editable guard is absolute: a foreground text editor/control that
+    owns Space (UIA edit/value/text patterns or a visible system caret) passes Space
+    through untouched.
+  - `double_space`: the first Space press passes through and is only remembered; a
+    second Space press within **400 ms** is swallowed and opens ink at the cursor.
+    A slower second press starts a new attempt. Editable foreground never arms the
+    chord.
+  - `alt_space`: only Alt+Space opens ink.
+  - `off`: no keyboard trigger.
+- Once ink is active the keyboard is already captured, so the multi-anchor rule is
+  policy-independent (issue #98): a Space press after the pointer moved more than
+  48 px from the newest anchor opens the next anchor. `alt_space` additionally requires
+  Alt; `off` disables keyboard-triggered anchors. Space within 48 px is typed into the
+  current block.
+- `hostHwnd` is the foreground host window handle observed at activation time
+  (number), or `null` when unknown. It is context only: the daemon never calls
+  `SetForegroundWindow`, never moves focus, and never moves the physical cursor.
+  The page copies it onto the anchor.
+
+On submit the page posts a top-level `spatialInkPrompt` page → daemon message
+(section 6):
+
+```json
+{
+  "kind": "spatialInkPrompt",
+  "anchors": [
+    {
+      "id": "ink-1",
+      "text": "move this chart",
+      "x": 300,
+      "y": 420,
+      "tsMs": 1760000000123,
+      "hostHwnd": 131082,
+      "hostBgRgb": [246, 241, 231],
+      "roiContext": { "...": "runtime-enriched, optional" }
+    }
+  ],
+  "submittedAtMs": 1760000000999,
+  "submitTrigger": "ctrl_enter"
+}
+```
+
+`submitTrigger` records the chord that actually submitted (`"enter"` or
+`"ctrl_enter"`), independent of the configured policy. Anchor fields are
+`{id, text, x, y, tsMs, hostHwnd?, hostBgRgb?, roiContext?}`: `hostHwnd`, `hostBgRgb`
+and `roiContext` are optional; the runtime attaches `roiContext` only when the
+anchor's 512×512 ROI prewarm is already ready (it never blocks submit). The runtime
+turns anchors into annotation components whose coordinates are the supplied
+screen-space `x`/`y`.
+
+Each new block is also announced on the generic interaction channel so the runtime
+can start that ROI prewarm before submit — `kind:"interaction"`,
+`action:"spatialInk.activated"`, `cardId:"spatial-ink"`, with top-level
+`{event:"spatialInk.activated", id, x, y, tsMs}`:
+
+```json
+{
+  "kind": "interaction",
+  "protocolVersion": 1,
+  "cardId": "spatial-ink",
+  "action": "spatialInk.activated",
+  "event": "spatialInk.activated",
+  "id": "ink-1",
+  "x": 300,
+  "y": 420,
+  "tsMs": 1760000000123
+}
+```
+
+The `id` matches the anchor id. Esc removes the newest block and reports `ink_state`
+with `active:false` when the last one is gone.
+
+While ink is active, daemon → page `ink_key` messages carry
+`{kind:"ink_key", vk, down, shift, ctrl}`. `ctrl` is a live `GetAsyncKeyState`
+snapshot (generic + left/right Ctrl) mirrored so a Ctrl held across activation is
+seen by the page on the first forwarded key; `shift` is also mirrored through
+synthetic VK 16 transitions. No focus change is involved.
+
+**IME boundary (honest):** v1 is ASCII + `ink_key` JSON only. It does **not** claim
+Chinese input-method (IME/TSF) support: composition and candidate windows still need
+`ICoreWebView2CompositionController3::SendKeyboardInput` plus a native IMM32/TSF
+composition-window bridge, tracked in issue #98. This milestone does not route
+`VK_PROCESSKEY` composition and never calls `SetForegroundWindow` or any other
+focus-stealing hack.
 
 ### 4.3 Frameless ink and free drag (issue #99)
 
@@ -232,7 +343,7 @@ While spatial ink is active, the user's typed blocks are anchored to physical sc
   - `replace_in_place`: an opaque, paper-matched backdrop with feathered edges erases the dead pixels underneath so the component reads as native content. The host maps it to the `.l1-replace-in-place` class on the component root.
 - `opacity` is an optional `0..1` multiplier applied to the whole component (top-level `opacity`, in addition to the per-patch `style.opacity` used by the native compositor).
 - Frameless components (`.l1-frameless`, set by default for ink) draw no card box, border, shadow, or `backdrop-filter`; ink glyphs derive their color from the host polarity (`data-polarity`) and must stay legible on both light and dark hosts.
-- Dragging in a Live Surface (sliders, nodes) must be captured inside the component frame: the daemon routes every move to the page while the pointer is captured and swallows it from the underlying document, so a drag never both moves the node and selects text below. When the connection that owns the drag disappears, the daemon releases the capture (see `input.nack`/`layer1.observe`).
+- Dragging in a Live Surface (sliders, nodes) must be captured inside the component frame: the daemon routes every move to the page while the pointer is captured and swallows it from the underlying document, so a drag never both moves the node and selects text below. When the connection that owns the drag disappears, the daemon releases the capture (see `input.nack`/`layer1.observe`). If a `WM_LBUTTONUP` is lost, the next `WM_MOUSEMOVE` that reports the physical left button up self-heals immediately — pointer capture, drag claim and swallow are cleared without renewing the drag TTL, and that move continues as ordinary physical input. While the button is still down, off-region moves remain captured.
 
 #### Free drag → `component_moved` (page → daemon → overlay → uiEvent)
 
@@ -330,7 +441,7 @@ Currently emitted actions include:
 - chart: `chart_inspect`, `chart_click`;
 - table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default.
 - live surface: `liveSurface.state` (slider/node values; `data` carries `{event, id, params, nodes}`), `liveSurface.dissolved` (`data` carries `{event, id, dissolved}`);
-- spatial ink: `spatialInkPrompt` is a top-level page message (not wrapped in `interaction`) with `anchors`, `submittedAtMs`, and `submitTrigger`; `ink_state` reports `{kind:"ink_state", active}`.
+- spatial ink: `spatialInkPrompt` is a top-level page message (not wrapped in `interaction`) with `anchors` (`{id, text, x, y, tsMs, hostHwnd?, hostBgRgb?, roiContext?}`), `submittedAtMs`, and `submitTrigger` (`"enter"` | `"ctrl_enter"`, the chord that actually submitted). New blocks are also announced as generic `action:"spatialInk.activated"` interaction events (`cardId:"spatial-ink"`, top-level `{event, id, x, y, tsMs}`); `ink_state` reports `{kind:"ink_state", active}`. The `ink_activate` policy fields (`submitKey`, `triggerMode`) and `hostHwnd` are documented in section 4.2.
 - free drag: `component_moved` is sent as `kind:"interaction"` with the flattened payload `{event:"component_moved", id, dx, dy, rect, devicePixelRatio}` (section 4.3). The daemon replaces that raw message with an enriched `action:"component_moved"` uiEvent carrying `data:{event, id, dx, dy, rect, anchor}` after the anchor/rect writeback; no generic interaction event is emitted for it.
 
 `correct` is omitted/`undefined` when the agent did not supply the optional `correctIds` extension.

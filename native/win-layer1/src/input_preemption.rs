@@ -190,27 +190,51 @@ impl KeySwallowMap {
 
 static SWALLOWED_KEYS: KeySwallowMap = KeySwallowMap::new();
 
-/// Ink trigger policy (issue #96): `space` (default), `alt_space` for hosts where
-/// bare space is meaningful, `off` to disable. Resolved once from
-/// `INFRAME_INK_TRIGGER` — the hook must never call `std::env::var` per keystroke.
+/// Spatial Ink trigger policy (issue #96). `SpaceOnNonEditable` is the default
+/// (`space` is accepted as an alias), `double_space` needs two Space presses
+/// inside `DOUBLE_SPACE_WINDOW_MS`, `alt_space` requires Alt, and `off` disables
+/// keyboard activation. Resolved once from `INFRAME_INK_TRIGGER` — the hook
+/// must never call `std::env::var` per keystroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InkTriggerMode {
-    Space,
+pub enum InkTriggerMode {
+    SpaceOnNonEditable,
+    DoubleSpace,
     AltSpace,
     Off,
 }
 
-static INK_TRIGGER: OnceLock<InkTriggerMode> = OnceLock::new();
-
-fn resolve_ink_trigger(raw: &str) -> InkTriggerMode {
-    if raw.eq_ignore_ascii_case("off") {
-        InkTriggerMode::Off
-    } else if raw.eq_ignore_ascii_case("alt_space") {
-        InkTriggerMode::AltSpace
-    } else {
-        InkTriggerMode::Space
+impl InkTriggerMode {
+    /// Wire value embedded in every `ink_activate` message for the host page.
+    pub const fn wire(self) -> &'static str {
+        match self {
+            InkTriggerMode::SpaceOnNonEditable => "space_on_non_editable",
+            InkTriggerMode::DoubleSpace => "double_space",
+            InkTriggerMode::AltSpace => "alt_space",
+            InkTriggerMode::Off => "off",
+        }
     }
 }
+
+/// Lowercase alphanumeric-only normalization for env config aliases:
+/// `space_on_non_editable`, `Alt-Space`, `ctrl+enter` and `control_enter`
+/// all match their canonical spellings.
+fn normalize_ink_config(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn resolve_ink_trigger(raw: &str) -> InkTriggerMode {
+    match normalize_ink_config(raw).as_str() {
+        "off" | "none" | "disabled" => InkTriggerMode::Off,
+        "altspace" | "alt" => InkTriggerMode::AltSpace,
+        "doublespace" | "double" => InkTriggerMode::DoubleSpace,
+        _ => InkTriggerMode::SpaceOnNonEditable,
+    }
+}
+
+static INK_TRIGGER: OnceLock<InkTriggerMode> = OnceLock::new();
 
 fn ink_trigger_mode() -> InkTriggerMode {
     *INK_TRIGGER.get_or_init(|| {
@@ -218,11 +242,202 @@ fn ink_trigger_mode() -> InkTriggerMode {
     })
 }
 
+/// Public wire helper for `ink_activate` (issue #96): the resolved
+/// `INFRAME_INK_TRIGGER` policy as `space_on_non_editable`, `double_space`,
+/// `alt_space` or `off`.
+pub fn ink_trigger_mode_wire() -> &'static str {
+    ink_trigger_mode().wire()
+}
+
+/// Submit-key policy (issue #96): Enter submits by default; `ctrl_enter` makes
+/// plain Enter a newline inside the block and Ctrl+Enter the submit chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InkSubmitKey {
+    Enter,
+    CtrlEnter,
+}
+
+impl InkSubmitKey {
+    const fn wire(self) -> &'static str {
+        match self {
+            InkSubmitKey::Enter => "enter",
+            InkSubmitKey::CtrlEnter => "ctrl_enter",
+        }
+    }
+}
+
+static INK_SUBMIT: OnceLock<InkSubmitKey> = OnceLock::new();
+
+fn resolve_ink_submit(raw: &str) -> InkSubmitKey {
+    match normalize_ink_config(raw).as_str() {
+        "ctrlenter" | "controlenter" | "ctrlreturn" | "controlreturn" => {
+            InkSubmitKey::CtrlEnter
+        }
+        _ => InkSubmitKey::Enter,
+    }
+}
+
+fn ink_submit_key() -> InkSubmitKey {
+    *INK_SUBMIT.get_or_init(|| {
+        resolve_ink_submit(&std::env::var("INFRAME_INK_SUBMIT").unwrap_or_default())
+    })
+}
+
+/// Public wire helper for `ink_activate` (issue #96): `enter` (default) or
+/// `ctrl_enter`.
+pub fn ink_submit_key_wire() -> &'static str {
+    ink_submit_key().wire()
+}
+
+/// While ink is already active the keyboard is already captured, so the
+/// multi-anchor gesture is policy-independent (issue #96): a bare Space after
+/// the pointer moved >48 px opens another anchor; Alt must be held only for
+/// `alt_space`; `off` disables keyboard triggering entirely.
 fn ink_trigger_allows(mode: InkTriggerMode, alt_down: bool) -> bool {
     match mode {
         InkTriggerMode::Off => false,
-        InkTriggerMode::Space => true,
+        InkTriggerMode::SpaceOnNonEditable | InkTriggerMode::DoubleSpace => true,
         InkTriggerMode::AltSpace => alt_down,
+    }
+}
+
+/// Double-space chord window (issue #96): the second Space press must land
+/// within this many ms of the first (400 ms sits in the requested 350–400 ms
+/// band). Measured with `now_ms()`, the same clock as the rest of the hook.
+pub const DOUBLE_SPACE_WINDOW_MS: u64 = 400;
+
+/// Pure chord test: `previous_ms == 0` means no armed first press, and a
+/// timestamp in the future (clock skew) never completes a chord.
+fn double_space_chord(previous_ms: u64, now_ms: u64) -> bool {
+    previous_ms != 0
+        && now_ms >= previous_ms
+        && now_ms - previous_ms <= DOUBLE_SPACE_WINDOW_MS
+}
+
+/// What a physical Space DOWN does while ink is not active (issue #96).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InkSpacePress {
+    /// Swallow the Space and open ink at the cursor.
+    Activate,
+    /// First half of a `double_space` chord: the press passes through to the
+    /// host (no hijack) but its timestamp is remembered.
+    Arm,
+    /// Plain pass-through; never arm the double-space latch.
+    PassThrough,
+}
+
+/// Pure policy + timing decision for a Space press while no ink is active.
+/// The foreground-editable guard is checked first and is absolute: inside an
+/// editor every Space is a pass-through and no double-space chord can arm.
+fn ink_space_trigger_decision(
+    mode: InkTriggerMode,
+    alt_down: bool,
+    editable: bool,
+    previous_ms: u64,
+    now_ms: u64,
+) -> InkSpacePress {
+    if editable {
+        return InkSpacePress::PassThrough;
+    }
+    match mode {
+        InkTriggerMode::Off => InkSpacePress::PassThrough,
+        InkTriggerMode::SpaceOnNonEditable => InkSpacePress::Activate,
+        InkTriggerMode::AltSpace => {
+            if alt_down {
+                InkSpacePress::Activate
+            } else {
+                InkSpacePress::PassThrough
+            }
+        }
+        InkTriggerMode::DoubleSpace => {
+            if double_space_chord(previous_ms, now_ms) {
+                InkSpacePress::Activate
+            } else {
+                InkSpacePress::Arm
+            }
+        }
+    }
+}
+
+/// Timestamp latch for the `double_space` chord (issue #96). One process
+/// static is owned by the hook thread; tests construct local instances to stay
+/// deterministic. All updates are lock-free.
+struct DoubleSpaceLatch {
+    first_ms: AtomicU64,
+}
+
+impl DoubleSpaceLatch {
+    const fn new() -> Self {
+        Self {
+            first_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Feed one Space-down timestamp through the pure decision and update the
+    /// latch: arm on the first press, consume the chord on activation, and
+    /// drop any stale first press when the foreground is editable.
+    fn observe(
+        &self,
+        mode: InkTriggerMode,
+        alt_down: bool,
+        editable: bool,
+        now_ms: u64,
+    ) -> InkSpacePress {
+        let previous = self.first_ms.load(Ordering::Acquire);
+        let decision = ink_space_trigger_decision(mode, alt_down, editable, previous, now_ms);
+        match decision {
+            InkSpacePress::Activate => self.first_ms.store(0, Ordering::Release),
+            InkSpacePress::Arm => self.first_ms.store(now_ms, Ordering::Release),
+            InkSpacePress::PassThrough => {
+                if editable {
+                    self.first_ms.store(0, Ordering::Release);
+                }
+            }
+        }
+        decision
+    }
+
+    fn reset(&self) {
+        self.first_ms.store(0, Ordering::Release);
+    }
+}
+
+static DOUBLE_SPACE_LATCH: DoubleSpaceLatch = DoubleSpaceLatch::new();
+
+/// Outcome for a physical `WM_MOUSEMOVE` while an L1 pointer claim may be live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum L1MouseMove {
+    /// L1 owns the pointer (capture and/or a live drag claim) and the physical
+    /// left button is still down: renew the TTL, forward the move and swallow.
+    Capture,
+    /// A claim survived but the physical button is already up — the UP was
+    /// lost. Clear capture/drag/swallow and fall through to the normal path.
+    SelfHeal,
+    /// No L1 claim: ordinary hover forwarding plus physical preemption.
+    Normal,
+}
+
+/// Pure move classifier for the low-level mouse hook (issue #91/#96).
+///
+/// The old `(capture_l1 && left_button_down()) || drag_active()` predicate let
+/// the 5 s drag TTL keep renewing itself after a lost `WM_LBUTTONUP`: the
+/// physical button was up, but `drag_active()` was still true, so the
+/// self-heal branch was unreachable and every move was swallowed forever.
+/// Capture now requires a still-held physical button; any claim observed with
+/// the button up self-heals instead of renewing. A live drag claim alone also
+/// captures while the button is down (same contract as the old code), and
+/// `capture_l1` intentionally outlives the drag TTL for a long idle hold.
+fn classify_l1_mouse_move(
+    capture_l1: bool,
+    drag_active: bool,
+    left_button_down: bool,
+) -> L1MouseMove {
+    if !capture_l1 && !drag_active {
+        L1MouseMove::Normal
+    } else if left_button_down {
+        L1MouseMove::Capture
+    } else {
+        L1MouseMove::SelfHeal
     }
 }
 
@@ -547,25 +762,34 @@ unsafe fn hook_thread_main(generation: u64) {
                         // once and swallow it, skipping note_physical_input and the
                         // hover forward — otherwise the page received a duplicate
                         // WM_MOUSEMOVE and the act preemption path saw phantom input.
-                        let capture_l1 = crate::claims::pointer_captured().is_l1_webview();
-                        if capture_l1 || crate::claims::drag_active() {
-                            if (capture_l1 && left_button_down())
-                                || crate::claims::drag_active()
-                            {
+                        let capture_l1 =
+                            crate::claims::pointer_captured().is_l1_webview();
+                        let drag_active = crate::claims::drag_active();
+                        match classify_l1_mouse_move(
+                            capture_l1,
+                            drag_active,
+                            left_button_down(),
+                        ) {
+                            L1MouseMove::Capture => {
                                 // Sliding renewal (issue #125): a long drag never
-                                // hits the TTL while it is moving.
+                                // hits the TTL while it is moving. Capture requires
+                                // the physical button to still be down.
                                 crate::claims::renew_drag();
                                 crate::webview2_layer::queue_mouse_forward(
                                     512, hook.pt.x, hook.pt.y,
                                 );
                                 return LRESULT(1);
                             }
-                            // L1 owned the pointer but the physical button is up and
-                            // the TTL lapsed: the UP was lost — self-heal instead of
-                            // swallowing every future move.
-                            crate::claims::clear_pointer_capture();
-                            crate::claims::clear_drag();
-                            crate::claims::clear_swallow();
+                            L1MouseMove::SelfHeal => {
+                                // L1 still owns a claim but the physical button is
+                                // already up: WM_LBUTTONUP was lost. Clear it
+                                // immediately — do not renew — and handle this move
+                                // through the normal physical path below.
+                                crate::claims::clear_pointer_capture();
+                                crate::claims::clear_drag();
+                                crate::claims::clear_swallow();
+                            }
+                            L1MouseMove::Normal => {}
                         }
                         note_physical_input("mouse", "physical_mouse_move");
                         // L1 hover forwarding (issue #83 upgrade A): cursor moves over a
@@ -698,6 +922,9 @@ unsafe fn hook_thread_main(generation: u64) {
                         // page (submit / undo); the daemon forwards faithfully, including
                         // UP events via the pairing bitmap below (issue #98).
                         if crate::spatial_ink::ink_active() {
+                            // The keyboard already belongs to the editor: any key
+                            // invalidates a half-armed double-space attempt.
+                            DOUBLE_SPACE_LATCH.reset();
                             if vk == VK_SPACE_CODE
                                 && ink_trigger_allows(
                                     ink_trigger_mode(),
@@ -723,22 +950,29 @@ unsafe fn hook_thread_main(generation: u64) {
                             return LRESULT(1);
                         }
                         // Space guard (issue #96/#98): a spacebar press with no
-                        // editable foreground opens ink at the cursor — consumed so
-                        // it never reaches the desktop/PDF. The trigger env is cached
-                        // in a OnceLock at startup (no std::env::var per keystroke),
-                        // and VK_SPACE is short-circuited before any generic preemption
-                        // bookkeeping.
+                        // editable foreground opens ink at the cursor under the
+                        // configured policy — consumed so it never reaches the
+                        // desktop/PDF. Policy/timing are pure helpers with a small
+                        // timestamp latch; the env is cached in a OnceLock at startup
+                        // (no std::env::var per keystroke), and VK_SPACE is
+                        // short-circuited before any generic preemption bookkeeping.
                         if vk == VK_SPACE_CODE {
-                            let trigger = ink_trigger_mode();
-                            if ink_trigger_allows(trigger, async_key_down(VK_MENU_CODE))
-                                && !crate::spatial_ink::foreground_is_text_editable()
-                            {
+                            let decision = DOUBLE_SPACE_LATCH.observe(
+                                ink_trigger_mode(),
+                                async_key_down(VK_MENU_CODE),
+                                crate::spatial_ink::foreground_is_text_editable(),
+                                now_ms(),
+                            );
+                            if decision == InkSpacePress::Activate {
                                 if let Some((x, y)) = cursor_position() {
                                     crate::spatial_ink::ink_activate_at(x, y);
                                     SWALLOWED_KEYS.mark(vk);
                                     return LRESULT(1);
                                 }
                             }
+                            // Arm/PassThrough fall through as genuine physical
+                            // input: the first press of a double-space chord is
+                            // never hijacked, even though its time was recorded.
                         }
                         if vk == VK_ESCAPE_CODE {
                             // Esc over an L1 component (issue #84/#98): the user is
@@ -1320,14 +1554,384 @@ mod tests {
     fn ink_trigger_policy_resolution() {
         assert_eq!(resolve_ink_trigger("off"), InkTriggerMode::Off);
         assert_eq!(resolve_ink_trigger("OFF"), InkTriggerMode::Off);
+        assert_eq!(resolve_ink_trigger("disabled"), InkTriggerMode::Off);
         assert_eq!(resolve_ink_trigger("alt_space"), InkTriggerMode::AltSpace);
-        assert_eq!(resolve_ink_trigger("space"), InkTriggerMode::Space);
-        assert_eq!(resolve_ink_trigger(""), InkTriggerMode::Space);
-        assert_eq!(resolve_ink_trigger("garbage"), InkTriggerMode::Space);
+        assert_eq!(resolve_ink_trigger("Alt-Space"), InkTriggerMode::AltSpace);
+        assert_eq!(resolve_ink_trigger("space"), InkTriggerMode::SpaceOnNonEditable);
+        assert_eq!(resolve_ink_trigger("space_on_non_editable"), InkTriggerMode::SpaceOnNonEditable);
+        assert_eq!(resolve_ink_trigger("double_space"), InkTriggerMode::DoubleSpace);
+        assert_eq!(resolve_ink_trigger("double-space"), InkTriggerMode::DoubleSpace);
+        assert_eq!(resolve_ink_trigger(""), InkTriggerMode::SpaceOnNonEditable);
+        assert_eq!(resolve_ink_trigger("garbage"), InkTriggerMode::SpaceOnNonEditable);
+        assert_eq!(InkTriggerMode::SpaceOnNonEditable.wire(), "space_on_non_editable");
+        assert_eq!(InkTriggerMode::DoubleSpace.wire(), "double_space");
+        assert_eq!(InkTriggerMode::AltSpace.wire(), "alt_space");
+        assert_eq!(InkTriggerMode::Off.wire(), "off");
         assert!(!ink_trigger_allows(InkTriggerMode::Off, true));
-        assert!(ink_trigger_allows(InkTriggerMode::Space, false));
+        assert!(ink_trigger_allows(InkTriggerMode::SpaceOnNonEditable, false));
         assert!(!ink_trigger_allows(InkTriggerMode::AltSpace, false));
         assert!(ink_trigger_allows(InkTriggerMode::AltSpace, true));
+        assert!(ink_trigger_allows(InkTriggerMode::DoubleSpace, false));
+    }
+
+    #[test]
+    fn ink_submit_key_policy_resolution() {
+        assert_eq!(resolve_ink_submit("ctrl_enter"), InkSubmitKey::CtrlEnter);
+        assert_eq!(resolve_ink_submit("Ctrl+Enter"), InkSubmitKey::CtrlEnter);
+        assert_eq!(resolve_ink_submit("control_enter"), InkSubmitKey::CtrlEnter);
+        assert_eq!(resolve_ink_submit("ctrl-return"), InkSubmitKey::CtrlEnter);
+        assert_eq!(resolve_ink_submit("enter"), InkSubmitKey::Enter);
+        assert_eq!(resolve_ink_submit("Return"), InkSubmitKey::Enter);
+        assert_eq!(resolve_ink_submit(""), InkSubmitKey::Enter);
+        assert_eq!(resolve_ink_submit("garbage"), InkSubmitKey::Enter);
+        assert_eq!(InkSubmitKey::Enter.wire(), "enter");
+        assert_eq!(InkSubmitKey::CtrlEnter.wire(), "ctrl_enter");
+    }
+
+    #[test]
+    fn double_space_requires_a_second_press_inside_the_window() {
+        let mode = InkTriggerMode::DoubleSpace;
+        let first = 1_000;
+        // First press: remembered but passed through to the host.
+        assert_eq!(
+            ink_space_trigger_decision(mode, false, false, 0, first),
+            InkSpacePress::Arm
+        );
+        // Second press inside the window: swallowed and activates ink.
+        assert_eq!(
+            ink_space_trigger_decision(mode, false, false, first, first + 1),
+            InkSpacePress::Activate
+        );
+        assert_eq!(
+            ink_space_trigger_decision(
+                mode,
+                false,
+                false,
+                first,
+                first + DOUBLE_SPACE_WINDOW_MS
+            ),
+            InkSpacePress::Activate,
+            "the window boundary is inclusive"
+        );
+        // A slow second press is just a new first press (passes through).
+        assert_eq!(
+            ink_space_trigger_decision(
+                mode,
+                false,
+                false,
+                first,
+                first + DOUBLE_SPACE_WINDOW_MS + 1
+            ),
+            InkSpacePress::Arm
+        );
+        // Clock skew never completes a chord.
+        assert_eq!(
+            ink_space_trigger_decision(mode, false, false, first + 10, first),
+            InkSpacePress::Arm
+        );
+    }
+
+    #[test]
+    fn ink_space_policy_keeps_editable_guard_and_alt_semantics() {
+        for mode in [
+            InkTriggerMode::SpaceOnNonEditable,
+            InkTriggerMode::DoubleSpace,
+            InkTriggerMode::AltSpace,
+            InkTriggerMode::Off,
+        ] {
+            assert_eq!(
+                ink_space_trigger_decision(mode, true, true, 0, 1_000),
+                InkSpacePress::PassThrough,
+                "editable foreground always passes through ({mode:?})"
+            );
+            assert_eq!(
+                ink_space_trigger_decision(mode, false, true, 1_000, 1_100),
+                InkSpacePress::PassThrough,
+                "editable foreground never arms double-space ({mode:?})"
+            );
+        }
+        assert_eq!(
+            ink_space_trigger_decision(
+                InkTriggerMode::SpaceOnNonEditable,
+                false,
+                false,
+                0,
+                1_000
+            ),
+            InkSpacePress::Activate
+        );
+        assert_eq!(
+            ink_space_trigger_decision(
+                InkTriggerMode::AltSpace,
+                false,
+                false,
+                0,
+                1_000
+            ),
+            InkSpacePress::PassThrough
+        );
+        assert_eq!(
+            ink_space_trigger_decision(InkTriggerMode::AltSpace, true, false, 0, 1_000),
+            InkSpacePress::Activate
+        );
+        assert_eq!(
+            ink_space_trigger_decision(InkTriggerMode::Off, true, false, 0, 1_000),
+            InkSpacePress::PassThrough
+        );
+    }
+
+    #[test]
+    fn double_space_latch_consumes_the_chord_and_resets_on_editable() {
+        let latch = DoubleSpaceLatch::new();
+        let mode = InkTriggerMode::DoubleSpace;
+        assert_eq!(latch.observe(mode, false, false, 10_000), InkSpacePress::Arm);
+        assert_eq!(
+            latch.observe(mode, false, false, 10_120),
+            InkSpacePress::Activate
+        );
+        // Consumed: a third press starts a fresh attempt instead of activating
+        // again off the same chord.
+        assert_eq!(latch.observe(mode, false, false, 10_200), InkSpacePress::Arm);
+        // A press after the window is only a new first press.
+        assert_eq!(latch.observe(mode, false, false, 11_000), InkSpacePress::Arm);
+        // Editable foreground passes through and clears the armed first press.
+        assert_eq!(
+            latch.observe(mode, false, true, 11_100),
+            InkSpacePress::PassThrough
+        );
+        assert_eq!(latch.observe(mode, false, false, 11_150), InkSpacePress::Arm);
+    }
+
+    fn component_frame_region() -> crate::claims::HitRegionClaim {
+        crate::claims::HitRegionClaim {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 600,
+            owner: "test-frame",
+        }
+    }
+
+    fn nested_control_region() -> crate::claims::HitRegionClaim {
+        crate::claims::HitRegionClaim {
+            x: 220,
+            y: 220,
+            width: 80,
+            height: 24,
+            owner: "test-control",
+        }
+    }
+
+    /// Mirrors the WM_LBUTTONDOWN hit branch: only a hit inside a reported
+    /// region records an L1 swallow target, pointer capture and drag claim.
+    fn note_l1_down_at(x: i32, y: i32) -> bool {
+        if !crate::claims::hit_test(x, y) {
+            return false;
+        }
+        crate::claims::note_swallow_target(SwallowTarget::L1WebView);
+        crate::claims::note_pointer_capture(SwallowTarget::L1WebView);
+        crate::claims::note_drag();
+        true
+    }
+
+    fn apply_self_heal() {
+        crate::claims::clear_pointer_capture();
+        crate::claims::clear_drag();
+        crate::claims::clear_swallow();
+    }
+
+    #[test]
+    fn component_frame_and_live_surface_control_share_the_capture_path() {
+        let _guard = crate::claims::test_guard();
+        let mut observed = Vec::new();
+        for (label, with_nested_control, down, off_region) in [
+            ("component_frame", false, (110, 110), (1400, 900)),
+            ("live_surface_nested_control", true, (240, 232), (1400, 900)),
+        ] {
+            crate::claims::debug_reset();
+            let mut regions = vec![component_frame_region()];
+            if with_nested_control {
+                regions.push(nested_control_region());
+            }
+            crate::claims::replace_hit_regions(regions);
+            assert!(
+                crate::claims::hit_test(down.0, down.1),
+                "{label}: DOWN must land in a reported region"
+            );
+            assert!(note_l1_down_at(down.0, down.1));
+            assert!(
+                crate::claims::pointer_captured().is_l1_webview(),
+                "{label}: L1 capture must be armed"
+            );
+            assert!(
+                crate::claims::drag_active(),
+                "{label}: drag claim must be armed"
+            );
+            assert!(
+                !crate::claims::hit_test(off_region.0, off_region.1),
+                "{label}: the follow-up move is outside every hit region"
+            );
+
+            // The pointer claim — not hit_test — decides capture: both a large
+            // component_frame and a nested live-surface control take this path.
+            let decision = classify_l1_mouse_move(
+                crate::claims::pointer_captured().is_l1_webview(),
+                crate::claims::drag_active(),
+                true,
+            );
+            assert_eq!(
+                decision,
+                L1MouseMove::Capture,
+                "{label}: off-region move stays captured while button down"
+            );
+            observed.push(decision);
+        }
+        assert_eq!(
+            observed[0], observed[1],
+            "component_frame and nested live-surface control must classify identically"
+        );
+        crate::claims::clear_hit_regions();
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn high_speed_move_outside_hit_region_stays_captured_while_button_down() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        crate::claims::replace_hit_regions(vec![nested_control_region()]);
+        assert!(note_l1_down_at(240, 232));
+        for (x, y) in [(3_000, -400), (-1_000, 5_000), (240, 232)] {
+            let inside = crate::claims::hit_test(x, y);
+            if (x, y) == (240, 232) {
+                assert!(inside);
+            } else {
+                assert!(!inside, "move ({x}, {y}) must be outside the reported region");
+            }
+            let decision = classify_l1_mouse_move(
+                crate::claims::pointer_captured().is_l1_webview(),
+                crate::claims::drag_active(),
+                true,
+            );
+            assert_eq!(decision, L1MouseMove::Capture);
+            crate::claims::renew_drag();
+            assert!(crate::claims::drag_active());
+            assert!(crate::claims::swallow_pending());
+        }
+        assert!(crate::claims::pointer_captured().is_l1_webview());
+        crate::claims::clear_hit_regions();
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn l1_mouse_move_classifier_covers_claim_button_matrix() {
+        assert_eq!(classify_l1_mouse_move(false, false, true), L1MouseMove::Normal);
+        assert_eq!(classify_l1_mouse_move(false, false, false), L1MouseMove::Normal);
+        assert_eq!(classify_l1_mouse_move(true, false, true), L1MouseMove::Capture);
+        assert_eq!(classify_l1_mouse_move(false, true, true), L1MouseMove::Capture);
+        assert_eq!(classify_l1_mouse_move(true, true, true), L1MouseMove::Capture);
+        assert_eq!(classify_l1_mouse_move(true, false, false), L1MouseMove::SelfHeal);
+        assert_eq!(classify_l1_mouse_move(false, true, false), L1MouseMove::SelfHeal);
+        assert_eq!(classify_l1_mouse_move(true, true, false), L1MouseMove::SelfHeal);
+    }
+
+    #[test]
+    fn lost_up_self_heals_instead_of_swallowing_moves_forever() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        crate::claims::replace_hit_regions(vec![component_frame_region()]);
+        assert!(note_l1_down_at(150, 150));
+
+        // Regression: WM_LBUTTONUP was lost, so the physical button is up while
+        // drag_active() is still true (its 5 s TTL has time left). The old
+        // `|| drag_active()` branch renewed and swallowed forever.
+        assert!(crate::claims::drag_active());
+        let decision = classify_l1_mouse_move(
+            crate::claims::pointer_captured().is_l1_webview(),
+            crate::claims::drag_active(),
+            false,
+        );
+        assert_eq!(decision, L1MouseMove::SelfHeal);
+        assert!(
+            crate::claims::drag_active(),
+            "precondition: the drag TTL is still live at the lost-UP moment"
+        );
+        assert!(
+            crate::claims::swallow_pending(),
+            "precondition: the paired swallow survived too"
+        );
+
+        // The hook clears all three claims without renewing, then handles the
+        // move through the ordinary physical-input path.
+        apply_self_heal();
+        assert_eq!(crate::claims::pointer_captured(), SwallowTarget::None);
+        assert!(!crate::claims::drag_active());
+        assert_eq!(crate::claims::load().drag_since_ms, 0);
+        assert!(!crate::claims::swallow_pending());
+        assert_eq!(
+            classify_l1_mouse_move(
+                crate::claims::pointer_captured().is_l1_webview(),
+                crate::claims::drag_active(),
+                false,
+            ),
+            L1MouseMove::Normal,
+            "after self-heal the next move is normal physical input"
+        );
+        crate::claims::clear_hit_regions();
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn drag_ttl_expiry_keeps_long_holds_but_self_heals_after_button_up() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        crate::claims::replace_hit_regions(vec![nested_control_region()]);
+        assert!(note_l1_down_at(240, 232));
+
+        // An idle hold beyond the 5 s drag TTL still has pointer capture
+        // (deliberately TTL-independent): the next move with the button down
+        // remains captured and slides the drag TTL forward again.
+        crate::claims::debug_backdate_drag(crate::claims::DRAG_TTL_MS + 1);
+        assert!(!crate::claims::drag_active(), "drag TTL must expire while idle");
+        assert!(crate::claims::pointer_captured().is_l1_webview());
+        assert_eq!(
+            classify_l1_mouse_move(
+                crate::claims::pointer_captured().is_l1_webview(),
+                crate::claims::drag_active(),
+                true,
+            ),
+            L1MouseMove::Capture
+        );
+        crate::claims::renew_drag();
+        assert!(crate::claims::drag_active(), "a captured move must revive the drag TTL");
+
+        // Let the TTL lapse again with the button up: the persistent capture
+        // still self-heals even though drag_active() is false by then.
+        crate::claims::debug_backdate_drag(crate::claims::DRAG_TTL_MS + 1);
+        assert!(!crate::claims::drag_active());
+        assert_eq!(
+            classify_l1_mouse_move(
+                crate::claims::pointer_captured().is_l1_webview(),
+                crate::claims::drag_active(),
+                false,
+            ),
+            L1MouseMove::SelfHeal
+        );
+        apply_self_heal();
+        assert_eq!(crate::claims::pointer_captured(), SwallowTarget::None);
+
+        // Once only an expired drag claim is left (no pointer capture), there
+        // is no L1 claim at all: the move is ordinary physical input.
+        crate::claims::debug_reset();
+        crate::claims::note_drag();
+        assert!(crate::claims::drag_active());
+        crate::claims::debug_backdate_drag(crate::claims::DRAG_TTL_MS + 1);
+        assert!(!crate::claims::drag_active());
+        assert_eq!(
+            classify_l1_mouse_move(false, crate::claims::drag_active(), true),
+            L1MouseMove::Normal
+        );
+        crate::claims::clear_hit_regions();
+        crate::claims::debug_reset();
     }
 }
 

@@ -1,7 +1,7 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 
@@ -118,6 +118,24 @@ export interface NativeSegmentationMaskRle {
   readonly foregroundPixels: number;
 }
 
+/**
+ * `layer1.ai.segment` result (issue #89 P2.3): the legacy mask plus the validated
+ * Marching Squares halo contours. `contours` is optional on the RPC contract so
+ * mask-only providers and older fakes remain assignable; callers default to [].
+ */
+export interface NativeSegmentPointResult extends NativeSegmentationMaskRle {
+  readonly contours?: readonly MaskContour[];
+}
+
+/** `layer1.ai.segmentShared` result: zero-copy mask descriptor + vector halo contours. */
+export interface NativeSegmentPointSharedResult {
+  readonly shared: NativeSharedMemoryDescriptor;
+  readonly predictedIou: number;
+  readonly foregroundPixels: number;
+  readonly bounds?: Rect;
+  readonly contours?: readonly MaskContour[];
+}
+
 export interface NativeDesktopElement {
   readonly label: string;
   readonly score: number;
@@ -215,13 +233,8 @@ export interface Layer1Rpc {
   commitAction(token: string): Promise<void>;
   rollbackAction(token: string): Promise<void>;
   aiStatus(): Promise<NativeAiStatus>;
-  segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle>;
-  segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
-    readonly shared: NativeSharedMemoryDescriptor;
-    readonly predictedIou: number;
-    readonly foregroundPixels: number;
-    readonly bounds?: Rect;
-  }>;
+  segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult>;
+  segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult>;
   captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor>;
   detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]>;
   shutdown(): Promise<void>;

@@ -131,8 +131,10 @@ export class GazeSidecar {
     child.stdin.end();
     // Give the stdin-EOF watchdog a realistic startup grace window: on a loaded
     // machine spawn + first event-loop turn can exceed 250ms, and killing sooner
-    // masks the graceful exit code with a forced-termination null.
-    const killTimer = setTimeout(() => child.kill(), 1_500);
+    // masks the graceful exit code with a forced-termination null. The full test
+    // suite (parallel Node workers) has shown 1.5s is still too tight; this fallback
+    // is only for noncompliant helpers — the Job Object is the hard guarantee.
+    const killTimer = setTimeout(() => child.kill(), 5_000);
     killTimer.unref();
   }
 
