@@ -92,6 +92,19 @@ pub fn extract_deictic_events(
     timestamps: &[f32],
     is_final: bool,
 ) -> Vec<AsrWordEvent> {
+    extract_deictic_events_with_offset(tokens, timestamps, is_final, 0)
+}
+
+/// `global_offset` is the absolute token index of `tokens[0]` in the full utterance
+/// stream. Streaming decode passes an overlap slice, so the ▁ word-boundary guard must
+/// use the absolute index: a continuation token at slice index 0 is still a
+/// continuation of the previous word (issue #89 P1).
+pub fn extract_deictic_events_with_offset(
+    tokens: &[String],
+    timestamps: &[f32],
+    is_final: bool,
+    global_offset: usize,
+) -> Vec<AsrWordEvent> {
     let mut events = Vec::new();
     let mut occupied_until = 0usize;
     for start in 0..tokens.len() {
@@ -103,7 +116,7 @@ pub fn extract_deictic_events(
         // matches substrings inside larger English words (false deictic
         // triggers). CJK pieces carry no such marker, so the guard only applies
         // to ASCII word pieces after the first token.
-        if start > 0 {
+        if start + global_offset > 0 {
             let piece = tokens.get(start).map(String::as_str).unwrap_or("");
             let ascii_piece = piece.chars().any(|c| c.is_ascii_alphabetic());
             if ascii_piece && !piece.starts_with('▁') {
@@ -789,10 +802,11 @@ impl SherpaStreamingAsr {
             // Keep a small overlap so a phrase split across the previous emission boundary is still detected.
             let overlap = 3usize.min(self.emitted_token_cursor);
             let start = self.emitted_token_cursor - overlap;
-            events.extend(extract_deictic_events(
+            events.extend(extract_deictic_events_with_offset(
                 &result.tokens[start..total],
                 &timestamps[start..total],
                 result.is_final,
+                start,
             ));
             self.emitted_token_cursor = total;
         }

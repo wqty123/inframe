@@ -112,11 +112,12 @@ export interface UiEvent {
   readonly cardId: string;
   readonly action: 'quiz_submit' | 'quiz_next' | 'quiz_prev' | 'hint_expand'
     | 'chart_select' | 'chart_param_change' | 'table_sort' | 'table_edit'
-    | 'chip_expand' | 'dismiss' | string;
+    | 'chip_expand' | 'dismiss' | 'component_moved' | string;
   readonly selectedIds?: readonly string[];
   readonly latencyMs?: number;
   /** Structured payload for rich interactions — issue #96 spatialInkPrompt carries
-   * `{ anchors: [{id,text,x,y,tsMs}], submitTrigger, submittedAtMs }`. */
+   * `{ anchors: [{id,text,x,y,tsMs}], submitTrigger, submittedAtMs }`. A drag/drop emits
+   * `action: 'component_moved'` with a `ComponentMovedData` payload (issue #99). */
   readonly data?: unknown;
   /** Wire-level event name for host-posted component events (for example
    * `liveSurface.state` / `liveSurface.dissolved`); native usually mirrors it
@@ -239,6 +240,24 @@ export interface PaintAnchor {
   readonly hostKey?: string;
   /** Optional content fingerprint for immutable host identity (file/page hash). */
   readonly documentHash?: string;
+}
+
+/**
+ * `UiEvent.data` payload of a `component_moved` interaction (issue #99), written by the
+ * L1 host page after a drag and enriched by the native overlay once it has applied the
+ * move. `dx`/`dy` are physical screen-pixel deltas, `rect` is the new physical screen
+ * rect and `anchor` is the already-shifted native anchor (null when unanchored). The
+ * native anchor wire shape omits runtime-only `hostKey`/`documentHash`; runtime merges
+ * those back from the patch's previous anchor and never drops its scroll ratios.
+ */
+export interface ComponentMovedData {
+  readonly event?: string;
+  readonly id?: string;
+  readonly dx?: number;
+  readonly dy?: number;
+  readonly rect?: Rect;
+  readonly anchor?: PaintAnchor | null;
+  readonly devicePixelRatio?: number;
 }
 
 export interface SpatialPaintSemantics {

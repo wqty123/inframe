@@ -82,8 +82,9 @@ export class InMemoryRecallLedger implements RecallLedger {
 
 /**
  * Durable SQLite RecallLedger backed by Node 22+ `node:sqlite`.
- * Uses OS-enforced `PRAGMA locking_mode = EXCLUSIVE` + WAL + FTS5 so there are
- * zero hand-rolled PID lockfiles or TOCTOU cross-process lock races.
+ * Uses standard WAL + busy_timeout (no EXCLUSIVE lock) and an FTS5 trigram index,
+ * so there are zero hand-rolled PID lockfiles or TOCTOU cross-process lock races
+ * and concurrent MCP clients wait briefly instead of failing with SQLITE_BUSY.
  */
 export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedger> {
   const { DatabaseSync } = await import('node:sqlite');

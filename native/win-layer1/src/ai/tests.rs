@@ -110,6 +110,22 @@ mod tests {
     }
 
     #[test]
+    fn streaming_overlap_slice_respects_global_word_boundary() {
+        // Slice starts at global token index 1: "that" is a continuation of the
+        // previous word (e.g. "▁some"), not a SentencePiece word start. The local
+        // start > 0 guard used to exempt slice index 0 and falsely emit "that".
+        let slice = vec!["that".to_string(), "▁go".to_string()];
+        let timestamps = vec![0.4, 0.8];
+        assert_eq!(extract_deictic_events(&slice, &timestamps, true).len(), 1);
+        assert!(extract_deictic_events_with_offset(&slice, &timestamps, true, 1).is_empty());
+        // A real ▁ boundary inside the overlap slice still emits.
+        let boundary = vec!["▁that".to_string(), "▁go".to_string()];
+        let events = extract_deictic_events_with_offset(&boundary, &timestamps, true, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "that");
+    }
+
+    #[test]
     fn mask_resize_preserves_nearest_values() {
         // Bilinear center-aligned upscale (issue #86 replaced nearest-neighbor):
         // edge rows blend with the clamped source border.

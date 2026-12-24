@@ -1496,8 +1496,12 @@
           if ((mx - nx) ** 2 + (my - ny) ** 2 < 14 ** 2) {
             dragIndex = i;
             dragRect = bounds;
-            canvas.setPointerCapture(ev.pointerId);
+            try { canvas.setPointerCapture(ev.pointerId); } catch {}
             ev.preventDefault();
+            // Issue #99: a live-surface node drag must never also start a
+            // whole-component drag; stop the pointerdown before the panel
+            // drag handler on the component root sees it.
+            ev.stopPropagation();
             break;
           }
         }
@@ -1628,6 +1632,9 @@
     const section = el('section', `l1-component l1-type-${component.type}`);
     section.dataset.componentId = component.id;
     section.dataset.componentType = component.type;
+    section.__l1LayoutTransform = { x: 0, y: 0 };
+    section.__l1DragDx = 0;
+    section.__l1DragDy = 0;
     if (interactiveTypes.has(component.type) || component.type === 'html_fragment') section.classList.add('l1-interactive-host');
     applyComponentTheme(section, component);
     applyPosition(section, component);
@@ -1637,6 +1644,12 @@
       section.appendChild(el('div', 'l1-error', `L1 render failed: ${error?.message ?? error}`));
     }
     applyStoredLayoutState(section, component);
+    // Issue #99: restrained top grip, visible only on hover. It is the reliable
+    // drag affordance for components whose whole surface is an interactive hit
+    // target (quiz/chart/live surface).
+    const handle = el('span', 'l1-drag-handle');
+    handle.setAttribute('aria-hidden', 'true');
+    section.appendChild(handle);
     return section;
   }
 
@@ -1665,6 +1678,7 @@
   function mountComponent(rawComponent) {
     const component = normalizeComponent(rawComponent);
     if (!component.id) return;
+    if (componentDrag && componentDrag.component && componentDrag.component.id === component.id) cancelComponentDrag();
     state.components.set(component.id, component);
     const node = buildComponent(component);
     const selector = `[data-component-id="${CSS.escape(component.id)}"]`;
@@ -1691,6 +1705,7 @@
 
   function removeComponent(id) {
     if (!id) return;
+    if (componentDrag && componentDrag.component && String(componentDrag.component.id) === String(id)) cancelComponentDrag();
     state.components.delete(String(id));
     state.quiz.delete(String(id));
     state.table.delete(String(id));
@@ -1701,6 +1716,7 @@
   }
 
   function clearComponents() {
+    if (componentDrag) cancelComponentDrag();
     state.components.clear();
     state.quiz.clear();
     state.table.clear();
@@ -1777,8 +1793,12 @@
       if (componentNode.classList.contains('is-layout-hidden')) continue;
       if (componentNode.closest('.is-layout-hidden')) continue;
       const componentId = componentNode.dataset.componentId ?? '';
-      const interactive = componentNode.classList.contains('l1-interactive-host') || Boolean(componentNode.querySelector('[data-hit-action]'));
-      if (interactive) pushRect(componentNode, componentNode, componentId, 'component_frame', 'component_frame', { role: 'frame' });
+      // Issue #99: EVERY component is a drag source, so every component must
+      // report its frame. The LL hook only forwards pointer input inside a
+      // reported region — without this frame non-interactive components (text,
+      // math, mermaid, figure) would never receive pointerdown at all. Control
+      // hit regions below keep their own more specific data-hit-action routing.
+      pushRect(componentNode, componentNode, componentId, 'component_frame', 'component_frame', { role: 'frame' });
       for (const node of componentNode.querySelectorAll('[data-hit-action]')) {
         if (node.closest('.is-layout-hidden')) continue;
         pushRect(node, componentNode, componentId, node.dataset.hitId ?? node.dataset.hitAction, node.dataset.hitAction, {
@@ -1817,6 +1837,276 @@
     requestAnimationFrame(() => {
       hitReportQueued = false;
       sendHitRegions();
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // Free component drag (issue #99): zero-focus, pointer-captured drag of the
+  // whole .l1-component from any non-interactive blank/title area or from
+  // the restrained hover-only top grip. Position is a translate3d offset on
+  // top of the last layout_sync transform; the in-flight drag delta lives on
+  // the node (__l1DragDx/Dy) so layout_sync can keep rebasing the layout
+  // transform while the pointer is down without losing the drag.
+  // -----------------------------------------------------------------------
+  const DRAG_EXCLUDE_SELECTOR = 'button, input, textarea, select, a, [contenteditable="true"], [data-hit-action], [role=button], [data-no-drag], .l1-live-slider';
+  const COMPONENT_DRAG_SLOP = 2;
+  let componentDrag = null;
+
+  function applyComponentTransform(node) {
+    const layout = node.__l1LayoutTransform && Number.isFinite(node.__l1LayoutTransform.x) && Number.isFinite(node.__l1LayoutTransform.y)
+      ? node.__l1LayoutTransform
+      : { x: 0, y: 0 };
+    const dragDx = finiteNumber(node.__l1DragDx) ?? 0;
+    const dragDy = finiteNumber(node.__l1DragDy) ?? 0;
+    node.style.transform = 'translate3d(' + (layout.x + dragDx) + 'px, ' + (layout.y + dragDy) + 'px, 0)';
+  }
+
+  // Physical page-space rect (the same space layout_sync patches use) derived
+  // from the stored component geometry.
+  function componentPhysicalRect(component) {
+    const rect = rectFor(component);
+    if (!rect) return null;
+    const scale = component.rectCoordinateSpace === 'viewportCssPixels' ? layoutScale(component) : 1;
+    const next = {
+      x: Number(rect.x) * scale,
+      y: Number(rect.y) * scale,
+      width: Number(rect.width) * scale,
+      height: Number(rect.height) * scale,
+    };
+    return Object.values(next).every(Number.isFinite) ? next : null;
+  }
+  // A layout_sync queued before the daemon drains component_moved can still
+  // carry the pre-drop rect. Ignore only that stale geometry for a short window
+  // so an optimistic drop cannot be snapped back; any different/new rect, a
+  // timeout, a cancel or a new drag clears the guard (issue #99 review).
+  const PENDING_DROP_TTL_MS = 1500;
+
+  function armPendingDrop(node, component, fromRect, toRect) {
+    const pending = {
+      fromX: Number(fromRect.x),
+      fromY: Number(fromRect.y),
+      toX: Number(toRect.x),
+      toY: Number(toRect.y),
+      at: tsMs(),
+    };
+    node.__l1PendingDrop = pending;
+    if (component) component.__l1PendingDrop = pending;
+  }
+
+  function clearPendingDrop(node, component) {
+    if (node) node.__l1PendingDrop = undefined;
+    if (component) component.__l1PendingDrop = undefined;
+  }
+
+  function shouldIgnoreStaleLayoutSync(node, component, x, y, now) {
+    const pending = node.__l1PendingDrop || (component ? component.__l1PendingDrop : undefined);
+    if (!pending) return false;
+    const age = now - Number(pending.at || 0);
+    const matchesFrom = Math.abs(x - pending.fromX) <= 1 && Math.abs(y - pending.fromY) <= 1;
+    const matchesTo = Math.abs(x - pending.toX) <= 1 && Math.abs(y - pending.toY) <= 1;
+    if (age > PENDING_DROP_TTL_MS || matchesTo || !matchesFrom) {
+      clearPendingDrop(node, component);
+      return false;
+    }
+    return true;
+  }
+
+
+  // Optimistic geometry write: the stored paint rect and the physical x/y
+  // aliases advance immediately, so an interaction re-render (which rebuilds
+  // the node from state.components) also stays at the dropped position.
+  function commitDraggedGeometry(component, dpr, dx, dy) {
+    const before = componentPhysicalRect(component);
+    if (!before) return null;
+    const after = { x: before.x + dx, y: before.y + dy, width: before.width, height: before.height };
+    const viewportCss = component.rectCoordinateSpace === 'viewportCssPixels';
+    const div = viewportCss ? dpr : 1;
+    const rect = rectFor(component) ?? before;
+    component.rect = {
+      ...rect,
+      x: after.x / div,
+      y: after.y / div,
+      width: after.width / div,
+      height: after.height / div,
+    };
+    component.x = after.x;
+    component.y = after.y;
+    return after;
+  }
+
+  function finishComponentDrag(commit) {
+    const drag = componentDrag;
+    if (!drag) return;
+    componentDrag = null;
+    if (drag.raf) cancelAnimationFrame(drag.raf);
+    if (drag.captured) {
+      try { drag.node.releasePointerCapture(drag.pointerId); } catch {}
+    }
+    drag.node.classList.remove('l1-dragging');
+    if (!commit || !drag.moved) {
+      drag.node.__l1DragDx = 0;
+      drag.node.__l1DragDy = 0;
+      applyComponentTransform(drag.node);
+      if (drag.moved) queueHitReport();
+      return;
+    }
+    const dpr = drag.dpr || 1;
+    const dx = Math.round((drag.latestX - drag.startX) * dpr);
+    const dy = Math.round((drag.latestY - drag.startY) * dpr);
+    const node = drag.node;
+    const component = drag.component;
+    const before = componentPhysicalRect(component);
+    // If no layout_sync has arrived yet there is no dataset base to measure
+    // the layout transform against. Anchor the base to the pre-drag CSS rect
+    // before the optimistic geometry write so the next layout_sync computes
+    // the same absolute transform instead of snapping back.
+    if (before) {
+      if (node.dataset.layoutBaseX === undefined) node.dataset.layoutBaseX = String(before.x / dpr);
+      if (node.dataset.layoutBaseY === undefined) node.dataset.layoutBaseY = String(before.y / dpr);
+    }
+    const layout = node.__l1LayoutTransform || { x: 0, y: 0 };
+    // Commit the delta into the layout transform (absolute on the next
+    // layout_sync) and clear the live drag offset, so the daemon's shifted
+    // rect is never double-applied.
+    node.__l1LayoutTransform = { x: layout.x + dx / dpr, y: layout.y + dy / dpr };
+    node.__l1DragDx = 0;
+    node.__l1DragDy = 0;
+    applyComponentTransform(node);
+    let rect = commitDraggedGeometry(component, dpr, dx, dy);
+    if (!rect) {
+      const box = node.getBoundingClientRect();
+      const windowDpr = window.devicePixelRatio || 1;
+      rect = {
+        x: Math.round(box.x * windowDpr),
+        y: Math.round(box.y * windowDpr),
+        width: Math.round(box.width * windowDpr),
+        height: Math.round(box.height * windowDpr),
+      };
+    }
+    // Arm the stale-sync guard with the pre-drop and dropped rects (issue #99 review).
+    if (before && (dx !== 0 || dy !== 0)) armPendingDrop(node, component, before, rect);
+    queueHitReport();
+    sendUiEvent(component.id, 'component_moved', {
+      event: 'component_moved',
+      id: component.id,
+      dx,
+      dy,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      devicePixelRatio: dpr,
+    });
+  }
+
+  function cancelComponentDrag() {
+    const drag = componentDrag;
+    if (!drag) return;
+    componentDrag = null;
+    clearPendingDrop(drag.node, drag.component);
+    if (drag.raf) cancelAnimationFrame(drag.raf);
+    if (drag.captured) {
+      try { drag.node.releasePointerCapture(drag.pointerId); } catch {}
+    }
+    drag.node.classList.remove('l1-dragging');
+    drag.node.__l1DragDx = 0;
+    drag.node.__l1DragDy = 0;
+    applyComponentTransform(drag.node);
+    if (drag.moved) queueHitReport();
+  }
+
+  function beginComponentDrag(event) {
+    if (event.button !== 0) return;
+    if (event.defaultPrevented) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest(DRAG_EXCLUDE_SELECTOR)) return;
+    const node = target.closest('.l1-component');
+    if (!node || node.classList.contains('is-layout-hidden')) return;
+    const component = state.components.get(node.dataset.componentId ?? '');
+    if (!component) return;
+    // A fresh drag supersedes any pending-drop stale-sync guard.
+    clearPendingDrop(node, component);
+    const dpr = layoutScale(component);
+    componentDrag = {
+      node,
+      component,
+      pointerId: event.pointerId,
+      dpr,
+      startX: event.clientX,
+      startY: event.clientY,
+      latestX: event.clientX,
+      latestY: event.clientY,
+      moved: false,
+      raf: 0,
+      captured: false,
+    };
+    node.__l1DragDx = 0;
+    node.__l1DragDy = 0;
+    node.classList.add('l1-dragging');
+    // Pointer capture keeps the drag alive when the pointer outruns the
+    // component; the window listeners below are the fallback when capture is
+    // unavailable (synthetic SendMouseInput pointers can reject it).
+    try {
+      if (event.pointerId !== undefined && typeof node.setPointerCapture === 'function') {
+        node.setPointerCapture(event.pointerId);
+        componentDrag.captured = true;
+      }
+    } catch {}
+    // Zero-focus trick: preventDefault stops the browser from moving focus or
+    // selection; no focus()/window focus call is ever made during a drag.
+    event.preventDefault();
+  }
+
+  function onComponentDragPointerMove(event) {
+    const drag = componentDrag;
+    if (!drag) return;
+    if (drag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+    drag.latestX = event.clientX;
+    drag.latestY = event.clientY;
+    const dx = drag.latestX - drag.startX;
+    const dy = drag.latestY - drag.startY;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < COMPONENT_DRAG_SLOP) return;
+      drag.moved = true;
+    }
+    drag.node.__l1DragDx = dx;
+    drag.node.__l1DragDy = dy;
+    if (!drag.raf) {
+      drag.raf = requestAnimationFrame(() => {
+        drag.raf = 0;
+        if (componentDrag !== drag) return;
+        applyComponentTransform(drag.node);
+      });
+    }
+    if (event.cancelable) event.preventDefault();
+  }
+
+  function onComponentDragPointerUp(event) {
+    const drag = componentDrag;
+    if (!drag) return;
+    if (drag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+    finishComponentDrag(true);
+  }
+
+  function onComponentDragPointerCancel(event) {
+    const drag = componentDrag;
+    if (!drag) return;
+    if (drag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+    finishComponentDrag(false);
+  }
+
+  function installComponentDragHandlers() {
+    root.addEventListener('pointerdown', (event) => {
+      // A release that never arrived (lost UP / disconnected pointer) must not
+      // wedge the next press: drop the stale drag first.
+      if (componentDrag) cancelComponentDrag();
+      beginComponentDrag(event);
+    });
+    window.addEventListener('pointermove', onComponentDragPointerMove, { passive: false });
+    window.addEventListener('pointerup', onComponentDragPointerUp);
+    window.addEventListener('pointercancel', onComponentDragPointerCancel);
+    window.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !componentDrag) return;
+      if (event.cancelable) event.preventDefault();
+      cancelComponentDrag();
     });
   }
 
@@ -1973,6 +2263,11 @@
       // display under this component; fall back to the component/window scale.
       const patchDpr = finiteNumber(patch.dpr ?? patch.devicePixelRatio);
       const dpr = patchDpr !== null && patchDpr > 0.25 && patchDpr < 8 ? patchDpr : layoutScale(component);
+      // Issue #99 review: a stale layout_sync computed before the daemon drains
+      // component_moved must not undo the optimistic drop. Ignore only a patch
+      // still equal to the pre-drop rect; new/other rects, timeout and cancel
+      // clear the guard inside shouldIgnoreStaleLayoutSync.
+      if (shouldIgnoreStaleLayoutSync(node, component, x, y, tsMs())) continue;
       if (node.dataset.layoutBaseX === undefined) {
         const rect = rectFor(component ?? {});
         if (!rect) continue;
@@ -1980,7 +2275,13 @@
         node.dataset.layoutBaseX = String(css.x);
         node.dataset.layoutBaseY = String(css.y);
       }
-      node.style.transform = `translate3d(${x / dpr - Number(node.dataset.layoutBaseX)}px, ${y / dpr - Number(node.dataset.layoutBaseY)}px, 0)`;
+      node.__l1LayoutTransform = {
+        x: x / dpr - Number(node.dataset.layoutBaseX),
+        y: y / dpr - Number(node.dataset.layoutBaseY),
+      };
+      // Keep any in-flight drag offset (__l1DragDx/Dy is owned by the drag),
+      // and route every transform write through the single helper (issue #99).
+      applyComponentTransform(node);
       const w = finiteNumber(patch.width);
       const h = finiteNumber(patch.height);
       if (w !== null && h !== null) {
@@ -2150,8 +2451,8 @@
         break;
       case 'key': {
         // §3.4: daemon forwards swallowed-elsewhere keys (e.g. Esc over a hit
-        // region). Current semantics: Esc cancels any in-progress component
-        // interaction — for now a no-op hook point kept for the quiz overlay.
+        // region). Esc cancels an in-flight component drag (issue #99).
+        if (String(message.key ?? '').toLowerCase() === 'escape') cancelComponentDrag();
         break;
       }
       case 'theme':
@@ -2247,6 +2548,7 @@
       target.addEventListener('message', (event) => handleMessage(event.data));
     }
     window.addEventListener('resize', queueHitReport);
+    installComponentDragHandlers();
     // Only child-list mutations are observed (issues #92/#113): listening to
     // style/class attributes made every layout_sync translate3d/clipPath write
     // schedule a global hit-region recount. All style/class paths call

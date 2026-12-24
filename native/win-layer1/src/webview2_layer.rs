@@ -285,6 +285,33 @@ mod platform {
         }
     }
 
+    /// Parse a `component_moved` interaction (issue #99): top-level `cardId`/`card_id`
+    /// (or the flattened `id`) plus finite numeric `dx`/`dy` in physical screen pixels.
+    /// Returns `(card_id, dx_rounded, dy_rounded)`. `rect` is intentionally not read:
+    /// the daemon re-resolves geometry from the anchor (protocol.md section 4.3).
+    fn parse_component_move(value: &serde_json::Value) -> Option<(String, i32, i32)> {
+        let card_id = value
+            .get("cardId")
+            .or_else(|| value.get("card_id"))
+            .or_else(|| value.get("id"))
+            .and_then(|v| v.as_str())?;
+        if card_id.trim().is_empty() {
+            return None;
+        }
+        let delta = |key: &str| -> Option<i32> {
+            let raw = value
+                .get(key)
+                // The canonical contract is top-level; nested "data" is tolerated too.
+                .or_else(|| value.get("data").and_then(|data| data.get(key)))
+                .and_then(|v| v.as_f64())?;
+            if !raw.is_finite() {
+                return None;
+            }
+            Some(raw.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+        };
+        Some((card_id.to_string(), delta("dx")?, delta("dy")?))
+    }
+
     fn push_outbox_message(outbox: &mut Vec<Cow<'static, str>>, message: Cow<'static, str>) -> bool {
         if outbox.len() < OUTBOX_CAPACITY {
             outbox.push(message);
@@ -764,7 +791,24 @@ mod platform {
                                         .or_else(|| value.get("selected_ids"))
                                         .and_then(|v| v.as_array())
                                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
-                                    if kind == "interaction" {
+                                    if kind == "interaction" && action == "component_moved" {
+                                        // Free-drag drop (issue #99): the page sends physical
+                                        // screen-pixel dx/dy. Queue the move for the overlay
+                                        // thread (which owns the patches) and wake it; that
+                                        // thread emits the enriched component_moved UI event
+                                        // once anchor/rect geometry has been written. Never
+                                        // forward the raw interaction as well — it would
+                                        // double-report the same drop.
+                                        match parse_component_move(&value) {
+                                            Some((id, dx, dy)) => {
+                                                crate::overlay::queue_component_move(&id, dx, dy);
+                                                crate::overlay::request_repaint();
+                                            }
+                                            None => tracing::warn!(
+                                                "ignored malformed L1 component_moved interaction"
+                                            ),
+                                        }
+                                    } else if kind == "interaction" {
                                         // New host page events carry their component payload at
                                         // the top level and/or under "data" (issue #110/#113):
                                         // forward it instead of dropping everything but ids.
@@ -847,6 +891,77 @@ mod platform {
                 "action": "select"
             });
             assert_eq!(interaction_payload(&envelope_only), None);
+        }
+
+        #[test]
+        fn component_moved_parses_top_level_contract_and_rounds_physical_deltas() {
+            let value = serde_json::json!({
+                "kind": "interaction",
+                "protocolVersion": 1,
+                "cardId": "sales-chart",
+                "action": "component_moved",
+                "event": "component_moved",
+                "id": "sales-chart",
+                "dx": 12.4,
+                "dy": -7.6,
+                "rect": {"x": 1080, "y": 240, "width": 520, "height": 300},
+                "devicePixelRatio": 1.5
+            });
+            assert_eq!(
+                parse_component_move(&value),
+                Some(("sales-chart".to_string(), 12, -8))
+            );
+        }
+
+        #[test]
+        fn component_moved_accepts_snake_case_card_id_and_flattened_id() {
+            let snake = serde_json::json!({
+                "kind": "interaction",
+                "card_id": "c1",
+                "action": "component_moved",
+                "dx": -3.5,
+                "dy": 0
+            });
+            assert_eq!(
+                parse_component_move(&snake),
+                Some(("c1".to_string(), -4, 0))
+            );
+            let flattened = serde_json::json!({
+                "kind": "interaction",
+                "action": "component_moved",
+                "id": "c2",
+                "dx": 1,
+                "dy": 2
+            });
+            assert_eq!(
+                parse_component_move(&flattened),
+                Some(("c2".to_string(), 1, 2))
+            );
+        }
+
+        #[test]
+        fn component_moved_rejects_missing_nonfinite_or_empty_fields() {
+            let nonfinite = serde_json::json!({
+                "cardId": "c1",
+                "dx": f64::INFINITY,
+                "dy": 2
+            });
+            for bad in [
+                serde_json::json!({"cardId": "c1", "dx": 1}),
+                serde_json::json!({"cardId": "c1", "dx": "5", "dy": 2}),
+                serde_json::json!({"cardId": "c1", "dx": null, "dy": 2}),
+                serde_json::json!({"cardId": "", "dx": 1, "dy": 2}),
+                serde_json::json!({"dx": 1, "dy": 2}),
+                nonfinite,
+            ] {
+                assert_eq!(parse_component_move(&bad), None, "must reject {bad}");
+            }
+            // A zero delta is still a valid move (no-op geometry, but an event).
+            let zero = serde_json::json!({"cardId": "c1", "dx": 0, "dy": 0});
+            assert_eq!(
+                parse_component_move(&zero),
+                Some(("c1".to_string(), 0, 0))
+            );
         }
 
         #[test]
