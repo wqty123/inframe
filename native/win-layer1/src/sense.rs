@@ -239,6 +239,18 @@ mod platform {
         pub words: Vec<OcrWord>,
     }
 
+    impl CaptureShared {
+        /// Signal the OCR worker immediately while preserving the fallback timeout.
+        pub fn request_ocr(&self) {
+            let _guard = match self.ocr_wake_lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            self.ocr_wanted.store(true, Ordering::Release);
+            self.ocr_wake.notify_one();
+        }
+    }
+
     pub struct CaptureShared {
         pub meta: Mutex<Option<CaptureFrameMeta>>,
         /// Lock-free latest-frame snapshot (issue #108): readers (theme sampling, visual
@@ -249,6 +261,10 @@ mod platform {
         pub ocr_hot: ArcSwap<OcrHot>,
         /// Set by observe when OCR words are requested; consumed by the OCR worker.
         pub ocr_wanted: AtomicBool,
+        /// Event-driven OCR wake (issue #127): observe notifies immediately instead of
+        /// leaving the worker to sleep through its fallback poll interval.
+        pub ocr_wake: std::sync::Condvar,
+        pub ocr_wake_lock: Mutex<()>,
         pub frame_seq: AtomicU64,
         /// Virtual-desktop rect of the monitor this WGC session is capturing
         /// (issue #75): sampling APIs must subtract this origin before indexing
@@ -482,6 +498,8 @@ mod platform {
                 pixels: ArcSwapOption::from(None),
                 ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
                 ocr_wanted: AtomicBool::new(false),
+                ocr_wake: std::sync::Condvar::new(),
+                ocr_wake_lock: Mutex::new(()),
                 frame_seq: AtomicU64::new(0),
                 monitor_rect: Mutex::new(None),
                 monitor_handle: std::sync::atomic::AtomicIsize::new(0),
@@ -544,8 +562,9 @@ mod platform {
             }
             if request.include_ocr {
                 // OCR lives off the observe hot path (issue #93): kick the background
-                // worker and read the ArcSwap hot snapshot without blocking on WinRT.
-                self.shared.ocr_wanted.store(true, Ordering::Release);
+                // worker immediately (event-driven wake, issue #127) and read the ArcSwap
+                // hot snapshot without blocking on WinRT.
+                self.shared.request_ocr();
                 let hot = self.shared.ocr_hot.load();
                 let mut words = hot.words.clone();
                 if let Some(roi) = request.roi {
@@ -841,21 +860,28 @@ mod platform {
 
     /// Background OCR worker (issue #93): recognizes the latest captured frame and
     /// publishes words into an ArcSwap hot snapshot. observe() only kicks the worker and
-    /// reads the snapshot, so the realtime pipe never blocks on WinRT OCR.
+    /// reads the snapshot, so the realtime pipe never blocks on WinRT OCR. The worker
+    /// wakes on a Condvar instead of polling (issue #127), keeping first-request OCR
+    /// latency to the OCR compute time plus the fallback timeout.
     fn ocr_worker_loop(shared: Arc<CaptureShared>, stop: Arc<AtomicBool>) {
         let mut recognized_seq = 0u64;
         while !stop.load(Ordering::Acquire) {
-            for _ in 0..5 {
+            if !shared.ocr_wanted.swap(false, Ordering::AcqRel) {
+                let guard = match shared.ocr_wake_lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !shared.ocr_wanted.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                    let _ = shared
+                        .ocr_wake
+                        .wait_timeout(guard, Duration::from_millis(250));
+                }
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            if !shared.ocr_wanted.swap(false, Ordering::AcqRel) {
-                continue;
+                if !shared.ocr_wanted.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
             }
             let seq = shared.frame_seq.load(Ordering::Relaxed);
             if seq == 0 || seq == recognized_seq {
@@ -896,6 +922,9 @@ mod platform {
                 computed_at_ms: now_ms(),
                 words,
             }));
+            // Wake any observe long-poll waiting on events so fresh OCR words are picked
+            // up without waiting for the next fixed poll boundary (issue #127).
+            crate::ipc::notify_observe_event();
         }
     }
 
@@ -1423,6 +1452,33 @@ mod platform {
             }
         }
         Ok(words)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn request_ocr_sets_wanted_flag_and_coalesces() {
+            let shared = CaptureShared {
+                meta: Mutex::new(None),
+                pixels: ArcSwapOption::from(None),
+                ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
+                ocr_wanted: AtomicBool::new(false),
+                ocr_wake: std::sync::Condvar::new(),
+                ocr_wake_lock: Mutex::new(()),
+                frame_seq: AtomicU64::new(0),
+                monitor_rect: Mutex::new(None),
+                monitor_handle: std::sync::atomic::AtomicIsize::new(0),
+            };
+            assert!(!shared.ocr_wanted.load(Ordering::Acquire));
+            shared.request_ocr();
+            assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
+            shared.request_ocr();
+            shared.request_ocr();
+            assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
+            assert!(!shared.ocr_wanted.load(Ordering::Acquire));
+        }
     }
 }
 
