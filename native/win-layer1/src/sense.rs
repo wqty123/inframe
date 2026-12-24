@@ -1238,23 +1238,19 @@ mod platform {
         Ok(request)
     }
 
-    /// Desktop-tree cache request (issue #93): the full-desktop walk batches every
-    /// property read per node through UIA's cross-process cache instead of issuing one
-    /// live COM property round trip per field per element.
-    fn create_desktop_cache_request(
+    /// Scope-parameterized cache request (issue #93/#127): batches every property read
+    /// per node through UIA's cross-process cache instead of issuing one live COM round
+    /// trip per field per element.
+    fn create_scope_cache_request(
         automation: &UIAutomation,
-        depth: usize,
+        scope: TreeScope,
     ) -> Result<uiautomation::core::UICacheRequest, String> {
         let request = automation
             .create_cache_request()
             .map_err(|err| format!("UIA cache request creation failed: {err}"))?;
         register_uia_cache_properties(&request)?;
         request
-            .set_tree_scope(if depth == 0 {
-                TreeScope::Children
-            } else {
-                TreeScope::Subtree
-            })
+            .set_tree_scope(scope)
             .map_err(|err| format!("UIA cache scope registration failed: {err}"))?;
         request
             .set_element_mode(ElementMode::Full)
@@ -1330,20 +1326,59 @@ mod platform {
 
     fn collect_uia(depth: usize, max_nodes: usize) -> Result<Vec<UiaNode>, String> {
         with_ui_automation(|automation| {
-            let cache_request = create_desktop_cache_request(automation, depth)?;
+            // Per-window batching (issue #127): the root cache pulls desktop children only,
+            // then each top-level window gets its own scoped cache instead of one
+            // desktop-wide subtree batch that can freeze on a huge browser/Electron tree.
+            let root_request = create_scope_cache_request(automation, TreeScope::Children)?;
             let root = automation
-                .get_root_element_build_cache(&cache_request)
+                .get_root_element_build_cache(&root_request)
                 .map_err(|err| format!("UIA root unavailable: {err}"))?;
             let mut budget = max_nodes;
             let mut root_node = element_to_node_cached(&root);
-            // One extra level on the root yields its top-level children at depth 0,
-            // matching the old walker semantics.
-            collect_cached_children(&root, depth + 1, &mut budget, &mut root_node);
-            Ok(root_node
-                .children
-                .into_iter()
-                .filter(|node| !is_own_overlay_node(node))
-                .collect())
+            if depth == 0 {
+                // One extra level on the root yields its top-level children at depth 0,
+                // matching the old walker semantics.
+                collect_cached_children(&root, 1, &mut budget, &mut root_node);
+                return Ok(root_node
+                    .children
+                    .into_iter()
+                    .filter(|node| !is_own_overlay_node(node))
+                    .collect());
+            }
+            let top_level = root.get_cached_children().unwrap_or_default();
+            let window_scope = if depth == 1 {
+                TreeScope::Children
+            } else {
+                TreeScope::Subtree
+            };
+            let window_request = create_scope_cache_request(automation, window_scope)?;
+            let mut out = Vec::new();
+            for child in top_level {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                let window_node = element_to_node_cached(&child);
+                if is_own_overlay_node(&window_node) {
+                    continue;
+                }
+                let hwnd = window_node.native_window_handle;
+                let mut rebuilt = None;
+                if hwnd != 0 {
+                    if let Ok(window_element) = automation.element_from_handle_build_cache(
+                        UiaHandle::from(hwnd),
+                        &window_request,
+                    ) {
+                        let mut node = element_to_node_cached(&window_element);
+                        if !is_own_overlay_node(&node) {
+                            collect_cached_children(&window_element, depth, &mut budget, &mut node);
+                            rebuilt = Some(node);
+                        }
+                    }
+                }
+                out.push(rebuilt.unwrap_or(window_node));
+            }
+            Ok(out)
         })
     }
 
