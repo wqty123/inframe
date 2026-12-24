@@ -172,6 +172,16 @@ function main(): void {
     return;
   }
 
+  // The standalone CLI has no host confirmation handler, so `confirm_writes`
+  // stays fail-closed: write tools are listed and allowed by the mode but
+  // denied at call time with INFRAME_CONFIRMATION_UNAVAILABLE.
+  if (parsed.permissionMode === 'confirm_writes') {
+    process.stderr.write(
+      '[inframe-mcp] warning: permissionMode=confirm_writes requires a host confirmWrite handler; ' +
+        'this standalone process has none, so write tool calls will be denied (INFRAME_CONFIRMATION_UNAVAILABLE)\n',
+    );
+  }
+
   const server = buildServer(parsed);
 
   if (parsed.transport === 'http') {

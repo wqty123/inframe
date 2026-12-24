@@ -52,6 +52,19 @@ export type CoachingOverlay = {
 
 export type CopilotAbortReason = 'rejected' | 'confirmation_timeout' | 'human_override' | 'panic_stop' | 'step_failed';
 
+export type CopilotErrorCode = 'COPILOT_BUSY' | 'INFRAME_COPILOT_UNROLLED_TRANSACTIONS';
+
+/** Typed controller error; `message` is prefixed with `code` for grep-able logs. */
+export class CopilotError extends Error {
+  readonly code: CopilotErrorCode;
+
+  constructor(code: CopilotErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'CopilotError';
+    this.code = code;
+  }
+}
+
 export type CopilotEvent =
   | { readonly type: 'state_changed'; readonly from: CopilotState; readonly to: CopilotState; readonly ts: number }
   | { readonly type: 'plan_loaded'; readonly planId: string; readonly steps: number }
@@ -76,7 +89,12 @@ export type CopilotEvent =
 
 /** Minimal transaction port; `TransactionCoordinator` from `@inframe/ledger-store` satisfies it. */
 export interface CopilotTransactionPort {
-  execute(action: IReversibleAction, withPreview?: boolean): Promise<TransactionRecord>;
+  execute(
+    action: IReversibleAction,
+    withPreview?: boolean,
+    options?: { readonly prepared?: boolean },
+  ): Promise<TransactionRecord>;
+  rollbackAction(actionId: string): Promise<boolean>;
 }
 
 /** Minimal ledger port; `LedgerStore.appendEvent` satisfies it structurally. */
@@ -176,8 +194,13 @@ type CommittedRecord = {
   readonly planId: string;
   readonly stepId: string;
   readonly action: IReversibleAction;
+  readonly actionId: string;
   readonly direct: boolean;
 };
+
+type RollbackOutcome =
+  | { readonly ok: true; readonly actionId: string }
+  | { readonly ok: false; readonly actionId: string; readonly error: string };
 
 type PendingConfirmation = {
   readonly planId: string;
@@ -209,6 +232,8 @@ export class LiveCopilotController {
   private lastRejectReason: CopilotAbortReason = 'rejected';
   private committed: CommittedRecord[] = [];
   private prepared = new Map<string, IReversibleAction>();
+  /** Step ids whose action is currently being prepared/committed by the run loop. */
+  private handingOff = new Set<string>();
   private cursor: CopilotPoint | null = null;
   private cursorTarget: CopilotPoint | null = null;
   private cursorWaiters: Array<(arrived: boolean) => void> = [];
@@ -278,17 +303,26 @@ export class LiveCopilotController {
   /** listening → idle. Ignored while acting / awaiting confirmation / overridden. */
   stopListening(): void {
     if (this.state !== 'listening') return;
-    this.clearPlan();
+    // Committed actions stay on the undo stack; stopListening never drops them.
+    this.clearPlan(true);
     this.setState('idle');
   }
 
   /**
    * Installs a plan and shows the coaching overlay. Allowed while idle,
    * listening or in `human_override` (a new plan replaces the old one).
+   * Fail-closed: refuses while committed actions have not been rolled back so
+   * an undo stack can never be dropped silently. Call `rollbackAll()` first.
    */
   loadPlan(plan: CopilotPlan): void {
     if (this.state === 'acting' || this.state === 'paused_for_confirmation') {
-      throw new Error('COPILOT_BUSY: cannot load a plan while acting or awaiting confirmation');
+      throw new CopilotError('COPILOT_BUSY', 'cannot load a plan while acting or awaiting confirmation');
+    }
+    if (this.committed.length > 0) {
+      throw new CopilotError(
+        'INFRAME_COPILOT_UNROLLED_TRANSACTIONS',
+        `${this.committed.length} committed action(s) are still unrolled back; call rollbackAll() before loading a new plan`,
+      );
     }
     this.clearPlan();
     this.plan = plan;
@@ -315,6 +349,8 @@ export class LiveCopilotController {
     if (!plan || !step || !step.action) return false;
     const already = this.prepared.get(step.id);
     if (already) return already === step.action;
+    // The run loop is already preparing/committing this step's action.
+    if (this.handingOff.has(step.id)) return true;
     const action = step.action;
     try {
       await action.prepare();
@@ -458,12 +494,17 @@ export class LiveCopilotController {
   }
 
   /**
-   * Advances the synthetic cursor one frame toward `target`. Emits
-   * `pointer_injected` only when the cursor actually moves, and wakes a
-   * waiting plan step when the target is reached. Returns the new position.
+   * Advances the synthetic cursor one frame toward `target`, but only while a
+   * plan step is waiting for that exact screen-space target (`cursorTarget`).
+   * Without a matching `cursorTarget` this is a no-op returning `null`: the
+   * cursor, the target and pending waiters are left untouched. Emits
+   * `pointer_injected` only when the cursor actually moves and wakes the
+   * waiting plan step once the target is reached.
    */
   moveCursorTowards(target: CopilotPoint, dtMs: number): CursorStepResult | null {
-    if (!this.cursor || dtMs <= 0) return null;
+    const activeTarget = this.cursorTarget;
+    if (!this.cursor || !activeTarget || dtMs <= 0) return null;
+    if (activeTarget.x !== target.x || activeTarget.y !== target.y) return null;
     const speed = this.cursorBaseSpeedPxPerSec * Math.max(0, this.cursorSpeedMultiplier);
     const step = advanceCursor(this.cursor, target, dtMs, speed);
     const moved = step.x !== this.cursor.x || step.y !== this.cursor.y;
@@ -524,7 +565,13 @@ export class LiveCopilotController {
     this.stepIndex = 0;
     this.cursorTarget = null;
     this.overlay = null;
+    // Staged speculative actions were prepared directly and are not in any
+    // transaction stack, so they must be rolled back directly.
+    const staged = [...this.prepared.values()];
     this.prepared.clear();
+    for (const action of staged) {
+      this.track(this.safeRollback(action));
+    }
     if (!keepCommitted) this.committed = [];
   }
 
@@ -545,6 +592,8 @@ export class LiveCopilotController {
     // Invalidate the running plan loop synchronously so it cannot start new work.
     this.runToken += 1;
     this.releaseCursorWaiters(false);
+    this.cursorTarget = null;
+    this.overlay = null;
     this.settlePendingConfirmation(false);
     this.setState('human_override');
     this.emit({ type: 'human_override', source, planId, ts: this.now() });
@@ -557,8 +606,6 @@ export class LiveCopilotController {
         }
         await this.discardPrepared();
         await this.rollbackCommitted('human_override');
-        this.cursorTarget = null;
-        this.overlay = null;
       })(),
     );
     return true;
@@ -569,6 +616,8 @@ export class LiveCopilotController {
     const planId = this.plan?.id ?? null;
     this.runToken += 1;
     this.releaseCursorWaiters(false);
+    this.cursorTarget = null;
+    this.overlay = null;
     this.settlePendingConfirmation(false);
     this.lastRejectReason = 'panic_stop';
     this.emit({ type: 'panic_stop', planId, ts: nowMs });
@@ -584,8 +633,6 @@ export class LiveCopilotController {
         }
         await this.discardPrepared();
         await this.rollbackCommitted('panic_stop');
-        this.cursorTarget = null;
-        this.overlay = null;
       })(),
     );
   }
@@ -645,25 +692,72 @@ export class LiveCopilotController {
       try {
         if (step.action) {
           const action = step.action;
-          if (this.transaction) {
-            const record = await this.transaction.execute(action, false);
-            this.prepared.delete(step.id);
-            this.committed.push({ planId: plan.id, stepId: step.id, action, direct: false });
-            this.ledgerAppend({ copilot: 'step_committed', planId: plan.id, stepId: step.id, actionId: record.actionId });
-          } else {
-            if (!this.prepared.has(step.id)) {
-              await action.prepare();
+          this.handingOff.add(step.id);
+          try {
+            if (this.transaction) {
+              const alreadyPrepared = this.prepared.has(step.id);
+              // The coordinator owns this action from here on; drop our staged
+              // marker so cleanup can never roll it back a second time.
+              this.prepared.delete(step.id);
+              const record = await this.transaction.execute(action, false, { prepared: alreadyPrepared });
+              if (token !== this.runToken) {
+                const outcome = await this.rollbackEntry({
+                  planId: plan.id,
+                  stepId: step.id,
+                  action,
+                  actionId: record.actionId,
+                  direct: false,
+                });
+                if (!outcome.ok) {
+                  this.ledgerAppend({
+                    copilot: 'rollback_failed',
+                    planId: plan.id,
+                    stepId: step.id,
+                    actionId: outcome.actionId,
+                    error: outcome.error,
+                  });
+                }
+                return;
+              }
+              this.committed.push({
+                planId: plan.id,
+                stepId: step.id,
+                action,
+                actionId: record.actionId,
+                direct: false,
+              });
+              this.ledgerAppend({ copilot: 'step_committed', planId: plan.id, stepId: step.id, actionId: record.actionId });
+            } else {
+              if (!this.prepared.has(step.id)) {
+                await action.prepare();
+              }
+              this.prepared.delete(step.id);
+              if (token !== this.runToken) {
+                await this.safeRollback(action);
+                return;
+              }
+              const payload = await action.commit();
+              if (token !== this.runToken) {
+                await this.safeRollback(action);
+                return;
+              }
+              this.committed.push({
+                planId: plan.id,
+                stepId: step.id,
+                action,
+                actionId: action.metadata.actionId,
+                direct: true,
+              });
+              this.ledgerAppend({
+                copilot: 'step_committed',
+                planId: plan.id,
+                stepId: step.id,
+                actionId: action.metadata.actionId,
+                payload,
+              });
             }
-            this.prepared.delete(step.id);
-            const payload = await action.commit();
-            this.committed.push({ planId: plan.id, stepId: step.id, action, direct: true });
-            this.ledgerAppend({
-              copilot: 'step_committed',
-              planId: plan.id,
-              stepId: step.id,
-              actionId: action.metadata.actionId,
-              payload,
-            });
+          } finally {
+            this.handingOff.delete(step.id);
           }
         }
         if (token !== this.runToken) return;
@@ -684,9 +778,13 @@ export class LiveCopilotController {
               const arrival = await new Promise<boolean>((resolve) => {
                 this.cursorWaiters.push(resolve);
               });
-              if (!arrival || token !== this.runToken) return;
+              if (!arrival || token !== this.runToken) {
+                // A takeover/abort may already have installed a new plan target.
+                if (this.cursorTarget === target) this.cursorTarget = null;
+                return;
+              }
             }
-            this.cursorTarget = null;
+            if (this.cursorTarget === target) this.cursorTarget = null;
           }
         }
 
@@ -700,9 +798,9 @@ export class LiveCopilotController {
         this.ledgerAppend({ copilot: 'step_failed', planId: plan.id, stepId: step.id, message });
         this.runToken += 1;
         this.cursorTarget = null;
+        this.overlay = null;
         await this.discardPrepared();
         await this.rollbackCommitted('step_failed');
-        this.overlay = null;
         this.setState(this.resumeState);
         return;
       }
@@ -720,11 +818,11 @@ export class LiveCopilotController {
     this.runToken += 1;
     this.releaseCursorWaiters(false);
     this.cursorTarget = null;
+    this.overlay = null;
     const planId = this.plan?.id;
     if (planId) this.emit({ type: 'plan_aborted', planId, reason });
     await this.discardPrepared();
     await this.rollbackCommitted(reason);
-    this.overlay = null;
     if (this.state !== 'human_override') this.setState(this.resumeState);
   }
 
@@ -744,18 +842,37 @@ export class LiveCopilotController {
     }
   }
 
+  private async rollbackEntry(entry: CommittedRecord): Promise<RollbackOutcome> {
+    if (entry.direct) {
+      try {
+        await entry.action.rollback();
+        return { ok: true, actionId: entry.actionId };
+      } catch (err) {
+        return { ok: false, actionId: entry.actionId, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    const transaction = this.transaction;
+    if (!transaction) {
+      return { ok: false, actionId: entry.actionId, error: 'TRANSACTION_UNAVAILABLE' };
+    }
+    try {
+      const rolledBack = await transaction.rollbackAction(entry.actionId);
+      return rolledBack
+        ? { ok: true, actionId: entry.actionId }
+        : { ok: false, actionId: entry.actionId, error: 'NOT_TRACKED_BY_TRANSACTION' };
+    } catch (err) {
+      return { ok: false, actionId: entry.actionId, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   private async rollbackCommitted(reason: string): Promise<RollbackReport> {
     const entries = this.committed.splice(0, this.committed.length).reverse();
     const succeededIds: string[] = [];
     const failed: Array<{ actionId: string; error: string }> = [];
     for (const entry of entries) {
-      const actionId = entry.action.metadata.actionId;
-      try {
-        await entry.action.rollback();
-        succeededIds.push(actionId);
-      } catch (err) {
-        failed.push({ actionId, error: err instanceof Error ? err.message : String(err) });
-      }
+      const outcome = await this.rollbackEntry(entry);
+      if (outcome.ok) succeededIds.push(outcome.actionId);
+      else failed.push({ actionId: outcome.actionId, error: outcome.error });
     }
     const report: RollbackReport = {
       totalAttempted: entries.length,

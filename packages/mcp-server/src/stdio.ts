@@ -1,58 +1,31 @@
-import { createInterface } from 'node:readline';
+/**
+ * Thin stdio glue: delegates framing, initialization, cancellation and
+ * shutdown to the official SDK's `serveStdio` entry point.
+ */
+import { serveStdio as serveSdkStdio } from '@modelcontextprotocol/server/stdio';
 import type { InframeMcpServer } from './server.js';
 
-export type StdioStreams = {
-  /** Usually `process.stdin`. */
-  readonly input: NodeJS.ReadableStream;
-  /** Usually `process.stdout`; receives JSON-RPC frames only. */
-  readonly output: NodeJS.WritableStream;
-  /** Diagnostic sink (never the protocol stream). Receives unhandled write errors. */
-  readonly error?: NodeJS.WritableStream;
+export type StdioServerHandle = {
+  /** Tears the connection down and closes the pinned server instance. */
+  close(): Promise<void>;
+};
+
+export type ServeStdioOptions = {
+  /** Out-of-band error callback (reporting only; never written to the protocol stream). */
+  readonly onerror?: (error: Error) => void;
 };
 
 /**
- * Serves an {@link InframeMcpServer} over newline-delimited JSON-RPC on the
- * given streams. Blank lines are ignored, `\r\n` is accepted, and a malformed
- * line produces a parse-error frame instead of terminating the loop.
- *
- * Resolves once the input stream has ended **and** every in-flight request
- * has written its response.
+ * Serves an {@link InframeMcpServer} over MCP stdio (`stdin`/`stdout`) using
+ * the SDK. `stdout` carries protocol frames only. Resolves immediately with a
+ * handle; the SDK closes the connection when stdin reaches EOF.
  */
-export function serveStdio(server: InframeMcpServer, streams: StdioStreams): Promise<void> {
-  const { input, output, error } = streams;
-  return new Promise<void>((resolve) => {
-    const rl = createInterface({ input, crlfDelay: Infinity, terminal: false });
-    const pending = new Set<Promise<void>>();
-    let inputClosed = false;
-
-    const maybeFinish = (): void => {
-      if (inputClosed && pending.size === 0) resolve();
-    };
-
-    rl.on('line', (rawLine: string) => {
-      const line = rawLine.trim();
-      if (line.length === 0) return;
-
-      const task: Promise<void> = server
-        .handleLine(line)
-        .then((frame) => {
-          if (frame !== null) output.write(frame);
-        })
-        .catch((err: unknown) => {
-          const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
-          error?.write(`[inframe-mcp] unhandled error while serving a line: ${message}\n`);
-        })
-        .finally(() => {
-          pending.delete(task);
-          maybeFinish();
-        });
-
-      pending.add(task);
-    });
-
-    rl.on('close', () => {
-      inputClosed = true;
-      maybeFinish();
-    });
+export function serveStdio(server: InframeMcpServer, options: ServeStdioOptions = {}): StdioServerHandle {
+  const handle = serveSdkStdio(() => server.createSdkServer(), {
+    legacy: 'serve',
+    ...(options.onerror === undefined ? {} : { onerror: options.onerror }),
   });
+  return {
+    close: () => handle.close(),
+  };
 }

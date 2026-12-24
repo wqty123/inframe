@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { IReversibleAction, TransactionRecord } from '@inframe/core-types';
+import type { IReversibleAction, RollbackReport, TransactionRecord } from '@inframe/core-types';
 import {
+  CopilotError,
   LiveCopilotController,
   advanceCursor,
   planCursorPath,
   type CopilotEvent,
   type CopilotPlan,
+  type CopilotTransactionPort,
   type LiveCopilotConfig,
   type LiveCopilotDeps,
 } from '../src/index.js';
@@ -48,6 +50,87 @@ function fakeAction(id: string, opts: { failCommit?: boolean; failRollback?: boo
       log.push(`rollback:${id}`);
     },
   };
+}
+
+/**
+ * Faithful in-memory `TransactionCoordinator` double for the new port contract:
+ * - `execute(..., { prepared: true })` skips `action.prepare()`
+ * - committed actions live on a LIFO stack
+ * - `rollbackAction(id)` pops the topmost matching entry and rolls it back once
+ *   (returns false when untracked, rethrows on rollback failure, entry stays off)
+ * - failed `execute` cleans the action up best-effort, like the coordinator
+ */
+class FakeTransaction implements CopilotTransactionPort {
+  readonly calls: string[] = [];
+  private readonly stack: Array<{ readonly actionId: string; readonly action: IReversibleAction }> = [];
+  private readonly untracked: Set<string>;
+
+  constructor(options: { readonly untracked?: readonly string[] } = {}) {
+    this.untracked = new Set(options.untracked ?? []);
+  }
+
+  get size(): number {
+    return this.stack.length;
+  }
+
+  get actionIds(): readonly string[] {
+    return this.stack.map((entry) => entry.actionId);
+  }
+
+  async execute(
+    action: IReversibleAction,
+    withPreview = false,
+    options: { readonly prepared?: boolean } = {},
+  ): Promise<TransactionRecord> {
+    const id = action.metadata.actionId;
+    const prepared = options.prepared === true;
+    this.calls.push(`execute:${id}:${prepared ? 'prepared' : 'prepare'}`);
+    try {
+      if (!prepared) await action.prepare();
+      if (withPreview && action.preview) await action.preview();
+      await action.commit();
+    } catch (err) {
+      try {
+        await action.rollback();
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+    if (!this.untracked.has(id)) this.stack.push({ actionId: id, action });
+    return { actionId: id, metadata: action.metadata, state: 'committed', updatedAtMs: 1 };
+  }
+
+  async rollbackAction(actionId: string): Promise<boolean> {
+    for (let i = this.stack.length - 1; i >= 0; i -= 1) {
+      const entry = this.stack[i];
+      if (entry.actionId !== actionId) continue;
+      this.stack.splice(i, 1);
+      this.calls.push(`rollbackAction:${actionId}`);
+      await entry.action.rollback();
+      return true;
+    }
+    this.calls.push(`rollbackAction:${actionId}:untracked`);
+    return false;
+  }
+
+  async rollbackAll(): Promise<RollbackReport> {
+    const succeededIds: string[] = [];
+    const failed: Array<{ actionId: string; error: string }> = [];
+    let totalAttempted = 0;
+    while (this.stack.length > 0) {
+      const entry = this.stack.pop();
+      if (!entry) break;
+      totalAttempted += 1;
+      try {
+        await entry.action.rollback();
+        succeededIds.push(entry.actionId);
+      } catch (err) {
+        failed.push({ actionId: entry.actionId, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return { totalAttempted, succeededIds, failed };
+  }
 }
 
 function makeController(
@@ -202,26 +285,27 @@ test('speculate() rolls back a prepared action when the plan is replaced mid-pre
   assert.deepEqual(log, ['prepare:start', 'prepare:done', 'rollback']);
 });
 
+test('replacing a plan rolls back a staged (prepared, uncommitted) action', async () => {
+  const controller = makeController();
+  const a1 = fakeAction('a1');
+  controller.startListening();
+  controller.loadPlan({ id: 'p1', steps: [{ id: 's1', label: 'stage', action: a1 }] });
+  assert.equal(await controller.speculate(), true);
+  assert.deepEqual(a1.log, ['prepare:a1']);
+
+  controller.loadPlan({ id: 'p2', steps: [] });
+  await controller.whenSettled();
+  assert.deepEqual(a1.log, ['prepare:a1', 'rollback:a1']);
+  assert.equal(controller.getPlan()?.id, 'p2');
+});
+
 test('actions execute through the transaction port and ledger receives commit/rollback events', async () => {
-  const txCalls: string[] = [];
+  const tx = new FakeTransaction();
   const ledgerEntries: Array<{ kind: string; payload: Record<string, unknown> }> = [];
   const controller = makeController(
     {},
     {
-      transaction: {
-        execute: async (action): Promise<TransactionRecord> => {
-          txCalls.push(action.metadata.actionId);
-          await action.prepare();
-          const payload = await action.commit();
-          void payload;
-          return {
-            actionId: action.metadata.actionId,
-            metadata: action.metadata,
-            state: 'committed',
-            updatedAtMs: 1,
-          };
-        },
-      },
+      transaction: tx,
       ledger: {
         appendEvent: (entry) => {
           ledgerEntries.push({ kind: entry.kind, payload: entry.payload });
@@ -235,13 +319,223 @@ test('actions execute through the transaction port and ledger receives commit/ro
   controller.loadPlan({ id: 'p1', steps: [{ id: 's1', label: 'tx step', action }] });
   controller.startActing();
   await controller.whenSettled();
-  assert.deepEqual(txCalls, ['tx1']);
+  assert.deepEqual(tx.calls, ['execute:tx1:prepare']);
+  assert.deepEqual(tx.actionIds, ['tx1']);
   assert.deepEqual(action.log, ['prepare:tx1', 'commit:tx1']);
 
-  await controller.rollbackAll();
-  assert.equal(action.log.filter((l) => l === 'rollback:tx1').length, 1);
+  const report = await controller.rollbackAll();
+  assert.deepEqual(report, { totalAttempted: 1, succeededIds: ['tx1'], failed: [] });
+  assert.deepEqual(tx.calls, ['execute:tx1:prepare', 'rollbackAction:tx1']);
+  assert.deepEqual(action.log, ['prepare:tx1', 'commit:tx1', 'rollback:tx1']);
+  assert.equal(tx.size, 0);
   assert.ok(ledgerEntries.some((e) => e.payload.copilot === 'step_committed'));
   assert.ok(ledgerEntries.some((e) => e.payload.copilot === 'rollback'));
+});
+
+test('with a transaction port, speculate + confirm prepares and commits each action exactly once', async () => {
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx });
+  const a1 = fakeAction('a1');
+  const irr = fakeAction('irr');
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'first', action: a1 },
+      { id: 's2', label: 'send', irreversible: true, action: irr },
+    ],
+  });
+
+  assert.equal(await controller.speculate(), true);
+  assert.deepEqual(a1.log, ['prepare:a1']);
+  controller.startActing();
+  await waitFor(() => controller.getState() === 'paused_for_confirmation', 'confirmation pause');
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1']);
+  // requestConfirmation() staged the irreversible action; speculating again is a no-op
+  assert.deepEqual(irr.log, ['prepare:irr']);
+  assert.equal(await controller.speculate(), true);
+  assert.deepEqual(irr.log, ['prepare:irr']);
+
+  controller.confirm();
+  await controller.whenSettled();
+  assert.equal(controller.getState(), 'idle');
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1']);
+  assert.deepEqual(irr.log, ['prepare:irr', 'commit:irr']);
+  assert.deepEqual(tx.actionIds, ['a1', 'irr']);
+  assert.deepEqual(tx.calls, ['execute:a1:prepared', 'execute:irr:prepared']);
+
+  const report = await controller.rollbackAll();
+  assert.deepEqual(report, { totalAttempted: 2, succeededIds: ['irr', 'a1'], failed: [] });
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  assert.deepEqual(irr.log, ['prepare:irr', 'commit:irr', 'rollback:irr']);
+  assert.deepEqual(tx.calls, [
+    'execute:a1:prepared',
+    'execute:irr:prepared',
+    'rollbackAction:irr',
+    'rollbackAction:a1',
+  ]);
+  assert.equal(tx.size, 0);
+  // the coordinator has nothing left to undo a second time
+  assert.equal((await tx.rollbackAll()).totalAttempted, 0);
+});
+
+test('with a transaction port, startActing without speculate prepares through the coordinator once', async () => {
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx });
+  const a1 = fakeAction('a1');
+  controller.loadPlan({ id: 'p1', steps: [{ id: 's1', label: 'tx', action: a1 }] });
+  controller.startActing();
+  await controller.whenSettled();
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1']);
+  assert.deepEqual(tx.calls, ['execute:a1:prepare']);
+  assert.deepEqual(tx.actionIds, ['a1']);
+});
+
+test('human override rolls back committed actions once through the transaction stack', async () => {
+  const events: CopilotEvent[] = [];
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx }, events);
+  controller.startListening();
+  controller.setCursor({ x: 0, y: 0 });
+  const a1 = fakeAction('a1');
+  const a2 = fakeAction('a2');
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'first', action: a1 },
+      { id: 's2', label: 'second', action: a2 },
+      { id: 's3', label: 'glide', target: { x: 400, y: 0 } },
+    ],
+  });
+  controller.startActing();
+  await waitFor(() => events.some((e) => e.type === 'step_started' && e.stepId === 's3'), 'cursor step start');
+  assert.deepEqual(tx.actionIds, ['a1', 'a2']);
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1']);
+  assert.deepEqual(a2.log, ['prepare:a2', 'commit:a2']);
+
+  assert.equal(controller.onPhysicalPointerMove(false), true);
+  await controller.whenSettled();
+
+  assert.equal(controller.getState(), 'human_override');
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  assert.deepEqual(a2.log, ['prepare:a2', 'commit:a2', 'rollback:a2']);
+  assert.equal(tx.size, 0);
+  assert.equal((await tx.rollbackAll()).totalAttempted, 0);
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  const rollback = events.find((e): e is Extract<CopilotEvent, { type: 'rollback' }> => e.type === 'rollback');
+  assert.deepEqual(rollback?.report.succeededIds, ['a2', 'a1']);
+});
+
+test('panic stop rolls back committed actions once through the transaction stack', async () => {
+  const events: CopilotEvent[] = [];
+  const tx = new FakeTransaction();
+  const controller = makeController({ doubleEscWindowMs: 300 }, { transaction: tx }, events);
+  controller.setCursor({ x: 0, y: 0 });
+  const a1 = fakeAction('a1');
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'commit', action: a1 },
+      { id: 's2', label: 'glide', target: { x: 500, y: 0 } },
+    ],
+  });
+  controller.startActing();
+  await waitFor(() => events.some((e) => e.type === 'step_started' && e.stepId === 's2'), 'cursor step start');
+  assert.deepEqual(tx.actionIds, ['a1']);
+
+  assert.equal(controller.onEscKey(1_000, false), false);
+  assert.equal(controller.onEscKey(1_100, false), true);
+  await controller.whenSettled();
+
+  assert.equal(controller.getState(), 'idle');
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  assert.equal(tx.size, 0);
+  assert.equal((await tx.rollbackAll()).totalAttempted, 0);
+  const rollback = events.find((e): e is Extract<CopilotEvent, { type: 'rollback' }> => e.type === 'rollback');
+  assert.deepEqual(rollback?.report.succeededIds, ['a1']);
+});
+
+test('a rollbackAction miss is reported as failure and never triggers a direct action.rollback', async () => {
+  const events: CopilotEvent[] = [];
+  const tx = new FakeTransaction({ untracked: ['a2'] });
+  const controller = makeController({}, { transaction: tx }, events);
+  const a1 = fakeAction('a1');
+  const a2 = fakeAction('a2');
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'first', action: a1 },
+      { id: 's2', label: 'second', action: a2 },
+    ],
+  });
+  controller.startActing();
+  await controller.whenSettled();
+
+  const report = await controller.rollbackAll();
+  assert.equal(report.totalAttempted, 2);
+  assert.deepEqual(report.succeededIds, ['a1']);
+  assert.deepEqual(report.failed, [{ actionId: 'a2', error: 'NOT_TRACKED_BY_TRANSACTION' }]);
+  assert.deepEqual(a2.log, ['prepare:a2', 'commit:a2']);
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  assert.equal(tx.size, 0);
+  const rollback = events.find((e): e is Extract<CopilotEvent, { type: 'rollback' }> => e.type === 'rollback');
+  assert.deepEqual(rollback?.report.failed, [{ actionId: 'a2', error: 'NOT_TRACKED_BY_TRANSACTION' }]);
+});
+
+test('a transaction rollback failure is reported without retrying or double-rolling back', async () => {
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx });
+  const a1 = fakeAction('a1', { failRollback: true });
+  const a2 = fakeAction('a2');
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'a1', action: a1 },
+      { id: 's2', label: 'a2', action: a2 },
+    ],
+  });
+  controller.startActing();
+  await controller.whenSettled();
+
+  const report = await controller.rollbackAll();
+  assert.equal(report.totalAttempted, 2);
+  assert.deepEqual(report.succeededIds, ['a2']);
+  assert.deepEqual(report.failed, [{ actionId: 'a1', error: 'rollback failed for a1' }]);
+  assert.equal(tx.size, 0);
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1']);
+  assert.equal((await controller.rollbackAll()).totalAttempted, 0);
+});
+
+test('a failing step with a transaction port rolls back earlier commits through the coordinator', async () => {
+  const events: CopilotEvent[] = [];
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx }, events);
+  controller.startListening();
+  const a1 = fakeAction('a1');
+  const a2 = fakeAction('a2');
+  const bad = fakeAction('bad', { failCommit: true });
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'a1', action: a1 },
+      { id: 's2', label: 'a2', action: a2 },
+      { id: 's3', label: 'bad', action: bad },
+      { id: 's4', label: 'never', run: () => assert.fail('step after failure must not run') },
+    ],
+  });
+  controller.startActing();
+  await controller.whenSettled();
+
+  assert.equal(controller.getState(), 'listening');
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  assert.deepEqual(a2.log, ['prepare:a2', 'commit:a2', 'rollback:a2']);
+  assert.deepEqual(bad.log, ['prepare:bad', 'rollback:bad']);
+  assert.equal(tx.size, 0);
+  assert.equal((await tx.rollbackAll()).totalAttempted, 0);
+  const aborted = events.find((e): e is Extract<CopilotEvent, { type: 'plan_aborted' }> => e.type === 'plan_aborted');
+  assert.equal(aborted?.reason, 'step_failed');
+  assert.equal(aborted?.failedStepId, 's3');
+  const rollback = events.find((e): e is Extract<CopilotEvent, { type: 'rollback' }> => e.type === 'rollback');
+  assert.deepEqual(rollback?.report.succeededIds, ['a2', 'a1']);
 });
 
 // ------------------------------------------------------------------ irreversible confirmation
@@ -567,6 +861,141 @@ test('a step target without a known cursor is reported once and does not block',
   assert.equal(events.filter((e) => e.type === 'step_completed').length, 1);
 });
 
+test('moveCursorTowards ignores targets that do not match the waiting step target', async () => {
+  const events: CopilotEvent[] = [];
+  const controller = makeController({}, {}, events);
+  controller.setCursor({ x: 0, y: 0 });
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'glide', target: { x: 100, y: 0 } },
+      { id: 's2', label: 'after', run: () => {} },
+    ],
+  });
+  controller.startActing();
+  await waitFor(() => events.some((e) => e.type === 'step_started' && e.stepId === 's1'), 'target step start');
+
+  // a wrong y and a wrong x are both no-ops: no motion, no injection, no step advance
+  assert.equal(controller.moveCursorTowards({ x: 100, y: 1 }, 16), null);
+  assert.equal(controller.moveCursorTowards({ x: 99, y: 0 }, 16), null);
+  assert.deepEqual(controller.getCursor(), { x: 0, y: 0 });
+  assert.equal(events.filter((e) => e.type === 'pointer_injected').length, 0);
+  assert.equal(controller.getStepIndex(), 0);
+  assert.equal(controller.getState(), 'acting');
+
+  // the matching target (equal coordinates, not the same object) still advances
+  let frame = controller.moveCursorTowards({ x: 100, y: 0 }, 16);
+  assert.ok(frame && frame.x > 0 && frame.x < 100);
+  let guard = 0;
+  while (controller.getStepIndex() < 2 && guard < 20) {
+    frame = controller.moveCursorTowards({ x: 100, y: 0 }, 16);
+    assert.ok(frame);
+    if (frame.arrived) break;
+    guard += 1;
+  }
+  await controller.whenSettled();
+  assert.deepEqual(controller.getCursor(), { x: 100, y: 0 });
+  assert.equal(controller.getState(), 'idle');
+  assert.deepEqual(
+    events.filter((e): e is Extract<CopilotEvent, { type: 'step_completed' }> => e.type === 'step_completed').map((e) => e.stepId),
+    ['s1', 's2'],
+  );
+});
+
+test('moveCursorTowards is a no-op without a waiting cursor step or target', () => {
+  const events: CopilotEvent[] = [];
+  const controller = makeController({}, {}, events);
+  controller.setCursor({ x: 5, y: 5 });
+  assert.equal(controller.moveCursorTowards({ x: 50, y: 50 }, 16), null);
+  assert.deepEqual(controller.getCursor(), { x: 5, y: 5 });
+  assert.equal(controller.moveCursorTowards({ x: 5, y: 5 }, 0), null);
+  assert.equal(events.filter((e) => e.type === 'pointer_injected').length, 0);
+
+  const unknownCursor = makeController();
+  assert.equal(unknownCursor.moveCursorTowards({ x: 1, y: 1 }, 16), null);
+});
+
+test('cursorTarget is cleared once the target step completes so stale targets cannot move the cursor', async () => {
+  const events: CopilotEvent[] = [];
+  const controller = makeController({}, {}, events);
+  controller.setCursor({ x: 0, y: 0 });
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'glide', target: { x: 10, y: 0 } },
+      { id: 's2', label: 'after', run: () => {} },
+    ],
+  });
+  controller.startActing();
+  const frame = controller.moveCursorTowards({ x: 10, y: 0 }, 16);
+  assert.equal(frame?.arrived, true);
+  await controller.whenSettled();
+  assert.equal(controller.getState(), 'idle');
+  assert.deepEqual(controller.getCursor(), { x: 10, y: 0 });
+
+  assert.equal(controller.moveCursorTowards({ x: 10, y: 0 }, 16), null);
+  assert.equal(controller.moveCursorTowards({ x: 50, y: 50 }, 16), null);
+  assert.deepEqual(controller.getCursor(), { x: 10, y: 0 });
+});
+
+test('a takeover clears cursorTarget synchronously before the async rollback settles', async () => {
+  const events: CopilotEvent[] = [];
+  const controller = makeController({}, {}, events);
+  controller.setCursor({ x: 0, y: 0 });
+  controller.loadPlan({
+    id: 'p1',
+    steps: [
+      { id: 's1', label: 'glide', target: { x: 100, y: 0 } },
+      { id: 's2', label: 'after', run: () => {} },
+    ],
+  });
+  controller.startActing();
+  const first = controller.moveCursorTowards({ x: 100, y: 0 }, 16);
+  assert.ok(first);
+
+  assert.equal(controller.onPhysicalPointerMove(false), true);
+  // the takeover handler already invalidated the target; no further injected motion is possible
+  assert.equal(controller.moveCursorTowards({ x: 100, y: 0 }, 16), null);
+  assert.deepEqual(controller.getCursor(), { x: first.x, y: first.y });
+  await controller.whenSettled();
+  assert.equal(controller.getState(), 'human_override');
+  assert.equal(events.filter((e) => e.type === 'pointer_injected').length, 1);
+});
+
+test('a takeover during an in-flight transaction commit rolls the action back once through the coordinator', async () => {
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx });
+  const log: string[] = [];
+  const gate: { release: (() => void) | null } = { release: null };
+  const action: IReversibleAction = {
+    metadata: { actionId: 'slow', kind: 'dom_text_replace', description: 'slow', sessionId: 's' },
+    prepare: async () => {
+      log.push('prepare:slow');
+    },
+    commit: () =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        log.push('commit:slow');
+        gate.release = () => resolve({ ok: true });
+      }),
+    rollback: async () => {
+      log.push('rollback:slow');
+    },
+  };
+  controller.loadPlan({ id: 'p1', steps: [{ id: 's1', label: 'slow', action }] });
+  controller.startActing();
+  await waitFor(() => gate.release !== null, 'commit start');
+
+  assert.equal(controller.onPhysicalPointerMove(false), true);
+  if (gate.release) gate.release();
+  await controller.whenSettled();
+
+  assert.equal(controller.getState(), 'human_override');
+  assert.deepEqual(log, ['prepare:slow', 'commit:slow', 'rollback:slow']);
+  assert.equal(tx.size, 0);
+  assert.equal((await tx.rollbackAll()).totalAttempted, 0);
+  assert.equal((await controller.rollbackAll()).totalAttempted, 0);
+});
+
 // ------------------------------------------------------------------ failure paths
 
 test('a failing step aborts the plan, rolls back earlier steps LIFO and returns to the resume state', async () => {
@@ -615,6 +1044,71 @@ test('a failing rollback is reported in the rollback report without stopping the
   assert.equal(report.totalAttempted, 2);
   assert.deepEqual(report.succeededIds, ['a2']);
   assert.deepEqual(report.failed, [{ actionId: 'a1', error: 'rollback failed for a1' }]);
+});
+
+// ------------------------------------------------------------------ plan loading preconditions
+
+test('loadPlan fails closed while committed actions are unrolled and leaves state intact', async () => {
+  const events: CopilotEvent[] = [];
+  const tx = new FakeTransaction();
+  const controller = makeController({}, { transaction: tx }, events);
+  const a1 = fakeAction('a1');
+  const plan: CopilotPlan = { id: 'p1', steps: [{ id: 's1', label: 'commit', action: a1 }] };
+  controller.loadPlan(plan);
+  controller.startActing();
+  await controller.whenSettled();
+  assert.deepEqual(tx.actionIds, ['a1']);
+  assert.equal(controller.getState(), 'idle');
+
+  let thrown: unknown;
+  try {
+    controller.loadPlan({ id: 'p2', steps: [{ id: 't1', label: 'new', run: () => {} }] });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof CopilotError);
+  assert.equal(thrown.code, 'INFRAME_COPILOT_UNROLLED_TRANSACTIONS');
+  assert.match(thrown.message, /INFRAME_COPILOT_UNROLLED_TRANSACTIONS/);
+  // plan, step progress, committed actions and events are untouched
+  assert.equal(controller.getPlan(), plan);
+  assert.equal(controller.getStepIndex(), 1);
+  assert.deepEqual(tx.actionIds, ['a1']);
+  assert.equal(events.filter((e) => e.type === 'plan_loaded').length, 1);
+
+  // after rolling back first, a new plan loads normally
+  const report = await controller.rollbackAll();
+  assert.deepEqual(report.succeededIds, ['a1']);
+  controller.loadPlan({ id: 'p2', steps: [{ id: 't1', label: 'new', run: () => {} }] });
+  assert.equal(controller.getPlan()?.id, 'p2');
+  assert.equal(controller.getStepIndex(), 0);
+});
+
+test('stopListening keeps committed actions undoable and loadPlan still requires rollback first', async () => {
+  const controller = makeController();
+  controller.startListening();
+  const a1 = fakeAction('a1');
+  controller.loadPlan({ id: 'p1', steps: [{ id: 's1', label: 'commit', action: a1 }] });
+  controller.startActing();
+  await controller.whenSettled();
+  assert.equal(controller.getState(), 'listening');
+
+  controller.stopListening();
+  assert.equal(controller.getState(), 'idle');
+  assert.equal(controller.getPlan(), null);
+  let thrown: unknown;
+  try {
+    controller.loadPlan({ id: 'p2', steps: [] });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof CopilotError);
+  assert.equal(thrown.code, 'INFRAME_COPILOT_UNROLLED_TRANSACTIONS');
+
+  const report = await controller.rollbackAll();
+  assert.deepEqual(report.succeededIds, ['a1']);
+  assert.deepEqual(a1.log, ['prepare:a1', 'commit:a1', 'rollback:a1']);
+  controller.loadPlan({ id: 'p2', steps: [] });
+  assert.equal(controller.getPlan()?.id, 'p2');
 });
 
 // ------------------------------------------------------------------ coaching overlay

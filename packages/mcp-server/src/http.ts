@@ -1,39 +1,30 @@
 /**
- * MCP Streamable HTTP transport (protocol revisions 2025-03-26+) for
- * `@inframe/mcp-server`.
+ * Loopback-only MCP Streamable HTTP endpoint for `@inframe/mcp-server`.
  *
- * One HTTP endpoint (default `POST/GET/DELETE /mcp`) bound to loopback:
- * - `POST` carries one JSON-RPC 2.0 message (single object, no batches) and
- *   receives `application/json` responses (SSE streaming is not offered).
- * - `initialize` creates a server-side session and returns `Mcp-Session-Id`;
- *   every later request must present that header or is rejected (400 missing,
- *   404 unknown/expired).
- * - `DELETE` terminates the session.
- * - `GET` answers 405 (this server has no server-initiated SSE stream).
- * - `Origin` headers are validated against the loopback allowlist to blunt
- *   DNS-rebinding attacks; `MCP-Protocol-Version` is validated when sent.
+ * Transport, JSON-RPC framing, session-less per-request serving (2025 legacy
+ * clients and 2026-07-28 modern clients), schema validation, cancellation and
+ * `Mcp-Protocol-Version` / media-type / body-size checks are all provided by
+ * the official SDK:
+ *   - `createMcpHandler` from `@modelcontextprotocol/server` builds a fresh
+ *     `McpServer` from {@link InframeMcpServer.createSdkServer} per request.
+ *   - `toNodeHandler`, `hostHeaderValidation` and `originValidation` from
+ *     `@modelcontextprotocol/node` adapt it to `node:http` and guard against
+ *     DNS-rebinding Host / Origin headers.
  *
- * Frames are handed to the same transport-agnostic {@link InframeMcpServer}
- * used by stdio, so tool registration and permission gating are identical.
+ * Thin Inframe glue: loopback-only bind validation (`isLoopbackHost`),
+ * endpoint path check, a strict loopback predicate layered in front of the
+ * SDK guards so any four-octet `127.0.0.0/8` literal is accepted while
+ * look-alikes such as `127.evil.com` are rejected, and an idempotent `close()`.
  */
-import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { InframeMcpServer } from './server.js';
-import {
-  JSON_RPC_ERROR_CODES,
-  MCP_PROTOCOL_VERSIONS,
-  jsonRpcError,
-  parseJsonRpcLine,
-  type McpProtocolVersion,
-} from './protocol.js';
+import { createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
+import { hostHeaderValidation, originValidation, toNodeHandler } from '@modelcontextprotocol/node';
+import type { InframeMcpServer } from './server.js';
 
-export const MCP_SESSION_HEADER = 'mcp-session-id';
-export const MCP_PROTOCOL_VERSION_HEADER = 'mcp-protocol-version';
-export const DEFAULT_MCP_HTTP_PATH = '/mcp';
 export const DEFAULT_MCP_HTTP_PORT = 8765;
+export const DEFAULT_MCP_HTTP_PATH = '/mcp';
 export const DEFAULT_MCP_MAX_BODY_BYTES = 1024 * 1024;
-export const DEFAULT_MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 
 export type McpHttpServerOptions = {
   /** Loopback interface to bind. Non-loopback hosts are rejected. Default `127.0.0.1`. */
@@ -42,16 +33,12 @@ export type McpHttpServerOptions = {
   readonly port?: number;
   /** Endpoint pathname. Default `/mcp`. */
   readonly path?: string;
-  /** Extra allowed `Origin` header values on top of loopback origins. */
+  /** Extra allowed `Origin` origins (or bare hostnames) on top of loopback origins. */
   readonly allowedOrigins?: readonly string[];
   /** Maximum accepted request body in bytes. Default 1 MiB. */
   readonly maxBodyBytes?: number;
-  /** Idle session lifetime in ms; `0` disables expiry. Default 30 minutes. */
-  readonly sessionTtlMs?: number;
   /** Diagnostics sink. Defaults to a no-op. */
   readonly logger?: (line: string) => void;
-  /** Injectable clock for session expiry (tests). */
-  readonly now?: () => number;
 };
 
 export type McpHttpServerHandle = {
@@ -61,93 +48,86 @@ export type McpHttpServerHandle = {
   readonly host: string;
   readonly port: number;
   readonly path: string;
-  /** Number of live (non-expired) sessions. */
-  activeSessionCount(): number;
-  /** Stops listening, drops sessions and closes keep-alive sockets. Idempotent. */
+  /** Stops listening, aborts in-flight exchanges and closes keep-alive sockets. Idempotent. */
   close(): Promise<void>;
 };
 
-type SessionRecord = {
-  readonly id: string;
-  readonly protocolVersion: McpProtocolVersion;
-  readonly createdAtMs: number;
-  lastSeenAtMs: number;
-};
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '::1', '[::1]']);
 
-const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+function isLoopbackIPv4Literal(value: string): boolean {
+  const octets = value.split('.');
+  if (octets.length !== 4) return false;
+  if (octets[0] !== '127') return false;
+  for (const octet of octets) {
+    // Decimal 0-255 with no sign, no leading zeros and no extra characters.
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(octet)) return false;
+    if (Number(octet) > 255) return false;
+  }
+  return true;
+}
 
+/**
+ * Strict loopback host check used for bind addresses, `Host` and `Origin`
+ * validation. Accepts `localhost`, `::1`, `[::1]` and dotted-quad IPv4
+ * literals inside `127.0.0.0/8` only — never prefixes like `127.evil.com`,
+ * ports, trailing dots, shorthand (`127.1`) or leading-zero octets.
+ */
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
-  return LOOPBACK_HOSTNAMES.has(normalized) || normalized.startsWith('127.');
+  if (LOOPBACK_HOSTNAMES.has(normalized)) return true;
+  return isLoopbackIPv4Literal(normalized);
 }
 
-function isAllowedOrigin(origin: string, allowedOrigins: readonly string[]): boolean {
-  if (allowedOrigins.includes(origin)) return true;
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
+/** Extracts the hostname (without port) from a `Host` header value, or `null` when malformed. */
+function hostnameFromHostHeader(value: string): string | null {
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end < 0) return null;
+    const rest = trimmed.slice(end + 1);
+    if (rest !== '' && !/^:\d+$/.test(rest)) return null;
+    return trimmed.slice(0, end + 1);
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  return isLoopbackHost(parsed.hostname) || LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  const firstColon = trimmed.indexOf(':');
+  if (firstColon >= 0) {
+    if (trimmed.indexOf(':', firstColon + 1) >= 0) return null;
+    const port = trimmed.slice(firstColon + 1);
+    if (!/^\d+$/.test(port)) return null;
+    return trimmed.slice(0, firstColon);
+  }
+  return trimmed;
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}): void {
+/** Normalizes a bind host into the hostname form expected by the SDK allowlists. */
+function toAllowlistHostname(host: string): string {
+  const normalized = host.trim().toLowerCase();
+  if (normalized === '::1') return '[::1]';
+  return normalized;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': String(Buffer.byteLength(body)),
     'Cache-Control': 'no-store',
-    ...headers,
   });
   res.end(body);
 }
 
-function sendEmpty(res: ServerResponse, status: number, headers: Record<string, string> = {}): void {
-  res.writeHead(status, { 'Cache-Control': 'no-store', ...headers });
-  res.end();
-}
-
-type BodyReadResult = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: 'too_large' };
-
-function readBody(req: IncomingMessage, maxBytes: number): Promise<BodyReadResult> {
-  return new Promise<BodyReadResult>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let tooLarge = false;
-    req.on('data', (chunk: Buffer | string) => {
-      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-      total += buf.byteLength;
-      if (total > maxBytes) {
-        tooLarge = true;
-        chunks.length = 0;
-        return;
+function formatLogArgs(args: readonly unknown[]): string {
+  return args
+    .map((arg) => {
+      if (typeof arg === 'string') return arg;
+      if (arg instanceof Error) return arg.stack ?? arg.message;
+      try {
+        return JSON.stringify(arg);
+      } catch {
+        return String(arg);
       }
-      if (!tooLarge) chunks.push(buf);
-    });
-    req.on('end', () => {
-      resolve(tooLarge ? { ok: false, reason: 'too_large' } : { ok: true, text: Buffer.concat(chunks).toString('utf8') });
-    });
-    req.on('error', (err) => reject(err));
-  });
-}
-
-function isJsonContentType(value: string | undefined): boolean {
-  if (value === undefined) return false;
-  return value.split(';')[0].trim().toLowerCase() === 'application/json';
-}
-
-/** Returns true when the Accept header (if any) admits an `application/json` response. */
-function acceptsJson(value: string | string[] | undefined): boolean {
-  if (value === undefined) return true;
-  const joined = Array.isArray(value) ? value.join(',') : value;
-  const ranges = joined
-    .split(',')
-    .map((part) => part.split(';')[0].trim().toLowerCase())
-    .filter((part) => part.length > 0);
-  if (ranges.length === 0) return true;
-  return ranges.some((r) => r === 'application/json' || r === '*/*' || r === 'application/*' || r === 'text/*');
+    })
+    .join(' ');
 }
 
 /**
@@ -168,183 +148,85 @@ export async function createMcpHttpServer(
   }
   const path = options.path ?? DEFAULT_MCP_HTTP_PATH;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MCP_MAX_BODY_BYTES;
-  const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_MCP_SESSION_TTL_MS;
-  const allowedOrigins = options.allowedOrigins ?? [];
+  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw new Error(`INVALID_MAX_BODY_BYTES: ${String(maxBodyBytes)}`);
+  }
   const logger = options.logger ?? (() => {});
-  const now = options.now ?? (() => Date.now());
 
-  const sessions = new Map<string, SessionRecord>();
-
-  const pruneSessions = (): void => {
-    if (sessionTtlMs <= 0) return;
-    const cutoff = now() - sessionTtlMs;
-    for (const [id, session] of sessions) {
-      if (session.lastSeenAtMs < cutoff) sessions.delete(id);
+  // Host allowlist for the SDK guard: standard loopback names plus the bind
+  // address. Any strict 127.0.0.0/8 literal is accepted by the loopback
+  // pre-check below before this guard runs.
+  const hostAllowlist = [...new Set(['localhost', '127.0.0.1', '[::1]', toAllowlistHostname(host)])];
+  const originAllowlist = [...hostAllowlist];
+  for (const entry of options.allowedOrigins ?? []) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    try {
+      const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+      if (parsed.hostname.length > 0) originAllowlist.push(parsed.hostname);
+    } catch {
+      // Ignore unparseable allowlist entries: they can never match a valid Origin.
     }
+  }
+
+  const sdkHostGuard = hostHeaderValidation([...new Set(hostAllowlist)]);
+  const sdkOriginGuard = originValidation([...new Set(originAllowlist)]);
+
+  const hostGuard = (req: IncomingMessage, res: ServerResponse): boolean => {
+    const rawHost = req.headers.host;
+    if (typeof rawHost === 'string') {
+      const hostname = hostnameFromHostHeader(rawHost);
+      if (hostname !== null && isLoopbackHost(hostname)) return true;
+    }
+    return sdkHostGuard(req, res);
   };
 
-  const rejectProtocolVersion = (res: ServerResponse, version: string): void => {
-    sendJson(
-      res,
-      400,
-      jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, `Unsupported MCP-Protocol-Version: ${version}`, {
-        supported: MCP_PROTOCOL_VERSIONS,
-      }),
-    );
-  };
-
-  const handlePost = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!isJsonContentType(req.headers['content-type'])) {
-      sendJson(res, 415, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, 'Unsupported Media Type: Content-Type must be application/json'));
-      return;
-    }
-    if (!acceptsJson(req.headers.accept)) {
-      sendJson(
-        res,
-        406,
-        jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, 'Not Acceptable: this server answers application/json only (no SSE stream)'),
-      );
-      return;
-    }
-
-    const rawVersion = req.headers[MCP_PROTOCOL_VERSION_HEADER];
-    const headerVersion = Array.isArray(rawVersion) ? rawVersion[0] : rawVersion;
-    if (headerVersion !== undefined && !(MCP_PROTOCOL_VERSIONS as readonly string[]).includes(headerVersion)) {
-      rejectProtocolVersion(res, headerVersion);
-      return;
-    }
-
-    const body = await readBody(req, maxBodyBytes);
-    if (!body.ok) {
-      sendJson(res, 413, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, `Payload Too Large (limit ${maxBodyBytes} bytes)`));
-      return;
-    }
-
-    const parsed = parseJsonRpcLine(body.text);
-    if (parsed.kind === 'invalid') {
-      sendJson(res, 400, jsonRpcError(parsed.id, parsed.error.code, parsed.error.message));
-      return;
-    }
-    if (parsed.kind === 'response') {
-      // Client responses to server-initiated requests are not used; accept and discard.
-      sendEmpty(res, 202);
-      return;
-    }
-
-    const rawHeaderSession = req.headers[MCP_SESSION_HEADER];
-    const headerSession = Array.isArray(rawHeaderSession) ? rawHeaderSession[0] : rawHeaderSession;
-
-    if (parsed.kind === 'notification') {
-      // Notifications after initialize are bound to the same session as requests.
-      if (headerSession === undefined || headerSession.length === 0) {
-        sendJson(res, 400, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, `Bad Request: missing ${MCP_SESSION_HEADER} header`));
-        return;
+  const originGuard = (req: IncomingMessage, res: ServerResponse): boolean => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin.length > 0) {
+      try {
+        const parsed = new URL(origin);
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost(parsed.hostname)) {
+          return true;
+        }
+      } catch {
+        // Fall through to the SDK guard, which rejects unparseable origins.
       }
-      pruneSessions();
-      const known = sessions.get(headerSession);
-      if (!known) {
-        sendJson(res, 404, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, 'Session not found or expired; re-initialize'));
-        return;
-      }
-      known.lastSeenAtMs = now();
-      await server.handleLine(JSON.stringify(parsed.message));
-      sendEmpty(res, 202);
-      return;
     }
-
-    const request = parsed.message;
-
-    if (request.method === 'initialize') {
-      const response = await server.handleRequest(request);
-      const result = 'result' in response ? (response.result as { protocolVersion?: unknown } | undefined) : undefined;
-      const negotiated = typeof result?.protocolVersion === 'string' ? result.protocolVersion : undefined;
-      const protocolVersion: McpProtocolVersion = (MCP_PROTOCOL_VERSIONS as readonly string[]).includes(negotiated ?? '')
-        ? (negotiated as McpProtocolVersion)
-        : MCP_PROTOCOL_VERSIONS[0];
-      const sessionId = randomUUID();
-      const ts = now();
-      sessions.set(sessionId, { id: sessionId, protocolVersion, createdAtMs: ts, lastSeenAtMs: ts });
-      logger(`[inframe-mcp] http session ${sessionId} initialized (protocol ${protocolVersion})`);
-      sendJson(res, 200, response, { [MCP_SESSION_HEADER]: sessionId });
-      return;
-    }
-
-    if (headerSession === undefined || headerSession.length === 0) {
-      sendJson(res, 400, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, `Bad Request: missing ${MCP_SESSION_HEADER} header`));
-      return;
-    }
-    pruneSessions();
-    const session = sessions.get(headerSession);
-    if (!session) {
-      sendJson(res, 404, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, 'Session not found or expired; re-initialize'));
-      return;
-    }
-    session.lastSeenAtMs = now();
-
-    const response = await server.handleRequest(request);
-    sendJson(res, 200, response);
+    return sdkOriginGuard(req, res);
   };
 
-  const handleDelete = (req: IncomingMessage, res: ServerResponse): void => {
-    const rawHeaderSession = req.headers[MCP_SESSION_HEADER];
-    const sessionId = Array.isArray(rawHeaderSession) ? rawHeaderSession[0] : rawHeaderSession;
-    if (sessionId === undefined || sessionId.length === 0) {
-      sendJson(res, 400, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, `Bad Request: missing ${MCP_SESSION_HEADER} header`));
-      return;
-    }
-    pruneSessions();
-    if (!sessions.delete(sessionId)) {
-      sendJson(res, 404, jsonRpcError(null, JSON_RPC_ERROR_CODES.InvalidRequest, 'Session not found or expired; re-initialize'));
-      return;
-    }
-    logger(`[inframe-mcp] http session ${sessionId} terminated by client`);
-    sendJson(res, 200, { ok: true, terminated: true });
+  const sdkLogger = {
+    debug: (...args: unknown[]) => logger(`[inframe-mcp] ${formatLogArgs(args)}`),
+    warn: (...args: unknown[]) => logger(`[inframe-mcp] ${formatLogArgs(args)}`),
   };
+
+  const mcpHandler: McpHttpHandler = createMcpHandler(() => server.createSdkServer(), {
+    maxRequestBodySize: maxBodyBytes,
+    logger: sdkLogger,
+    onerror: (error: Error) => logger(`[inframe-mcp] http transport error: ${error.message}`),
+  });
+  const nodeHandler = toNodeHandler(mcpHandler, {
+    maxRequestBodySize: maxBodyBytes,
+    onerror: (error: Error) => logger(`[inframe-mcp] http adapter error: ${error.message}`),
+  });
 
   const httpServer: Server = createServer((req, res) => {
     void (async () => {
       try {
-        const method = (req.method ?? 'GET').toUpperCase();
         const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
         if (pathname !== path) {
           sendJson(res, 404, { error: { code: 'NOT_FOUND', message: `Unknown endpoint ${pathname}; MCP endpoint is ${path}` } });
           return;
         }
-
-        const origin = req.headers.origin;
-        if (typeof origin === 'string' && origin.length > 0 && !isAllowedOrigin(origin, allowedOrigins)) {
-          sendJson(res, 403, { error: { code: 'INVALID_ORIGIN', message: `Origin not allowed: ${origin}` } });
-          return;
-        }
-
-        if (method === 'POST') {
-          await handlePost(req, res);
-          return;
-        }
-        if (method === 'DELETE') {
-          handleDelete(req, res);
-          return;
-        }
-        if (method === 'GET') {
-          sendJson(
-            res,
-            405,
-            { error: { code: 'METHOD_NOT_ALLOWED', message: 'GET is not supported: this server offers no SSE stream (JSON response mode only)' } },
-            { Allow: 'POST, DELETE' },
-          );
-          return;
-        }
-        sendJson(
-          res,
-          405,
-          { error: { code: 'METHOD_NOT_ALLOWED', message: `Method ${method} not allowed` } },
-          { Allow: 'POST, GET, DELETE' },
-        );
+        if (!hostGuard(req, res)) return;
+        if (!originGuard(req, res)) return;
+        await nodeHandler(req, res);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         logger(`[inframe-mcp] http handler error: ${err instanceof Error && err.stack ? err.stack : message}`);
         if (!res.headersSent) {
-          sendJson(res, 500, jsonRpcError(null, JSON_RPC_ERROR_CODES.InternalError, `Internal error: ${message}`));
+          sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: `Internal error: ${message}` }, id: null });
         } else {
           res.end();
         }
@@ -372,18 +254,14 @@ export async function createMcpHttpServer(
     host,
     port: boundPort,
     path,
-    activeSessionCount(): number {
-      pruneSessions();
-      return sessions.size;
-    },
     close(): Promise<void> {
       if (closed) return Promise.resolve();
       closed = true;
-      sessions.clear();
-      return new Promise<void>((resolve) => {
+      const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
         httpServer.closeAllConnections();
       });
+      return Promise.all([mcpHandler.close().catch(() => {}), httpClosed]).then(() => undefined);
     },
   };
 }

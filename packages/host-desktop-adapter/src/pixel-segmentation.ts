@@ -72,10 +72,12 @@ const LABEL_RULES: ReadonlyArray<{ readonly kind: VisualEntityKind; readonly pat
 
 /** Deterministic open-vocabulary label → `VisualEntityKind` heuristic. */
 export function segmentationLabelKind(label: string, overrides?: Readonly<Record<string, VisualEntityKind>>): VisualEntityKind {
+  if (typeof label !== 'string') return 'unknown';
   const normalized = label.trim().toLowerCase();
-  if (overrides) {
+  if (normalized.length === 0) return 'unknown';
+  if (overrides && typeof overrides === 'object') {
     for (const [key, kind] of Object.entries(overrides)) {
-      if (key.toLowerCase() === normalized) return kind;
+      if (key.trim().toLowerCase() === normalized) return kind;
     }
   }
   for (const rule of LABEL_RULES) {
@@ -113,6 +115,10 @@ function intersectionOverUnion(a: BoundingBox, b: BoundingBox): number {
   return union > 0 ? overlapArea / union : 0;
 }
 
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function normalizeLabel(text: string | undefined, maxLen: number): string | undefined {
   if (!text) return undefined;
   const collapsed = text.replace(/\s+/g, ' ').trim();
@@ -144,18 +150,23 @@ export class PixelSegmentationProvider implements ISceneGraphProvider {
     this.backend = options.backend;
     this.id = options.id ?? 'pixel-segmentation';
     this.priority = options.priority ?? 50;
-    this.minScore = options.minScore ?? 0.35;
-    this.iouThreshold = options.iouThreshold ?? 0.65;
+    this.minScore = Number.isFinite(options.minScore) ? (options.minScore as number) : 0.35;
+    this.iouThreshold = Number.isFinite(options.iouThreshold)
+      ? Math.min(1, Math.max(0, options.iouThreshold as number))
+      : 0.65;
     this.now = options.now ?? (() => Date.now());
-    this.maxLabelLength = options.maxLabelLength ?? 80;
-    this.maxSegments = options.maxSegments;
-    this.labels = options.labels;
-    this.kindOverrides = options.kindOverrides;
+    this.maxLabelLength =
+      Number.isInteger(options.maxLabelLength) && (options.maxLabelLength as number) > 0 ? (options.maxLabelLength as number) : 80;
+    this.maxSegments =
+      Number.isInteger(options.maxSegments) && (options.maxSegments as number) > 0 ? (options.maxSegments as number) : undefined;
+    this.labels = options.labels ? [...options.labels] : undefined;
+    this.kindOverrides = options.kindOverrides ? { ...options.kindOverrides } : undefined;
   }
 
   supports(ctx: SceneQueryContext): boolean {
-    if (!ctx || !isPositiveBox(ctx.viewport)) return false;
-    return typeof ctx.appId === 'string' && ctx.appId.length > 0;
+    if (!ctx || typeof ctx !== 'object') return false;
+    if (!isPositiveBox(ctx.viewport)) return false;
+    return typeof ctx.appId === 'string' && ctx.appId.trim().length > 0;
   }
 
   async extractCandidates(ctx: SceneQueryContext): Promise<SceneGraphSnapshot> {
@@ -191,29 +202,42 @@ export class PixelSegmentationProvider implements ISceneGraphProvider {
       throw new PixelSegmentationError('SEGMENTATION_FAILED', 'Segmentation backend returned a non-array result');
     }
 
+    const requestedKinds = Array.isArray(ctx.requestedKinds) ? ctx.requestedKinds : undefined;
     const usable: Array<{ raw: RawSegmentationSegment; clipped: BoundingBox; score: number; kind: VisualEntityKind }> = [];
     for (const raw of rawSegments) {
-      if (!raw || typeof raw.id !== 'string' || raw.id.length === 0 || typeof raw.label !== 'string') continue;
-      if (!Number.isFinite(raw.score) || raw.score < this.minScore || raw.score > 1) continue;
+      if (!raw || typeof raw !== 'object') continue;
+      if (typeof raw.id !== 'string' || raw.id.trim().length === 0 || typeof raw.label !== 'string') continue;
+      if (typeof raw.score !== 'number' || !Number.isFinite(raw.score) || raw.score < 0 || raw.score > 1) continue;
+      if (raw.score < this.minScore) continue;
       if (!isPositiveBox(raw.box)) continue;
       const clipped = clipToViewport(raw.box, ctx.viewport);
       if (!clipped) continue;
       const kind = segmentationLabelKind(raw.label, this.kindOverrides);
-      if (ctx.requestedKinds && !ctx.requestedKinds.includes(kind)) continue;
+      if (requestedKinds && !requestedKinds.includes(kind)) continue;
       usable.push({ raw, clipped, score: raw.score, kind });
     }
 
-    // Greedy class-agnostic NMS in descending score order (stable on ties by id).
-    usable.sort((a, b) => b.score - a.score || a.raw.id.localeCompare(b.raw.id));
+    // Greedy class-agnostic NMS in descending score order. Ties break on the
+    // raw id by code point (locale-independent) so output order is stable.
+    usable.sort((a, b) => b.score - a.score || compareIds(a.raw.id, b.raw.id));
     const kept: typeof usable = [];
+    const seenIds = new Set<string>();
     for (const candidate of usable) {
+      // Duplicate backend ids would emit colliding scene candidate ids; keep the highest-scored one.
+      if (seenIds.has(candidate.raw.id)) continue;
       const suppressed = kept.some((existing) => intersectionOverUnion(existing.clipped, candidate.clipped) > this.iouThreshold);
-      if (!suppressed) kept.push(candidate);
+      if (suppressed) continue;
+      seenIds.add(candidate.raw.id);
+      kept.push(candidate);
     }
+    // Highest scores survive: `kept` is already ordered by descending score.
+    const limited = this.maxSegments === undefined ? kept : kept.slice(0, this.maxSegments);
 
-    const candidates: VisualEntityCandidate[] = kept.map(({ raw, clipped, score, kind }) => {
-      const attributes = [raw.label.trim().toLowerCase()];
-      if (raw.maskRef) attributes.push(`mask:${raw.maskRef}`);
+    const candidates: VisualEntityCandidate[] = limited.map(({ raw, clipped, score, kind }) => {
+      const attributes: string[] = [];
+      const attrLabel = raw.label.trim().toLowerCase();
+      if (attrLabel.length > 0) attributes.push(attrLabel);
+      if (typeof raw.maskRef === 'string' && raw.maskRef.length > 0) attributes.push(`mask:${raw.maskRef}`);
       const label = normalizeLabel(raw.label, this.maxLabelLength);
       return {
         id: `seg:${raw.id}`,

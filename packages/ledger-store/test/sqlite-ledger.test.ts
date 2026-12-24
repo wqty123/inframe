@@ -1,9 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DataDirLeaseManager, SqliteLedgerStore, toFtsMatchQuery } from '../src/index.js';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  DATA_DIR_LOCK_FILENAME,
+  DataDirLeaseManager,
+  LEDGER_DB_FILENAME,
+  SqliteLedgerStore,
+  toFtsMatchQuery,
+} from '../src/index.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'inframe-ledger-'));
@@ -249,11 +258,149 @@ test('SqliteLedgerStore accepts an injected clock and rejects an empty dataDir',
     });
     try {
       assert.equal(store.lease.acquiredAt, 1_234_567);
-      assert.match(store.lease.leaseToken, /^lease_7_1234567$/);
+      assert.match(store.lease.leaseToken, UUID_RE);
       assert.equal(store.lease.dataDir, join(dir, 'clocked'));
+      assert.equal(store.lease.ownerPid, 7);
+      // The lease is backed by the persistent SQLite lock database inside the data dir.
+      assert.equal(existsSync(join(dir, 'clocked', DATA_DIR_LOCK_FILENAME)), true);
     } finally {
       store.close();
     }
     assert.throws(() => new SqliteLedgerStore({ dataDir: '' }), /LEDGER_DATA_DIR_REQUIRED/);
+  });
+});
+
+test('SqliteLedgerStore.clearAll empties every table and the FTS index through the delete trigger', () => {
+  withTempDir((dir) => {
+    const store = new SqliteLedgerStore({ dataDir: dir, ownerPid: 1 });
+    const dbPath = join(dir, LEDGER_DB_FILENAME);
+    try {
+      store.appendEvent({
+        ts: 10,
+        sessionId: 's1',
+        kind: 'frame_open',
+        anchorFingerprint: 'fp_a',
+        payload: { intent: 'translation', note: '注意力 含税' },
+      });
+      store.appendEvent({
+        ts: 20,
+        sessionId: 's1',
+        kind: 'action_exec',
+        anchorFingerprint: 'fp_b',
+        payload: { intent: 'rewrite', summary: '把价格改写为含税价' },
+      });
+      store.upsertSpatialRecall({
+        anchorFingerprint: 'fp_a',
+        appName: 'chrome.exe',
+        lastRect: { x: 0, y: 0, width: 10, height: 10 },
+        summary: 'row',
+        lastEventId: 1,
+        updatedAt: 10,
+      });
+      store.putCachedTransform({
+        textHash: 'h1',
+        targetLang: 'zh-CN',
+        policyId: 'p1',
+        translatedText: 'v1',
+        depthUsed: 3,
+        updatedAt: 10,
+      });
+      assert.equal(store.searchEvents('translation', { mode: 'fts' }).length, 1);
+      assert.equal(store.searchEvents('含税', { mode: 'substring' }).length, 2);
+
+      store.clearAll();
+      assert.equal(store.getEventCount(), 0);
+      assert.deepEqual(store.listEvents(), []);
+      assert.deepEqual(store.searchEvents('translation', { mode: 'fts' }), []);
+      assert.deepEqual(store.searchEvents('rewrite', { mode: 'fts' }), []);
+      assert.deepEqual(store.searchEvents('含税'), []);
+      assert.equal(store.lookupSpatialRecall('fp_a'), null);
+      assert.equal(store.getCachedTransform('h1', 'zh-CN', 'p1'), null);
+
+      // Calling clearAll on an already-empty store stays inside its own transaction.
+      store.clearAll();
+    } finally {
+      store.close();
+    }
+
+    // The FTS table itself must be empty (delete trigger maintained it) and no
+    // transaction may be left open.
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const count = (table: string): number =>
+        Number((raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+      assert.equal(count('ledger_events'), 0);
+      assert.equal(count('ledger_events_fts'), 0);
+      assert.equal(count('spatial_recall_index'), 0);
+      assert.equal(count('transform_cache'), 0);
+    } finally {
+      raw.close();
+    }
+
+    // The store keeps working after clearAll (autoincrement ids continue).
+    const reopened = new SqliteLedgerStore({ dataDir: dir, ownerPid: 1 });
+    try {
+      const after = reopened.appendEvent({
+        ts: 30,
+        sessionId: 's2',
+        kind: 'policy_set',
+        payload: { intent: 'translation' },
+      });
+      assert.equal(after.id, 3);
+      assert.deepEqual(reopened.searchEvents('translation', { mode: 'fts' }).map((e) => e.id), [3]);
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+test('SqliteLedgerStore.close releases the data-dir lease even when db.close() throws and stays idempotent', () => {
+  withTempDir((dir) => {
+    const manager = new DataDirLeaseManager();
+    const store = new SqliteLedgerStore({ dataDir: dir, ownerPid: 3003, leaseManager: manager });
+    const leaseToken = store.lease.leaseToken;
+    const lockPath = manager.lockPathFor(dir);
+    assert.equal(existsSync(lockPath), true);
+    assert.equal(manager.verify(leaseToken), true);
+
+    const internals = store as unknown as { db: { isOpen: boolean; close(): void } };
+    const realDb = internals.db;
+    internals.db = {
+      isOpen: true,
+      close() {
+        throw new Error('simulated db close failure');
+      },
+    };
+
+    assert.throws(() => store.close(), /simulated db close failure/);
+    // The lease is released even though the database close threw; the lock DB
+    // file itself is persistent and stays in place, unlocked.
+    assert.equal(manager.verify(leaseToken), false);
+    assert.equal(existsSync(lockPath), true);
+    assert.equal(manager.lockPathFor(dir), lockPath);
+    const probe = new DataDirLeaseManager();
+    const probeLease = probe.acquire(5005, dir, 1);
+    probe.release(probeLease.leaseToken);
+
+    // Restore the real handle: closing now succeeds and a repeat close is a no-op.
+    internals.db = realDb;
+    store.close();
+    assert.equal(store.isClosed, true);
+    store.close();
+    assert.equal(store.isClosed, true);
+
+    // A different owner can claim the directory afterwards.
+    const next = new SqliteLedgerStore({ dataDir: dir, ownerPid: 4004, leaseManager: manager });
+    try {
+      assert.equal(next.lease.ownerPid, 4004);
+      assert.equal(manager.verify(next.lease.leaseToken), true);
+    } finally {
+      next.close();
+    }
+    assert.equal(manager.verify(next.lease.leaseToken), false);
+    assert.equal(existsSync(lockPath), true);
+    const after = new DataDirLeaseManager();
+    const afterLease = after.acquire(6006, dir, 2);
+    after.release(afterLease.leaseToken);
   });
 });

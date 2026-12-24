@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -48,6 +48,43 @@ rl.on('line', (line) => {
   process.stdout.write(JSON.stringify({ id: req.id, type: 'result', translations }) + '\\n');
 });
 `;
+
+const HANGING_WORKER_SOURCE = `
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const pidFile = process.argv[2];
+if (pidFile) writeFileSync(pidFile, String(process.pid), 'utf8');
+const rl = createInterface({ input: process.stdin });
+rl.on('line', () => {
+  // Deliberately never reply: simulates a wedged / still-starting worker.
+});
+setInterval(() => {}, 1000);
+`;
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForCondition(condition: () => boolean, timeoutMs: number, label: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  if (!condition()) assert.fail(`timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+function readPidFile(pidFile: string): number | undefined {
+  if (!existsSync(pidFile)) return undefined;
+  const raw = readFileSync(pidFile, 'utf8').trim();
+  if (!/^\d+$/.test(raw)) return undefined;
+  return Number(raw);
+}
 
 function withFakeWorker<T>(fn: (scriptPath: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'inframe-fastpath-'));
@@ -220,13 +257,15 @@ describe('@inframe/local-fast-path — ProcessWorkerTranslationEngine', () => {
 
   it('times out hung requests and still serves later requests', async () => {
     await withFakeWorker(async (scriptPath) => {
-      const engine = makeWorker(scriptPath, { requestTimeoutMs: 300 });
+      // 1000ms (not 300ms): spawning the Node worker itself takes ~300-600ms on Windows,
+      // so a tighter budget races worker startup when test files run in parallel.
+      const engine = makeWorker(scriptPath, { requestTimeoutMs: 1000 });
       try {
         const err = await expectLocalEngineError(
           engine.translateBatch([{ id: 'h', text: '__hang__', targetLang: 'zh-CN' }]),
           'LOCAL_ENGINE_TIMEOUT',
         );
-        assert.equal(err.details.timeoutMs, 300);
+        assert.equal(err.details.timeoutMs, 1000);
         assert.equal(err.details.requestId, 'req-1');
 
         const ok = await engine.translateBatch([{ id: 'after', text: 'ありがとう', targetLang: 'zh-CN' }]);
@@ -264,6 +303,91 @@ describe('@inframe/local-fast-path — ProcessWorkerTranslationEngine', () => {
       assert.equal(err.details.command, 'inframe-definitely-missing-binary-xyz');
       await engine.close();
     });
+  });
+
+  it('close() rejects in-flight requests with CLOSED and kills an unresponsive worker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'inframe-fastpath-close-'));
+    const scriptPath = join(dir, 'hang-worker.mjs');
+    const pidFile = join(dir, 'worker.pid');
+    writeFileSync(scriptPath, HANGING_WORKER_SOURCE, 'utf8');
+    const engine = new ProcessWorkerTranslationEngine({
+      command: process.execPath,
+      args: [scriptPath, pidFile],
+      modelId: 'local-nmt-ja-zh-q4',
+      defaultSourceLang: 'ja',
+      requestTimeoutMs: 30_000,
+    });
+    try {
+      const pending = engine.translateBatch([{ id: 'a', text: 'おはよう', targetLang: 'zh-CN' }]);
+      const observed = pending.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      await waitForCondition(() => readPidFile(pidFile) !== undefined, 5_000, 'worker pid file');
+      const pid = readPidFile(pidFile);
+      assert.ok(pid !== undefined);
+      assert.equal(isProcessAlive(pid), true, 'worker is alive before close()');
+
+      await engine.close(200);
+      const outcome = await observed;
+      assert.equal(outcome.ok, false);
+      if (!outcome.ok) {
+        assert.ok(outcome.err instanceof LocalEngineError, `expected LocalEngineError, got ${String(outcome.err)}`);
+        assert.equal(outcome.err.code, 'LOCAL_ENGINE_CLOSED');
+      }
+      await waitForCondition(() => !isProcessAlive(pid), 2_000, 'worker process to die after close()');
+      assert.equal(isProcessAlive(pid), false);
+
+      // Closed engine must reject new work without respawning.
+      await expectLocalEngineError(engine.translateBatch([{ id: 'b', text: 'x', targetLang: 'zh-CN' }]), 'LOCAL_ENGINE_CLOSED');
+      assert.equal(engine.pid, undefined);
+      await engine.close();
+    } finally {
+      await engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('close() during startup rejects the pending start with CLOSED and does not orphan the child', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'inframe-fastpath-close-start-'));
+    const scriptPath = join(dir, 'hang-worker.mjs');
+    const pidFile = join(dir, 'worker.pid');
+    writeFileSync(scriptPath, HANGING_WORKER_SOURCE, 'utf8');
+    const engine = new ProcessWorkerTranslationEngine({
+      command: process.execPath,
+      args: [scriptPath, pidFile],
+      modelId: 'local-nmt-ja-zh-q4',
+      defaultSourceLang: 'ja',
+      requestTimeoutMs: 30_000,
+    });
+    try {
+      const pending = engine.translateBatch([{ id: 'a', text: 'おはよう', targetLang: 'zh-CN' }]);
+      const observed = pending.then(
+        () => ({ ok: true as const }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+      // close() immediately, while the spawn/start handshake is still pending
+      const closePromise = engine.close(200);
+      const outcome = await observed;
+      await closePromise;
+      assert.equal(outcome.ok, false);
+      if (!outcome.ok) {
+        assert.ok(outcome.err instanceof LocalEngineError, `expected LocalEngineError, got ${String(outcome.err)}`);
+        assert.equal(outcome.err.code, 'LOCAL_ENGINE_CLOSED');
+      }
+      assert.equal(engine.isClosed, true);
+      assert.equal(engine.pid, undefined);
+      // If the worker managed to write its pid before being killed, it must be dead.
+      const pid = readPidFile(pidFile);
+      if (pid !== undefined) {
+        await waitForCondition(() => !isProcessAlive(pid), 2_000, 'startup worker process to die');
+      }
+      await expectLocalEngineError(engine.translateBatch([{ id: 'b', text: 'x', targetLang: 'zh-CN' }]), 'LOCAL_ENGINE_CLOSED');
+      await engine.close(); // idempotent
+    } finally {
+      await engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('feeds FastPathPipeline end-to-end and caches worker output', async () => {
@@ -400,6 +524,45 @@ describe('@inframe/local-fast-path — HttpTranslationEngine', () => {
     assert.equal((await engine.translateBatch([])).size, 0);
     await expectLocalEngineError(engine.translateBatch([{ id: 'k', text: '안녕', sourceLang: 'ko', targetLang: 'zh-CN' }]), 'LOCAL_ENGINE_UNSUPPORTED_PAIR');
     assert.equal(called, 0);
+  });
+
+  it('refuses loopback HTTP redirects without ever contacting the redirect target', async () => {
+    let targetRequests = 0;
+    const target = createServer((_req, res) => {
+      targetRequests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ translations: { a: 'leaked' } }));
+    });
+    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const targetPort = (target.address() as AddressInfo).port;
+    try {
+      for (const status of [302, 307]) {
+        const redirector = createServer((_req, res) => {
+          res.writeHead(status, { Location: `http://127.0.0.1:${targetPort}/v1/translate/batch` });
+          res.end();
+        });
+        await new Promise<void>((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+        const redirectorPort = (redirector.address() as AddressInfo).port;
+        const endpoint = `http://127.0.0.1:${redirectorPort}/v1/translate/batch`;
+        try {
+          const engine = new HttpTranslationEngine({ endpoint, modelId: 'm' });
+          const err = await expectLocalEngineError(
+            engine.translateBatch([{ id: 'a', text: 'おはよう', sourceLang: 'ja', targetLang: 'zh-CN' }]),
+            'LOCAL_ENGINE_REDIRECT_FORBIDDEN',
+          );
+          assert.equal(err.details.endpoint, endpoint);
+        } finally {
+          redirector.closeAllConnections();
+          await new Promise<void>((resolve) => redirector.close(() => resolve()));
+        }
+      }
+      // Give any (incorrectly) followed redirect a moment to arrive.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(targetRequests, 0, 'redirect target must receive zero requests');
+    } finally {
+      target.closeAllConnections();
+      await new Promise<void>((resolve) => target.close(() => resolve()));
+    }
   });
 
   it('maps HTTP errors, malformed payloads, timeouts and network failures to typed codes', async () => {

@@ -35,7 +35,7 @@ jobs:
         run: npm run build
 
       - name: Run unit tests (node --test)
-        run: npm test
+        run: npm run test:only
 
   native-windows:
     name: Native scaffolds (Rust + CMake)
@@ -50,6 +50,35 @@ jobs:
         working-directory: native/win-layer1
         run: cargo check --verbose
 
-      - name: Configure native/win-hook-driver (header-only INTERFACE target)
+      - name: Configure native/win-hook-driver (headers + CTest)
         working-directory: native/win-hook-driver
-        run: cmake -B build -S .
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build native/win-hook-driver tests (MSVC)
+        working-directory: native/win-hook-driver
+        run: cmake --build build --config Debug
+
+      - name: Run native/win-hook-driver tests (CTest)
+        working-directory: native/win-hook-driver
+        run: ctest --test-dir build -C Debug --output-on-failure
+
+  native-headers:
+    name: Native header tests (GCC, portable policy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure native/win-hook-driver
+        working-directory: native/win-hook-driver
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build native/win-hook-driver tests (GCC)
+        working-directory: native/win-hook-driver
+        run: cmake --build build --parallel
+
+      - name: Run portable policy/watchdog tests
+        working-directory: native/win-hook-driver
+        run: ctest --test-dir build --output-on-failure

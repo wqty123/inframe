@@ -42,14 +42,14 @@ type CopilotStep = {
 };
 ```
 
-- `loadPlan(plan)` is refused with `COPILOT_BUSY` while acting or awaiting confirmation; it replaces any previous plan otherwise and raises the coaching overlay.
+- `loadPlan(plan)` is refused with `COPILOT_BUSY` while acting or awaiting confirmation, and fails closed with `INFRAME_COPILOT_UNROLLED_TRANSACTIONS` while `committed` actions have not been rolled back (the plan and committed state are left unchanged; call `rollbackAll()` first). It replaces any previous plan otherwise and raises the coaching overlay. Both are typed `CopilotError`s (`error.code`). `stopListening()` clears the plan but keeps committed actions undoable.
 - Steps execute strictly in order. Each step emits `step_started` → (`step_completed` | `step_skipped` + `plan_aborted`).
 - A step that throws aborts the plan with reason `step_failed`, rolls back every earlier committed action LIFO and returns to the resume state.
-- A step with `target` blocks until the host has moved the cursor onto the target through `moveCursorTowards(target, dtMs)` (or the move is aborted by an override). Without a known cursor the target is reported once as an injected pointer event and does not block.
+- A step with `target` blocks until the host has moved the cursor onto the target through `moveCursorTowards(target, dtMs)` (or the move is aborted by an override). Without a known cursor the target is reported once as an injected pointer event and does not block. The waiting target is cleared when the step completes, fails or is aborted.
 
 ## 3. Speculative actuation
 
-While the user is still talking (state `listening`) the host may call `speculate()`. It runs `prepare()` on the next pending step's `IReversibleAction` and caches it, emitting `speculation_prepared`. When `startActing()` (or `confirm()` for a pre-staged irreversible step) reaches that step, the action is committed **without calling `prepare()` again**. If the plan is cleared or replaced while `prepare()` is in flight, the staged action is rolled back. Staged-but-never-committed actions are discarded (`rollback()`, best effort) on rejection, timeout, takeover and panic stop.
+While the user is still talking (state `listening`) the host may call `speculate()`. It runs `prepare()` on the next pending step's `IReversibleAction` and caches it, emitting `speculation_prepared`. When `startActing()` (or `confirm()` for a pre-staged irreversible step) reaches that step, the action is committed **without calling `prepare()` again**: without a transaction port it simply calls `commit()`; with a transaction port it passes `{ prepared: true }` to `execute()`, which then skips its own `prepare()` (`{ prepared: false }` when the step was not staged). Exactly one `prepare()` happens per action across speculation and commit. If the plan is cleared or replaced while `prepare()` is in flight, the staged action is rolled back. Staged-but-never-committed actions are rolled back directly (best effort) on rejection, timeout, takeover, panic stop and plan replacement; they are never in the coordinator stack.
 
 ## 4. Human priority
 
@@ -66,7 +66,7 @@ The synchronous return value of the override handlers is authoritative for the h
 
 ## 5. Pointer actuation
 
-`advanceCursor(current, target, dtMs, speedPxPerSec)` is a pure straight-line stepper that never overshoots. `moveCursorTowards(target, dtMs)` applies it with `speed = cursorBaseSpeedPxPerSec * cursorSpeedMultiplier` (defaults 900 px/s × 1), emits `pointer_injected` only when the cursor actually moved, and wakes a waiting plan step on arrival. `planCursorPath(from, to, { speedPxPerSec, frameMs })` pre-computes the same path for replay or buffering. Coordinates are screen-space pixels; the host is responsible for converting them to OS input events and tagging those events as injected (`isInjected = true`).
+`advanceCursor(current, target, dtMs, speedPxPerSec)` is a pure straight-line stepper that never overshoots. `moveCursorTowards(target, dtMs)` applies it with `speed = cursorBaseSpeedPxPerSec * cursorSpeedMultiplier` (defaults 900 px/s × 1), emits `pointer_injected` only when the cursor actually moved, and wakes a waiting plan step on arrival. It only advances while a plan step is waiting for a `cursorTarget` equal to `target` in x/y; any other call (no waiting step, or a non-matching target) is a no-op returning `null` that leaves the cursor, `cursorTarget` and waiters untouched. The waiting `cursorTarget` is cleared when the step completes, fails or is aborted, and synchronously at the start of a takeover or panic stop so a stale target cannot drive the cursor. `planCursorPath(from, to, { speedPxPerSec, frameMs })` pre-computes the same path for replay or buffering. Coordinates are screen-space pixels; the host is responsible for converting them to OS input events and tagging those events as injected (`isInjected = true`).
 
 ## 6. Confirmation and time
 
@@ -78,7 +78,7 @@ The synchronous return value of the override handlers is authoritative for the h
 
 ## 8. Ports and observation
 
-- `CopilotTransactionPort { execute(action, withPreview?) }` — `TransactionCoordinator` from `@inframe/ledger-store` satisfies it. When absent the controller performs `prepare()` / `commit()` itself and keeps the LIFO rollback stack.
+- `CopilotTransactionPort { execute(action, withPreview?, options?: { prepared?: boolean }): Promise<TransactionRecord>; rollbackAction(actionId: string): Promise<boolean> }` — `TransactionCoordinator` from `@inframe/ledger-store` satisfies it. When a step was staged by `speculate()`, the controller passes `{ prepared: true }` so the coordinator skips `prepare()`; otherwise `{ prepared: false }` lets the coordinator prepare. The controller never calls `action.rollback()` directly for committed actions when a port is injected: LIFO rollback goes through `rollbackAction(actionId)`, and a `false` result (or a thrown rollback error) is reported in `RollbackReport.failed` (`NOT_TRACKED_BY_TRANSACTION` for the miss) without a second direct rollback. When no port is injected the controller performs `prepare()` / `commit()` itself and rolls committed actions back directly, keeping its own LIFO stack.
 - `CopilotLedgerPort { appendEvent({ ts, sessionId, kind: 'action_exec', payload }) }` — a `LedgerStore` satisfies it; every commit, rollback and failed step is recorded with `payload.copilot = 'step_committed' | 'rollback' | 'step_failed'`. Ledger failures never block actuation or rollback.
 - `onEvent` / `onEvent(listener)` receive the full `CopilotEvent` union (state changes, plan/step lifecycle, confirmations, injected pointer frames, overrides, panic stops, rollbacks, coaching). A throwing listener is isolated.
 - `rollbackAll()` performs a manual undo of still-committed actions (e.g. voice “放回去”) and returns the `RollbackReport`; actions already rolled back are not attempted twice.
@@ -87,4 +87,4 @@ The synchronous return value of the override handlers is authoritative for the h
 
 - Audio/video stream transport (WebRTC / local encoder), speech-to-text and plan generation from utterances — the host or a separate worker turns voice+video into a `CopilotPlan`.
 - OS-level input injection (`SendInput` / Win32) and scene providers (`WinUiaSceneProvider`, `PixelSegmentationProvider`) — hosts implement `CopilotStep.run` / `CopilotStep.action` on top of those.
-- Keeping a second rollback stack inside a `CopilotTransactionPort`: when a transaction port is injected the controller still calls `action.rollback()` directly for its own LIFO undo; the port's `TransactionCoordinator` ledger then records the original commit, and the controller records the rollback event in its own ledger port.
+- Keeping a second rollback stack inside a `CopilotTransactionPort`: when a port is injected, committed actions are rolled back only through the port's `TransactionCoordinator` (`rollbackAction(actionId)`), which records the undo in its own ledger; the controller only writes the `rollback` summary event to its own ledger port. Direct `action.rollback()` is reserved for staged-but-uncommitted speculative actions that never entered the coordinator stack.

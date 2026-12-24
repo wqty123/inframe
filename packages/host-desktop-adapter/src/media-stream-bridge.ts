@@ -1,4 +1,4 @@
-import type { CopilotEvent, CopilotPlan, LiveCopilotController } from '@inframe/live-copilot';
+import type { CopilotEvent, CopilotPlan, CopilotState, LiveCopilotController } from '@inframe/live-copilot';
 
 export interface VideoFrameInput {
   readonly tsMs: number;
@@ -6,6 +6,8 @@ export interface VideoFrameInput {
   readonly height: number;
   /** Raw RGBA pixels (optional when the encoder pulls frames itself). */
   readonly rgba?: Uint8Array;
+  /** Pixel format of `rgba`; only `'rgba'` is supported. Defaults to `'rgba'`. */
+  readonly pixelFormat?: string;
   readonly keyFrameRequested?: boolean;
 }
 
@@ -85,8 +87,14 @@ export interface LocalMediaBridgeConfig {
 export interface LocalMediaBridgeDeps {
   readonly videoEncoder?: MediaEncoderPort;
   readonly audioEncoder?: MediaEncoderPort;
-  /** Downstream sender (WebRTC track / local muxer). Returning/throwing marks the packet undelivered. */
-  readonly onPacket?: (packet: EncodedMediaPacket) => void;
+  /**
+   * Downstream sender (WebRTC track / local muxer). Throwing marks the packet
+   * undelivered and keeps it at the head of the bounded queue for retry; an
+   * async sink whose promise rejects is counted as a sink failure (the packet
+   * has already been dequeued synchronously). Any non-thenable return value is
+   * ignored, so expression-bodied callbacks remain compatible.
+   */
+  readonly onPacket?: (packet: EncodedMediaPacket) => unknown;
   readonly onTranscript?: (transcript: MediaTranscript) => void;
   readonly now?: () => number;
 }
@@ -147,6 +155,10 @@ export class LocalMediaStreamBridge {
   private readonly now: () => number;
 
   private state: MediaBridgeState = 'idle';
+  private startPromise: Promise<void> | null = null;
+  private epoch = 0;
+  private readonly configuredEncoders = new Set<MediaEncoderPort>();
+  private draining = false;
   private queue: EncodedMediaPacket[] = [];
   private transcriptListener: ((transcript: MediaTranscript) => void) | undefined;
 
@@ -205,6 +217,15 @@ export class LocalMediaStreamBridge {
         throw new MediaBridgeError('MEDIA_BRIDGE_INVALID_CONFIG', 'Audio config requires an audioEncoder');
       }
     }
+    if (config.callId !== undefined && (typeof config.callId !== 'string' || config.callId.trim().length === 0)) {
+      throw new MediaBridgeError('MEDIA_BRIDGE_INVALID_CONFIG', 'callId must be a non-empty string when provided');
+    }
+    if (config.video?.bitrateKbps !== undefined && (!isFiniteNumber(config.video.bitrateKbps) || config.video.bitrateKbps <= 0)) {
+      throw new MediaBridgeError('MEDIA_BRIDGE_INVALID_CONFIG', 'Video bitrateKbps must be a positive number');
+    }
+    if (config.audio?.bitrateKbps !== undefined && (!isFiniteNumber(config.audio.bitrateKbps) || config.audio.bitrateKbps <= 0)) {
+      throw new MediaBridgeError('MEDIA_BRIDGE_INVALID_CONFIG', 'Audio bitrateKbps must be a positive number');
+    }
     if (config.maxQueuedPackets !== undefined && (!Number.isInteger(config.maxQueuedPackets) || config.maxQueuedPackets <= 0)) {
       throw new MediaBridgeError('MEDIA_BRIDGE_INVALID_CONFIG', 'maxQueuedPackets must be a positive integer');
     }
@@ -230,14 +251,26 @@ export class LocalMediaStreamBridge {
   }
 
   async start(): Promise<void> {
-    if (this.state === 'streaming') {
+    if (this.state === 'streaming' || this.startPromise) {
       throw new MediaBridgeError('MEDIA_BRIDGE_ALREADY_STREAMING', 'LocalMediaStreamBridge is already streaming');
     }
-    const configured: Array<{ encoder: MediaEncoderPort; config: EncoderConfig; close: () => Promise<void> | void }> = [];
+    this.epoch += 1;
+    const promise = this.configureEncoders();
+    this.startPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.startPromise === promise) this.startPromise = null;
+    }
+  }
+
+  private async configureEncoders(): Promise<void> {
+    const configured: Array<{ encoder: MediaEncoderPort; close: () => Promise<void> | void }> = [];
     try {
       if (this.config.video && this.videoEncoder) {
+        const encoder = this.videoEncoder;
         const cfg = this.config.video;
-        await this.videoEncoder.configure({
+        await encoder.configure({
           kind: 'video',
           codec: cfg.codec,
           width: cfg.width,
@@ -245,22 +278,26 @@ export class LocalMediaStreamBridge {
           fps: cfg.fps,
           ...(cfg.bitrateKbps === undefined ? {} : { bitrateKbps: cfg.bitrateKbps }),
         });
-        configured.push({ encoder: this.videoEncoder, config: { kind: 'video', codec: cfg.codec }, close: () => this.videoEncoder?.close?.() });
+        this.configuredEncoders.add(encoder);
+        configured.push({ encoder, close: () => encoder.close?.() });
       }
       if (this.config.audio && this.audioEncoder) {
+        const encoder = this.audioEncoder;
         const cfg = this.config.audio;
-        await this.audioEncoder.configure({
+        await encoder.configure({
           kind: 'audio',
           codec: cfg.codec,
           sampleRateHz: cfg.sampleRateHz,
           channels: cfg.channels,
           ...(cfg.bitrateKbps === undefined ? {} : { bitrateKbps: cfg.bitrateKbps }),
         });
-        configured.push({ encoder: this.audioEncoder, config: { kind: 'audio', codec: cfg.codec }, close: () => this.audioEncoder?.close?.() });
+        this.configuredEncoders.add(encoder);
+        configured.push({ encoder, close: () => encoder.close?.() });
       }
     } catch (err) {
-      // Roll back the track that did configure before failing loudly.
+      // Roll back the tracks that did configure before failing loudly.
       for (const item of configured.reverse()) {
+        this.configuredEncoders.delete(item.encoder);
         try {
           await item.close();
         } catch {
@@ -274,24 +311,37 @@ export class LocalMediaStreamBridge {
       );
     }
 
-    this.state = 'streaming';
+    // A fresh start begins a new stream epoch: drop stale undelivered packets
+    // from any previous session and reset per-track timestamp guards.
+    this.queue = [];
     this.lastVideoTs = null;
     this.lastAudioTs = null;
+    this.state = 'streaming';
   }
 
   async stop(): Promise<void> {
+    if (this.startPromise) {
+      try {
+        await this.startPromise;
+      } catch {
+        // A failed start has already rolled back its configured encoders.
+      }
+    }
     if (this.state !== 'streaming' && this.state !== 'failed') return;
+    // Invalidate any encode still in flight so its result is not enqueued after stop.
+    this.epoch += 1;
     try {
       this.drainQueue();
     } catch {
       // sink errors are counted, never thrown from stop()
     }
-    const closers: Array<Promise<void> | void> = [];
-    if (this.videoEncoder?.close) closers.push(Promise.resolve().then(() => this.videoEncoder?.close?.()));
-    if (this.audioEncoder?.close) closers.push(Promise.resolve().then(() => this.audioEncoder?.close?.()));
-    for (const closer of closers) {
+    const encoders = [this.videoEncoder, this.audioEncoder].filter(
+      (encoder): encoder is MediaEncoderPort => encoder !== undefined && this.configuredEncoders.has(encoder),
+    );
+    this.configuredEncoders.clear();
+    for (const encoder of encoders) {
       try {
-        await closer;
+        await encoder.close?.();
       } catch {
         // closing the other track must still happen
       }
@@ -307,16 +357,33 @@ export class LocalMediaStreamBridge {
     }
     if (
       !frame ||
+      typeof frame !== 'object' ||
       !isFiniteNumber(frame.tsMs) ||
+      frame.tsMs < 0 ||
       !Number.isInteger(frame.width) ||
       !Number.isInteger(frame.height) ||
+      frame.width <= 0 ||
+      frame.height <= 0 ||
       frame.width !== cfg.width ||
       frame.height !== cfg.height
     ) {
       throw new MediaBridgeError(
         'MEDIA_FRAME_INVALID',
-        `Video frame must be ${cfg.height}x${cfg.width}... expected ${cfg.width}x${cfg.height} with finite tsMs`,
+        `Video frame must be ${cfg.width}x${cfg.height} with finite non-negative tsMs`,
       );
+    }
+    if (frame.pixelFormat !== undefined) {
+      if (typeof frame.pixelFormat !== 'string' || frame.pixelFormat.trim().toLowerCase() !== 'rgba') {
+        throw new MediaBridgeError('MEDIA_FRAME_INVALID', `Unsupported video pixel format "${String(frame.pixelFormat)}"; only "rgba" is supported`);
+      }
+    }
+    if (frame.rgba !== undefined) {
+      if (!(frame.rgba instanceof Uint8Array) || frame.rgba.byteLength !== frame.width * frame.height * 4) {
+        throw new MediaBridgeError(
+          'MEDIA_FRAME_INVALID',
+          `Video rgba buffer must be a Uint8Array of ${frame.width * frame.height * 4} bytes (RGBA)`,
+        );
+      }
     }
     if (this.lastVideoTs !== null && frame.tsMs < this.lastVideoTs) {
       throw new MediaBridgeError(
@@ -327,7 +394,11 @@ export class LocalMediaStreamBridge {
     this.lastVideoTs = frame.tsMs;
     this.videoFramesIn += 1;
     const seq = (this.videoSeq += 1);
+    const epoch = this.epoch;
     const draft = await this.videoEncoder.encode(frame, { seq });
+    // The bridge may have been stopped (or restarted) while the encoder was
+    // awaiting: never enqueue or deliver a packet from a stale stream epoch.
+    if (this.state !== 'streaming' || this.epoch !== epoch) return null;
     return this.acceptDraft('video', seq, frame.tsMs, cfg.codec, draft);
   }
 
@@ -339,7 +410,9 @@ export class LocalMediaStreamBridge {
     }
     if (
       !chunk ||
+      typeof chunk !== 'object' ||
       !isFiniteNumber(chunk.tsMs) ||
+      chunk.tsMs < 0 ||
       chunk.sampleRateHz !== cfg.sampleRateHz ||
       chunk.channels !== cfg.channels ||
       !(chunk.pcm16 instanceof Int16Array) ||
@@ -348,7 +421,7 @@ export class LocalMediaStreamBridge {
     ) {
       throw new MediaBridgeError(
         'MEDIA_FRAME_INVALID',
-        `Audio chunk must be ${cfg.sampleRateHz}Hz/${cfg.channels}ch non-empty interleaved Int16 PCM`,
+        `Audio chunk must be ${cfg.sampleRateHz}Hz/${cfg.channels}ch non-empty interleaved Int16 PCM with finite non-negative tsMs`,
       );
     }
     if (this.lastAudioTs !== null && chunk.tsMs < this.lastAudioTs) {
@@ -360,7 +433,9 @@ export class LocalMediaStreamBridge {
     this.lastAudioTs = chunk.tsMs;
     this.audioChunksIn += 1;
     const seq = (this.audioSeq += 1);
+    const epoch = this.epoch;
     const draft = await this.audioEncoder.encode(chunk, { seq });
+    if (this.state !== 'streaming' || this.epoch !== epoch) return null;
     return this.acceptDraft('audio', seq, chunk.tsMs, cfg.codec, draft);
   }
 
@@ -376,7 +451,13 @@ export class LocalMediaStreamBridge {
       final: input.final === true,
     };
     this.transcriptsSeen += 1;
-    this.transcriptListener?.(transcript);
+    if (this.transcriptListener) {
+      try {
+        this.transcriptListener(transcript);
+      } catch {
+        // A faulty transcript listener must never break media ingestion.
+      }
+    }
     return transcript;
   }
 
@@ -420,17 +501,23 @@ export class LocalMediaStreamBridge {
     codec: string,
     draft: EncodedPacketDraft | null,
   ): EncodedMediaPacket | null {
-    if (draft === null || draft === undefined) {
+    if (
+      draft === null ||
+      draft === undefined ||
+      typeof draft !== 'object' ||
+      !(draft.payload instanceof Uint8Array)
+    ) {
       this.droppedByEncoder += 1;
       return null;
     }
+    const durationMs = isFiniteNumber(draft.durationMs) && draft.durationMs >= 0 ? draft.durationMs : undefined;
     const packet: EncodedMediaPacket = {
       kind,
       sessionId: this.sessionId,
       callId: this.callId,
       trackSeq: seq,
       tsMs: isFiniteNumber(draft.tsMs) ? draft.tsMs : fallbackTsMs,
-      ...(draft.durationMs === undefined ? {} : { durationMs: draft.durationMs }),
+      ...(durationMs === undefined ? {} : { durationMs }),
       keyFrame: draft.keyFrame === true,
       codec,
       byteLength: draft.payload.byteLength,
@@ -447,20 +534,32 @@ export class LocalMediaStreamBridge {
   }
 
   private drainQueue(): number {
-    if (!this.onPacket) return 0;
+    if (!this.onPacket || this.draining) return 0;
+    this.draining = true;
     let delivered = 0;
-    while (this.queue.length > 0) {
-      const head = this.queue[0] as EncodedMediaPacket;
-      try {
-        this.onPacket(head);
-      } catch {
-        this.sinkFailures += 1;
-        break;
+    try {
+      while (this.queue.length > 0) {
+        const head = this.queue[0] as EncodedMediaPacket;
+        let result: unknown;
+        try {
+          result = this.onPacket(head);
+        } catch {
+          this.sinkFailures += 1;
+          break;
+        }
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          // Never leave an async sink rejection unhandled; count it as a sink failure.
+          Promise.resolve(result).catch(() => {
+            this.sinkFailures += 1;
+          });
+        }
+        this.queue.shift();
+        delivered += 1;
+        if (head.kind === 'video') this.videoPacketsOut += 1;
+        else this.audioPacketsOut += 1;
       }
-      this.queue.shift();
-      delivered += 1;
-      if (head.kind === 'video') this.videoPacketsOut += 1;
-      else this.audioPacketsOut += 1;
+    } finally {
+      this.draining = false;
     }
     return delivered;
   }
@@ -477,7 +576,32 @@ export interface TranscriptPlanSource {
   planFromUtterance(input: TranscriptPlanInput): CopilotPlan | null | Promise<CopilotPlan | null>;
 }
 
-export type DispatchRejectionReason = 'not_active' | 'interim' | 'controller_busy' | 'no_plan' | 'planner_failed';
+export type DispatchRejectionReason =
+  | 'not_active'
+  | 'interim'
+  | 'controller_busy'
+  | 'no_plan'
+  | 'planner_failed'
+  | 'load_failed';
+
+/** Controller states in which a new plan must not be loaded. */
+const BUSY_STATES: ReadonlySet<CopilotState> = new Set<CopilotState>(['acting', 'paused_for_confirmation']);
+
+function isBusyState(state: CopilotState): boolean {
+  return BUSY_STATES.has(state);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { readonly code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
 
 export type TranscriptDispatchResult =
   | {
@@ -515,6 +639,10 @@ export class CopilotMediaSession {
   private readonly onCopilotEvent: ((event: CopilotEvent) => void) | undefined;
 
   private active = false;
+  private starting = false;
+  private startPromise: Promise<void> | null = null;
+  private runId = 0;
+  private inFlightRunId: number | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private lastResult: TranscriptDispatchResult | null = null;
   private dispatchedPlans = 0;
@@ -533,23 +661,57 @@ export class CopilotMediaSession {
   }
 
   async start(): Promise<void> {
-    if (this.active) {
+    if (this.active || this.starting) {
       throw new MediaBridgeError('MEDIA_BRIDGE_ALREADY_STREAMING', 'CopilotMediaSession is already active');
     }
-    await this.bridge.start();
-    this.controller.startListening();
-    this.bridge.setTranscriptListener((transcript) => {
-      void this.handleTranscript(transcript);
-    });
-    if (this.onCopilotEvent) {
-      this.unsubscribeEvents = this.controller.onEvent((event) => this.onCopilotEvent?.(event));
+    this.starting = true;
+    const promise = (async () => {
+      await this.bridge.start();
+      try {
+        this.controller.startListening();
+        this.bridge.setTranscriptListener((transcript) => {
+          void this.handleTranscript(transcript);
+        });
+        if (this.onCopilotEvent) {
+          this.unsubscribeEvents = this.controller.onEvent((event) => this.onCopilotEvent?.(event));
+        }
+      } catch (err) {
+        // Undo partial wiring so a failed start leaves neither side half-running.
+        this.bridge.setTranscriptListener(undefined);
+        this.unsubscribeEvents?.();
+        this.unsubscribeEvents = null;
+        try {
+          await this.bridge.stop();
+        } catch {
+          // best-effort teardown of the bridge after a failed start
+        }
+        throw err;
+      }
+      this.runId += 1;
+      this.inFlightRunId = null;
+      this.active = true;
+    })();
+    this.startPromise = promise;
+    try {
+      await promise;
+    } finally {
+      this.starting = false;
+      if (this.startPromise === promise) this.startPromise = null;
     }
-    this.active = true;
   }
 
   async stop(): Promise<void> {
+    if (this.startPromise) {
+      try {
+        await this.startPromise;
+      } catch {
+        // A failed start already rolled back the bridge.
+      }
+    }
     if (!this.active) return;
     this.active = false;
+    this.runId += 1;
+    this.inFlightRunId = null;
     this.bridge.setTranscriptListener(undefined);
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
@@ -563,69 +725,102 @@ export class CopilotMediaSession {
       this.lastResult = { dispatched: false, reason: 'not_active' };
       return this.lastResult;
     }
+    const runId = this.runId;
     this.transcriptsSeen += 1;
-    if (!transcript.final || transcript.text.trim().length === 0) {
+    if (!transcript || typeof transcript.text !== 'string' || !transcript.final || transcript.text.trim().length === 0) {
       this.lastResult = { dispatched: false, reason: 'interim' };
       return this.lastResult;
     }
-    const state = this.controller.getState();
-    if (state === 'acting' || state === 'paused_for_confirmation') {
+    if (this.inFlightRunId !== null) {
+      this.lastResult = { dispatched: false, reason: 'controller_busy' };
+      return this.lastResult;
+    }
+    if (isBusyState(this.controller.getState())) {
       this.lastResult = { dispatched: false, reason: 'controller_busy' };
       return this.lastResult;
     }
 
-    let plan: CopilotPlan | null;
+    this.inFlightRunId = runId;
     try {
-      plan = await this.planSource.planFromUtterance({
-        sessionId: this.bridge.sessionId,
-        text: transcript.text.trim(),
-        tsMs: transcript.tsMs,
-      });
-    } catch (err) {
-      this.lastResult = {
-        dispatched: false,
-        reason: 'planner_failed',
-        error: err instanceof Error ? err.message : String(err),
-      };
-      return this.lastResult;
-    }
-    if (!plan) {
-      this.lastResult = { dispatched: false, reason: 'no_plan' };
-      return this.lastResult;
-    }
-
-    // The controller may have moved to acting while the planner was running.
-    const current = this.controller.getState();
-    if (current === 'acting' || current === 'paused_for_confirmation') {
-      this.lastResult = { dispatched: false, reason: 'controller_busy' };
-      return this.lastResult;
-    }
-    if (current === 'idle' || current === 'human_override') {
-      // Make sure the controller is listening before loading a plan.
+      let plan: CopilotPlan | null;
       try {
-        this.controller.startListening();
-      } catch {
-        // if it cannot listen, loadPlan will fail below and be reported as busy
+        plan = await this.planSource.planFromUtterance({
+          sessionId: this.bridge.sessionId,
+          text: transcript.text.trim(),
+          tsMs: transcript.tsMs,
+        });
+      } catch (err) {
+        this.lastResult = { dispatched: false, reason: 'planner_failed', error: errorMessage(err) };
+        return this.lastResult;
       }
-    }
-    try {
-      this.controller.loadPlan(plan);
-    } catch (err) {
-      this.lastResult = {
-        dispatched: false,
-        reason: 'controller_busy',
-        error: err instanceof Error ? err.message : String(err),
-      };
+      // The session may have been stopped or restarted while planning: never
+      // touch a controller that is no longer driven by this run.
+      if (!this.active || this.runId !== runId) {
+        this.lastResult = { dispatched: false, reason: 'not_active' };
+        return this.lastResult;
+      }
+      if (!plan) {
+        this.lastResult = { dispatched: false, reason: 'no_plan' };
+        return this.lastResult;
+      }
+
+      // The controller may have moved to acting while the planner was running.
+      const current = this.controller.getState();
+      if (isBusyState(current)) {
+        this.lastResult = { dispatched: false, reason: 'controller_busy' };
+        return this.lastResult;
+      }
+      const previousState = current;
+      if (current === 'idle' || current === 'human_override') {
+        // Make sure the controller is listening before loading a plan.
+        try {
+          this.controller.startListening();
+        } catch {
+          // if it cannot listen, loadPlan will fail below and be reported
+        }
+      }
+      try {
+        this.controller.loadPlan(plan);
+      } catch (err) {
+        // Undo our own idle → listening transition so a failed load does not
+        // leave the controller in a state the caller never asked for.
+        if (previousState === 'idle' && this.controller.getState() === 'listening' && this.controller.getPlan() === null) {
+          try {
+            this.controller.stopListening();
+          } catch {
+            // best-effort state restoration
+          }
+        }
+        this.lastResult = {
+          dispatched: false,
+          reason: errorCode(err) === 'COPILOT_BUSY' ? 'controller_busy' : 'load_failed',
+          error: errorMessage(err),
+        };
+        return this.lastResult;
+      }
+      let actionStarted = false;
+      if (this.autoAct) {
+        try {
+          this.controller.startActing();
+          actionStarted = true;
+        } catch (err) {
+          if (this.controller.getState() === 'listening') {
+            try {
+              this.controller.stopListening();
+            } catch {
+              // best-effort rollback of the loaded plan
+            }
+          }
+          this.lastResult = { dispatched: false, reason: 'load_failed', error: errorMessage(err) };
+          return this.lastResult;
+        }
+      }
+      this.dispatchedPlans += 1;
+      this.lastResult = { dispatched: true, planId: plan.id, actionStarted };
       return this.lastResult;
+    } finally {
+      if (this.runId === runId) this.inFlightRunId = null;
     }
-    let actionStarted = false;
-    if (this.autoAct) {
-      this.controller.startActing();
-      actionStarted = true;
-    }
-    this.dispatchedPlans += 1;
-    this.lastResult = { dispatched: true, planId: plan.id, actionStarted };
-    return this.lastResult;
   }
 
   getLastResult(): TranscriptDispatchResult | null {

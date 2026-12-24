@@ -19,7 +19,7 @@ export type SqliteLedgerStoreOptions = {
   dataDir: string;
   /** Ledger database filename inside `dataDir`. Defaults to `inframe-ledger.db`. */
   filename?: string;
-  /** Owner PID written into the data-dir lease. Defaults to `process.pid`. */
+  /** Owner PID recorded in the data-dir lease. Defaults to `process.pid`. */
   ownerPid?: number;
   /** Clock injection (ms since epoch). Defaults to `Date.now`. */
   now?: () => number;
@@ -200,7 +200,11 @@ export class SqliteLedgerStore implements LedgerStore {
       this.db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION}`);
       this.backfillFts();
     } catch (err) {
-      this.db.close();
+      try {
+        this.db.close();
+      } catch {
+        // Keep the original initialization error and still release the lease below.
+      }
       this.leaseManager.release(this.lease.leaseToken);
       throw err;
     }
@@ -296,13 +300,28 @@ export class SqliteLedgerStore implements LedgerStore {
     );
   }
 
+  /**
+   * Clears every ledger table in one explicit transaction. The FTS index is
+   * maintained by the `ledger_events_fts_ad` delete trigger, so no separate
+   * `ledger_events_fts` delete is needed (or performed) here.
+   */
   clearAll(): void {
-    this.db.exec(`
-      DELETE FROM ledger_events;
-      DELETE FROM ledger_events_fts;
-      DELETE FROM spatial_recall_index;
-      DELETE FROM transform_cache;
-    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        DELETE FROM ledger_events;
+        DELETE FROM spatial_recall_index;
+        DELETE FROM transform_cache;
+      `);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Transaction already aborted/closed by SQLite; surface the original error.
+      }
+      throw err;
+    }
   }
 
   // ---------------------------------------------------------------- Recall queries
@@ -365,11 +384,17 @@ export class SqliteLedgerStore implements LedgerStore {
 
   // ---------------------------------------------------------------- Lifecycle
 
-  /** Releases the data-dir lease and closes the database. Idempotent. */
+  /**
+   * Releases the data-dir lease and closes the database. Idempotent. The lease
+   * is released even if `db.close()` throws.
+   */
   close(): void {
     if (!this.db.isOpen) return;
-    this.db.close();
-    this.leaseManager.release(this.lease.leaseToken);
+    try {
+      this.db.close();
+    } finally {
+      this.leaseManager.release(this.lease.leaseToken);
+    }
   }
 
   // ---------------------------------------------------------------- Internals

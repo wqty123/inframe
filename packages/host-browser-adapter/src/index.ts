@@ -60,6 +60,19 @@ export class BrowserDomTextSurface implements TextSurface {
     return this.snapshot.url;
   }
 
+  /**
+   * Defensive read-only copy of the current snapshot (blocks and rects are
+   * copied) so preload wiring can expose the surface to scene queries without
+   * allowing callers to mutate surface state.
+   */
+  get currentSnapshot(): DomSnapshot {
+    return {
+      ...this.snapshot,
+      viewport: { ...this.snapshot.viewport },
+      blocks: this.snapshot.blocks.map((block) => ({ ...block, rect: { ...block.rect } })),
+    };
+  }
+
   /** Read-only view of one block (used by the reversible-action builder). */
   getBlock(ref: Ref): Readonly<DomBlockNode> | null {
     return this.snapshot.blocks.find((b) => b.ref === ref) ?? null;
@@ -198,3 +211,6 @@ export function buildShadowOverlayStyle(frame: FrameState): Record<string, strin
 export * from './snapshot-delta.js';
 export * from './scene-provider.js';
 export * from './reversible.js';
+export * from './dom-observers.js';
+export * from './shadow-overlay.js';
+export * from './preload.js';

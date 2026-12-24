@@ -10,6 +10,14 @@ interface TrackedAction {
   record: TransactionRecord;
 }
 
+export type ExecuteTransactionOptions = {
+  /**
+   * When `true`, `action.prepare()` has already been executed by the caller and
+   * is skipped here; the action proceeds straight to preview/commit.
+   */
+  readonly prepared?: boolean;
+};
+
 /**
  * Coordinates prepare -> preview -> commit -> LIFO rollback across heterogeneous
  * Layer 1–4 surfaces (DOM, DirectWrite hooks, wallpapers, desktop icons) and logs
@@ -20,7 +28,11 @@ export class TransactionCoordinator {
 
   constructor(private readonly ledger: LedgerStore) {}
 
-  async execute(action: IReversibleAction, withPreview = false): Promise<TransactionRecord> {
+  async execute(
+    action: IReversibleAction,
+    withPreview = false,
+    options?: ExecuteTransactionOptions,
+  ): Promise<TransactionRecord> {
     const id = action.metadata.actionId;
     const entry: TrackedAction = {
       action,
@@ -33,7 +45,9 @@ export class TransactionCoordinator {
     };
 
     try {
-      await action.prepare();
+      if (options?.prepared !== true) {
+        await action.prepare();
+      }
       if (withPreview && action.preview) {
         await action.preview();
         entry.record = { ...entry.record, state: 'previewing', updatedAtMs: Date.now() };
@@ -89,6 +103,49 @@ export class TransactionCoordinator {
       payload: {
         actionId: last.action.metadata.actionId,
         kind: last.action.metadata.kind,
+        state: 'rolled_back'
+      }
+    });
+    return true;
+  }
+
+  /**
+   * Rolls back the topmost committed action with `metadata.actionId === actionId`.
+   * Returns `false` without side effects when no such action is active. The
+   * entry leaves the stack before `rollback()` runs so a failing rollback is
+   * never retried; on failure the error propagates and the action is not rolled
+   * back again by a later `rollbackAll()`.
+   */
+  async rollbackAction(actionId: string): Promise<boolean> {
+    let index = -1;
+    for (let i = this.stack.length - 1; i >= 0; i -= 1) {
+      if (this.stack[i]!.action.metadata.actionId === actionId) {
+        index = i;
+        break;
+      }
+    }
+    if (index === -1) return false;
+
+    const [removed] = this.stack.splice(index, 1);
+    const entry = removed!;
+    try {
+      await entry.action.rollback();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      entry.record = { ...entry.record, state: 'failed', updatedAtMs: Date.now(), error: msg };
+      throw err;
+    }
+
+    const now = Date.now();
+    entry.record = { ...entry.record, state: 'rolled_back', updatedAtMs: now };
+    this.ledger.appendEvent({
+      ts: now,
+      sessionId: entry.action.metadata.sessionId,
+      kind: 'action_exec',
+      anchorFingerprint: entry.action.metadata.anchorFingerprint,
+      payload: {
+        actionId: entry.action.metadata.actionId,
+        kind: entry.action.metadata.kind,
         state: 'rolled_back'
       }
     });

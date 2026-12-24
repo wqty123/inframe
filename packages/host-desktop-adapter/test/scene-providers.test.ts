@@ -350,3 +350,128 @@ describe('@inframe/host-desktop-adapter — PixelSegmentationProvider', () => {
     );
   });
 });
+
+
+describe('@inframe/host-desktop-adapter — scene provider hardening', () => {
+  it('fails closed on malformed UIA contexts, elements, duplicate ids and protection markers', async () => {
+    const provider = new WinUiaSceneProvider({ tree: makeUiaTree([]) });
+    assert.equal(provider.supports(undefined as unknown as SceneQueryContext), false);
+    assert.equal(provider.supports(null as unknown as SceneQueryContext), false);
+    assert.equal(provider.supports(uiaCtx({ viewport: undefined as unknown as SceneQueryContext['viewport'] })), false);
+    assert.equal(provider.supports(uiaCtx({ viewport: { x: Number.NaN, y: 0, width: 100, height: 100 } })), false);
+    assert.equal(provider.supports(uiaCtx({ viewport: { x: 0, y: 0, width: -10, height: 100 } })), false);
+    await assert.rejects(
+      () => provider.extractCandidates(undefined as unknown as SceneQueryContext),
+      (err: unknown) => err instanceof WinUiaSceneError && err.code === 'UIA_SCENE_UNSUPPORTED',
+    );
+    assert.equal(uiaControlTypeKind(undefined as unknown as string), 'unknown');
+    assert.equal(uiaControlTypeKind('   '), 'unknown');
+
+    const elements = [
+      { runtimeId: 'dup', name: 'First', controlType: 'Button', boundingBox: { x: 0, y: 0, width: 10, height: 10 } },
+      { runtimeId: 'dup', name: 'Second', controlType: 'Button', boundingBox: { x: 20, y: 20, width: 10, height: 10 } },
+      {
+        runtimeId: 'edit1',
+        name: 'Search',
+        controlType: 'Edit',
+        boundingBox: { x: 50, y: 0, width: 100, height: 20 },
+        isEditable: true,
+      },
+      {
+        runtimeId: 'pw',
+        name: 'Password',
+        controlType: 'Edit',
+        boundingBox: { x: 160, y: 0, width: 100, height: 20 },
+        isPassword: true,
+        isEditable: true,
+      },
+      { runtimeId: 123, name: 'bad id', controlType: 'Button', boundingBox: { x: 0, y: 0, width: 5, height: 5 } },
+      { runtimeId: 'badbox', controlType: 'Button', boundingBox: null },
+      { runtimeId: 'nonstr', name: 42, controlType: 7, boundingBox: { x: 0, y: 50, width: 10, height: 10 }, automationId: 9 },
+      null,
+    ] as unknown as WinUiaElement[];
+    const treeProvider = new WinUiaSceneProvider({ tree: makeUiaTree(elements), now: () => 42 });
+    const snapshot = await treeProvider.extractCandidates(uiaCtx());
+    assert.deepEqual(
+      snapshot.candidates.map((c) => c.id),
+      ['dup', 'edit1', 'pw', 'nonstr'],
+    );
+    const byId = new Map(snapshot.candidates.map((c) => [c.id, c]));
+    assert.equal(byId.get('dup')?.label, 'First');
+    assert.deepEqual(byId.get('edit1')?.attributes, ['edit', 'editable']);
+    assert.deepEqual(byId.get('pw')?.attributes, ['edit', 'editable', 'password']);
+    assert.equal(byId.get('nonstr')?.kind, 'unknown');
+    assert.equal(byId.get('nonstr')?.label, undefined);
+    assert.deepEqual(byId.get('nonstr')?.attributes, []);
+
+    // Empty requestedKinds behaves like the DOM scene provider: nothing is requested, nothing is returned.
+    const none = await treeProvider.extractCandidates(uiaCtx({ requestedKinds: [] }));
+    assert.deepEqual(none.candidates, []);
+    assert.equal(treeProvider.supports(uiaCtx({ viewport: undefined as unknown as SceneQueryContext['viewport'] })), false);
+
+    // The provider copies appIds so later caller mutation cannot widen its scope.
+    const appIds = ['notepad'];
+    const scoped = new WinUiaSceneProvider({ tree: makeUiaTree(elements), appIds });
+    appIds.push('explorer');
+    assert.equal(scoped.supports(uiaCtx({ appId: 'explorer' })), false);
+  });
+
+  it('rejects non-finite scores and duplicate backend ids, enforces maxSegments after ordering and keeps deterministic ties', async () => {
+    const segments: RawSegmentationSegment[] = [
+      { id: 'b', label: 'person', box: { x: 0, y: 0, width: 100, height: 100 }, score: 0.8 },
+      { id: 'a', label: 'chart', box: { x: 200, y: 0, width: 100, height: 100 }, score: 0.8 },
+      { id: 'c', label: 'mystery', box: { x: 400, y: 0, width: 100, height: 100 }, score: 0.9 },
+      { id: 'd', label: 'text', box: { x: 600, y: 0, width: 100, height: 100 }, score: 0.7 },
+      { id: 'dup', label: 'person', box: { x: 0, y: 200, width: 50, height: 50 }, score: 0.6 },
+      { id: 'dup', label: 'person', box: { x: 100, y: 200, width: 50, height: 50 }, score: 0.95 },
+    ];
+    const provider = new PixelSegmentationProvider({ backend: fakeBackend(segments), maxSegments: 3 });
+    const snapshot = await provider.extractCandidates(pixelCtx());
+    assert.deepEqual(
+      snapshot.candidates.map((c) => c.id),
+      ['seg:dup', 'seg:c', 'seg:a'],
+    );
+    const keptDup = snapshot.candidates[0];
+    assert.deepEqual(keptDup?.box, { x: 100, y: 200, width: 50, height: 50 });
+    assert.equal(keptDup?.prior, 0.95);
+    assert.equal(snapshot.candidates.find((c) => c.id === 'seg:c')?.kind, 'unknown');
+
+    // Reversed input order yields the same deterministic order.
+    const reversed = new PixelSegmentationProvider({
+      backend: fakeBackend([...segments].reverse()),
+      maxSegments: 3,
+    });
+    const reversedSnapshot = await reversed.extractCandidates(pixelCtx());
+    assert.deepEqual(
+      reversedSnapshot.candidates.map((c) => c.id),
+      ['seg:dup', 'seg:c', 'seg:a'],
+    );
+
+    const scores: RawSegmentationSegment[] = [
+      { id: 'nan', label: 'person', box: { x: 0, y: 0, width: 10, height: 10 }, score: Number.NaN },
+      { id: 'inf', label: 'person', box: { x: 20, y: 0, width: 10, height: 10 }, score: Number.POSITIVE_INFINITY },
+      { id: 'neg', label: 'person', box: { x: 40, y: 0, width: 10, height: 10 }, score: -0.1 },
+      { id: 'str', label: 'person', box: { x: 60, y: 0, width: 10, height: 10 }, score: '0.9' as unknown as number },
+      { id: 'zero', label: 'unknown thing', box: { x: 80, y: 0, width: 10, height: 10 }, score: 0 },
+      { id: 'ok', label: 'person', box: { x: 100, y: 0, width: 10, height: 10 }, score: 1 },
+    ];
+    const zeroMin = new PixelSegmentationProvider({ backend: fakeBackend(scores), minScore: 0 });
+    const zeroSnapshot = await zeroMin.extractCandidates(pixelCtx());
+    assert.deepEqual(
+      zeroSnapshot.candidates.map((c) => c.id),
+      ['seg:ok', 'seg:zero'],
+    );
+    assert.equal(zeroSnapshot.candidates[1]?.kind, 'unknown');
+    assert.deepEqual(zeroSnapshot.candidates[1]?.attributes, ['unknown thing']);
+
+    // Empty requestedKinds matches the DOM/UIA providers: nothing is requested, nothing is returned.
+    const none = await zeroMin.extractCandidates(pixelCtx({ requestedKinds: [] }));
+    assert.deepEqual(none.candidates, []);
+
+    // Unknown/gibberish labels stay 'unknown' and override keys are trimmed/case-insensitive.
+    assert.equal(segmentationLabelKind('zzz!!! ???'), 'unknown');
+    assert.equal(segmentationLabelKind(undefined as unknown as string), 'unknown');
+    assert.equal(segmentationLabelKind('   '), 'unknown');
+    assert.equal(segmentationLabelKind('mystery', { ' Mystery ': 'chart' }), 'chart');
+  });
+});

@@ -1,71 +1,163 @@
-import {
-  linkSync,
-  mkdirSync,
-  openSync,
-  closeSync,
-  writeSync,
-  readFileSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import type { DaemonOwnerLease } from '@inframe/core-types';
 
-/** File written next to the SQLite database to claim the data directory across processes. */
-export const DATA_DIR_LOCK_FILENAME = '.inframe-lease.json';
+/**
+ * SQLite database file inside the data directory whose OS file lock claims the
+ * directory across processes. It is created on first acquire and intentionally
+ * never deleted: unlinking a lock file that another process may already have
+ * open re-introduces the classic lock/inode TOCTOU race.
+ */
+export const DATA_DIR_LOCK_FILENAME = 'inframe.lock.sqlite';
+
+export type DataDirLeaseErrorCode = 'DATA_DIR_LEASE_CONFLICT' | 'DATA_DIR_LEASE_IO_ERROR';
+
+export interface DataDirLeaseErrorDetails {
+  /** Lock database involved in the failure. */
+  readonly lockPath?: string;
+  /** PID of the in-process lease holder (only known for same-manager conflicts). */
+  readonly holderPid?: number;
+  /** SQLite result code (e.g. `5` = `SQLITE_BUSY`) when the failure came from SQLite. */
+  readonly sqliteCode?: number;
+  /** OS errno (`EPERM`, `EACCES`, ...) or SQLite symbolic code (`SQLITE_BUSY`, `SQLITE_CANTOPEN`, ...). */
+  readonly errno?: string;
+}
+
+/**
+ * Typed failure raised by {@link DataDirLeaseManager}. `message` always starts
+ * with `code` so string matching on the `DATA_DIR_LEASE_*` prefixes keeps
+ * working alongside `err.code`.
+ */
+export class DataDirLeaseError extends Error {
+  readonly code: DataDirLeaseErrorCode;
+  readonly lockPath?: string;
+  readonly holderPid?: number;
+  readonly sqliteCode?: number;
+  readonly errno?: string;
+
+  constructor(code: DataDirLeaseErrorCode, message: string, details: DataDirLeaseErrorDetails = {}) {
+    super(message);
+    this.name = 'DataDirLeaseError';
+    this.code = code;
+    if (details.lockPath !== undefined) this.lockPath = details.lockPath;
+    if (details.holderPid !== undefined) this.holderPid = details.holderPid;
+    if (details.sqliteCode !== undefined) this.sqliteCode = details.sqliteCode;
+    if (details.errno !== undefined) this.errno = details.errno;
+  }
+}
 
 export interface DataDirLeaseManagerOptions {
-  /** Lock file name inside `dataDir`. Defaults to `.inframe-lease.json`. */
+  /** Lock database file name inside `dataDir`. Defaults to `inframe.lock.sqlite`. */
   readonly lockFileName?: string;
-  /** Liveness probe for a foreign owner PID. Defaults to `process.kill(pid, 0)`. */
-  readonly isProcessAlive?: (pid: number) => boolean;
+  /**
+   * How long (ms) SQLite waits for a concurrent holder before the acquire fails
+   * with `DATA_DIR_LEASE_CONFLICT`. Defaults to `0` (fail fast). Keep this short:
+   * a lease conflict is a terminal condition, not a queue.
+   */
+  readonly busyTimeoutMs?: number;
 }
 
-interface LockFileRecord {
+/** SQLite primary result codes we map to typed lease failures. */
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+
+const SQLITE_CODE_NAMES: Readonly<Record<number, string>> = {
+  5: 'SQLITE_BUSY',
+  6: 'SQLITE_LOCKED',
+  10: 'SQLITE_IOERR',
+  11: 'SQLITE_CORRUPT',
+  13: 'SQLITE_FULL',
+  14: 'SQLITE_CANTOPEN',
+  26: 'SQLITE_NOTADB',
+};
+
+function sqliteCodeName(code: number): string {
+  const base = code & 0xff;
+  return SQLITE_CODE_NAMES[base] ?? `SQLITE_${base}`;
+}
+
+interface SqliteFailureInfo {
+  readonly busy: boolean;
+  readonly sqliteCode?: number;
+  readonly errno: string;
+  readonly message: string;
+}
+
+/**
+ * Normalises a `node:sqlite` error (`{ code: 'ERR_SQLITE_ERROR', errcode,
+ * errstr, message }`) into what the lease error mapping needs.
+ */
+function describeSqliteFailure(err: unknown): SqliteFailureInfo {
+  const record = (typeof err === 'object' && err !== null ? err : {}) as {
+    code?: unknown;
+    errcode?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+  };
+  const message = typeof record.message === 'string' ? record.message : String(err);
+  if (typeof record.errcode === 'number' && Number.isInteger(record.errcode)) {
+    const base = record.errcode & 0xff;
+    const busy = base === SQLITE_BUSY || base === SQLITE_LOCKED;
+    return {
+      busy,
+      sqliteCode: record.errcode,
+      errno: sqliteCodeName(record.errcode),
+      message: typeof record.errstr === 'string' && record.errstr.length > 0 ? record.errstr : message,
+    };
+  }
+  const errno = typeof record.code === 'string' && record.code.length > 0 ? record.code : 'EUNKNOWN';
+  return { busy: false, errno, message };
+}
+
+interface HeldLock {
+  /** Normalised map key (`resolve(dataDir)`). */
+  readonly key: string;
+  readonly dataDir: string;
+  readonly lockPath: string;
   readonly ownerPid: number;
-  readonly leaseToken: string;
-  readonly acquiredAt: number;
-}
-
-function defaultIsProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM means the process exists but belongs to another user/elevation level.
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function tryUnlink(path: string): void {
-  try {
-    unlinkSync(path);
-  } catch {
-    // already gone
-  }
+  /** Current token; replaced on same-owner reentry. */
+  leaseToken: string;
+  /** Open connection that owns the SQLite exclusive lock. */
+  readonly db: DatabaseSync;
 }
 
 /**
  * Single-owner data-dir lease manager (prevents concurrent inframe instances
  * from corrupting the local SQLite Ledger database).
  *
- * Enforcement is two-layered:
- * 1. In-process bookkeeping (fast path, shared manager instance across stores).
- * 2. A cross-process lock file (`<dataDir>/.inframe-lease.json`) created
- *    atomically (temp file + hard link, falling back to `O_CREAT|O_EXCL`).
- *    A lock left behind by a dead PID (or an unreadable/corrupt lock file) is
- *    reclaimed; a lock held by a live PID raises `DATA_DIR_LEASE_CONFLICT`.
+ * The lease is a SQLite-native cross-process lock, not a hand-written lock
+ * file: there is no PID probing, no reclaim guard and no stale-lock takeover
+ * logic, hence no TOCTOU window. Every acquire opens
+ * `<dataDir>/inframe.lock.sqlite` and runs:
+ *
+ *   PRAGMA busy_timeout = <busyTimeoutMs>;
+ *   PRAGMA journal_mode = MEMORY;
+ *   PRAGMA locking_mode = EXCLUSIVE;
+ *   BEGIN IMMEDIATE;
+ *
+ * and keeps that connection + transaction open for the lifetime of the lease.
+ * The OS kernel owns the file lock: a second process (or a second connection)
+ * attempting the same sequence gets `SQLITE_BUSY`/`SQLITE_LOCKED`, mapped to
+ * `DATA_DIR_LEASE_CONFLICT`. If the holder dies for any reason — including
+ * `SIGKILL` / `TerminateProcess` — the kernel closes its handles and drops the
+ * lock immediately, so the next acquire succeeds without any stale-lock
+ * heuristic. `release(token)` rolls the transaction back and closes the
+ * connection; it is idempotent and ignores unknown or superseded tokens.
+ *
+ * The lock database is never written, so it cannot be corrupted by a crash; the
+ * in-memory journal keeps the data directory free of `-journal` leftovers.
  */
 export class DataDirLeaseManager {
-  private activeLease: DaemonOwnerLease | null = null;
+  private readonly held = new Map<string, HeldLock>();
   private readonly lockFileName: string;
-  private readonly isProcessAlive: (pid: number) => boolean;
+  private readonly busyTimeoutMs: number;
 
   constructor(options: DataDirLeaseManagerOptions = {}) {
     this.lockFileName = options.lockFileName ?? DATA_DIR_LOCK_FILENAME;
-    this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+    const timeout = options.busyTimeoutMs;
+    this.busyTimeoutMs = typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? Math.trunc(timeout) : 0;
   }
 
   lockPathFor(dataDir: string): string {
@@ -73,152 +165,132 @@ export class DataDirLeaseManager {
   }
 
   acquire(ownerPid: number, dataDir: string, nowTs = Date.now()): DaemonOwnerLease {
-    if (this.activeLease && this.activeLease.dataDir === dataDir && this.activeLease.ownerPid !== ownerPid) {
-      throw new Error(
-        `DATA_DIR_LEASE_CONFLICT: ${dataDir} already owned by PID ${this.activeLease.ownerPid}`,
-      );
+    const key = resolve(dataDir);
+    const existing = this.held.get(key);
+    if (existing !== undefined) {
+      if (existing.ownerPid !== ownerPid) {
+        throw new DataDirLeaseError(
+          'DATA_DIR_LEASE_CONFLICT',
+          `DATA_DIR_LEASE_CONFLICT: ${dataDir} already owned by PID ${existing.ownerPid}`,
+          { lockPath: existing.lockPath, holderPid: existing.ownerPid },
+        );
+      }
+      // Same-owner reentry on this manager: supersede the token while the same
+      // connection keeps holding the SQLite lock. The old handle becomes inert.
+      const token = randomUUID();
+      existing.leaseToken = token;
+      return { ownerPid, dataDir, acquiredAt: nowTs, leaseToken: token };
     }
 
-    const lease: DaemonOwnerLease = {
-      ownerPid,
-      dataDir,
-      acquiredAt: nowTs,
-      leaseToken: `lease_${ownerPid}_${nowTs}`,
-    };
+    const lockPath = this.lockPathFor(dataDir);
+    try {
+      mkdirSync(dataDir, { recursive: true });
+    } catch (err) {
+      throw this.ioError(`cannot create data directory ${dataDir}`, lockPath, err);
+    }
 
-    mkdirSync(dataDir, { recursive: true });
-    this.writeLockFile(dataDir, lease);
-
-    this.activeLease = lease;
-    return lease;
+    const db = this.openLockDatabase(dataDir, lockPath);
+    const token = randomUUID();
+    this.held.set(key, { key, dataDir, lockPath, ownerPid, leaseToken: token, db });
+    return { ownerPid, dataDir, acquiredAt: nowTs, leaseToken: token };
   }
 
   verify(leaseToken: string): boolean {
-    return this.activeLease !== null && this.activeLease.leaseToken === leaseToken;
+    for (const held of this.held.values()) {
+      if (held.leaseToken === leaseToken) return true;
+    }
+    return false;
   }
 
+  /**
+   * Releases the lease that owns `leaseToken`. Unknown or superseded tokens are
+   * ignored (they can never release another handle's lock). Idempotent.
+   */
   release(leaseToken: string): void {
-    const active = this.activeLease;
-    if (!active || active.leaseToken !== leaseToken) {
-      return;
+    let target: HeldLock | undefined;
+    for (const held of this.held.values()) {
+      if (held.leaseToken === leaseToken) {
+        target = held;
+        break;
+      }
     }
-    const lockPath = this.lockPathFor(active.dataDir);
-    const existing = this.readLockFile(lockPath);
-    // Only delete the lock we own: if another process has replaced it in the
-    // meantime, that lock belongs to the new owner.
-    if (existing === null || existing.leaseToken === leaseToken) {
-      tryUnlink(lockPath);
+    if (target === undefined) return;
+    this.held.delete(target.key);
+
+    // End the write transaction first (the lock is only dropped on close in
+    // EXCLUSIVE locking mode), then close the connection. Both steps are
+    // best-effort: if close fails the kernel still releases the lock when the
+    // process exits.
+    try {
+      if (target.db.isOpen) target.db.exec('ROLLBACK');
+    } catch {
+      // Transaction already aborted; closing below is what matters.
     }
-    this.activeLease = null;
+    try {
+      if (target.db.isOpen) target.db.close();
+    } catch {
+      // Leave the connection to process teardown; never throw from release().
+    }
   }
 
   // ---------------------------------------------------------------- Internals
 
-  private writeLockFile(dataDir: string, lease: DaemonOwnerLease): void {
-    const lockPath = this.lockPathFor(dataDir);
-    const record: LockFileRecord = {
-      ownerPid: lease.ownerPid,
-      leaseToken: lease.leaseToken,
-      acquiredAt: lease.acquiredAt,
+  private openLockDatabase(dataDir: string, lockPath: string): DatabaseSync {
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(lockPath);
+      db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
+      // The lock DB is never written; an in-memory journal keeps the directory
+      // clean (no `-journal` file left behind if the holder is hard-killed).
+      db.exec('PRAGMA journal_mode = MEMORY');
+      // EXCLUSIVE locking mode: once the connection acquires a file lock it
+      // keeps it until closed. BEGIN IMMEDIATE then takes the RESERVED write
+      // lock, which only one connection can hold at a time.
+      db.exec('PRAGMA locking_mode = EXCLUSIVE');
+      db.exec('BEGIN IMMEDIATE');
+      return db;
+    } catch (err) {
+      if (db !== null) {
+        try {
+          db.close();
+        } catch {
+          // Keep the original failure.
+        }
+      }
+      throw this.mapSqliteFailure(err, dataDir, lockPath);
+    }
+  }
+
+  private mapSqliteFailure(err: unknown, dataDir: string, lockPath: string): DataDirLeaseError {
+    const info = describeSqliteFailure(err);
+    const details: DataDirLeaseErrorDetails = {
+      lockPath,
+      errno: info.errno,
+      ...(info.sqliteCode !== undefined ? { sqliteCode: info.sqliteCode } : {}),
     };
-    const payload = `${JSON.stringify(record)}\n`;
-
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (this.tryCreateExclusive(lockPath, payload)) {
-        return;
-      }
-
-      const existing = this.readLockFile(lockPath);
-      if (existing !== null && existing.ownerPid === lease.ownerPid) {
-        // Same process re-opening the same data dir (re-entrant, matching the
-        // previous in-process semantics): refresh the lock with our token.
-        writeFileSync(lockPath, payload, 'utf8');
-        return;
-      }
-
-      if (existing === null) {
-        // Unreadable/corrupt lock file left by a crashed writer: reclaim it.
-        tryUnlink(lockPath);
-        continue;
-      }
-
-      if (!this.isProcessAlive(existing.ownerPid)) {
-        // Stale lock from a dead process: reclaim it.
-        tryUnlink(lockPath);
-        continue;
-      }
-
-      throw new Error(
-        `DATA_DIR_LEASE_CONFLICT: ${dataDir} is locked by PID ${existing.ownerPid} ` +
-          `(lock file ${lockPath}, acquiredAt=${existing.acquiredAt})`,
+    if (info.busy) {
+      return new DataDirLeaseError(
+        'DATA_DIR_LEASE_CONFLICT',
+        `DATA_DIR_LEASE_CONFLICT: ${dataDir} is locked by another process ` +
+          `(lock db ${lockPath}: ${info.message})`,
+        details,
       );
     }
-
-    throw new Error(`DATA_DIR_LEASE_CONFLICT: unable to claim data dir lock ${lockPath} after retries`);
+    return new DataDirLeaseError(
+      'DATA_DIR_LEASE_IO_ERROR',
+      `DATA_DIR_LEASE_IO_ERROR: cannot acquire lock ${lockPath} (${info.errno}: ${info.message})`,
+      details,
+    );
   }
 
-  private tryCreateExclusive(lockPath: string, payload: string): boolean {
-    const tmpPath = `${lockPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    let linked = false;
-    try {
-      writeFileSync(tmpPath, payload, 'utf8');
-      try {
-        // link() is atomic and fails with EEXIST when the lock file exists, and
-        // the lock file only ever becomes visible with its full content written.
-        linkSync(tmpPath, lockPath);
-        linked = true;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'EEXIST') {
-          return false;
-        }
-        // Filesystems without hard-link support: fall back to O_CREAT|O_EXCL.
-        try {
-          const fd = openSync(lockPath, 'wx');
-          try {
-            writeSync(fd, payload);
-          } finally {
-            closeSync(fd);
-          }
-          linked = true;
-        } catch (fallbackErr) {
-          if ((fallbackErr as NodeJS.ErrnoException).code === 'EEXIST') {
-            return false;
-          }
-          throw fallbackErr;
-        }
-      }
-      return linked;
-    } finally {
-      tryUnlink(tmpPath);
-    }
-  }
-
-  private readLockFile(lockPath: string): LockFileRecord | null {
-    let raw: string;
-    try {
-      raw = readFileSync(lockPath, 'utf8');
-    } catch {
-      return null;
-    }
-    try {
-      const parsed = JSON.parse(raw) as Partial<LockFileRecord>;
-      if (
-        typeof parsed.ownerPid !== 'number' ||
-        !Number.isInteger(parsed.ownerPid) ||
-        parsed.ownerPid <= 0 ||
-        typeof parsed.leaseToken !== 'string' ||
-        parsed.leaseToken.length === 0
-      ) {
-        return null;
-      }
-      return {
-        ownerPid: parsed.ownerPid,
-        leaseToken: parsed.leaseToken,
-        acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : 0,
-      };
-    } catch {
-      return null;
-    }
+  private ioError(what: string, filePath: string, err: unknown): DataDirLeaseError {
+    const e = err as NodeJS.ErrnoException | undefined;
+    const errno = typeof e?.code === 'string' ? e.code : 'EUNKNOWN';
+    const detail = e instanceof Error ? e.message : String(err);
+    return new DataDirLeaseError(
+      'DATA_DIR_LEASE_IO_ERROR',
+      `DATA_DIR_LEASE_IO_ERROR: ${what} (${errno}: ${detail})`,
+      { lockPath: filePath, errno },
+    );
   }
 }

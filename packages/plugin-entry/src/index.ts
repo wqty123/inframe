@@ -10,13 +10,29 @@
  *   required capabilities abort the start with `CAPABILITY_DENIED`) and mounts
  *   the trigger router / attention bus.
  * - `pause()` stops triggers without destroying frame or attention state.
- * - `stop()` (Scenario F teardown) pauses triggers, closes every frame,
- *   resets attention, drops the lease immediately and *then* rolls back every
- *   committed reversible action LIFO through the shared `TransactionCoordinator`
- *   and closes the ledger when it owns a closable one (e.g. `SqliteLedgerStore`).
+ * - `stop()` (Scenario F teardown) synchronously enters `STOPPING`: pauses
+ *   triggers, closes every frame, resets attention, drops the lease and clears
+ *   the session identifiers, then asynchronously rolls back every committed
+ *   reversible action LIFO through the shared `TransactionCoordinator` and
+ *   only once that completes enters `STOPPED`. `start()` while `STOPPING` is
+ *   rejected with `PLUGIN_STOPPING`; once `stop()` resolves, `start()` begins
+ *   a fresh session whose frames / ledger / session ids the old teardown can
+ *   no longer touch.
+ * - Ledger ownership: a host-supplied ledger (`options.ledger` or
+ *   `new InframePlugin(ledger)`) belongs to the host and is never closed by
+ *   `stop()`, so it can be reused across stop/start cycles. Pass
+ *   `closeLedgerOnStop: true` to have the plugin close a closable ledger
+ *   (e.g. `SqliteLedgerStore`) during teardown, after rollback completes. The
+ *   default internally created `InMemoryLedgerStore` is not closable.
+ * - Identifiers: `hostToken` / default `sessionId` are derived from
+ *   `node:crypto` random bytes (`host_<32 hex>`, `sess_<32 hex>`); fixed
+ *   values from options still win. Frame ids are `frame_<ts>_<seq>` with a
+ *   per-plugin monotonic sequence so frames opened in the same millisecond
+ *   never collide.
  * - Expired leases stop all actuation: `dispatchInput()` pauses the plugin
  *   and `executeReversible()` throws `LEASE_EXPIRED`.
  */
+import { randomBytes } from 'node:crypto';
 import type {
   CapabilityId,
   CapabilityLease,
@@ -193,8 +209,18 @@ export function validateManifest(manifest: PluginManifest, ctx: ManifestValidati
 }
 
 export type PluginEntryOptions = {
-  /** Ledger backing frame events, spatial recall and the transaction coordinator. Default in-memory. */
+  /**
+   * Ledger backing frame events, spatial recall and the transaction coordinator. Default in-memory.
+   * Supplying a ledger keeps ownership with the host: it is not closed by `stop()` unless
+   * `closeLedgerOnStop` is set to `true`.
+   */
   readonly ledger?: LedgerStore;
+  /**
+   * Whether `stop()` closes a closable ledger (e.g. `SqliteLedgerStore`) once rollback has
+   * completed. Defaults to `false` for every supplied ledger form (host owns it). Set to `true`
+   * only when the plugin should take ownership of the ledger's lifetime.
+   */
+  readonly closeLedgerOnStop?: boolean;
   /** Manifest to validate at start. Default {@link DEFAULT_PLUGIN_MANIFEST}. */
   readonly manifest?: PluginManifest;
   /** Capabilities the host grants for this session. Defaults to the manifest's required set. */
@@ -235,11 +261,13 @@ export class InframePlugin {
   private readonly now: () => number;
   private readonly fixedSessionId?: string;
   private readonly fixedHostToken?: string;
+  private readonly closeLedgerOnStop: boolean;
 
   private state: LifecycleState = 'STOPPED';
   private lease: CapabilityLease | null = null;
   private sessionId = '';
   private hostToken = '';
+  private frameSeq = 0;
   private stopPromise: Promise<void> | null = null;
 
   constructor(ledgerOrOptions: LedgerStore | PluginEntryOptions = new InMemoryLedgerStore()) {
@@ -256,6 +284,7 @@ export class InframePlugin {
     this.now = options.now ?? (() => Date.now());
     if (options.sessionId !== undefined) this.fixedSessionId = options.sessionId;
     if (options.hostToken !== undefined) this.fixedHostToken = options.hostToken;
+    this.closeLedgerOnStop = options.closeLedgerOnStop === true;
 
     if (!options.agentBridge) this.agentBridge.register(new MockAgentAdapter());
   }
@@ -289,17 +318,22 @@ export class InframePlugin {
    * STOPPED → STARTING → ACTIVE. Validates the manifest and issues the
    * capability lease. Throws {@link InframePluginError} (`PLUGIN_MANIFEST_INVALID`
    * or `CAPABILITY_DENIED`) and stays STOPPED when validation fails. Calling
-   * start() on a non-stopped plugin returns the existing lease unchanged.
+   * start() on a running or paused plugin returns the existing lease unchanged.
+   * Calling start() while a previous `stop()` teardown is still in flight
+   * throws `PLUGIN_STOPPING` (the teardown must be awaited first).
    */
   start(sessionId?: string): CapabilityLease {
+    if (this.state === 'STOPPING') {
+      throw new InframePluginError('PLUGIN_STOPPING', 'cannot start plugin while stop() teardown is still in progress');
+    }
     if (this.state !== 'STOPPED') {
       if (this.lease) return this.lease;
       throw new InframePluginError('CAPABILITY_DENIED', `cannot start plugin from state ${this.state}`);
     }
     this.state = 'STARTING';
     this.stopPromise = null;
-    const sid = sessionId ?? this.fixedSessionId ?? `sess_${this.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    const token = this.fixedHostToken ?? `host_${Math.random().toString(36).slice(2, 12)}`;
+    const sid = sessionId ?? this.fixedSessionId ?? `sess_${randomBytes(16).toString('hex')}`;
+    const token = this.fixedHostToken ?? `host_${randomBytes(16).toString('hex')}`;
 
     const validation = validateManifest(this.manifest, {
       sessionId: sid,
@@ -340,41 +374,58 @@ export class InframePlugin {
 
   /**
    * Scenario F teardown. Synchronously: pause triggers, close every frame,
-   * reset attention, drop the lease, enter STOPPED. Asynchronously (awaited by
-   * the returned promise): roll back every committed reversible action LIFO,
-   * then close the ledger if it is closable (e.g. `SqliteLedgerStore`).
-   * Idempotent: calling stop() twice returns the same completion promise.
+   * reset attention, drop the lease, clear the session identifiers and enter
+   * `STOPPING`. Asynchronously (awaited by the returned promise): roll back
+   * every committed reversible action LIFO, then close the ledger only when
+   * `closeLedgerOnStop` is enabled and the ledger is closable (e.g.
+   * `SqliteLedgerStore`); finally enter `STOPPED`.
+   *
+   * While `STOPPING`, `start()` is rejected with `PLUGIN_STOPPING` and no
+   * actuation is possible (`dispatchInput()` returns null,
+   * `executeReversible()` throws `CAPABILITY_DENIED`). Idempotent: calling
+   * stop() during teardown returns the same in-flight promise; calling it
+   * after completion returns an already-resolved promise.
    */
   stop(): Promise<void> {
-    if (this.state === 'STOPPED') {
-      return this.stopPromise ?? Promise.resolve();
-    }
+    if (this.state === 'STOPPED') return this.stopPromise ?? Promise.resolve();
+    if (this.state === 'STOPPING') return this.stopPromise ?? Promise.resolve();
+
     this.state = 'STOPPING';
     this.triggerRouter.setPaused(true);
     this.frames.closeAll();
     this.attentionBus.reset();
     this.lease = null;
-    this.state = 'STOPPED';
+    this.sessionId = '';
+    this.hostToken = '';
 
-    const teardown = (async () => {
+    // The teardown promise is created synchronously so a re-entrant stop()
+    // observes it, and the state only becomes STOPPED once it settles.
+    const teardown = this.runTeardown();
+    this.stopPromise = teardown;
+    return teardown;
+  }
+
+  private async runTeardown(): Promise<void> {
+    try {
       try {
         await this.transactions.rollbackAll();
       } catch {
         // rollbackAll already isolates per-action failures; nothing else to undo here.
       }
-      const closable = this.ledger as ClosableLedger;
-      if (typeof closable.close === 'function' && closable.isClosed !== true) {
-        try {
-          closable.close();
-        } catch {
-          // Closing errors must not mask a completed teardown.
+      if (this.closeLedgerOnStop) {
+        const closable = this.ledger as ClosableLedger;
+        if (typeof closable.close === 'function' && closable.isClosed !== true) {
+          try {
+            closable.close();
+          } catch {
+            // Closing errors must not mask a completed teardown.
+          }
         }
       }
-      this.sessionId = '';
-      this.hostToken = '';
-    })();
-    this.stopPromise = teardown;
-    return teardown;
+    } finally {
+      this.state = 'STOPPED';
+      this.stopPromise = null;
+    }
   }
 
   // ------------------------------------------------------------- actuation
@@ -389,8 +440,17 @@ export class InframePlugin {
     return this.transactions.execute(action, withPreview);
   }
 
-  /** Rolls back every committed reversible action (LIFO) without stopping the plugin. */
+  /**
+   * Rolls back every committed reversible action (LIFO) without stopping the
+   * plugin. When a `stop()` teardown is in flight, waits for it to finish
+   * first (teardown owns the final rollback) so it never races the ledger
+   * close.
+   */
   async rollbackAllActions(): Promise<Result<{ rolledBack: number }>> {
+    if (this.state === 'STOPPING') {
+      const pending = this.stopPromise;
+      if (pending) await pending;
+    }
     try {
       const report = await this.transactions.rollbackAll();
       return { ok: true, value: { rolledBack: report.succeededIds.length } };
@@ -435,7 +495,7 @@ export class InframePlugin {
     const matched = this.triggerRouter.evaluate(input, attention);
     if (matched.length === 0) return null;
 
-    const frameId = `frame_${nowTs}`;
+    const frameId = `frame_${nowTs}_${++this.frameSeq}`;
     const placement = placeInBlankSpace(
       ctx.anchor.rect,
       { width: 320, height: 180 },

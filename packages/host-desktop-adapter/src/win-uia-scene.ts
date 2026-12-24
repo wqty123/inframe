@@ -15,6 +15,7 @@ export interface WinUiaElement {
   readonly controlType: string;
   readonly boundingBox: BoundingBox;
   readonly isPassword?: boolean;
+  readonly isEditable?: boolean;
   readonly isEnabled?: boolean;
   readonly automationId?: string;
 }
@@ -69,6 +70,7 @@ const UIA_IMAGE_TYPES: ReadonlySet<string> = new Set(['image']);
 
 /** Map a UIA `ControlType` name to a `VisualEntityKind`. */
 export function uiaControlTypeKind(controlType: string): VisualEntityKind {
+  if (typeof controlType !== 'string') return 'unknown';
   const normalized = controlType.trim().toLowerCase();
   if (UIA_CONTROL_TYPES.has(normalized)) return 'ui_control';
   if (UIA_TEXT_TYPES.has(normalized)) return 'text_block';
@@ -76,7 +78,8 @@ export function uiaControlTypeKind(controlType: string): VisualEntityKind {
   return 'unknown';
 }
 
-function isPositiveBox(box: BoundingBox): boolean {
+function isPositiveBox(box: BoundingBox | undefined | null): boolean {
+  if (!box || typeof box !== 'object') return false;
   return (
     Number.isFinite(box.x) &&
     Number.isFinite(box.y) &&
@@ -121,13 +124,15 @@ export class WinUiaSceneProvider implements ISceneGraphProvider {
     this.tree = options.tree;
     this.id = options.id ?? 'win-uia';
     this.priority = options.priority ?? 90;
-    this.appIds = options.appIds;
+    this.appIds = options.appIds ? [...options.appIds] : undefined;
     this.now = options.now ?? (() => Date.now());
-    this.maxLabelLength = options.maxLabelLength ?? 120;
+    this.maxLabelLength =
+      Number.isInteger(options.maxLabelLength) && (options.maxLabelLength as number) > 0 ? (options.maxLabelLength as number) : 120;
   }
 
   supports(ctx: SceneQueryContext): boolean {
-    if (!ctx || typeof ctx.windowHandle !== 'string' || ctx.windowHandle.length === 0) return false;
+    if (!ctx || typeof ctx !== 'object') return false;
+    if (typeof ctx.windowHandle !== 'string' || ctx.windowHandle.length === 0) return false;
     if (!isPositiveBox(ctx.viewport)) return false;
     if (this.appIds && !this.appIds.includes(ctx.appId)) return false;
     return true;
@@ -150,29 +155,48 @@ export class WinUiaSceneProvider implements ISceneGraphProvider {
       throw new WinUiaSceneError('UIA_TREE_UNAVAILABLE', 'UIA tree port returned a non-array snapshot');
     }
 
+    const requestedKinds = Array.isArray(ctx.requestedKinds) ? ctx.requestedKinds : undefined;
+    const seenIds = new Set<string>();
+    const focusPoint =
+      ctx.focusPoint &&
+      Number.isFinite(ctx.focusPoint.x) &&
+      Number.isFinite(ctx.focusPoint.y)
+        ? ctx.focusPoint
+        : undefined;
     const candidates: VisualEntityCandidate[] = [];
     for (const element of elements) {
-      if (!element || typeof element.runtimeId !== 'string' || element.runtimeId.length === 0) continue;
-      if (!element.boundingBox || !isPositiveBox(element.boundingBox)) continue;
+      if (!element || typeof element !== 'object') continue;
+      if (typeof element.runtimeId !== 'string' || element.runtimeId.trim().length === 0) continue;
+      // Duplicate RuntimeIds would produce ambiguous scene candidates; keep the first.
+      if (seenIds.has(element.runtimeId)) continue;
+      if (!isPositiveBox(element.boundingBox)) continue;
       if (!intersects(element.boundingBox, ctx.viewport)) continue;
-      const kind = uiaControlTypeKind(element.controlType ?? '');
-      if (ctx.requestedKinds && !ctx.requestedKinds.includes(kind)) continue;
+      const controlTypeRaw = typeof element.controlType === 'string' ? element.controlType : '';
+      const kind = uiaControlTypeKind(controlTypeRaw);
+      if (requestedKinds && !requestedKinds.includes(kind)) continue;
 
       const attributes: string[] = [];
-      const controlType = (element.controlType ?? '').trim().toLowerCase();
+      const controlType = controlTypeRaw.trim().toLowerCase();
       if (controlType) attributes.push(controlType);
+      // Fail-closed protection markers: policy layers rely on these attributes
+      // to classify the candidate under HARD_PROTECTED_EXCLUDES.
+      if (element.isEditable) attributes.push('editable');
       if (element.isPassword) attributes.push('password');
       if (element.isEnabled === false) attributes.push('disabled');
-      if (element.automationId) attributes.push(`automation:${element.automationId}`);
+      if (typeof element.automationId === 'string' && element.automationId.length > 0) {
+        attributes.push(`automation:${element.automationId}`);
+      }
 
+      const label = normalizeLabel(typeof element.name === 'string' ? element.name : undefined, this.maxLabelLength);
+      seenIds.add(element.runtimeId);
       candidates.push({
         id: element.runtimeId,
         kind,
-        ...(normalizeLabel(element.name, this.maxLabelLength) === undefined ? {} : { label: normalizeLabel(element.name, this.maxLabelLength) }),
+        ...(label === undefined ? {} : { label }),
         box: { ...element.boundingBox },
         attributes,
         nativeRef: element.runtimeId,
-        prior: ctx.focusPoint && containsPoint(element.boundingBox, ctx.focusPoint) ? 1 : 0.8,
+        prior: focusPoint && containsPoint(element.boundingBox, focusPoint) ? 1 : 0.8,
       });
     }
 

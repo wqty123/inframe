@@ -325,7 +325,7 @@ test('createDomTextReplaceAction enforces prepare-before-use and previews idempo
   assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
 });
 
-test('createDomTextReplaceAction fails closed on password fields and editable inputs', async () => {
+test('createDomTextReplaceAction always fails closed on protected and password targets', async () => {
   const surface = makeSurface();
   const pw = createDomTextReplaceAction(surface, 'b4', 'x', { sessionId: 's' });
   await assert.rejects(
@@ -338,15 +338,157 @@ test('createDomTextReplaceAction fails closed on password fields and editable in
     (err: unknown) => err instanceof DomActionError && err.code === 'POLICY_EXCLUDE_PROTECTED' && /editable input/.test(err.message),
   );
 
-  // explicit opt-in allows both
-  const allowedPw = createDomTextReplaceAction(surface, 'b4', 'masked', { sessionId: 's', allowProtected: true });
-  await allowedPw.prepare();
-  await allowedPw.commit();
-  assert.equal((await surface.read('b4')).text, 'masked');
-  const allowedEditable = createDomTextReplaceAction(surface, 'b5', 'final note', { sessionId: 's', allowProtected: true });
-  await allowedEditable.prepare();
-  await allowedEditable.commit();
-  assert.equal((await surface.read('b5')).text, 'final note');
+  // Passing the removed `allowProtected` bypass must not re-enable protected targets at runtime either.
+  const disguisedPw = createDomTextReplaceAction(surface, 'b4', 'masked', { sessionId: 's', allowProtected: true } as unknown as Parameters<
+    typeof createDomTextReplaceAction
+  >[3]);
+  await assert.rejects(
+    () => disguisedPw.prepare(),
+    (err: unknown) => err instanceof DomActionError && err.code === 'POLICY_EXCLUDE_PROTECTED',
+  );
+  await assert.rejects(
+    () => createDomTextReplaceAction(surface, 'b5', 'final note', { sessionId: 's', allowProtected: true } as unknown as Parameters<
+      typeof createDomTextReplaceAction
+    >[3]).prepare(),
+    (err: unknown) => err instanceof DomActionError && err.code === 'POLICY_EXCLUDE_PROTECTED',
+  );
+  assert.equal((await surface.read('b4')).text, 'hunter2');
+  assert.equal((await surface.read('b5')).text, 'draft note');
+
+  // Structural hints are enforced even when the producer omitted isPassword/isEditable flags.
+  const unlabeled = new BrowserDomTextSurface({
+    ...makeSnapshot(),
+    blocks: [
+      { ref: 'p1', selector: 'input[type="password"]', tagName: 'input', text: 'secret', rect: { x: 0, y: 0, width: 100, height: 20 } },
+      { ref: 'e1', selector: '#draft', tagName: 'textarea', text: 'draft', rect: { x: 0, y: 30, width: 100, height: 20 } },
+      { ref: 'e2', selector: '#editable-box[contenteditable="true"]', tagName: 'div', text: 'rich text', rect: { x: 0, y: 60, width: 100, height: 20 } },
+    ],
+  });
+  await assert.rejects(
+    () => createDomTextReplaceAction(unlabeled, 'p1', 'x', { sessionId: 's' }).prepare(),
+    (err: unknown) => err instanceof DomActionError && err.code === 'POLICY_EXCLUDE_PROTECTED' && /password field/.test(err.message),
+  );
+  for (const ref of ['e1', 'e2']) {
+    await assert.rejects(
+      () => createDomTextReplaceAction(unlabeled, ref, 'x', { sessionId: 's' }).prepare(),
+      (err: unknown) => err instanceof DomActionError && err.code === 'POLICY_EXCLUDE_PROTECTED' && /editable input/.test(err.message),
+    );
+  }
+  assert.equal((await unlabeled.read('p1')).text, 'secret');
+});
+
+test('createDomTextReplaceAction: preview followed by rollback restores the original text', async () => {
+  const surface = makeSurface();
+  const action = createDomTextReplaceAction(surface, 'b1', '预览译文', { sessionId: 's' });
+  await action.prepare();
+  await action.preview?.();
+  assert.equal((await surface.read('b1')).text, '预览译文');
+
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+  // state was cleared, so a second rollback is a harmless no-op
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+});
+
+test('createDomTextReplaceAction: failed commit after preview is cleaned up by action rollback', async () => {
+  const surface = makeSurface();
+  const action = createDomTextReplaceAction(surface, 'b1', '预览后过期', { sessionId: 's' });
+  await action.prepare();
+  await action.preview?.();
+  assert.equal((await surface.read('b1')).text, '预览后过期');
+  // generation moves on without re-rendering the block; commit refuses with STALE_GENERATION
+  surface.applyDelta({ generation: 4 });
+  await assert.rejects(
+    () => action.commit(),
+    (err: unknown) => err instanceof DomActionError && err.code === 'DOM_ACTION_STALE_GENERATION',
+  );
+  assert.equal((await surface.read('b1')).text, '预览后过期');
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+  // state cleared: further rollbacks do not touch the DOM
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+});
+
+test('createDomTextReplaceAction: TransactionCoordinator preview + stale commit restores original DOM', async () => {
+  class GenerationBumpOnPreviewSurface extends BrowserDomTextSurface {
+    bumpForText: string | undefined;
+    override async write(ref: Parameters<BrowserDomTextSurface['write']>[0], text: string, opts: Parameters<BrowserDomTextSurface['write']>[2]) {
+      const result = await super.write(ref, text, opts);
+      if (this.bumpForText !== undefined && text === this.bumpForText) {
+        this.bumpForText = undefined;
+        this.applyDelta({ generation: this.generation + 1 });
+      }
+      return result;
+    }
+  }
+  const surface = new GenerationBumpOnPreviewSurface(makeSnapshot());
+  const entries: LedgerEntry[] = [];
+  const appended: LedgerEntry[] = [];
+  const ledger: LedgerStore = {
+    appendEvent(entry) {
+      const saved = { ...entry, id: appended.length + 1 };
+      appended.push(saved);
+      entries.push(saved);
+      return saved;
+    },
+    upsertSpatialRecall() {},
+    lookupSpatialRecall() {
+      return null;
+    },
+    getCachedTransform() {
+      return null;
+    },
+    putCachedTransform() {},
+    clearAll() {
+      appended.length = 0;
+    },
+  };
+  const coordinator = new TransactionCoordinator(ledger);
+  surface.bumpForText = '协调器预览';
+  const action = createDomTextReplaceAction(surface, 'b1', '协调器预览', { sessionId: 's1', actionId: 'dom_preview_stale' });
+  await assert.rejects(
+    () => coordinator.execute(action, true),
+    (err: unknown) => err instanceof DomActionError && err.code === 'DOM_ACTION_STALE_GENERATION',
+  );
+  // preview wrote into the DOM, commit failed, coordinator's cleanup rollback restored the original
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+  assert.equal(appended.length, 0);
+  // action state is cleared: another rollback is a no-op
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+});
+
+test('createDomTextReplaceAction: commit without preview writes and rolls back normally', async () => {
+  const surface = makeSurface();
+  const action = createDomTextReplaceAction(surface, 'b1', '仅提交', { sessionId: 's' });
+  await action.prepare();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+  const payload = await action.commit();
+  assert.equal(payload.changed, true);
+  assert.equal((await surface.read('b1')).text, '仅提交');
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
+});
+
+test('createDomTextReplaceAction: preview write failure that throws still rolls back safely', async () => {
+  class ThrowingPreviewSurface extends BrowserDomTextSurface {
+    override async write(ref: Parameters<BrowserDomTextSurface['write']>[0], text: string, opts: Parameters<BrowserDomTextSurface['write']>[2]) {
+      const result = await super.write(ref, text, opts);
+      if (text !== 'Original English paragraph.') throw new Error('surface write threw after applying');
+      return result;
+    }
+  }
+  const surface = new ThrowingPreviewSurface(makeSnapshot());
+  const action = createDomTextReplaceAction(surface, 'b1', '半途失败', { sessionId: 's' });
+  await action.prepare();
+  await assert.rejects(async () => {
+    await action.preview?.();
+  }, /surface write threw after applying/);
+  assert.equal((await surface.read('b1')).text, '半途失败');
+  await action.rollback();
+  assert.equal((await surface.read('b1')).text, 'Original English paragraph.');
 });
 
 test('createDomTextReplaceAction rejects unknown refs and depths beyond the surface maximum at prepare', async () => {

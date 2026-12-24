@@ -86,13 +86,13 @@ function spyLedger(): SpyLedger {
 
 type ActionLog = string[];
 
-function fakeAction(id: string, log: ActionLog, opts: { failRollback?: boolean } = {}): IReversibleAction {
+function fakeAction(id: string, log: ActionLog, opts: { failRollback?: boolean; sessionId?: string } = {}): IReversibleAction {
   return {
     metadata: {
       actionId: id,
       kind: 'dom_text_replace',
       description: `action ${id}`,
-      sessionId: 'sess_1',
+      sessionId: opts.sessionId ?? 'sess_1',
       anchorFingerprint: `fp_${id}`,
     },
     async prepare() {
@@ -314,7 +314,7 @@ test('dispatchInput opens a frame, streams the agent reply, records ledger + spa
     { ...DISPATCH_OPTS, nowTs: 7_000 },
   );
   assert.ok(frame);
-  assert.equal(frame?.id, 'frame_7000');
+  assert.equal(frame?.id, 'frame_7000_1');
   assert.equal(frame?.status, 'ready');
   assert.equal(frame?.hostToken, 'tok_d');
   assert.match(frame?.text ?? '', /^\[translate\] Anchored on "价格为 19\.99 美元"/);
@@ -328,7 +328,7 @@ test('dispatchInput opens a frame, streams the agent reply, records ledger + spa
   assert.equal(event.kind, 'frame_open');
   assert.equal(event.sessionId, 'sess_d');
   assert.equal(event.anchorFingerprint, CTX.anchor.fingerprint);
-  assert.deepEqual(event.payload, { frameId: 'frame_7000', intent: 'translate', side: 'right' });
+  assert.deepEqual(event.payload, { frameId: 'frame_7000_1', intent: 'translate', side: 'right' });
 
   const recall = ledger.recalls.get(CTX.anchor.fingerprint);
   assert.ok(recall);
@@ -386,7 +386,7 @@ test('a failing agent invocation closes the frame, logs frame_close and rethrows
     /upstream 503/,
   );
   // frame was closed and never left dangling
-  assert.equal(plugin.frames.get('frame_9100'), undefined);
+  assert.equal(plugin.frames.get('frame_9100_1'), undefined);
   assert.equal(ledger.events.length, 2);
   assert.equal(ledger.events[0].kind, 'frame_open');
   assert.equal(ledger.events[1].kind, 'frame_close');
@@ -432,7 +432,7 @@ test('executeReversible commits through TransactionCoordinator and requires an a
   assert.equal(plugin.getState(), 'PAUSED');
 });
 
-test('stop() tears down synchronously, rolls back committed actions LIFO and is idempotent', async () => {
+test('stop() tears down synchronously into STOPPING, rolls back committed actions LIFO and is idempotent', async () => {
   const ledger = spyLedger();
   const plugin = new InframePlugin({ ledger, now: () => 2_000, sessionId: 'sess_stop', hostToken: 'tok' });
   plugin.start();
@@ -441,17 +441,21 @@ test('stop() tears down synchronously, rolls back committed actions LIFO and is 
   await plugin.executeReversible(fakeAction('second', log));
   const frame = await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, { ...DISPATCH_OPTS, nowTs: 2_100 });
   assert.ok(frame);
-  assert.equal(plugin.frames.get('frame_2100')?.status, 'ready');
+  assert.equal(frame?.id, 'frame_2100_1');
+  assert.equal(plugin.frames.get('frame_2100_1')?.status, 'ready');
 
   const stopping = plugin.stop();
-  // synchronous half of teardown is already visible
-  assert.equal(plugin.getState(), 'STOPPED');
+  // synchronous half of teardown is already visible; state is STOPPING until rollback settles
+  assert.equal(plugin.getState(), 'STOPPING');
   assert.equal(plugin.getLease(), null);
   assert.equal(plugin.triggerRouter.isPaused(), true);
-  assert.equal(plugin.frames.get('frame_2100'), undefined);
+  assert.equal(plugin.frames.get('frame_2100_1'), undefined);
   assert.equal(plugin.isLeaseValid(), false);
+  assert.equal(plugin.getSessionId(), '');
 
+  // awaiting rollback is still in flight until the returned promise resolves
   await stopping;
+  assert.equal(plugin.getState(), 'STOPPED');
   assert.deepEqual(log, [
     'prepare:first',
     'commit:first',
@@ -464,6 +468,8 @@ test('stop() tears down synchronously, rolls back committed actions LIFO and is 
   assert.equal(plugin.getSessionId(), '');
   // second stop returns the same completed teardown and does not roll back again
   await plugin.stop();
+  await plugin.stop();
+  assert.equal(plugin.getState(), 'STOPPED');
   assert.equal(log.filter((l) => l.startsWith('rollback:')).length, 2);
   // stopped plugin refuses actuation
   assert.equal(await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, DISPATCH_OPTS), null);
@@ -486,11 +492,17 @@ test('stop() keeps rolling back when one action fails to roll back', async () =>
   assert.equal(plugin.getState(), 'STOPPED');
 });
 
-test('stop() closes a durable SqliteLedgerStore and releases its data-dir lease', async () => {
+test('stop() closes a durable SqliteLedgerStore and releases its data-dir lease when closeLedgerOnStop is true', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'inframe-plugin-'));
   try {
     const ledger = new SqliteLedgerStore({ dataDir: dir });
-    const plugin = new InframePlugin({ ledger, now: () => 4_000, sessionId: 'sess_sql', hostToken: 'tok_sql' });
+    const plugin = new InframePlugin({
+      ledger,
+      closeLedgerOnStop: true,
+      now: () => 4_000,
+      sessionId: 'sess_sql',
+      hostToken: 'tok_sql',
+    });
     plugin.start();
     const frame = await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, { ...DISPATCH_OPTS, nowTs: 4_100 });
     assert.ok(frame);
@@ -525,4 +537,210 @@ test('a plugin can be restarted after stop with a fresh lease and clean frames',
   assert.equal(plugin.triggerRouter.isPaused(), false);
   const frame = await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, { ...DISPATCH_OPTS, nowTs: 6_500 });
   assert.ok(frame);
+});
+
+test('stop() stays STOPPING until gated rollback settles, rejects start() with PLUGIN_STOPPING and protects the next session', async () => {
+  const ledger = spyLedger();
+  const plugin = new InframePlugin({ ledger, now: () => 8_000, sessionId: 'sess_old', hostToken: 'tok_fixed' });
+  plugin.start();
+  const log: ActionLog = [];
+  let releaseRollback!: () => void;
+  const rollbackGate = new Promise<void>((resolve) => {
+    releaseRollback = resolve;
+  });
+  const slow: IReversibleAction = {
+    metadata: {
+      actionId: 'slow',
+      kind: 'dom_text_replace',
+      description: 'gated rollback',
+      sessionId: 'sess_old',
+      anchorFingerprint: 'fp_slow',
+    },
+    async prepare() {
+      log.push('prepare:slow');
+    },
+    async commit() {
+      log.push('commit:slow');
+      return { applied: 'slow' };
+    },
+    async rollback() {
+      await rollbackGate;
+      log.push('rollback:slow');
+    },
+  };
+  await plugin.executeReversible(slow);
+  const frameBefore = await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, { ...DISPATCH_OPTS, nowTs: 8_100 });
+  assert.ok(frameBefore);
+
+  const stopping = plugin.stop();
+  // sync teardown: STOPPING (not STOPPED), lease + frame + session ids already gone
+  assert.equal(plugin.getState(), 'STOPPING');
+  assert.equal(plugin.getLease(), null);
+  assert.equal(plugin.isLeaseValid(), false);
+  assert.equal(plugin.getSessionId(), '');
+  assert.equal(plugin.frames.get('frame_8100_1'), undefined);
+  assert.equal(plugin.triggerRouter.isPaused(), true);
+  // stop() while STOPPING returns the same in-flight promise
+  assert.equal(plugin.stop(), stopping);
+  assert.ok(!log.includes('rollback:slow'), 'rollback is still gated by the deferred');
+
+  // start() is rejected synchronously with the dedicated typed error
+  assert.throws(
+    () => plugin.start('sess_new'),
+    (err: unknown) => err instanceof InframePluginError && err.code === 'PLUGIN_STOPPING',
+  );
+  assert.equal(plugin.getState(), 'STOPPING');
+  assert.equal(plugin.getLease(), null);
+
+  // no ACTIVE operations are possible while STOPPING
+  assert.equal(await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, DISPATCH_OPTS), null);
+  await assert.rejects(
+    () => plugin.executeReversible(fakeAction('blocked', log)),
+    (err: unknown) => err instanceof InframePluginError && err.code === 'CAPABILITY_DENIED',
+  );
+  plugin.pause();
+  plugin.resume();
+  assert.equal(plugin.getState(), 'STOPPING');
+  assert.equal(plugin.getLease(), null);
+
+  // rollbackAllActions while STOPPING waits for the in-flight teardown instead of racing it
+  const duringStop = plugin.rollbackAllActions();
+  await Promise.resolve();
+  assert.equal(plugin.getState(), 'STOPPING');
+  assert.ok(!log.includes('rollback:slow'));
+
+  releaseRollback();
+  await stopping;
+  assert.equal(plugin.getState(), 'STOPPED');
+  assert.deepEqual(log.filter((l) => l.startsWith('rollback:')), ['rollback:slow']);
+  assert.deepEqual(await duringStop, { ok: true, value: { rolledBack: 0 } });
+  assert.equal(plugin.transactions.getActiveCount(), 0);
+  assert.equal(plugin.getSessionId(), '');
+  assert.equal(plugin.getLease(), null);
+
+  // restart after teardown resolved
+  const lease = plugin.start('sess_new');
+  assert.equal(plugin.getState(), 'ACTIVE');
+  assert.equal(plugin.getSessionId(), 'sess_new');
+  assert.equal(lease.hostToken, 'tok_fixed');
+  assert.equal(plugin.getLease(), lease);
+  assert.equal(plugin.triggerRouter.isPaused(), false);
+
+  const frameAfter = await plugin.dispatchInput({ appName: 'chrome', keyChord: 'Alt+Space' }, CTX, { ...DISPATCH_OPTS, nowTs: 8_200 });
+  assert.ok(frameAfter);
+  assert.equal(frameAfter?.id, 'frame_8200_2');
+  assert.equal(frameAfter?.hostToken, 'tok_fixed');
+
+  // let any stray continuation of the old teardown run: it must not clobber the new session
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(plugin.getState(), 'ACTIVE');
+  assert.equal(plugin.getSessionId(), 'sess_new');
+  assert.equal(plugin.getLease(), lease);
+  assert.ok(plugin.isLeaseValid());
+  assert.ok(plugin.frames.get('frame_8200_2'), 'old teardown must not close frames of the new session');
+  assert.ok(ledger.events.some((e) => e.kind === 'frame_open' && e.sessionId === 'sess_new' && e.payload.frameId === 'frame_8200_2'));
+  assert.equal(ledger.events.filter((e) => e.kind === 'frame_close').length, 0);
+});
+
+test('an injected SqliteLedgerStore stays open across stop()/start() and persists events from both sessions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inframe-plugin-restart-'));
+  const ledger = new SqliteLedgerStore({ dataDir: dir });
+  try {
+    const plugin = new InframePlugin({ ledger, now: () => 11_000, sessionId: 'sess_a', hostToken: 'tok_a' });
+    const log: ActionLog = [];
+    plugin.start();
+    await plugin.executeReversible(fakeAction('a1', log, { sessionId: 'sess_a' }));
+    assert.equal(ledger.isClosed, false);
+
+    await plugin.stop();
+    assert.equal(plugin.getState(), 'STOPPED');
+    assert.equal(ledger.isClosed, false, 'host-owned ledger must not be closed by stop() by default');
+    assert.deepEqual(log.filter((l) => l.startsWith('rollback:')), ['rollback:a1']);
+    // the same handle is still usable: no closed-handle error and no DATA_DIR_LEASE_CONFLICT
+    const probe = ledger.appendEvent({ ts: 11_100, sessionId: 'host_probe', kind: 'attention_snap', payload: {} });
+    assert.ok(probe.id > 0);
+    assert.equal(ledger.getEventCount(), 3);
+
+    plugin.start('sess_b');
+    assert.equal(plugin.getState(), 'ACTIVE');
+    assert.equal(plugin.getSessionId(), 'sess_b');
+    await plugin.executeReversible(fakeAction('a2', log, { sessionId: 'sess_b' }));
+    assert.deepEqual(log.filter((l) => l.startsWith('rollback:')), ['rollback:a1']);
+
+    await plugin.stop();
+    assert.equal(plugin.getState(), 'STOPPED');
+    assert.equal(ledger.isClosed, false);
+    assert.deepEqual(log.filter((l) => l.startsWith('rollback:')), ['rollback:a1', 'rollback:a2']);
+    assert.equal(ledger.getEventCount(), 5);
+
+    const actionEvents = ledger.listEvents({ kind: 'action_exec', order: 'asc' });
+    assert.deepEqual(
+      actionEvents.map((e) => [e.sessionId, e.payload.actionId, e.payload.state]),
+      [
+        ['sess_a', 'a1', 'committed'],
+        ['sess_a', 'a1', 'rolled_back'],
+        ['sess_b', 'a2', 'committed'],
+        ['sess_b', 'a2', 'rolled_back'],
+      ],
+    );
+  } finally {
+    // The host owns the ledger and closes it explicitly once done.
+    if (!ledger.isClosed) ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('default host tokens and session ids are crypto-random, distinct per start and prefixed host_/sess_', async () => {
+  const first = new InframePlugin({ now: () => 12_000 });
+  const second = new InframePlugin({ now: () => 12_000 });
+  const leaseA = first.start();
+  const leaseB = second.start();
+  assert.match(leaseA.hostToken, /^host_[0-9a-f]{32}$/);
+  assert.match(leaseB.hostToken, /^host_[0-9a-f]{32}$/);
+  assert.match(leaseA.sessionId, /^sess_[0-9a-f]{32}$/);
+  assert.match(leaseB.sessionId, /^sess_[0-9a-f]{32}$/);
+  assert.notEqual(leaseA.hostToken, leaseB.hostToken);
+  assert.notEqual(leaseA.sessionId, leaseB.sessionId);
+  assert.equal(first.getSessionId(), leaseA.sessionId);
+
+  await first.stop();
+  const leaseA2 = first.start();
+  assert.notEqual(leaseA2.hostToken, leaseA.hostToken);
+  assert.notEqual(leaseA2.sessionId, leaseA.sessionId);
+  assert.equal(first.getSessionId(), leaseA2.sessionId);
+
+  // explicit values passed via options still win over generated ones
+  const fixed = new InframePlugin({ now: () => 12_000, hostToken: 'host_explicit' });
+  const fixedLease = fixed.start('sess_explicit');
+  assert.equal(fixedLease.hostToken, 'host_explicit');
+  assert.equal(fixedLease.sessionId, 'sess_explicit');
+  assert.equal(fixed.getSessionId(), 'sess_explicit');
+});
+
+test('dispatchInput assigns distinct frameIds to frames opened within the same millisecond', async () => {
+  const ledger = spyLedger();
+  const plugin = new InframePlugin({ ledger, now: () => 13_000, sessionId: 'sess_frames', hostToken: 'tok_frames' });
+  plugin.start();
+  const input = { appName: 'chrome', keyChord: 'Alt+Space' };
+  const opts = { ...DISPATCH_OPTS, nowTs: 13_500 };
+  const [a, b, c] = await Promise.all([
+    plugin.dispatchInput(input, CTX, opts),
+    plugin.dispatchInput(input, CTX, opts),
+    plugin.dispatchInput(input, CTX, opts),
+  ]);
+  assert.deepEqual([a?.id, b?.id, c?.id], ['frame_13500_1', 'frame_13500_2', 'frame_13500_3']);
+  assert.equal(new Set([a?.id, b?.id, c?.id]).size, 3);
+  for (const id of ['frame_13500_1', 'frame_13500_2', 'frame_13500_3']) {
+    assert.ok(plugin.frames.get(id), `frame ${id} is open under its own id`);
+  }
+  assert.deepEqual(
+    ledger.events.filter((e) => e.kind === 'frame_open').map((e) => e.payload.frameId),
+    ['frame_13500_1', 'frame_13500_2', 'frame_13500_3'],
+  );
+
+  // the sequence keeps increasing across sessions of the same plugin
+  await plugin.stop();
+  plugin.start('sess_frames_2');
+  const next = await plugin.dispatchInput(input, CTX, opts);
+  assert.equal(next?.id, 'frame_13500_4');
 });

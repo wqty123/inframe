@@ -59,6 +59,8 @@ export const JSON_RPC_ERROR_CODES = {
   MethodNotFound: -32601,
   InvalidParams: -32602,
   InternalError: -32603,
+  /** The request was cancelled by the peer via `notifications/cancelled`. */
+  RequestCancelled: -32800,
 } as const;
 
 export type ParsedJsonRpcMessage =

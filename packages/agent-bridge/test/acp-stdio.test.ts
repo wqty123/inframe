@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  AcpError,
   AcpRpcError,
   AcpStdioClient,
   buildInframeMcpRegistration,
@@ -105,6 +106,17 @@ rl.on('line', async (line) => {
     return;
   }
   if (method === 'test/ping') { result(id, { pong: true }); return; }
+  if (method === 'test/stderr-pattern') {
+    process.stderr.write('split-');
+    setTimeout(() => {
+      process.stderr.write('line\nmulti-1\nmulti-2\n');
+      setTimeout(() => {
+        process.stderr.write('trailing-partial');
+        result(id, { ok: true });
+      }, 40);
+    }, 40);
+    return;
+  }
   if (method === 'test/bad-shape') { result(id, 'not-an-object'); return; }
   if (id !== undefined) error(id, -32601, 'Method not found: ' + method);
 });
@@ -300,6 +312,61 @@ test('AcpStdioClient.cancel sends session/cancel notification for an in-flight p
     const res = await pending;
     assert.equal(res.stopReason, 'cancelled');
     assert.match(res.text, /partial/);
+  } finally {
+    await client.close();
+  }
+});
+
+test('newSession before initialize rejects with ACP_NOT_INITIALIZED and writes nothing to the agent', async () => {
+  const client = await spawnFake();
+  try {
+    await assert.rejects(
+      () => client.newSession({ cwd: tempDir, mcpServers: [INFRAME_REGISTRATION] }),
+      (err: unknown) => err instanceof AcpError && err.code === 'ACP_NOT_INITIALIZED',
+    );
+    // The agent never saw a session/new before initialize: the first real session is sess_1.
+    await client.initialize();
+    const session = await client.newSession({ cwd: tempDir, mcpServers: [INFRAME_REGISTRATION] });
+    assert.equal(session.sessionId, 'sess_1_inframe');
+  } finally {
+    await client.close();
+  }
+});
+
+test('stderr diagnostics buffer partial lines, keep multi-line chunks in order and flush the trailing partial on exit', async () => {
+  const diagnostics: string[] = [];
+  const client = await spawnFake({ onDiagnostic: (line) => diagnostics.push(line) });
+  try {
+    await client.initialize();
+    const waitForDiag = async (predicate: (line: string) => boolean, label: string): Promise<void> => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (diagnostics.some(predicate)) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail(`timed out waiting for diagnostic: ${label}; got ${JSON.stringify(diagnostics)}`);
+    };
+
+    await client.request('test/stderr-pattern', {});
+    await waitForDiag((line) => line === 'split-line', 'complete split line');
+    assert.deepEqual(
+      diagnostics.filter((line) => line.startsWith('split-')),
+      ['split-line'],
+      'split chunks are delivered once as one complete line, without fragments',
+    );
+    const m1 = diagnostics.indexOf('multi-1');
+    const m2 = diagnostics.indexOf('multi-2');
+    assert.ok(m1 >= 0 && m2 >= 0, `both lines from the multi-line chunk are delivered: ${JSON.stringify(diagnostics)}`);
+    assert.ok(m1 < m2, 'lines from one chunk keep their order');
+    assert.equal(
+      diagnostics.some((line) => line.includes('trailing-partial')),
+      false,
+      'a trailing partial line is not forwarded before the stream ends',
+    );
+
+    await client.close();
+    await waitForDiag((line) => line === 'trailing-partial', 'trailing partial flush on exit/close');
+    assert.equal(diagnostics.filter((line) => line === 'trailing-partial').length, 1);
   } finally {
     await client.close();
   }

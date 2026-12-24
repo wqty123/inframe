@@ -27,6 +27,15 @@ export function isToolAllowedUnderMode(tool: InframeMcpToolSpec, mode: McpPermis
 }
 
 /**
+ * True when a non-read-only tool must pass the host confirmation gate before
+ * executing. Only `confirm_writes` requires it; `read_only` blocks writes
+ * outright and `full_access` runs them without confirmation.
+ */
+export function requiresWriteConfirmation(tool: InframeMcpToolSpec, mode: McpPermissionMode): boolean {
+  return mode === 'confirm_writes' && !tool.readOnly;
+}
+
+/**
  * Parses a permission mode from CLI/env input. Empty input fails safe to
  * `read_only`; an unknown value is an explicit error rather than a silent
  * downgrade/upgrade.

@@ -18,6 +18,7 @@ export type LocalEngineErrorCode =
   | 'LOCAL_ENGINE_WORKER_ERROR'
   | 'LOCAL_ENGINE_PROCESS_EXITED'
   | 'LOCAL_ENGINE_CLOSED'
+  | 'LOCAL_ENGINE_REDIRECT_FORBIDDEN'
   | 'LOCAL_ENGINE_UNAVAILABLE'
   | 'LOCAL_ENGINE_HTTP_ERROR'
   | 'NON_LOOPBACK_ENGINE_ENDPOINT';
@@ -100,7 +101,10 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
   readonly modelId: string;
 
   private child: ChildProcessWithoutNullStreams | undefined;
+  private startingChild: ChildProcessWithoutNullStreams | undefined;
   private startPromise: Promise<ChildProcessWithoutNullStreams> | undefined;
+  private cancelStart: ((err: LocalEngineError) => void) | undefined;
+  private detachChild: (() => void) | undefined;
   private closePromise: Promise<void> | undefined;
   private closed = false;
   private nextRequestId = 0;
@@ -167,38 +171,96 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
     });
   }
 
-  /** Idempotent shutdown: closes stdin, escalates to SIGKILL after `graceMs`, rejects in-flight requests. */
+  /**
+   * Idempotent shutdown: rejects in-flight requests and a pending startup with
+   * `LOCAL_ENGINE_CLOSED`, closes stdin, sends SIGTERM and escalates to SIGKILL
+   * after `graceMs`, awaits the child's exit and clears timers/listeners.
+   */
   close(graceMs = 1000): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
-    const proc = this.child;
+    const proc = this.child ?? this.startingChild;
+    const cancelStart = this.cancelStart;
+    const detach = this.detachChild;
     this.child = undefined;
+    this.startingChild = undefined;
     this.startPromise = undefined;
-    this.rejectAllPending(new LocalEngineError('LOCAL_ENGINE_CLOSED', 'ProcessWorkerTranslationEngine closed'));
-    this.closePromise = new Promise<void>((resolve) => {
-      if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
-        resolve();
-        return;
+    this.cancelStart = undefined;
+    this.detachChild = undefined;
+    detach?.();
+    const closedErr = new LocalEngineError('LOCAL_ENGINE_CLOSED', 'ProcessWorkerTranslationEngine closed');
+    cancelStart?.(closedErr);
+    this.rejectAllPending(closedErr);
+    this.closePromise = this.terminate(proc, graceMs);
+    return this.closePromise;
+  }
+
+  private terminate(proc: ChildProcessWithoutNullStreams | undefined, graceMs: number): Promise<void> {
+    if (!proc) return Promise.resolve();
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      try {
+        proc.stdin.destroy();
+        proc.stdout.destroy();
+        proc.stderr.destroy();
+      } catch {
+        // streams already closed
       }
-      const killTimer = setTimeout(() => {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let finished = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+      const onExit = (): void => done();
+      const done = (): void => {
+        if (finished) return;
+        finished = true;
+        if (killTimer !== undefined) clearTimeout(killTimer);
+        if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
+        proc.removeListener('exit', onExit);
+        proc.removeListener('close', onExit);
         try {
-          proc.kill('SIGKILL');
+          proc.stdin.destroy();
+          proc.stdout.destroy();
+          proc.stderr.destroy();
         } catch {
-          // already gone
+          // streams already closed
         }
-      }, graceMs);
-      killTimer.unref?.();
-      proc.once('exit', () => {
-        clearTimeout(killTimer);
         resolve();
-      });
+      };
+      proc.once('exit', onExit);
+      proc.once('close', onExit);
       try {
         proc.stdin.end();
       } catch {
         // stdin already destroyed
       }
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // already gone
+      }
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (finished) return;
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // already gone
+          }
+          // Never hang close() if the platform fails to report an exit event.
+          fallbackTimer = setTimeout(() => {
+            fallbackTimer = undefined;
+            done();
+          }, 1000);
+          fallbackTimer.unref?.();
+        } else {
+          done();
+        }
+      }, Math.max(0, graceMs));
+      killTimer.unref?.();
     });
-    return this.closePromise;
   }
 
   private prepareItems(items: readonly FastPathItem[]): { items: LocalWorkerItem[]; itemIds: Set<string> } {
@@ -223,11 +285,14 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
   }
 
   private start(): Promise<ChildProcessWithoutNullStreams> {
+    if (this.closed) {
+      return Promise.reject(new LocalEngineError('LOCAL_ENGINE_CLOSED', 'ProcessWorkerTranslationEngine has been closed'));
+    }
     if (this.child) return Promise.resolve(this.child);
     if (this.startPromise) return this.startPromise;
 
     const { command, args = [], cwd, env } = this.options;
-    this.startPromise = new Promise<ChildProcessWithoutNullStreams>((resolve, reject) => {
+    const promise = new Promise<ChildProcessWithoutNullStreams>((resolve, reject) => {
       let settled = false;
       let proc: ChildProcessWithoutNullStreams;
       try {
@@ -238,7 +303,6 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
           windowsHide: true,
         });
       } catch (err) {
-        this.startPromise = undefined;
         reject(
           new LocalEngineError('LOCAL_ENGINE_SPAWN_FAILED', `Failed to spawn worker "${command}": ${err instanceof Error ? err.message : String(err)}`, {
             command,
@@ -247,47 +311,74 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
         return;
       }
 
-      proc.once('spawn', () => {
+      this.startingChild = proc;
+      // close() during startup settles the pending start deterministically.
+      this.cancelStart = (err: LocalEngineError) => {
+        if (settled) return;
         settled = true;
+        this.cancelStart = undefined;
+        if (this.startingChild === proc) this.startingChild = undefined;
+        proc.removeListener('spawn', onSpawn);
+        proc.removeListener('error', onSpawnError);
+        reject(err);
+      };
+
+      const onSpawn = (): void => {
+        if (settled) return;
+        settled = true;
+        this.cancelStart = undefined;
+        if (this.startingChild === proc) this.startingChild = undefined;
+        proc.removeListener('error', onSpawnError);
         if (this.closed) {
-          try {
-            proc.kill();
-          } catch {
-            // ignore
-          }
-          resolve(proc);
+          reject(new LocalEngineError('LOCAL_ENGINE_CLOSED', 'ProcessWorkerTranslationEngine was closed while starting'));
           return;
         }
         this.child = proc;
-        this.attach(proc);
+        this.detachChild = this.attach(proc);
         resolve(proc);
-      });
+      };
 
-      proc.once('error', (err) => {
-        if (!settled) {
-          settled = true;
-          this.startPromise = undefined;
-          reject(new LocalEngineError('LOCAL_ENGINE_SPAWN_FAILED', `Failed to spawn worker "${command}": ${err.message}`, { command }));
-        }
-      });
+      const onSpawnError = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.cancelStart = undefined;
+        if (this.startingChild === proc) this.startingChild = undefined;
+        proc.removeListener('spawn', onSpawn);
+        reject(new LocalEngineError('LOCAL_ENGINE_SPAWN_FAILED', `Failed to spawn worker "${command}": ${err.message}`, { command }));
+      };
+
+      proc.once('spawn', onSpawn);
+      proc.once('error', onSpawnError);
     });
-    return this.startPromise;
+    this.startPromise = promise;
+    // Startup failures are not cached: clear the memoised promise on rejection.
+    void promise.catch(() => {
+      if (this.startPromise === promise) this.startPromise = undefined;
+    });
+    return promise;
   }
 
-  private attach(proc: ChildProcessWithoutNullStreams): void {
-    proc.stdin.on('error', () => {
+  private attach(proc: ChildProcessWithoutNullStreams): () => void {
+    const onStdinError = (): void => {
       // EPIPE after worker exit is reported through the exit handler instead.
-    });
+    };
+    proc.stdin.on('error', onStdinError);
 
-    const stdout = createInterface({ input: proc.stdout });
-    stdout.on('line', (line) => this.handleStdoutLine(proc, line));
+    const lines = createInterface({ input: proc.stdout });
     const stderr = createInterface({ input: proc.stderr });
-    stderr.on('line', (line) => this.emitDiagnostic(`[stderr] ${line}`));
+    const onStdoutLine = (line: string): void => this.handleStdoutLine(proc, line);
+    const onStderrLine = (line: string): void => this.emitDiagnostic(`[stderr] ${line}`);
+    lines.on('line', onStdoutLine);
+    stderr.on('line', onStderrLine);
 
+    let detached = false;
+    let detach: () => void = () => {};
     const onGone = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (this.child !== proc) return;
       this.child = undefined;
       this.startPromise = undefined;
+      if (this.detachChild === detach) this.detachChild = undefined;
+      detach();
       this.rejectAllPending(
         new LocalEngineError('LOCAL_ENGINE_PROCESS_EXITED', `Worker exited (code=${String(code)}, signal=${String(signal)})`, {
           code,
@@ -295,8 +386,21 @@ export class ProcessWorkerTranslationEngine implements LocalTranslationEngine {
         }),
       );
     };
+    const onProcError = (): void => onGone(null, null);
+    detach = (): void => {
+      if (detached) return;
+      detached = true;
+      proc.removeListener('exit', onGone);
+      proc.removeListener('error', onProcError);
+      proc.stdin.removeListener('error', onStdinError);
+      lines.removeListener('line', onStdoutLine);
+      lines.close();
+      stderr.removeListener('line', onStderrLine);
+      stderr.close();
+    };
     proc.once('exit', onGone);
-    proc.once('error', () => onGone(null, null));
+    proc.once('error', onProcError);
+    return detach;
   }
 
   private handleStdoutLine(proc: ChildProcessWithoutNullStreams, rawLine: string): void {
@@ -388,6 +492,22 @@ function isLoopbackHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
 }
 
+/** Undici reports `redirect: 'error'` rejections as `TypeError: fetch failed` with a "redirect" cause. */
+function isRedirectRejection(err: unknown): boolean {
+  const messages: string[] = [];
+  let current: unknown = err;
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (!(current instanceof Error)) break;
+    messages.push(current.message);
+    const cause: unknown = (current as Error & { cause?: unknown }).cause;
+    if (cause instanceof Error) {
+      messages.push(cause.message);
+    }
+    current = cause;
+  }
+  return messages.some((message) => /redirect/i.test(message));
+}
+
 /**
  * Talks to a local batch translation HTTP service (llama.cpp server, ONNX Runtime
  * serving wrapper, local NMT daemon). Only loopback endpoints are accepted so
@@ -457,6 +577,9 @@ export class HttpTranslationEngine implements LocalTranslationEngine {
         headers: { 'content-type': 'application/json', ...(this.options.headers ?? {}) },
         body: JSON.stringify({ modelId: this.modelId, items: wireItems }),
         signal: controller.signal,
+        // Never follow redirects: a loopback service must not be able to bounce the
+        // request (and the translated text) to a remote host.
+        redirect: 'error',
       }).catch((err: unknown) => {
         if (timedOut) {
           throw new LocalEngineError('LOCAL_ENGINE_TIMEOUT', `Translation endpoint did not answer within ${this.requestTimeoutMs}ms`, {
@@ -464,10 +587,21 @@ export class HttpTranslationEngine implements LocalTranslationEngine {
             timeoutMs: this.requestTimeoutMs,
           });
         }
+        if (isRedirectRejection(err)) {
+          throw new LocalEngineError('LOCAL_ENGINE_REDIRECT_FORBIDDEN', 'Translation endpoint attempted an HTTP redirect; refusing to follow', {
+            endpoint: this.endpoint,
+          });
+        }
         throw new LocalEngineError('LOCAL_ENGINE_UNAVAILABLE', `Translation endpoint unreachable: ${err instanceof Error ? err.message : String(err)}`, {
           endpoint: this.endpoint,
         });
       });
+
+      if (response.redirected || response.type === 'opaqueredirect') {
+        throw new LocalEngineError('LOCAL_ENGINE_REDIRECT_FORBIDDEN', 'Translation endpoint attempted an HTTP redirect; refusing to follow', {
+          endpoint: this.endpoint,
+        });
+      }
 
       if (!response.ok) {
         const body = await response.text().catch(() => '');

@@ -110,6 +110,31 @@ export class AcpRpcError extends Error {
   }
 }
 
+/** Protocol/lifecycle error codes raised by {@link AcpStdioClient}. */
+export type AcpErrorCode =
+  | 'ACP_ALREADY_INITIALIZED'
+  | 'ACP_NOT_INITIALIZED'
+  | 'ACP_INVALID_RESPONSE'
+  | 'ACP_CONNECTION_CLOSED'
+  | 'ACP_PROCESS_EXITED'
+  | 'ACP_REQUEST_TIMEOUT'
+  | 'ACP_SPAWN_FAILED'
+  | 'ACP_WRITE_FAILED';
+
+/**
+ * Error with a stable machine-readable `code` (message is prefixed with the
+ * code, e.g. `ACP_NOT_INITIALIZED: ...`).
+ */
+export class AcpError extends Error {
+  readonly code: AcpErrorCode;
+
+  constructor(code: AcpErrorCode, detail?: string) {
+    super(detail === undefined ? code : `${code}: ${detail}`);
+    this.name = 'AcpError';
+    this.code = code;
+  }
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -164,6 +189,7 @@ export class AcpStdioClient {
   private exited = false;
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private readonly exitPromise: Promise<void>;
+  private readonly flushStderrBuffer: () => void;
   private readonly rl: ReturnType<typeof createInterface>;
 
   private constructor(
@@ -178,19 +204,38 @@ export class AcpStdioClient {
 
     const onDiagnostic = options.onDiagnostic ?? (() => {});
 
+    // Stateful stderr line buffering: chunks may split a line anywhere and may
+    // contain several lines; only complete lines are forwarded immediately and
+    // any trailing partial is flushed as a final line on stream end/exit/close.
     child.stderr.setEncoding('utf8');
+    let stderrBuffer = '';
+    const emitDiagnosticLine = (line: string): void => {
+      if (line.trim().length > 0) onDiagnostic(line);
+    };
+    const flushStderrBuffer = (): void => {
+      if (stderrBuffer.length === 0) return;
+      const partial = stderrBuffer.replace(/\r$/, '');
+      stderrBuffer = '';
+      emitDiagnosticLine(partial);
+    };
+    this.flushStderrBuffer = flushStderrBuffer;
     child.stderr.on('data', (chunk: string) => {
-      for (const line of chunk.split(/\r?\n/)) {
-        if (line.trim().length > 0) onDiagnostic(line);
-      }
+      stderrBuffer += chunk;
+      const lines = stderrBuffer.split(/\r?\n/);
+      stderrBuffer = lines.pop() ?? '';
+      for (const line of lines) emitDiagnosticLine(line);
     });
+    child.stderr.on('end', flushStderrBuffer);
 
     this.exitPromise = new Promise<void>((resolve) => {
       const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
         if (this.exited) return;
         this.exited = true;
         this.exitInfo = { code, signal };
-        this.failAllPending(new Error(`ACP_PROCESS_EXITED: agent exited (code=${String(code)}, signal=${String(signal)})`));
+        flushStderrBuffer();
+        this.failAllPending(
+          new AcpError('ACP_PROCESS_EXITED', `agent exited (code=${String(code)}, signal=${String(signal)})`),
+        );
         resolve();
       };
       child.once('exit', finish);
@@ -220,12 +265,12 @@ export class AcpStdioClient {
           windowsHide: true,
         });
       } catch (err) {
-        reject(new Error(`ACP_SPAWN_FAILED: ${err instanceof Error ? err.message : String(err)}`));
+        reject(new AcpError('ACP_SPAWN_FAILED', err instanceof Error ? err.message : String(err)));
         return;
       }
 
       const onError = (err: Error): void => {
-        reject(new Error(`ACP_SPAWN_FAILED: ${err.message}`));
+        reject(new AcpError('ACP_SPAWN_FAILED', err.message));
       };
       child.once('error', onError);
       child.once('spawn', () => {
@@ -251,7 +296,7 @@ export class AcpStdioClient {
 
   /** ACP handshake. Resolves with the agent's initialize result. */
   async initialize(): Promise<AcpInitializeResult> {
-    if (this.initialized) throw new Error('ACP_ALREADY_INITIALIZED');
+    if (this.initialized) throw new AcpError('ACP_ALREADY_INITIALIZED');
     const result = await this.request('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities: {
@@ -261,7 +306,7 @@ export class AcpStdioClient {
       clientInfo: this.clientInfo,
     });
     if (!isPlainObject(result) || typeof result.protocolVersion !== 'number') {
-      throw new Error('ACP_INVALID_RESPONSE: initialize result is missing protocolVersion');
+      throw new AcpError('ACP_INVALID_RESPONSE', 'initialize result is missing protocolVersion');
     }
     this.initialized = true;
     return result as AcpInitializeResult;
@@ -270,17 +315,22 @@ export class AcpStdioClient {
   /**
    * Opens a session and passes inframe's MCP server registration (plus any
    * extra servers) so the agent can call back into the host.
+   * Requires a successful {@link initialize} first; otherwise rejects with
+   * `ACP_NOT_INITIALIZED` without writing anything to the agent.
    */
   async newSession(params: {
     readonly cwd: string;
     readonly mcpServers?: readonly AcpMcpServerRegistration[];
   }): Promise<AcpNewSessionResult> {
+    if (!this.initialized) {
+      throw new AcpError('ACP_NOT_INITIALIZED', 'session/new requires a successful initialize() first');
+    }
     const result = await this.request('session/new', {
       cwd: params.cwd,
       mcpServers: toAcpMcpServersParam(params.mcpServers ?? []),
     });
     if (!isPlainObject(result) || typeof result.sessionId !== 'string' || result.sessionId.length === 0) {
-      throw new Error('ACP_INVALID_RESPONSE: session/new result is missing sessionId');
+      throw new AcpError('ACP_INVALID_RESPONSE', 'session/new result is missing sessionId');
     }
     return { sessionId: result.sessionId };
   }
@@ -318,8 +368,8 @@ export class AcpStdioClient {
 
   /** Sends an arbitrary JSON-RPC request to the agent. */
   request(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error('ACP_CONNECTION_CLOSED'));
-    if (this.exited) return Promise.reject(new Error('ACP_PROCESS_EXITED'));
+    if (this.closed) return Promise.reject(new AcpError('ACP_CONNECTION_CLOSED'));
+    if (this.exited) return Promise.reject(new AcpError('ACP_PROCESS_EXITED'));
     const id = this.nextId;
     this.nextId += 1;
     return new Promise<unknown>((resolve, reject) => {
@@ -327,7 +377,7 @@ export class AcpStdioClient {
       if (this.requestTimeoutMs > 0) {
         entry.timer = setTimeout(() => {
           if (this.pending.delete(id)) {
-            reject(new Error(`ACP_REQUEST_TIMEOUT: ${method} timed out after ${this.requestTimeoutMs}ms`));
+            reject(new AcpError('ACP_REQUEST_TIMEOUT', `${method} timed out after ${this.requestTimeoutMs}ms`));
           }
         }, this.requestTimeoutMs);
         entry.timer.unref?.();
@@ -347,7 +397,7 @@ export class AcpStdioClient {
       return;
     }
     this.closed = true;
-    this.failAllPending(new Error('ACP_CONNECTION_CLOSED'));
+    this.failAllPending(new AcpError('ACP_CONNECTION_CLOSED'));
     try {
       this.child.stdin.end();
     } catch {
@@ -361,6 +411,7 @@ export class AcpStdioClient {
       await this.exitPromise;
       clearTimeout(timer);
     }
+    this.flushStderrBuffer();
     this.rl.close();
   }
 
@@ -371,7 +422,7 @@ export class AcpStdioClient {
     try {
       this.child.stdin.write(`${JSON.stringify(message)}\n`);
     } catch (err) {
-      this.failAllPending(new Error(`ACP_WRITE_FAILED: ${err instanceof Error ? err.message : String(err)}`));
+      this.failAllPending(new AcpError('ACP_WRITE_FAILED', err instanceof Error ? err.message : String(err)));
     }
   }
 
