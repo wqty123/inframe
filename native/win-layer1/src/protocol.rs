@@ -524,6 +524,10 @@ pub struct OverlayPatch {
     pub anchor: Option<PaintAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<OverlayStyle>,
+    /// Top-level patch opacity (issue #127): overrides legacy `style.opacity` when
+    /// present and is clamped to 0..=1 by the renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_to: Option<LeaderPoint>,
     #[serde(skip)]

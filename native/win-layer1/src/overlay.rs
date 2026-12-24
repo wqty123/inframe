@@ -15,6 +15,18 @@ pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
 /// WS_DLGFRAME, WS_CAPTION and WS_THICKFRAME so annotations have no shell chrome.
 pub const OVERLAY_WINDOW_STYLE: u32 = 0x8000_0000; // WS_POPUP
 
+/// Effective patch opacity (issue #127): top-level `opacity` wins over the legacy
+/// `style.opacity`; non-finite values fall back to fully opaque and both are clamped.
+fn effective_patch_opacity(patch: &OverlayPatch) -> f32 {
+    match patch
+        .opacity
+        .or_else(|| patch.style.as_ref().and_then(|style| style.opacity))
+    {
+        Some(value) if value.is_finite() => value.clamp(0.0, 1.0),
+        _ => 1.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn patch_from_upsert(
     id: String,
@@ -40,6 +52,7 @@ pub fn patch_from_upsert(
         created_at: created_at.unwrap_or_else(now_ms),
         anchor,
         style,
+        opacity: None,
         leader_to,
         image_pixels: None,
         quiz,
@@ -304,12 +317,14 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            opacity,
             ..
         } => {
             patches.retain(|patch| patch.id != id);
             let mut patch = patch_from_upsert(
                 id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz, diagram,
             );
+            patch.opacity = opacity;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -334,12 +349,14 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            opacity,
             ..
         } => {
             patches.retain(|patch| patch.id != stream_id);
             let mut patch = patch_from_upsert(
                 stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, quiz, diagram,
             );
+            patch.opacity = opacity;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -365,6 +382,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            opacity,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -382,6 +400,9 @@ pub fn apply_patch_operation_with_image(
                 }
                 if let Some(z_index) = z_index {
                     patch.z_index = z_index;
+                }
+                if opacity.is_some() {
+                    patch.opacity = opacity;
                 }
                 if anchor.is_some() {
                     patch.anchor = anchor;
@@ -448,6 +469,7 @@ pub fn apply_patch_operation_with_image(
             chart,
             table,
             figure,
+            opacity,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -465,6 +487,9 @@ pub fn apply_patch_operation_with_image(
                 }
                 if let Some(z_index) = z_index {
                     patch.z_index = z_index;
+                }
+                if opacity.is_some() {
+                    patch.opacity = opacity;
                 }
                 if let Some(ttl_ms) = ttl_ms {
                     patch.ttl_ms = Some(ttl_ms);
@@ -648,6 +673,46 @@ mod tests {
         assert_eq!(OVERLAY_WINDOW_STYLE & 0x0040_0000, 0); // WS_DLGFRAME
         assert_eq!(OVERLAY_WINDOW_STYLE & 0x00c0_0000, 0); // WS_CAPTION
         assert_eq!(OVERLAY_WINDOW_STYLE & 0x0004_0000, 0); // WS_THICKFRAME
+    }
+
+    #[test]
+    fn top_level_opacity_overrides_style_and_clamps() {
+        let mut patches = Vec::new();
+        let upsert: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "op", "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "x", "opacity": 0.4, "style": {"opacity": 0.8}
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, upsert);
+        let patch = patches.iter().find(|p| p.id == "op").unwrap();
+        assert_eq!(patch.opacity, Some(0.4));
+        assert_eq!(effective_patch_opacity(patch), 0.4);
+
+        // Streaming delta updates top-level opacity without touching style.
+        let delta: PaintOperation =
+            serde_json::from_value(serde_json::json!({"op": "delta", "streamId": "op", "opacity": 0.25}))
+                .unwrap();
+        apply_patch_operation(&mut patches, delta);
+        let patch = patches.iter().find(|p| p.id == "op").unwrap();
+        assert_eq!(patch.opacity, Some(0.25));
+        assert_eq!(effective_patch_opacity(patch), 0.25);
+
+        // Legacy style.opacity remains the fallback when no top-level opacity is sent.
+        let fallback: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "style", "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "x", "style": {"opacity": 0.6}
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, fallback);
+        let fallback = patches.iter().find(|p| p.id == "style").unwrap();
+        assert_eq!(effective_patch_opacity(fallback), 0.6);
+
+        let mut over = fallback.clone();
+        over.opacity = Some(2.0);
+        assert_eq!(effective_patch_opacity(&over), 1.0);
+        let mut nan = fallback.clone();
+        nan.opacity = Some(f32::NAN);
+        assert_eq!(effective_patch_opacity(&nan), 1.0);
     }
 
     #[test]
@@ -1201,11 +1266,7 @@ mod platform {
             bottom: patch_rect.y - origin_y + patch_rect.height,
         };
         let (accent, background, text_color) = patch_colors(patch);
-        let opacity = patch
-            .style
-            .and_then(|st| st.opacity)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+        let opacity = effective_patch_opacity(patch);
         if opacity <= 0.0 {
             return;
         }
@@ -1438,11 +1499,7 @@ mod platform {
             patch_rect.y - origin_y + patch_rect.height,
         );
         let (accent, background, text_color) = patch_colors(patch);
-        let opacity = patch
-            .style
-            .and_then(|st| st.opacity)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+        let opacity = effective_patch_opacity(patch);
         if opacity <= 0.0 {
             return;
         }
@@ -1591,11 +1648,7 @@ mod platform {
             patch_rect.y - origin_y + patch_rect.height,
         );
         let (accent, background, text_color) = patch_colors(patch);
-        let opacity = patch
-            .style
-            .and_then(|st| st.opacity)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+        let opacity = effective_patch_opacity(patch);
         if opacity <= 0.0 {
             return;
         }
@@ -1936,7 +1989,7 @@ mod platform {
                             patch_rect.y - origin_y + patch_rect.height,
                         );
                         let (accent, _, _) = patch_colors(patch);
-                        let opacity = patch.style.and_then(|st| st.opacity).unwrap_or(1.0).clamp(0.0, 1.0);
+                        let opacity = effective_patch_opacity(patch);
                         let w = rect.right - rect.left;
                         let h = rect.bottom - rect.top;
                         let deviation = (w.min(h) / 6.0).clamp(3.0, 14.0);
