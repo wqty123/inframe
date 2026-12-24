@@ -4,7 +4,8 @@
 //! applications, so they are isolated on a single resident COM MTA worker thread
 //! (issues #103/#104) that owns the UIAutomation instance for its lifetime. The
 //! realtime IPC path only reads the last completed snapshot; a 3s watchdog clears
-//! `pending` so a wedged far-end call can never starve selection sensing forever.
+//! `pending` and abandons/respawns a wedged worker so a hung far-end call can never
+//! starve selection sensing forever (issue #127).
 
 #[derive(Debug, Clone, Default)]
 pub struct TextSelectionState {
@@ -112,6 +113,7 @@ mod win {
     pub fn text_selection_async() -> TextSelectionState {
         let mut should_refresh = false;
         let mut should_refresh_gen = 0_u64;
+        let mut abandon_worker = false;
         let cached = if let Ok(mut cache) = cache().lock() {
             let stale = cache
                 .state
@@ -128,6 +130,10 @@ mod win {
             {
                 cache.pending = false;
                 cache.pending_since = None;
+                // Abandon the wedged worker (issue #127): dropping its sender lets the
+                // thread exit once the cross-process call finally returns, while the next
+                // dispatch spawns a fresh COM MTA worker instead of queueing behind it.
+                abandon_worker = true;
             }
             if stale && !cache.pending {
                 cache.pending = true;
@@ -140,6 +146,11 @@ mod win {
         } else {
             None
         };
+        if abandon_worker {
+            if let Ok(mut slot) = worker_slot().lock() {
+                *slot = None;
+            }
+        }
         if should_refresh && !dispatch(should_refresh_gen) {
             if let Ok(mut cache) = cache().lock() {
                 if cache.pending_gen == should_refresh_gen {

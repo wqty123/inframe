@@ -344,6 +344,7 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
         return None;
     }
     let mut request: Option<(isize, u64)> = None;
+    let mut abandon_worker = false;
     let cached = if let Ok(mut cache) = cache().lock() {
         let dead: Vec<isize> = cache
             .entries
@@ -377,6 +378,10 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
             .is_some_and(|(queued, _)| queued.elapsed() >= Duration::from_secs(3));
         if stale_pending {
             cache.pending.remove(&hwnd_value);
+            // Abandon the wedged worker (issue #127): a hung cross-process UIA call must
+            // not block replacement queries behind it; the old thread exits on its own
+            // once the call returns and its stale result is rejected by the generation guard.
+            abandon_worker = true;
         }
         let cached = cache.entries.get(&hwnd_value).cloned();
         let stale = cached
@@ -393,6 +398,11 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
     } else {
         None
     };
+    if abandon_worker {
+        if let Ok(mut slot) = worker_slot().lock() {
+            *slot = None;
+        }
+    }
     if let Some((hwnd, generation)) = request {
         if !dispatch(hwnd, generation) {
             if let Ok(mut cache) = cache().lock() {
