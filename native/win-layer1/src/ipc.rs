@@ -1806,7 +1806,10 @@ mod platform {
             daemon: Arc::clone(&daemon),
             client_id,
         };
-        let (read_half, mut write_half) = tokio::io::split(pipe);
+        let (read_half, write_half) = tokio::io::split(pipe);
+        // One serialized writer shared by synchronous replies and detached act.commit
+        // completions, so concurrent responses can never interleave on the wire.
+        let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
         let mut lines = BufReader::new(read_half);
         loop {
             let line = match read_line_bounded(&mut lines)
@@ -1822,9 +1825,8 @@ mod platform {
                         -32700,
                         format!("IPC request line exceeds {MAX_IPC_LINE_BYTES} bytes"),
                     );
-                    let _ =
-                        write_response_line(&mut write_half, &response, Duration::from_secs(1))
-                            .await;
+                    let mut writer = write_half.lock().await;
+                    let _ = write_response_line(&mut writer, &response, Duration::from_secs(1)).await;
                     return Err(format!(
                         "IPC request line exceeded {MAX_IPC_LINE_BYTES} bytes; dropped client"
                     ));
@@ -1847,6 +1849,39 @@ mod platform {
                 Ok(request) => {
                     if request.method == TRACK_PROCESS_METHOD {
                         track_process_response(&request, child_job.as_deref())
+                    } else if request.method == METHOD_ACT_COMMIT {
+                        // Long text injection runs inside commit for seconds at a time.
+                        // Detach it from this connection's read loop: later observe/paint/
+                        // other requests are read and served while injection is in flight,
+                        // preserving the Model-Bound Only zero-extra-latency redline (issue
+                        // #101/#127). The JSON-RPC id routes the late reply on the shared
+                        // serialized writer; clients already match responses by id.
+                        let id = request.id.unwrap_or(0);
+                        let daemon = Arc::clone(&daemon);
+                        let shutdown_tx = shutdown_tx.clone();
+                        let write_half = Arc::clone(&write_half);
+                        tokio::spawn(async move {
+                            let response = match tokio::task::spawn_blocking(move || {
+                                daemon.handle_rpc_for_client(&request, &shutdown_tx, client_id)
+                            })
+                            .await
+                            {
+                                Ok(response) => response,
+                                Err(err) => RpcResponse::err(
+                                    id,
+                                    -32603,
+                                    format!("IPC worker join failed: {err}"),
+                                ),
+                            };
+                            let mut writer = write_half.lock().await;
+                            if let Err(err) =
+                                write_response_line(&mut writer, &response, Duration::from_secs(5))
+                                    .await
+                            {
+                                tracing::warn!(error = %err, "async act.commit response write failed");
+                            }
+                        });
+                        continue;
                     } else if request.method == "layer1.documentText" {
                         // Async handler (issues #94/#104/#119): lopdf parsing runs on
                         // Tokio's blocking pool instead of occupying the IPC worker.
@@ -1869,7 +1904,10 @@ mod platform {
             // frozen or dead-but-not-closed (suspended process, jammed event loop).
             // Dropping the connection then is a feature, not a failure: it releases the
             // connection-scoped Job Object so the kernel reaps that client's helpers.
-            write_response_line(&mut write_half, &response, Duration::from_secs(5)).await?;
+            {
+                let mut writer = write_half.lock().await;
+                write_response_line(&mut writer, &response, Duration::from_secs(5)).await?;
+            }
         }
         Ok(())
     }

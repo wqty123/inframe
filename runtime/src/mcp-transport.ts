@@ -736,7 +736,10 @@ export function registerInframeMcpTools(
             ...(payload.liveSurface !== undefined ? { liveSurface: payload.liveSurface } : {}),
             ...(payload.surfaceMode !== undefined ? { surfaceMode: payload.surfaceMode } : {}),
           });
-          const sunk = options.paintSink ? await options.paintSink(parsed as PaintOp) : undefined;
+          // Issue #115/#127: route spatial.* paint through the same ordered FIFO sink
+          // queue as inframe.paint. Calling paintSink directly bypassed the queue and
+          // let platform paints overtake or run concurrently with the main paint path.
+          const sunk = await dispatchPaintToSink(parsed as PaintOp);
           runtime.paint((sunk ?? parsed) as PaintOp, nowTs);
           details = { paintId: id, role };
         } else if (op.kind === 'spatial.hide' || op.kind === 'spatial.close') {
@@ -744,7 +747,7 @@ export function registerInframeMcpTools(
           const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
           if (!id) throw new Error(`${op.kind} requires payload.id`);
           const remove = { op: 'remove', id } as PaintOp;
-          if (options.paintSink) await options.paintSink(remove);
+          await dispatchPaintToSink(remove);
           runtime.paint(remove, nowTs);
           details = { removed: id };
         } else if (
@@ -872,7 +875,7 @@ export function registerInframeMcpTools(
             };
           }
           const updated = paintOpSchema.parse({ ...current, ...mutation });
-          const sunk = options.paintSink ? await options.paintSink(updated as PaintOp) : undefined;
+          const sunk = await dispatchPaintToSink(updated as PaintOp);
           runtime.paint((sunk ?? updated) as PaintOp, nowTs);
           details = {
             paintId: id,

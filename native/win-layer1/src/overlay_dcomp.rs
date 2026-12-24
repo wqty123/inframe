@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -82,6 +82,8 @@ pub struct DcompPipeline {
     /// rendered once into a small standalone swapchain mounted here, and the breathing
     /// pulse is a GPU-side sinusoidal opacity animation — zero CPU repaints per breath.
     glint_visual: Option<IDCompositionVisual>,
+    /// Held so the compositor animation stays alive even though Rust never reads it.
+    #[allow(dead_code)]
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
     /// Per-anchor visual tree (issue #68 upgrade 1): each spatial entity gets its
@@ -232,7 +234,7 @@ impl DcompPipeline {
                 Ok(gv) => {
                     match device.CreateAnimation() {
                         Ok(anim) => {
-                            let configured = unsafe {
+                            let configured = {
                                 // A sinusoidal segment oscillates indefinitely on its own —
                                 // no repeat segment needed (and a negative repeat duration
                                 // is E_INVALIDARG). Frequency 0.3Hz, amplitude 0.28 around
@@ -247,10 +249,9 @@ impl DcompPipeline {
                                     // the visual, not on the visual itself (DComp object model).
                                     match device.CreateEffectGroup() {
                                         Ok(effect_group) => {
-                                            let attached = unsafe {
-                                                effect_group.SetOpacity(&anim)
-                                                    .and_then(|()| gv.SetEffect(&effect_group))
-                                            };
+                                            let attached = effect_group
+                                                .SetOpacity(&anim)
+                                                .and_then(|()| gv.SetEffect(&effect_group));
                                             if let Err(e) = attached {
                                                 tracing::warn!("dcomp init: glint opacity effect attach failed: {e}");
                                             }
@@ -267,11 +268,9 @@ impl DcompPipeline {
                     // Explicit z-order reference (issue #81 regression): NULL-reference
                     // insertAbove semantics are ambiguous — use the L1 visual (or fall back
                     // to NULL) as the concrete reference so the glint is guaranteed above it.
-                    let insertion = unsafe {
-                        match l1_visual.as_ref() {
-                            Some(l1) => visual.AddVisual(&gv, true, l1),
-                            None => visual.AddVisual(&gv, true, None),
-                        }
+                    let insertion = match l1_visual.as_ref() {
+                        Some(l1) => visual.AddVisual(&gv, true, l1),
+                        None => visual.AddVisual(&gv, true, None),
                     };
                     if let Err(e) = insertion {
                         tracing::warn!("dcomp init: glint visual insertion failed: {e}");

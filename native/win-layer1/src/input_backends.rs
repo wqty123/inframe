@@ -78,6 +78,9 @@ mod imp {
     struct InterceptionApi {
         context: InterceptionContext,
         send: SendFn,
+        /// Loaded alongside the other entry points so a missing symbol fails the probe
+        /// atomically; kept for an explicit future shutdown path (not read today).
+        #[allow(dead_code)]
         destroy: DestroyContextFn,
     }
 

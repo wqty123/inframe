@@ -206,17 +206,12 @@ mod platform {
         types::ElementMode, types::Handle as UiaHandle, types::Point as UiaPoint, types::TreeScope,
         types::UIProperty, variants::Value as UiaVariantValue, UIAutomation,
     };
-    use windows::core::Interface;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
-    use windows::Storage::Streams::Buffer;
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::System::WinRT::{
-        IMemoryBufferByteAccess, RoInitialize, RO_INIT_MULTITHREADED,
-    };
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, WindowFromPoint, MSG,
-        PM_REMOVE, WM_QUIT,
+        DispatchMessageW, PostThreadMessageW, TranslateMessage, WindowFromPoint, MSG, WM_QUIT,
     };
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
@@ -1298,19 +1293,6 @@ mod platform {
             .unwrap_or(false)
     }
 
-    fn live_is_password(element: &uiautomation::UIElement) -> bool {
-        element
-            .get_property_value(UIProperty::IsPassword)
-            .ok()
-            .and_then(|variant| variant.get_value().ok())
-                        .and_then(|value| match value {
-                UiaVariantValue::BOOL(flag) => Some(flag),
-                UiaVariantValue::I4(number) | UiaVariantValue::INT(number) => Some(number != 0),
-                _ => None,
-            })
-            .unwrap_or(false)
-    }
-
     fn element_to_node_cached(element: &uiautomation::UIElement) -> UiaNode {
         let rect = element
             .get_cached_bounding_rectangle()
@@ -1354,66 +1336,6 @@ mod platform {
             },
             enabled: element.is_cached_enabled().unwrap_or(false),
             offscreen: element.is_cached_offscreen().unwrap_or(true),
-            hard_protected,
-            children: Vec::new(),
-        }
-    }
-
-    fn collect_siblings(
-        walker: &uiautomation::UITreeWalker,
-        first: uiautomation::UIElement,
-        depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<UiaNode>,
-    ) {
-        let mut current = Some(first);
-        while *budget > 0 {
-            let Some(element) = current else { break };
-            *budget -= 1;
-            let mut node = element_to_node(&element);
-            if depth > 0 {
-                if let Ok(child) = walker.get_first_child(&element) {
-                    collect_siblings(walker, child, depth - 1, budget, &mut node.children);
-                }
-            }
-            if !is_own_overlay_node(&node) {
-                out.push(node);
-            }
-            current = walker.get_next_sibling(&element).ok();
-        }
-    }
-
-    fn element_to_node(element: &uiautomation::UIElement) -> UiaNode {
-        let rect = element
-            .get_bounding_rectangle()
-            .unwrap_or_else(|_| uiautomation::types::Rect::new(0, 0, 0, 0));
-        let hard_protected = live_is_password(element);
-        UiaNode {
-            name: if hard_protected {
-                String::new()
-            } else {
-                element.get_name().unwrap_or_default()
-            },
-            automation_id: element.get_automation_id().unwrap_or_default(),
-            class_name: element.get_classname().unwrap_or_default(),
-            control_type: element
-                .get_control_type()
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_default(),
-            process_id: element.get_process_id().unwrap_or_default(),
-            native_window_handle: element
-                .get_native_window_handle()
-                .map(isize::from)
-                .unwrap_or_default(),
-            runtime_id: element.get_runtime_id().unwrap_or_default(),
-            rect: Rect {
-                x: rect.get_left(),
-                y: rect.get_top(),
-                width: rect.get_width(),
-                height: rect.get_height(),
-            },
-            enabled: element.is_enabled().unwrap_or(false),
-            offscreen: element.is_offscreen().unwrap_or(true),
             hard_protected,
             children: Vec::new(),
         }

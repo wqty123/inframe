@@ -218,9 +218,76 @@ test('combined paintSink without preparePaint still applies the adapted op befor
   }
 });
 
-// ---------------------------------------------------------------------------
-// Issue #117: spatial.* micro-ops must honour runtime liveness + permission policy.
-// ---------------------------------------------------------------------------
+test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blocks concurrent paint acks (issue #127)', async () => {
+  const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+  const dispatched: string[] = [];
+  let releaseFirst: (() => void) | undefined;
+  const handle = await startInframeMcpHttpServer(rt, {
+    preparePaint: (op) => op,
+    paintSink: async (op) => {
+      const id = 'id' in op ? op.id : op.op === 'clear_all' ? 'clear_all' : op.streamId;
+      if (id === 'first') {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+      dispatched.push(String(id));
+    },
+  });
+  try {
+    if (rt.getState() !== 'ACTIVE') {
+      rt.pause();
+      rt.resume();
+    }
+    assert.equal(rt.getState(), 'ACTIVE');
+    // 'first' occupies the FIFO queue's head with a blocked native sink.
+    const first = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
+      name: 'inframe.paint',
+      arguments: { op: { op: 'upsert', id: 'first', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'one' } },
+    }));
+    assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));
+    assert.equal(first.json.result.structuredContent.paintId, 'first');
+
+    // spatial.live_surface arrives while 'first' is still blocked. Its paint must
+    // queue behind 'first' through dispatchPaintToSink instead of calling the sink
+    // directly (which used to bypass FIFO and overtake queued paints).
+    const spatialPromise = postMcp(handle.url, mcpRequest(2, 'tools/call', {
+      name: 'inframe.act',
+      arguments: {
+        action: {
+          id: 'spatial-live-1', kind: 'spatial.live_surface', summary: 'mount live surface',
+          payload: { id: 'spatial-live', rect: { x: 10, y: 20, width: 100, height: 80 }, content: 'wave' },
+        },
+      },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(dispatched, [], 'spatial.* sink must wait behind the blocked first paint');
+
+    // A concurrent inframe.paint must still acknowledge immediately (slim ack) even
+    // though both earlier sink jobs are blocked/queued ahead of it.
+    const started = Date.now();
+    const second = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
+      name: 'inframe.paint',
+      arguments: { op: { op: 'upsert', id: 'second', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'two' } },
+    }));
+    assert.ok(Date.now() - started < 1000, 'concurrent paint ack must not wait for blocked/spatial native dispatch');
+    assert.equal(second.json.result.isError, undefined, JSON.stringify(second.json.result));
+    assert.equal(second.json.result.structuredContent.ok, true);
+    assert.equal(second.json.result.structuredContent.paintId, 'second');
+    assert.deepEqual(dispatched, [], 'second paint is queued behind first and spatial.*');
+
+    releaseFirst?.();
+    const spatial = await spatialPromise;
+    assert.equal(spatial.json.result.isError, undefined, JSON.stringify(spatial.json.result));
+    for (let attempt = 0; attempt < 100 && dispatched.length < 3; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(dispatched, ['first', 'spatial-live', 'second'], 'spatial.* and paint must share one FIFO order');
+    assert.ok(rt.overlay.get('spatial-live'), 'spatial.live_surface must be applied to the overlay after its sink dispatch');
+  } finally {
+    releaseFirst?.();
+    await handle.close();
+  }
+});
+
 
 test('spatial actions are denied under read_only before any captureRoi or mutation', async () => {
   const rt = new InframeRuntime({ permissionMode: 'read_only' });

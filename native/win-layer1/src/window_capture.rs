@@ -39,7 +39,6 @@ mod platform {
     }
 
     pub struct WindowCaptureState {
-        pub hwnd: Mutex<isize>,
         pub latest: Mutex<Option<WindowFrame>>,
         pub frame_seq: AtomicU64,
     }
@@ -140,7 +139,6 @@ mod platform {
         // wrong window entirely whenever any browser tab shared the substring.
         let window = Window::from_raw_hwnd(hwnd as *mut core::ffi::c_void);
         let state = Arc::new(WindowCaptureState {
-            hwnd: Mutex::new(hwnd),
             latest: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
         });

@@ -17,7 +17,6 @@ pub fn bitblt_roi(x: i32, y: i32, width: u32, height: u32) -> Result<BgraFrame, 
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         CAPTUREBLT, SRCCOPY,
     };
-    use windows::Win32::Foundation::HWND;
 
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return Err(format!("invalid bitblt roi {width}x{height}"));

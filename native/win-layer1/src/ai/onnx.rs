@@ -122,7 +122,7 @@ impl OnnxRuntimeHost {
         let builder = builder
             .with_intra_op_spinning(false)
             .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
-        let mut builder = builder
+        let builder = builder
             .with_inter_op_spinning(false)
             .map_err(|err| AiError::OnnxRuntime(err.to_string()))?;
         // DirectML stability contract (issue #89 P1, Microsoft DirectML EP docs):
