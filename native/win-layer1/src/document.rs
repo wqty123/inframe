@@ -239,6 +239,24 @@ fn query_document_identity_now(hwnd_value: isize) -> Option<DocumentIdentity> {
     })
 }
 
+/// Bounded identity cache size; dead HWNDs are pruned on every refresh (issue #104/#119).
+#[cfg(windows)]
+const MAX_DOCUMENT_CACHE_ENTRIES: usize = 64;
+
+/// True when the window still exists. Reused HWNDs must never inherit stale identity.
+#[cfg(windows)]
+fn hwnd_is_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(
+            windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+        ))
+        .as_bool()
+    }
+}
+
 /// Non-blocking last-known document identity. Refreshes at most every five seconds per hwnd.
 /// Queries run on one resident COM MTA worker (issue #104) instead of a fresh OS
 /// thread per refresh; a 3s pending watchdog lets a wedged cross-process UIA call be
@@ -316,8 +334,41 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
         }
     }
 
+    if !hwnd_is_alive(hwnd_value) {
+        // Dead-HWND cleanup (issue #104/#119): drop any cached identity and pending query
+        // for a vanished window so a recycled HWND never inherits stale data.
+        if let Ok(mut cache) = cache().lock() {
+            cache.entries.remove(&hwnd_value);
+            cache.pending.remove(&hwnd_value);
+        }
+        return None;
+    }
     let mut request: Option<(isize, u64)> = None;
     let cached = if let Ok(mut cache) = cache().lock() {
+        let dead: Vec<isize> = cache
+            .entries
+            .keys()
+            .copied()
+            .filter(|hwnd| !hwnd_is_alive(*hwnd))
+            .collect();
+        for hwnd in dead {
+            cache.entries.remove(&hwnd);
+            cache.pending.remove(&hwnd);
+        }
+        if cache.entries.len() > MAX_DOCUMENT_CACHE_ENTRIES {
+            let mut by_age: Vec<(isize, Instant)> = cache
+                .entries
+                .iter()
+                .map(|(hwnd, (ts, _))| (*hwnd, *ts))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            for (hwnd, _) in by_age
+                .into_iter()
+                .take(cache.entries.len() - MAX_DOCUMENT_CACHE_ENTRIES)
+            {
+                cache.entries.remove(&hwnd);
+            }
+        }
         // Pending 3s watchdog (issue #104): clear a wedged query so a fresh one can be
         // queued. The stale worker result is ignored by the generation check.
         let stale_pending = cache
@@ -386,5 +437,12 @@ mod tests {
         );
         assert_eq!(plausible_document_uri("ordinary editable text"), None);
         assert_eq!(plausible_document_uri("D:\\docs\\archive.zip"), None);
+    }
+
+    #[test]
+    fn document_identity_dead_hwnd_is_none() {
+        assert!(super::document_identity_async(0).is_none());
+        #[cfg(windows)]
+        assert!(super::document_identity_async(0x7fff_ffff).is_none());
     }
 }

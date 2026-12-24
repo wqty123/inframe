@@ -502,7 +502,9 @@ pub struct UiEvent {
 pub struct ImagePayload {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    /// Shared immutable BGRA pixels (issue #107/#127): cloning a patch for overlay
+    /// commands/dispatch is O(1) instead of copying megabytes per frame.
+    pub bgra: std::sync::Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -873,6 +875,18 @@ pub struct ActPrepareResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_payload_clone_shares_pixels_via_arc() {
+        let payload = ImagePayload {
+            width: 2,
+            height: 2,
+            bgra: vec![0u8; 16].into(),
+        };
+        let cloned = payload.clone();
+        assert!(std::sync::Arc::ptr_eq(&payload.bgra, &cloned.bgra));
+        assert_eq!(cloned.bgra.len(), 16);
+    }
 
     #[test]
     fn paint_operation_matches_runtime_wire_shape() {

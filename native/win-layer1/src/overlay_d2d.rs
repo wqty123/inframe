@@ -545,9 +545,10 @@ mod tests {
 
     #[test]
     fn hash_payload_changes_with_pixels_and_dimensions() {
-        let base = ImagePayload { width: 2, height: 2, bgra: vec![0; 16] };
-        let mut changed = base.clone();
-        changed.bgra[5] = 1;
+        let base = ImagePayload { width: 2, height: 2, bgra: vec![0; 16].into() };
+        let mut changed_bytes = vec![0u8; 16];
+        changed_bytes[5] = 1;
+        let changed = ImagePayload { width: 2, height: 2, bgra: changed_bytes.into() };
         let mut resized = base.clone();
         resized.width = 4;
         assert_eq!(hash_payload(&base), hash_payload(&base));

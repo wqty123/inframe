@@ -819,7 +819,7 @@ mod tests {
         let image = ImagePayload {
             width: 1,
             height: 1,
-            bgra: vec![4, 3, 2, 255],
+            bgra: vec![4, 3, 2, 255].into(),
         };
         apply_patch_operation_with_image(
             &mut patches,

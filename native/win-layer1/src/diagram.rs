@@ -86,7 +86,7 @@ pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Option<(ImagePayload
         ImagePayload {
             width: out_w,
             height: out_h,
-            bgra,
+            bgra: bgra.into(),
         },
         fonts_ready,
     ))

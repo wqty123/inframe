@@ -433,7 +433,9 @@ fn decode_paint_image_payload(
     Ok(Some(ImagePayload {
         width,
         height,
-        bgra: bytes[crate::shared_memory::SHARED_MEMORY_HEADER_BYTES..].to_vec(),
+        bgra: bytes[crate::shared_memory::SHARED_MEMORY_HEADER_BYTES..]
+            .to_vec()
+            .into(),
     }))
 }
 
