@@ -13,6 +13,16 @@ use std::time::{Duration, Instant};
 pub const SHARED_MEMORY_MAGIC: u32 = 0x494e_4652; // "INFR"
 pub const SHARED_MEMORY_VERSION: u32 = 1;
 pub const SHARED_MEMORY_HEADER_BYTES: usize = 64;
+/// Offset of the 32-bit little-endian seqlock counter inside the 64-byte header
+/// (issue #103). Bytes 0..36 are the documented header fields (`frameSeq` stays at
+/// 28..36 so existing runtime parsers keep working); bytes 36..64 were reserved and
+/// now carry the odd/even publish sequence. A reader samples it before and after
+/// copying: odd means a publish is in flight, a changed even value means the copy
+/// raced a publish and must be retried.
+pub const SHARED_MEMORY_SEQLOCK_OFFSET: usize = 36;
+/// Bytes of the header covered by the frame fields (magic..frameSeq). The seqlock
+/// counter at [36..40] is written separately so publishing the header never resets it.
+pub const SHARED_MEMORY_FIELDS_BYTES: usize = SHARED_MEMORY_SEQLOCK_OFFSET;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -49,7 +59,61 @@ pub fn encode_shared_memory_header(
 }
 
 #[cfg(windows)]
+/// Resolves the process token's real user SID into a protected DACL that grants
+/// generic-all to exactly that account (same-user processes only). Fails closed
+/// (issue #92): callers must treat `Err` as "do not create the object", never as a
+/// reason to fall back to a default or `OW` descriptor.
+pub(crate) fn current_user_sddl() -> Result<String, String> {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|err| format!("OpenProcessToken failed: {err}"))?;
+        let result = (|| -> Result<String, String> {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err("GetTokenInformation(TokenUser) returned no size".into());
+            }
+            let mut buf = vec![0u8; needed as usize];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                needed,
+                &mut needed,
+            )
+            .map_err(|err| format!("GetTokenInformation(TokenUser) failed: {err}"))?;
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_ptr = windows::core::PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr)
+                .map_err(|err| format!("ConvertSidToStringSidW failed: {err}"))?;
+            let sid = sid_ptr
+                .to_string()
+                .map_err(|_| "user SID is not valid UTF-16".to_string());
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                sid_ptr.as_ptr() as *mut core::ffi::c_void,
+            )));
+            let sid = sid?;
+            if sid.is_empty() {
+                return Err("user SID string is empty".into());
+            }
+            Ok(format!("D:P(A;;GA;;;{sid})"))
+        })();
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+#[cfg(windows)]
 mod platform {
+    use super::SHARED_MEMORY_SEQLOCK_OFFSET;
+    use std::sync::atomic::Ordering;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Foundation::LocalFree;
@@ -66,47 +130,6 @@ mod platform {
         size: usize,
     }
 
-    /// Resolves the process token's real user SID into a protected DACL that grants
-    /// generic-all to exactly that account (same-user processes only).
-    fn current_user_sddl() -> Option<String> {
-        use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows::Win32::Security::{
-            GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-        };
-        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-        unsafe {
-            let mut token = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                let _ = CloseHandle(token);
-                return None;
-            }
-            let mut buf = vec![0u8; needed as usize];
-            let ok = GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
-                needed,
-                &mut needed,
-            )
-            .is_ok();
-            let _ = CloseHandle(token);
-            if !ok {
-                return None;
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut sid_ptr = windows::core::PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr).ok()?;
-            let sid = sid_ptr.to_string().ok()?;
-            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-                sid_ptr.as_ptr() as *mut core::ffi::c_void,
-            )));
-            Some(format!("D:P(A;;GA;;;{sid})"))
-        }
-    }
-
     impl OwnedSharedMemory {
         pub fn create(name: &str, size: usize) -> Result<Self, String> {
             if size == 0 || size > u32::MAX as usize {
@@ -120,39 +143,47 @@ mod platform {
                 // rights) only covers the object owner and can deny a Node
                 // runtime sibling process; an explicit user SID grants every
                 // same-user process regardless of ownership attribution.
-                let sddl_text = current_user_sddl()
-                    .unwrap_or_else(|| "D:P(A;;GA;;;OW)".to_string());
+                // Fail closed (issue #92/#103): a SID/SDDL resolution failure must
+                // never silently downgrade to a permissive/default descriptor.
+                let sddl_text = super::current_user_sddl()?;
                 let sddl: Vec<u16> = format!("{sddl_text}\0").encode_utf16().collect();
                 let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-                let mut attrs = SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: std::ptr::null_mut(),
-                    bInheritHandle: false.into(),
-                };
-                let mut attrs_ptr: Option<*const SECURITY_ATTRIBUTES> = None;
-                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     PCWSTR::from_raw(sddl.as_ptr()),
                     1, // SDDL_REVISION_1
                     &mut sd,
                     None,
                 )
-                .is_ok()
-                {
-                    attrs.lpSecurityDescriptor = sd.0;
-                    attrs_ptr = Some(&attrs);
+                .map_err(|err| {
+                    format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {err}")
+                })?;
+                // RAII free: every error path (including CreateFileMappingW failure)
+                // must release the descriptor (previously `?` leaked it).
+                struct SecurityDescriptorGuard(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+                impl Drop for SecurityDescriptorGuard {
+                    fn drop(&mut self) {
+                        if !self.0 .0.is_null() {
+                            unsafe {
+                                let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(self.0 .0)));
+                            }
+                        }
+                    }
                 }
+                let _sd_guard = SecurityDescriptorGuard(sd);
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: false.into(),
+                };
                 let handle = CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
-                    attrs_ptr,
+                    Some(&attrs),
                     PAGE_READWRITE,
                     0,
                     size as u32,
                     PCWSTR::from_raw(wide.as_ptr()),
                 )
                 .map_err(|err| format!("CreateFileMappingW failed for {name}: {err}"))?;
-                if !sd.0.is_null() {
-                    let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
-                }
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
                 if view.Value.is_null() {
                     let _ = CloseHandle(handle);
@@ -167,15 +198,64 @@ mod platform {
         }
 
         pub fn read(&self) -> Vec<u8> {
-            let mut bytes = vec![0u8; self.size];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.view.Value.cast::<u8>(),
-                    bytes.as_mut_ptr(),
-                    self.size,
-                );
+            // Seqlock snapshot (issue #103): a publish may be racing this copy.
+            // Retry until the sequence is unchanged and even; the bound only guards
+            // against a wedged writer so the caller never spins forever.
+            let mut fallback = Vec::new();
+            for attempt in 0..65_536 {
+                let before = self.seqlock_load(Ordering::Acquire);
+                if before & 1 == 1 {
+                    // A writer is copying a multi-megabyte payload: yield instead of
+                    // burning a full core, and keep retrying long enough for that copy
+                    // to finish rather than giving up early with an empty snapshot.
+                    std::thread::yield_now();
+                    continue;
+                }
+                let mut bytes = vec![0u8; self.size];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.view.Value.cast::<u8>(),
+                        bytes.as_mut_ptr(),
+                        self.size,
+                    );
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                let after = self.seqlock_load(Ordering::Acquire);
+                if before == after {
+                    return bytes;
+                }
+                if attempt == 65_535 {
+                    fallback = bytes;
+                }
+                std::thread::yield_now();
             }
-            bytes
+            fallback
+        }
+
+        pub(crate) fn seqlock_load(&self, order: Ordering) -> u32 {
+            unsafe {
+                (self
+                    .view
+                    .Value
+                    .cast::<u8>()
+                    .add(SHARED_MEMORY_SEQLOCK_OFFSET) as *const std::sync::atomic::AtomicU32)
+                    .as_ref()
+                    .expect("seqlock offset inside mapping")
+                    .load(order)
+            }
+        }
+
+        pub(crate) fn seqlock_store(&self, value: u32, order: Ordering) {
+            unsafe {
+                (self
+                    .view
+                    .Value
+                    .cast::<u8>()
+                    .add(SHARED_MEMORY_SEQLOCK_OFFSET) as *const std::sync::atomic::AtomicU32)
+                    .as_ref()
+                    .expect("seqlock offset inside mapping")
+                    .store(value, order)
+            }
         }
 
         pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
@@ -233,6 +313,10 @@ struct RingSlot {
     capacity: usize,
     memory: std::sync::Arc<OwnedSharedMemory>,
     last_published: Instant,
+    /// Serializes publications that picked this slot (issue #103). The previous code
+    /// released the broker mutex before copying payload bytes, so two concurrent
+    /// publishers could write the same mapping at once (torn frames / data race).
+    write_lock: std::sync::Arc<Mutex<()>>,
 }
 
 #[cfg(windows)]
@@ -291,7 +375,14 @@ impl SharedMemoryBroker {
                 payload.len() as u32,
                 frame_seq,
             );
-            let name = {
+            // Strict byte budget (issue #103): a single publication may not exceed it
+            // either — refusing is safer than letting the ring grow past 96MB.
+            if size > SHARED_MEMORY_BYTE_BUDGET {
+                return Err(format!(
+                    "shared memory publication {size} bytes exceeds the {SHARED_MEMORY_BYTE_BUDGET} byte budget"
+                ));
+            }
+            let (name, memory, write_lock) = {
                 let mut slots = self
                     .slots
                     .lock()
@@ -307,10 +398,9 @@ impl SharedMemoryBroker {
                 // before its slot is recycled. Only once at slot-capacity or
                 // byte-budget do we reuse the least-recently-published slot that
                 // fits, giving ~RING_SLOTS intervening frames of read slack.
-                let live_bytes: usize =
-                    slots.iter().map(|slot| slot.capacity).sum();
+                let mut live_bytes: usize = slots.iter().map(|slot| slot.capacity).sum();
                 let pool_full = slots.len() >= SHARED_MEMORY_RING_SLOTS
-                    || live_bytes + size > SHARED_MEMORY_BYTE_BUDGET;
+                    || live_bytes.saturating_add(size) > SHARED_MEMORY_BYTE_BUDGET;
                 let pick = if pool_full {
                     slots
                         .iter()
@@ -321,74 +411,91 @@ impl SharedMemoryBroker {
                 } else {
                     None
                 };
-                let idx = match pick {
-                    Some(idx) => idx,
+                match pick {
+                    Some(idx) => {
+                        let slot = &mut slots[idx];
+                        slot.last_published = Instant::now();
+                        (
+                            slot.name.clone(),
+                            std::sync::Arc::clone(&slot.memory),
+                            std::sync::Arc::clone(&slot.write_lock),
+                        )
+                    }
                     None => {
-                        // Pool full but no slot fits: recycle the oldest slot
-                        // outright — even if undersized, the pool must always admit
-                        // the newest frame or a giant payload could starve the ring.
-                        let idx = if pool_full {
-                            slots
+                        // Enforce both budgets with a while loop (issue #103): evict the
+                        // oldest slots until a fresh mapping fits. The old single-shot
+                        // recycle ignored the new payload's larger capacity and could
+                        // leave the total above the 96MB budget.
+                        while !slots.is_empty()
+                            && (slots.len() >= SHARED_MEMORY_RING_SLOTS
+                                || live_bytes.saturating_add(size) > SHARED_MEMORY_BYTE_BUDGET)
+                        {
+                            let oldest = slots
                                 .iter()
                                 .enumerate()
                                 .min_by_key(|(_, slot)| slot.last_published)
                                 .map(|(idx, _)| idx)
-                                .unwrap_or(0)
-                        } else {
-                            slots.len()
-                        };
+                                .unwrap_or(0);
+                            live_bytes = live_bytes.saturating_sub(slots.remove(oldest).capacity);
+                        }
                         let generation =
                             NEXT_RING_GENERATION.fetch_add(1, Ordering::Relaxed);
                         // Grow/recycle with a NEW unique name — a client holding the
                         // previous mapping keeps its (stale but consistent) pages
                         // instead of seeing the object swapped under it.
                         let name = format!(
-                            "Local\\inframe-{prefix}-{}-s{idx}-g{generation}",
-                            std::process::id()
+                            "Local\\inframe-{prefix}-{}-s{}-g{generation}",
+                            std::process::id(),
+                            slots.len()
                         );
                         let memory = OwnedSharedMemory::create(&name, size)?;
+                        let write_lock = std::sync::Arc::new(Mutex::new(()));
                         let slot = RingSlot {
-                            name,
+                            name: name.clone(),
                             capacity: size,
                             memory: std::sync::Arc::new(memory),
                             last_published: Instant::now(),
+                            write_lock: std::sync::Arc::clone(&write_lock),
                         };
-                        if idx == slots.len() {
-                            slots.push(slot);
-                        } else {
-                            slots[idx] = slot;
-                        }
-                        idx
+                        slots.push(slot);
+                        (
+                            name,
+                            std::sync::Arc::clone(
+                                &slots.last().expect("slot just pushed").memory,
+                            ),
+                            write_lock,
+                        )
                     }
-                };
-                let slot = &mut slots[idx];
-                slot.last_published = Instant::now();
-                slot.name.clone()
+                }
             };
 
-            // Publish into the picked slot (seqlock discipline):
-            // 1. poison the header magic so any in-flight reader rejects the frame,
-            // 2. copy payload, 3. release-fence, 4. write the full valid header last.
-            // A reader validating magic/width/height/seq can never observe a new
-            // header paired with stale payload bytes.
-            let memory = {
-                let slots = self
-                    .slots
-                    .lock()
-                    .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
-                slots
-                    .iter()
-                    .find(|slot| slot.name == name)
-                    .map(|slot| std::sync::Arc::clone(&slot.memory))
-                    .ok_or_else(|| "ring slot vanished during publish".to_string())?
-            };
-            // SAFETY: slots are exclusively owned through the broker mutex while
-            // publishing; readers hold their own Arc and only ever read.
-            memory.write_at(0, &[0u8; 4])?;
-            std::sync::atomic::fence(Ordering::Release);
-            memory.write_at(SHARED_MEMORY_HEADER_BYTES, payload)?;
-            std::sync::atomic::fence(Ordering::Release);
-            memory.write_at(0, &header)?;
+            // Per-slot write lock: only one publisher mutates this mapping at a time
+            // (issue #103). Readers rely on the seqlock below.
+            let _write_guard = write_lock
+                .lock()
+                .map_err(|_| "ring slot write lock poisoned".to_string())?;
+
+            // Seqlock publication (issue #103):
+            // 1. store an odd sequence so seqlock readers know a publish is in flight,
+            // 2. poison the header magic so non-seqlock readers also reject the frame,
+            // 3. copy payload, 4. write the header fields (0..36) last,
+            // 5. store the next even sequence with Release ordering.
+            // `frameSeq` keeps its documented offset (28..36); the sequence lives in
+            // the previously reserved 36..40 bytes so runtime parsers stay compatible.
+            let odd = memory.seqlock_load(Ordering::Relaxed).wrapping_add(1) | 1;
+            memory.seqlock_store(odd, Ordering::Release);
+            let write_result = (|| -> Result<(), String> {
+                memory.write_at(0, &[0u8; 4])?;
+                std::sync::atomic::fence(Ordering::Release);
+                memory.write_at(SHARED_MEMORY_HEADER_BYTES, payload)?;
+                std::sync::atomic::fence(Ordering::Release);
+                memory.write_at(0, &header[..SHARED_MEMORY_FIELDS_BYTES])?;
+                std::sync::atomic::fence(Ordering::Release);
+                Ok(())
+            })();
+            // Always publish an even sequence, even on failure, so readers never wedge.
+            memory.seqlock_store(odd.wrapping_add(1), Ordering::Release);
+            write_result?;
 
             let descriptor = SharedMemoryDescriptor {
                 name,
@@ -416,6 +523,7 @@ impl SharedMemoryBroker {
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
+            self.retire_expired();
             // Clone the Arc under the lock, copy outside it (issue #77): multi-megabyte
             // memcpy inside the mutex blocked every concurrent frame publication.
             let memory = {
@@ -440,6 +548,7 @@ impl SharedMemoryBroker {
     pub fn retained_count(&self) -> usize {
         #[cfg(windows)]
         {
+            self.retire_expired();
             self.slots
                 .lock()
                 .map(|slots| slots.len())
@@ -448,6 +557,15 @@ impl SharedMemoryBroker {
         #[cfg(not(windows))]
         {
             0
+        }
+    }
+
+    /// Drops mappings whose retention window elapsed (issue #103 cleanup). Callers
+    /// that already hold an `Arc` keep their mapping alive until they finish reading.
+    #[cfg(windows)]
+    fn retire_expired(&self) {
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.retain(|slot| slot.last_published.elapsed() < self.ttl);
         }
     }
 }
@@ -473,5 +591,55 @@ mod tests {
         assert_eq!(i32::from_le_bytes(header[20..24].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 1024);
         assert_eq!(u64::from_le_bytes(header[28..36].try_into().unwrap()), 77);
+        // The seqlock counter occupies 36..40 and is not part of the frame fields.
+        assert_eq!(SHARED_MEMORY_SEQLOCK_OFFSET, 36);
+        assert_eq!(header[SHARED_MEMORY_SEQLOCK_OFFSET..40], [0, 0, 0, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_read_roundtrip_uses_same_user_dacl_and_even_seqlock() {
+        let broker = SharedMemoryBroker::new();
+        let payload = vec![7u8; 64];
+        let descriptor = broker
+            .publish("test", "mask8", 8, 8, -4, 6, 42, &payload)
+            .expect("same-user DACL publication must succeed");
+        assert_eq!(descriptor.frame_seq, 42);
+        let bytes = broker
+            .read(&descriptor.name)
+            .expect("read must not fail")
+            .expect("mapping must be retained");
+        assert_eq!(bytes.len(), SHARED_MEMORY_HEADER_BYTES + payload.len());
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHARED_MEMORY_MAGIC);
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 42);
+        assert_eq!(&bytes[SHARED_MEMORY_HEADER_BYTES..], &payload[..]);
+        let seq = u32::from_le_bytes(
+            bytes[SHARED_MEMORY_SEQLOCK_OFFSET..40].try_into().unwrap(),
+        );
+        assert_eq!(seq % 2, 0, "seqlock must rest on an even sequence after publish");
+
+        // Fill the 8-slot ring and publish beyond it so a slot is reused: the seqlock
+        // sequence must keep advancing on that mapping (never reset by the header write).
+        let mut last = descriptor;
+        for frame_seq in 43..53u64 {
+            last = broker
+                .publish("test", "mask8", 8, 8, -4, 6, frame_seq, &payload)
+                .expect("follow-up publication must succeed");
+        }
+        let bytes = broker
+            .read(&last.name)
+            .expect("read must not fail")
+            .expect("mapping must be retained");
+        let seq2 = u32::from_le_bytes(
+            bytes[SHARED_MEMORY_SEQLOCK_OFFSET..40].try_into().unwrap(),
+        );
+        assert_eq!(seq2 % 2, 0);
+        assert!(
+            seq2 > seq,
+            "a reused ring slot must advance its seqlock (first {seq}, reused {seq2})"
+        );
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 52);
+        // The ring never exceeds its slot cap.
+        assert!(broker.retained_count() <= 8);
     }
 }

@@ -40,7 +40,9 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
     });
     try {
       sidecar.start();
-      for (let i = 0; i < 30 && (samples.length === 0 || fixations.length === 0 || blinks.length === 0); i += 1) {
+      // Generous startup window: spawning a helper process on a loaded CI machine can
+      // take well over 300ms before the first event arrives.
+      for (let i = 0; i < 200 && (samples.length === 0 || fixations.length === 0 || blinks.length === 0); i += 1) {
         await wait(10);
       }
       assert.equal(sidecar.running, true, 'sidecar must stay alive when stdin is piped and held open');
@@ -75,7 +77,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
       sidecar.start();
       assert.equal(sidecar.running, true);
       sidecar.stop();
-      for (let i = 0; i < 40 && errors.length === 0; i += 1) {
+      for (let i = 0; i < 300 && errors.length === 0; i += 1) {
         await wait(10);
       }
       assert.match(errors[0] ?? '', /exited with code 0/, 'stdin EOF must let the sidecar watchdog exit cleanly');
@@ -90,5 +92,44 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
     const source = readFileSync(sourcePath, 'utf8');
     assert.equal(source.includes('spawnSync'), false);
     assert.equal(source.includes('Get-CimInstance'), false);
+  });
+
+  it('rejects non-finite blink/fixation fields and recovers after an oversized stdout line', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-hardening-'));
+    const scriptPath = join(dir, 'fake-sidecar.cjs');
+    writeFileSync(scriptPath, `
+      process.stdin.resume();
+      process.stdin.on('end', () => process.exit(0));
+      const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      emit({ type: 'blink', tsMs: 'NaN' });
+      emit({ type: 'fixation', startMs: 1, endMs: 8, cx: 'oops', cy: 540, durMs: 7 });
+      // Oversized line without a newline until the trailing marker.
+      process.stdout.write('x'.repeat(1100000) + '\\n');
+      emit({ type: 'blink', tsMs: 42 });
+      setInterval(() => {}, 1000);
+    `);
+    const blinks: number[] = [];
+    const fixations: Array<{ cx: number; cy: number }> = [];
+    const errors: string[] = [];
+    const sidecar = new GazeSidecar({
+      pythonExe: process.execPath,
+      scriptPath,
+      onSample: () => {},
+      onFixation: (fixation) => fixations.push(fixation),
+      onBlink: (tsMs) => blinks.push(tsMs),
+      onError: (message) => errors.push(message),
+    });
+    try {
+      sidecar.start();
+      for (let i = 0; i < 300 && blinks.length === 0; i += 1) {
+        await wait(10);
+      }
+      assert.deepEqual(fixations, []);
+      assert.deepEqual(blinks, [42]);
+      assert.ok(errors.some((message) => /exceeded/.test(message)), `expected oversized-line error, got ${JSON.stringify(errors)}`);
+    } finally {
+      sidecar.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

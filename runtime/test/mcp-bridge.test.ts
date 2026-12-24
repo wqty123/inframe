@@ -105,7 +105,8 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
           },
         },
       }));
-      assert.equal(painted.json.result.structuredContent.activeOverlays.length, 1);
+      assert.equal(painted.json.result.structuredContent.ok, true);
+      assert.equal(painted.json.result.structuredContent.paintId, 'patch-1');
 
       const observed = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
         name: 'inframe.observe',
@@ -283,7 +284,9 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
           },
         },
       }));
-      assert.equal(begin.json.result.structuredContent.activeOverlays[0].content, 'first');
+      assert.equal(begin.json.result.structuredContent.ok, true);
+      const beginOverlay = rt.overlay.get('stream:mcp');
+      assert.equal(beginOverlay?.op === 'upsert' && beginOverlay.content, 'first');
       const delta = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
         name: 'inframe.paint',
         arguments: {
@@ -291,14 +294,18 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
           trace: { t_prefill: 3, t_decode: 4, fresh_prefill_tokens: 10, cached_prefill_tokens: 90 },
         },
       }));
-      assert.equal(delta.json.result.structuredContent.activeOverlays[0].content, 'first token');
+      assert.equal(delta.json.result.structuredContent.ok, true);
+      const deltaOverlay = rt.overlay.get('stream:mcp');
+      assert.equal(deltaOverlay?.op === 'upsert' && deltaOverlay.content, 'first token');
       assert.equal(rt.traces.latest()?.t_prefill, 3);
       assert.equal(rt.traces.latest()?.cached_prefill_tokens, 90);
       const ready = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
         name: 'inframe.paint',
         arguments: { op: { op: 'ready', streamId: 'stream:mcp', contentDelta: ' done' } },
       }));
-      assert.equal(ready.json.result.structuredContent.activeOverlays[0].content, 'first token done');
+      assert.equal(ready.json.result.structuredContent.ok, true);
+      const readyOverlay = rt.overlay.get('stream:mcp');
+      assert.equal(readyOverlay?.op === 'upsert' && readyOverlay.content, 'first token done');
       assert.equal(rt.spatialLayerFS.status('screen', 'main')?.entries.length, 1);
     } finally {
       await handle.close();

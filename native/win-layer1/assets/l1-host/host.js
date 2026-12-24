@@ -20,6 +20,31 @@
   let hitReportQueued = false;
   let mermaidSerial = 0;
 
+  // Payload ceilings (issue #97): model/content-controlled markup is bounded both
+  // in bytes and in node count so a hostile or runaway payload cannot stall the
+  // L1 compositor or exhaust WebView memory.
+  const SANITIZE_LIMITS = {
+    htmlChars: 256 * 1024,
+    svgChars: 512 * 1024,
+    maxNodes: 2000,
+    textChars: 512 * 1024,
+    mermaidChars: 64 * 1024,
+    imageChars: 8 * 1024 * 1024,
+  };
+  // Strict allow-lists for html_fragment (issue #97). Anything outside is dropped
+  // by DOMPurify instead of relying on a blacklist.
+  const HTML_ALLOWED_TAGS = ['a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre', 'q', 's', 'small', 'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'u', 'ul'];
+  // No href/target: a fragment link must not navigate the overlay WebView away
+  // from the host page. Anchor tags remain as inline text.
+  const HTML_ALLOWED_ATTR = ['title', 'alt', 'class', 'colspan', 'rowspan', 'start', 'lang', 'dir', 'src', 'width', 'height'];
+  const SVG_ALLOWED_TAGS = ['svg', 'g', 'defs', 'marker', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'tspan', 'title', 'desc', 'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'pattern', 'use', 'symbol', 'image'];
+  const SVG_ALLOWED_ATTR = ['xmlns', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'transform', 'opacity', 'class', 'text-anchor', 'font-size', 'font-family', 'font-weight', 'font-style', 'dominant-baseline', 'preserveAspectRatio', 'marker-end', 'marker-start', 'marker-mid', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility', 'display', 'shape-rendering', 'paint-order', 'aria-hidden', 'role', 'focusable', 'style'];
+  // Inline CSS that may survive sanitization (SVG/Mermaid presentation only).
+  // Position/z-index/cursor/etc. are intentionally absent: a payload must never
+  // escape its declared rect with position:fixed (issue #97).
+  const SAFE_CSS_PROPERTIES = new Set(['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'opacity', 'color', 'font-size', 'font-family', 'font-weight', 'font-style', 'text-anchor', 'dominant-baseline', 'marker-start', 'marker-mid', 'marker-end', 'shape-rendering', 'paint-order', 'stop-color', 'stop-opacity', 'visibility', 'display', 'background-color', 'border-color', 'border-width', 'border-style']);
+  const vendorLoads = new Map();
+
   function bridge() {
     return window.chrome && window.chrome.webview ? window.chrome.webview : null;
   }
@@ -133,6 +158,31 @@
     if (Number.isFinite(fontScale)) element.style.setProperty('--l1-font-scale', String(clamp(fontScale, 0.75, 1.5)));
   }
 
+  // Per-component polarity/accent (issue #124): a left-dark/right-light desktop can
+  // show different host backgrounds in one frame, so optical blending, canvas
+  // colors and selected states read the owning component's sampled theme.
+  function componentPolarity(component) {
+    const style = isPlainObject(component?.style) ? component.style : {};
+    const host = isPlainObject(component?.host) ? component.host : {};
+    const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
+    if (rgbInput !== undefined) {
+      const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
+      const polarity = host.hostPolarity ?? host.polarity ?? style.polarity ?? polarityForRgb(hostBgRgb);
+      return polarity === 'light' ? 'light' : 'dark';
+    }
+    return state.theme.polarity;
+  }
+
+  function componentAccentRgb(component) {
+    const style = isPlainObject(component?.style) ? component.style : {};
+    const host = isPlainObject(component?.host) ? component.host : {};
+    return normalizeRgb(host.accentRgb ?? style.accentRgb ?? state.theme.accentRgb, state.theme.accentRgb);
+  }
+
+  function rgbTupleCss(rgb) {
+    return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+  }
+
   function paintId(component) {
     return String(component.id ?? component.streamId ?? component.cardId ?? '');
   }
@@ -147,23 +197,19 @@
     return null;
   }
 
-  // Layout scale (issue #73/#91 measured on PMv2 host): the composition
-  // controller's output is NOT DPI-scaled by DWM — one CSS px lands on one
-  // physical composition pixel. Paint/layout coordinates are physical px, so
-  // the correct mapping is identity. window.devicePixelRatio remains the
-  // browser's rendering density only — using it for layout double-shrinks
-  // geometry by exactly the display scale factor.
-  function layoutScale() {
-    // Measured ground truth (verification battery, capture-aperture build): a card at
-    // css (300,600) composited at physical (375,750) — exactly devicePixelRatio x — so
-    // WebView2 composition output IS dpi-scaled and layout must divide by dpr. An
-    // earlier "identity mapping" experiment misread a loose visual description as a
-    // position bug; the divide-by-dpr behavior was correct all along.
+  // Layout scale (issue #73/#91 measured on PMv2 host): WebView2 composition
+  // output IS dpi-scaled, so paint/layout physical coordinates divide by DPR.
+  // Mixed-DPI multi-monitor (issue #113): a component may carry its own
+  // devicePixelRatio/layoutScale (and layout_sync patches may carry dpr) because
+  // the monitor under a component is not necessarily the WebView's primary DPR.
+  function layoutScale(component) {
+    const explicit = finiteNumber(component?.devicePixelRatio ?? component?.layoutScale ?? component?.dpr);
+    if (explicit !== null && explicit > 0.25 && explicit < 8) return explicit;
     return window.devicePixelRatio || 1;
   }
 
-  function cssRect(rect, coordinateSpace) {
-    const scale = coordinateSpace === 'viewportCssPixels' ? 1 : layoutScale();
+  function cssRect(rect, coordinateSpace, component) {
+    const scale = coordinateSpace === 'viewportCssPixels' ? 1 : layoutScale(component);
     return {
       x: Number(rect.x) / scale,
       y: Number(rect.y) / scale,
@@ -178,7 +224,7 @@
       element.classList.add('is-flow');
       return;
     }
-    const css = cssRect(rect, component.rectCoordinateSpace);
+    const css = cssRect(rect, component.rectCoordinateSpace, component);
     element.style.left = `${css.x}px`;
     element.style.top = `${css.y}px`;
     element.style.width = `${Math.max(1, css.width)}px`;
@@ -253,6 +299,16 @@
   function appendRichText(target, text) {
     const source = String(text ?? '');
     const pattern = /(\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g;
+    // KaTeX is lazy-loaded (issue #124): if math tokens are present before the
+    // vendor bundle arrives, show plain text now and re-render once it lands.
+    if (!window.katex && /\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/.test(source)) {
+      ensureKatex().then((ok) => {
+        if (!ok || !target.isConnected) return;
+        target.textContent = '';
+        appendRichText(target, source);
+        queueHitReport();
+      });
+    }
     let last = 0;
     for (const match of source.matchAll(pattern)) {
       if (match.index > last) target.appendChild(document.createTextNode(source.slice(last, match.index)));
@@ -688,15 +744,6 @@
     search.type = 'search';
     search.placeholder = 'Filter…';
     search.value = ts.filter;
-    search.addEventListener('input', () => {
-      ts.filter = search.value;
-      const needle = search.value.trim().toLowerCase();
-      wrap.querySelectorAll('tbody tr').forEach((row) => {
-        row.style.display = !needle || row.textContent.toLowerCase().includes(needle) ? '' : 'none';
-      });
-      sendUiEvent(component.id, 'table_filter', { value: search.value });
-      queueHitReport();
-    });
     toolbar.appendChild(search);
     wrap.appendChild(toolbar);
 
@@ -716,6 +763,8 @@
             ts.ascending = true;
           }
           sendUiEvent(component.id, 'table_sort', { columnIndex: index, ascending: ts.ascending });
+          // `ts.filter` is preserved on tableState: refreshComponent re-renders
+          // the sorted rows through the same filter (issue #113).
           refreshComponent(component.id);
         });
         th.appendChild(button);
@@ -728,27 +777,80 @@
     table.appendChild(thead);
 
     const tbody = document.createElement('tbody');
-    const rows = [...spec.rows];
+    // Each row keeps its source index so edits/sorts/filters stay addressable
+    // against the original component.table.rows array.
+    const entries = spec.rows.map((values, sourceIndex) => ({ sourceIndex, values: [...values] }));
+    const needle = ts.filter.trim().toLowerCase();
+    const visibleEntries = entries.filter((entry) => !needle || entry.values.some((cell) => cell.toLowerCase().includes(needle)));
+    const rows = [...visibleEntries];
     if (ts.sortIndex >= 0) {
       rows.sort((a, b) => {
-        const cmp = String(a[ts.sortIndex] ?? '').localeCompare(String(b[ts.sortIndex] ?? ''), undefined, { numeric: true, sensitivity: 'base' });
+        const cmp = String(a.values[ts.sortIndex] ?? '').localeCompare(String(b.values[ts.sortIndex] ?? ''), undefined, { numeric: true, sensitivity: 'base' });
         return ts.ascending ? cmp : -cmp;
       });
     }
-    rows.forEach((row, rowIndex) => {
-      const tr = hit(document.createElement('tr'), 'table_row_click', `row:${rowIndex}`, { rowIndex });
-      tr.addEventListener('click', () => sendUiEvent(component.id, 'table_row_click', { rowIndex, values: row }));
+
+    rows.forEach((entry) => {
+      const tr = hit(document.createElement('tr'), 'table_row_click', `row:${entry.sourceIndex}`, { rowIndex: entry.sourceIndex });
+      tr.dataset.sourceRowIndex = String(entry.sourceIndex);
+      tr.addEventListener('click', () => sendUiEvent(component.id, 'table_row_click', { rowIndex: entry.sourceIndex, values: [...entry.values] }));
       spec.columns.forEach((_column, columnIndex) => {
         const td = document.createElement('td');
-        td.textContent = row[columnIndex] ?? '';
-        hit(td, 'table_cell_inspect', `cell:${rowIndex}:${columnIndex}`, { rowIndex, columnIndex });
+        const initialValue = entry.values[columnIndex] ?? '';
+        td.textContent = initialValue;
+        hit(td, 'table_cell_inspect', `cell:${entry.sourceIndex}:${columnIndex}`, { rowIndex: entry.sourceIndex, columnIndex });
+        // Inline cell editing (issue #113): contenteditable commits on blur/Enter,
+        // Escape reverts, and the committed value is reported back as table_edit.
+        td.contentEditable = 'true';
+        td.spellcheck = false;
+        td.dataset.editable = 'true';
+        let editingBase = initialValue;
+        let cancelled = false;
+        td.addEventListener('click', (event) => event.stopPropagation());
+        td.addEventListener('pointerdown', (event) => event.stopPropagation());
+        td.addEventListener('focus', () => {
+          editingBase = entry.values[columnIndex] ?? '';
+          cancelled = false;
+        });
+        td.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            td.blur();
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelled = true;
+            td.textContent = editingBase;
+            td.blur();
+          }
+        });
+        td.addEventListener('blur', () => {
+          if (cancelled) return;
+          const value = String(td.textContent ?? '');
+          const previous = entry.values[columnIndex] ?? '';
+          if (value === previous) return;
+          entry.values[columnIndex] = value;
+          const backing = component.table;
+          if (backing && Array.isArray(backing.rows) && Array.isArray(backing.rows[entry.sourceIndex])) {
+            backing.rows[entry.sourceIndex][columnIndex] = value;
+          }
+          const payload = {
+            rowIndex: entry.sourceIndex,
+            columnIndex,
+            column: spec.columns[columnIndex] ?? '',
+            value,
+            previousValue: previous,
+            source: 'contenteditable',
+          };
+          sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: payload });
+          queueHitReport();
+        });
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
     });
     if (!rows.length) {
       const tr = document.createElement('tr');
-      const td = el('td', 'l1-table-empty', 'No rows');
+      const td = el('td', 'l1-table-empty', needle ? 'No matching rows' : 'No rows');
       td.colSpan = spec.columns.length;
       tr.appendChild(td);
       tbody.appendChild(tr);
@@ -756,49 +858,172 @@
     table.appendChild(tbody);
     scroll.appendChild(table);
     wrap.appendChild(scroll);
+
+    search.addEventListener('input', () => {
+      ts.filter = search.value;
+      const filterNeedle = search.value.trim().toLowerCase();
+      tbody.querySelectorAll('tr').forEach((row) => {
+        if (row.dataset.sourceRowIndex === undefined) return;
+        const sourceIndex = Number(row.dataset.sourceRowIndex);
+        const entry = entries.find((item) => item.sourceIndex === sourceIndex);
+        const matches = !filterNeedle || (entry ? entry.values.some((cell) => cell.toLowerCase().includes(filterNeedle)) : row.textContent.toLowerCase().includes(filterNeedle));
+        row.style.display = matches ? '' : 'none';
+      });
+      sendUiEvent(component.id, 'table_filter', { value: search.value });
+      queueHitReport();
+    });
     return wrap;
   }
 
-  // Whitelist sanitization (issue #97): DOMPurify (MIT, vendored offline) replaces
-  // the old blacklist — covering xlink:href/formaction/style-escape and SVG vectors.
-  // FORBID_TAGS keeps the component inside its declared rect: nothing may escape
-  // into fixed/overlay positioning contexts or inject document-level style.
-  function sanitizeHtml(html) {
-    const input = String(html ?? '');
-    if (typeof DOMPurify !== 'undefined' && DOMPurify.sanitize) {
-      return DOMPurify.sanitize(input, {
-        FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'select', 'button', 'audio', 'video', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
-        FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'style'],
-        ALLOW_DATA_ATTR: false,
-        SAFE_FOR_TEMPLATES: true,
-      });
-    }
-    // Fallback when the vendored bundle is missing: strip everything risky by
-    // dropping the payload entirely rather than rendering unsanitized HTML —
-    // fail closed, never half-clean.
-    return '';
+  // -----------------------------------------------------------------------
+  // Lazy vendor loading (issue #112/#124): katex.min.js (270KB) and
+  // mermaid.min.js (3.5MB) are injected on first use instead of blocking the
+  // first frame and host_ready. DOMPurify stays eager in index.html because
+  // sanitization must be ready before any payload mounts.
+  // -----------------------------------------------------------------------
+  function loadVendorScript(key, src, readyCheck) {
+    if (readyCheck()) return Promise.resolve(true);
+    if (vendorLoads.has(key)) return vendorLoads.get(key);
+    const pending = new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.dataset.l1Vendor = key;
+      script.addEventListener('load', () => resolve(Boolean(readyCheck())), { once: true });
+      script.addEventListener('error', () => { vendorLoads.delete(key); resolve(false); }, { once: true });
+      document.head.appendChild(script);
+    });
+    vendorLoads.set(key, pending);
+    return pending;
   }
 
-  // SVG-flavored sanitization for mermaid/figure output: same whitelist engine but
-  // keeps SVG primitives while still stripping scripts, events and foreignObject.
-  function sanitizeSvg(svg) {
-    const input = String(svg ?? '');
-    if (typeof DOMPurify !== 'undefined' && DOMPurify.sanitize) {
-      return DOMPurify.sanitize(input, {
-        USE_PROFILES: { svg: true, svgFilters: true },
-        FORBID_TAGS: ['foreignObject', 'style'],
-        FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href'],
-        ALLOW_DATA_ATTR: false,
-      });
+  function ensureKatex() {
+    return loadVendorScript('katex', './vendor/katex/katex.min.js', () => Boolean(window.katex));
+  }
+
+  function ensureMermaid() {
+    return loadVendorScript('mermaid', './vendor/mermaid/mermaid.min.js', () => Boolean(window.mermaid));
+  }
+
+  // -----------------------------------------------------------------------
+  // Output sanitization (issue #97/#112/#124): DOMPurify 3.2.4 (vendored offline)
+  // with strict allow-lists for html_fragment, figure SVG and Mermaid output.
+  // Inline style is filtered to presentation-only properties so payloads cannot
+  // use position:fixed/inset/z-index to escape their declared component rect.
+  // Payloads are capped by byte size and node count; oversized input fails closed
+  // to plain text instead of reaching the DOM.
+  // -----------------------------------------------------------------------
+  function sanitizeCssValue(value) {
+    const input = String(value ?? '');
+    // Reject anything that could reference external resources or run script via
+    // legacy CSS expressions/url()/var() indirection.
+    if (/url\s*\(|expression\s*\(|javascript:|@import|behavior\s*:|-moz-binding/i.test(input)) return null;
+    const kept = [];
+    for (const declaration of input.split(';')) {
+      const colon = declaration.indexOf(':');
+      if (colon < 0) continue;
+      const prop = declaration.slice(0, colon).trim().toLowerCase();
+      const val = declaration.slice(colon + 1).trim();
+      if (!prop || !val) continue;
+      if (!SAFE_CSS_PROPERTIES.has(prop)) continue;
+      if (/position|inset|z-index|transform|translate|calc\s*\(|var\s*\(|!important/i.test(val)) continue;
+      kept.push(`${prop}: ${val}`);
     }
-    return '';
+    return kept.join('; ');
+  }
+
+  function enforceSanitizedTree(fragment, options = {}) {
+    const maxNodes = options.maxNodes ?? SANITIZE_LIMITS.maxNodes;
+    const allowStyle = options.allowStyle === true;
+    const elements = [...fragment.querySelectorAll('*')];
+    if (elements.length > maxNodes) {
+      for (const node of elements.slice(maxNodes)) node.remove();
+    }
+    let textBudget = SANITIZE_LIMITS.textChars;
+    for (const node of [...fragment.querySelectorAll('*')]) {
+      if (node.hasAttribute('style')) {
+        const safe = allowStyle ? sanitizeCssValue(node.getAttribute('style')) : null;
+        if (safe) node.setAttribute('style', safe);
+        else node.removeAttribute('style');
+      }
+      // Defense in depth: strip any event handler or fixed-position escape that
+      // might arrive through a future sanitizer gap.
+      for (const attr of [...node.attributes]) {
+        const name = attr.name.toLowerCase();
+        const value = String(attr.value || '');
+        if (name.startsWith('on')) node.removeAttribute(attr.name);
+        else if (name === 'style' && /position\s*:\s*fixed|position\s*:\s*absolute/i.test(value)) node.removeAttribute('style');
+        else if ((name === 'src' || name === 'href' || name === 'xlink:href' || name === 'img src') && /^\s*(javascript|vbscript|data:text\/html)/i.test(value)) node.removeAttribute(attr.name);
+      }
+      const textLength = node.textContent ? node.textContent.length : 0;
+      if (textLength > textBudget) {
+        // Collapse runaway text payloads to a bounded excerpt.
+        const keep = Math.max(0, textBudget);
+        node.textContent = (node.textContent ?? '').slice(0, keep);
+        textBudget = 0;
+      } else {
+        textBudget -= textLength;
+      }
+    }
+    return fragment;
+  }
+
+  function sanitizeWithPolicy(input, purifyConfig, options = {}) {
+    const source = String(input ?? '');
+    if (!source) return '';
+    if (typeof DOMPurify === 'undefined' || !DOMPurify.sanitize) return '';
+    const limit = options.maxChars ?? SANITIZE_LIMITS.htmlChars;
+    // Oversized payloads fail closed: truncating halfway through markup leaves
+    // unbalanced tags and still costs parse time for the truncated prefix.
+    if (source.length > limit) return '';
+    let clean = '';
+    try {
+      clean = DOMPurify.sanitize(source, purifyConfig);
+    } catch {
+      return '';
+    }
+    const template = document.createElement('template');
+    template.innerHTML = String(clean ?? '');
+    enforceSanitizedTree(template.content, options);
+    return template.innerHTML;
+  }
+
+  function sanitizeHtml(html) {
+    return sanitizeWithPolicy(html, {
+      ALLOWED_TAGS: HTML_ALLOWED_TAGS,
+      ALLOWED_ATTR: HTML_ALLOWED_ATTR,
+      FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'input', 'textarea', 'select', 'button', 'audio', 'video', 'source', 'track', 'canvas', 'svg', 'math', 'template', 'noscript'],
+      FORBID_ATTR: ['style', 'id', 'name', 'srcdoc', 'formaction', 'xlink:href', 'onerror', 'onload', 'onclick', 'target'],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+      SAFE_FOR_TEMPLATES: true,
+      KEEP_CONTENT: true,
+    }, { maxChars: SANITIZE_LIMITS.htmlChars, maxNodes: SANITIZE_LIMITS.maxNodes, allowStyle: false });
+  }
+
+  // SVG-flavored sanitization for figure SVG and Mermaid output: strict whitelist
+  // of SVG primitives/attributes (no foreignObject, script, event handlers or
+  // external href) plus presentation-only inline style filtering.
+  function sanitizeSvg(svg) {
+    return sanitizeWithPolicy(svg, {
+      ALLOWED_TAGS: SVG_ALLOWED_TAGS,
+      ALLOWED_ATTR: SVG_ALLOWED_ATTR,
+      FORBID_TAGS: ['foreignObject', 'script', 'style', 'iframe', 'object', 'embed', 'audio', 'video'],
+      FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'href', 'onerror', 'onload', 'onclick', 'id', 'name'],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+      SAFE_FOR_TEMPLATES: true,
+    }, { maxChars: SANITIZE_LIMITS.svgChars, maxNodes: SANITIZE_LIMITS.maxNodes, allowStyle: true });
   }
 
   function renderFigure(component) {
     const spec = isPlainObject(component.figure) ? component.figure : {};
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const format = String(spec.format ?? diagram.format ?? '').toLowerCase();
-    const content = String(spec.content ?? diagram.content ?? component.content ?? '');
+    const rawContent = String(spec.content ?? diagram.content ?? component.content ?? '');
+    // Figure payloads are size-capped (issue #97): a multi-MB data URL would stall
+    // the compositor and is rejected rather than partially decoded.
+    const content = rawContent.length > SANITIZE_LIMITS.imageChars ? '' : rawContent;
     const wrap = el('div', 'l1-figure');
     const img = document.createElement('img');
     img.alt = String(spec.alt ?? spec.caption ?? component.content ?? 'figure');
@@ -815,7 +1040,7 @@
     } else if (content) {
       imageError = 'figure image reference is not directly renderable by the offline host; provide SVG/data-image content or extend the daemon bridge';
     }
-    if (spec.opticalBlend !== false) img.classList.add(state.theme.polarity === 'dark' ? 'blend-invert' : 'blend-multiply');
+    if (spec.opticalBlend !== false) img.classList.add(componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply');
     img.addEventListener('load', queueHitReport);
     if (img.src) wrap.appendChild(img);
     if (imageError) wrap.appendChild(el('div', 'l1-error', imageError));
@@ -828,6 +1053,22 @@
     return wrap;
   }
 
+  function renderMathInto(wrap, tex, component) {
+    wrap.textContent = '';
+    try {
+      window.katex.render(tex, wrap, {
+        throwOnError: false,
+        displayMode: component.displayMode !== false,
+        strict: 'warn',
+        maxSize: 20,
+        maxExpand: 200,
+      });
+    } catch (error) {
+      wrap.textContent = tex;
+      wrap.appendChild(el('div', 'l1-error', String(error)));
+    }
+  }
+
   function renderMath(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const tex = String(component.math ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
@@ -837,48 +1078,48 @@
       return wrap;
     }
     if (window.katex) {
-      try {
-        window.katex.render(tex, wrap, {
-          throwOnError: false,
-          displayMode: component.displayMode !== false,
-          strict: 'warn',
-        });
-      } catch (error) {
-        wrap.textContent = tex;
-        wrap.appendChild(el('div', 'l1-error', String(error)));
-      }
+      renderMathInto(wrap, tex, component);
     } else {
+      // Lazy KaTeX (issue #124): show the source immediately, then swap in the
+      // typeset formula once the vendor bundle has loaded.
       wrap.textContent = tex;
+      ensureKatex().then((ok) => {
+        if (!ok || !wrap.isConnected) return;
+        renderMathInto(wrap, tex, component);
+        queueHitReport();
+      });
     }
     return wrap;
   }
 
-  function renderMermaid(component) {
-    const diagram = isPlainObject(component.diagram) ? component.diagram : {};
-    const code = String(component.mermaid ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
-    const wrap = el('div', 'l1-mermaid');
-    if (!code.trim()) {
-      wrap.appendChild(el('div', 'l1-error', 'empty Mermaid payload'));
-      return wrap;
-    }
-    if (!window.mermaid) {
-      wrap.appendChild(el('pre', 'l1-body-text', code));
-      return wrap;
-    }
+  function runMermaidRender(wrap, code, component) {
     const serial = ++mermaidSerial;
     const renderId = `l1-mermaid-${serial}`;
+    // securityLevel strict + no HTML labels (foreignObject is forbidden by the
+    // strict SVG allow-list); bounded text/edges stop render-time blowups.
     window.mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
-      theme: state.theme.polarity === 'dark' ? 'dark' : 'neutral',
+      maxTextSize: 60000,
+      maxEdges: 500,
+      htmlLabels: false,
+      theme: componentPolarity(component) === 'dark' ? 'dark' : 'neutral',
+      flowchart: { htmlLabels: false, useMaxWidth: true },
+      sequence: { useMaxWidth: true },
     });
-    wrap.appendChild(el('div', 'l1-muted', 'Rendering diagram…'));
     window.mermaid.render(renderId, code).then((result) => {
       if (!wrap.isConnected) return;
       wrap.textContent = '';
       const container = document.createElement('div');
+      // Mermaid output is untrusted markup too: sanitize through the same strict
+      // SVG whitelist before it touches the DOM (issue #97).
       container.innerHTML = sanitizeSvg(result.svg);
-      wrap.appendChild(container);
+      if (!container.firstChild) {
+        wrap.appendChild(el('div', 'l1-error', 'Mermaid output was rejected by sanitization'));
+        wrap.appendChild(el('pre', 'l1-body-text', code));
+      } else {
+        wrap.appendChild(container);
+      }
       queueHitReport();
     }).catch((error) => {
       if (!wrap.isConnected) return;
@@ -886,12 +1127,45 @@
       wrap.appendChild(el('div', 'l1-error', `Mermaid render failed: ${error?.message ?? error}`));
       wrap.appendChild(el('pre', 'l1-body-text', code));
     });
+  }
+
+  function renderMermaid(component) {
+    const diagram = isPlainObject(component.diagram) ? component.diagram : {};
+    const rawCode = String(component.mermaid ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
+    const wrap = el('div', 'l1-mermaid');
+    if (!rawCode.trim()) {
+      wrap.appendChild(el('div', 'l1-error', 'empty Mermaid payload'));
+      return wrap;
+    }
+    if (rawCode.length > SANITIZE_LIMITS.mermaidChars) {
+      wrap.appendChild(el('div', 'l1-error', 'Mermaid payload exceeds the 64KB host limit'));
+      return wrap;
+    }
+    // Drop control characters that can confuse the Mermaid lexer without changing
+    // normal diagram sources.
+    const code = rawCode.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+    if (!window.mermaid) {
+      wrap.appendChild(el('div', 'l1-muted', 'Loading diagram renderer…'));
+      ensureMermaid().then((ok) => {
+        if (!wrap.isConnected) return;
+        wrap.textContent = '';
+        if (!ok) {
+          wrap.appendChild(el('div', 'l1-error', 'Mermaid renderer unavailable offline'));
+          wrap.appendChild(el('pre', 'l1-body-text', code));
+          return;
+        }
+        runMermaidRender(wrap, code, component);
+      });
+      return wrap;
+    }
+    wrap.appendChild(el('div', 'l1-muted', 'Rendering diagram…'));
+    runMermaidRender(wrap, code, component);
     return wrap;
   }
 
   function renderText(component) {
     const node = el('div', 'l1-body-text');
-    appendRichText(node, component.content);
+    appendRichText(node, String(component.content ?? '').slice(0, SANITIZE_LIMITS.textChars));
     return node;
   }
 
@@ -900,7 +1174,7 @@
   // recompute happens locally in the WebView at rAF cadence — zero LLM round
   // trips; the final state is debounce-reported as a uiEvent on release.
   // Safe whitelist math evaluator (issue #93): expressions come over MCP and can be
-  // prompt-injected — new Function() would allow arbitrary JS, freezing the L1 layer
+  // prompt-injected — dynamic code evaluation would allow arbitrary JS, freezing the L1 layer
   // or forging reverse-channel uiEvents. Recursive-descent over a strict grammar:
   // numbers, + - * / ^ %, parens, unary minus, x, p.<sliderId>, whitelisted funcs.
   function compileExpression(expr) {
@@ -1063,23 +1337,37 @@
   }
 
   function renderLiveSurface(component) {
-    const spec = component.liveSurface ?? component.live_surface ?? {};
+    const spec = isPlainObject(component.liveSurface) ? component.liveSurface : isPlainObject(component.live_surface) ? component.live_surface : {};
     const wrap = el('div', 'l1-live-surface l1-interactive');
     const canvas = el('canvas', 'l1-live-canvas');
-    // component.rect arrives in PHYSICAL pixels (hit-test space); the page layout
-    // divides by devicePixelRatio for css placement, so the canvas must too — raw
-    // physical values overflow the element (clipped by overflow:hidden) and push
-    // the slider rows out of the visible area.
-    const unitScale = layoutScale();
-    const width = Math.max(120, Number(component.width ?? (component.rect?.width ? component.rect.width / unitScale : undefined) ?? 320) - 16);
-    const height = Math.max(80, Number(component.height ?? (component.rect?.height ? component.rect.height / unitScale : undefined) ?? 200) - 16);
-    // HiDPI backing store (issue #93): canvas raster at devicePixelRatio or curves
-    // blur on scaled displays; the ctx transform keeps drawing coordinates in CSS px.
-    const canvasDpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(width * canvasDpr);
-    canvas.height = Math.round(height * canvasDpr);
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
+    // Unified geometry (issue #113): reuse rectFor()/cssRect() so the canvas CSS
+    // box comes from the same DPR-corrected rect as every other component. The
+    // backing store is CSS box x DPR (real pixels), the ctx transform keeps all
+    // drawing in CSS units. flex:1 (host.css) gives the canvas the height left
+    // over after the slider bank instead of squeezing the sliders out of the rect.
+    const rect = rectFor(component);
+    const cssBox = rect ? cssRect(rect, component.rectCoordinateSpace, component) : null;
+    const canvasDpr = layoutScale(component);
+    // Canvas 2D does not resolve var(): hand it a real RGB tuple computed from
+    // the component's sampled accent instead of a CSS var() string (issue #93).
+    const accentCss = rgbTupleCss(componentAccentRgb(component));
+    const fallbackWidth = Math.max(120, (cssBox?.width ?? finiteNumber(component.width) ?? 320) - 16);
+    const fallbackHeight = Math.max(80, (cssBox?.height ?? finiteNumber(component.height) ?? 200) - 16);
+    let width = fallbackWidth;
+    let height = fallbackHeight;
+    function resizeCanvas() {
+      const measuredW = canvas.clientWidth;
+      const measuredH = canvas.clientHeight;
+      width = Math.max(1, Math.round(measuredW > 0 ? measuredW : fallbackWidth));
+      height = Math.max(1, Math.round(measuredH > 0 ? measuredH : fallbackHeight));
+      const backingW = Math.max(1, Math.round(width * canvasDpr));
+      const backingH = Math.max(1, Math.round(height * canvasDpr));
+      if (canvas.width !== backingW) canvas.width = backingW;
+      if (canvas.height !== backingH) canvas.height = backingH;
+    }
+    resizeCanvas();
+    wrap.appendChild(canvas);
+
     const params = {};
     const sliders = Array.isArray(spec.sliders) ? spec.sliders : [];
     for (const slider of sliders) {
@@ -1089,24 +1377,13 @@
     const exprFn = compileExpression(spec.expression ?? spec.fn ?? '');
     const nodes = Array.isArray(spec.nodes) ? spec.nodes.map((n) => ({ ...n })) : null;
 
-    // Canvas 2D does not parse var() (issue #93): 'rgb(var(--l1-accent-rgb))' is
-    // silently dropped to pure black — invisible curves on dark paper. Resolve the
-    // real computed accent once per draw from the live custom property.
-    function accentStroke() {
-      const raw = getComputedStyle(document.documentElement).getPropertyValue('--l1-accent-rgb').trim()
-        || getComputedStyle(wrap).getPropertyValue('--l1-accent-rgb').trim();
-      const parts = raw.split(/[\s,]+/).filter(Boolean).map(Number).filter((n) => Number.isFinite(n));
-      if (parts.length >= 3) return `rgb(${parts[0]}, ${parts[1]}, ${parts[2]})`;
-      return 'rgb(90, 160, 255)';
-    }
-
     function draw() {
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
       if (exprFn) {
-        ctx.strokeStyle = accentStroke();
+        ctx.strokeStyle = accentCss;
         ctx.lineWidth = 2;
         ctx.beginPath();
         const samples = Math.max(64, width);
@@ -1137,7 +1414,7 @@
         ctx.stroke();
       }
       if (nodes) {
-        ctx.fillStyle = accentStroke();
+        ctx.fillStyle = accentCss;
         for (const node of nodes) {
           const nx = (Number(node.x) || 0) * width;
           const ny = (Number(node.y) || 0) * height;
@@ -1148,15 +1425,31 @@
       }
     }
     draw();
+    if (typeof ResizeObserver === 'function') {
+      let pendingResize = 0;
+      const observer = new ResizeObserver(() => {
+        if (!wrap.isConnected) { observer.disconnect(); return; }
+        if (pendingResize) return;
+        pendingResize = requestAnimationFrame(() => {
+          pendingResize = 0;
+          resizeCanvas();
+          draw();
+        });
+      });
+      observer.observe(canvas);
+    }
 
+    // Standard interaction channel (issues #93/#110): live-surface state and
+    // dissolve events ride sendUiEvent(kind: 'interaction') with a structured
+    // `data` payload so the daemon can forward them through emit_ui_event_data.
+    function sendLiveSurfaceEvent(action, payload) {
+      const data = { event: action, id: component.id, ...payload };
+      sendUiEvent(component.id, action, { event: action, id: component.id, ...payload, data });
+    }
     function reportFinal() {
-      post({
-        kind: 'uiEvent',
-        event: 'liveSurface.state',
-        id: component.id,
+      sendLiveSurfaceEvent('liveSurface.state', {
         params: { ...params },
         nodes: nodes ? nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })) : undefined,
-        tsMs: tsMs(),
       });
     }
 
@@ -1191,15 +1484,18 @@
     if (nodes) {
       canvas.classList.add('l1-interactive');
       let dragIndex = -1;
+      let dragRect = null;
       canvas.addEventListener('pointerdown', (ev) => {
-        const rect = canvas.getBoundingClientRect();
-        const mx = ev.clientX - rect.left;
-        const my = ev.clientY - rect.top;
+        const bounds = canvas.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        const mx = ev.clientX - bounds.left;
+        const my = ev.clientY - bounds.top;
         for (let i = 0; i < nodes.length; i += 1) {
-          const nx = (Number(nodes[i].x) || 0) * width;
-          const ny = (Number(nodes[i].y) || 0) * height;
+          const nx = (Number(nodes[i].x) || 0) * bounds.width;
+          const ny = (Number(nodes[i].y) || 0) * bounds.height;
           if ((mx - nx) ** 2 + (my - ny) ** 2 < 14 ** 2) {
             dragIndex = i;
+            dragRect = bounds;
             canvas.setPointerCapture(ev.pointerId);
             ev.preventDefault();
             break;
@@ -1208,13 +1504,14 @@
       });
       canvas.addEventListener('pointermove', (ev) => {
         if (dragIndex < 0) return;
-        const rect = canvas.getBoundingClientRect();
-        nodes[dragIndex].x = clamp((ev.clientX - rect.left) / width, 0, 1);
-        nodes[dragIndex].y = clamp((ev.clientY - rect.top) / height, 0, 1);
+        if (!dragRect) dragRect = canvas.getBoundingClientRect();
+        if (!dragRect.width || !dragRect.height) return;
+        nodes[dragIndex].x = clamp((ev.clientX - dragRect.left) / dragRect.width, 0, 1);
+        nodes[dragIndex].y = clamp((ev.clientY - dragRect.top) / dragRect.height, 0, 1);
         draw();
       });
       const endDrag = () => {
-        if (dragIndex >= 0) { dragIndex = -1; reportFinal(); }
+        if (dragIndex >= 0) { dragIndex = -1; dragRect = null; reportFinal(); }
       };
       canvas.addEventListener('pointerup', endDrag);
       canvas.addEventListener('pointercancel', endDrag);
@@ -1223,6 +1520,7 @@
     // Dissolve toggle (issue #91 gap 4): one-click live↔original switching —
     // the surface fades out revealing the untouched dead pixels underneath.
     const toggle = el('button', 'l1-live-toggle l1-interactive', '◐');
+    toggle.type = 'button';
     toggle.title = 'dissolve live surface';
     let dissolved = false;
     toggle.addEventListener('click', (ev) => {
@@ -1230,11 +1528,9 @@
       ev.stopPropagation();
       dissolved = !dissolved;
       wrap.classList.toggle('l1-dissolved', dissolved);
-      post({ kind: 'uiEvent', event: 'liveSurface.dissolved', id: component.id, dissolved, tsMs: tsMs() });
+      sendLiveSurfaceEvent('liveSurface.dissolved', { dissolved });
     });
     wrap.appendChild(toggle);
-
-    wrap.appendChild(canvas);
     return wrap;
   }
 
@@ -1283,6 +1579,51 @@
     }
   }
 
+  // Occlusion mask (issues #92/#113): visibleRects are page-space physical-pixel
+  // fragments not covered by other windows. Convert them to component-local CSS
+  // boxes once per layout_sync and express the exact union as one path() clip
+  // (nonzero fill), so L-shaped multi-fragment occlusion is pixel-exact without
+  // per-frame DOM churn or forced layout reads.
+  function applyOcclusionClip(node, localRects) {
+    if (!Array.isArray(localRects) || !localRects.length) {
+      node.style.clipPath = '';
+      node.__l1VisibleRects = undefined;
+      return false;
+    }
+    const subpaths = [];
+    for (const frag of localRects) {
+      const left = Number(frag?.left);
+      const top = Number(frag?.top);
+      const right = Number(frag?.right);
+      const bottom = Number(frag?.bottom);
+      if (![left, top, right, bottom].every(Number.isFinite)) continue;
+      if (right - left <= 0.5 || bottom - top <= 0.5) continue;
+      subpaths.push(
+        `M${left.toFixed(2)} ${top.toFixed(2)}h${(right - left).toFixed(2)}v${(bottom - top).toFixed(2)}h${(-(right - left)).toFixed(2)}z`,
+      );
+    }
+    if (!subpaths.length) {
+      node.style.clipPath = '';
+      node.__l1VisibleRects = undefined;
+      return false;
+    }
+    node.style.clipPath = `path("${subpaths.join(' ')}")`;
+    node.__l1VisibleRects = localRects;
+    return true;
+  }
+
+  // Re-apply occlusion state that was computed by the last layout_sync after an
+  // interaction re-renders the component (mountComponent replaces the DOM node).
+  function applyStoredLayoutState(node, component) {
+    if (component.__layoutHidden) {
+      node.classList.add('is-layout-hidden');
+      return;
+    }
+    if (Array.isArray(component.__visibleCssRects) && component.__visibleCssRects.length) {
+      applyOcclusionClip(node, component.__visibleCssRects);
+    }
+  }
+
   function buildComponent(component) {
     const section = el('section', `l1-component l1-type-${component.type}`);
     section.dataset.componentId = component.id;
@@ -1295,6 +1636,7 @@
     } catch (error) {
       section.appendChild(el('div', 'l1-error', `L1 render failed: ${error?.message ?? error}`));
     }
+    applyStoredLayoutState(section, component);
     return section;
   }
 
@@ -1378,35 +1720,68 @@
     queueHitReport();
   }
 
+  function buildHitRegion(box, componentId, regionId, action, extra, dpr) {
+    return {
+      componentId,
+      regionId,
+      action,
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      devicePixelRatio: dpr,
+      physicalX: box.x * dpr,
+      physicalY: box.y * dpr,
+      physicalWidth: box.width * dpr,
+      physicalHeight: box.height * dpr,
+      consumesPointer: true,
+      ...extra,
+    };
+  }
+
   function collectHitRegions() {
     const regions = [];
-    const dpr = layoutScale(); // hit geometry must match layout space — physical px under identity mapping
-    const pushRect = (node, componentId, regionId, action, extra = {}) => {
+    const pushRect = (node, componentNode, componentId, regionId, action, extra = {}) => {
       const rect = node.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
-      regions.push({
-        componentId,
-        regionId,
-        action,
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
-        devicePixelRatio: window.devicePixelRatio || 1,
-        physicalX: rect.x * dpr,
-        physicalY: rect.y * dpr,
-        physicalWidth: rect.width * dpr,
-        physicalHeight: rect.height * dpr,
-        consumesPointer: true,
-        ...extra,
-      });
+      const component = state.components.get(componentId);
+      const dpr = layoutScale(component);
+      // Partial occlusion (issues #97/#113): when the daemon clipped this component
+      // to visibleRects, only report the intersection of each hit rect with the
+      // visible fragments so occluded pixels do not steal clicks from the window
+      // above. Full components keep their single unclipped rect.
+      const fragments = Array.isArray(componentNode.__l1VisibleRects) ? componentNode.__l1VisibleRects : null;
+      if (fragments && fragments.length) {
+        const base = componentNode.getBoundingClientRect();
+        for (const frag of fragments) {
+          const visLeft = base.left + Number(frag.left);
+          const visTop = base.top + Number(frag.top);
+          const visRight = base.left + Number(frag.right);
+          const visBottom = base.top + Number(frag.bottom);
+          const left = Math.max(rect.left, visLeft);
+          const top = Math.max(rect.top, visTop);
+          const right = Math.min(rect.right, visRight);
+          const bottom = Math.min(rect.bottom, visBottom);
+          if (![left, top, right, bottom].every(Number.isFinite)) continue;
+          if (right - left < 1 || bottom - top < 1) continue;
+          regions.push(buildHitRegion({ x: left, y: top, width: right - left, height: bottom - top }, componentId, regionId, action, extra, dpr));
+        }
+        return;
+      }
+      regions.push(buildHitRegion({ x: rect.x, y: rect.y, width: rect.width, height: rect.height }, componentId, regionId, action, extra, dpr));
     };
     for (const componentNode of root.querySelectorAll('.l1-component')) {
+      // Hidden components must not report hit regions (issue #113): an
+      // .is-layout-hidden component has its rect resolved empty (scrolled away /
+      // occluded) and would otherwise keep stealing clicks over the host window.
+      if (componentNode.classList.contains('is-layout-hidden')) continue;
+      if (componentNode.closest('.is-layout-hidden')) continue;
       const componentId = componentNode.dataset.componentId ?? '';
       const interactive = componentNode.classList.contains('l1-interactive-host') || Boolean(componentNode.querySelector('[data-hit-action]'));
-      if (interactive) pushRect(componentNode, componentId, 'component_frame', 'component_frame', { role: 'frame' });
+      if (interactive) pushRect(componentNode, componentNode, componentId, 'component_frame', 'component_frame', { role: 'frame' });
       for (const node of componentNode.querySelectorAll('[data-hit-action]')) {
-        pushRect(node, componentId, node.dataset.hitId ?? node.dataset.hitAction, node.dataset.hitAction, {
+        if (node.closest('.is-layout-hidden')) continue;
+        pushRect(node, componentNode, componentId, node.dataset.hitId ?? node.dataset.hitAction, node.dataset.hitAction, {
           optionId: node.dataset.optionId,
           questionId: node.dataset.questionId,
           rowIndex: node.dataset.rowIndex ? Number(node.dataset.rowIndex) : undefined,
@@ -1583,7 +1958,6 @@
     // position (cheap, no internal relayout). Ids absent from the patch set mean
     // the rect resolved empty — hide, never remove.
     if (!Array.isArray(patches)) return;
-    const dpr = layoutScale();
     const seen = new Set();
     for (const patch of patches) {
       if (!patch || patch.id === undefined || patch.id === null) continue;
@@ -1591,14 +1965,18 @@
       seen.add(id);
       const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
       if (!node) continue;
+      const component = state.components.get(id);
       const x = finiteNumber(patch.x);
       const y = finiteNumber(patch.y);
       if (x === null || y === null) continue;
+      // Mixed-DPI multi-monitor (issue #113): the patch may name the DPR of the
+      // display under this component; fall back to the component/window scale.
+      const patchDpr = finiteNumber(patch.dpr ?? patch.devicePixelRatio);
+      const dpr = patchDpr !== null && patchDpr > 0.25 && patchDpr < 8 ? patchDpr : layoutScale(component);
       if (node.dataset.layoutBaseX === undefined) {
-        const component = state.components.get(id);
         const rect = rectFor(component ?? {});
         if (!rect) continue;
-        const css = cssRect(rect, component?.rectCoordinateSpace);
+        const css = cssRect(rect, component?.rectCoordinateSpace, component);
         node.dataset.layoutBaseX = String(css.x);
         node.dataset.layoutBaseY = String(css.y);
       }
@@ -1621,27 +1999,37 @@
           node.dataset.layoutH = String(ch);
         }
       }
-      const component = state.components.get(id);
+      // Sync the stored rect (issue #113): quiz clicks / table sorts re-render the
+      // component from state.components, so a stale initial rect made it snap back
+      // to its old coordinates on the first interaction.
       if (component) {
+        const oldRect = rectFor(component);
+        const patchW = w !== null ? w : finiteNumber(oldRect?.width);
+        const patchH = h !== null ? h : finiteNumber(oldRect?.height);
         component.x = x;
         component.y = y;
+        component.devicePixelRatio = dpr;
+        if (patchW !== null && patchH !== null) {
+          // Store in the component's declared coordinate space so applyPosition's
+          // cssRect() reproduces x/dpr, y/dpr on the next mount.
+          const viewportCss = component.rectCoordinateSpace === 'viewportCssPixels';
+          const div = viewportCss ? dpr : 1;
+          component.rect = { x: x / div, y: y / div, width: patchW / div, height: patchH / div };
+        }
+        component.__layoutHidden = false;
+        component.__layoutDpr = dpr;
       }
       node.classList.remove('is-layout-hidden');
-      // Arbitrary occlusion mask (issue #89 P2): visibleRects are page-space
-      // physical-pixel fragments of the component not covered by other windows.
-      // Clip to the largest fragment in component-local CSS space — the common
-      // partial-occlusion case is a single rect and becomes pixel-exact.
+      // Arbitrary occlusion mask (issue #89 P2 / #92 / #113): visibleRects are
+      // page-space physical-pixel fragments of the component not covered by other
+      // windows. Convert them into component-local CSS boxes and clip with one
+      // path() subpath per fragment — the exact union, zero DOM churn.
       if (Array.isArray(patch.visibleRects)) {
-        if (patch.visibleRects.length === 0) {
-          node.classList.add('is-layout-hidden');
-        } else {
-          // Multi-fragment occlusion (issue #92): L-shaped partial occlusion
-          // cannot be expressed as a single inset — the largest-rect shortcut
-          // blacked out the rest. A single path() with one subpath per visible
-          // fragment is the exact union (nonzero fill), still zero DOM churn.
-          const cw2 = Math.max(1, Number(node.dataset.layoutW) || (finiteNumber(patch.width) ?? 0) / dpr || 1);
-          const ch2 = Math.max(1, Number(node.dataset.layoutH) || (finiteNumber(patch.height) ?? 0) / dpr || 1);
-          const subpaths = [];
+        const localRects = [];
+        if (patch.visibleRects.length > 0) {
+          const fallbackBox = component ? cssRect(rectFor(component) ?? {}, component.rectCoordinateSpace, component) : null;
+          const cw2 = Math.max(1, Number(node.dataset.layoutW) || fallbackBox?.width || (w ?? 0) / dpr || 1);
+          const ch2 = Math.max(1, Number(node.dataset.layoutH) || fallbackBox?.height || (h ?? 0) / dpr || 1);
           for (const frag of patch.visibleRects) {
             const fw = finiteNumber(frag?.width);
             const fh = finiteNumber(frag?.height);
@@ -1653,19 +2041,31 @@
             const right = Math.min(cw2, Math.max(0, (fx + fw - x) / dpr));
             const bottom = Math.min(ch2, Math.max(0, (fy + fh - y) / dpr));
             if (right - left <= 0.5 || bottom - top <= 0.5) continue;
-            subpaths.push(
-              `M${left.toFixed(2)} ${top.toFixed(2)}h${(right - left).toFixed(2)}v${(bottom - top).toFixed(2)}h${(-(right - left)).toFixed(2)}z`,
-            );
-          }
-          if (subpaths.length === 0) {
-            node.classList.add('is-layout-hidden');
-            node.style.clipPath = '';
-          } else {
-            node.style.clipPath = `path("${subpaths.join(' ')}")`;
+            localRects.push({ left, top, right, bottom });
           }
         }
-      } else if (node.style.clipPath) {
+        const visible = patch.visibleRects.length > 0 && applyOcclusionClip(node, localRects);
+        if (!visible) {
+          node.classList.add('is-layout-hidden');
+          node.style.clipPath = '';
+          node.__l1VisibleRects = undefined;
+          if (component) {
+            component.__layoutHidden = true;
+            component.__visibleCssRects = [];
+          }
+        } else {
+          if (component) {
+            component.__layoutHidden = false;
+            component.__visibleCssRects = localRects;
+          }
+        }
+      } else {
         node.style.clipPath = '';
+        node.__l1VisibleRects = undefined;
+        if (component) {
+          component.__layoutHidden = false;
+          component.__visibleCssRects = undefined;
+        }
       }
       // hostBgRgb/hostPolarity are optional per-patch fields (upgrade B); the page
       // keeps working without them — stored for the theme adapter to consume.
@@ -1680,36 +2080,26 @@
           node.style.setProperty('--host-bg-rgb', rgb.join(', '));
           node.dataset.polarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
         }
+        // Persist the sampled theme on the component so an interaction re-render
+        // (mountComponent) keeps fusing with the same paper color/polarity.
+        if (component) {
+          const host = isPlainObject(component.host) ? component.host : {};
+          if (patch.hostBgRgb !== undefined) host.hostBgRgb = rgb ? rgb.join(', ') : patch.hostBgRgb;
+          if (patch.hostPolarity !== undefined) host.hostPolarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
+          component.host = host;
+        }
       }
     }
-    for (const id of state.components.keys()) {
+    for (const [id, component] of state.components) {
       if (seen.has(id)) continue;
       const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
       if (node) node.classList.add('is-layout-hidden');
+      if (component) component.__layoutHidden = true;
     }
     queueHitReport();
-    // Visibility self-diagnosis (debug): reports exactly why each component would or
-    // would not rasterize — hidden class, clip-path, computed opacity/display/rect.
-    try {
-      const rows = [];
-      for (const [id] of state.components) {
-        const node = root.querySelector(`[data-component-id="${CSS.escape(id)}"]`);
-        if (!node) { rows.push({ id, dom: false }); continue; }
-        const cs = getComputedStyle(node);
-        const r = node.getBoundingClientRect();
-        rows.push({
-          id,
-          hidden: node.classList.contains('is-layout-hidden'),
-          clip: (node.style.clipPath || '').slice(0, 80),
-          opacity: cs.opacity,
-          display: cs.display,
-          visibility: cs.visibility,
-          rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-          transform: (node.style.transform || '').slice(0, 60),
-        });
-      }
-      post({ kind: 'debug_visibility', rows });
-    } catch { /* diagnostics must never break layout */ }
+    // No per-frame visibility diagnostics here (issues #92/#98/#113): the old
+    // computed-style/bbox loop forced synchronous reflow on every layout_sync tick.
+    // Occlusion state is tracked in component/dataset fields instead.
   }
 
   function parseMessage(data) {
@@ -1857,16 +2247,18 @@
       target.addEventListener('message', (event) => handleMessage(event.data));
     }
     window.addEventListener('resize', queueHitReport);
+    // Only child-list mutations are observed (issues #92/#113): listening to
+    // style/class attributes made every layout_sync translate3d/clipPath write
+    // schedule a global hit-region recount. All style/class paths call
+    // queueHitReport() explicitly after mutating geometry.
     new MutationObserver(queueHitReport).observe(root, {
       childList: true,
       subtree: true,
-      attributes: true,
-      attributeFilter: ['style', 'class'],
     });
     installDemo();
     post({
       kind: 'host_ready',
-      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment'],
+      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface'],
       coordinateSpace: 'physicalScreenPixels',
       tsMs: tsMs(),
     });

@@ -250,8 +250,16 @@ pub(crate) fn preprocess_sam_hwc(frame: ImageFrame<'_>, longest_side: u32) -> Ai
         ));
     }
     // fast_image_resize does the resampling (issue #66); this loop only reorders
-    // channels into HWC rgb float triplets.
-    let resized = resize_frame_fast(frame, out_width, out_height)?;
+    // channels into HWC rgb float triplets. Equal-size fast path (issue #107): a
+    // 1024px capture against longest_side=1024 used to run an identity resample
+    // (~33MB of extra buffers) for zero pixel change.
+    let resized_storage;
+    let resized: &[u8] = if out_width == frame.width && out_height == frame.height {
+        frame.pixels
+    } else {
+        resized_storage = resize_frame_fast(frame, out_width, out_height)?;
+        &resized_storage
+    };
     let bpp = frame.format.bytes_per_pixel();
     let mut out = vec![0.0f32; out_width as usize * out_height as usize * 3];
     for px in 0..(out_width as usize * out_height as usize) {
@@ -301,6 +309,10 @@ pub struct MobileSam {
     pub(crate) encoder: Session,
     pub(crate) decoder: Session,
     pub(crate) config: MobileSamConfig,
+    /// Reused all-zero low-res mask prompt (issue #107): allocating and zeroing
+    /// 256KB on every point decode was pure overhead; the tensor only needs to be
+    /// borrowed for the decoder run.
+    pub(crate) zero_mask_input: Vec<f32>,
 }
 
 impl MobileSam {
@@ -311,6 +323,7 @@ impl MobileSam {
             encoder,
             decoder,
             config,
+            zero_mask_input: vec![0.0f32; 256 * 256],
         })
     }
 
@@ -350,7 +363,11 @@ impl MobileSam {
             vec![point.x * scale_x, point.y * scale_y],
         ))?;
         let point_labels = Tensor::from_array((vec![1_i64, 1], vec![1.0f32]))?;
-        let mask_input = Tensor::from_array((vec![1_i64, 1, 256, 256], vec![0.0f32; 256 * 256]))?;
+        let MobileSam { decoder, zero_mask_input, .. } = self;
+        let mask_input = ort::value::TensorRef::from_array_view((
+            vec![1_i64, 1, 256, 256],
+            zero_mask_input.as_slice(),
+        ))?;
         let has_mask_input = Tensor::from_array((vec![1_i64], vec![0.0f32]))?;
         let original_size = Tensor::from_array((
             vec![2_i64],
@@ -359,7 +376,7 @@ impl MobileSam {
                 embedding.original_width as f32,
             ],
         ))?;
-        let outputs = self.decoder.run(ort::inputs![
+        let outputs = decoder.run(ort::inputs![
             embedding_tensor,
             point_coords,
             point_labels,
@@ -405,10 +422,21 @@ impl MobileSam {
 }
 
 pub(crate) fn decode_mask_shape(shape: &[i64], len: usize) -> AiResult<(usize, usize, usize, usize)> {
-    let nonzero: Vec<i64> = shape.iter().copied().filter(|dim| *dim > 1).collect();
-    let (width, height, count) = match nonzero.as_slice() {
-        [count, height, width] => (*width as usize, *height as usize, *count as usize),
-        [height, width] => (*width as usize, *height as usize, 1usize),
+    // Parse by tensor rank (issue #107): filtering out dims equal to 1 conflated a
+    // real single-channel mask with a missing axis and mis-read [1, 1, 256, 256].
+    let positive = |value: i64| -> AiResult<usize> {
+        usize::try_from(value)
+            .ok()
+            .filter(|dim| *dim > 0)
+            .ok_or_else(|| AiError::ModelOutput(format!("invalid MobileSAM mask shape {shape:?}")))
+    };
+    let (width, height, count) = match shape {
+        [batch, channels, h, w] => {
+            let _ = positive(*batch)?;
+            (positive(*w)?, positive(*h)?, positive(*channels)?)
+        }
+        [channels, h, w] => (positive(*w)?, positive(*h)?, positive(*channels)?),
+        [h, w] => (positive(*w)?, positive(*h)?, 1usize),
         _ => {
             return Err(AiError::ModelOutput(format!(
                 "unsupported MobileSAM mask shape {shape:?}"
@@ -587,11 +615,25 @@ pub(crate) fn decode_omniparser_stride(
     if cls.len() < cells || boxes.len() < cells * 4 {
         return Vec::new();
     }
+    // Logit-space pre-pruning (issue #107): skip the exp()/sigmoid for every cell
+    // whose raw logit cannot reach the score threshold. Only surviving cells pay
+    // for sigmoid and box decoding.
+    let logit_threshold = if threshold <= 0.0 {
+        f32::NEG_INFINITY
+    } else if threshold >= 1.0 {
+        f32::INFINITY
+    } else {
+        (threshold / (1.0 - threshold)).ln()
+    };
     let mut out = Vec::new();
     for y in 0..height {
         for x in 0..width {
             let cell = y * width + x;
-            let score = sigmoid(cls[cell]);
+            let logit = cls[cell];
+            if logit.is_nan() || logit < logit_threshold {
+                continue;
+            }
+            let score = sigmoid(logit);
             if score < threshold {
                 continue;
             }
@@ -786,13 +828,15 @@ impl OmniParserDetector {
                     labels.iter().map(|label| *label as f32).collect()
                 }
             };
-            return parse_separate_detections(
+            let mut detections = parse_separate_detections(
                 boxes,
                 scores,
                 &labels,
                 transform,
                 self.config.score_threshold,
-            );
+            )?;
+            clamp_detections_to_frame(&mut detections, frame);
+            return Ok(detections);
         }
         if outputs.len() == 0 {
             return Err(AiError::ModelOutput(
@@ -800,7 +844,27 @@ impl OmniParserDetector {
             ));
         }
         let (_shape, rows) = outputs[0].try_extract_tensor::<f32>()?;
-        parse_row_detections(rows, transform, self.config.score_threshold)
+        let mut detections = parse_row_detections(rows, transform, self.config.score_threshold)?;
+        clamp_detections_to_frame(&mut detections, frame);
+        Ok(detections)
+    }
+}
+
+/// Upper-bound clamp for baked-postprocess exports (issue #107): unlike the stride
+/// branch, the compatibility parsers only clamped at zero, letting coordinates beyond
+/// the captured frame inflate detection boxes.
+fn clamp_detections_to_frame(detections: &mut [DesktopElement], frame: ImageFrame<'_>) {
+    let frame_width = frame.width as f32;
+    let frame_height = frame.height as f32;
+    for detection in detections {
+        let x1 = detection.x.clamp(0.0, frame_width);
+        let y1 = detection.y.clamp(0.0, frame_height);
+        let x2 = (detection.x + detection.width).clamp(0.0, frame_width);
+        let y2 = (detection.y + detection.height).clamp(0.0, frame_height);
+        detection.x = x1;
+        detection.y = y1;
+        detection.width = (x2 - x1).max(0.0);
+        detection.height = (y2 - y1).max(0.0);
     }
 }
 

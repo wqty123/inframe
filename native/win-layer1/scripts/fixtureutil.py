@@ -9,10 +9,40 @@ import time
 import win32gui, win32con
 
 WS_EX_NOACTIVATE = 0x08000000
+GA_ROOT = 2
 
 
-def make_noactivate(hwnd):
-    """Apply WS_EX_NOACTIVATE and re-show without activation. Safe post-map too."""
+def resolve_root_hwnd(window):
+    """Resolve the top-level HWND for either an HWND int or a Tk window/root.
+
+    Tk's winfo_id() is the child wrapper HWND; transient focus loss happens when
+    NOACTIVATE is applied to that child instead of its root ancestor. GetAncestor
+    (GA_ROOT) always yields the real top-level window.
+    """
+    if hasattr(window, 'winfo_id'):
+        try:
+            child = int(window.winfo_id())
+            root_hwnd = int(win32gui.GetAncestor(child, GA_ROOT) or 0)
+            return root_hwnd or child
+        except Exception:
+            try:
+                window.update_idletasks()
+                child = int(window.winfo_id())
+                return int(win32gui.GetAncestor(child, GA_ROOT) or child)
+            except Exception:
+                return 0
+    return int(window or 0)
+
+
+def make_noactivate(window):
+    """Apply WS_EX_NOACTIVATE to the root window and re-show without activation.
+
+    Accepts a Tk root/toplevel (preferred: resolves the real root via
+    GetAncestor(winfo_id(), GA_ROOT)) or an existing HWND. Safe post-map too.
+    """
+    hwnd = resolve_root_hwnd(window)
+    if not hwnd:
+        return
     try:
         exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, exstyle | WS_EX_NOACTIVATE)
@@ -83,7 +113,8 @@ def prepare_zero_focus_window(root, title, topmost=False):
         root.update()
     except Exception:
         pass
-    if hwnd:
-        make_noactivate(hwnd)
-        pin_below_overlay(hwnd)
+    resolved = resolve_root_hwnd(root) or hwnd
+    if resolved:
+        make_noactivate(resolved)
+        pin_below_overlay(resolved)
     return hwnd

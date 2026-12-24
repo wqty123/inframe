@@ -18,7 +18,7 @@
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+    use std::sync::OnceLock;
 
     // Interception userspace ABI (interception.h, stable since 2012).
     type InterceptionContext = isize;
@@ -78,6 +78,9 @@ mod imp {
     struct InterceptionApi {
         context: InterceptionContext,
         send: SendFn,
+        /// Loaded alongside the other entry points so a missing symbol fails the probe
+        /// atomically; kept for an explicit future shutdown path (not read today).
+        #[allow(dead_code)]
         destroy: DestroyContextFn,
     }
 
@@ -86,11 +89,10 @@ mod imp {
     unsafe impl Send for InterceptionApi {}
     unsafe impl Sync for InterceptionApi {}
 
-    /// 0 = unknown/not probed, 1 = available, 2 = unavailable.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    static API_CONTEXT: AtomicIsize = AtomicIsize::new(0);
-    static API_SEND: AtomicIsize = AtomicIsize::new(0);
-    static API_DESTROY: AtomicIsize = AtomicIsize::new(0);
+    /// Lazily loaded Interception API singleton (issue #101). `OnceLock` serializes
+    /// the probe so concurrent callers can never create (and leak) two kernel
+    /// contexts or observe half-published function pointers.
+    static API: OnceLock<Option<InterceptionApi>> = OnceLock::new();
 
     fn load_api() -> Option<InterceptionApi> {
         use windows::core::PCSTR;
@@ -117,14 +119,15 @@ mod imp {
         };
         let create: CreateContextFn =
             unsafe { std::mem::transmute(proc(b"interception_create_context\0")?) };
-        let send: SendFn =
-            unsafe { std::mem::transmute(proc(b"interception_send\0")?) };
+        let send: SendFn = unsafe { std::mem::transmute(proc(b"interception_send\0")?) };
         let destroy: DestroyContextFn =
             unsafe { std::mem::transmute(proc(b"interception_destroy_context\0")?) };
         let context = unsafe { create() };
         if context == 0 {
             // DLL present but the filter driver is not installed.
-            unsafe { let _ = FreeLibrary(module); }
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
             return None;
         }
         Some(InterceptionApi {
@@ -135,45 +138,7 @@ mod imp {
     }
 
     fn api() -> Option<&'static InterceptionApi> {
-        match STATE.load(Ordering::Acquire) {
-            1 => {}
-            2 => return None,
-            _ => {
-                let state = match load_api() {
-                    Some(api) => {
-                        API_CONTEXT.store(api.context, Ordering::SeqCst);
-                        API_SEND.store(api.send as isize, Ordering::SeqCst);
-                        API_DESTROY.store(api.destroy as isize, Ordering::SeqCst);
-                        // Leak the InterceptionApi — the context must live for the
-                        // daemon lifetime anyway.
-                        std::mem::forget(api);
-                        1
-                    }
-                    None => 2,
-                };
-                if STATE
-                    .compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    // Another thread won the probe race; read its verdict.
-                    return if STATE.load(Ordering::Acquire) == 1 {
-                        api()
-                    } else {
-                        None
-                    };
-                }
-                if state == 2 {
-                    return None;
-                }
-            }
-        }
-        // Reconstruct the API from the leaked statics.
-        static API: std::sync::OnceLock<InterceptionApi> = std::sync::OnceLock::new();
-        Some(API.get_or_init(|| InterceptionApi {
-            context: API_CONTEXT.load(Ordering::SeqCst),
-            send: unsafe { std::mem::transmute(API_SEND.load(Ordering::SeqCst)) },
-            destroy: unsafe { std::mem::transmute(API_DESTROY.load(Ordering::SeqCst)) },
-        }))
+        API.get_or_init(load_api).as_ref()
     }
 
     /// Opt-in gate (issue #89 P1): kernel-driver injection is compliance-sensitive
@@ -205,7 +170,7 @@ mod imp {
         // Per-stroke pending accounting (issue #84): humanized moves send dozens
         // of strokes per logical event — counting at the send boundary keeps
         // DRIVER_INJECTION_PENDING exact regardless of caller batching.
-        crate::input_preemption::note_driver_injection_sent(1);
+        crate::input_preemption::note_driver_mouse_injection_sent(1);
         Ok(())
     }
 
@@ -217,7 +182,7 @@ mod imp {
         if sent != 1 {
             return Err(format!("interception_send keyboard returned {sent}"));
         }
-        crate::input_preemption::note_driver_injection_sent(1);
+        crate::input_preemption::note_driver_key_injection_sent(1);
         Ok(())
     }
 
@@ -435,49 +400,124 @@ mod imp {
         })
     }
 
-    /// ASCII text at hardware level through virtual-key → scan-code mapping.
-    /// Returns the number of characters NOT representable at this level so the
-    /// caller can fall back (CJK IME text has no scan codes).
+    /// Hardware-level ASCII text through virtual-key → scan-code mapping.
+    ///
+    /// Contract shared with `inject_text_tagged` (issue #101): injects only the leading
+    /// run of characters that have a scan-code representation on the current layout and
+    /// returns `Ok(injected)` — how many characters were actually typed. The caller
+    /// passes pure-ASCII runs and continues with the following segment in order, so
+    /// mixed CJK/ASCII text never gets reordered.
+    ///
+    /// Physical user input wins: the sequence is sampled once and re-checked after
+    /// every character; on a change the function returns immediately with the count
+    /// typed so far (no trailing cadence sleep, no remaining characters). The caller
+    /// must then abort all remaining segments.
+    ///
+    /// `Err` is returned only when the Interception backend is unavailable or the
+    /// first character failed before any key-down stroke was sent, so the caller can
+    /// fall back to tagged Unicode SendInput for the whole run.
     pub fn interception_text_ascii(text: &str) -> Result<usize, String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
         };
-        let mut skipped = 0usize;
-        for ch in text.chars() {
+        if !interception_available() {
+            return Err("interception backend unavailable".into());
+        }
+        // One RNG for the whole run (issue #101): reseeding per character correlated
+        // hold/cadence jitter and did extra work in the hot per-glyph loop.
+        let mut rng = human_seed();
+        let preempt_baseline = crate::input_preemption::physical_input_seq();
+        let total_chars = text.chars().count();
+        let mut injected = 0usize;
+        for (index, ch) in text.chars().enumerate() {
+            // Physical input arrived while the previous character's cadence slept:
+            // stop before touching the next key.
+            if crate::input_preemption::physical_input_seq() != preempt_baseline {
+                return Ok(injected);
+            }
             if !ch.is_ascii() {
-                skipped += 1;
-                continue;
+                break;
             }
             // VkKeyScanW gives vk + shift state for the current layout.
             let packed: i16 = unsafe { VkKeyScanW(ch as u16) };
             if packed < 0 {
-                skipped += 1;
-                continue;
+                break;
             }
             let vk = (packed & 0xff) as u16;
             let shift_needed = (packed >> 8) & 1 != 0;
             let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
             if scan == 0 {
-                skipped += 1;
-                continue;
+                break;
             }
             if shift_needed {
                 // Left Shift scan code 0x2A.
-                send_key(InterceptionKeyStroke { code: 0x2A, state: KEY_DOWN, information: 0 })?;
+                if let Err(err) = send_key(InterceptionKeyStroke {
+                    code: 0x2A,
+                    state: KEY_DOWN,
+                    information: 0,
+                }) {
+                    // Nothing was typed for this character yet: the caller may safely
+                    // re-inject this run through tagged Unicode.
+                    return if injected == 0 { Err(err) } else { Ok(injected) };
+                }
             }
-            send_key(InterceptionKeyStroke { code: scan, state: KEY_DOWN, information: 0 })?;
+            if let Err(err) = send_key(InterceptionKeyStroke {
+                code: scan,
+                state: KEY_DOWN,
+                information: 0,
+            }) {
+                if shift_needed {
+                    let _ = send_key(InterceptionKeyStroke {
+                        code: 0x2A,
+                        state: KEY_UP,
+                        information: 0,
+                    });
+                }
+                return if injected == 0 { Err(err) } else { Ok(injected) };
+            }
             // Human key-hold (issue #84 CUA hardening): zero-duration down/up pairs
             // are a detectable synthetic signature.
-            let mut rng = human_seed() ^ scan as u64;
             std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 28, 74)));
-            send_key(InterceptionKeyStroke { code: scan, state: KEY_UP, information: 0 })?;
-            if shift_needed {
-                send_key(InterceptionKeyStroke { code: 0x2A, state: KEY_UP, information: 0 })?;
+            if let Err(_err) = send_key(InterceptionKeyStroke {
+                code: scan,
+                state: KEY_UP,
+                information: 0,
+            }) {
+                // A key-down is already out; stop and let the caller abort the rest
+                // rather than fall back and retype over a half-sent character.
+                if shift_needed {
+                    let _ = send_key(InterceptionKeyStroke {
+                        code: 0x2A,
+                        state: KEY_UP,
+                        information: 0,
+                    });
+                }
+                return Ok(injected);
             }
-            // Inter-key cadence: burst-typist distribution, ~15-60ms gaps.
-            std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 15, 60)));
+            injected += 1;
+            if shift_needed {
+                if send_key(InterceptionKeyStroke {
+                    code: 0x2A,
+                    state: KEY_UP,
+                    information: 0,
+                })
+                .is_err()
+                {
+                    return Ok(injected);
+                }
+            }
+            // Per-character preemption check (issue #101): the moment the user touches
+            // physical input, stop — no trailing sleep, no remaining characters.
+            if crate::input_preemption::physical_input_seq() != preempt_baseline {
+                return Ok(injected);
+            }
+            // Inter-key cadence: burst-typist distribution, ~15-60ms gaps. The final
+            // character of the run has no follow-up key, so skip its tail sleep.
+            if index + 1 < total_chars {
+                std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 15, 60)));
+            }
         }
-        Ok(skipped)
+        Ok(injected)
     }
 }
 

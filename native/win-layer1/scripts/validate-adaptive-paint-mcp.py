@@ -1,48 +1,11 @@
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 from fixtureutil import prepare_zero_focus_window, make_noactivate
+from pipe_client import PipeClient, install_json_excepthook
+install_json_excepthook('validate-adaptive-paint-mcp.py')
 """Validates cursor-driven paper/background adaptive overlay styling through real MCP+WGC sampling."""
 import ctypes, json, time, urllib.request, urllib.error, tkinter as tk
 import win32gui, win32api, win32con
-import win32file
-
-bs = chr(92)
-PIPE_PATH = bs * 2 + '.' + bs + 'pipe' + bs + 'inframe-layer1-v2'
-
-class Pipe:
-    def __init__(self):
-        self.h = None
-        for _ in range(30):
-            try:
-                self.h = win32file.CreateFile(PIPE_PATH, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)
-                break
-            except Exception:
-                time.sleep(0.1)
-        if self.h is None:
-            raise RuntimeError('pipe unavailable')
-        self.buf = b''
-        self.next_id = 1
-    def read_line(self, timeout=3.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b'\n' in self.buf:
-                line, self.buf = self.buf.split(b'\n', 1)
-                return line
-            hr, data = win32file.ReadFile(self.h, 65536)
-            if hr != 0:
-                raise RuntimeError(f'pipe read error {hr}')
-            self.buf += data
-        raise TimeoutError('pipe timeout')
-    def rpc(self, method, params=None, timeout=3.0):
-        ident = self.next_id
-        self.next_id += 1
-        win32file.WriteFile(self.h, (json.dumps({'jsonrpc':'2.0','id':ident,'method':method,'params':params or {}})+'\n').encode())
-        while True:
-            msg = json.loads(self.read_line(timeout))
-            if msg.get('id') == ident:
-                if msg.get('error'):
-                    raise RuntimeError(f"{msg['error'].get('code')}: {msg['error'].get('message')}")
-                return msg.get('result')
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -93,21 +56,6 @@ def wait_style(pid,timeout=1.8):
 rpc('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'adaptive-validation','version':'1'}})
 old_pos=win32api.GetCursorPos()
 
-def foreground(hwnd):
-    try:
-        kernel32=ctypes.windll.kernel32; user32=ctypes.windll.user32
-        current=kernel32.GetCurrentThreadId(); fg=user32.GetForegroundWindow()
-        fg_thread=user32.GetWindowThreadProcessId(fg,None)
-        attached=False
-        if fg_thread and fg_thread!=current: attached=bool(user32.AttachThreadInput(current,fg_thread,True))
-        try:
-            user32.BringWindowToTop(hwnd); user32.SetForegroundWindow(hwnd)
-        finally:
-            if attached: user32.AttachThreadInput(current,fg_thread,False)
-    except Exception:
-        try: win32gui.SetForegroundWindow(hwnd)
-        except Exception: pass
-
 root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white'); root.withdraw()
 # Zero-intrusion fixture contract (user red line): visible via topmost, NEVER activated.
 # The adaptive sampler reads physical screen pixels, so z-order visibility is all that
@@ -115,15 +63,12 @@ root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('5
 root.attributes('-topmost', True)
 prepare_zero_focus_window(root, title, topmost=True)
 hwnd=win32gui.FindWindow(None,title)
-try:
-    exstyle=win32gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
-    win32gui.SetWindowLong(hwnd,win32con.GWL_EXSTYLE,exstyle|win32con.WS_EX_NOACTIVATE)
-    win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
-except Exception: pass
+make_noactivate(root)
 root.update(); time.sleep(.12)
 client=win32gui.GetClientRect(hwnd); x0,y0=win32gui.ClientToScreen(hwnd,(0,0))
 cx=x0+(client[2]-client[0])//2; cy=y0+(client[3]-client[1])//2
-pipe=Pipe()
+result={'pass':False}
+pipe=PipeClient()
 try:
     tool('inframe.paint',{'op':{'op':'clear_all'}})
     pipe.rpc('layer1.debugSetCursorOverride',{'x':cx,'y':cy}); root.update(); time.sleep(.55)
@@ -151,6 +96,8 @@ finally:
     except Exception: pass
     try: pipe.rpc('layer1.debugSetCursorOverride',{})
     except Exception: pass
+    pipe.close()
     try: root.destroy()
     except Exception: pass
 print(json.dumps(result,indent=2))
+raise SystemExit(0 if result.get('pass') else 1)

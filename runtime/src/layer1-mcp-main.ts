@@ -1,17 +1,19 @@
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { startAcpHandoff, type AcpHandoff } from './acp.js';
+import {
+  buildInframeAcpMcpStdioConfig,
+  parseAcpAgentArgs,
+  readCliOptionValue,
+  startAcpHandoff,
+  type AcpHandoff,
+} from './acp.js';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 
 function argValue(name: string): string | undefined {
-  const prefix = `--${name}=`;
-  const inline = process.argv.slice(2).find((arg) => arg.startsWith(prefix));
-  if (inline) return inline.slice(prefix.length);
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
+  return readCliOptionValue(process.argv.slice(2), name);
 }
 
 const useStdio = process.argv.includes('--stdio');
@@ -59,11 +61,14 @@ let acpHandoff: AcpHandoff | null = null;
 const acpCommand = process.env.INFRAME_ACP_AGENT_COMMAND;
 if (acpCommand) {
   try {
-    const acpArgs = (process.env.INFRAME_ACP_AGENT_ARGS ?? '')
-      .split(' ')
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0);
+    const acpArgs = parseAcpAgentArgs(process.env.INFRAME_ACP_AGENT_ARGS);
     const acpCwd = process.env.INFRAME_ACP_AGENT_CWD ?? process.cwd();
+    // Issue #117: in --stdio mode there is no HTTP endpoint to advertise, so give the
+    // ACP agent its own inframe MCP server over stdio (it spawns layer1-mcp-main.js
+    // --stdio against the same daemon) instead of silently passing an empty list.
+    const acpMcpServers = useStdio
+      ? [buildInframeAcpMcpStdioConfig({ permissionMode })]
+      : [{ type: 'http' as const, name: 'inframe', url: handle.url ?? '', headers: [] }];
     acpHandoff = await startAcpHandoff({
       agent: {
         command: acpCommand,
@@ -76,9 +81,7 @@ if (acpCommand) {
         // The agent gets inframe's own perception/actuation tools as an MCP
         // server so the Sense-Focus-Agent-Act loop closes inside one process
         // tree.
-        mcpServers: useStdio
-          ? []
-          : [{ type: "http", name: "inframe", url: handle.url ?? "", headers: [] }],
+        mcpServers: acpMcpServers,
       },
       trackProcess: (pid) => handle.client.trackProcess(pid),
     });
@@ -88,10 +91,24 @@ if (acpCommand) {
   }
 }
 
+// Issue #108/#117: stdin emits both 'end' and 'close' and signals can arrive twice;
+// without an idempotent lock every trigger re-entered close() concurrently. The force
+// timer guarantees the process still exits if a close step wedges (hung socket/agent).
+const SHUTDOWN_FORCE_EXIT_MS = 10_000;
+let shutdownPromise: Promise<void> | null = null;
 const shutdown = (): void => {
-  void (acpHandoff ? acpHandoff.close().catch(() => {}) : Promise.resolve())
+  if (shutdownPromise) return;
+  const forceExit = setTimeout(() => {
+    console.error('inframe shutdown timed out; forcing exit');
+    process.exit(1);
+  }, SHUTDOWN_FORCE_EXIT_MS);
+  shutdownPromise = (acpHandoff ? acpHandoff.close().catch(() => {}) : Promise.resolve())
     .then(() => handle.close())
-    .then(() => process.exit(0), (error) => {
+    .then(() => {
+      clearTimeout(forceExit);
+      process.exit(0);
+    }, (error) => {
+      clearTimeout(forceExit);
       console.error(error);
       process.exit(1);
     });

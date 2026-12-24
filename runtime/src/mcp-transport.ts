@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import type { ReversibleAction } from './types.js';
+import { ExecutorError } from './executor.js';
 import {
   InframeRuntime,
   isStrictIPv4LoopbackHost,
@@ -28,6 +29,10 @@ export const UNIVERSAL_MCP_TOOL_NAMES = [
   'inframe.act',
   'inframe.recall',
 ] as const;
+
+/** Per-runtime FIFO paint dispatch queue (issue #115). Streamable HTTP creates a fresh
+ * McpServer per request, so the queue must outlive one registerInframeMcpTools call. */
+const paintDispatchChains = new WeakMap<InframeRuntime, Promise<void>>();
 
 /** Validates a dotted-quad IPv4 loopback `host[:port]` authority without DNS or userinfo parsing. */
 export function isStrictIPv4LoopbackAuthority(authority: string): boolean {
@@ -93,6 +98,23 @@ export class UnsupportedRuntimeActionDriver implements RuntimeActionDriver {
   }
   commit(): void {}
   rollback(): void {}
+}
+
+/**
+ * Permission/life-cycle gate for local `spatial.*` micro-ops, which mutate the runtime
+ * directly and therefore bypass ReversibleExecutor. They must still obey the same
+ * invariants as `inframe.act`: the runtime has to be ACTIVE (STOPPED/STARTING/PAUSED/
+ * STOPPING are rejected) and `read_only` denies every write — including side effects
+ * such as `captureRoi` — before any state is touched.
+ */
+export function assertSpatialActionPermitted(runtime: InframeRuntime, op: ActionOp): void {
+  const state = runtime.getState();
+  if (state !== 'ACTIVE') {
+    throw new Error(`InframeRuntime is not ACTIVE (current state: ${state})`);
+  }
+  if (runtime.executor.getPermissionMode() === 'read_only') {
+    throw new ExecutorError('PERMISSION_DENIED', `Write actions are blocked in read_only mode (${op.kind})`);
+  }
 }
 
 const pointSchema = z.object({ x: z.number(), y: z.number() }).strict();
@@ -188,9 +210,19 @@ const observeOutputSchema = z.object({
   }).strict().optional(),
   uiEvents: z.array(z.object({
     cardId: z.string(),
-    action: z.enum(['quiz_submit', 'chip_expand', 'dismiss']),
+    // Rich host interactions (issue #102/#117): quiz_submit, chip_expand, dismiss,
+    // spatialInkPrompt, liveSurface.state / liveSurface.dissolved, table_edit,
+    // chart_interact, ... are all free-form action strings on the wire (see
+    // UiEvent.action in types.ts: explicit union | string).
+    action: z.string(),
     selectedIds: z.array(z.string()).optional(),
     latencyMs: z.number().optional(),
+    data: z.unknown().optional(),
+    event: z.string().optional(),
+    id: z.string().optional(),
+    params: z.record(z.string(), z.unknown()).optional(),
+    nodes: z.array(z.unknown()).optional(),
+    dissolved: z.boolean().optional(),
     tsMs: z.number(),
   }).strict()).optional(),
   spatialObjects: z.array(z.unknown()).optional(),
@@ -207,6 +239,7 @@ const overlayStyleSchema = z.object({
   backgroundRgb: rgbSchema.optional(),
   textRgb: rgbSchema.optional(),
   accentRgb: rgbSchema.optional(),
+  opacity: z.number().min(0).max(1).optional(),
 }).strict();
 
 const paintAnchorSchema = z.object({
@@ -265,7 +298,34 @@ const paintQuizSchema = z.object({
   }).strict()).min(2),
   multiSelect: z.boolean().optional(),
   instantFeedback: z.boolean().optional(),
+  correctIds: z.array(z.string()).optional(),
+  hint: z.string().optional(),
+  explanation: z.string().optional(),
 }).strict();
+
+// Issue #91 Live Surface payload: parametric curve + sliders / draggable nodes,
+// recomputed locally by the L1 host. Mirrors types.ts PaintUpsertFields['liveSurface']
+// and protocol.rs LiveSurfacePayload (camelCase).
+const paintLiveSurfaceSchema = z.object({
+  sliders: z.array(z.object({
+    id: z.string().min(1),
+    label: z.string().optional(),
+    min: z.number().optional(),
+    max: z.number().optional(),
+    step: z.number().optional(),
+    value: z.number().optional(),
+  }).strict()).optional(),
+  expression: z.string().optional(),
+  xRange: z.tuple([z.number(), z.number()]).optional(),
+  nodes: z.array(z.object({
+    id: z.string().min(1),
+    x: z.number(),
+    y: z.number(),
+    label: z.string().optional(),
+  }).strict()).optional(),
+}).strict();
+
+const paintSurfaceModeSchema = z.enum(['margin', 'replace_in_place']);
 
 // Issue #73 rich L1 components: rendered by the WebView2 host page, types documented
 // in native/win-layer1/src/protocol.rs (QuizDeckPayload/ChartPayload/TablePayload/FigurePayload).
@@ -313,6 +373,7 @@ const upsertPaintOpSchema = z.object({
   content: z.string(),
   zIndex: z.number().optional(),
   ttlMs: z.number().positive().optional(),
+  opacity: z.number().min(0).max(1).optional(),
   createdAt: z.number().optional(),
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
@@ -324,6 +385,8 @@ const upsertPaintOpSchema = z.object({
   table: paintTableSchema.optional(),
   figure: paintFigureSchema.optional(),
   quizDeck: paintQuizDeckSchema.optional(),
+  liveSurface: paintLiveSurfaceSchema.optional(),
+  surfaceMode: paintSurfaceModeSchema.optional(),
   leaderTo: paintPointSchema.optional(),
 }).strict();
 
@@ -333,6 +396,8 @@ const streamPaintMutationShape = {
   content: z.string().optional(),
   contentDelta: z.string().optional(),
   zIndex: z.number().optional(),
+  ttlMs: z.number().positive().optional(),
+  opacity: z.number().min(0).max(1).optional(),
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
@@ -344,6 +409,8 @@ const streamPaintMutationShape = {
   table: paintTableSchema.optional(),
   figure: paintFigureSchema.optional(),
   quizDeck: paintQuizDeckSchema.optional(),
+  liveSurface: paintLiveSurfaceSchema.optional(),
+  surfaceMode: paintSurfaceModeSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -356,6 +423,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     content: z.string(),
     zIndex: z.number().optional(),
     ttlMs: z.number().positive().optional(),
+    opacity: z.number().min(0).max(1).optional(),
     anchor: paintAnchorSchema.optional(),
     style: overlayStyleSchema.optional(),
     semantics: paintSemanticsSchema.optional(),
@@ -367,6 +435,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     table: paintTableSchema.optional(),
     figure: paintFigureSchema.optional(),
     quizDeck: paintQuizDeckSchema.optional(),
+    liveSurface: paintLiveSurfaceSchema.optional(),
+    surfaceMode: paintSurfaceModeSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),
@@ -376,7 +446,6 @@ const paintOpSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('ready'),
     streamId: z.string().min(1),
-    ttlMs: z.number().positive().optional(),
     ...streamPaintMutationShape,
   }).strict(),
   z.object({
@@ -406,7 +475,9 @@ const paintInputSchema = z.object({
 }).strict();
 
 const paintOutputSchema = z.object({
-  activeOverlays: z.array(upsertPaintOpSchema),
+  ok: z.literal(true),
+  op: z.enum(['upsert', 'begin', 'delta', 'ready', 'cancelled', 'remove', 'clear_all']),
+  paintId: z.string().optional(),
 }).strict();
 
 const actionOpSchema = z.object({
@@ -464,6 +535,13 @@ export interface InframeMcpServerOptions {
   readonly actionDriver?: RuntimeActionDriver;
   /** Optional native side-effect sink for paint operations; the in-memory overlay remains the returned active set. */
   readonly paintSink?: (op: PaintOp) => Promise<PaintOp | void> | PaintOp | void;
+  /**
+   * Optional local-only preparation hook (anchor adaptation / adaptive style) that must
+   * run before the overlay state is updated. When supplied, `paintSink` becomes a pure
+   * fire-and-forget native dispatch and `inframe.paint` returns its slim ack without
+   * waiting for the daemon round-trip while preserving FIFO order (issue #115).
+   */
+  readonly preparePaint?: (op: PaintOp) => Promise<PaintOp> | PaintOp;
   /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
   readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
   readonly maxToolInputElements?: number;
@@ -476,6 +554,24 @@ export function registerInframeMcpTools(
   options: InframeMcpServerOptions = {},
 ): void {
   const actionDriver = options.actionDriver ?? new UnsupportedRuntimeActionDriver();
+  // Serialized native paint dispatch queue (issue #115): concurrent inframe.paint calls
+  // may be answered out of order by the MCP transport, but the daemon must observe them
+  // in arrival order. Every sink invocation chains onto the previous one; failures are
+  // isolated so one rejected dispatch cannot wedge the queue. Keyed by runtime because
+  // stateless HTTP constructs a new McpServer for every request.
+  const dispatchPaintToSink = (op: PaintOp): Promise<PaintOp | void> => {
+    const sink = options.paintSink;
+    if (!sink) return Promise.resolve(undefined);
+    // Capture the caller's explicit interaction pin now; the FIFO chain may settle in a
+    // different async context, so the sink must re-enter the originating interaction for
+    // dispatch/response timing attribution (issue #105/#121).
+    const interactionId = runtime.traces.currentInteractionId();
+    const previous = paintDispatchChains.get(runtime) ?? Promise.resolve();
+    const run = previous.then(async () =>
+      interactionId ? runtime.traces.runInInteraction(interactionId, () => sink(op)) : sink(op));
+    paintDispatchChains.set(runtime, run.then(() => undefined, () => undefined));
+    return run;
+  };
 
   server.registerTool(
     'inframe.observe',
@@ -543,12 +639,28 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs, trace }) => {
-      runtime.traces.beginInteraction();
-      if (trace) runtime.traces.annotateLatestModelTiming(trace);
-      const sunk = options.paintSink ? await options.paintSink(op as PaintOp) : undefined;
-      const effectiveOp = (sunk ?? op) as PaintOp;
-      const activeOverlays = runtime.paint(effectiveOp, nowTs);
-      return jsonToolResult({ activeOverlays: [...activeOverlays] });
+      // Issue #105/#121: each paint call owns an explicit interaction pin carried through
+      // the async continuation (including the fire-and-forget native sink) so concurrent
+      // paints cannot attribute dispatch timing to each other's trace.
+      const interactionId = `paint:${randomUUID()}`;
+      return runtime.traces.runInInteraction(interactionId, async () => {
+      runtime.traces.beginInteraction(interactionId);
+      if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
+      const paintOp = op as PaintOp;
+      if (options.preparePaint) {
+        const prepared = (await options.preparePaint(paintOp)) ?? paintOp;
+        const ack = runtime.paintFast(prepared, nowTs);
+        // Native dispatch is ordered but does not block the model's ack.
+        void dispatchPaintToSink(prepared).catch(() => {});
+        return jsonToolResult(ack as unknown as Record<string, unknown>);
+      }
+      // Legacy combined sink (adapt + dispatch): await it so the runtime receives the
+      // adapted op, then apply via the zero-copy fast path and return the slim ack.
+      const sunk = await dispatchPaintToSink(paintOp);
+      const effectiveOp = (sunk ?? paintOp) as PaintOp;
+      const ack = runtime.paintFast(effectiveOp, nowTs);
+      return jsonToolResult(ack as unknown as Record<string, unknown>);
+      });
     },
   );
 
@@ -562,11 +674,16 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ action, withPreview, nowTs, trace }) => {
-      runtime.traces.beginInteraction();
-      if (trace) runtime.traces.annotateLatestModelTiming(trace);
+      const interactionId = `act:${randomUUID()}`;
+      return runtime.traces.runInInteraction(interactionId, async () => {
+      runtime.traces.beginInteraction(interactionId);
+      if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       const op = action as ActionOp;
       let details: unknown;
       if (op.kind.startsWith('spatial.')) {
+        // Issue #117: spatial.* bypasses the reverse executor, so the runtime state and
+        // permission policy must be enforced here before captureRoi or any mutation.
+        assertSpatialActionPermitted(runtime, op);
         const payload = op.payload ?? {};
         const hostKey = typeof payload.hostKey === 'string' ? payload.hostKey : 'screen';
         const branch = typeof payload.branch === 'string' ? payload.branch : undefined;
@@ -629,8 +746,13 @@ export function registerInframeMcpTools(
               parameters: payload.parameters,
             },
             ...(image ? { image } : {}),
+            ...(payload.liveSurface !== undefined ? { liveSurface: payload.liveSurface } : {}),
+            ...(payload.surfaceMode !== undefined ? { surfaceMode: payload.surfaceMode } : {}),
           });
-          const sunk = options.paintSink ? await options.paintSink(parsed as PaintOp) : undefined;
+          // Issue #115/#127: route spatial.* paint through the same ordered FIFO sink
+          // queue as inframe.paint. Calling paintSink directly bypassed the queue and
+          // let platform paints overtake or run concurrently with the main paint path.
+          const sunk = await dispatchPaintToSink(parsed as PaintOp);
           runtime.paint((sunk ?? parsed) as PaintOp, nowTs);
           details = { paintId: id, role };
         } else if (op.kind === 'spatial.hide' || op.kind === 'spatial.close') {
@@ -638,7 +760,7 @@ export function registerInframeMcpTools(
           const id = rawId.startsWith('overlay:') ? rawId.slice('overlay:'.length) : rawId;
           if (!id) throw new Error(`${op.kind} requires payload.id`);
           const remove = { op: 'remove', id } as PaintOp;
-          if (options.paintSink) await options.paintSink(remove);
+          await dispatchPaintToSink(remove);
           runtime.paint(remove, nowTs);
           details = { removed: id };
         } else if (
@@ -766,7 +888,7 @@ export function registerInframeMcpTools(
             };
           }
           const updated = paintOpSchema.parse({ ...current, ...mutation });
-          const sunk = options.paintSink ? await options.paintSink(updated as PaintOp) : undefined;
+          const sunk = await dispatchPaintToSink(updated as PaintOp);
           runtime.paint((sunk ?? updated) as PaintOp, nowTs);
           details = {
             paintId: id,
@@ -794,6 +916,7 @@ export function registerInframeMcpTools(
         await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
       }
       return jsonToolResult({ ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) });
+      });
     },
   );
 
@@ -972,6 +1095,11 @@ export async function startInframeMcpHttpServer(
     closed = true;
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
+      // Issue #108/#117: keep-alive sockets from Streamable HTTP clients otherwise hold
+      // server.close() open indefinitely. Drop idle sockets immediately and force-close
+      // any remaining ones so shutdown/restart cannot hang.
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
     });
     await mcpHandler.close();
     if (startedHere) await runtime.stop();

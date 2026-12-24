@@ -23,6 +23,11 @@ URL = 'http://127.0.0.1:39271/mcp'
 TARGET_ID = 'final-gaze-validation-target'
 next_id = 1
 
+def _json_excepthook(exc_type, exc, _tb):
+    print(json.dumps({'pass': False, 'error': f'{exc_type.__name__}: {exc}'[:400]}), flush=True)
+    raise SystemExit(1)
+sys.excepthook = _json_excepthook
+
 
 def enable_per_monitor_v2_dpi_awareness() -> None:
     if sys.platform != 'win32':

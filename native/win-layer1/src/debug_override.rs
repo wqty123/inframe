@@ -4,59 +4,79 @@
 //! SetForegroundWindow/SetCursorPos calls that ripped focus and the mouse away from
 //! the user. These overrides change only the DAEMON'S VIEW of the world — the user's
 //! real foreground and cursor never move. Release builds never expose the setters.
+//!
+//! Compile-time isolation (issues #100/#117): the override state, setters and getters
+//! only exist in debug builds (`debug_assertions`). Release builds compile the no-op
+//! stubs below, so no debug RPC or state can leak into production binaries.
 
-#[cfg(windows)]
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+#[cfg(all(windows, debug_assertions))]
+use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(all(windows, debug_assertions))]
+use std::sync::LazyLock;
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 static DEBUG_FOREGROUND_OVERRIDE: AtomicIsize = AtomicIsize::new(0);
-#[cfg(windows)]
-static DEBUG_CURSOR_OVERRIDE: AtomicU64 = AtomicU64::new(0);
-/// Separate presence flag: `(-1, -1)` is a legal physical coordinate on multi-monitor
-/// layouts (secondary display above/left of the primary) yet packs to u64::MAX, so the
-/// packed value alone cannot distinguish set/unset (issue #80).
-#[cfg(windows)]
-static DEBUG_CURSOR_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Cursor override as a single atomic pointer to an immutable `(x, y)` pair
+/// (issue #117). The previous packed-u64 + separate `SET` flag pair let a reader
+/// observe the new presence flag with the stale packed value — on multi-monitor
+/// layouts that tore to `(0, 0)` — or the flag cleared between the two loads. One
+/// `ArcSwapOption` publication is atomic and never tears, and `None` is distinct
+/// from the legal `(0, 0)`/`(-1, -1)` coordinates.
+#[cfg(all(windows, debug_assertions))]
+static DEBUG_CURSOR_OVERRIDE: LazyLock<arc_swap::ArcSwapOption<(i32, i32)>> =
+    LazyLock::new(arc_swap::ArcSwapOption::empty);
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 pub fn set_foreground_override(hwnd: Option<isize>) {
-    DEBUG_FOREGROUND_OVERRIDE.store(hwnd.unwrap_or(0), Ordering::Relaxed);
+    DEBUG_FOREGROUND_OVERRIDE.store(hwnd.unwrap_or(0), Ordering::Release);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 pub fn foreground_override() -> Option<isize> {
-    let value = DEBUG_FOREGROUND_OVERRIDE.load(Ordering::Relaxed);
+    let value = DEBUG_FOREGROUND_OVERRIDE.load(Ordering::Acquire);
     if value == 0 { None } else { Some(value) }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 pub fn set_cursor_override(pos: Option<(i32, i32)>) {
-    match pos {
-        Some((x, y)) => {
-            let packed = ((x as u32 as u64) << 32) | (y as u32 as u64);
-            DEBUG_CURSOR_OVERRIDE.store(packed, Ordering::Relaxed);
-            DEBUG_CURSOR_SET.store(true, Ordering::Relaxed);
-        }
-        None => DEBUG_CURSOR_SET.store(false, Ordering::Relaxed),
-    }
+    DEBUG_CURSOR_OVERRIDE.store(pos.map(std::sync::Arc::new));
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 pub fn cursor_override() -> Option<(i32, i32)> {
-    if !DEBUG_CURSOR_SET.load(Ordering::Relaxed) {
-        return None;
-    }
-    let packed = DEBUG_CURSOR_OVERRIDE.load(Ordering::Relaxed);
-    {
-        Some(((packed >> 32) as u32 as i32, (packed & 0xffff_ffff) as u32 as i32))
-    }
+    DEBUG_CURSOR_OVERRIDE.load().as_deref().copied()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, debug_assertions)))]
 pub fn set_foreground_override(_hwnd: Option<isize>) {}
-#[cfg(not(windows))]
+#[cfg(not(all(windows, debug_assertions)))]
 pub fn foreground_override() -> Option<isize> { None }
-#[cfg(not(windows))]
+#[cfg(not(all(windows, debug_assertions)))]
 pub fn set_cursor_override(_pos: Option<(i32, i32)>) {}
-#[cfg(not(windows))]
+#[cfg(not(all(windows, debug_assertions)))]
 pub fn cursor_override() -> Option<(i32, i32)> { None }
+
+#[cfg(all(test, all(windows, debug_assertions)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_override_roundtrips_negative_and_zero_coordinates() {
+        // `(-1, -1)` packs to u64::MAX and `(0, 0)` to 0 — both are legal physical
+        // coordinates on multi-monitor layouts and must survive set/get.
+        set_cursor_override(Some((-1, -1)));
+        assert_eq!(cursor_override(), Some((-1, -1)));
+        set_cursor_override(Some((0, 0)));
+        assert_eq!(cursor_override(), Some((0, 0)));
+        set_cursor_override(None);
+        assert_eq!(cursor_override(), None);
+    }
+
+    #[test]
+    fn foreground_override_roundtrips_and_treats_zero_as_unset() {
+        set_foreground_override(Some(0x1234));
+        assert_eq!(foreground_override(), Some(0x1234));
+        set_foreground_override(None);
+        assert_eq!(foreground_override(), None);
+    }
+}

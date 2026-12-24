@@ -53,6 +53,29 @@ export interface WindowsLayer1IpcClientOptions {
   readonly connectTransport?: () => Duplex;
 }
 
+/** One physical monitor as reported by the daemon's `layer1.monitors` (issue #106/#116). */
+export interface NativeMonitorInfo {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  /** Taskbar-safe work area in the same physical-pixel virtual-desktop space. */
+  readonly rcWork?: Rect;
+  readonly primary: boolean;
+  readonly dpiX?: number;
+  readonly dpiY?: number;
+  readonly scale?: number;
+}
+
+/** Virtual desktop topology spanning every monitor (negative origins possible). */
+export interface NativeMonitorTopology {
+  readonly virtualOriginX: number;
+  readonly virtualOriginY: number;
+  readonly virtualWidth: number;
+  readonly virtualHeight: number;
+  readonly monitors: readonly NativeMonitorInfo[];
+}
+
 /**
  * newline-delimited JSON-RPC client for the Rust `win-layer1` daemon.
  * On Windows the default path is the local named pipe `\\.\pipe\inframe-layer1-v2`.
@@ -159,6 +182,11 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
 
   async aiStatus(): Promise<NativeAiStatus> {
     return (await this.call('layer1.ai.status', {})) as NativeAiStatus;
+  }
+
+  /** Ground-truth monitor topology for multi-monitor coordinate clipping (issue #106/#116). */
+  async monitors(): Promise<NativeMonitorTopology> {
+    return (await this.call('layer1.monitors', {})) as NativeMonitorTopology;
   }
 
 
@@ -448,7 +476,7 @@ export async function chooseWhitespaceRect(
   anchor: Rect,
   size: { readonly width: number; readonly height: number },
   contentBoxes: readonly Rect[],
-  screen: { readonly width: number; readonly height: number },
+  screen: { readonly width: number; readonly height: number; readonly originX?: number; readonly originY?: number },
   gap = 8,
 ): Promise<Rect> {
   const reference = {
@@ -468,8 +496,8 @@ export async function chooseWhitespaceRect(
       floating: { x: 0, y: 0, width: size.width, height: size.height },
     }),
     getClippingRect: () => ({
-      x: 0,
-      y: 0,
+      x: screen.originX ?? 0,
+      y: screen.originY ?? 0,
       width: Math.max(0, screen.width),
       height: Math.max(0, screen.height),
     }),
@@ -535,14 +563,27 @@ function roiAroundPoint(
   screenWidth = 0,
   screenHeight = 0,
   size = 512,
+  originX = 0,
+  originY = 0,
 ): Rect {
-  const width = screenWidth > 0 ? Math.min(size, screenWidth) : size;
-  const height = screenHeight > 0 ? Math.min(size, screenHeight) : size;
-  const maxX = screenWidth > width ? screenWidth - width : 0;
-  const maxY = screenHeight > height ? screenHeight - height : 0;
+  const bounded = screenWidth > 0 && screenHeight > 0;
+  const width = bounded ? Math.min(size, screenWidth) : size;
+  const height = bounded ? Math.min(size, screenHeight) : size;
+  if (!bounded) {
+    // No desktop bounds yet: still center on the point. Clamping to [0, ...] would
+    // collapse every negative-origin/unknown-origin ROI onto the primary top-left.
+    return {
+      x: Math.round(point.x - width / 2),
+      y: Math.round(point.y - height / 2),
+      width,
+      height,
+    };
+  }
+  const maxX = originX + Math.max(0, screenWidth - width);
+  const maxY = originY + Math.max(0, screenHeight - height);
   return {
-    x: Math.max(0, Math.min(maxX, Math.round(point.x - width / 2))),
-    y: Math.max(0, Math.min(maxY, Math.round(point.y - height / 2))),
+    x: Math.max(originX, Math.min(maxX, Math.round(point.x - width / 2))),
+    y: Math.max(originY, Math.min(maxY, Math.round(point.y - height / 2))),
     width,
     height,
   };
@@ -604,6 +645,12 @@ export class Layer1RuntimeConnector {
   // all background sensing traffic rides this second independent connection while
   // paint/act/windowInfo keep the fast control connection to themselves.
   private bg!: Layer1Rpc;
+  /** Set when the connector was given its own background connection, which close() must own. */
+  private readonly ownsBackgroundClient: boolean;
+  /** Latest ground-truth virtual-desktop bounds for multi-monitor clipping (issue #106/#116). */
+  private virtualDesktop: { originX: number; originY: number; width: number; height: number } | null = null;
+  private monitorRefreshInFlight = false;
+  private lastMonitorRefreshTs = 0;
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
   private gazeAdapter: ExternalGazeStreamAdapter | null = null;
@@ -621,6 +668,7 @@ export class Layer1RuntimeConnector {
   private cognitiveHintExpanded = false;
   private lastTraceFrameSeq: number | null = null;
   private pendingAppResponseAt: number | null = null;
+  private pendingAppResponseInteractionId: string | null = null;
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
@@ -652,6 +700,59 @@ export class Layer1RuntimeConnector {
     backgroundClient?: Layer1Rpc,
   ) {
     this.bg = backgroundClient ?? client;
+    this.ownsBackgroundClient = backgroundClient !== undefined && backgroundClient !== client;
+  }
+
+  /**
+   * Refresh the real virtual-desktop rectangle from the daemon (issue #106/#116).
+   * Multi-monitor layouts can place the virtual origin at negative coordinates, so
+   * every ROI/paint clip must use [origin, origin + size] instead of assuming (0, 0).
+   * Best-effort and asynchronous: failure falls back to the last known/capture bounds.
+   */
+  private refreshMonitorTopology(force = false): void {
+    if (this.monitorRefreshInFlight) return;
+    const now = Date.now();
+    if (!force && this.virtualDesktop && now - this.lastMonitorRefreshTs < 10_000) return;
+    const rpc = this.bg as Layer1Rpc & { monitors?: () => Promise<NativeMonitorTopology> };
+    if (typeof rpc.monitors !== 'function') return;
+    this.monitorRefreshInFlight = true;
+    this.lastMonitorRefreshTs = now;
+    void rpc.monitors().then((topology) => {
+      const { virtualOriginX, virtualOriginY, virtualWidth, virtualHeight } = topology ?? {};
+      if (
+        [virtualOriginX, virtualOriginY, virtualWidth, virtualHeight].every((value) => typeof value === 'number' && Number.isFinite(value))
+        && (virtualWidth as number) > 0 && (virtualHeight as number) > 0
+      ) {
+        this.virtualDesktop = {
+          originX: virtualOriginX as number,
+          originY: virtualOriginY as number,
+          width: virtualWidth as number,
+          height: virtualHeight as number,
+        };
+      }
+    }).catch(() => {
+      // Monitor topology is advisory; capture dimensions remain the fallback.
+    }).finally(() => {
+      this.monitorRefreshInFlight = false;
+    });
+  }
+
+  private desktopBounds(fallbackWidth = 0, fallbackHeight = 0): { originX: number; originY: number; width: number; height: number } {
+    if (this.virtualDesktop && this.virtualDesktop.width > 0 && this.virtualDesktop.height > 0) {
+      return this.virtualDesktop;
+    }
+    return { originX: 0, originY: 0, width: fallbackWidth, height: fallbackHeight };
+  }
+
+  /** Clips a rect to the real virtual desktop, preserving negative-origin monitors. */
+  private clipRectToDesktop(rect: Rect, bounds = this.desktopBounds(this.lastCaptureWidth, this.lastCaptureHeight)): Rect | null {
+    if (!(bounds.width > 0) || !(bounds.height > 0)) return rect;
+    const left = Math.max(bounds.originX, rect.x);
+    const top = Math.max(bounds.originY, rect.y);
+    const right = Math.min(bounds.originX + bounds.width, rect.x + rect.width);
+    const bottom = Math.min(bounds.originY + bounds.height, rect.y + rect.height);
+    if (right <= left || bottom <= top) return null;
+    return { x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) };
   }
 
   private rememberHostClientGeometry(info: NativeWindowInfo | undefined): void {
@@ -1049,9 +1150,11 @@ export class Layer1RuntimeConnector {
 
   async paintNativeOnly(op: PaintOp): Promise<void> {
     const dispatchStart = performance.now();
+    const interactionId = this.runtime.traces.currentInteractionId();
     await this.client.paint(op);
-    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart, undefined, interactionId);
     this.pendingAppResponseAt = performance.now();
+    this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
@@ -1067,6 +1170,7 @@ export class Layer1RuntimeConnector {
 
   async act(op: ActionOp, withPreview = false): Promise<void> {
     const dispatchStart = performance.now();
+    const interactionId = this.runtime.traces.currentInteractionId();
     try {
       await this.runtime.act(createLayer1Action(op, this.client), withPreview);
     } catch (error) {
@@ -1080,12 +1184,15 @@ export class Layer1RuntimeConnector {
       }
       throw error;
     }
-    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart, undefined, interactionId);
     this.pendingAppResponseAt = performance.now();
+    this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
   async syncOnce(includeScene = true): Promise<NativeObserveResult> {
     const captureStart = performance.now();
+    // Keep the virtual-desktop origin fresh (display topology can change at runtime).
+    this.refreshMonitorTopology();
     const native = await this.bg.observe({
       includeUia: includeScene,
       includeOcr: includeScene,
@@ -1115,8 +1222,13 @@ export class Layer1RuntimeConnector {
         this.lastTraceFrameSeq !== null &&
         native.capture.frameSeq !== this.lastTraceFrameSeq
       ) {
-        this.runtime.traces.recordAppResponse(performance.now() - this.pendingAppResponseAt);
+        this.runtime.traces.recordAppResponse(
+          performance.now() - this.pendingAppResponseAt,
+          undefined,
+          this.pendingAppResponseInteractionId ?? undefined,
+        );
         this.pendingAppResponseAt = null;
+        this.pendingAppResponseInteractionId = null;
       }
       this.lastCaptureWidth = native.capture.width;
       this.lastCaptureHeight = native.capture.height;
@@ -1209,7 +1321,10 @@ export class Layer1RuntimeConnector {
       }
     }
     if (includeScene) {
-      this.runtime.ingestSceneCandidates(layer1SceneCandidates(native, this.options.maxCandidates ?? 512));
+      this.runtime.ingestSceneCandidates(
+        layer1SceneCandidates(native, this.options.maxCandidates ?? 512),
+        native.foregroundWindow?.hwnd,
+      );
     }
     return native;
   }
@@ -1252,7 +1367,8 @@ export class Layer1RuntimeConnector {
     // L0: local Rust glint is dispatched before any segmentation/model work. The native
     // overlay thread owns first-frame rasterization; no LLM or cloud wait is in this path.
     this.paintL0Glint('l0:deictic-focus', ref.targetPoint, 600, event.endMs);
-    const roi = roiAroundPoint(ref.targetPoint);
+    const deicticBounds = this.desktopBounds(this.lastCaptureWidth, this.lastCaptureHeight);
+    const roi = roiAroundPoint(ref.targetPoint, deicticBounds.width, deicticBounds.height, 512, deicticBounds.originX, deicticBounds.originY);
     const insertBox = (box: Rect | undefined): void => {
       if (!box) return;
       this.runtime.spatialObjects.updateFromCandidates([{
@@ -1262,7 +1378,9 @@ export class Layer1RuntimeConnector {
         box,
       }], event.endMs);
     };
-    void this.client.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
+    // Heavy perception RPCs ride the background connection (issue #93/#94/#106/#112)
+    // so a 100-500ms encoder/decoder pass never head-of-line blocks paint/act.
+    void this.bg.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
       .then(async (result) => {
         const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
         try {
@@ -1279,7 +1397,7 @@ export class Layer1RuntimeConnector {
         }
       })
       .catch(async () => {
-        const mask = await this.client.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
+        const mask = await this.bg.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         insertBox(segmentationMaskBounds(mask) ?? undefined);
         this.runtime.putSpatialHistoryBlob('segmentation.mask', mask);
       })
@@ -1301,7 +1419,8 @@ export class Layer1RuntimeConnector {
     const focus = this.runtime.attention.resolveFocus(now);
     const gaze = focus.gaze;
     if (!gaze || gaze.dwellMs < 150 || this.speculativeWarmInFlight) return;
-    const roi = roiAroundPoint(gaze, screenWidth, screenHeight, 512);
+    const warmBounds = this.desktopBounds(screenWidth, screenHeight);
+    const roi = roiAroundPoint(gaze, warmBounds.width, warmBounds.height, 512, warmBounds.originX, warmBounds.originY);
     const key = `${Math.round(roi.x / 64)}:${Math.round(roi.y / 64)}:${roi.width}x${roi.height}`;
     if (key === this.lastSpeculativeWarmKey && now - this.lastSpeculativeWarmTs < 400) return;
     this.lastSpeculativeWarmKey = key;
@@ -1332,7 +1451,7 @@ export class Layer1RuntimeConnector {
       // OmniParser element detection inside the same ROI before any full-screen scan.
       if (candidates.length < 3) {
         try {
-          const elements = await this.client.detectElements(roi);
+          const elements = await this.bg.detectElements(roi);
           if (elements.length > 0) {
             const detected = elements.slice(0, 32).map((element, index) => ({
               id: `omniparser:${Math.round(element.x)}:${Math.round(element.y)}:${index}`,
@@ -1350,7 +1469,9 @@ export class Layer1RuntimeConnector {
       // Warmed ROI candidates are still real local observations. Merge them into the
       // stateful spatial graph so a subsequent trigger can use object ids/topology without
       // paying another UIA/OCR round trip; full scans remain optional global orchestration.
-      this.runtime.ingestSceneCandidates(candidates);
+      // Pass the foreground hwnd so spatial object tracking can evict ghost nodes
+      // from a previous host instead of leaving them alongside the new window (#95/#106).
+      this.runtime.ingestSceneCandidates(candidates, native.foregroundWindow?.hwnd);
       this.runtime.ingestVisualSamples(native.visualSamples ?? []);
       this.runtime.ingestSpeculativeContext({
         source: 'local_zero_token',
@@ -1388,14 +1509,13 @@ export class Layer1RuntimeConnector {
             this.cognitiveHintExpanded = true;
             const width = Math.max(168, rect.width + 16);
             const height = 44;
-            const screenWidth = this.lastCaptureWidth || 0;
-            const screenHeight = this.lastCaptureHeight || 0;
+            const hintBounds = this.desktopBounds(this.lastCaptureWidth, this.lastCaptureHeight);
             const contentBoxes = this.runtime.spatialObjects.listActive(now)
               .filter((object) => object.source !== 'overlay')
               .map((object) => object.box);
             void chooseWhitespaceRect(
               rect, { width, height }, contentBoxes,
-              { width: screenWidth, height: screenHeight },
+              { width: hintBounds.width, height: hintBounds.height, originX: hintBounds.originX, originY: hintBounds.originY },
             ).then((placement) => {
               const targetX = rect.x + rect.width / 2;
               const targetY = rect.y + rect.height / 2;
@@ -1458,8 +1578,13 @@ export class Layer1RuntimeConnector {
     if (!isLocalPdf) return;
     this.lastDocumentTextKey = hash;
     const hostKey = `hash:${hash}`;
-    if (typeof this.client.documentText !== "function") return;
-    void this.client.documentText({ uri })
+    const documentRpc = this.bg as Layer1Rpc & {
+      documentText?: (params: { uri: string }) => Promise<{ text: string; textLayerEmpty: boolean }>;
+    };
+    if (typeof documentRpc.documentText !== 'function') return;
+    // PDF text-layer extraction parses up to 200 pages synchronously in the daemon;
+    // keep it on the background pipe so paint/act stay responsive (#94/#112).
+    void documentRpc.documentText({ uri })
       .then((result) => {
         if (!result.textLayerEmpty) this.runtime.recordDocumentText(hostKey, result.text);
       })
@@ -1504,6 +1629,7 @@ export class Layer1RuntimeConnector {
 
   private visualSampleRequests(): NativeVisualSampleRequest[] {
     const focus = this.runtime.attention.resolveFocus(Date.now());
+    const bounds = this.desktopBounds(this.lastCaptureWidth, this.lastCaptureHeight);
     const candidateBox = focus.resolvedCandidate?.box;
     if (candidateBox && candidateBox.width > 0 && candidateBox.height > 0) {
       // Gaze/fixation prewarm (issue #89 P2): the SAM encoder is the expensive
@@ -1513,26 +1639,31 @@ export class Layer1RuntimeConnector {
       if (this.lastPrewarmKey !== key && typeof (this.bg as { aiPrewarm?: unknown }).aiPrewarm === 'function') {
         this.lastPrewarmKey = key;
         const roi = {
-          x: Math.max(0, Math.round(candidateBox.x - 64)),
-          y: Math.max(0, Math.round(candidateBox.y - 64)),
+          x: Math.round(candidateBox.x - 64),
+          y: Math.round(candidateBox.y - 64),
           width: Math.round(candidateBox.width + 128),
           height: Math.round(candidateBox.height + 128),
         };
+        if (bounds.width > 0 && bounds.height > 0) {
+          roi.x = Math.max(bounds.originX, Math.min(bounds.originX + bounds.width - 1, roi.x));
+          roi.y = Math.max(bounds.originY, Math.min(bounds.originY + bounds.height - 1, roi.y));
+          roi.width = Math.max(1, Math.min(roi.width, bounds.originX + bounds.width - roi.x));
+          roi.height = Math.max(1, Math.min(roi.height, bounds.originY + bounds.height - roi.y));
+        }
         void (this.bg as unknown as { aiPrewarm(r?: typeof roi): Promise<void> }).aiPrewarm(roi).catch(() => {});
       }
       return [{ rect: candidateBox, marginPx: 64 }];
     }
     const point = focus.gaze ?? focus.pointer ?? focus.deicticRefs.at(-1)?.targetPoint;
     if (!point) return [];
-    return [{
-      rect: {
-        x: Math.max(0, Math.round(point.x - 96)),
-        y: Math.max(0, Math.round(point.y - 60)),
-        width: 192,
-        height: 120,
-      },
-      marginPx: 64,
-    }];
+    const rect = {
+      x: Math.round(point.x - 96),
+      y: Math.round(point.y - 60),
+      width: 192,
+      height: 120,
+    };
+    const clipped = this.clipRectToDesktop(rect, bounds);
+    return clipped ? [{ rect: clipped, marginPx: 64 }] : [];
   }
 
   /**
@@ -1544,13 +1675,17 @@ export class Layer1RuntimeConnector {
    */
   private sidecarScreenWidth = 0;
   private sidecarScreenHeight = 0;
+  private sidecarScreenOriginX = 0;
+  private sidecarScreenOriginY = 0;
 
   /** The EyeTrax sidecar reports the physical screen size in its status event; this is
    *  authoritative for gaze mapping and must not wait for the first screen capture. */
-  setGazeScreenSize(width: number, height: number): void {
+  setGazeScreenSize(width: number, height: number, originX = 0, originY = 0): void {
     if (width > 0 && height > 0) {
       this.sidecarScreenWidth = width;
       this.sidecarScreenHeight = height;
+      this.sidecarScreenOriginX = Number.isFinite(originX) ? originX : 0;
+      this.sidecarScreenOriginY = Number.isFinite(originY) ? originY : 0;
     }
   }
 
@@ -1560,27 +1695,36 @@ export class Layer1RuntimeConnector {
     yNorm: number;
     confidence: number;
     sourceSigmaPx: number;
+    /** Calibration drift flag from the sidecar; kept on the forwarded sample. */
+    offScreen?: boolean;
   }): void {
     if (this.options.gaze === false) return;
     const width = this.sidecarScreenWidth || this.lastCaptureWidth;
     const height = this.sidecarScreenHeight || this.lastCaptureHeight;
     if (!(width > 0) || !(height > 0)) return;
-    const key = `${width}x${height}`;
+    const bounds = this.desktopBounds(width, height);
+    const originX = this.sidecarScreenWidth > 0 ? this.sidecarScreenOriginX : bounds.originX;
+    const originY = this.sidecarScreenHeight > 0 ? this.sidecarScreenOriginY : bounds.originY;
+    const key = `${width}x${height}@${originX},${originY}`;
     if (!this.gazeAdapter || this.gazeScreenKey !== key) {
       this.gazeAdapter = new ExternalGazeStreamAdapter({
         engine: this.runtime.attention,
-        screen: { width, height },
+        screen: { width, height, originX, originY },
         upstreamProcessed: true,
       });
       this.gazeScreenKey = key;
     }
-    this.gazeAdapter.pushSample({
+    // offScreen is carried on the sample object for downstream consumers while the
+    // adapter's quality gate (confidence < 0.18) flushes fixation on drift samples.
+    const forwarded = {
       tsMs: sample.tsMs,
       xNorm: sample.xNorm,
       yNorm: sample.yNorm,
-      confidence: sample.confidence,
+      confidence: sample.offScreen === true ? Math.min(sample.confidence, 0.15) : sample.confidence,
       sourceSigmaPx: sample.sourceSigmaPx,
-    });
+      ...(sample.offScreen !== undefined ? { offScreen: sample.offScreen } : {}),
+    };
+    this.gazeAdapter.pushSample(forwarded);
   }
 
   private ingestGazeSamples(native: NativeObserveResult): void {
@@ -1611,6 +1755,7 @@ export class Layer1RuntimeConnector {
 
   startPolling(): void {
     if (this.timer) return;
+    this.refreshMonitorTopology(true);
     const pollMs = this.options.pollMs ?? 50;
     // Full-screen UIA/OCR is expensive and is not part of the reflex loop. It is opt-in
     // for global orchestration; gaze-triggered ROI warming supplies the normal context path.
@@ -1652,5 +1797,6 @@ export class Layer1RuntimeConnector {
   async close(): Promise<void> {
     this.stopPolling();
     this.client.close();
+    if (this.ownsBackgroundClient) this.bg.close();
   }
 }

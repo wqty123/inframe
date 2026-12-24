@@ -1,8 +1,10 @@
 import ctypes, json, time, tkinter as tk
-import win32file, win32con, win32gui, win32api
+import win32con, win32gui
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 from fixtureutil import prepare_zero_focus_window, make_noactivate
+from pipe_client import PipeClient, install_json_excepthook
+install_json_excepthook('validate-anchor-region.py')
 
 # Match the daemon's per-monitor physical pixel coordinate space before creating windows.
 try:
@@ -13,51 +15,11 @@ except Exception:
     except Exception:
         pass
 
-bs = chr(92)
-PIPE = bs * 2 + '.' + bs + 'pipe' + bs + 'inframe-layer1-v2'
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 
 class RECT(ctypes.Structure):
     _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long), ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
-
-class Pipe:
-    def __init__(self):
-        self.h = None
-        for _ in range(30):
-            try:
-                self.h = win32file.CreateFile(PIPE, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)
-                break
-            except Exception:
-                time.sleep(0.1)
-        if self.h is None:
-            raise RuntimeError('pipe unavailable')
-        self.buf = b''
-        self.next_id = 1
-    def close(self):
-        if self.h is not None:
-            win32file.CloseHandle(self.h)
-    def read_line(self, timeout=3.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b'\n' in self.buf:
-                line, self.buf = self.buf.split(b'\n', 1)
-                return line
-            hr, data = win32file.ReadFile(self.h, 65536)
-            if hr != 0:
-                raise RuntimeError(f'pipe read error {hr}')
-            self.buf += data
-        raise TimeoutError('pipe timeout')
-    def rpc(self, method, params=None, timeout=3.0):
-        ident = self.next_id
-        self.next_id += 1
-        win32file.WriteFile(self.h, (json.dumps({'jsonrpc':'2.0','id':ident,'method':method,'params':params or {}})+'\n').encode())
-        while True:
-            msg = json.loads(self.read_line(timeout))
-            if msg.get('id') == ident:
-                if msg.get('error'):
-                    raise RuntimeError(f"{msg['error'].get('code')}: {msg['error'].get('message')}")
-                return msg.get('result')
 
 def overlay_hwnd():
     return win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
@@ -145,29 +107,6 @@ def region_intersects(hwnd, area, delay=0.16):
             return True
     return False
 
-def set_foreground(hwnd):
-    """Best-effort foreground activation from a non-interactive automation process."""
-    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    try:
-        kernel32 = ctypes.windll.kernel32
-        current_thread = kernel32.GetCurrentThreadId()
-        foreground = user32.GetForegroundWindow()
-        foreground_thread = user32.GetWindowThreadProcessId(foreground, None)
-        attached = False
-        if foreground_thread and foreground_thread != current_thread:
-            attached = bool(user32.AttachThreadInput(current_thread, foreground_thread, True))
-        try:
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-        finally:
-            if attached:
-                user32.AttachThreadInput(current_thread, foreground_thread, False)
-    except Exception:
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-
 root = tk.Tk()
 title = f'inframe-anchor-host-{int(time.time() * 1000)}'
 root.title(title)
@@ -184,18 +123,13 @@ if not host:
 win32gui.MoveWindow(host, 240, 160, 560, 420, True)
 # Zero-intrusion fixture contract: NOACTIVATE so the window never takes focus, and the
 # daemon-view foreground override supplies what the visibility logic needs.
-try:
-    exstyle = win32gui.GetWindowLong(host, win32con.GWL_EXSTYLE)
-    win32gui.SetWindowLong(host, win32con.GWL_EXSTYLE, exstyle | 0x08000000)
-    win32gui.ShowWindow(host, win32con.SW_SHOWNOACTIVATE)
-except Exception:
-    pass
+make_noactivate(root)
 root.update()
 
-pipe = Pipe()
-pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
 result = {'host': host}
+pipe = PipeClient()
 try:
+    pipe.rpc('layer1.debugSetForegroundOverride', {'hwnd': host})
     pipe.rpc('layer1.paint', {'op': 'clear_all'})
     pipe.rpc('layer1.paint', {
         'op': 'upsert',
@@ -292,3 +226,4 @@ finally:
     except Exception:
         pass
 print(json.dumps(result, indent=2))
+raise SystemExit(0 if result.get('pass') else 1)

@@ -5,7 +5,7 @@ import {
   startInframeMcpStdioServer,
   type InframeMcpServerOptions,
 } from './bridge.js';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,24 +18,73 @@ function isBareCommand(executable: string): boolean {
 /** A bare command is resolved through PATH by spawn; existsSync() only applies to
  * explicit file paths. Probe commands once so a missing PATH python fails closed here
  * instead of silently disabling the sidecar (issue #68). */
+const pythonAvailabilityCache = new Map<string, boolean>();
+
 export function eyetraxPythonAvailable(pythonExe: string): boolean {
-  if (!isBareCommand(pythonExe)) return existsSync(pythonExe);
+  const cached = pythonAvailabilityCache.get(pythonExe);
+  if (cached !== undefined) return cached;
+  if (!isBareCommand(pythonExe)) {
+    const available = existsSync(pythonExe);
+    pythonAvailabilityCache.set(pythonExe, available);
+    return available;
+  }
   try {
     const probe = spawnSync(pythonExe, ['--version'], {
       stdio: 'ignore',
       timeout: 1_000,
       windowsHide: true,
     });
-    return !probe.error && probe.status === 0;
+    const available = !probe.error && probe.status === 0;
+    pythonAvailabilityCache.set(pythonExe, available);
+    return available;
   } catch {
+    pythonAvailabilityCache.set(pythonExe, false);
     return false;
   }
 }
 
-/** Locate a python interpreter with EyeTrax installed without hardcoding any machine
- * path (issue #67 P1): explicit env var wins, then a repo-adjacent venv, then PATH. */
-export function probeEyetraxPython(cwd = process.cwd()): string {
-  const venvCandidates = process.platform === 'win32'
+/** Async availability probe (issue #106/#112): startup must not block the event loop
+ * for up to 1s per candidate interpreter while the gaze sidecar is merely optional. */
+export async function eyetraxPythonAvailableAsync(pythonExe: string): Promise<boolean> {
+  const cached = pythonAvailabilityCache.get(pythonExe);
+  if (cached !== undefined) return cached;
+  if (!isBareCommand(pythonExe)) {
+    const available = existsSync(pythonExe);
+    pythonAvailabilityCache.set(pythonExe, available);
+    return available;
+  }
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    const finish = (available: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pythonAvailabilityCache.set(pythonExe, available);
+      resolve(available);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child?.kill();
+      } catch {
+        // best-effort probe cleanup
+      }
+      finish(false);
+    }, 1_000);
+    timer.unref();
+    try {
+      child = spawn(pythonExe, ['--version'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      finish(false);
+      return;
+    }
+    child.once('error', () => finish(false));
+    child.once('exit', (code) => finish(code === 0));
+  });
+}
+
+function eyetraxVenvCandidates(cwd: string): string[] {
+  return process.platform === 'win32'
     ? [
       join(cwd, '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
       join(cwd, '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
@@ -44,12 +93,28 @@ export function probeEyetraxPython(cwd = process.cwd()): string {
       join(cwd, '..', 'eyetrax-venv', 'bin', 'python'),
       join(cwd, '..', '..', 'eyetrax-venv', 'bin', 'python'),
     ];
-  for (const candidate of venvCandidates) {
+}
+
+/** Locate a python interpreter with EyeTrax installed without hardcoding any machine
+ * path (issue #67 P1): explicit env var wins, then a repo-adjacent venv, then PATH. */
+export function probeEyetraxPython(cwd = process.cwd()): string {
+  for (const candidate of eyetraxVenvCandidates(cwd)) {
     if (existsSync(candidate)) return candidate;
   }
   const commands = process.platform === 'win32' ? ['python.exe', 'python', 'py'] : ['python3', 'python'];
   for (const command of commands) {
     if (eyetraxPythonAvailable(command)) return command;
+  }
+  return process.platform === 'win32' ? 'python.exe' : 'python3';
+}
+
+export async function probeEyetraxPythonAsync(cwd = process.cwd()): Promise<string> {
+  for (const candidate of eyetraxVenvCandidates(cwd)) {
+    if (existsSync(candidate)) return candidate;
+  }
+  const commands = process.platform === 'win32' ? ['python.exe', 'python', 'py'] : ['python3', 'python'];
+  for (const command of commands) {
+    if (await eyetraxPythonAvailableAsync(command)) return command;
   }
   return process.platform === 'win32' ? 'python.exe' : 'python3';
 }
@@ -109,8 +174,14 @@ export async function startLayer1McpRuntime(
     ...(options.gaze !== undefined ? { gaze: options.gaze } : {}),
   }, backgroundClient);
   runtime.setSpatialOverlayListener(async (op) => {
-    const prepared = await connector.preparePaintOp(op);
-    await connector.paintNativeOnly(prepared);
+    // Listener failures must not escape as unhandled rejections out of the runtime's
+    // restoration chain (issue #106/#112).
+    try {
+      const prepared = await connector.preparePaintOp(op);
+      await connector.paintNativeOnly(prepared);
+    } catch (error) {
+      console.error(`[layer1-mcp] spatial overlay sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   });
   let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
   let gazeSidecar: GazeSidecar | null = null;
@@ -133,7 +204,7 @@ export async function startLayer1McpRuntime(
       // every other module asset instead.
       const moduleDir = fileURLToPath(new URL('.', import.meta.url));
       const pythonExe = process.env.INFRAME_GAZE_PYTHON
-        ?? probeEyetraxPython(moduleDir);
+        ?? await probeEyetraxPythonAsync(moduleDir);
       // The compiled file lives at dist/src/layer1-mcp.js in the repo layout but
       // flattening/packaging can shift the relative depth — probe upward.
       const scriptCandidates = [
@@ -147,10 +218,10 @@ export async function startLayer1McpRuntime(
         ?? fallbackScript;
       if (!existsSync(scriptPath)) {
         console.error(`[layer1-mcp] gaze sidecar script not found at ${scriptPath} — eye tracking disabled`);
-      } else if (!eyetraxPythonAvailable(pythonExe)) {
+      } else if (!(await eyetraxPythonAvailableAsync(pythonExe))) {
         console.error(`[layer1-mcp] no python with EyeTrax found (probed ${pythonExe}) — eye tracking disabled`);
       }
-      if (eyetraxPythonAvailable(pythonExe) && existsSync(scriptPath)) {
+      if (await eyetraxPythonAvailableAsync(pythonExe) && existsSync(scriptPath)) {
         gazeSidecar = new GazeSidecar({
           pythonExe,
           scriptPath,
@@ -159,7 +230,16 @@ export async function startLayer1McpRuntime(
           onStatus: (_state, detail) => {
             const w = detail?.screenWidth;
             const h = detail?.screenHeight;
-            if (typeof w === 'number' && typeof h === 'number') connector.setGazeScreenSize(w, h);
+            const ox = detail?.screenOriginX;
+            const oy = detail?.screenOriginY;
+            if (typeof w === 'number' && typeof h === 'number') {
+              connector.setGazeScreenSize(
+                w,
+                h,
+                typeof ox === 'number' ? ox : 0,
+                typeof oy === 'number' ? oy : 0,
+              );
+            }
           },
         });
         try {
@@ -180,10 +260,13 @@ export async function startLayer1McpRuntime(
     const serverOptions: InframeMcpServerOptions = {
       ...options.server,
       actionDriver,
+      // Issue #93/#105: adapt/stabilize the op locally before the synchronous runtime
+      // paint, then let the handler return its compact ack immediately; the native
+      // dispatch runs on the transport's ordered FIFO sink queue instead of blocking
+      // the model's tool result on IPC round trips.
+      preparePaint: async (op) => connector.preparePaintOp(op),
       paintSink: async (op) => {
-        const adapted = await connector.preparePaintOp(op);
-        await connector.paintNativeOnly(adapted);
-        return adapted;
+        await connector.paintNativeOnly(op);
       },
       captureRoi: async (roi) => {
         const image = await client.captureRoi(roi);

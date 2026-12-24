@@ -1,0 +1,30 @@
+# Spatial Ink 中文 IME 候选窗跟随规划（issue #96/#98/#111）
+
+状态：规划（v1 仅支持 ASCII 直接键入与 Unicode 文本注入；本文件固定后续实现边界，避免重新设计）。
+
+## 目标
+
+- 在无框墨迹（Spatial Ink）激活时，中文拼音输入通过系统输入法组合，候选窗跟随墨迹光标位置。
+- 保持零焦点窃取、零窗口 chrome：不创建可见编辑窗口，不抢占宿主焦点。
+- 不改变默认 100% 透传策略：只有墨迹激活且前台不可编辑时才拦截按键。
+
+## 现状（v1）
+
+- `spatial_ink.rs` 在一次空间锚点上维护 `INK_POINTS`，L1 host 页面维护文本缓冲；ASCII 与编辑键经 `ink_key` JSON 转发。
+- 非 ASCII 文本由 runtime 走受控粘贴/Unicode 注入，不进入半组合状态。
+- 钩子已用 `KeySwallowMap` 配对吞掉被拦截按键的抬起，避免 KEYUP 泄漏。
+
+## 设计（v2 落地时）
+
+1. **按键路径**：墨迹激活时，钩子继续吞掉 `VK_PROCESSKEY` 并把原始虚拟键转发给 L1 WebView2；由 WebView2 自身的 TSF 处理组合与候选词，不在原生侧手写拼音状态机。
+2. **输入投递**：通过 `ICoreWebView2CompositionController3::SendKeyboardInput`（webview2-com 绑定尚未暴露，需升级/生成绑定）把键事件注入 composition controller；当前 `webview2_layer.rs` 已统一虚拟桌面坐标与修饰键，可直接复用。
+3. **候选窗跟随**：原生 COM vtable 包装 `ITfThreadMgr` / `ITfUIElementSink` 跟踪组合矩形，经 `SetCompositionWindow` 相对 overlay HWND 定位候选窗；位置来源于 `spatial_ink::ink_region_rect_for()` 的墨迹光标，坐标必须为物理像素（已减虚拟桌面原点）。
+4. **生命周期**：`ink_set_active(false)`、TTL 熔断、连接断开时必须结束组合并释放 TSF/COM 引用；Esc 撤销最后一个锚点时同步取消组合。
+5. **回退**：绑定不可用或 IME 激活失败时回退到 v1 ASCII/Unicode 路径，不阻塞其它 RPC；候选窗坐标始终裁剪到虚拟桌面范围。
+
+## 测试计划（真机）
+
+- 墨迹内输入中文（微软拼音）：组合串显示、候选窗跟随 `ink_activate_at` 位置、Enter 提交后产生 `spatialInkPrompt` 事件。
+- 激活前按住 Shift / 双 Shift 场景不丢修饰键；多锚点续写时候选窗跟随当前锚点。
+- 零失焦：前台窗口/宿主光标在墨迹激活与提交全程不变化；连接断开后不残留组合窗口或键盘钩子。
+- 性能：组合期间 `observe`/`paint` p95 不受影响（与 `bench-ipc.mjs` 红线一致）。

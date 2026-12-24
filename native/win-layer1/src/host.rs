@@ -31,6 +31,7 @@ pub fn qpc_handshake() -> QpcHandshake {
 /// Real OS build number via `ntdll!RtlGetVersion` (not subject to manifest version lies).
 #[cfg(windows)]
 pub fn os_build_number() -> u32 {
+    use std::sync::OnceLock;
     #[repr(C)]
     struct OsVersionInfoW {
         size: u32,
@@ -41,12 +42,16 @@ pub fn os_build_number() -> u32 {
         csd_version: [u16; 128],
     }
     type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
-    unsafe {
-        let Ok(ntdll) = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("ntdll.dll")) else {
+    // Resolve the always-loaded ntdll image and memoize the build number (issue
+    // #110/#116): the old path LoadLibrary/FreeLibrary'd ntdll on every call and
+    // repeatedly re-transmuted the same proc address.
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let Ok(ntdll) = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll")) else {
             return 0;
         };
-        let build = match windows::Win32::System::LibraryLoader::GetProcAddress(
-            windows::Win32::Foundation::HMODULE(ntdll.0),
+        match windows::Win32::System::LibraryLoader::GetProcAddress(
+            ntdll,
             windows::core::s!("RtlGetVersion"),
         ) {
             Some(proc) => {
@@ -60,10 +65,8 @@ pub fn os_build_number() -> u32 {
                 }
             }
             None => 0,
-        };
-        let _ = windows::Win32::Foundation::FreeLibrary(ntdll);
-        build
-    }
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -77,14 +80,21 @@ pub fn os_build_number() -> u32 {
 /// already configured (`ERROR_ACCESS_DENIED`); `false` means coordinates may be DPI-virtualised.
 #[cfg(windows)]
 pub fn enable_dpi_awareness() -> bool {
-    use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
-    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
     unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() {
-            true
-        } else {
-            GetLastError() == ERROR_ACCESS_DENIED
-        }
+        // Best-effort set (an already-configured process returns ACCESS_DENIED), then
+        // verify the LIVE thread context actually equals PerMonitorV2. Trusting the
+        // API result alone misreported DPI-virtualised processes as aware (issue
+        // #110/#116).
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+        .as_bool()
     }
 }
 
@@ -180,14 +190,89 @@ pub fn create_child_job() -> Result<JobGuard, String> {
 #[cfg(windows)]
 pub fn assign_pid_to_job(job: &JobGuard, pid: u32) -> Result<(), String> {
     use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{
+        GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE,
+    };
     unsafe {
-        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
+        // Open the process FIRST and pin everything to that handle (issue #110/#116):
+        // the pid is only translated to a process object once, so a concurrent exit +
+        // PID reuse can never redirect the job assignment to an unrelated process.
+        // Verify the handle still names the requested pid before assigning.
+        let process = OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
             .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let opened_pid = GetProcessId(process);
+        if opened_pid != pid {
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+            return Err(format!(
+                "PID reuse guard: opened pid {opened_pid} while tracking {pid}"
+            ));
+        }
         let result = AssignProcessToJobObject(job.handle, process);
+        let outcome = match result {
+            Ok(()) => {
+                // Confirm the kernel actually placed the process in OUR job.
+                let mut in_job = windows::core::BOOL(0);
+                match windows::Win32::System::JobObjects::IsProcessInJob(
+                    process,
+                    Some(job.handle),
+                    &mut in_job,
+                ) {
+                    Ok(()) if in_job.as_bool() => Ok(()),
+                    Ok(()) => Err(format!(
+                        "AssignProcessToJobObject({pid}): process reported outside job"
+                    )),
+                    Err(e) => Err(format!("IsProcessInJob({pid}): {e}")),
+                }
+            }
+            Err(e) => Err(format!("AssignProcessToJobObject({pid}): {e}")),
+        };
         let _ = windows::Win32::Foundation::CloseHandle(process);
-        result.map_err(|e| format!("AssignProcessToJobObject({pid}): {e}"))
+        outcome
     }
+}
+
+/// Watches a parent process and terminates this daemon as soon as it exits (issue
+/// #110/#116). `--parent-pid` used to be unsupported, so a crashed runtime left the
+/// kill-on-close job from a dead owner and the daemon became an orphan overlay.
+#[cfg(windows)]
+pub fn spawn_parent_watchdog(parent_pid: u32) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+    if parent_pid == 0 || parent_pid == std::process::id() {
+        return Err(format!("refusing invalid parent pid {parent_pid}"));
+    }
+    let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) }
+        .map_err(|e| format!("OpenProcess(parent {parent_pid}, SYNCHRONIZE): {e}"))?;
+    // HANDLE wraps a raw pointer and is not Send; the watchdog is the sole owner once
+    // moved into its thread, so a newtype makes that ownership transfer explicit.
+    struct SendHandle(windows::Win32::Foundation::HANDLE);
+    unsafe impl Send for SendHandle {}
+    let parent = SendHandle(parent);
+    std::thread::Builder::new()
+        .name("parent-watchdog".into())
+        .spawn(move || {
+            // Re-bind the whole newtype so Rust 2021 precise capture does not capture
+            // the raw `HANDLE(*mut c_void)` field directly (which is not Send).
+            let parent = parent;
+            let wait = unsafe { WaitForSingleObject(parent.0, INFINITE) };
+            let _ = unsafe { CloseHandle(parent.0) };
+            if wait == WAIT_OBJECT_0 {
+                tracing::warn!(parent_pid, "parent process exited; terminating win-layer1 daemon");
+                // Use a hard exit: the parent (and its pipe clients) are already gone,
+                // so graceful resource draining would only leave an orphan window.
+                std::process::exit(0);
+            }
+            tracing::warn!(?wait, parent_pid, "parent watchdog wait did not signal normally");
+        })
+        .map(|_| ())
+        .map_err(|e| format!("parent watchdog thread spawn failed: {e}"))
 }
 
 #[cfg(not(windows))]
@@ -196,4 +281,9 @@ pub struct JobGuard;
 #[cfg(not(windows))]
 pub fn install_kill_on_close_job() -> Result<JobGuard, String> {
     Err("job objects require Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn spawn_parent_watchdog(_parent_pid: u32) -> Result<(), String> {
+    Err("parent watchdog requires Windows".into())
 }

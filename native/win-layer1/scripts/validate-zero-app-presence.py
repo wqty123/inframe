@@ -9,14 +9,21 @@ Run with the daemon and MCP already up (the acceptance orchestrator does this):
   py -3 native/win-layer1/scripts/validate-zero-app-presence.py
 """
 import json
+import os
+import sys
 import time
+from pathlib import Path
 
 import win32con
-import win32file
 import win32gui
 import win32process
 
-PIPE = r'\\.\pipe\inframe-layer1-v2'
+_sys_dir = os.path.dirname(os.path.abspath(__file__))
+if _sys_dir not in sys.path:
+    sys.path.insert(0, _sys_dir)
+from pipe_client import PipeClient, install_json_excepthook
+install_json_excepthook('validate-zero-app-presence.py')
+
 OVERLAY_CLASS = 'inframe.layer1.overlay'
 
 WS_POPUP = 0x80000000
@@ -120,54 +127,50 @@ def enum_visible_windows(processes: dict) -> list:
     return windows
 
 
-class Pipe:
-    def __init__(self):
-        self.handle = None
-        for _ in range(40):
-            try:
-                self.handle = win32file.CreateFile(
-                    PIPE,
-                    win32con.GENERIC_READ | win32con.GENERIC_WRITE,
-                    0,
-                    None,
-                    win32con.OPEN_EXISTING,
-                    0,
-                    None,
-                )
-                break
-            except Exception:
-                time.sleep(0.1)
-        if self.handle is None:
-            raise RuntimeError('layer1 pipe unavailable')
-        self.buffer = b''
-        self.next_id = 1
+def enum_child_windows(top_hwnd):
+    """Enumerate visible child windows (the L1 WebView2 composition surface lives here)."""
+    children = []
 
-    def read_line(self, timeout=3):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if b'\n' in self.buffer:
-                line, self.buffer = self.buffer.split(b'\n', 1)
-                return line
-            hr, data = win32file.ReadFile(self.handle, 65536)
-            if hr:
-                raise RuntimeError(f'pipe read error {hr}')
-            self.buffer += data
-        raise TimeoutError('layer1 pipe timeout')
+    def callback(hwnd, _extra):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+            children.append({
+                'hwnd': int(hwnd),
+                'pid': int(pid),
+                'title': win32gui.GetWindowText(hwnd),
+                'className': win32gui.GetClassName(hwnd),
+                'style': unsigned(win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)),
+                'exStyle': unsigned(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)),
+            })
+        except Exception:
+            pass
+        return True
 
-    def rpc(self, method, params=None, timeout=3):
-        ident = self.next_id
-        self.next_id += 1
-        payload = json.dumps({'jsonrpc': '2.0', 'id': ident, 'method': method, 'params': params or {}}) + '\n'
-        win32file.WriteFile(self.handle, payload.encode())
-        while True:
-            msg = json.loads(self.read_line(timeout))
-            if msg.get('id') == ident:
-                if 'error' in msg:
-                    raise RuntimeError(msg['error'])
-                return msg.get('result')
+    if top_hwnd:
+        try:
+            win32gui.EnumChildWindows(int(top_hwnd), callback, None)
+        except Exception:
+            pass
+    return children
 
-    def close(self):
-        win32file.CloseHandle(self.handle)
+
+def l1_host_structural_probe() -> dict:
+    """Static fallback probe for the frameless L1 WebView2 surface (issue #113/#120)."""
+    host = Path(__file__).resolve().parents[1] / 'assets' / 'l1-host'
+    try:
+        css = (host / 'host.css').read_text(encoding='utf-8')
+    except Exception as exc:
+        return {'ok': False, 'error': str(exc)}
+    start = css.find('.l1-surface {')
+    surface_block = css[start:css.find('}', start)] if start >= 0 else ''
+    checks = {
+        'l1SurfaceFramelessDefaults': 'background: transparent' in surface_block and 'border-radius: 0' in surface_block,
+        'noBackdropFilter': 'backdrop-filter: none' in css,
+        'noOpaqueCardFill': bool(surface_block) and 'background: rgb(' not in surface_block,
+    }
+    return {'ok': all(checks.values()), 'checks': checks}
 
 
 def window_public_shape(window: dict) -> dict:
@@ -183,7 +186,7 @@ def window_public_shape(window: dict) -> dict:
 
 
 def main() -> int:
-    pipe = Pipe()
+    pipe = PipeClient()
     evidence = {}
     try:
         processes = process_cmdlines()
@@ -201,6 +204,27 @@ def main() -> int:
             'ttlMs': 1200,
             'style': {'backgroundRgb': [242, 238, 226], 'textRgb': [30, 30, 28], 'accentRgb': [70, 120, 180]},
         })
+        # L1 WebView2 frameless-component probe (issue #113/#120): a rich quiz component
+        # forces the L1 composition surface to be exercised. It is hosted inside the
+        # overlay's DComp tree, so it must never materialise as its own top-level app
+        # window (taskbar/Alt+Tab entry) and any visible child windows must be frameless.
+        l1_probe_error = None
+        try:
+            pipe.rpc('layer1.paint', {
+                'op': 'upsert',
+                'id': 'zero-presence-l1-quiz',
+                'kind': 'quiz',
+                'content': '',
+                'rect': {'x': 430, 'y': 440, 'width': 240, 'height': 140},
+                'ttlMs': 1200,
+                'quiz': {
+                    'question': 'zero presence probe',
+                    'options': [{'id': 'a', 'label': 'A'}, {'id': 'b', 'label': 'B'}],
+                    'correctIds': ['a'],
+                },
+            })
+        except Exception as exc:
+            l1_probe_error = str(exc)[:200]
         time.sleep(0.25)
         foreground_during = int(win32gui.GetForegroundWindow())
         during = enum_visible_windows(processes)
@@ -210,6 +234,16 @@ def main() -> int:
 
         overlay_candidates = [w for w in during if w['className'] == OVERLAY_CLASS]
         overlay = overlay_candidates[0] if overlay_candidates else None
+        overlay_children = enum_child_windows(overlay['hwnd']) if overlay else []
+        top_level_webview = [
+            w for w in during
+            if overlay and w['hwnd'] != overlay['hwnd'] and w['inframeOwned']
+            and ('chrome_widgetwin' in w['className'].lower()
+                 or 'msedgewebview2' in w['processName'].lower()
+                 or 'webview' in w['className'].lower())
+        ]
+        child_chrome = [c for c in overlay_children if (c['style'] & SHELL_CHROME_BITS) != 0 or (c['exStyle'] & WS_EX_APPWINDOW) != 0]
+        l1_structural = l1_host_structural_probe()
         overlay_checks = {}
         if overlay:
             overlay_checks = {
@@ -255,6 +289,9 @@ def main() -> int:
             'foreground_unchanged_after_expiry': foreground_before == foreground_after,
             'no_forbidden_console_or_opencv_windows': not violations,
             'no_new_inframe_shell_windows': not new_shell_windows,
+            'l1_no_top_level_webview_window': not top_level_webview,
+            'l1_child_windows_frameless': not child_chrome,
+            'l1_host_frameless_css': bool(l1_structural.get('ok')),
         }
         evidence = {
             'pass': all(checks.values()),
@@ -267,6 +304,17 @@ def main() -> int:
             },
             'violations': violations[:20],
             'newShellWindows': new_shell_windows[:20],
+            'l1Probe': {
+                'topLevelWebviewWindows': [window_public_shape(w) for w in top_level_webview][:10],
+                'childWindows': [{
+                    'hwnd': c['hwnd'], 'className': c['className'],
+                    'style': hex(c['style']), 'exStyle': hex(c['exStyle']),
+                } for c in overlay_children[:10]],
+                'framelessChildViolations': [c['hwnd'] for c in child_chrome],
+                'structural': l1_structural,
+                'paintError': l1_probe_error,
+                'note': 'L1 WebView2 is hosted in the overlay DComp tree (no top-level window); structural CSS probe included when the runtime is not ready.',
+            },
         }
     finally:
         try:

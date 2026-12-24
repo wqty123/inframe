@@ -21,7 +21,7 @@ As soon as `host.js` has installed its message listener, the page posts:
 {
   "kind": "host_ready",
   "protocolVersion": 1,
-  "capabilities": ["quiz_card", "chart", "table", "figure", "math", "mermaid", "html_fragment"],
+  "capabilities": ["quiz_card", "chart", "table", "figure", "math", "mermaid", "html_fragment", "live_surface", "spatial_ink"],
   "coordinateSpace": "physicalScreenPixels",
   "tsMs": 1760000000000
 }
@@ -62,7 +62,7 @@ Canonical envelope:
 }
 ```
 
-`component` is the whole `layer1.paint` operation object, not a stripped host-specific projection. It may contain any paint fields (`op`, `id`, `streamId`, `rect`, `kind`, `content`, `contentDelta`, `zIndex`, `anchor`, `style`, `diagram`, `quiz`, `quizDeck`, `chart`, `table`, `figure`, `leaderTo`, `ttlMs`). For compatibility the page also accepts flat physical geometry aliases `x/y/w/h`; the canonical paint shape remains `rect:{x,y,width,height}`.
+`component` is the whole `layer1.paint` operation object, not a stripped host-specific projection. It may contain any paint fields (`op`, `id`, `streamId`, `rect`, `kind`, `content`, `contentDelta`, `zIndex`, `anchor`, `style`, `diagram`, `quiz`, `quizDeck`, `chart`, `table`, `figure`, `liveSurface`, `surfaceMode`, `opacity`, `leaderTo`, `ttlMs`). The same field set is accepted on `upsert`, `begin`, `delta`, and `ready`; absent optional fields are omitted on the wire. For compatibility the page also accepts flat physical geometry aliases `x/y/w/h`; the canonical paint shape remains `rect:{x,y,width,height}`.
 
 Streaming operations are part of the same contract:
 
@@ -71,7 +71,7 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
-### 3.4 Synthetic key notification (daemon → page, issue #84)
+### 3.2 Synthetic key notification (daemon → page, issue #84)
 
 When the user presses Escape while the cursor is over a reported hit region, the
 daemon forwards it as JSON (the physical event is never swallowed and daemon
@@ -124,7 +124,7 @@ move/resize, document scroll) and pushes diffs:
   exists yet — the page must keep working without them and may ignore them until
   its theme adaptation lands.
 
-### 3.2 Lifecycle (required)
+### 3.4 Lifecycle (required)
 
 The daemon forwards paint lifecycle operations as control envelopes rather than render envelopes:
 
@@ -148,7 +148,7 @@ Required page behavior:
 
 Without this behavior removed patches remain as ghost DOM even after the native overlay patch is gone. The MCP paint stream terminal operation is spelled `cancelled` in `runtime/src/mcp-transport.ts`; if the daemon contract emits `cancel`, the daemon bridge must normalize that spelling before posting the lifecycle envelope. The host accepts both spellings and additionally treats lifecycle-shaped operations embedded in a render envelope defensively.
 
-### 3.3 Theme
+### 3.5 Theme
 
 Host-surface adaptation may be sent either as a global message or embedded in a component:
 
@@ -187,8 +187,48 @@ The page infers the renderer in this priority order:
 | `math` | `diagram.format:"katex"` | KaTeX offline renderer; inline math in question/label/caption text supports `$...$`, `$$...$$`, and `\(...\)` |
 | `mermaid` | `diagram.format:"mermaid"` | Mermaid `securityLevel:"strict"`; async render failures fall back to source text plus an error |
 | `html_fragment` | `diagram.format:"html_fragment"` | Conservative local sanitizer removes scripts/iframes/objects/embeds/event-handler attributes/`srcdoc`/javascript URLs |
+| `live_surface` | `liveSurface` | Issue #91: parametric curve recomputed locally in the page at display refresh. `liveSurface` = `{ expression?, xRange?: [min,max], sliders?: [{id,label?,min?,max?,step?,value?}], nodes?: [{id,x,y,label?}] }`. No new `kind` is needed — presence of `liveSurface` selects this renderer |
 
-These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-transport.ts` and Rust contracts `QuizDeckPayload`, `ChartPayload`, `TablePayload`, and `FigurePayload` in `native/win-layer1/src/protocol.rs`. `correctIds`, `hint`, `explanation`, and `xCategories` are forward-compatible host extensions; the current strict MCP schemas may reject them until the runtime schema is widened, so agents must not depend on them unless that schema change lands.
+These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-transport.ts` and Rust contracts `QuizDeckPayload`, `ChartPayload`, `TablePayload`, `FigurePayload`, and `LiveSurfacePayload` in `native/win-layer1/src/protocol.rs`. `correctIds`, `hint`, `explanation`, `xCategories`, `liveSurface`, `surfaceMode`, and `opacity` are part of the widened contract (issue #109/#124); the runtime schema, the Rust `PaintOperation` enum, and this document must stay in lockstep.
+
+### 4.1 Live Surface (issue #91)
+
+A Live Surface is a `layer1.paint` operation (any of `upsert`/`begin`/`delta`/`ready`) carrying a `liveSurface` object. The host page compiles the `expression` once with its strict whitelist recursive-descent evaluator — never `new Function`/`eval` — and recomputes the curve inside the page on every slider drag or node move (local closed loop at display refresh, zero LLM round trips).
+
+```json
+{
+  "op": "upsert",
+  "id": "wave",
+  "kind": "diagram",
+  "content": "",
+  "rect": { "x": 800, "y": 300, "width": 420, "height": 260 },
+  "liveSurface": {
+    "expression": "a * sin(b * x)",
+    "xRange": [-6.28, 6.28],
+    "sliders": [{ "id": "a", "label": "Amplitude", "min": 0.1, "max": 5, "step": 0.1, "value": 1.6 }],
+    "nodes": [{ "id": "n0", "x": 1.5, "y": 0.8, "label": "peak" }]
+  },
+  "surfaceMode": "margin",
+  "opacity": 1
+}
+```
+
+- `expression` is optional; when absent the page renders only the slider/node controls.
+- `xRange` is a two-number `[min, max]` tuple; `sliders[].value` and `nodes[]` changes are reported back as `liveSurface.state` interactions (section 6).
+- A Live Surface can be dissolved by the user (mouse leaving the surface / Esc); the page reports `liveSurface.dissolved` with `{dissolved: true}` and the runtime may remove or re-anchor the component.
+
+### 4.2 Spatial Ink prompt (issue #96)
+
+While spatial ink is active, the user's typed blocks are anchored to physical screen points. Pressing Enter (or the ink trigger again) submits them as one `spatialInkPrompt` page → daemon message (section 6): `{ kind: "spatialInkPrompt", anchors: [{ id, text, x, y, tsMs }], submittedAtMs, submitTrigger }`. The runtime turns those anchors into annotation components whose coordinates are the supplied screen-space `x`/`y`; Esc removes the newest block and reports `ink_state` with `active:false` when the last one is gone. The daemon activates ink only through `ink_activate_at(x, y)` and the page acknowledges with `ink_state`; the daemon never forwards a synthetic `ink_activate` as raw host JSON in release builds.
+
+### 4.3 Frameless ink and free drag (issue #99)
+
+- `surfaceMode` selects how the surface blends with the host content underneath:
+  - `margin` (default): the default glass surface with a margin around the ink;
+  - `replace_in_place`: an opaque, paper-matched backdrop with feathered edges erases the dead pixels underneath so the component reads as native content. The host maps it to the `.l1-replace-in-place` class on the component root.
+- `opacity` is an optional `0..1` multiplier applied to the whole component (top-level `opacity`, in addition to the per-patch `style.opacity` used by the native compositor).
+- Frameless components (`.l1-frameless`, set by default for ink) draw no card box, border, shadow, or `backdrop-filter`; ink glyphs derive their color from the host polarity (`data-polarity`) and must stay legible on both light and dark hosts.
+- Dragging in a Live Surface (sliders, nodes) must be captured inside the component frame: the daemon routes every move to the page while the pointer is captured and swallows it from the underlying document, so a drag never both moves the node and selects text below. When the connection that owns the drag disappears, the daemon releases the capture (see `input.nack`/`layer1.observe`).
 
 ## 5. Geometry and DPI
 
@@ -241,6 +281,8 @@ Currently emitted actions include:
 - quiz: `quiz_select_option`, `quiz_toggle_option`, `quiz_submit`, `quiz_toggle_hint`, `quiz_previous`, `quiz_next`;
 - chart: `chart_inspect`, `chart_click`;
 - table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default.
+- live surface: `liveSurface.state` (slider/node values; `data` carries `{event, id, params, nodes}`), `liveSurface.dissolved` (`data` carries `{event, id, dissolved}`);
+- spatial ink: `spatialInkPrompt` is a top-level page message (not wrapped in `interaction`) with `anchors`, `submittedAtMs`, and `submitTrigger`; `ink_state` reports `{kind:"ink_state", active}`.
 
 `correct` is omitted/`undefined` when the agent did not supply the optional `correctIds` extension.
 
@@ -285,7 +327,7 @@ Every interactive component emits a `component_frame` region covering its full i
 
 ## 8. Security and offline invariants
 
-- `index.html` has a restrictive CSP: self-only scripts/fonts, no network connections, no objects/forms/base URL, images limited to self/data URLs.
+- `index.html` has a restrictive CSP: self-only scripts/fonts, no network connections, no objects/forms/base URL, images limited to `'self'`, `data:`, and `blob:` URLs (zero-copy shared-memory images are handed to the page as blobs).
 - No CDN or remote URL is referenced by the host implementation.
 - KaTeX 0.16.47 and Mermaid 11.17.2 are vendored with their MIT licenses in `vendor/`; exact versions are recorded in `vendor/versions.json`.
 - User/agent-supplied HTML is sanitized before insertion; SVG strings supplied as figures are rendered through an image data URL rather than inline script-capable SVG.

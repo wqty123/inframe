@@ -1,0 +1,37 @@
+# cargo-deny policy gate for win-layer1 (issue #118).
+# Run from native/win-layer1: `cargo deny check licenses bans`
+# (CI template docs/ci/v2-ci.yml runs the same command).
+
+[graph]
+targets = ["x86_64-pc-windows-gnu"]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# win-layer1 is a private workspace package (publish = false) without a license file.
+private = { ignore = true }
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "0BSD",
+  "Unlicense",
+]
+
+[bans]
+# Keep duplicate versions visible without blocking CI; the only intentional duplicate
+# exception is windows 0.62 (see skip below). New wildcard dependencies are denied.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# Issue #118 tracking: converge windows062 onto the 0.101 line once webview2-com 0.39,
+# windows-capture 2.0.1 and cpal 0.18 can move off windows 0.62 (via windows-future 0.3).
+skip = [
+  { crate = "windows", version = "=0.62.2", reason = "tracked convergence under #118: webview2-com 0.39, windows-capture 2.0.1 and cpal 0.18 still depend on windows 0.62" },
+]

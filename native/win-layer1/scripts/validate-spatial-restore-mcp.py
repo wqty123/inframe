@@ -3,8 +3,13 @@
 Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1. The production daemon still hides
 overlay ink from capture; this diagnostic override exists solely for pixel acceptance tests.
 """
-import ctypes, json, time, urllib.request, urllib.error
+import ctypes, json, sys, time, urllib.request, urllib.error
 from PIL import ImageGrab
+
+def _json_excepthook(exc_type, exc, _tb):
+    print(json.dumps({'pass': False, 'error': f'{exc_type.__name__}: {exc}'[:400]}), flush=True)
+    raise SystemExit(1)
+sys.excepthook = _json_excepthook
 
 try:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -38,11 +43,13 @@ def tool(name,args,timeout=5):
 
 X,Y,W,H=340,300,180,80
 BBOX=(X,Y,X+W,Y+H)
-CENTER=(X+W//2-BBOX[0],Y+H//2-BBOX[1])
 HOST='pdf:sha256:visual-restore-test'
 
 def center_color():
-    return ImageGrab.grab(BBOX).getpixel(CENTER)[:3]
+    cx=X+W//2; cy=Y+H//2; radius=4
+    data=ImageGrab.grab((cx-radius,cy-radius,cx+radius+1,cy+radius+1), all_screens=True).convert('RGB').tobytes()
+    n=max(1,len(data)//3)
+    return tuple(round(sum(data[i+c] for i in range(0,len(data),3))/n,1) for c in range(3))
 def redish(c): return c[0] > c[2]+25
 def blueish(c): return c[2] > c[0]+25
 def paint(content,bg):
@@ -108,3 +115,4 @@ finally:
     try: tool('inframe.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
 print(json.dumps(result,indent=2))
+raise SystemExit(0 if result.get('pass') else 1)

@@ -126,7 +126,19 @@ export class OneEuroFilter2D {
 
 /** Dispersion-threshold fixation detector (I-DT) operating in screen pixels. */
 export class IdtFixationDetector {
-  private window: Array<{ x: number; y: number; conf: number; ts: TimestampMs }> = [];
+  // Incremental bounding-box + running sums (issue #95/#103): the old detector
+  // spread the whole window into a fresh array and rescanned it on every 120-250Hz
+  // gaze sample, making fixation detection O(n^2) per fixation.
+  private count = 0;
+  private minX = 0;
+  private maxX = 0;
+  private minY = 0;
+  private maxY = 0;
+  private sumX = 0;
+  private sumY = 0;
+  private sumConf = 0;
+  private firstTs: TimestampMs = 0;
+  private lastTs: TimestampMs = 0;
 
   constructor(
     private readonly maxDispersionPx = 45,
@@ -134,64 +146,62 @@ export class IdtFixationDetector {
   ) {}
 
   push(x: number, y: number, conf: number, ts: TimestampMs): Fixation | null {
-    const sample = { x, y, conf, ts };
-    if (this.window.length === 0) {
-      this.window.push(sample);
+    if (this.count === 0) {
+      this.startWindow(x, y, conf, ts);
       return null;
     }
-
-    const candidate = [...this.window, sample];
-    if (this.dispersion(candidate) <= this.maxDispersionPx) {
-      this.window.push(sample);
+    const nextMinX = Math.min(this.minX, x);
+    const nextMaxX = Math.max(this.maxX, x);
+    const nextMinY = Math.min(this.minY, y);
+    const nextMaxY = Math.max(this.maxY, y);
+    const dispersion = (nextMaxX - nextMinX) + (nextMaxY - nextMinY);
+    if (dispersion <= this.maxDispersionPx) {
+      this.count += 1;
+      this.minX = nextMinX;
+      this.maxX = nextMaxX;
+      this.minY = nextMinY;
+      this.maxY = nextMaxY;
+      this.sumX += x;
+      this.sumY += y;
+      this.sumConf += conf;
+      this.lastTs = ts;
       return null;
     }
-
-    const flushed = this.buildFixation(this.window);
-    this.window = [sample];
+    const flushed = this.buildFixation();
+    this.startWindow(x, y, conf, ts);
     return flushed;
   }
 
   flush(): Fixation | null {
-    const flushed = this.buildFixation(this.window);
-    this.window = [];
+    const flushed = this.buildFixation();
+    this.count = 0;
     return flushed;
   }
 
-  private dispersion(pts: ReadonlyArray<{ x: number; y: number }>): number {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const p of pts) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
-    return (maxX - minX) + (maxY - minY);
+  private startWindow(x: number, y: number, conf: number, ts: TimestampMs): void {
+    this.count = 1;
+    this.minX = x;
+    this.maxX = x;
+    this.minY = y;
+    this.maxY = y;
+    this.sumX = x;
+    this.sumY = y;
+    this.sumConf = conf;
+    this.firstTs = ts;
+    this.lastTs = ts;
   }
 
-  private buildFixation(pts: ReadonlyArray<{ x: number; y: number; conf: number; ts: TimestampMs }>): Fixation | null {
-    if (pts.length < 2) return null;
-    const first = pts[0]!;
-    const last = pts[pts.length - 1]!;
-    const durationMs = last.ts - first.ts;
+  private buildFixation(): Fixation | null {
+    if (this.count < 2) return null;
+    const durationMs = this.lastTs - this.firstTs;
     if (durationMs < this.minDurationMs) return null;
-    let sx = 0;
-    let sy = 0;
-    let sc = 0;
-    for (const p of pts) {
-      sx += p.x;
-      sy += p.y;
-      sc += p.conf;
-    }
     return {
-      cx: sx / pts.length,
-      cy: sy / pts.length,
-      startTs: first.ts,
-      endTs: last.ts,
+      cx: this.sumX / this.count,
+      cy: this.sumY / this.count,
+      startTs: this.firstTs,
+      endTs: this.lastTs,
       durationMs,
-      confidence: sc / pts.length,
+      confidence: this.sumConf / this.count,
     };
   }
 }
@@ -218,6 +228,8 @@ export class AttentionEngine {
   private lastPointer: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastSelection: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastGaze: { x: number; y: number; confidence: number; sigmaPx: number; dwellMs: number; ts: TimestampMs } | null = null;
+  /** Newest timestamp observed across ingested signals (expiry guard for late utterances). */
+  private latestObservedTs: TimestampMs | null = null;
 
   constructor(options: AttentionEngineOptions = {}) {
     this.windowMs = options.windowMs ?? 30_000;
@@ -232,6 +244,9 @@ export class AttentionEngine {
 
   ingest(signal: AttentionSignal): void {
     const ts = signal.kind === 'utterance' ? signal.spokenTs : signal.ts;
+    if (Number.isFinite(ts) && (this.latestObservedTs === null || ts > this.latestObservedTs)) {
+      this.latestObservedTs = ts;
+    }
     if (signal.kind === 'pointer') {
       this.lastPointer = { x: signal.x, y: signal.y, ts };
     } else if (signal.kind === 'selection') {
@@ -260,6 +275,10 @@ export class AttentionEngine {
   }
 
   bindUtterance(phrase: string, spokenTs: TimestampMs): DeicticRef | null {
+    // Expired utterance validation (issue #103/#116): a queued/late ASR revision must
+    // not bind to whatever the user has since looked at or moved the pointer to.
+    if (!Number.isFinite(spokenTs)) return null;
+    if (this.latestObservedTs !== null && this.latestObservedTs - spokenTs > this.windowMs) return null;
     const targetTs = spokenTs - this.eyeVoiceLeadMs;
     const allFixations = this.fixations.toArray();
     let bestFix: Fixation | undefined;
@@ -386,18 +405,24 @@ export class AttentionEngine {
    * in-memory gaze trail: horizontal direction reversals in a short window indicate
    * rereading/confusion, while long stable dwell is a weaker blockage signal.
    */
-  detectCognitiveBlockage(nowTs = Date.now()): {
+  detectCognitiveBlockage(
+    nowTs = Date.now(),
+    sharedTrail?: ReadonlyArray<{ x: number; y: number; confidence: number; ts: TimestampMs }>,
+  ): {
     readonly detected: boolean;
     readonly regressionSaccades: number;
     readonly dwellMs: number;
   } {
-    const trail = this.gazeTrail(2_000, nowTs);
+    // Reuse the caller's gaze trail when provided (issue #95): one observe call
+    // otherwise materialized the same ring buffer for pronouns and blockage scoring.
+    const trail = sharedTrail ?? this.gazeTrail(2_000, nowTs);
     let reversals = 0;
     let previousDirection = 0;
     let previousX: number | undefined;
     let previousY: number | undefined;
     let previousTs: TimestampMs | undefined;
     for (const sample of trail) {
+      if (nowTs - sample.ts > 2_000) continue;
       if (previousX !== undefined && previousY !== undefined && previousTs !== undefined) {
         const dt = Math.max(1, sample.ts - previousTs);
         const dx = sample.x - previousX;
@@ -441,6 +466,7 @@ export class AttentionEngine {
     this.lastPointer = null;
     this.lastSelection = null;
     this.lastGaze = null;
+    this.latestObservedTs = null;
   }
 }
 

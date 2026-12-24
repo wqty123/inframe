@@ -9,6 +9,7 @@ use crate::ai_service::SegmentationMaskRle;
 
 /// One closed contour as screen-space polygon vertices.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MaskContour {
     /// Flattened [x0,y0,x1,y1,...] screen-space vertices.
     pub points: Vec<f32>,
@@ -45,12 +46,37 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
         return Vec::new();
     }
     let grid = decode_mask(mask);
+    // Foreground bounding box (issue #94): the old scan visited every cell of the
+    // 830万-cell full mask even when the segmented object occupies a tiny corner.
+    // Only cells touching foreground pixels can produce contour segments.
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = &grid[y * w..(y + 1) * w];
+        for x in 0..w {
+            if row[x] {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x >= w {
+        return Vec::new();
+    }
     // Cell-based marching squares: cells are (w-1)x(h-1); a contour line passes
     // through cells whose corners are mixed. We gather contour segments then chain
     // them into polygons.
     let mut segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
-    for cy in 0..h - 1 {
-        for cx in 0..w - 1 {
+    let cx_start = min_x.saturating_sub(1);
+    let cx_end = max_x.min(w - 2);
+    let cy_start = min_y.saturating_sub(1);
+    let cy_end = max_y.min(h - 2);
+    for cy in cy_start..=cy_end {
+        for cx in cx_start..=cx_end {
             let tl = grid[cy * w + cx];
             let tr = grid[cy * w + cx + 1];
             let br = grid[(cy + 1) * w + cx + 1];
@@ -174,10 +200,14 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
             }
             MaskContour {
                 points,
-                area_pixels: (area.abs() / 2.0) as u32,
+                // A marching-squares ring around a 4x4 foreground block encloses 15.5
+                // lattice units; round so cell-sized contours survive the noise filter.
+                area_pixels: (area.abs() / 2.0).round() as u32,
             }
         })
-        .filter(|c| c.area_pixels >= 16)
+        // RDP trims the chamfered corners of a 4x4 block to ~12.5px²; keep cell-sized
+        // shapes while still dropping one/two-pixel noise.
+        .filter(|c| c.area_pixels >= 8)
         .collect()
 }
 
@@ -260,5 +290,54 @@ mod tests {
         let contours = extract_contours(&mask);
         assert_eq!(contours.len(), 1, "expected one contour, got {}", contours.len());
         assert!(contours[0].points.len() >= 8);
+        // Wire contract is camelCase (issue #94).
+        let json = serde_json::to_value(&contours[0]).expect("contour serializes");
+        assert!(json.get("areaPixels").is_some(), "expected areaPixels, got {json}");
+        assert!(json.get("area_pixels").is_none());
+    }
+
+    #[test]
+    fn foreground_bbox_crop_keeps_offset_square_contour() {
+        // 12x8 mask with a filled 4x4 square toward the bottom-right (one-pixel margin
+        // on right/bottom so the marching-squares ring closes without border clipping).
+        let width = 12u32;
+        let height = 8u32;
+        let mut grid = vec![false; 96];
+        for y in 3..7usize {
+            for x in 7..11usize {
+                grid[y * 12 + x] = true;
+            }
+        }
+        let mut counts = Vec::new();
+        let mut run = 0u32;
+        let mut fg = false;
+        for cell in &grid {
+            if *cell == fg {
+                run += 1;
+            } else {
+                counts.push(run);
+                run = 1;
+                fg = *cell;
+            }
+        }
+        counts.push(run);
+        let mask = SegmentationMaskRle {
+            width,
+            height,
+            origin_x: 100,
+            origin_y: 200,
+            threshold: 0.5,
+            predicted_iou: 0.9,
+            counts,
+            foreground_pixels: 16,
+        };
+        let contours = extract_contours(&mask);
+        assert_eq!(contours.len(), 1, "expected one contour, got {}", contours.len());
+        let points = &contours[0].points;
+        assert!(points.len() >= 8);
+        for chunk in points.chunks_exact(2) {
+            assert!((106.0..=111.0).contains(&chunk[0]), "x out of range: {}", chunk[0]);
+            assert!((202.0..=207.0).contains(&chunk[1]), "y out of range: {}", chunk[1]);
+        }
     }
 }

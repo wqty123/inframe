@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -82,6 +82,8 @@ pub struct DcompPipeline {
     /// rendered once into a small standalone swapchain mounted here, and the breathing
     /// pulse is a GPU-side sinusoidal opacity animation — zero CPU repaints per breath.
     glint_visual: Option<IDCompositionVisual>,
+    /// Held so the compositor animation stays alive even though Rust never reads it.
+    #[allow(dead_code)]
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
     /// Per-anchor visual tree (issue #68 upgrade 1): each spatial entity gets its
@@ -98,6 +100,10 @@ pub struct DcompPipeline {
     /// Keyed by size+appearance: same-size glints with different colors/alphas must not
     /// overwrite each other's scratch texture mid-frame (issue #74).
     glow_scratch: std::collections::HashMap<(u32, u32, [u8; 3], u8, u16), ID2D1Bitmap1>,
+    /// Deferred DirectComposition commit (issue #102/#105): every visual mutation in a
+    /// frame only sets this flag; a single atomic device.Commit() flushes at frame end
+    /// instead of tearing the compositor tree with several mid-frame commits.
+    commit_pending: bool,
 }
 
 impl DcompPipeline {
@@ -228,7 +234,7 @@ impl DcompPipeline {
                 Ok(gv) => {
                     match device.CreateAnimation() {
                         Ok(anim) => {
-                            let configured = unsafe {
+                            let configured = {
                                 // A sinusoidal segment oscillates indefinitely on its own —
                                 // no repeat segment needed (and a negative repeat duration
                                 // is E_INVALIDARG). Frequency 0.3Hz, amplitude 0.28 around
@@ -243,10 +249,9 @@ impl DcompPipeline {
                                     // the visual, not on the visual itself (DComp object model).
                                     match device.CreateEffectGroup() {
                                         Ok(effect_group) => {
-                                            let attached = unsafe {
-                                                effect_group.SetOpacity(&anim)
-                                                    .and_then(|()| gv.SetEffect(&effect_group))
-                                            };
+                                            let attached = effect_group
+                                                .SetOpacity(&anim)
+                                                .and_then(|()| gv.SetEffect(&effect_group));
                                             if let Err(e) = attached {
                                                 tracing::warn!("dcomp init: glint opacity effect attach failed: {e}");
                                             }
@@ -263,11 +268,9 @@ impl DcompPipeline {
                     // Explicit z-order reference (issue #81 regression): NULL-reference
                     // insertAbove semantics are ambiguous — use the L1 visual (or fall back
                     // to NULL) as the concrete reference so the glint is guaranteed above it.
-                    let insertion = unsafe {
-                        match l1_visual.as_ref() {
-                            Some(l1) => visual.AddVisual(&gv, true, l1),
-                            None => visual.AddVisual(&gv, true, None),
-                        }
+                    let insertion = match l1_visual.as_ref() {
+                        Some(l1) => visual.AddVisual(&gv, true, l1),
+                        None => visual.AddVisual(&gv, true, None),
                     };
                     if let Err(e) = insertion {
                         tracing::warn!("dcomp init: glint visual insertion failed: {e}");
@@ -297,19 +300,7 @@ impl DcompPipeline {
             };
             let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_format = dwrite
-                .CreateTextFormat(
-                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    13.0 * (dpi / 96.0).max(1.0),
-                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
-                )
-                .ok()?;
-            let _ = text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let text_format = Self::build_text_format(&dwrite, dpi)?;
             tracing::info!("DirectComposition/DXGI/Direct2D overlay pipeline initialized");
 
             Some(Self {
@@ -342,7 +333,54 @@ impl DcompPipeline {
             glint_surface_key: None,
             glint_frame_key: None,
             glint_seen_this_frame: false,
+            commit_pending: false,
             })
+        }
+    }
+
+    /// Left/top-aligned text format scaled to the display DPI (issue #102/#105): the
+    /// ink-blend typography standard forbids centered blocks; annotations read like
+    /// document text, with LEADING/NEAR anchoring at the top-left of their rect.
+    fn build_text_format(
+        dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+        dpi: f32,
+    ) -> Option<IDWriteTextFormat> {
+        unsafe {
+            let format = dwrite
+                .CreateTextFormat(
+                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    13.0 * (dpi / 96.0).max(1.0),
+                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
+                )
+                .ok()?;
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            Some(format)
+        }
+    }
+
+    /// Mark the compositor tree dirty; the single device.Commit() happens at frame end.
+    fn mark_commit_pending(&mut self) {
+        self.commit_pending = true;
+    }
+
+    /// Flush the one deferred DirectComposition commit for this frame. Returns false
+    /// when the commit failed (device lost).
+    fn flush_commit(&mut self) -> bool {
+        if !self.commit_pending {
+            return true;
+        }
+        self.commit_pending = false;
+        match unsafe { self.device.Commit() } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("dcomp: frame Commit failed: {e}");
+                false
+            }
         }
     }
 
@@ -407,9 +445,8 @@ impl DcompPipeline {
                 if let Err(e) = glint_visual.SetOffsetY2(y - spread as f32) {
                     tracing::warn!("glint visual: SetOffsetY2 failed: {e}");
                 }
-                if let Err(e) = self.device.Commit() {
-                    tracing::warn!("glint visual: offset commit failed: {e}");
-                }
+                // Deferred: the single frame Commit() flushes this position change.
+                self.mark_commit_pending();
                 self.glint_frame_key = Some(frame_key);
                 return true;
             }
@@ -521,9 +558,8 @@ impl DcompPipeline {
             if let Err(e) = glint_visual.SetOffsetY2(y - spread as f32) {
                 tracing::warn!("glint visual: SetOffsetY2 failed: {e}");
             }
-            if let Err(e) = self.device.Commit() {
-                tracing::warn!("glint visual: commit failed: {e}");
-            }
+            // Deferred: the single frame Commit() mounts the glint surface.
+            self.mark_commit_pending();
             tracing::info!("glint visual: breathing surface mounted at ({},{})", x - spread as f32, y - spread as f32);
             self.glint_frame_key = Some(frame_key);
         }
@@ -533,19 +569,20 @@ impl DcompPipeline {
     /// Hide the breathing visual when no glint appeared in the frame. Call after the
     /// frame's patches are composited.
     pub fn glint_frame_end(&mut self) {
-        if self.glint_seen_this_frame {
-            return;
-        }
-        if self.glint_frame_key.is_none() {
-            return; // Already clear — avoid redundant DComp churn.
-        }
-        if let Some(glint_visual) = self.glint_visual.as_ref() {
-            unsafe {
-                let _ = glint_visual.SetContent(None::<&windows::core::IUnknown>);
-                let _ = self.device.Commit();
+        if !self.glint_seen_this_frame && self.glint_frame_key.is_some() {
+            if let Some(glint_visual) = self.glint_visual.as_ref() {
+                unsafe {
+                    let _ = glint_visual.SetContent(None::<&windows::core::IUnknown>);
+                    self.commit_pending = true;
+                }
             }
+            self.glint_frame_key = None;
         }
-        self.glint_frame_key = None;
+        // Single atomic DirectComposition commit for the whole frame (issue #102/#105):
+        // patch offsets/swapchains, glint mount and prunes all flush together.
+        if !self.flush_commit() {
+            tracing::warn!("dcomp: deferred frame commit failed");
+        }
     }
     // ---------- Per-anchor visual tree (issue #68 upgrade 1) ----------
 
@@ -572,11 +609,12 @@ impl DcompPipeline {
         unsafe {
             if pv.visual.SetOffsetX2(surf_x).is_err()
                 || pv.visual.SetOffsetY2(surf_y).is_err()
-                || self.device.Commit().is_err()
             {
                 return false;
             }
         }
+        // Flushed by the single end-of-frame Commit() (issue #102/#105).
+        self.commit_pending = true;
         true
     }
 
@@ -750,7 +788,8 @@ impl DcompPipeline {
                 return false;
             }
             pv.content_key = content_key;
-            let _ = self.device.Commit();
+            // Flushed by the single end-of-frame Commit() (issue #102/#105).
+            self.commit_pending = true;
         }
         true
     }
@@ -772,7 +811,7 @@ impl DcompPipeline {
                     let _ = self.visual.RemoveVisual(&pv.visual);
                 }
             }
-            let _ = self.device.Commit();
+            self.commit_pending = true;
         }
     }
 
@@ -797,7 +836,7 @@ impl DcompPipeline {
             } else {
                 let _ = pv.visual.SetContent(None::<&windows::core::IUnknown>);
             }
-            let _ = self.device.Commit();
+            self.commit_pending = true;
         }
     }
 
@@ -822,20 +861,23 @@ impl DcompPipeline {
             let raw = windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd);
             self.dpi = if raw == 0 { 96.0 } else { raw as f32 };
             if let Ok(dwrite) = DWriteCreateFactory::<windows::Win32::Graphics::DirectWrite::IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) {
-                if let Ok(format) = dwrite.CreateTextFormat(
-                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    13.0 * (self.dpi / 96.0).max(1.0),
-                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
-                ) {
-                    let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if let Some(format) = Self::build_text_format(&dwrite, self.dpi) {
                     self.text_format = format;
                 }
             }
+            // Display-geometry/layout changes invalidate every per-anchor surface:
+            // drop the cached patch visuals (and detach them from the tree) so
+            // patch_id content keys are treated as misses and the next frame
+            // redraws with the new size/DPI instead of reusing stale swapchains
+            // (issue #102/#105).
+            let stale_patches: Vec<PatchVisual> = self.patch_visuals.drain().map(|(_, pv)| pv).collect();
+            for pv in &stale_patches {
+                let _ = self.visual.RemoveVisual(&pv.visual);
+            }
+            if !stale_patches.is_empty() {
+                self.commit_pending = true;
+            }
+            self.patch_frame_bitmap = None;
             self.glint_swapchain = None;
             self.glint_surface_key = None;
             self.glint_frame_key = None;
@@ -969,10 +1011,13 @@ impl DcompPipeline {
                 pScrollRect: std::ptr::null_mut(),
                 pScrollOffset: std::ptr::null_mut(),
             };
-            // sync interval 1: VSync-aligned composition (issue #67 frame pacing).
+            // Sync interval 0 (issue #102/#105): Present1(1) can block the overlay
+            // message loop whenever DWM throttles, starving input/WebView pumping.
+            // DWM still composites at its own cadence (the swapchain is flip-model),
+            // so immediate presents keep the UI thread responsive.
             let hr = self
                 .swapchain
-                .Present1(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0), &params);
+                .Present1(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0), &params);
             if hr.is_err() {
                 // Device loss or occlusion churn (issue #84): drop glint assets bound
                 // to the dying device so the caller's pipeline rebuild never presents
@@ -984,7 +1029,9 @@ impl DcompPipeline {
                 self.patch_frame_bitmap = None;
                 return false;
             }
-            let _ = self.device.Commit();
+            // Flushed by glint_frame_end together with all patch/glint mutations:
+            // one atomic device.Commit() per frame (issue #102/#105).
+            self.commit_pending = true;
             true
         }
     }
@@ -1260,5 +1307,31 @@ pub fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
         top: top as f32,
         right: right as f32,
         bottom: bottom as f32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_surface_origin_expands_by_optical_padding() {
+        assert_eq!(DcompPipeline::patch_surface_origin(100, 50), (55, 5));
+        assert_eq!(
+            DcompPipeline::patch_surface_origin(-10, -20),
+            (-10 - DcompPipeline::PATCH_SURFACE_PAD, -20 - DcompPipeline::PATCH_SURFACE_PAD)
+        );
+    }
+
+    #[test]
+    fn rectf_preserves_physical_pixel_coordinates() {
+        let rect = rectf(10, 20, 110, 220);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (10.0, 20.0, 110.0, 220.0));
+    }
+
+    #[test]
+    fn wide_is_nul_terminated() {
+        let encoded = wide("ab");
+        assert_eq!(encoded, vec!['a' as u16, 'b' as u16, 0]);
     }
 }

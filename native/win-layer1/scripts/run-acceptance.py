@@ -19,6 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 PYTHON = sys.executable or 'py'
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from pipe_client import PipeClient
 
 # --- Multi-agent mutex (self-enforcing) -----------------------------------------
 # Several Devin sessions validate on this one Windows machine in parallel. Every
@@ -53,7 +56,8 @@ def user_idle_ms() -> int:
     lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
         return 0
-    return ctypes.windll.kernel32.GetTickCount() - lii.dwTime
+    # GetTickCount wraps at 49.7 days; mask to 32 bits so idle time stays non-negative.
+    return (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) & 0xFFFFFFFF
 
 
 def enforce_idle_gate(argv, threshold_ms: int = 5 * 60 * 1000) -> None:
@@ -69,15 +73,29 @@ def enforce_idle_gate(argv, threshold_ms: int = 5 * 60 * 1000) -> None:
 
 
 def acquire_suite_lock(max_wait_s: float = 20 * 60) -> None:
-    """Wait until no other orchestrator holds the suite lock, then take it.
+    """Atomically take the suite lock with O_CREAT|O_EXCL.
+    A stale lock (holder crashed without finally) is removed only after LOCK_STALE_S.
     The holder refreshes the lock mtime continuously while running."""
     deadline = time.time() + max_wait_s
-    while _lock_fresh():
-        if time.time() > deadline:
-            raise TimeoutError('acceptance suite lock stayed busy; another orchestrator is running')
-        print('[setup] another orchestrator holds the suite lock; waiting', flush=True)
-        time.sleep(15)
-    LOCK_PATH.write_text(str(os.getpid()))
+    while True:
+        try:
+            fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            try:
+                os.write(fd, str(os.getpid()).encode('ascii'))
+            finally:
+                os.close(fd)
+            return
+        except FileExistsError:
+            if not _lock_fresh():
+                try:
+                    LOCK_PATH.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if time.time() > deadline:
+                raise TimeoutError('acceptance suite lock stayed busy; another orchestrator is running')
+            print('[setup] another orchestrator holds the suite lock; waiting', flush=True)
+            time.sleep(15)
 
 
 def refresh_suite_lock() -> None:
@@ -94,6 +112,7 @@ def release_suite_lock() -> None:
         pass
 
 PY_SCRIPTS = [
+    'validate-l1-host.py',                 # offline L1 host page contract + lazy vendor load
     'validate-eyetrax-quality-gate.py',   # #65 calibration quality gate fail-closed invariant
     'validate-anchor-region.py',          # #35 anchor follow/occlusion/minimize/restore
     'validate-foreground-switch.py',      # #35 Alt+Tab hide/restore within one frame
@@ -121,19 +140,12 @@ INTERACTIVE = [
 
 def settle_between_tests():
     try:
-        import ctypes, json as _json
-        pipe_name = '\\\\.\\pipe\\inframe-layer1-v2'
-        # best-effort overlay clear via raw pipe; ignore all failures
-        import win32file, win32pipe  # type: ignore
-        h = win32file.CreateFile(pipe_name, win32file.GENERIC_READ | win32file.GENERIC_WRITE, 0, None, win32file.OPEN_EXISTING, 0, None)
-        win32pipe.SetNamedPipeHandleState(h, win32pipe.PIPE_READMODE_MESSAGE, None, None)
-        req = (_json.dumps({'jsonrpc': '2.0', 'id': 'settle-clear', 'method': 'layer1.paint', 'params': {'op': 'clear_all'}}) + '\n').encode()
-        win32file.WriteFile(h, req)
-        try:
-            win32file.ReadFile(h, 4096)
-        except Exception:
-            pass
-        win32file.CloseHandle(h)
+        # best-effort overlay clear through the bounded shared client; ignore all failures
+        with PipeClient(connect_timeout=1.0) as pipe:
+            try:
+                pipe.request('layer1.paint', {'op': 'clear_all'}, timeout=1.0)
+            except Exception:
+                pass
     except Exception:
         pass
     time.sleep(1.2)
@@ -190,32 +202,34 @@ def ensure_capture_visible_daemon():
     """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
     validations can see the overlay (production startup omits the variable and keeps
     WDA_EXCLUDEFROMCAPTURE). Waits for the pipe before returning."""
-    subprocess.run(['powershell', '-NoProfile', '-Command',
-                    "Get-Process win-layer1 -ErrorAction SilentlyContinue | Stop-Process -Force"],
-                   capture_output=True)
+    subprocess.run(['taskkill', '/F', '/IM', 'win-layer1.exe'], capture_output=True)
     time.sleep(1.0)
     env = dict(os.environ)
     env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
     exe = REPO_ROOT / 'native' / 'win-layer1' / 'target' / 'debug' / 'win-layer1.exe'
-    log = open(WORK_ROOT / 'win-layer1-daemon.log', 'ab')
-    popen_detached([str(exe)], env=env, stdout=log, stderr=log)
+    with open(WORK_ROOT / 'win-layer1-daemon.log', 'ab') as log:
+        popen_detached([str(exe)], env=env, stdout=log, stderr=log)
     deadline = time.time() + 25
     while time.time() < deadline:
         try:
-            import win32file
-            h = win32file.CreateFile(
-                r'\\.\pipe\inframe-layer1-v2',
-                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                0, None, win32file.OPEN_EXISTING, 0, None)
-            win32file.CloseHandle(h)
-            return True
+            with PipeClient(connect_timeout=0.5):
+                return True
         except Exception:
             time.sleep(0.5)
     return False
 
 def main():
+    # Hard red line: never start focus/cursor-stealing probes while the user is active.
+    enforce_idle_gate(sys.argv)
     report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
     acquire_suite_lock()
+    try:
+        return _run_suite(report_path)
+    finally:
+        release_suite_lock()
+
+
+def _run_suite(report_path: Path):
     results = {}
     if '--no-daemon-restart' not in sys.argv:
         print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
@@ -228,10 +242,10 @@ def main():
                         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'layer1-mcp' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
                        capture_output=True)
         time.sleep(1.0)
-        mcp_log = open(WORK_ROOT / 'inframe-mcp.log', 'ab')
-        popen_detached(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
-                       cwd=str(REPO_ROOT / 'runtime'),
-                       stdout=mcp_log, stderr=mcp_log)
+        with open(WORK_ROOT / 'inframe-mcp.log', 'ab') as mcp_log:
+            popen_detached(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
+                           cwd=str(REPO_ROOT / 'runtime'),
+                           stdout=mcp_log, stderr=mcp_log)
         import urllib.request
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -304,7 +318,6 @@ def main():
         'interactive_pending': INTERACTIVE,
         'ts': time.time(),
     }
-    release_suite_lock()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     # JSON evidence must remain machine-readable off Windows too; cp936 is the locale
     # default on the validation host and would otherwise make the report invalid UTF-8.

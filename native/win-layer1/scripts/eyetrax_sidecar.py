@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -23,9 +24,21 @@ from pathlib import Path
 import numpy as np
 
 
+DEFAULT_CAMERA_CONTROL_PIPE = r"\\.\pipe\inframe-eyetrax-camera"
+CAMERA_CONTROL_PIPE_ENV = "INFRAME_EYETRAX_CAMERA_PIPE"
+
+
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    # The camera loop and the fixation worker both emit NDJSON. Serialize the
+    # write+flush pair so two threads can never interleave halves of a line on the
+    # shared stdout pipe (issue #106/#109/#115).
+    line = json.dumps(obj) + "\n"
+    with _EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def enable_per_monitor_v2_dpi_awareness() -> None:
@@ -69,6 +82,174 @@ def _parent_death_watchdog() -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
+def _camera_control_pipe_loop(pipe_name, on_pause, on_resume, on_disconnect) -> None:
+    """Serve the NDJSON camera-arbitration control pipe (issue #119).
+
+    eyetrax_calibrate.py connects as the client, asks the sidecar to release the
+    physical webcam before sampling, and resumes it in finally. The pipe is a
+    Windows named-pipe server; stdin stays reserved for the parent-death watchdog.
+    Any disconnect/EOF auto-resumes the camera so a crashed calibrator can never
+    leave tracking permanently paused.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    PIPE_ACCESS_DUPLEX = 0x00000003
+    PIPE_TYPE_BYTE = 0x00000000
+    PIPE_READMODE_BYTE = 0x00000000
+    PIPE_WAIT = 0x00000000
+    PIPE_UNLIMITED_INSTANCES = 255
+    PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+    ERROR_PIPE_CONNECTED = 535
+    MAX_LINE_BYTES = 1_048_576
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateNamedPipeW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    ]
+    k32.CreateNamedPipeW.restype = wintypes.HANDLE
+    k32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    k32.ConnectNamedPipe.restype = wintypes.BOOL
+    k32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    k32.DisconnectNamedPipe.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+    k32.WriteFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    k32.WriteFile.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    invalid_handle = wintypes.HANDLE(-1).value
+
+    def write_all(handle, data: bytes) -> bool:
+        view = memoryview(data)
+        while view:
+            written = wintypes.DWORD(0)
+            ok = k32.WriteFile(handle, bytes(view), len(view), ctypes.byref(written), None)
+            if not ok or written.value == 0:
+                return False
+            view = view[written.value:]
+        return True
+
+    while True:
+        handle = None
+        try:
+            handle = k32.CreateNamedPipeW(
+                pipe_name,
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                None,
+            )
+            if handle in (None, 0) or handle == invalid_handle:
+                print(
+                    f"[eyetrax_sidecar] camera control pipe create failed (win32 error {ctypes.get_last_error()})",
+                    file=sys.stderr,
+                )
+                time.sleep(0.5)
+                continue
+            if not k32.ConnectNamedPipe(handle, None):
+                err = ctypes.get_last_error()
+                if err != ERROR_PIPE_CONNECTED:  # client won the race and already connected
+                    k32.CloseHandle(handle)
+                    handle = None
+                    time.sleep(0.1)
+                    continue
+            buffer = b""
+            try:
+                while True:
+                    chunk = ctypes.create_string_buffer(65536)
+                    nread = wintypes.DWORD(0)
+                    ok = k32.ReadFile(handle, chunk, 65536, ctypes.byref(nread), None)
+                    if not ok or nread.value == 0:
+                        break
+                    buffer += chunk.raw[:nread.value]
+                    if len(buffer) > MAX_LINE_BYTES:
+                        print("[eyetrax_sidecar] camera control line exceeded 1MB; dropping", file=sys.stderr)
+                        buffer = b""
+                        break
+                    while b"\n" in buffer:
+                        raw_line, buffer = buffer.split(b"\n", 1)
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            request = json.loads(line.decode("utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(request, dict):
+                            continue
+                        rid = request.get("id")
+                        cmd = request.get("cmd")
+                        reply = {"id": rid, "type": "control", "cmd": cmd}
+                        try:
+                            if cmd == "pause_camera":
+                                result = on_pause()
+                            elif cmd == "resume_camera":
+                                result = on_resume()
+                            else:
+                                result = {
+                                    "ok": False,
+                                    "state": "unknown",
+                                    "cameraOpen": False,
+                                    "error": f"unknown camera control command: {cmd}",
+                                }
+                        except Exception as exc:
+                            result = {
+                                "ok": False,
+                                "state": "error",
+                                "cameraOpen": False,
+                                "error": str(exc),
+                            }
+                        reply.update(result)
+                        if not write_all(handle, (json.dumps(reply) + "\n").encode("utf-8")):
+                            break
+            finally:
+                # Crash safety: EOF/disconnect always clears the pause latch.
+                try:
+                    on_disconnect()
+                except Exception:
+                    pass
+                try:
+                    k32.DisconnectNamedPipe(handle)
+                except Exception:
+                    pass
+                k32.CloseHandle(handle)
+                handle = None
+        except Exception as exc:
+            print(f"[eyetrax_sidecar] camera control pipe error: {exc}", file=sys.stderr)
+            if handle not in (None, 0) and handle != invalid_handle:
+                try:
+                    k32.CloseHandle(handle)
+                except Exception:
+                    pass
+            time.sleep(0.5)
+
+
+def start_camera_control_pipe_server(pipe_name, on_pause, on_resume, on_disconnect):
+    """Starts the camera-arbitration pipe server in a daemon thread (non-fatal)."""
+    if sys.platform != "win32":
+        print("[eyetrax_sidecar] camera control pipe requires Windows; skipped", file=sys.stderr)
+        return None
+    thread = threading.Thread(
+        target=_camera_control_pipe_loop,
+        args=(pipe_name, on_pause, on_resume, on_disconnect),
+        name="eyetrax-camera-control",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def main() -> int:
     enable_per_monitor_v2_dpi_awareness()
     _parent_death_watchdog()
@@ -78,7 +259,13 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--max-fps", type=float, default=30.0)
+    parser.add_argument("--sidecar-control-pipe", default=None)
     args = parser.parse_args()
+    control_pipe = (
+        args.sidecar_control_pipe
+        or os.environ.get(CAMERA_CONTROL_PIPE_ENV)
+        or DEFAULT_CAMERA_CONTROL_PIPE
+    )
 
     # Vendored EyeTrackLib lives beside the repository; resolve relative to this file.
     repo_root = Path(__file__).resolve().parents[3]
@@ -139,10 +326,78 @@ def main() -> int:
     kalman = make_kalman()
     smoother = KalmanSmoother(kalman)
 
-    cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    if not cap.isOpened():
+    # Camera is opened lazily and only once calibration exists (issue #109): an
+    # uncalibrated sidecar used to hold the physical webcam exclusively forever
+    # while producing no gaze samples, blocking calibration and other apps.
+    cap = None
+    paused = False
+    camera_lock = threading.Lock()
+
+    def _open_camera_locked() -> bool:
+        """Opens the webcam; caller must hold camera_lock (and not be paused)."""
+        nonlocal cap
+        if cap is not None:
+            return True
+        camera = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        if not camera.isOpened():
+            camera.release()
+            return False
+        cap = camera
+        return True
+
+    def open_camera() -> bool:
+        with camera_lock:
+            if paused:
+                return False
+            return _open_camera_locked()
+
+    def pause_camera_control() -> dict:
+        nonlocal cap, paused
+        # Set the latch first so hot-reload/camera loop cannot reopen while we
+        # release; ack only after the synchronous release completes.
+        with camera_lock:
+            paused = True
+            camera = cap
+            cap = None
+            if camera is not None:
+                try:
+                    camera.release()
+                except Exception:
+                    pass
+            return {"ok": True, "state": "paused", "cameraOpen": False}
+
+    def resume_camera_control() -> dict:
+        nonlocal paused
+        with camera_lock:
+            paused = False
+            if not calibrated:
+                return {"ok": True, "state": "needs-calibration", "cameraOpen": cap is not None}
+            if _open_camera_locked():
+                return {"ok": True, "state": "tracking", "cameraOpen": True}
+            return {
+                "ok": False,
+                "state": "camera-error",
+                "cameraOpen": False,
+                "error": "failed to reopen camera after resume_camera",
+            }
+
+    def control_disconnected() -> None:
+        nonlocal paused
+        with camera_lock:
+            paused = False
+            if calibrated and cap is None:
+                _open_camera_locked()
+
+    try:
+        start_camera_control_pipe_server(
+            control_pipe, pause_camera_control, resume_camera_control, control_disconnected
+        )
+    except Exception as exc:
+        print(f"[eyetrax_sidecar] camera control pipe unavailable: {exc}", file=sys.stderr)
+
+    if calibrated and not open_camera():
         emit({"type": "status", "state": "camera-error"})
         return 2
 
@@ -169,9 +424,17 @@ def main() -> int:
         model_mtime_ns = model_path.stat().st_mtime_ns if model_path.is_file() else 0
     except Exception:
         model_mtime_ns = 0
+    # stat() every frame (30Hz) is pointless syscall churn; the model only changes
+    # when a calibration run writes it (issue #106/#109/#115).
+    last_model_stat_t = 0.0
+    model_stat_interval_s = 0.5
 
     def try_hot_reload() -> bool:
-        nonlocal calibrated, model_mtime_ns
+        nonlocal calibrated, model_mtime_ns, last_model_stat_t
+        now_mono = time.monotonic()
+        if now_mono - last_model_stat_t < model_stat_interval_s:
+            return False
+        last_model_stat_t = now_mono
         try:
             if not model_path.is_file():
                 return False
@@ -240,7 +503,10 @@ def main() -> int:
                 for row in fix_df.itertuples():
                     end_ms = float(getattr(row, "Fixation_EndTime", 0) or 0)
                     key = int(end_ms)
-                    if key > last_emitted_end["key"] and end_ms <= ts_ms - 200:
+                    # No artificial tail delay (issue #106/#115): the previous
+                    # 200ms hold (plus 330ms scan cadence) added up to ~530ms of
+                    # latency before a completed fixation reached the runtime.
+                    if key > last_emitted_end["key"] and end_ms <= ts_ms:
                         last_emitted_end["key"] = key
                         cx = float(getattr(row, "Fixation_CentroidX", 0) or 0)
                         cy = float(getattr(row, "Fixation_CentroidY", 0) or 0)
@@ -269,13 +535,25 @@ def main() -> int:
             # anyway — saves CPU and, more importantly, the webcam no longer burns
             # at full rate while producing nothing.
             time.sleep(1.0)
-            try_hot_reload()
+            if try_hot_reload():
+                with camera_lock:
+                    if not paused and cap is None and not _open_camera_locked():
+                        emit({"type": "status", "state": "camera-error"})
+                        return 2
             continue
         try_hot_reload()
+        if paused:
+            # Calibration owns the physical camera; do not reopen or read while paused.
+            time.sleep(0.05)
+            continue
         if now - last_frame_t < min_interval:
             time.sleep(max(0.0, min_interval - (now - last_frame_t)) * 0.5)
             continue
-        ok, frame = cap.read()
+        with camera_lock:
+            if paused or cap is None:
+                ok, frame = False, None
+            else:
+                ok, frame = cap.read()
         if not ok:
             time.sleep(0.05)
             continue
@@ -320,7 +598,7 @@ def main() -> int:
 
         # I-DT fixation scan handoff: snapshot the trailing 2s window for the
         # daemon worker thread — the camera loop never touches pandas (issue #85).
-        if ts_ms - last_fixation_scan_ms >= 330 and len(trail) >= 20:
+        if ts_ms - last_fixation_scan_ms >= 150 and len(trail) >= 20:
             last_fixation_scan_ms = ts_ms
             window = [row for row in trail if ts_ms - row[0] <= 2000]
             with fixation_cv:
@@ -328,7 +606,8 @@ def main() -> int:
                     fixation_queue.append((ts_ms, window))
                 fixation_cv.notify()
 
-    cap.release()
+    if cap is not None:
+        cap.release()
     return 0
 
 
