@@ -351,6 +351,14 @@ pub(crate) fn debug_backdate_ink(age_ms: u64) {
     mutate(|s| s.ink_since_ms = stamp);
 }
 
+/// Test-only backdate for the drag claim (issue #91): lets the lost-UP self-heal
+/// and TTL-expiry paths be exercised deterministically without a 5 s sleep.
+#[cfg(test)]
+pub(crate) fn debug_backdate_drag(age_ms: u64) {
+    let stamp = now().saturating_sub(age_ms);
+    mutate(|s| s.drag_since_ms = stamp);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

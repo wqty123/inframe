@@ -39,8 +39,8 @@ test('runtime exposes recent input nacks for model-visible preemption feedback',
   const runtime = new InframeRuntime();
   runtime.start();
   runtime.ingestInputNacks([{ seq: 1, tsMs: 1_000, kind: 'esc', reason: 'physical_escape_key' }]);
-  assert.equal(runtime.observe({}, 1_200).inputNacks?.length, 1);
-  assert.equal(runtime.observe({}, 7_000).inputNacks?.length, 0);
+  assert.equal(runtime.observe({ viewMode: 'full' }, 1_200).inputNacks?.length, 1);
+  assert.equal(runtime.observe({ viewMode: 'full' }, 7_000).inputNacks?.length, 0);
 });
 
 test('latency trace carries capture_qpc_ms and five structured phases', () => {
@@ -59,7 +59,7 @@ test('latency trace carries capture_qpc_ms and five structured phases', () => {
   runtime.traces.beginCapture(43, 12346.5, 1, 1_050);
   runtime.traces.recordDispatch(3);
   runtime.traces.recordAppResponse(12);
-  const trace = runtime.observe({}, 1_100).latencyTraces?.[0];
+  const trace = runtime.observe({ viewMode: 'full' }, 1_100).latencyTraces?.[0];
   assert.equal(trace?.capture_qpc_ms, 12345.5);
   assert.deepEqual([
     trace?.t_capture,

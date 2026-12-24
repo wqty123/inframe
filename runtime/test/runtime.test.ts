@@ -102,24 +102,24 @@ describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
     rt.ingestVoiceEvents([{ text: 'first', kind: 'transcript', startMs: Date.now() - 100, endMs: Date.now() - 90, isFinal: true }]);
     rt.ingestSceneCandidates([{ id: 'old', kind: 'ocr.word', label: 'old', box: { x: 0, y: 0, width: 10, height: 10 } }]);
     rt.paint({ op: 'upsert', id: 'old-patch', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'text', content: 'old' });
-    const full = rt.observe({});
-    assert.equal(full.activeOverlays.length, 1);
+    const full = rt.observe({ viewMode: 'full' });
+    assert.equal(full.activeOverlays!.length, 1);
     assert.equal(full.voiceEvents?.length, 1);
     const watermark = Date.now() + 20;
     // Incremental round: nothing new since the watermark, so collections drain to constant zero.
-    const incremental = rt.observe({ sinceTs: watermark });
-    assert.equal(incremental.activeOverlays.length, 0);
+    const incremental = rt.observe({ sinceTs: watermark, viewMode: 'full' });
+    assert.equal(incremental.activeOverlays!.length, 0);
     assert.equal(incremental.voiceEvents?.length, 0);
     assert.equal(incremental.spatialObjects?.some((object) => (object as { objectId?: string }).objectId === 'old') ?? false, false);
     // New event after the watermark is the only thing the model receives.
     rt.ingestVoiceEvents([{ text: 'second', kind: 'transcript', startMs: watermark + 10, endMs: watermark + 30, isFinal: true }]);
-    const next = rt.observe({ sinceTs: watermark });
+    const next = rt.observe({ sinceTs: watermark, viewMode: 'full' });
     assert.equal(next.voiceEvents?.length, 1);
     assert.equal(next.voiceEvents?.[0]?.text, 'second');
     assert.equal(next.latestUtterance?.text, 'second');
     // Opt-out flags keep heavy collections out of per-round context entirely.
-    const lean = rt.observe({ includeOverlays: false, includeSpatialObjects: false });
-    assert.equal(lean.activeOverlays.length, 0);
+    const lean = rt.observe({ includeOverlays: false, includeSpatialObjects: false, viewMode: 'full' });
+    assert.equal(lean.activeOverlays!.length, 0);
     assert.equal(lean.spatialObjects?.length, 0);
     await rt.stop();
   });
@@ -167,10 +167,11 @@ describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
         candidates: [
           { id: 'person-3', kind: 'visual_object', label: 'Person 3', box: { x: 100, y: 100, width: 80, height: 140 } },
         ],
+        viewMode: 'full',
       },
       2010,
     );
-    assert.equal(obs.focus.resolvedCandidate?.id, 'person-3');
+    assert.equal(obs.focus!.resolvedCandidate?.id, 'person-3');
 
     // Paint overlay
     const active = rt.paint(
@@ -209,7 +210,7 @@ it('regression saccades expose a one-second cognitive blockage state', async () 
     xs.forEach((x, index) => runtime.attention.ingest({
       kind: 'gaze', x, y: 200, confidence: 0.9, sigmaPx: 20, dwellMs: 100, ts: now - 500 + index * 50,
     }));
-    const observed = runtime.observe({}, now);
+    const observed = runtime.observe({ viewMode: 'full' }, now);
     assert.equal(observed.cognitiveBlockage?.detected, true);
     assert.equal((observed.cognitiveBlockage?.regressionSaccades ?? 0) >= 2, true);
     assert.equal((observed.cognitiveBlockage?.expiresTs ?? 0) - now, 1000);

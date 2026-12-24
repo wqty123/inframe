@@ -2,7 +2,7 @@ import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, InputNackEvent, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, UiEvent } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
@@ -21,6 +21,8 @@ import type {
   NativeOcrWord,
   NativePointerSample,
   NativeSegmentationMaskRle,
+  NativeSegmentPointResult,
+  NativeSegmentPointSharedResult,
   NativeSharedMemoryDescriptor,
   NativeTextSelectionInfo,
   NativeUiaNode,
@@ -190,33 +192,27 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   }
 
 
-  async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentationMaskRle> {
+  async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult> {
     const result = (await this.call('layer1.ai.segment', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
-    })) as { mask?: NativeSegmentationMaskRle };
+    })) as { mask?: NativeSegmentationMaskRle; contours?: unknown };
     if (!result.mask) throw new Layer1RpcError(-32000, 'layer1.ai.segment returned no mask');
-    return result.mask;
+    // Issue #89 P2.3: attach only validated contours; malformed entries are dropped
+    // individually so the mask remains usable even if one contour is corrupt.
+    return { ...result.mask, contours: parseMaskContours(result.contours) };
   }
 
-  async segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<{
-    readonly shared: NativeSharedMemoryDescriptor;
-    readonly predictedIou: number;
-    readonly foregroundPixels: number;
-    readonly bounds?: Rect;
-  }> {
-    return (await this.call('layer1.ai.segmentShared', {
+  async segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult> {
+    const result = (await this.call('layer1.ai.segmentShared', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
-    })) as {
-      readonly shared: NativeSharedMemoryDescriptor;
-      readonly predictedIou: number;
-      readonly foregroundPixels: number;
-    };
+    })) as Omit<NativeSegmentPointSharedResult, 'contours'> & { contours?: unknown };
+    return { ...result, contours: parseMaskContours(result.contours) };
   }
 
   async captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor> {
@@ -436,6 +432,42 @@ export function segmentationMaskBounds(mask: NativeSegmentationMaskRle): Rect | 
   };
 }
 
+/**
+ * Validate one Marching Squares halo contour from native segmentation (issue #89 P2.3).
+ * The wire contract is `{points: [x0,y0,x1,y1,...], areaPixels}` in screen-space physical
+ * pixels. A contour needs a nonempty even-length finite point list (at least two
+ * vertices) and a finite nonnegative area; anything malformed is dropped rather than
+ * poisoning the rest of the halo.
+ */
+export function parseMaskContour(value: unknown): MaskContour | null {
+  const record = value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as { points?: unknown; areaPixels?: unknown }
+    : null;
+  if (!record || !Array.isArray(record.points)) return null;
+  const rawPoints = record.points;
+  if (rawPoints.length < 4 || rawPoints.length % 2 !== 0) return null;
+  const points = new Array<number>(rawPoints.length);
+  for (let index = 0; index < rawPoints.length; index += 1) {
+    const coordinate = rawPoints[index];
+    if (typeof coordinate !== 'number' || !Number.isFinite(coordinate)) return null;
+    points[index] = coordinate;
+  }
+  const areaPixels = record.areaPixels;
+  if (typeof areaPixels !== 'number' || !Number.isFinite(areaPixels) || areaPixels < 0) return null;
+  return { points, areaPixels };
+}
+
+/** Parse a wire contour array, silently dropping entries that fail `parseMaskContour`. */
+export function parseMaskContours(value: unknown): MaskContour[] {
+  if (!Array.isArray(value)) return [];
+  const contours: MaskContour[] = [];
+  for (const entry of value) {
+    const parsed = parseMaskContour(entry);
+    if (parsed) contours.push(parsed);
+  }
+  return contours;
+}
+
 export type RgbTuple = readonly [number, number, number];
 
 function mixRgb(from: RgbTuple, toward: RgbTuple, amount: number): [number, number, number] {
@@ -589,6 +621,178 @@ function roiAroundPoint(
   };
 }
 
+/** `spatialInk.activated` page event consumed by the runtime ROI prewarm (issue #96). */
+export interface SpatialInkActivation {
+  readonly id: string;
+  /** Page-space physical coordinates (virtual-desktop origin subtracted). */
+  readonly x: number;
+  readonly y: number;
+  readonly tsMs?: number;
+}
+
+/** Compact warmed context attached to a submitted spatial-ink anchor with zero extra RPCs. */
+export interface SpatialInkRoiContext {
+  readonly roi: Rect;
+  readonly warmedTs: number;
+  readonly candidates: readonly SceneCandidate[];
+  readonly ocrWords: readonly { readonly text: string; readonly rect: Rect }[];
+  readonly visualSample?: NativeVisualSample;
+  readonly hostHwnd?: number;
+  readonly hostBgRgb?: readonly [number, number, number];
+  readonly latencyMs?: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function normalizedRgb(value: unknown): readonly [number, number, number] | undefined {
+  if (!Array.isArray(value) || value.length < 3) return undefined;
+  const channels = [value[0], value[1], value[2]].map(finiteNumberOrNull);
+  if (channels.some((channel) => channel === null)) return undefined;
+  return channels.map((channel) => Math.max(0, Math.min(255, Math.round(channel as number)))) as [number, number, number];
+}
+
+/**
+ * Parse one `spatialInk.activated` UI event (issue #96). The host posts the fields under
+ * `data` (`{event,id,x,y,tsMs}`); top-level variants carrying the same fields on the
+ * UiEvent envelope are tolerated too. Returns null for non-activations and for malformed
+ * ids / non-finite coordinates. x/y stay page-space: callers convert with the virtual
+ * desktop origin before building the ROI.
+ */
+export function spatialInkActivationFromEvent(event: UiEvent): SpatialInkActivation | null {
+  if (event.action !== 'spatialInk.activated' && event.event !== 'spatialInk.activated') return null;
+  const data = asRecord(event.data) ?? {};
+  const top = event as unknown as Record<string, unknown>;
+  const field = (key: string): unknown => (data[key] !== undefined && data[key] !== null ? data[key] : top[key]);
+  const rawId = field('id');
+  const id = typeof rawId === 'string'
+    ? rawId
+    : typeof rawId === 'number' && Number.isFinite(rawId) ? String(rawId) : '';
+  const x = finiteNumberOrNull(field('x'));
+  const y = finiteNumberOrNull(field('y'));
+  if (!id || x === null || y === null) return null;
+  const tsMs = finiteNumberOrNull(field('tsMs')) ?? finiteNumberOrNull(event.tsMs);
+  return { id, x, y, ...(tsMs !== null ? { tsMs } : {}) };
+}
+
+/**
+ * Split `spatialInk.activated` prewarm signals out of the public UI-event stream. Every
+ * activation (even a malformed one) is filtered so only valid activations are returned
+ * and the internal editor lifecycle never becomes model-facing context noise.
+ */
+export function splitSpatialInkActivationEvents(events: readonly UiEvent[]): {
+  readonly activations: readonly SpatialInkActivation[];
+  readonly remaining: readonly UiEvent[];
+} {
+  const activations: SpatialInkActivation[] = [];
+  const remaining: UiEvent[] = [];
+  for (const event of events) {
+    if (event.action !== 'spatialInk.activated' && event.event !== 'spatialInk.activated') {
+      remaining.push(event);
+      continue;
+    }
+    const activation = spatialInkActivationFromEvent(event);
+    if (activation) activations.push(activation);
+  }
+  return { activations, remaining };
+}
+
+/**
+ * 512x512 screen-space ROI for a page-space spatial-ink anchor. The host posts x/y in
+ * page space (virtual-desktop origin already subtracted), so restore the origin before
+ * centering the ROI and clamp it inside the real virtual desktop.
+ */
+export function spatialInkRoiAroundAnchor(
+  activation: Pick<SpatialInkActivation, 'x' | 'y'>,
+  screenWidth = 0,
+  screenHeight = 0,
+  originX = 0,
+  originY = 0,
+): Rect {
+  return roiAroundPoint(
+    { x: activation.x + originX, y: activation.y + originY },
+    screenWidth,
+    screenHeight,
+    512,
+    originX,
+    originY,
+  );
+}
+
+/** Build the compact token-bounded ROI context attached to a spatial-ink anchor. */
+export function buildSpatialInkRoiContext(
+  native: NativeObserveResult,
+  roi: Rect,
+  startedTs: number,
+  nowTs = Date.now(),
+): SpatialInkRoiContext {
+  const candidates = layer1SceneCandidates(native, 128).slice(0, 16);
+  const ocrWords = (native.ocrWords ?? []).slice(0, 16).map((word) => ({ text: word.text, rect: word.rect }));
+  const visualSample = native.visualSamples?.[0];
+  const hostHwnd = finiteNumberOrNull(native.foregroundWindow?.hwnd);
+  const hostBgRgb = visualSample
+    ? (normalizedRgb(visualSample.backgroundRgb) ?? normalizedRgb(visualSample.marginRgb))
+    : undefined;
+  return {
+    roi,
+    warmedTs: nowTs,
+    candidates,
+    ocrWords,
+    ...(visualSample ? { visualSample } : {}),
+    ...(hostHwnd !== null ? { hostHwnd } : {}),
+    ...(hostBgRgb ? { hostBgRgb } : {}),
+    latencyMs: Math.max(0, Math.round(nowTs - startedTs)),
+  };
+}
+
+/**
+ * Enrich spatialInkPrompt anchors with ready warmed ROI contexts (issue #96). Pure and
+ * synchronous: only an already-ready `contextForAnchor` result is attached, so a pending
+ * warm can never delay the submit path. Anchors without a ready context are left exactly
+ * as posted; host-provided hostHwnd/hostBgRgb win over the warm heuristics.
+ */
+export function enrichSpatialInkPromptEvent(
+  event: UiEvent,
+  contextForAnchor: (anchorId: string) => SpatialInkRoiContext | undefined,
+): UiEvent {
+  if (event.action !== 'spatialInkPrompt' && event.event !== 'spatialInkPrompt') return event;
+  const data = asRecord(event.data);
+  const rawAnchors = data?.anchors ?? (event as unknown as { anchors?: unknown }).anchors;
+  if (!Array.isArray(rawAnchors)) return event;
+  let changed = false;
+  const anchors = rawAnchors.map((raw) => {
+    const anchor = asRecord(raw);
+    if (!anchor) return raw;
+    const rawId = anchor.id;
+    const id = typeof rawId === 'string'
+      ? rawId
+      : typeof rawId === 'number' && Number.isFinite(rawId) ? String(rawId) : '';
+    if (!id) return raw;
+    const context = contextForAnchor(id);
+    if (!context) return raw;
+    const next: Record<string, unknown> = { ...anchor };
+    if (next.roiContext === undefined || next.roiContext === null) next.roiContext = context;
+    if ((next.hostHwnd === undefined || next.hostHwnd === null) && context.hostHwnd !== undefined) {
+      next.hostHwnd = context.hostHwnd;
+    }
+    if ((next.hostBgRgb === undefined || next.hostBgRgb === null) && context.hostBgRgb !== undefined) {
+      next.hostBgRgb = context.hostBgRgb;
+    }
+    changed = true;
+    return next;
+  });
+  if (!changed) return event;
+  return { ...event, data: { ...(data ?? {}), anchors } };
+}
+
+
 /** Derives a reopen-stable semantic host key from a UIA window node.
  * A raw HWND changes every launch, while the window title normally contains the open
  * document/name. This is a heuristic fallback only: callers that know a file hash or URL
@@ -662,6 +866,12 @@ export class Layer1RuntimeConnector {
   private speculativeWarmInFlight = false;
   private lastSpeculativeWarmKey = '';
   private lastSpeculativeWarmTs = 0;
+  // Issue #96 spatial ink: ready 512x512 anchor ROI contexts keyed by host anchor id.
+  // `tokens` is the per-id generation guard so a slow warm from a superseded or closed
+  // activation can never overwrite the newer context.
+  private readonly spatialInkRoiCache = new Map<string, SpatialInkRoiContext>();
+  private readonly spatialInkWarmTokens = new Map<string, number>();
+  private spatialInkWarmGeneration = 0;
   private cognitiveHintUntilTs = 0;
   private cognitiveHintRect: Rect | null = null;
   private cognitiveHintGazeSinceTs = 0;
@@ -1241,7 +1451,11 @@ export class Layer1RuntimeConnector {
       this.lastTraceFrameSeq = native.capture.frameSeq;
     }
     if (native.uiEvents?.length) {
-      this.runtime.ingestUiEvents(native.uiEvents);
+      // Issue #96: filter spatialInk.activated lifecycle signals out of the model-facing
+      // stream (they only warm ROI context) and enrich spatialInkPrompt anchors
+      // synchronously from whichever warm contexts are already ready.
+      const uiEvents = this.consumeSpatialInkUiEvents(native.uiEvents);
+      if (uiEvents.length > 0) this.runtime.ingestUiEvents(uiEvents);
     }
     if (native.inputNacks?.length) {
       this.runtime.ingestInputNacks(native.inputNacks);
@@ -1392,6 +1606,12 @@ export class Layer1RuntimeConnector {
             predictedIou: result.predictedIou,
             foregroundPixels: result.foregroundPixels,
           });
+          this.persistSegmentationContours(result.contours, {
+            predictedIou: result.predictedIou,
+            foregroundPixels: result.foregroundPixels,
+            ...(result.bounds ? { bounds: result.bounds } : {}),
+            roi,
+          });
         } finally {
           shared.close();
         }
@@ -1399,7 +1619,15 @@ export class Layer1RuntimeConnector {
       .catch(async () => {
         const mask = await this.bg.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         insertBox(segmentationMaskBounds(mask) ?? undefined);
-        this.runtime.putSpatialHistoryBlob('segmentation.mask', mask);
+        // Contours ride the mask result for backwards compatibility; keep the mask blob
+        // RLE-only and persist the validated vector halo as its own compact blob.
+        const { contours = [], ...maskWithoutContours } = mask;
+        this.runtime.putSpatialHistoryBlob('segmentation.mask', maskWithoutContours);
+        this.persistSegmentationContours(contours, {
+          predictedIou: mask.predictedIou,
+          foregroundPixels: mask.foregroundPixels,
+          roi,
+        });
       })
       .catch(() => {
         // Segmentation is an optional refinement over UIA/OCR attention candidates.
@@ -1407,6 +1635,87 @@ export class Layer1RuntimeConnector {
       .finally(() => {
         this.segmentationInFlight = false;
       });
+  }
+
+  /** Persist the validated Marching Squares halo (issue #89 P2.3) as a history blob. */
+  private persistSegmentationContours(
+    contours: readonly MaskContour[] | undefined,
+    meta: { readonly predictedIou: number; readonly foregroundPixels: number; readonly bounds?: Rect; readonly roi: Rect },
+  ): void {
+    const valid = parseMaskContours(contours);
+    if (valid.length === 0) return;
+    this.runtime.putSpatialHistoryBlob('segmentation.contours', {
+      contours: valid,
+      predictedIou: meta.predictedIou,
+      foregroundPixels: meta.foregroundPixels,
+      ...(meta.bounds ? { bounds: meta.bounds } : {}),
+      roi: meta.roi,
+    });
+  }
+
+  /**
+   * Issue #96: split activation signals from the UI-event stream, start one asynchronous
+   * 512x512 ROI warm per activation, and enrich spatialInkPrompt anchors from the ready
+   * cache. Purely synchronous on the submit path: a pending warm is never awaited.
+   */
+  private consumeSpatialInkUiEvents(events: readonly UiEvent[]): UiEvent[] {
+    const { activations, remaining } = splitSpatialInkActivationEvents(events);
+    if (activations.length > 0) {
+      const bounds = this.desktopBounds(this.lastCaptureWidth, this.lastCaptureHeight);
+      for (const activation of activations) this.warmSpatialInkRoi(activation, bounds);
+    }
+    if (remaining.length === 0) return [];
+    return remaining.map((event) => enrichSpatialInkPromptEvent(
+      event,
+      (anchorId) => this.spatialInkRoiCache.get(anchorId),
+    ));
+  }
+
+  /**
+   * Asynchronously warm a spatial-ink anchor's local context the moment the host opens
+   * the block. Same background-connection pattern as `maybeWarmSpeculativeContext`, with
+   * its own per-anchor cache and a hard timeout so an unresponsive daemon never holds a
+   * slot. Failures are silent: a prompt anchor without a ready context stays intact.
+   */
+  private warmSpatialInkRoi(
+    activation: SpatialInkActivation,
+    bounds: { readonly originX: number; readonly originY: number; readonly width: number; readonly height: number },
+  ): void {
+    const roi = spatialInkRoiAroundAnchor(activation, bounds.width, bounds.height, bounds.originX, bounds.originY);
+    const token = ++this.spatialInkWarmGeneration;
+    this.spatialInkWarmTokens.set(activation.id, token);
+    // A fresh activation for the same anchor id supersedes the old position's context.
+    this.spatialInkRoiCache.delete(activation.id);
+    const startedTs = Date.now();
+    const warmTimeout = new Promise<never>((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('spatial ink ROI warm timeout')), 1_200);
+      timer.unref();
+    });
+    void Promise.race([this.bg.observe({
+      includeUia: true,
+      includeOcr: true,
+      includeCaptureMeta: false,
+      uiaDepth: 0,
+      maxUiaNodes: 8,
+      roi,
+      visualSamples: [{ rect: roi, marginPx: 32 }],
+    }), warmTimeout]).then((native) => {
+      // Generation guard: ignore a slow response from a superseded activation or after close().
+      if (this.spatialInkWarmTokens.get(activation.id) !== token) return;
+      this.spatialInkRoiCache.set(activation.id, buildSpatialInkRoiContext(native, roi, startedTs));
+      // Bounded FIFO: anchor ids only grow for the page lifetime, so evict the oldest.
+      while (this.spatialInkRoiCache.size > 24) {
+        const oldest = this.spatialInkRoiCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.spatialInkRoiCache.delete(oldest);
+      }
+    }).catch(() => {
+      // ROI warming is speculative and must never break foreground typing.
+    }).finally(() => {
+      if (this.spatialInkWarmTokens.get(activation.id) === token) {
+        this.spatialInkWarmTokens.delete(activation.id);
+      }
+    });
   }
 
   /**
@@ -1796,6 +2105,10 @@ export class Layer1RuntimeConnector {
 
   async close(): Promise<void> {
     this.stopPolling();
+    // Invalidate any in-flight spatial-ink ROI warm so a late parse cannot repopulate the cache.
+    this.spatialInkWarmGeneration += 1;
+    this.spatialInkWarmTokens.clear();
+    this.spatialInkRoiCache.clear();
     this.client.close();
     if (this.ownsBackgroundClient) this.bg.close();
   }

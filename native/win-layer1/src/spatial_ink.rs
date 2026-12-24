@@ -6,6 +6,11 @@
 //!
 //! v1 input delivery: keys are forwarded to the L1 host page as JSON and the page
 //! maintains the text buffers (ASCII printable + editing keys).
+//! Submit chord and activation gesture are configurable (issue #96):
+//! `INFRAME_INK_SUBMIT` = `enter` (default) | `ctrl_enter`;
+//! `INFRAME_INK_TRIGGER` = `space_on_non_editable` (default) | `double_space` |
+//! `alt_space` | `off`. Both are resolved on the input side and echoed in every
+//! `ink_activate` message, together with the foreground host HWND.
 //!
 //! Audit fixes (issue #98/#100/#111/#125):
 //! - `foreground_is_text_editable()` is now a single atomic load. A background
@@ -485,6 +490,45 @@ use focus_watch::focus_watch_thread_main;
 // Activation and key forwarding
 // ---------------------------------------------------------------------------
 
+/// Foreground host HWND for anchor context (issue #96). Context only: this probe
+/// never activates or focuses a window; `None` serializes as JSON null.
+#[cfg(windows)]
+fn foreground_host_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(hwnd.0 as isize)
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_host_hwnd() -> Option<isize> {
+    None
+}
+
+/// Build the page's `ink_activate` message (issue #96): x/y stay page-space
+/// physical pixels (virtual origin subtracted), plus the resolved submit-key
+/// and trigger-mode policies and the foreground host HWND for anchor context.
+fn ink_activate_message(
+    x: i32,
+    y: i32,
+    origin: (i32, i32),
+    submit_key: &str,
+    trigger_mode: &str,
+    host_hwnd: Option<isize>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "ink_activate",
+        "x": x.saturating_sub(origin.0),
+        "y": y.saturating_sub(origin.1),
+        "submitKey": submit_key,
+        "triggerMode": trigger_mode,
+        "hostHwnd": host_hwnd,
+    })
+}
+
 /// Activate ink at the cursor position (physical screen coordinates): record the
 /// window-region reservation, convert to page-space coordinates, then notify the
 /// host page.
@@ -497,14 +541,15 @@ pub fn ink_activate_at(x: i32, y: i32) {
     // pixels (same space as layout_sync rects): subtract the virtual desktop
     // origin so negative-origin secondary monitors don't place blocks offscreen.
     let (vx, vy, _, _) = virtual_desktop();
-    crate::webview2_layer::queue_json(
-        serde_json::json!({
-            "kind": "ink_activate",
-            "x": x.saturating_sub(vx),
-            "y": y.saturating_sub(vy),
-        })
-        .to_string(),
+    let message = ink_activate_message(
+        x,
+        y,
+        (vx, vy),
+        crate::input_preemption::ink_submit_key_wire(),
+        crate::input_preemption::ink_trigger_mode_wire(),
+        foreground_host_hwnd(),
     );
+    crate::webview2_layer::queue_json(message.to_string());
     // A modifier held before activation predates the page's key tracking: push
     // the real Shift state right after the activation message (FIFO outbox).
     force_report_shift();
@@ -514,6 +559,17 @@ pub fn ink_activate_at(x: i32, y: i32) {
 fn async_key_down(vk: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+/// Real-time Ctrl snapshot attached to every `ink_key` message (issue #96):
+/// mirrors the host page's optional `message.ctrl` hint so Ctrl held across
+/// activation is seen on the first forwarded key. Generic + left/right VKs.
+#[cfg(windows)]
+fn ctrl_state_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
+    async_key_down(VK_CONTROL.0 as i32)
+        || async_key_down(VK_LCONTROL.0 as i32)
+        || async_key_down(VK_RCONTROL.0 as i32)
 }
 
 /// Shift state for a key event, derived from the async key table rather than
@@ -547,7 +603,13 @@ fn shift_state_for(vk: u32, down: bool) -> bool {
 fn report_shift(state: bool) {
     if INK_SHIFT_REPORTED.swap(state, Ordering::Relaxed) != state {
         crate::webview2_layer::queue_json(
-            serde_json::json!({ "kind": "ink_key", "vk": 16u32, "down": state }).to_string(),
+            serde_json::json!({
+                "kind": "ink_key",
+                "vk": 16u32,
+                "down": state,
+                "ctrl": ctrl_state_down(),
+            })
+            .to_string(),
         );
     }
 }
@@ -585,6 +647,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "vk": vk,
                 "down": down,
                 "shift": shift,
+                "ctrl": ctrl_state_down(),
             })
             .to_string(),
         );
@@ -596,6 +659,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "kind": "ink_key",
                 "vk": vk,
                 "down": down,
+                "ctrl": false,
             })
             .to_string(),
         );
@@ -684,5 +748,33 @@ mod tests {
         assert!(!ink_active(), "idle ink grab must expire");
         assert!(ink_region_rects().is_empty(), "TTL reap must drop reservations");
         crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn ink_activate_message_carries_policy_fields_and_host_hwnd() {
+        let msg = ink_activate_message(
+            -500,
+            321,
+            (-800, 0),
+            "ctrl_enter",
+            "space_on_non_editable",
+            Some(0x1234),
+        );
+        assert_eq!(msg["kind"], "ink_activate");
+        assert_eq!(msg["x"].as_i64(), Some(300), "x stays page-space physical");
+        assert_eq!(msg["y"].as_i64(), Some(321));
+        assert_eq!(msg["submitKey"], "ctrl_enter");
+        assert_eq!(msg["triggerMode"], "space_on_non_editable");
+        assert_eq!(msg["hostHwnd"].as_i64(), Some(0x1234));
+
+        let unknown_host = ink_activate_message(10, 20, (0, 0), "enter", "double_space", None);
+        assert_eq!(unknown_host["submitKey"], "enter");
+        assert_eq!(unknown_host["triggerMode"], "double_space");
+        assert!(
+            unknown_host["hostHwnd"].is_null(),
+            "unknown HWND is a harmless null"
+        );
+        assert_eq!(unknown_host["x"].as_i64(), Some(10));
+        assert_eq!(unknown_host["y"].as_i64(), Some(20));
     }
 }

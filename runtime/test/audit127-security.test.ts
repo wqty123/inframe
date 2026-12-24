@@ -176,8 +176,9 @@ test('inframe.paint returns a slim ack without waiting for native dispatch while
     }));
     assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));
     assert.equal(first.json.result.structuredContent.ok, true);
-    assert.equal(first.json.result.structuredContent.op, 'upsert');
-    assert.equal(first.json.result.structuredContent.paintId, 'first');
+    assert.equal(first.json.result.structuredContent.id, 'first');
+    assert.equal(first.json.result.structuredContent.activeCount, 1);
+    assert.equal(typeof first.json.result.structuredContent.rev, 'number');
     assert.equal(rt.overlay.get('first')?.content, 'one:prepared');
     assert.ok(Date.now() - started < 1000, 'paint ack must not wait for a blocked native sink');
 
@@ -211,7 +212,7 @@ test('combined paintSink without preparePaint still applies the adapted op befor
       arguments: { op: { op: 'upsert', id: 'legacy', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'text', content: 'raw' } },
     }));
     assert.equal(res.json.result.isError, undefined, JSON.stringify(res.json.result));
-    assert.equal(res.json.result.structuredContent.paintId, 'legacy');
+    assert.equal(res.json.result.structuredContent.id, 'legacy');
     assert.equal(rt.overlay.get('legacy')?.content, 'raw:adapted');
   } finally {
     await handle.close();
@@ -244,7 +245,7 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
       arguments: { op: { op: 'upsert', id: 'first', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'one' } },
     }));
     assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));
-    assert.equal(first.json.result.structuredContent.paintId, 'first');
+    assert.equal(first.json.result.structuredContent.id, 'first');
 
     // spatial.live_surface arrives while 'first' is still blocked. Its paint must
     // queue behind 'first' through dispatchPaintToSink instead of calling the sink
@@ -271,7 +272,7 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
     assert.ok(Date.now() - started < 1000, 'concurrent paint ack must not wait for blocked/spatial native dispatch');
     assert.equal(second.json.result.isError, undefined, JSON.stringify(second.json.result));
     assert.equal(second.json.result.structuredContent.ok, true);
-    assert.equal(second.json.result.structuredContent.paintId, 'second');
+    assert.equal(second.json.result.structuredContent.id, 'second');
     assert.deepEqual(dispatched, [], 'second paint is queued behind first and spatial.*');
 
     releaseFirst?.();

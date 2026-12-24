@@ -282,7 +282,7 @@ test('runtime observe filters by lastSeenTs, resolves smallest-area gaze leaf, a
   try {
     rt.spatialObjects.updateFromCandidates([{ id: 'obj', kind: 'ocr.word', label: 'obj', box: rect }], 1_000);
     rt.spatialObjects.updateFromCandidates([{ id: 'obj', kind: 'ocr.word', label: 'obj', box: rect }], 2_000);
-    const incremental = rt.observe({ sinceTs: 1_500, includeOverlays: false }, 2_000);
+    const incremental = rt.observe({ sinceTs: 1_500, includeOverlays: false, viewMode: 'full' }, 2_000);
     assert.equal(incremental.spatialObjects?.some((object) => (object as { objectId?: string }).objectId === 'obj'), true);
 
     const leafRt = new InframeRuntime();
@@ -293,10 +293,14 @@ test('runtime observe filters by lastSeenTs, resolves smallest-area gaze leaf, a
         { id: 'leaf', kind: 'uia.Button', label: 'Leaf', box: { x: 200, y: 200, width: 100, height: 100 } },
       ], 777);
       leafRt.attention.ingest({ kind: 'gaze', x: 250, y: 250, confidence: 0.9, sigmaPx: 20, dwellMs: 50, ts: 1_000 });
-      const observed = leafRt.observe({}, 1_200);
+      const observed = leafRt.observe({ viewMode: 'full' }, 1_200);
       assert.equal(observed.gazePronouns?.[0]?.candidateId, 'leaf');
       const ack = leafRt.paintFast({ op: 'upsert', id: 'fast-card', rect, kind: 'callout', content: 'hi' }, 3_000);
-      assert.deepEqual(ack, { ok: true, op: 'upsert', paintId: 'fast-card' });
+      assert.equal(ack.ok, true);
+      assert.equal(ack.id, 'fast-card');
+      assert.equal(ack.rev > 0, true);
+      assert.equal(ack.activeCount, 1);
+      assert.deepEqual(Object.keys(ack).sort(), ['activeCount', 'id', 'ok', 'rev']);
       assert.equal(leafRt.overlay.get('fast-card')?.content, 'hi');
       assert.equal(leafRt.overlay.listActive(3_000).length, 1);
     } finally {

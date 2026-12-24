@@ -467,6 +467,10 @@ pub struct LiveSurfacePayload {
     pub x_range: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<LiveSurfaceNode>,
+    /// Persisted live/original toggle state (issue #91): the page remounts
+    /// dissolved when true; `None` keeps the live default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dissolved: Option<bool>,
 }
 
 /// How a paint surface blends with the host content underneath (issue #99).

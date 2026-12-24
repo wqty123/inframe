@@ -1526,12 +1526,22 @@
     const toggle = el('button', 'l1-live-toggle l1-interactive', '◐');
     toggle.type = 'button';
     toggle.title = 'dissolve live surface';
-    let dissolved = false;
+    // Issue #91: a persisted/remounted spec replays its dissolved state so the
+    // surface comes back exactly as the user left it (instead of snapping back
+    // to the live view). Any absent/false value keeps the live default.
+    let dissolved = spec.dissolved === true;
+    function syncDissolvedChrome() {
+      wrap.classList.toggle('l1-dissolved', dissolved);
+      toggle.classList.toggle('is-dissolved', dissolved);
+      toggle.setAttribute('aria-pressed', dissolved ? 'true' : 'false');
+      toggle.title = dissolved ? 'restore live surface' : 'dissolve live surface';
+    }
+    syncDissolvedChrome();
     toggle.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       dissolved = !dissolved;
-      wrap.classList.toggle('l1-dissolved', dissolved);
+      syncDissolvedChrome();
       sendLiveSurfaceEvent('liveSurface.dissolved', { dissolved });
     });
     wrap.appendChild(toggle);
@@ -2114,12 +2124,17 @@
   // Spatial ink typing (issue #96): frameless anywhere-typing. Blocks are bare
   // transparent spans — no card, no background, no border; text prints straight
   // onto the host visual. Key input arrives as ink_key JSON (daemon LL hook);
-  // v1 supports ASCII printable + editing keys. Enter submits every uncommitted
-  // block as one spatialInkPrompt; Esc removes the newest block.
+  // v1 supports ASCII printable + editing keys. The submit chord follows
+  // ink_activate.submitKey: Enter (default) or Ctrl+Enter (plain Enter then
+  // inserts a newline). Submit sends every uncommitted block as one
+  // spatialInkPrompt; Esc removes the newest block.
   // -----------------------------------------------------------------------
   const inkState = {
-    blocks: [], // {id, x, y, text, node, tsMs}
+    blocks: [], // {id, x, y, text, node, tsMs, hostHwnd}
     shift: false,
+    ctrl: false,
+    submitKey: 'enter', // issue #96: 'enter' (default) | 'ctrl_enter'
+    hostHwnd: null,
     seq: 0,
   };
 
@@ -2144,6 +2159,21 @@
     return null;
   }
 
+  // Issue #96 submit-key policy: ink_activate carries the configured chord.
+  // Accept the wire names plus obvious aliases; anything unknown keeps the
+  // historical Enter-to-submit default.
+  function inkNormalizeSubmitKey(value) {
+    const compact = String(value ?? '').trim().toLowerCase().replace(/[\s+_-]+/g, '');
+    return compact === 'ctrlenter' || compact === 'ctrlreturn' ? 'ctrl_enter' : 'enter';
+  }
+
+  function inkHostHwnd(value) {
+    if (typeof value !== 'number' && typeof value !== 'string') return null;
+    if (typeof value === 'string' && value.trim() === '') return null;
+    const hwnd = finiteNumber(value);
+    return hwnd === null || hwnd === 0 ? null : hwnd;
+  }
+
   function inkRenderBlock(block) {
     // Zero-chrome ink: transparent text with a dual-tone shadow pair so it stays
     // readable over light paper AND dark wallpaper without any backing box.
@@ -2156,6 +2186,9 @@
     const x = finiteNumber(message.x);
     const y = finiteNumber(message.y);
     if (x === null || y === null) return;
+    inkState.submitKey = inkNormalizeSubmitKey(message.submitKey ?? message.submit_key);
+    const hostHwnd = inkHostHwnd(message.hostHwnd ?? message.host_hwnd);
+    inkState.hostHwnd = hostHwnd;
     const node = el('div', 'l1-ink-block');
     node.appendChild(document.createTextNode(''));
     const caret = el('span', 'l1-ink-caret');
@@ -2174,8 +2207,19 @@
       text: '',
       node,
       tsMs: tsMs(),
+      hostHwnd,
     };
     inkState.blocks.push(block);
+    // Issue #96: announce block creation on the generic interaction channel so
+    // the runtime can prewarm this anchor's 512x512 ROI before submit. Payload
+    // fields are top-level (never nested under data), like component_moved.
+    sendUiEvent('spatial-ink', 'spatialInk.activated', {
+      event: 'spatialInk.activated',
+      id: block.id,
+      x: block.x,
+      y: block.y,
+      tsMs: block.tsMs,
+    });
   }
 
   function inkDeactivate(notify) {
@@ -2188,16 +2232,27 @@
     }
   }
 
-  function inkSubmit() {
+  function inkSubmit(trigger = 'enter') {
     const anchors = inkState.blocks
       .filter((block) => block.text.trim().length > 0)
-      .map((block) => ({ id: block.id, text: block.text, x: block.x, y: block.y, tsMs: block.tsMs }));
+      .map((block) => {
+        const anchor = { id: block.id, text: block.text, x: block.x, y: block.y, tsMs: block.tsMs };
+        // Issue #96: context the page already knows (runtime adds roiContext
+        // once its async ROI prefetch for the anchor has warmed). Omit an
+        // unknown HWND rather than inventing one.
+        const hostHwnd = block.hostHwnd !== undefined ? block.hostHwnd : inkState.hostHwnd;
+        if (hostHwnd !== null && hostHwnd !== undefined) anchor.hostHwnd = hostHwnd;
+        anchor.hostBgRgb = [...state.theme.hostBgRgb];
+        return anchor;
+      });
     if (anchors.length > 0) {
       post({
         kind: 'spatialInkPrompt',
         anchors,
         submittedAtMs: tsMs(),
-        submitTrigger: 'enter',
+        // Protocol: submitTrigger is the chord that actually submitted, not
+        // the configured policy (Ctrl+Enter submits in enter mode too).
+        submitTrigger: trigger === 'ctrl_enter' ? 'ctrl_enter' : 'enter',
       });
     }
     inkDeactivate(false);
@@ -2221,12 +2276,36 @@
     const vk = Number(message.vk);
     const down = message.down === true;
     if (!Number.isFinite(vk)) return;
+    // Issue #96: native mirrors the real Ctrl state on every ink_key (like the
+    // Shift sync) so Ctrl held across activation is seen on the first key.
+    if (typeof message.ctrl === 'boolean') inkState.ctrl = message.ctrl;
     if (vk === 16) {
       inkState.shift = down;
       return;
     }
+    // Issue #96: Ctrl is the submit modifier in ctrl_enter mode. Track both
+    // edges BEFORE the key-down guard so a release can never leave the page
+    // stuck in ctrl mode; covers generic + left/right VK codes.
+    if (vk === 17 || vk === 162 || vk === 163) {
+      inkState.ctrl = down;
+      return;
+    }
     if (!down) return;
-    if (vk === 13) { inkSubmit(); return; }
+    if (vk === 13) {
+      const ctrlSubmit = inkState.ctrl === true;
+      if (inkState.submitKey === 'ctrl_enter' && !ctrlSubmit) {
+        // Ctrl+Enter submits; plain Enter is an intra-block newline (pre-wrap).
+        const block = inkState.blocks[inkState.blocks.length - 1];
+        if (!block) return;
+        if (block.text.length < 500) {
+          block.text += '\n';
+          inkRenderBlock(block);
+        }
+        return;
+      }
+      inkSubmit(ctrlSubmit ? 'ctrl_enter' : 'enter');
+      return;
+    }
     if (vk === 27) { inkUndoLast(); return; }
     const block = inkState.blocks[inkState.blocks.length - 1];
     if (!block) return;

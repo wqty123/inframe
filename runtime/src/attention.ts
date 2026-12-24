@@ -1,14 +1,29 @@
 import type {
   AttentionSignal,
+  AttentionSpotlight,
   DeicticRef,
   ExternalGazeSample,
   Fixation,
   FocusFrame,
   Point,
+  Rect,
   SceneCandidate,
   ScreenSize,
+  SpotlightBudget,
+  SpotlightControl,
+  SpotlightFocusCenter,
+  SpotlightFreeMargin,
+  SpotlightFovea,
+  SpotlightLandmark,
+  SpotlightParafovea,
+  SpotlightPeriphery,
+  SpotlightText,
+  SpotlightWindowSkeleton,
   TimestampMs,
+  UiEvent,
+  VisualSample,
 } from './types.js';
+import type { SpatialObject } from './spatial.js';
 
 /**
  * Bounded O(1) ring buffer so 120–250Hz gaze/pointer streams never trigger
@@ -469,6 +484,585 @@ export class AttentionEngine {
     this.latestObservedTs = null;
   }
 }
+
+/* ------------------------------------------------------------------------- *
+ * Issue #114 Phase 1 - token-budgeted three-ring Attention Spotlight.
+ * Pure and deterministic: the same focus/candidates/objects/budget always
+ * produce the same spotlight (no wall-clock or random input is read here).
+ * ------------------------------------------------------------------------- */
+
+export const SPOTLIGHT_DEFAULT_TOKEN_BUDGET = 400;
+export const SPOTLIGHT_MIN_TOKEN_BUDGET = 80;
+export const SPOTLIGHT_FOVEA_RADIUS_PX = 240;
+export const SPOTLIGHT_BUDGET_SHARES = { fovea: 0.6, parafovea: 0.25, periphery: 0.15 } as const;
+
+export interface AttentionSpotlightInput {
+  readonly focus: FocusFrame;
+  readonly candidates: readonly SceneCandidate[];
+  readonly spatialObjects?: readonly SpatialObject[];
+  readonly visualSamples?: readonly VisualSample[];
+  readonly uiEvents?: readonly UiEvent[];
+  readonly hwnd?: number;
+  readonly tokenBudget?: number;
+  readonly windowTitle?: string;
+  readonly documentUri?: string;
+  readonly page?: number;
+}
+
+/** Spatial Ink anchor carried in spatialInkPrompt/spatialInk.activated UI events. */
+export interface SpatialInkAnchor {
+  readonly id?: string;
+  readonly text?: string;
+  readonly x: number;
+  readonly y: number;
+  readonly tsMs?: number;
+}
+
+/**
+ * Deterministic token volume estimator used for spotlight trimming. Counts UTF-16
+ * code units of JSON text (strings pass through unchanged): ASCII costs 1 unit, any
+ * non-ASCII (e.g. CJK) costs 4 units, and 4 units = 1 estimated token (ceil).
+ */
+export function estimateTokens(value: unknown): number {
+  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+  let weighted = 0;
+  for (const char of text) {
+    weighted += (char.codePointAt(0) ?? 0) > 0x7f ? 4 : 1;
+  }
+  return Math.ceil(weighted / 4);
+}
+
+export function normalizeSpotlightBudget(total: number | undefined): number {
+  if (total === undefined || !Number.isFinite(total)) return SPOTLIGHT_DEFAULT_TOKEN_BUDGET;
+  const rounded = Math.floor(total);
+  return Math.max(SPOTLIGHT_MIN_TOKEN_BUDGET, Math.min(10_000, rounded));
+}
+
+/** Split a total token budget into the 60% / 25% / 15% ring caps. */
+export function splitSpotlightBudget(total: number): SpotlightBudget {
+  const normalized = normalizeSpotlightBudget(total);
+  const fovea = Math.floor(normalized * SPOTLIGHT_BUDGET_SHARES.fovea);
+  const parafovea = Math.floor(normalized * SPOTLIGHT_BUDGET_SHARES.parafovea);
+  return { total: normalized, fovea, parafovea, periphery: normalized - fovea - parafovea };
+}
+
+const SPOTLIGHT_WINDOW_ROLES: ReadonlySet<string> = new Set(['window', 'document', 'pane']);
+
+function roleFromKind(kind: string): string | undefined {
+  if (!kind.startsWith('uia.')) return undefined;
+  const role = kind.slice(4).trim().toLowerCase();
+  return role.length > 0 ? role : undefined;
+}
+
+function isWindowContainerKind(kind: string): boolean {
+  const role = roleFromKind(kind);
+  return role !== undefined && SPOTLIGHT_WINDOW_ROLES.has(role);
+}
+
+/**
+ * SceneCandidate carries only a UIA control type, not native pattern bits. Pattern
+ * support is therefore derived deterministically from the control type; unknown
+ * control types are not treated as actionable and report an empty pattern list.
+ */
+const UIA_ACTION_PATTERNS: Readonly<Record<string, readonly string[]>> = {
+  button: ['Invoke'],
+  buttonicon: ['Invoke'],
+  hyperlink: ['Invoke'],
+  edit: ['Value', 'Text'],
+  checkbox: ['Toggle'],
+  radiobutton: ['SelectionItem'],
+  combobox: ['ExpandCollapse', 'Value', 'Selection'],
+  listitem: ['SelectionItem', 'Invoke'],
+  menuitem: ['Invoke'],
+  tabitem: ['SelectionItem'],
+  slider: ['RangeValue'],
+  spinner: ['RangeValue'],
+  treeitem: ['SelectionItem', 'ExpandCollapse'],
+  splitbutton: ['Invoke', 'ExpandCollapse'],
+  datagrid: ['Grid', 'Selection'],
+  dataitem: ['SelectionItem', 'Invoke'],
+  tree: ['ExpandCollapse', 'Selection'],
+  menu: ['ExpandCollapse'],
+  menubar: ['ExpandCollapse'],
+  tab: ['SelectionItem'],
+  list: ['SelectionItem'],
+};
+
+function supportedPatternsFor(role: string): readonly string[] {
+  return UIA_ACTION_PATTERNS[role] ?? [];
+}
+
+function rectArea(rect: Rect): number {
+  return Math.max(0, rect.width) * Math.max(0, rect.height);
+}
+
+function rectCenter(rect: Rect): Point {
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}
+
+function pointInRect(rect: Rect, x: number, y: number): boolean {
+  return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+}
+
+function distanceToRect(rect: Rect, x: number, y: number): number {
+  const dx = Math.max(rect.x - x, 0, x - (rect.x + rect.width));
+  const dy = Math.max(rect.y - y, 0, y - (rect.y + rect.height));
+  return Math.hypot(dx, dy);
+}
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+/**
+ * Latest Spatial Ink anchor among the recent uiEvents. Accepts the spatialInkPrompt
+ * payload ({anchors:[{id,text,x,y,tsMs}]}) and spatialInk.activated ({id,x,y} in
+ * data or top-level). Newest tsMs wins; ties keep the later event.
+ */
+export function latestSpatialInkAnchor(events: readonly UiEvent[] | undefined): SpatialInkAnchor | undefined {
+  if (!events || events.length === 0) return undefined;
+  let best: SpatialInkAnchor | undefined;
+  let bestTs = -Infinity;
+  const consider = (x: unknown, y: unknown, ts: unknown, id: unknown, text: unknown): void => {
+    if (!finiteNumber(x) || !finiteNumber(y)) return;
+    const stamp = finiteNumber(ts) ? ts : 0;
+    if (stamp <= bestTs) return;
+    best = {
+      x,
+      y,
+      ...(typeof id === 'string' && id ? { id } : {}),
+      ...(typeof text === 'string' && text ? { text } : {}),
+      ...(finiteNumber(ts) ? { tsMs: ts } : {}),
+    };
+    bestTs = stamp;
+  };
+  for (const event of events) {
+    const record = asRecord(event);
+    if (!record) continue;
+    const data = asRecord(record.data);
+    const eventName = typeof record.event === 'string'
+      ? record.event
+      : data && typeof data.event === 'string' ? data.event : event.action;
+    const isPrompt = event.action === 'spatialInkPrompt' || eventName === 'spatialInkPrompt';
+    const isActivated = event.action === 'spatialInk.activated' || eventName === 'spatialInk.activated';
+    if (isPrompt) {
+      const payload = data ?? record;
+      const anchors = Array.isArray(payload.anchors) ? payload.anchors : [];
+      const fallbackTs = finiteNumber(payload.submittedAtMs) ? payload.submittedAtMs : event.tsMs;
+      for (const rawAnchor of anchors) {
+        const anchor = asRecord(rawAnchor);
+        if (!anchor) continue;
+        consider(anchor.x, anchor.y, finiteNumber(anchor.tsMs) ? anchor.tsMs : fallbackTs, anchor.id, anchor.text);
+      }
+    }
+    if (isActivated) {
+      const payload = data ?? record;
+      consider(
+        payload.x ?? record.x,
+        payload.y ?? record.y,
+        finiteNumber(payload.tsMs) ? payload.tsMs : event.tsMs,
+        payload.id ?? record.id,
+        payload.text ?? record.text,
+      );
+    }
+  }
+  return best;
+}
+
+/**
+ * Focus priority: Spatial Ink anchor > UIA selection > EyeTrax gaze > pointer hover.
+ * When none of those exist the resolved scene candidate's centre is used, else none.
+ */
+export function selectSpotlightFocus(
+  focus: FocusFrame,
+  uiEvents?: readonly UiEvent[],
+): SpotlightFocusCenter {
+  const ink = latestSpatialInkAnchor(uiEvents);
+  if (ink) {
+    return { priority: 'spatial_ink', x: ink.x, y: ink.y, ...(ink.text ? { text: ink.text } : {}) };
+  }
+  if (focus.selection) return { priority: 'uia_selection', x: focus.selection.x, y: focus.selection.y };
+  if (focus.gaze) return { priority: 'gaze', x: focus.gaze.x, y: focus.gaze.y };
+  if (focus.pointer) return { priority: 'pointer', x: focus.pointer.x, y: focus.pointer.y };
+  if (focus.resolvedCandidate) {
+    const center = rectCenter(focus.resolvedCandidate.box);
+    return { priority: 'candidate', x: center.x, y: center.y };
+  }
+  return { priority: 'none' };
+}
+
+interface WindowGroup {
+  hwnd: number;
+  title?: string;
+  app?: string;
+  windowBox?: Rect;
+}
+
+function processLabelFromObjectId(objectId: string): string | undefined {
+  const match = /^uia:(\d+):/.exec(objectId);
+  if (!match || !match[1]) return undefined;
+  return 'pid:' + match[1];
+}
+
+function groupWindows(objects: readonly SpatialObject[]): WindowGroup[] {
+  const byHwnd = new Map<number, WindowGroup>();
+  for (const object of objects) {
+    if (object.source === 'overlay' || !finiteNumber(object.hwnd)) continue;
+    const hwnd = object.hwnd;
+    let group = byHwnd.get(hwnd);
+    if (!group) {
+      group = { hwnd };
+      byHwnd.set(hwnd, group);
+    }
+    const app = processLabelFromObjectId(object.objectId);
+    if (app) group.app = app;
+    if (/^uia\.(window|document)$/i.test(object.kind)) {
+      if (!group.windowBox || rectArea(object.box) > rectArea(group.windowBox)) {
+        group.windowBox = object.box;
+        group.title = object.label;
+      }
+    }
+  }
+  return [...byHwnd.values()].sort((a, b) => a.hwnd - b.hwnd);
+}
+
+/**
+ * Usable blank left/right page margins inside the focused window: the gap between
+ * the window edge and the outermost content candidate. Falls back to the best
+ * measured visual sample when there is no window/content geometry yet.
+ */
+function computeFreeMargins(
+  windowBox: Rect | undefined,
+  windowCandidateId: string | undefined,
+  candidates: readonly SceneCandidate[],
+  visualSamples: readonly VisualSample[],
+): SpotlightFreeMargin[] {
+  if (windowBox && windowBox.width > 0 && windowBox.height > 0) {
+    const content = candidates.filter((candidate) => {
+      if (candidate.id === windowCandidateId) return false;
+      if (candidate.box.width <= 0 || candidate.box.height <= 0) return false;
+      if (isWindowContainerKind(candidate.kind)) return false;
+      const center = rectCenter(candidate.box);
+      return pointInRect(windowBox, center.x, center.y);
+    });
+    if (content.length > 0) {
+      let leftEdge = Infinity;
+      let rightEdge = -Infinity;
+      for (const candidate of content) {
+        leftEdge = Math.min(leftEdge, candidate.box.x);
+        rightEdge = Math.max(rightEdge, candidate.box.x + candidate.box.width);
+      }
+      const leftWidth = Math.max(0, Math.round(leftEdge - windowBox.x));
+      const rightWidth = Math.max(0, Math.round(windowBox.x + windowBox.width - rightEdge));
+      const margins: SpotlightFreeMargin[] = [];
+      if (leftWidth > 0) {
+        margins.push({ side: 'left', x: windowBox.x, y: windowBox.y, width: leftWidth, height: windowBox.height, px: leftWidth });
+      }
+      if (rightWidth > 0) {
+        margins.push({ side: 'right', x: Math.round(rightEdge), y: windowBox.y, width: rightWidth, height: windowBox.height, px: rightWidth });
+      }
+      return margins;
+    }
+  }
+  let best: VisualSample | undefined;
+  for (const sample of visualSamples) {
+    if (!(sample.rect.width > 0) || !(sample.rect.height > 0) || !(sample.marginPx > 0)) continue;
+    if (!best || sample.marginWhitespaceRatio > best.marginWhitespaceRatio) best = sample;
+  }
+  if (!best) return [];
+  const width = Math.min(best.marginPx, Math.floor(best.rect.width / 2));
+  if (!(width > 0)) return [];
+  return [
+    { side: 'left', x: best.rect.x, y: best.rect.y, width, height: best.rect.height, px: width },
+    { side: 'right', x: best.rect.x + best.rect.width - width, y: best.rect.y, width, height: best.rect.height, px: width },
+  ];
+}
+
+function sortByDistance<T extends { readonly box: Rect; readonly id: string }>(
+  items: readonly T[],
+  x: number | undefined,
+  y: number | undefined,
+): T[] {
+  const distanceOf = (item: T): number =>
+    x !== undefined && y !== undefined ? distanceToRect(item.box, x, y) : Number.POSITIVE_INFINITY;
+  return [...items].sort((a, b) => {
+    const delta = distanceOf(a) - distanceOf(b);
+    if (delta !== 0) return delta;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function fitFovea(
+  texts: readonly SpotlightText[],
+  controls: readonly SpotlightControl[],
+  cap: number,
+): { fovea: SpotlightFovea; dropped: boolean } {
+  const fovea = { texts: [] as SpotlightText[], controls: [] as SpotlightControl[] };
+  let dropped = false;
+  for (const control of controls) {
+    fovea.controls.push(control);
+    if (estimateTokens(fovea) > cap) {
+      fovea.controls.pop();
+      dropped = true;
+    }
+  }
+  for (const text of texts) {
+    fovea.texts.push(text);
+    if (estimateTokens(fovea) > cap) {
+      fovea.texts.pop();
+      dropped = true;
+    }
+  }
+  return { fovea, dropped };
+}
+
+function fitParafovea(
+  template: SpotlightWindowSkeleton,
+  margins: readonly SpotlightFreeMargin[],
+  landmarks: readonly SpotlightLandmark[],
+  cap: number,
+): { parafovea: SpotlightParafovea; dropped: boolean } {
+  let skeleton: SpotlightWindowSkeleton = { ...template, freeMargins: [] };
+  let dropped = false;
+  const dropOrder: ReadonlyArray<'documentUri' | 'page' | 'box' | 'app' | 'title' | 'hwnd'> = [
+    'documentUri', 'page', 'box', 'app', 'title', 'hwnd',
+  ];
+  let dropIndex = 0;
+  while (estimateTokens({ window: skeleton, landmarks: [] }) > cap && dropIndex < dropOrder.length) {
+    const field = dropOrder[dropIndex];
+    dropIndex += 1;
+    if (field && skeleton[field] !== undefined) {
+      const next: Record<string, unknown> = { ...skeleton };
+      delete next[field];
+      skeleton = next as unknown as SpotlightWindowSkeleton;
+      dropped = true;
+    }
+  }
+  const keptMargins: SpotlightFreeMargin[] = [];
+  const keptLandmarks: SpotlightLandmark[] = [];
+  for (const margin of margins) {
+    keptMargins.push(margin);
+    if (estimateTokens({ window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }) > cap) {
+      keptMargins.pop();
+      dropped = true;
+    }
+  }
+  for (const landmark of landmarks) {
+    keptLandmarks.push(landmark);
+    if (estimateTokens({ window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }) > cap) {
+      keptLandmarks.pop();
+      dropped = true;
+    }
+  }
+  return { parafovea: { window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }, dropped };
+}
+
+function fitPeriphery(
+  windows: readonly SpotlightWindowHandleInput[],
+  cap: number,
+): { periphery: SpotlightPeriphery; dropped: boolean } {
+  const kept: SpotlightWindowHandleInput[] = [];
+  let dropped = false;
+  for (const window of windows) {
+    kept.push(window);
+    if (estimateTokens({ windows: kept }) > cap) {
+      kept.pop();
+      dropped = true;
+    }
+  }
+  return { periphery: { windows: kept }, dropped };
+}
+
+interface SpotlightWindowHandleInput {
+  readonly hwnd: number;
+  readonly app: string;
+  readonly title: string;
+  readonly handle: string;
+}
+
+export function buildAttentionSpotlight(input: AttentionSpotlightInput): AttentionSpotlight {
+  const total = normalizeSpotlightBudget(input.tokenBudget);
+  const budget = splitSpotlightBudget(total);
+  const candidates = input.candidates ?? [];
+  const visualSamples = input.visualSamples ?? [];
+  const uiEvents = input.uiEvents ?? [];
+  const spatialObjects = input.spatialObjects ?? [];
+  const center = selectSpotlightFocus(input.focus, uiEvents);
+  const groups = groupWindows(spatialObjects);
+
+  let windowCandidate: SceneCandidate | undefined;
+  for (const candidate of candidates) {
+    if (!isWindowContainerKind(candidate.kind)) continue;
+    if (!windowCandidate || rectArea(candidate.box) > rectArea(windowCandidate.box)) windowCandidate = candidate;
+  }
+  const mainGroup = input.hwnd !== undefined ? groups.find((group) => group.hwnd === input.hwnd) : undefined;
+  const windowBox = windowCandidate?.box ?? mainGroup?.windowBox;
+  const windowTitle = input.windowTitle ?? windowCandidate?.label ?? mainGroup?.title;
+  const windowApp = mainGroup?.app;
+  const hwnd = input.hwnd ?? mainGroup?.hwnd;
+  const margins = computeFreeMargins(windowBox, windowCandidate?.id, candidates, visualSamples);
+
+  let scopeX = center.x;
+  let scopeY = center.y;
+  if ((scopeX === undefined || scopeY === undefined) && windowBox) {
+    const fallbackCenter = rectCenter(windowBox);
+    scopeX = fallbackCenter.x;
+    scopeY = fallbackCenter.y;
+  }
+
+  const containerBox = input.focus.resolvedCandidate?.box;
+  const texts: SpotlightText[] = [];
+  const controls: SpotlightControl[] = [];
+  const landmarkPool: Array<{ landmark: SpotlightLandmark; distance: number; prior: number }> = [];
+  for (const candidate of candidates) {
+    if (isWindowContainerKind(candidate.kind)) continue;
+    const role = roleFromKind(candidate.kind);
+    const patterns = role ? supportedPatternsFor(role) : [];
+    const actionable = role !== undefined && patterns.length > 0;
+    const distance = scopeX !== undefined && scopeY !== undefined
+      ? distanceToRect(candidate.box, scopeX, scopeY)
+      : Number.POSITIVE_INFINITY;
+    const candidateCenter = rectCenter(candidate.box);
+    const inContainer = containerBox !== undefined
+      && pointInRect(containerBox, candidateCenter.x, candidateCenter.y);
+    const inFovea = scopeX !== undefined && scopeY !== undefined
+      && (distance <= SPOTLIGHT_FOVEA_RADIUS_PX || inContainer || pointInRect(candidate.box, scopeX, scopeY));
+    if (actionable && role !== undefined) {
+      const control: SpotlightControl = {
+        id: candidate.id,
+        role,
+        name: candidate.label,
+        supportedPatterns: patterns,
+        box: candidate.box,
+      };
+      if (inFovea) {
+        controls.push(control);
+      } else {
+        landmarkPool.push({
+          landmark: { id: control.id, role: control.role, label: control.name, box: control.box },
+          distance,
+          prior: candidate.prior ?? 0.5,
+        });
+      }
+      continue;
+    }
+    if (!inFovea) continue;
+    const text = candidate.text ?? (candidate.kind.startsWith('ocr.') ? candidate.label : undefined);
+    if (typeof text === 'string' && text.length > 0) {
+      texts.push({ id: candidate.id, text, box: candidate.box });
+    }
+  }
+
+  landmarkPool.sort((a, b) => {
+    const delta = a.distance - b.distance;
+    if (delta !== 0) return delta;
+    if (a.prior !== b.prior) return b.prior - a.prior;
+    return a.landmark.id < b.landmark.id ? -1 : a.landmark.id > b.landmark.id ? 1 : 0;
+  });
+  const landmarks = landmarkPool.slice(0, 5).map((entry) => entry.landmark);
+
+  const windowSkeleton: SpotlightWindowSkeleton = {
+    ...(hwnd !== undefined ? { hwnd } : {}),
+    ...(windowApp ? { app: windowApp } : {}),
+    ...(windowTitle ? { title: windowTitle } : {}),
+    ...(input.documentUri ? { documentUri: input.documentUri } : {}),
+    ...(input.page !== undefined ? { page: input.page } : {}),
+    ...(windowBox ? { box: windowBox } : {}),
+    freeMargins: [],
+  };
+
+  const peripheryCandidates: SpotlightWindowHandleInput[] = groups
+    .filter((group) => group.hwnd !== hwnd)
+    .map((group) => ({
+      hwnd: group.hwnd,
+      app: group.app ?? 'unknown',
+      title: group.title ?? '',
+      handle: 'win:' + group.hwnd,
+    }));
+
+  const fittedFovea = fitFovea(sortByDistance(texts, scopeX, scopeY), sortByDistance(controls, scopeX, scopeY), budget.fovea);
+  const fittedParafovea = fitParafovea(windowSkeleton, margins, landmarks, budget.parafovea);
+  const fittedPeriphery = fitPeriphery(peripheryCandidates, budget.periphery);
+
+  const keptTexts = [...fittedFovea.fovea.texts];
+  const keptControls = [...fittedFovea.fovea.controls];
+  let skeletonKept = { ...fittedParafovea.parafovea.window };
+  const keptMargins = [...fittedParafovea.parafovea.window.freeMargins];
+  const keptLandmarks = [...fittedParafovea.parafovea.landmarks];
+  const keptWindows = [...fittedPeriphery.periphery.windows];
+  let trimmed = fittedFovea.dropped || fittedParafovea.dropped || fittedPeriphery.dropped;
+
+  let skeletonDropIndex = 0;
+  const skeletonDropOrder: ReadonlyArray<'documentUri' | 'page' | 'box' | 'app' | 'title' | 'hwnd'> = [
+    'documentUri', 'page', 'box', 'app', 'title', 'hwnd',
+  ];
+  const trimOnce = (): boolean => {
+    if (keptTexts.length > 0) {
+      keptTexts.pop();
+      trimmed = true;
+      return true;
+    }
+    if (keptControls.length > 0) {
+      keptControls.pop();
+      trimmed = true;
+      return true;
+    }
+    if (keptLandmarks.length > 0) {
+      keptLandmarks.pop();
+      trimmed = true;
+      return true;
+    }
+    if (keptMargins.length > 0) {
+      keptMargins.pop();
+      trimmed = true;
+      return true;
+    }
+    if (keptWindows.length > 0) {
+      keptWindows.pop();
+      trimmed = true;
+      return true;
+    }
+    while (skeletonDropIndex < skeletonDropOrder.length) {
+      const field = skeletonDropOrder[skeletonDropIndex];
+      skeletonDropIndex += 1;
+      if (field && skeletonKept[field] !== undefined) {
+        const next: Record<string, unknown> = { ...skeletonKept };
+        delete next[field];
+        skeletonKept = next as unknown as SpotlightWindowSkeleton;
+        trimmed = true;
+        return true;
+      }
+    }
+    return false;
+  };
+  const rebuild = (): AttentionSpotlight => ({
+    focus: center,
+    budget,
+    usedTokens: 0,
+    fovea: { texts: [...keptTexts], controls: [...keptControls] },
+    parafovea: { window: { ...skeletonKept, freeMargins: [...keptMargins] }, landmarks: [...keptLandmarks] },
+    periphery: { windows: [...keptWindows] },
+    ...(trimmed ? { truncated: true } : {}),
+  });
+
+  let draft = rebuild();
+  draft = { ...draft, usedTokens: estimateTokens(draft) };
+  let guard = 0;
+  while (estimateTokens(draft) > total && guard < 10_000) {
+    guard += 1;
+    if (!trimOnce()) break;
+    draft = rebuild();
+    draft = { ...draft, usedTokens: estimateTokens(draft) };
+  }
+  return draft;
+}
+
 
 export interface ExternalGazeStreamAdapterOptions {
   /**
