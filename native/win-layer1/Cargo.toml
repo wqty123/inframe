@@ -2,6 +2,9 @@
 name = "win-layer1"
 version = "2.0.0"
 edition = "2021"
+# Private daemon binary; not published to crates.io (also lets cargo-deny skip the
+# unlicensed workspace package in the license gate).
+publish = false
 description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
 
 [dependencies]

@@ -27,3 +27,8 @@ jobs:
       - name: Cargo check win-layer1
         working-directory: native/win-layer1
         run: cargo check
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: Dependency policy gate (licenses + bans)
+        working-directory: native/win-layer1
+        run: cargo deny check licenses bans
