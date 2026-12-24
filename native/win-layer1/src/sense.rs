@@ -237,15 +237,24 @@ mod platform {
         pub frame_seq: u64,
         pub computed_at_ms: u64,
         pub words: Vec<OcrWord>,
+        /// Requested virtual-desktop ROI this snapshot was cropped to (issue #127);
+        /// `None` means the full captured frame. Readers must not treat a cropped
+        /// snapshot as a full-frame answer.
+        pub roi: Option<crate::protocol::Rect>,
     }
 
     impl CaptureShared {
         /// Signal the OCR worker immediately while preserving the fallback timeout.
-        pub fn request_ocr(&self) {
+        /// `roi` is the latest virtual-desktop region requested by observe; the worker
+        /// crops recognition to it when worthwhile (issue #127 ROI priority).
+        pub fn request_ocr(&self, roi: Option<crate::protocol::Rect>) {
             let _guard = match self.ocr_wake_lock.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            if let Ok(mut requested) = self.ocr_requested_roi.lock() {
+                *requested = roi;
+            }
             self.ocr_wanted.store(true, Ordering::Release);
             self.ocr_wake.notify_one();
         }
@@ -261,6 +270,8 @@ mod platform {
         pub ocr_hot: ArcSwap<OcrHot>,
         /// Set by observe when OCR words are requested; consumed by the OCR worker.
         pub ocr_wanted: AtomicBool,
+        /// Latest virtual-desktop OCR ROI requested by observe (issue #127).
+        pub ocr_requested_roi: Mutex<Option<crate::protocol::Rect>>,
         /// Event-driven OCR wake (issue #127): observe notifies immediately instead of
         /// leaving the worker to sleep through its fallback poll interval.
         pub ocr_wake: std::sync::Condvar,
@@ -498,6 +509,7 @@ mod platform {
                 pixels: ArcSwapOption::from(None),
                 ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
                 ocr_wanted: AtomicBool::new(false),
+                ocr_requested_roi: Mutex::new(None),
                 ocr_wake: std::sync::Condvar::new(),
                 ocr_wake_lock: Mutex::new(()),
                 frame_seq: AtomicU64::new(0),
@@ -564,9 +576,15 @@ mod platform {
                 // OCR lives off the observe hot path (issue #93): kick the background
                 // worker immediately (event-driven wake, issue #127) and read the ArcSwap
                 // hot snapshot without blocking on WinRT.
-                self.shared.request_ocr();
+                self.shared.request_ocr(request.roi);
                 let hot = self.shared.ocr_hot.load();
-                let mut words = hot.words.clone();
+                // A cropped snapshot only answers requests whose ROI it covers; a
+                // full-frame snapshot answers every ROI (issue #127).
+                let mut words = if ocr_hot_covers_request(&hot, request.roi) {
+                    hot.words.clone()
+                } else {
+                    Vec::new()
+                };
                 if let Some(roi) = request.roi {
                     words.retain(|word| rect_intersects(word.rect, roi));
                 }
@@ -858,6 +876,36 @@ mod platform {
         }
     }
 
+    /// Which OCR requests a hot snapshot may answer (issue #127). Full-frame results
+    /// answer everything; ROI-cropped results answer only requests fully inside the crop.
+    fn ocr_hot_covers_request(
+        hot: &OcrHot,
+        requested: Option<crate::protocol::Rect>,
+    ) -> bool {
+        match (hot.roi, requested) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(crop), Some(req)) => {
+                let req_right = req.x as i64 + req.width as i64;
+                let req_bottom = req.y as i64 + req.height as i64;
+                let crop_right = crop.x as i64 + crop.width as i64;
+                let crop_bottom = crop.y as i64 + crop.height as i64;
+                req.x as i64 >= crop.x as i64
+                    && req.y as i64 >= crop.y as i64
+                    && req_right <= crop_right
+                    && req_bottom <= crop_bottom
+            }
+        }
+    }
+
+    fn full_frame_pixels(frame: &FramePixels) -> FramePixels {
+        FramePixels {
+            width: frame.width,
+            height: frame.height,
+            bgra: Arc::new(frame.bgra.as_slice().to_vec()),
+        }
+    }
+
     /// Background OCR worker (issue #93): recognizes the latest captured frame and
     /// publishes words into an ArcSwap hot snapshot. observe() only kicks the worker and
     /// reads the snapshot, so the realtime pipe never blocks on WinRT OCR. The worker
@@ -865,6 +913,7 @@ mod platform {
     /// latency to the OCR compute time plus the fallback timeout.
     fn ocr_worker_loop(shared: Arc<CaptureShared>, stop: Arc<AtomicBool>) {
         let mut recognized_seq = 0u64;
+        let mut recognized_roi: Option<crate::protocol::Rect> = None;
         while !stop.load(Ordering::Acquire) {
             if !shared.ocr_wanted.swap(false, Ordering::AcqRel) {
                 let guard = match shared.ocr_wake_lock.lock() {
@@ -883,21 +932,18 @@ mod platform {
                     continue;
                 }
             }
+            let requested_roi = shared
+                .ocr_requested_roi
+                .lock()
+                .ok()
+                .and_then(|roi| *roi);
             let seq = shared.frame_seq.load(Ordering::Relaxed);
-            if seq == 0 || seq == recognized_seq {
+            if seq == 0 || (seq == recognized_seq && requested_roi == recognized_roi) {
                 continue;
             }
             let Some(frame) = shared.pixels.load_full() else {
                 continue;
             };
-            // Copy once and release the hot snapshot before the (100–300ms) OCR call so
-            // the capture callback's dirty-row patching is not forced into per-frame COW.
-            let pixels = FramePixels {
-                width: frame.width,
-                height: frame.height,
-                bgra: Arc::new(frame.bgra.as_slice().to_vec()),
-            };
-            drop(frame);
             let origin = shared
                 .monitor_rect
                 .lock()
@@ -905,6 +951,26 @@ mod platform {
                 .and_then(|rect| *rect)
                 .map(|rect| (rect.x, rect.y))
                 .unwrap_or((0, 0));
+            // ROI priority (issue #127): when the requested region is a meaningful
+            // fraction of the captured frame, OCR just the crop (far cheaper and more
+            // relevant than a full-frame pass); otherwise stay full-frame.
+            let crop = requested_roi
+                .and_then(|roi| {
+                    let frame_roi = virtual_to_frame(&shared, roi)?;
+                    let area = frame_roi.width as i64 * frame_roi.height as i64;
+                    let frame_area = frame.width as i64 * frame.height as i64;
+                    (area >= 64 * 64 && area * 10 <= frame_area * 9).then_some((roi, frame_roi))
+                });
+            let (pixels, crop_origin, hot_roi) = match crop {
+                Some((roi, frame_roi)) => match crop_frame_pixels(&frame, frame_roi) {
+                    Some(cropped) => (cropped, (frame_roi.x, frame_roi.y), Some(roi)),
+                    None => (full_frame_pixels(&frame), (0, 0), None),
+                },
+                None => (full_frame_pixels(&frame), (0, 0), None),
+            };
+            // Copy once and release the hot snapshot before the (100–300ms) OCR call so
+            // the capture callback's dirty-row patching is not forced into per-frame COW.
+            drop(frame);
             let mut words = match recognize_ocr(&pixels) {
                 Ok(words) => words,
                 Err(err) => {
@@ -913,14 +979,16 @@ mod platform {
                 }
             };
             for word in &mut words {
-                word.rect.x += origin.0;
-                word.rect.y += origin.1;
+                word.rect.x += origin.0 + crop_origin.0;
+                word.rect.y += origin.1 + crop_origin.1;
             }
             recognized_seq = seq;
+            recognized_roi = hot_roi;
             shared.ocr_hot.store(Arc::new(OcrHot {
                 frame_seq: seq,
                 computed_at_ms: now_ms(),
                 words,
+                roi: hot_roi,
             }));
             // Wake any observe long-poll waiting on events so fresh OCR words are picked
             // up without waiting for the next fixed poll boundary (issue #127).
@@ -1465,6 +1533,7 @@ mod platform {
                 pixels: ArcSwapOption::from(None),
                 ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
                 ocr_wanted: AtomicBool::new(false),
+                ocr_requested_roi: Mutex::new(None),
                 ocr_wake: std::sync::Condvar::new(),
                 ocr_wake_lock: Mutex::new(()),
                 frame_seq: AtomicU64::new(0),
@@ -1472,12 +1541,55 @@ mod platform {
                 monitor_handle: std::sync::atomic::AtomicIsize::new(0),
             };
             assert!(!shared.ocr_wanted.load(Ordering::Acquire));
-            shared.request_ocr();
+            shared.request_ocr(None);
             assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
-            shared.request_ocr();
-            shared.request_ocr();
+            assert_eq!(*shared.ocr_requested_roi.lock().unwrap(), None);
+            let roi = Rect { x: 10, y: 20, width: 30, height: 40 };
+            shared.request_ocr(Some(roi));
+            assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
+            assert_eq!(*shared.ocr_requested_roi.lock().unwrap(), Some(roi));
+            shared.request_ocr(Some(roi));
+            shared.request_ocr(Some(roi));
             assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
             assert!(!shared.ocr_wanted.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn ocr_hot_covers_request_only_accepts_full_or_covering_crop() {
+            let req = Rect { x: 20, y: 30, width: 50, height: 50 };
+            let full = OcrHot::default();
+            assert!(ocr_hot_covers_request(&full, None));
+            assert!(ocr_hot_covers_request(&full, Some(req)));
+            let cropped = OcrHot {
+                roi: Some(Rect { x: 10, y: 10, width: 100, height: 100 }),
+                ..OcrHot::default()
+            };
+            assert!(!ocr_hot_covers_request(&cropped, None));
+            assert!(ocr_hot_covers_request(&cropped, Some(req)));
+            assert!(!ocr_hot_covers_request(
+                &cropped,
+                Some(Rect { x: 90, y: 30, width: 50, height: 50 })
+            ));
+        }
+
+        #[test]
+        fn crop_frame_pixels_copies_exact_rows() {
+            let mut bytes = vec![0u8; 3 * 2 * 4];
+            for i in 0..bytes.len() {
+                bytes[i] = i as u8;
+            }
+            let frame = FramePixels {
+                width: 3,
+                height: 2,
+                bgra: Arc::new(bytes),
+            };
+            let crop = Rect { x: 1, y: 0, width: 2, height: 2 };
+            let out = crop_frame_pixels(&frame, crop).expect("valid crop");
+            assert_eq!((out.width, out.height), (2, 2));
+            // Row 0: frame pixels 1,2; row 1: frame pixels 1,2 of the second row.
+            assert_eq!(&out.bgra[0..8], &[4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(&out.bgra[8..16], &[16, 17, 18, 19, 20, 21, 22, 23]);
+            assert!(crop_frame_pixels(&frame, Rect { x: 0, y: 0, width: 0, height: 1 }).is_none());
         }
     }
 }
