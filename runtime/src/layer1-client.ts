@@ -668,6 +668,7 @@ export class Layer1RuntimeConnector {
   private cognitiveHintExpanded = false;
   private lastTraceFrameSeq: number | null = null;
   private pendingAppResponseAt: number | null = null;
+  private pendingAppResponseInteractionId: string | null = null;
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
   private readonly stableHostKeysByHwnd = new Map<number, string>();
@@ -1149,9 +1150,11 @@ export class Layer1RuntimeConnector {
 
   async paintNativeOnly(op: PaintOp): Promise<void> {
     const dispatchStart = performance.now();
+    const interactionId = this.runtime.traces.currentInteractionId();
     await this.client.paint(op);
-    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart, undefined, interactionId);
     this.pendingAppResponseAt = performance.now();
+    this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
@@ -1167,6 +1170,7 @@ export class Layer1RuntimeConnector {
 
   async act(op: ActionOp, withPreview = false): Promise<void> {
     const dispatchStart = performance.now();
+    const interactionId = this.runtime.traces.currentInteractionId();
     try {
       await this.runtime.act(createLayer1Action(op, this.client), withPreview);
     } catch (error) {
@@ -1180,8 +1184,9 @@ export class Layer1RuntimeConnector {
       }
       throw error;
     }
-    this.runtime.traces.recordDispatch(performance.now() - dispatchStart);
+    this.runtime.traces.recordDispatch(performance.now() - dispatchStart, undefined, interactionId);
     this.pendingAppResponseAt = performance.now();
+    this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
   async syncOnce(includeScene = true): Promise<NativeObserveResult> {
@@ -1217,8 +1222,13 @@ export class Layer1RuntimeConnector {
         this.lastTraceFrameSeq !== null &&
         native.capture.frameSeq !== this.lastTraceFrameSeq
       ) {
-        this.runtime.traces.recordAppResponse(performance.now() - this.pendingAppResponseAt);
+        this.runtime.traces.recordAppResponse(
+          performance.now() - this.pendingAppResponseAt,
+          undefined,
+          this.pendingAppResponseInteractionId ?? undefined,
+        );
         this.pendingAppResponseAt = null;
+        this.pendingAppResponseInteractionId = null;
       }
       this.lastCaptureWidth = native.capture.width;
       this.lastCaptureHeight = native.capture.height;

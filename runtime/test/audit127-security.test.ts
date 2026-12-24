@@ -288,6 +288,39 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
   }
 });
 
+test('mcp paint pins an explicit interaction id and carries it through the FIFO sink (#105/#121)', async () => {
+  const rt = new InframeRuntime();
+  rt.traces.beginCapture(1, 12, 3, Date.now());
+  const seen: Array<string | undefined> = [];
+  const handle = await startInframeMcpHttpServer(rt, {
+    preparePaint: (op) => op,
+    paintSink: async () => {
+      seen.push(rt.traces.currentInteractionId());
+    },
+  });
+  try {
+    const res = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
+      name: 'inframe.paint',
+      arguments: {
+        op: { op: 'upsert', id: 'traced', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'x' },
+        trace: { t_prefill: 5, t_decode: 6, fresh_prefill_tokens: 7, cached_prefill_tokens: 8 },
+      },
+    }));
+    assert.equal(res.json.result.isError, undefined, JSON.stringify(res.json.result));
+    for (let attempt = 0; attempt < 50 && seen.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(seen.length, 1, 'native sink must run exactly once');
+    assert.match(seen[0] ?? '', /^paint:/, 'sink must re-enter the originating interaction context');
+    const trace = rt.traces.listRecent(1)[0];
+    assert.equal(trace?.t_prefill, 5);
+    assert.equal(trace?.t_decode, 6);
+    assert.equal(trace?.fresh_prefill_tokens, 7);
+    assert.equal(trace?.cached_prefill_tokens, 8);
+  } finally {
+    await handle.close();
+  }
+});
 
 test('spatial actions are denied under read_only before any captureRoi or mutation', async () => {
   const rt = new InframeRuntime({ permissionMode: 'read_only' });

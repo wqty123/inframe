@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 export interface LatencyTrace {
   readonly traceId: string;
   readonly frameSeq: number;
@@ -23,6 +25,13 @@ export interface ModelTimingHint {
 
 const MAX_TRACES = 128;
 const MAX_PINNED_INTERACTIONS = 128;
+
+/** Async-local interaction binding for concurrent tool calls (issue #105/#121). */
+interface InteractionContext {
+  readonly recorder: InteractionTraceRecorder;
+  readonly interactionId: string;
+}
+const interactionContext = new AsyncLocalStorage<InteractionContext>();
 
 /**
  * Monotonic clock for trace timestamps (issue #105/#121). We anchor `performance.now()`
@@ -56,6 +65,25 @@ export class InteractionTraceRecorder {
   private currentFrameSeq = -1;
   private nextId = 1;
   private activeInteractionTraceId: string | null = null;
+
+  /**
+   * Runs `fn` with `interactionId` pinned for every async continuation started inside
+   * (AsyncLocalStorage). Concurrent MCP paint/act calls therefore never resolve each
+   * other's dispatch/response timing through the legacy single slot.
+   */
+  runInInteraction<T>(interactionId: string, fn: () => T): T {
+    return interactionContext.run({ recorder: this, interactionId }, fn);
+  }
+
+  /** Interaction bound to the current async execution, if any. */
+  currentInteractionId(): string | undefined {
+    const store = interactionContext.getStore();
+    return store?.recorder === this ? store.interactionId : undefined;
+  }
+
+  private resolveInteractionId(interactionId?: string): string | undefined {
+    return interactionId ?? this.currentInteractionId();
+  }
 
   beginCapture(frameSeq: number, capture_qpc_ms: number, captureMs: number, nowTs = monotonicNowMs()): LatencyTrace {
     if (frameSeq === this.currentFrameSeq) {
@@ -108,9 +136,10 @@ export class InteractionTraceRecorder {
   beginInteraction(interactionId?: string): boolean {
     const trace = this.latest();
     if (!trace) return false;
-    if (interactionId !== undefined) {
-      this.interactionTraceIds.delete(interactionId);
-      this.interactionTraceIds.set(interactionId, trace.traceId);
+    const resolved = this.resolveInteractionId(interactionId);
+    if (resolved !== undefined) {
+      this.interactionTraceIds.delete(resolved);
+      this.interactionTraceIds.set(resolved, trace.traceId);
       if (this.interactionTraceIds.size > MAX_PINNED_INTERACTIONS) {
         const oldest = this.interactionTraceIds.keys().next().value;
         if (oldest !== undefined) this.interactionTraceIds.delete(oldest);
@@ -123,8 +152,9 @@ export class InteractionTraceRecorder {
 
   /** Resolve only an explicit/live pin — never fall back to `latest()` (issue #105). */
   private pinnedTrace(interactionId?: string): LatencyTrace | undefined {
-    if (interactionId !== undefined) {
-      const traceId = this.interactionTraceIds.get(interactionId);
+    const resolved = this.resolveInteractionId(interactionId);
+    if (resolved !== undefined) {
+      const traceId = this.interactionTraceIds.get(resolved);
       return traceId ? this.tracesById.get(traceId) : undefined;
     }
     return this.activeInteractionTraceId ? this.tracesById.get(this.activeInteractionTraceId) : undefined;
@@ -157,13 +187,14 @@ export class InteractionTraceRecorder {
   }
 
   recordAppResponse(ms: number, nowTs = monotonicNowMs(), interactionId?: string): boolean {
-    const trace = this.pinnedTrace(interactionId);
+    const resolved = this.resolveInteractionId(interactionId);
+    const trace = this.pinnedTrace(resolved);
     if (!trace) return false;
     trace.t_app = ms;
     trace.complete = true;
     trace.updatedTs = nowTs;
-    if (interactionId !== undefined) {
-      this.interactionTraceIds.delete(interactionId);
+    if (resolved !== undefined) {
+      this.interactionTraceIds.delete(resolved);
       if (this.activeInteractionTraceId === trace.traceId && !this.traceStillPinned(trace.traceId)) {
         this.activeInteractionTraceId = null;
       }

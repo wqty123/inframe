@@ -562,8 +562,13 @@ export function registerInframeMcpTools(
   const dispatchPaintToSink = (op: PaintOp): Promise<PaintOp | void> => {
     const sink = options.paintSink;
     if (!sink) return Promise.resolve(undefined);
+    // Capture the caller's explicit interaction pin now; the FIFO chain may settle in a
+    // different async context, so the sink must re-enter the originating interaction for
+    // dispatch/response timing attribution (issue #105/#121).
+    const interactionId = runtime.traces.currentInteractionId();
     const previous = paintDispatchChains.get(runtime) ?? Promise.resolve();
-    const run = previous.then(async () => sink(op));
+    const run = previous.then(async () =>
+      interactionId ? runtime.traces.runInInteraction(interactionId, () => sink(op)) : sink(op));
     paintDispatchChains.set(runtime, run.then(() => undefined, () => undefined));
     return run;
   };
@@ -634,8 +639,13 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs, trace }) => {
-      runtime.traces.beginInteraction();
-      if (trace) runtime.traces.annotateLatestModelTiming(trace);
+      // Issue #105/#121: each paint call owns an explicit interaction pin carried through
+      // the async continuation (including the fire-and-forget native sink) so concurrent
+      // paints cannot attribute dispatch timing to each other's trace.
+      const interactionId = `paint:${randomUUID()}`;
+      return runtime.traces.runInInteraction(interactionId, async () => {
+      runtime.traces.beginInteraction(interactionId);
+      if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       const paintOp = op as PaintOp;
       if (options.preparePaint) {
         const prepared = (await options.preparePaint(paintOp)) ?? paintOp;
@@ -650,6 +660,7 @@ export function registerInframeMcpTools(
       const effectiveOp = (sunk ?? paintOp) as PaintOp;
       const ack = runtime.paintFast(effectiveOp, nowTs);
       return jsonToolResult(ack as unknown as Record<string, unknown>);
+      });
     },
   );
 
@@ -663,8 +674,10 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ action, withPreview, nowTs, trace }) => {
-      runtime.traces.beginInteraction();
-      if (trace) runtime.traces.annotateLatestModelTiming(trace);
+      const interactionId = `act:${randomUUID()}`;
+      return runtime.traces.runInInteraction(interactionId, async () => {
+      runtime.traces.beginInteraction(interactionId);
+      if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       const op = action as ActionOp;
       let details: unknown;
       if (op.kind.startsWith('spatial.')) {
@@ -903,6 +916,7 @@ export function registerInframeMcpTools(
         await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
       }
       return jsonToolResult({ ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) });
+      });
     },
   );
 

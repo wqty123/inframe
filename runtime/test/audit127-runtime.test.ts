@@ -179,6 +179,40 @@ test('trace pins explicit interaction ids and never falls back to unrelated fram
   assert.equal(Math.abs((fresh?.updatedTs ?? 0) - Date.now()) < 60_000, true);
 });
 
+test('runInInteraction pins concurrent async interactions through AsyncLocalStorage (#105/#121)', async () => {
+  const recorder = new InteractionTraceRecorder();
+  recorder.beginCapture(1, 10, 1, 1_000);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const first = recorder.runInInteraction('paint:a', async () => {
+    recorder.beginInteraction();
+    assert.equal(recorder.currentInteractionId(), 'paint:a');
+    await gate;
+    assert.equal(recorder.annotateLatestModelTiming({ t_prefill: 11 }), true);
+    assert.equal(recorder.recordDispatch(4), true);
+    assert.equal(recorder.recordAppResponse(9), true);
+  });
+  recorder.beginCapture(2, 20, 2, 1_010);
+  const second = recorder.runInInteraction('paint:b', async () => {
+    recorder.beginInteraction();
+    assert.equal(recorder.currentInteractionId(), 'paint:b');
+    await gate;
+    assert.equal(recorder.annotateLatestModelTiming({ t_prefill: 22 }), true);
+    assert.equal(recorder.recordDispatch(7), true);
+    assert.equal(recorder.recordAppResponse(13), true);
+  });
+  release();
+  await Promise.all([first, second]);
+  const traces = recorder.listRecent(4);
+  const t1 = traces.find((trace) => trace.frameSeq === 1);
+  const t2 = traces.find((trace) => trace.frameSeq === 2);
+  assert.deepEqual([t1?.t_prefill, t1?.t_dispatch, t1?.t_app, t1?.complete], [11, 4, 9, true]);
+  assert.deepEqual([t2?.t_prefill, t2?.t_dispatch, t2?.t_app, t2?.complete], [22, 7, 13, true]);
+  // Outside the async context the legacy pin is untouched and no implicit id leaks.
+  assert.equal(recorder.currentInteractionId(), undefined);
+  assert.equal(recorder.recordDispatch(5), false);
+});
+
 test('IdtFixationDetector is incremental and preserves centroid/duration/confidence (#95)', () => {
   const detector = new IdtFixationDetector(45, 100);
   const samples: Array<[number, number]> = [[100, 100], [110, 105], [105, 95], [300, 300]];
