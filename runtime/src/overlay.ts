@@ -1,4 +1,4 @@
-import type { PaintOp, PaintUpsertOp, TimestampMs } from './types.js';
+import type { PaintAnchor, PaintOp, PaintUpsertOp, Rect, TimestampMs } from './types.js';
 
 type UpsertPaintOp = PaintUpsertOp;
 
@@ -18,6 +18,105 @@ type StreamExtras = {
 
 /** Bound the TTL-eviction backlog so a long-running layout cannot grow it without limit. */
 const MAX_EVICTED_IDS = 1024;
+
+/** Normalized `component_moved` geometry (issue #99): the native overlay applies the
+ * physical drag delta to its patch first, then echoes the resolved screen `rect` plus
+ * the shifted `anchor` (or null when the patch is unanchored). */
+export interface ComponentMovedGeometry {
+  readonly id?: string;
+  readonly dx: number;
+  readonly dy: number;
+  readonly rect?: Rect;
+  readonly anchor?: PaintAnchor;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asRect(value: unknown): Rect | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const x = finiteNumber(record.x);
+  const y = finiteNumber(record.y);
+  const width = finiteNumber(record.width);
+  const height = finiteNumber(record.height);
+  if (x === undefined || y === undefined || width === undefined || height === undefined) return undefined;
+  return { x, y, width, height };
+}
+
+function asAnchor(value: unknown): PaintAnchor | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const hwnd = finiteNumber(record.hwnd);
+  const rect = asRect(record.rect);
+  if (hwnd === undefined || hwnd <= 0 || !rect) return undefined;
+  const coordinateSpace = record.coordinateSpace;
+  if (coordinateSpace !== undefined && coordinateSpace !== 'clientPixels' && coordinateSpace !== 'clientNormalized') {
+    return undefined;
+  }
+  const scrollXRatio = finiteNumber(record.scrollXRatio);
+  const scrollYRatio = finiteNumber(record.scrollYRatio);
+  const hostKey = typeof record.hostKey === 'string' && record.hostKey.length > 0 ? record.hostKey : undefined;
+  const documentHash = typeof record.documentHash === 'string' && record.documentHash.length > 0 ? record.documentHash : undefined;
+  return {
+    hwnd,
+    rect,
+    ...(coordinateSpace !== undefined ? { coordinateSpace } : {}),
+    ...(scrollXRatio !== undefined ? { scrollXRatio } : {}),
+    ...(scrollYRatio !== undefined ? { scrollYRatio } : {}),
+    ...(hostKey !== undefined ? { hostKey } : {}),
+    ...(documentHash !== undefined ? { documentHash } : {}),
+  };
+}
+
+/** Parse and validate the `UiEvent.data` payload of a `component_moved` event.
+ * Returns undefined for malformed/empty payloads so a bad wire message cannot
+ * corrupt live overlay geometry. `anchor` may be absent/null for unanchored patches. */
+export function parseComponentMovedData(data: unknown): ComponentMovedGeometry | undefined {
+  let value = data;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const dx = finiteNumber(record.dx) ?? 0;
+  const dy = finiteNumber(record.dy) ?? 0;
+  const rect = asRect(record.rect);
+  const anchor = asAnchor(record.anchor);
+  if (!rect && !anchor && dx === 0 && dy === 0) return undefined;
+  const id = typeof record.id === 'string' && record.id.length > 0 ? record.id : undefined;
+  return {
+    ...(id !== undefined ? { id } : {}),
+    dx,
+    dy,
+    ...(rect !== undefined ? { rect } : {}),
+    ...(anchor !== undefined ? { anchor } : {}),
+  };
+}
+
+/** Fallback shift when the daemon did not echo an anchor: shift anchor.rect in its
+ * own coordinate space. Normalized anchors derive the host scale from the current
+ * patch/anchor size ratio (issue #80) instead of adding pixels to a 0..1 fraction. */
+function shiftAnchorByDelta(anchor: PaintAnchor, dx: number, dy: number, previousRect: Rect): PaintAnchor {
+  const coordinateSpace = anchor.coordinateSpace ?? 'clientPixels';
+  let x = anchor.rect.x;
+  let y = anchor.rect.y;
+  if (coordinateSpace === 'clientNormalized') {
+    const hostWidth = anchor.rect.width > 0 ? previousRect.width / anchor.rect.width : 0;
+    const hostHeight = anchor.rect.height > 0 ? previousRect.height / anchor.rect.height : 0;
+    if (hostWidth > 0) x += dx / hostWidth;
+    if (hostHeight > 0) y += dy / hostHeight;
+  } else {
+    x += dx;
+    y += dy;
+  }
+  return { ...anchor, coordinateSpace, rect: { ...anchor.rect, x, y } };
+}
 
 /**
  * Tracks all active patches on the full-desktop click-through transparent overlay.
@@ -147,6 +246,65 @@ export class OverlaySurfaceManager {
 
   get(id: string): UpsertPaintOp | undefined {
     return this.layers.get(id);
+  }
+
+  /**
+   * Apply a user drag/drop to an existing patch (issue #99). `dx`/`dy` are physical
+   * screen-pixel deltas; when the daemon echoes the resolved screen `rect` and the
+   * shifted `anchor` they win over the delta fallback. Preferring the echoed anchor
+   * preserves its scroll ratios and lets later scroll/window-move projections resolve
+   * from the new position instead of snapping back. Runtime-only anchor identity
+   * fields (`hostKey`/`documentHash`) survive the native anchor echo.
+   */
+  moveComponent(
+    id: string,
+    dx: number,
+    dy: number,
+    rect?: Rect,
+    anchor?: PaintAnchor | null,
+  ): UpsertPaintOp | undefined {
+    const current = this.layers.get(id);
+    if (!current) return undefined;
+    const safeDx = Number.isFinite(dx) ? dx : 0;
+    const safeDy = Number.isFinite(dy) ? dy : 0;
+    const nextRect: Rect = rect
+      ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+      : { x: current.rect.x + safeDx, y: current.rect.y + safeDy, width: current.rect.width, height: current.rect.height };
+    let nextAnchor = current.anchor;
+    if (anchor) {
+      const coordinateSpace = anchor.coordinateSpace ?? current.anchor?.coordinateSpace ?? 'clientPixels';
+      const scrollXRatio = anchor.scrollXRatio ?? current.anchor?.scrollXRatio;
+      const scrollYRatio = anchor.scrollYRatio ?? current.anchor?.scrollYRatio;
+      const hostKey = anchor.hostKey ?? current.anchor?.hostKey;
+      const documentHash = anchor.documentHash ?? current.anchor?.documentHash;
+      const mergedAnchor: PaintAnchor = {
+        hwnd: anchor.hwnd,
+        rect: anchor.rect,
+        coordinateSpace,
+        ...(scrollXRatio !== undefined ? { scrollXRatio } : {}),
+        ...(scrollYRatio !== undefined ? { scrollYRatio } : {}),
+        ...(hostKey !== undefined ? { hostKey } : {}),
+        ...(documentHash !== undefined ? { documentHash } : {}),
+      };
+      // A native echo that did not actually shift the anchor (e.g. a clientNormalized
+      // anchor when the host client size was momentarily unavailable) must not freeze
+      // the old position: fall back to the delta shift in that case.
+      const echoShifted = current.anchor === undefined
+        || Math.abs(anchor.rect.x - current.anchor.rect.x) > 1e-6
+        || Math.abs(anchor.rect.y - current.anchor.rect.y) > 1e-6;
+      nextAnchor = !echoShifted && (safeDx !== 0 || safeDy !== 0)
+        ? shiftAnchorByDelta(mergedAnchor, safeDx, safeDy, current.rect)
+        : mergedAnchor;
+    } else if (current.anchor) {
+      nextAnchor = shiftAnchorByDelta(current.anchor, safeDx, safeDy, current.rect);
+    }
+    const next: UpsertPaintOp = {
+      ...current,
+      rect: nextRect,
+      ...(nextAnchor !== undefined ? { anchor: nextAnchor } : {}),
+    };
+    this.layers.set(id, next);
+    return next;
   }
 
   activeStreams(): readonly string[] {

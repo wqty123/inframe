@@ -83,7 +83,10 @@ input:focus-visible,
   position: absolute;
   min-width: 120px;
   min-height: 32px;
-  pointer-events: none;
+  /* Issue #99: every component is a drag surface. pointer-events is auto so a
+     pointerdown forwarded for the reported component_frame hit region lands
+     here; the root stays none so empty overlay space still passes through. */
+  pointer-events: auto;
   /* Inline-size container (issue #124): layout adapts to the component's own
      resolved width (drag/resize) instead of the WebView viewport. The old
      old viewport media query was dead code because the viewport is the full
@@ -108,6 +111,43 @@ input:focus-visible,
 .l1-interactive * {
   pointer-events: auto;
 }
+/* Issue #99: restrained hover-only top drag grip (44x5). Hidden by default;
+   fading in to .25 opacity on hover gives a quiet affordance without adding
+   a visible card/box around the component. */
+.l1-drag-handle {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  width: 44px;
+  height: 5px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: rgba(var(--l1-ink-rgb), .9);
+  box-shadow: 0 0 6px rgba(var(--host-bg-rgb), .55);
+  opacity: 0;
+  transition: opacity .14s ease;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  z-index: 50;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.l1-component:hover > .l1-drag-handle,
+.l1-component.l1-dragging > .l1-drag-handle {
+  opacity: .25;
+}
+
+/* During a drag the whole component (including children) shows the grabbing
+   cursor and suppresses text selection; no focus is moved by JS. */
+.l1-component.l1-dragging,
+.l1-component.l1-dragging * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
 
 .l1-surface {
   position: relative;
@@ -704,12 +744,16 @@ input:focus-visible,
 
 /* Optical blending follows the component's own sampled polarity (issue #124),
    not only the global theme: a left-dark/right-light desktop can show both in
-   one frame. */
+   one frame. The per-component selectors keep precedence; the root
+   polarity fallback covers components without a data-polarity attribute
+   (PR #128 leftover, issue #99). */
+:root[data-polarity="dark"] .l1-component:not([data-polarity]) .l1-figure img.blend-invert,
 .l1-component[data-polarity="dark"] .l1-figure img.blend-invert {
   filter: invert(.92) hue-rotate(180deg) saturate(.82);
   mix-blend-mode: screen;
 }
 
+:root[data-polarity="light"] .l1-component:not([data-polarity]) .l1-figure img.blend-multiply,
 .l1-component[data-polarity="light"] .l1-figure img.blend-multiply {
   mix-blend-mode: multiply;
 }

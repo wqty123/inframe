@@ -121,6 +121,17 @@ def main():
         'border-radius: 0',
         'backdrop-filter: none',
     ))
+    # Issue #99: every component is draggable, drops write back the anchor, and the
+    # stale pre-drop layout_sync guard plus the hover-only grip must stay present.
+    checks['free_drag_contract_tokens'] = (
+        all(token in js for token in ('component_moved', 'l1-drag-handle', 'PENDING_DROP_TTL_MS'))
+        and all(token in css for token in ('.l1-drag-handle', '.l1-component.l1-dragging'))
+        and 'component_moved' in protocol
+    )
+    checks['figure_polarity_fallback'] = all(token in css for token in (
+        ':root[data-polarity="dark"] .l1-component:not([data-polarity]) .l1-figure img.blend-invert',
+        ':root[data-polarity="light"] .l1-component:not([data-polarity]) .l1-figure img.blend-multiply',
+    ))
     checks['csp_lockdown'] = all(token in index for token in (
         'Content-Security-Policy',
         "script-src 'self'",

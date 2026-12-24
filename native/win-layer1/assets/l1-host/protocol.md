@@ -118,6 +118,10 @@ move/resize, document scroll) and pushes diffs:
   treat as position-away/hidden until the next sync, never remove the DOM.
 - Initial position comes from the `component.rect` on render; layout_sync
   supersedes it on arrival.
+- After a `component_moved` drag drop the daemon writes the shifted anchor/rect first,
+  and the same refresh pushes the resulting `layout_sync` rect (section 4.3). The page
+  keeps its optimistic DOM position until that sync arrives and must not apply the
+  local drag delta a second time.
 - `hostBgRgb` / `hostPolarity` are optional per-patch fields (upgrade B): the
   daemon samples the WGC frame under each component and reports the average
   ambient colour plus a `dark`/`light` polarity. Absent when no capture frame
@@ -230,6 +234,50 @@ While spatial ink is active, the user's typed blocks are anchored to physical sc
 - Frameless components (`.l1-frameless`, set by default for ink) draw no card box, border, shadow, or `backdrop-filter`; ink glyphs derive their color from the host polarity (`data-polarity`) and must stay legible on both light and dark hosts.
 - Dragging in a Live Surface (sliders, nodes) must be captured inside the component frame: the daemon routes every move to the page while the pointer is captured and swallows it from the underlying document, so a drag never both moves the node and selects text below. When the connection that owns the drag disappears, the daemon releases the capture (see `input.nack`/`layer1.observe`).
 
+#### Free drag → `component_moved` (page → daemon → overlay → uiEvent)
+
+Every L1 component is draggable from its blank/title ink area (a restrained hover grip is optional); interactive controls (`button`, inputs, `[data-hit-action]`, live-surface nodes/sliders) keep their own pointer handling. During the drag the page only applies a local `translate3d` transform, so focus stays on the host and the existing `L1_DRAG_ACTIVE` capture path keeps delivering pointer moves. On pointerup the page commits the fallback drag delta into its DOM/layout base, refreshes hit regions immediately, and posts one flattened `component_moved` interaction; the DOM stays at the dropped position until the daemon `layout_sync` arrives.
+
+```json
+{
+  "kind": "interaction",
+  "protocolVersion": 1,
+  "cardId": "sales-chart",
+  "action": "component_moved",
+  "event": "component_moved",
+  "id": "sales-chart",
+  "dx": 120,
+  "dy": -40,
+  "rect": { "x": 1080, "y": 240, "width": 520, "height": 300 },
+  "devicePixelRatio": 1.5,
+  "tsMs": 1760000000000
+}
+```
+
+- `dx`/`dy` are integer physical screen-pixel deltas (CSS drag delta × `devicePixelRatio`); `rect` is the new physical screen rect the page is showing. Payload fields are top-level (never nested under `data`).
+- The daemon parses `cardId`/`card_id` (or flattened `id`) plus finite numeric `dx`/`dy` (rounded to integers) and does not trust `rect` for geometry. It does **not** forward the raw interaction as a generic `uiEvent`: the WebView2 handler calls `overlay::queue_component_move(id, dx, dy)` then `request_repaint()`.
+- `refresh_overlay_region` drains the pending-move queue under the patches lock before `prune_expired` / `layout_sync`. For an L1-owned patch it shifts the stored anchor: `clientPixels` adds `dx`/`dy` to `anchor.rect.x/y`; `clientNormalized` adds `dx / clientWidth` and `dy / clientHeight` (missing or zero-sized host client → the anchor is left intact and the physical rect fallback is used, never a division by zero). With no anchor, the physical `rect.x/y` shifts directly. Width/height never change. `anchor.scrollXRatio`/`scrollYRatio` and the daemon's first-seen scroll baseline cache are preserved, so later scroll and window-move resolution uses the new anchor and the component never snaps back.
+- After the writeback the overlay thread emits the enriched uiEvent `cardId=<id>, action="component_moved"` with `data`:
+
+```json
+{
+  "event": "component_moved",
+  "id": "sales-chart",
+  "dx": 120,
+  "dy": -40,
+  "rect": { "x": 1080, "y": 240, "width": 520, "height": 300 },
+  "anchor": {
+    "hwnd": 131082,
+    "rect": { "x": 880.0, "y": 140.0, "width": 520.0, "height": 300.0 },
+    "coordinateSpace": "clientPixels",
+    "scrollXRatio": 0.25,
+    "scrollYRatio": 0.5
+  }
+}
+```
+
+`anchor` is the updated `PaintAnchor` after the shift, or `null` for an unanchored patch; `rect` is the resolved physical screen rect at drop time. Runtime consumers prefer `anchor` (absolute, scroll-ratio preserving) and fall back to `rect` + `dx`/`dy`. The same refresh's `layout_sync` already carries the shifted rect (the page must not apply the local delta twice), and quiz hit regions are re-synced from the new rect.
+
 ## 5. Geometry and DPI
 
 `rect` values are the same physical screen pixel coordinates used by `layer1.paint`. The host page converts them to WebView viewport CSS pixels by dividing by `window.devicePixelRatio` before absolute positioning. If a future daemon bridge already performs that conversion it may set:
@@ -283,6 +331,7 @@ Currently emitted actions include:
 - table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default.
 - live surface: `liveSurface.state` (slider/node values; `data` carries `{event, id, params, nodes}`), `liveSurface.dissolved` (`data` carries `{event, id, dissolved}`);
 - spatial ink: `spatialInkPrompt` is a top-level page message (not wrapped in `interaction`) with `anchors`, `submittedAtMs`, and `submitTrigger`; `ink_state` reports `{kind:"ink_state", active}`.
+- free drag: `component_moved` is sent as `kind:"interaction"` with the flattened payload `{event:"component_moved", id, dx, dy, rect, devicePixelRatio}` (section 4.3). The daemon replaces that raw message with an enriched `action:"component_moved"` uiEvent carrying `data:{event, id, dx, dy, rect, anchor}` after the anchor/rect writeback; no generic interaction event is emitted for it.
 
 `correct` is omitted/`undefined` when the agent did not supply the optional `correctIds` extension.
 

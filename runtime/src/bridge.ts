@@ -6,7 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import { AttentionEngine } from './attention.js';
-import { OverlaySurfaceManager } from './overlay.js';
+import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
@@ -470,6 +470,9 @@ export class InframeRuntime {
           text: `liveSurface:${id} ${name} ${JSON.stringify(event).slice(0, 2000)}`,
         });
       }
+      if (event.action === 'component_moved' || name === 'component_moved') {
+        this.applyComponentMovedEvent(event);
+      }
     }
     if (events.length > 0) {
       // Monotonic ingestion sequence (issue #77): wall-clock tsMs can repeat within the
@@ -482,6 +485,29 @@ export class InframeRuntime {
 
   latestUiEventSeq(): number {
     return this.uiEventSeq;
+  }
+
+  /**
+   * Persist a completed component drag (issue #99). The native overlay shifts its
+   * own anchor first and echoes the enriched `component_moved` event; runtime must
+   * adopt the same rect + anchor in the overlay manager and the Spatial LayerFS
+   * workspace, otherwise a later observe/restore/scroll would snap back to the
+   * pre-drag position. The event itself stays in `uiEvents` (observe + waiters) so
+   * the host page's hit-region refresh / interaction path is unaffected.
+   */
+  private applyComponentMovedEvent(event: UiEvent): void {
+    const payload = parseComponentMovedData(event.data);
+    if (!payload) return;
+    const id = event.cardId || payload.id || '';
+    if (!id) return;
+    const moved = this.overlay.moveComponent(id, payload.dx, payload.dy, payload.rect, payload.anchor);
+    if (!moved) return;
+    const nowTs = Number.isFinite(event.tsMs) && event.tsMs > 0 ? event.tsMs : Date.now();
+    this.spatialObjects.updateFromPaint(moved, nowTs, moved);
+    if (!id.startsWith('l0:')) {
+      const host = this.spatialHostByPaintId.get(id) ?? this.spatialHostForPaint(moved);
+      this.spatialLayerFS.applyFast(host, moved, this.spatialBranch(host.hostKey), nowTs);
+    }
   }
 
   latestUiEventStamp(): number {

@@ -660,6 +660,175 @@ pub fn scroll_delta_px(
     (current_ratio - anchor_ratio) * scrollable_px
 }
 
+// ---- Free drag: component_moved (issue #99) ----
+
+/// A completed drag delta posted from the L1 page. `component_moved` arrives on the
+/// WebView2 callback thread while `OverlayWindowState.patches` is owned by the overlay
+/// thread, so moves are queued here and drained inside `refresh_overlay_region` under
+/// the patches lock (before prune_expired / layout_sync).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingComponentMove {
+    id: String,
+    dx: i32,
+    dy: i32,
+}
+
+const PENDING_COMPONENT_MOVES_CAPACITY: usize = 256;
+
+static PENDING_COMPONENT_MOVES: std::sync::OnceLock<
+    std::sync::Mutex<Vec<PendingComponentMove>>,
+> = std::sync::OnceLock::new();
+
+fn pending_component_moves() -> &'static std::sync::Mutex<Vec<PendingComponentMove>> {
+    PENDING_COMPONENT_MOVES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Queue one page-originated `component_moved` drop delta for the overlay thread.
+/// The caller (`webview2_layer` interaction handler) follows with
+/// `request_repaint()`; the enriched `component_moved` UI event is emitted only after
+/// the overlay thread has written the new anchor and rect.
+pub fn queue_component_move(card_id: &str, dx: i32, dy: i32) {
+    if card_id.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = pending_component_moves().lock() {
+        if queue.len() >= PENDING_COMPONENT_MOVES_CAPACITY {
+            // Bounded like the other event queues: newest drops win, memory never
+            // grows when the overlay thread is absent.
+            queue.remove(0);
+        }
+        queue.push(PendingComponentMove {
+            id: card_id.to_string(),
+            dx,
+            dy,
+        });
+    }
+}
+
+/// Drain all queued drag drops in arrival order (overlay thread only).
+fn take_pending_component_moves() -> Vec<PendingComponentMove> {
+    pending_component_moves()
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// Convert a `PaintAnchor` into host-client pixel coordinates. Normalized anchors are
+/// scaled by the live client size; a zero-sized host degrades to zero instead of
+/// dividing by zero (issue #99).
+fn anchor_client_rect(
+    anchor: &PaintAnchor,
+    client_width: i32,
+    client_height: i32,
+) -> (f32, f32, f32, f32) {
+    match anchor.coordinate_space {
+        crate::protocol::AnchorCoordinateSpace::ClientPixels => (
+            anchor.rect.x,
+            anchor.rect.y,
+            anchor.rect.width,
+            anchor.rect.height,
+        ),
+        crate::protocol::AnchorCoordinateSpace::ClientNormalized => {
+            let width = client_width.max(0) as f32;
+            let height = client_height.max(0) as f32;
+            (
+                anchor.rect.x * width,
+                anchor.rect.y * height,
+                anchor.rect.width * width,
+                anchor.rect.height * height,
+            )
+        }
+    }
+}
+
+/// Pure anchor → physical screen rect resolution (issue #99). `client` is the host
+/// client area in physical screen pixels and `scroll_dx`/`scroll_dy` are the content
+/// pixels scrolled since the anchor baseline (`scroll_delta_px`). Host-API-free so the
+/// drag/scroll geometry can be unit-tested.
+fn resolve_anchor_screen_rect(
+    anchor: &PaintAnchor,
+    client: Rect,
+    scroll_dx: f32,
+    scroll_dy: f32,
+) -> Rect {
+    let (x, y, width, height) = anchor_client_rect(anchor, client.width, client.height);
+    Rect {
+        x: client.x + (x - scroll_dx).round() as i32,
+        y: client.y + (y - scroll_dy).round() as i32,
+        width: width.round().max(0.0) as i32,
+        height: height.round().max(0.0) as i32,
+    }
+}
+
+/// Apply one drag delta to a patch's written geometry (issue #99).
+///
+/// Anchored patches move their stored anchor so later scroll/window-move resolution
+/// keeps the dropped position (no snapback): `clientPixels` adds the physical delta
+/// directly; `clientNormalized` converts it through the live client width/height.
+/// `client_size` is `None` when the host window is missing or zero-sized — then a
+/// normalized anchor is left untouched and only the physical `rect` fallback moves.
+/// Unanchored patches shift `rect.x/y` and keep width/height unchanged. Anchor scroll
+/// ratios are never modified. Returns true when the anchor itself was shifted and the
+/// caller should re-resolve with live host geometry; false means the fallback rect
+/// written here is final.
+fn shift_patch_for_move(
+    patch: &mut OverlayPatch,
+    dx: i32,
+    dy: i32,
+    client_size: Option<(i32, i32)>,
+) -> bool {
+    let fallback = Rect {
+        x: patch.rect.x.saturating_add(dx),
+        y: patch.rect.y.saturating_add(dy),
+        ..patch.rect
+    };
+    let Some(anchor) = patch.anchor.as_mut() else {
+        patch.rect = fallback;
+        return false;
+    };
+    match anchor.coordinate_space {
+        crate::protocol::AnchorCoordinateSpace::ClientPixels => {
+            anchor.rect.x += dx as f32;
+            anchor.rect.y += dy as f32;
+            patch.rect = fallback;
+            true
+        }
+        crate::protocol::AnchorCoordinateSpace::ClientNormalized => match client_size {
+            Some((width, height)) if width > 0 && height > 0 => {
+                anchor.rect.x += dx as f32 / width as f32;
+                anchor.rect.y += dy as f32 / height as f32;
+                patch.rect = fallback;
+                true
+            }
+            _ => {
+                // Without a live client size there is no faithful normalized-space
+                // delta; keep the anchor and only move the physical fallback rect.
+                patch.rect = fallback;
+                false
+            }
+        },
+    }
+}
+
+/// Build the enriched `component_moved` UI-event payload emitted after a drag drop
+/// (issue #99). Runtime consumers prefer the absolute `anchor` (scroll ratios
+/// preserved) and fall back to `rect` + `dx`/`dy` for unanchored patches.
+fn component_moved_event_data(patch: &OverlayPatch, dx: i32, dy: i32) -> serde_json::Value {
+    serde_json::json!({
+        "event": "component_moved",
+        "id": patch.id,
+        "dx": dx,
+        "dy": dy,
+        "rect": {
+            "x": patch.rect.x,
+            "y": patch.rect.y,
+            "width": patch.rect.width,
+            "height": patch.rect.height,
+        },
+        "anchor": patch.anchor,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +1134,366 @@ mod tests {
             .iter()
             .all(|rect| intersect_rect(*rect, cut).is_none()));
     }
+
+    // ---- issue #99 free-drag geometry ----
+
+    fn drag_test_patch(id: &str, rect: Rect, anchor: Option<PaintAnchor>) -> OverlayPatch {
+        OverlayPatch {
+            id: id.to_string(),
+            rect,
+            kind: OverlayPatchKind::Text,
+            content: String::new(),
+            z_index: 0,
+            ttl_ms: None,
+            created_at: 1,
+            anchor,
+            style: None,
+            opacity: None,
+            leader_to: None,
+            image_pixels: None,
+            quiz: None,
+            diagram: None,
+            quiz_deck: None,
+            chart: None,
+            table: None,
+            figure: None,
+            quiz_selected: Vec::new(),
+            ephemeral: false,
+        }
+    }
+
+    #[test]
+    fn drag_shift_updates_client_pixel_anchor_and_resolved_rect() {
+        use crate::protocol::{AnchoredRect, AnchorCoordinateSpace};
+
+        let anchor = PaintAnchor {
+            hwnd: 42,
+            rect: AnchoredRect {
+                x: 100.0,
+                y: 50.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            coordinate_space: AnchorCoordinateSpace::ClientPixels,
+            scroll_x_ratio: Some(0.25),
+            scroll_y_ratio: Some(0.5),
+        };
+        let client = Rect {
+            x: 200,
+            y: 100,
+            width: 1200,
+            height: 800,
+        };
+        let mut patch = drag_test_patch(
+            "card",
+            Rect {
+                x: 300,
+                y: 150,
+                width: 300,
+                height: 200,
+            },
+            Some(anchor),
+        );
+        assert_eq!(
+            resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0),
+            Rect {
+                x: 300,
+                y: 150,
+                width: 300,
+                height: 200
+            }
+        );
+
+        assert!(shift_patch_for_move(&mut patch, 40, -25, Some((1200, 800))));
+        let moved = patch.anchor.expect("anchor stays present");
+        assert_eq!(moved.rect.x, 140.0);
+        assert_eq!(moved.rect.y, 25.0);
+        // Width/height are never touched by a drag.
+        assert_eq!(moved.rect.width, 300.0);
+        assert_eq!(moved.rect.height, 200.0);
+        // Scroll baselines ride along unchanged.
+        assert_eq!(moved.scroll_x_ratio, Some(0.25));
+        assert_eq!(moved.scroll_y_ratio, Some(0.5));
+
+        let resolved = resolve_anchor_screen_rect(&moved, client, 0.0, 0.0);
+        patch.rect = resolved;
+        assert_eq!(
+            resolved,
+            Rect {
+                x: 340,
+                y: 125,
+                width: 300,
+                height: 200
+            }
+        );
+
+        let data = component_moved_event_data(&patch, 40, -25);
+        assert_eq!(data["event"], "component_moved");
+        assert_eq!(data["id"], "card");
+        assert_eq!(data["dx"], 40);
+        assert_eq!(data["dy"], -25);
+        assert_eq!(data["rect"]["x"], 340);
+        assert_eq!(data["rect"]["y"], 125);
+        assert_eq!(data["rect"]["width"], 300);
+        assert_eq!(data["anchor"]["rect"]["x"], 140.0);
+        assert_eq!(data["anchor"]["scrollXRatio"], 0.25);
+        assert_eq!(data["anchor"]["scrollYRatio"], 0.5);
+    }
+
+    #[test]
+    fn drag_shift_scales_normalized_anchor_by_live_client_size() {
+        use crate::protocol::{AnchoredRect, AnchorCoordinateSpace};
+
+        let anchor = PaintAnchor {
+            hwnd: 42,
+            rect: AnchoredRect {
+                x: 0.25,
+                y: 0.5,
+                width: 0.25,
+                height: 0.25,
+            },
+            coordinate_space: AnchorCoordinateSpace::ClientNormalized,
+            scroll_x_ratio: Some(0.4),
+            scroll_y_ratio: Some(0.6),
+        };
+        let client = Rect {
+            x: 200,
+            y: 100,
+            width: 1200,
+            height: 800,
+        };
+        assert_eq!(
+            resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0),
+            Rect {
+                x: 500,
+                y: 500,
+                width: 300,
+                height: 200
+            }
+        );
+
+        let mut patch = drag_test_patch(
+            "card",
+            Rect {
+                x: 500,
+                y: 500,
+                width: 300,
+                height: 200,
+            },
+            Some(anchor),
+        );
+        assert!(shift_patch_for_move(&mut patch, 120, 40, Some((1200, 800))));
+        let moved = patch.anchor.expect("anchor stays present");
+        assert!((moved.rect.x - 0.35).abs() < 1e-6);
+        assert!((moved.rect.y - 0.55).abs() < 1e-6);
+        assert!((moved.rect.width - 0.25).abs() < 1e-6);
+        assert!((moved.rect.height - 0.25).abs() < 1e-6);
+        assert_eq!(moved.scroll_x_ratio, Some(0.4));
+        assert_eq!(moved.scroll_y_ratio, Some(0.6));
+        assert_eq!(
+            resolve_anchor_screen_rect(&moved, client, 0.0, 0.0),
+            Rect {
+                x: 620,
+                y: 540,
+                width: 300,
+                height: 200
+            }
+        );
+    }
+
+    #[test]
+    fn drag_shift_guards_missing_or_zero_client_for_normalized_anchor() {
+        use crate::protocol::{AnchoredRect, AnchorCoordinateSpace};
+
+        let anchor = PaintAnchor {
+            hwnd: 42,
+            rect: AnchoredRect {
+                x: 0.5,
+                y: 0.5,
+                width: 0.25,
+                height: 0.25,
+            },
+            coordinate_space: AnchorCoordinateSpace::ClientNormalized,
+            scroll_x_ratio: None,
+            scroll_y_ratio: None,
+        };
+        let old_rect = Rect {
+            x: 400,
+            y: 300,
+            width: 300,
+            height: 200,
+        };
+        for client_size in [None, Some((0, 800)), Some((1200, 0))] {
+            let mut patch = drag_test_patch("card", old_rect, Some(anchor));
+            assert!(!shift_patch_for_move(&mut patch, 30, -20, client_size));
+            // No division by zero: anchor untouched and finite; physical fallback moves.
+            let kept = patch.anchor.expect("anchor stays present");
+            assert_eq!(kept.rect.x, 0.5);
+            assert_eq!(kept.rect.y, 0.5);
+            assert!(kept.rect.x.is_finite() && kept.rect.y.is_finite());
+            assert_eq!(
+                patch.rect,
+                Rect {
+                    x: 430,
+                    y: 280,
+                    width: 300,
+                    height: 200
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn drag_shift_updates_unanchored_patch_rect_only() {
+        let mut patch = drag_test_patch(
+            "free",
+            Rect {
+                x: 100,
+                y: 200,
+                width: 300,
+                height: 100,
+            },
+            None,
+        );
+        assert!(!shift_patch_for_move(&mut patch, 5, -7, Some((1200, 800))));
+        assert_eq!(
+            patch.rect,
+            Rect {
+                x: 105,
+                y: 193,
+                width: 300,
+                height: 100
+            }
+        );
+        assert!(patch.anchor.is_none());
+        let data = component_moved_event_data(&patch, 5, -7);
+        assert_eq!(data["event"], "component_moved");
+        assert_eq!(data["rect"]["x"], 105);
+        assert!(data["anchor"].is_null());
+    }
+
+    #[test]
+    fn scroll_anchored_drag_shift_does_not_snap_back() {
+        use crate::protocol::{AnchoredRect, AnchorCoordinateSpace};
+
+        let anchor = PaintAnchor {
+            hwnd: 42,
+            rect: AnchoredRect {
+                x: 100.0,
+                y: 50.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            coordinate_space: AnchorCoordinateSpace::ClientPixels,
+            scroll_x_ratio: Some(0.25),
+            scroll_y_ratio: Some(0.25),
+        };
+        let scrolled_client = Rect {
+            x: 200,
+            y: 100,
+            width: 1200,
+            height: 800,
+        };
+        // 50% view => 2x viewport content => 1200px of scrollable travel.
+        let delta_at = |current: f32| scroll_delta_px(0.25, current, 50.0, 1200);
+        assert_eq!(delta_at(0.25), 0.0);
+        assert_eq!(delta_at(0.5), 300.0);
+
+        let before = resolve_anchor_screen_rect(&anchor, scrolled_client, 0.0, 0.0);
+        assert_eq!(
+            before,
+            Rect {
+                x: 300,
+                y: 150,
+                width: 300,
+                height: 200
+            }
+        );
+
+        let mut patch = drag_test_patch("card", before, Some(anchor));
+        assert!(shift_patch_for_move(&mut patch, 80, -60, Some((1200, 800))));
+        let moved = patch.anchor.expect("anchor stays present");
+        assert_eq!(moved.scroll_x_ratio, Some(0.25));
+        assert_eq!(moved.scroll_y_ratio, Some(0.25));
+
+        // At the drop scroll position the resolved rect is exactly before + delta.
+        let dropped = resolve_anchor_screen_rect(&moved, scrolled_client, 0.0, 0.0);
+        assert_eq!(
+            dropped,
+            Rect {
+                x: before.x + 80,
+                y: before.y - 60,
+                width: 300,
+                height: 200
+            }
+        );
+
+        // Scrolling down moves the card by the scroll delta from the DROPPED position,
+        // not from the original anchor position (the anchor writeback took effect).
+        let scroll_delta = delta_at(0.5);
+        let after_scroll = resolve_anchor_screen_rect(
+            &moved,
+            scrolled_client,
+            scroll_delta,
+            scroll_delta,
+        );
+        assert_eq!(after_scroll.x, dropped.x - 300);
+        assert_eq!(after_scroll.y, dropped.y - 300);
+
+        // Moving the host window adds its origin shift; the card follows.
+        let moved_client = Rect {
+            x: scrolled_client.x + 50,
+            y: scrolled_client.y + 30,
+            ..scrolled_client
+        };
+        let after_move =
+            resolve_anchor_screen_rect(&moved, moved_client, scroll_delta, scroll_delta);
+        assert_eq!(after_move.x, after_scroll.x + 50);
+        assert_eq!(after_move.y, after_scroll.y + 30);
+
+        // Scrolling back to the anchor baseline returns to the NEW position (+delta),
+        // never to the original rect.
+        let back = resolve_anchor_screen_rect(&moved, moved_client, 0.0, 0.0);
+        assert_eq!(back.x, before.x + 80 + 50);
+        assert_eq!(back.y, before.y - 60 + 30);
+    }
+
+    #[test]
+    fn component_move_queue_drains_in_order_and_evicts_oldest() {
+        // The queue is process-wide; start from a clean slate.
+        let _ = take_pending_component_moves();
+        queue_component_move("", 1, 1); // empty ids are ignored
+        queue_component_move("card-a", 10, -4);
+        queue_component_move("card-b", 3, 0);
+        assert_eq!(
+            take_pending_component_moves(),
+            vec![
+                PendingComponentMove {
+                    id: "card-a".into(),
+                    dx: 10,
+                    dy: -4
+                },
+                PendingComponentMove {
+                    id: "card-b".into(),
+                    dx: 3,
+                    dy: 0
+                },
+            ]
+        );
+        assert!(take_pending_component_moves().is_empty());
+
+        for i in 0..(PENDING_COMPONENT_MOVES_CAPACITY + 3) {
+            queue_component_move(&format!("c{i}"), i as i32, 0);
+        }
+        let drained = take_pending_component_moves();
+        assert_eq!(drained.len(), PENDING_COMPONENT_MOVES_CAPACITY);
+        assert_eq!(drained.first().unwrap().id, "c3");
+        assert_eq!(
+            drained.last().unwrap().id,
+            format!("c{}", PENDING_COMPONENT_MOVES_CAPACITY + 2)
+        );
+    }
+
 }
 
 #[cfg(windows)]
@@ -2765,54 +3294,30 @@ mod platform {
                 height: 0,
             };
         };
-        let (x, y, width, height) = match anchor.coordinate_space {
-            crate::protocol::AnchorCoordinateSpace::ClientPixels => (
-                anchor.rect.x,
-                anchor.rect.y,
-                anchor.rect.width,
-                anchor.rect.height,
-            ),
-            crate::protocol::AnchorCoordinateSpace::ClientNormalized => (
-                anchor.rect.x * client.width as f32,
-                anchor.rect.y * client.height as f32,
-                anchor.rect.width * client.width as f32,
-                anchor.rect.height * client.height as f32,
-            ),
-        };
-        let mut x = x;
-        let mut y = y;
+        let (mut scroll_dx, mut scroll_dy) = (0.0_f32, 0.0_f32);
         // Even when the caller did not know the host's initial scroll position, treat the
         // first asynchronously observed position as the baseline. This keeps first paint fast
         // while still making document ink track subsequent scrolling without model refreshes.
-        {
-            if let Some(scroll) = live_scroll_state(anchor.hwnd) {
-                let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
-                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio)
-                {
-                    x -= scroll_delta_px(
-                        anchor_ratio,
-                        current_ratio,
-                        scroll.x_view_percent,
-                        client.width.max(0) as u32,
-                    );
-                }
-                if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio)
-                {
-                    y -= scroll_delta_px(
-                        anchor_ratio,
-                        current_ratio,
-                        scroll.y_view_percent,
-                        client.height.max(0) as u32,
-                    );
-                }
+        if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+            let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
+                scroll_dx = scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.x_view_percent,
+                    client.width.max(0) as u32,
+                );
+            }
+            if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_y_ratio, scroll.y_ratio) {
+                scroll_dy = scroll_delta_px(
+                    anchor_ratio,
+                    current_ratio,
+                    scroll.y_view_percent,
+                    client.height.max(0) as u32,
+                );
             }
         }
-        Rect {
-            x: client.x + x.round() as i32,
-            y: client.y + y.round() as i32,
-            width: width.round().max(0.0) as i32,
-            height: height.round().max(0.0) as i32,
-        }
+        resolve_anchor_screen_rect(&anchor, client, scroll_dx, scroll_dy)
     }
 
     fn resolved_leader_point(patch: &OverlayPatch, target: LeaderPoint) -> Option<(i32, i32)> {
@@ -3118,16 +3623,52 @@ mod platform {
         let Some(state) = (unsafe { state_ptr.as_ref() }) else {
             return;
         };
+        let mut moved_events: Vec<(String, serde_json::Value)> = Vec::new();
         let patches = {
             let mut patches = match state.patches.lock() {
                 Ok(patches) => patches,
                 Err(_) => return,
             };
+            // Free-drag drops (issue #99): drain inside the patches lock, before
+            // prune_expired and any layout_sync, so this frame's region, quiz hit
+            // regions and push_l1_layout_sync all observe the shifted anchor.
+            for pending in take_pending_component_moves() {
+                if !crate::webview2_layer::l1_owns_id(&pending.id) {
+                    continue;
+                }
+                let Some(patch) = patches.iter_mut().find(|patch| patch.id == pending.id) else {
+                    continue;
+                };
+                let live_client = patch
+                    .anchor
+                    .and_then(|anchor| host_client_screen_rect(anchor.hwnd))
+                    .filter(|client| client.width > 0 && client.height > 0);
+                let shifted = shift_patch_for_move(
+                    patch,
+                    pending.dx,
+                    pending.dy,
+                    live_client.map(|client| (client.width, client.height)),
+                );
+                if shifted && live_client.is_some() {
+                    // Re-resolve through the same anchored path layout_sync uses, so the
+                    // written anchor and patch.rect agree (scroll baseline included).
+                    patch.rect = resolved_patch_rect(patch);
+                }
+                moved_events.push((
+                    patch.id.clone(),
+                    component_moved_event_data(patch, pending.dx, pending.dy),
+                ));
+            }
             prune_expired(&mut patches, now_ms());
             // Never hold the patch mutex across UpdateWindow: WM_PAINT is synchronous and
             // the window procedure needs the same mutex while rasterizing the patches.
             patches.clone()
         };
+        // Emit after releasing the patches lock: emit_ui_event_data touches the shared
+        // quiz registry and wakes long-poll observe waiters.
+        for (id, data) in moved_events {
+            emit_ui_event_data(id, "component_moved".to_string(), None, Some(data));
+        }
         let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let mut region: Option<HRGN> = None;
