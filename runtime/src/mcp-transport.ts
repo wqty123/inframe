@@ -347,6 +347,15 @@ const paintLiveSurfaceSchema = z.object({
   }).strict()).optional(),
   // Persisted live/original toggle state (issue #91).
   dissolved: z.boolean().optional(),
+  // Issue #144 proposal 22: bounded safe math dependency DAG + bidirectional links.
+  dependencies: z.record(z.string().min(1), z.string().min(1).max(512)).optional(),
+  links: z.array(z.object({
+    sliderId: z.string().min(1),
+    nodeId: z.string().min(1),
+    axis: z.enum(['x', 'y']).optional(),
+    invert: z.boolean().optional(),
+  }).strict()).max(64).optional(),
+  allowDynamicNodes: z.boolean().optional(),
 }).strict();
 
 const paintSurfaceModeSchema = z.enum(['margin', 'replace_in_place']);

@@ -42,6 +42,44 @@ export interface SpatialCommitResult {
   readonly alreadyExisted: boolean;
 }
 
+export type SpatialMergeConflictKind = 'both-modified' | 'both-added' | 'source-deleted' | 'target-deleted';
+
+/** One entry-level conflict returned by `merge()`. Cloned entries are for inspection/decisions only. */
+export interface SpatialMergeConflict {
+  readonly entryId: string;
+  readonly kind: SpatialMergeConflictKind;
+  readonly baseHash?: string;
+  readonly sourceHash?: string;
+  readonly targetHash?: string;
+  readonly base?: SpatialWorkspaceEntry;
+  readonly source?: SpatialWorkspaceEntry;
+  readonly target?: SpatialWorkspaceEntry;
+}
+
+export type SpatialMergeResolution = 'source' | 'target';
+
+export interface SpatialMergeOptions {
+  /** Per-entry Agent/user decisions for the conflicts reported by a previous merge attempt. */
+  readonly resolutions?: Readonly<Record<string, SpatialMergeResolution>>;
+  readonly label?: string;
+  readonly nowTs?: TimestampMs;
+}
+
+export interface SpatialMergeResult {
+  /** True when the target branch now contains the merged result (or was already up to date). */
+  readonly ok: boolean;
+  readonly alreadyUpToDate: boolean;
+  /** Empty on a clean merge; populated when an Agent/user decision is required. */
+  readonly conflicts: readonly SpatialMergeConflict[];
+  readonly baseCommitId?: string;
+  readonly sourceCommitId?: string;
+  readonly targetCommitId?: string;
+  /** The fast-forwarded source commit or the new merge commit when `ok` is true. */
+  readonly mergeCommit?: SpatialCommit;
+  readonly entries?: readonly SpatialWorkspaceEntry[];
+  readonly reason?: string;
+}
+
 export interface VersionedSpatialState<T = unknown> {
   readonly hostKey: string;
   readonly branch: string;
@@ -89,6 +127,16 @@ type PaintUpsertFieldsView = Extract<PaintOp, { op: 'upsert' }>;
 
 const DEFAULT_MAX_UNDO_DEPTH = 256;
 
+/** Fixed-capacity in-memory LRU for history blob payloads (#134 proposal 8). */
+export const DEFAULT_MAX_HISTORY_BLOB_CACHE = 64;
+
+export interface CachedHistoryBlob {
+  readonly kind: string;
+  readonly payload: unknown;
+  readonly sizeBytes: number;
+  readonly createdTs: TimestampMs;
+}
+
 interface WorkspaceState {
   hostKey: string;
   branch: string;
@@ -106,6 +154,25 @@ function stableStringify(value: unknown): string {
 
 function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
+}
+
+/** Semantic entry identity used for commit-level `entriesHash` (unchanged from the legacy format). */
+function semanticEntryJson(entry: SpatialWorkspaceEntry): string {
+  return stableStringify({ entryId: entry.entryId, op: entry.op, semanticAnchor: entry.semanticAnchor });
+}
+
+/**
+ * Content address of one immutable workspace entry: `spatial_objects.entry_hash`.
+ * Timestamps are included so reloading a manifest restores the entry losslessly.
+ */
+export function spatialEntryHash(entry: SpatialWorkspaceEntry): string {
+  return sha256(stableStringify({
+    entryId: entry.entryId,
+    op: entry.op,
+    createdTs: entry.createdTs,
+    updatedTs: entry.updatedTs,
+    semanticAnchor: entry.semanticAnchor,
+  }));
 }
 
 function cloneEntry(entry: SpatialWorkspaceEntry): SpatialWorkspaceEntry {
@@ -126,17 +193,53 @@ export class InMemorySpatialLayerFS {
   protected readonly heads = new Map<string, string>();
   private readonly workspaces = new Map<string, WorkspaceState>();
   protected readonly states = new Map<string, VersionedSpatialState>();
-  private readonly historyBlobs = new Map<string, { readonly kind: string; readonly payload: unknown; readonly sizeBytes: number; readonly createdTs: TimestampMs }>();
+  protected readonly historyBlobs = new Map<string, CachedHistoryBlob>();
+  /** In-memory mirror of the content-addressed `spatial_objects` entry map. */
+  protected readonly entryObjects = new Map<string, SpatialWorkspaceEntry>();
+  private readonly entryDigests = new WeakMap<SpatialWorkspaceEntry, { entryHash: string; semanticJson: string; objectJson: string }>();
 
-  constructor(protected readonly maxUndoDepth = DEFAULT_MAX_UNDO_DEPTH) {
+  constructor(
+    protected readonly maxUndoDepth = DEFAULT_MAX_UNDO_DEPTH,
+    protected readonly maxHistoryBlobCache = DEFAULT_MAX_HISTORY_BLOB_CACHE,
+  ) {
     if (!Number.isInteger(maxUndoDepth) || maxUndoDepth <= 0) {
       throw new Error(`maxUndoDepth must be a positive integer, got ${maxUndoDepth}`);
+    }
+    if (!Number.isInteger(maxHistoryBlobCache) || maxHistoryBlobCache <= 0) {
+      throw new Error(`maxHistoryBlobCache must be a positive integer, got ${maxHistoryBlobCache}`);
     }
   }
 
   /** Hooks overridden by durable implementations to lazy-load host-scoped rows. */
   protected ensureHostLoaded(_hostKey: string): void {}
   protected ensureAllHostsLoaded(): void {}
+
+  /** Per-object identity cache: hashing large card JSON happens once per immutable entry object. */
+  protected entryDigest(entry: SpatialWorkspaceEntry): { entryHash: string; semanticJson: string; objectJson: string } {
+    const cached = this.entryDigests.get(entry);
+    if (cached) return cached;
+    const digest = {
+      entryHash: spatialEntryHash(entry),
+      semanticJson: semanticEntryJson(entry),
+      objectJson: JSON.stringify(entry),
+    };
+    this.entryDigests.set(entry, digest);
+    return digest;
+  }
+
+  /** Commit-level entriesHash keeps the legacy formula (ordered semantic entry JSON). */
+  private entriesHashOf(entries: readonly SpatialWorkspaceEntry[]): string {
+    return sha256(`[${entries.map((entry) => this.entryDigest(entry).semanticJson).join(',')}]`);
+  }
+
+  /** Content-addressed interning: equal entries across commits/branches share one object. */
+  protected internEntry(entry: SpatialWorkspaceEntry): SpatialWorkspaceEntry {
+    const { entryHash } = this.entryDigest(entry);
+    const existing = this.entryObjects.get(entryHash);
+    if (existing) return existing;
+    this.entryObjects.set(entryHash, entry);
+    return entry;
+  }
 
   /** Bounded undo history (issue #115): streaming deltas push one undo entry per token,
    * so an unbounded stack grew linearly with streamed content for the whole session. */
@@ -158,7 +261,7 @@ export class InMemorySpatialLayerFS {
         hostKey,
         branch,
         ...(headId ? { baseCommitId: headId } : {}),
-        entries: new Map((base?.entries ?? []).map((entry) => [entry.entryId, cloneEntry(entry)])),
+        entries: new Map((base?.entries ?? []).map((entry) => [entry.entryId, this.internEntry(entry)])),
         undoStack: [],
       };
       this.workspaces.set(key, workspace);
@@ -315,16 +418,14 @@ export class InMemorySpatialLayerFS {
         return { commit: unchanged, alreadyExisted: true };
       }
     }
-    const entries = [...workspace.entries.values()].map(cloneEntry);
+    // Entry objects are immutable (applyFast always replaces them), so commits share
+    // references and equal entries are interned by their content hash.
+    const entries = [...workspace.entries.values()].map((entry) => this.internEntry(entry));
+    for (const entry of entries) workspace.entries.set(entry.entryId, entry);
     // Content addressing deliberately excludes wall-clock timestamps and labels: two
     // identical spatial snapshots must dedupe to the same immutable object even when
     // they were produced at different times or on different branch names.
-    const entriesCanonical = stableStringify(entries.map((entry) => ({
-      entryId: entry.entryId,
-      op: entry.op,
-      semanticAnchor: entry.semanticAnchor,
-    })));
-    const entriesHash = sha256(entriesCanonical);
+    const entriesHash = this.entriesHashOf(entries);
     if (workspace.baseCommitId) {
       const base = this.commits.get(workspace.baseCommitId);
       if (base?.entriesHash === entriesHash) {
@@ -379,12 +480,211 @@ export class InMemorySpatialLayerFS {
         hostKey,
         branch: toBranch,
         ...(source.baseCommitId ? { baseCommitId: source.baseCommitId } : {}),
-        entries: new Map([...source.entries].map(([id, entry]) => [id, cloneEntry(entry)])),
+        // Copy-on-write: the branch shares immutable entry references until its own
+        // applyFast replaces a map slot; edits on one branch never mutate the other.
+        entries: new Map(source.entries),
         undoStack: [],
       });
     }
     return true;
   }
+
+  /**
+   * Entry-level 3-Way merge (#134 proposal 8): merge `sourceBranch` into `targetBranch`.
+   * The common ancestor is found by walking `parentCommitId`; entries are compared by
+   * their content hash (`entry_hash`). Non-overlapping changes are auto-merged into a
+   * new commit on the target branch. Overlapping changes never overwrite anything and
+   * are returned as a structured conflict list; pass `options.resolutions` to decide.
+   */
+  merge(hostKey: string, sourceBranch: string, targetBranch: string, options: SpatialMergeOptions = {}): SpatialMergeResult {
+    this.ensureHostLoaded(hostKey);
+    const sourceKey = workspaceKey(hostKey, sourceBranch);
+    const targetKey = workspaceKey(hostKey, targetBranch);
+    const sourceHead = this.heads.get(sourceKey);
+    const targetHead = this.heads.get(targetKey);
+    const blocked = {
+      ok: false,
+      alreadyUpToDate: false,
+      conflicts: [] as readonly SpatialMergeConflict[],
+      ...(sourceHead ? { sourceCommitId: sourceHead } : {}),
+      ...(targetHead ? { targetCommitId: targetHead } : {}),
+    };
+    if (sourceBranch === targetBranch) return { ...blocked, reason: 'same-branch' };
+    if (!sourceHead || !this.commits.has(sourceHead)) return { ...blocked, reason: 'missing-source-branch' };
+    if (!targetHead || !this.commits.has(targetHead)) return { ...blocked, reason: 'missing-target-branch' };
+    const targetWorkspace = this.workspaces.get(targetKey);
+    if (targetWorkspace && targetWorkspace.undoStack.length > 0) {
+      // A merge would replace uncommitted workspace edits: block instead of losing them.
+      return { ...blocked, reason: 'target-has-uncommitted-changes' };
+    }
+
+    const targetAncestors = new Set<string>();
+    for (let id: string | undefined = targetHead; id; id = this.commits.get(id)?.parentCommitId) {
+      if (targetAncestors.has(id)) break;
+      targetAncestors.add(id);
+    }
+    if (targetAncestors.has(sourceHead)) {
+      return { ...blocked, ok: true, alreadyUpToDate: true };
+    }
+    let baseId: string | undefined;
+    for (let id: string | undefined = sourceHead; id; id = this.commits.get(id)?.parentCommitId) {
+      if (targetAncestors.has(id)) { baseId = id; break; }
+    }
+    if (!baseId) return { ...blocked, reason: 'no-common-ancestor' };
+
+    const sourceCommit = this.commits.get(sourceHead)!;
+    if (baseId === targetHead) {
+      // Fast-forward: the target has no changes the source lacks.
+      this.heads.set(targetKey, sourceHead);
+      this.persistBranchHead(hostKey, targetBranch, sourceHead);
+      if (targetWorkspace) {
+        targetWorkspace.entries = new Map(sourceCommit.entries.map((entry) => [entry.entryId, entry]));
+        targetWorkspace.baseCommitId = sourceHead;
+        targetWorkspace.undoStack.length = 0;
+      }
+      return {
+        ok: true,
+        alreadyUpToDate: false,
+        conflicts: [],
+        baseCommitId: baseId,
+        sourceCommitId: sourceHead,
+        targetCommitId: targetHead,
+        mergeCommit: sourceCommit,
+        entries: sourceCommit.entries.map(cloneEntry),
+      };
+    }
+
+    const baseCommit = this.commits.get(baseId)!;
+    const targetCommit = this.commits.get(targetHead)!;
+    const baseEntries = new Map(baseCommit.entries.map((entry) => [entry.entryId, entry]));
+    const sourceEntries = new Map(sourceCommit.entries.map((entry) => [entry.entryId, entry]));
+    const targetEntries = new Map(targetCommit.entries.map((entry) => [entry.entryId, entry]));
+    const entryIds = new Set<string>([
+      ...baseCommit.entries.map((entry) => entry.entryId),
+      ...sourceCommit.entries.map((entry) => entry.entryId),
+      ...targetCommit.entries.map((entry) => entry.entryId),
+    ]);
+    const hashOf = (entry: SpatialWorkspaceEntry | undefined): string | undefined =>
+      entry ? this.entryDigest(entry).entryHash : undefined;
+    const picked = new Map<string, SpatialWorkspaceEntry | undefined>();
+    const conflicts: SpatialMergeConflict[] = [];
+    const resolutions = options.resolutions ?? {};
+    for (const entryId of entryIds) {
+      const baseEntry = baseEntries.get(entryId);
+      const sourceEntry = sourceEntries.get(entryId);
+      const targetEntry = targetEntries.get(entryId);
+      const baseHash = hashOf(baseEntry);
+      const sourceHash = hashOf(sourceEntry);
+      const targetHash = hashOf(targetEntry);
+      if (sourceHash === targetHash) { picked.set(entryId, targetEntry); continue; }
+      if (sourceHash === baseHash) { picked.set(entryId, targetEntry); continue; }
+      if (targetHash === baseHash) { picked.set(entryId, sourceEntry); continue; }
+      // Both branches may have made the same semantic change at different timestamps:
+      // the entry hashes differ (timestamps are part of the object address) but the
+      // entry-level semantic JSON is identical, so there is nothing to conflict over.
+      if (
+        sourceEntry && targetEntry
+        && this.entryDigest(sourceEntry).semanticJson === this.entryDigest(targetEntry).semanticJson
+      ) {
+        picked.set(entryId, targetEntry);
+        continue;
+      }
+      // Both sides changed the same entry differently (including add/add and delete/modify).
+      const resolution = resolutions[entryId];
+      if (resolution === 'source') { picked.set(entryId, sourceEntry); continue; }
+      if (resolution === 'target') { picked.set(entryId, targetEntry); continue; }
+      const kind: SpatialMergeConflictKind = !baseEntry
+        ? 'both-added'
+        : !sourceEntry
+          ? 'source-deleted'
+          : !targetEntry
+            ? 'target-deleted'
+            : 'both-modified';
+      conflicts.push({
+        entryId,
+        kind,
+        ...(baseHash ? { baseHash } : {}),
+        ...(sourceHash ? { sourceHash } : {}),
+        ...(targetHash ? { targetHash } : {}),
+        ...(baseEntry ? { base: cloneEntry(baseEntry) } : {}),
+        ...(sourceEntry ? { source: cloneEntry(sourceEntry) } : {}),
+        ...(targetEntry ? { target: cloneEntry(targetEntry) } : {}),
+      });
+    }
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        alreadyUpToDate: false,
+        conflicts,
+        baseCommitId: baseId,
+        sourceCommitId: sourceHead,
+        targetCommitId: targetHead,
+        reason: 'conflicts',
+      };
+    }
+
+    const order = new Set<string>([
+      ...targetCommit.entries.map((entry) => entry.entryId),
+      ...sourceCommit.entries.map((entry) => entry.entryId),
+      ...picked.keys(),
+    ]);
+    const mergedEntries: SpatialWorkspaceEntry[] = [];
+    for (const entryId of order) {
+      const entry = picked.get(entryId);
+      if (entry) mergedEntries.push(this.internEntry(entry));
+    }
+    const entriesHash = this.entriesHashOf(mergedEntries);
+    if (entriesHash === targetCommit.entriesHash) {
+      return {
+        ok: true,
+        alreadyUpToDate: true,
+        conflicts: [],
+        baseCommitId: baseId,
+        sourceCommitId: sourceHead,
+        targetCommitId: targetHead,
+      };
+    }
+
+    const commitId = sha256(stableStringify({ hostKey, parentCommitId: targetHead, entriesHash }));
+    let mergeCommit = this.commits.get(commitId);
+    let created = false;
+    if (!mergeCommit) {
+      mergeCommit = {
+        commitId,
+        hostKey,
+        branch: targetBranch,
+        parentCommitId: targetHead,
+        label: options.label ?? `merge ${sourceBranch} into ${targetBranch}`,
+        entriesHash,
+        entries: mergedEntries,
+        createdTs: options.nowTs ?? Date.now(),
+      };
+      this.commits.set(commitId, mergeCommit);
+      created = true;
+    }
+    this.heads.set(targetKey, commitId);
+    let workspace = targetWorkspace;
+    if (!workspace) {
+      workspace = { hostKey, branch: targetBranch, entries: new Map(), undoStack: [] };
+      this.workspaces.set(targetKey, workspace);
+    }
+    workspace.entries = new Map(mergedEntries.map((entry) => [entry.entryId, entry]));
+    workspace.baseCommitId = commitId;
+    workspace.undoStack.length = 0;
+    if (created) this.persistCommit(mergeCommit);
+    else this.persistBranchHead(hostKey, targetBranch, commitId);
+    return {
+      ok: true,
+      alreadyUpToDate: false,
+      conflicts: [],
+      baseCommitId: baseId,
+      sourceCommitId: sourceHead,
+      targetCommitId: targetHead,
+      mergeCommit,
+      entries: mergedEntries.map(cloneEntry),
+    };
+  }
+
 
   status(hostKey: string, branch = 'main'): SpatialWorkspaceStatus | undefined {
     this.ensureHostLoaded(hostKey);
@@ -479,15 +779,47 @@ export class InMemorySpatialLayerFS {
       createdTs: nowTs,
     };
     if (!this.historyBlobs.has(blobHash)) {
-      this.historyBlobs.set(blobHash, { kind, payload, sizeBytes: ref.sizeBytes, createdTs: nowTs });
+      this.rememberHistoryBlob(blobHash, { kind, payload, sizeBytes: ref.sizeBytes, createdTs: nowTs });
       this.persistHistoryBlob(ref, payload);
+    } else {
+      this.touchHistoryBlob(blobHash);
     }
     return ref;
   }
 
-  getHistoryBlob<T = unknown>(blobHash: string): T | undefined {
-    return this.historyBlobs.get(blobHash)?.payload as T | undefined;
+  /** Insert/refresh at the MRU end and evict the oldest blobs beyond the fixed capacity. */
+  private rememberHistoryBlob(blobHash: string, blob: CachedHistoryBlob): void {
+    if (this.historyBlobs.has(blobHash)) this.historyBlobs.delete(blobHash);
+    this.historyBlobs.set(blobHash, blob);
+    while (this.historyBlobs.size > this.maxHistoryBlobCache) {
+      const oldest = this.historyBlobs.keys().next().value;
+      if (oldest === undefined) break;
+      this.historyBlobs.delete(oldest);
+    }
   }
+
+  private touchHistoryBlob(blobHash: string): void {
+    const blob = this.historyBlobs.get(blobHash);
+    if (!blob) return;
+    this.historyBlobs.delete(blobHash);
+    this.historyBlobs.set(blobHash, blob);
+  }
+
+  getHistoryBlob<T = unknown>(blobHash: string): T | undefined {
+    const cached = this.historyBlobs.get(blobHash);
+    if (cached) {
+      this.touchHistoryBlob(blobHash);
+      return cached.payload as T | undefined;
+    }
+    // Cold (LRU-evicted) blobs reload on demand from the durable implementation.
+    const loaded = this.loadHistoryBlob(blobHash);
+    if (!loaded) return undefined;
+    this.rememberHistoryBlob(blobHash, loaded);
+    return loaded.payload as T | undefined;
+  }
+
+  /** Databases override this to reload an LRU-evicted blob from `history_blobs`. */
+  protected loadHistoryBlob(_blobHash: string): CachedHistoryBlob | undefined { return undefined; }
 
   listHistoryBlobs(kind?: string, offset = 0, limit = 50): HistoryBlobPage {
     const entries = [...this.historyBlobs.entries()]
@@ -516,9 +848,40 @@ export class InMemorySpatialLayerFS {
 }
 
 /** Durable single-file SQLite Spatial LayerFS. Commits are loaded eagerly so remount is a memory lookup (~50ms). */
-export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemorySpatialLayerFS> {
+export async function openSqliteSpatialLayerFS(
+  dbPath: string,
+  options: { readonly maxUndoDepth?: number; readonly maxHistoryBlobCache?: number } = {},
+): Promise<InMemorySpatialLayerFS> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(dbPath);
+  // Migrate the pre-#134 spatial_objects(content_hash, json) snapshot cache into the new
+  // entry-level (entry_hash, op_json) table. `spatial_commits.entries_json` keeps the
+  // legacy full-array read path, so even an unmigrated object row is recoverable.
+  const legacyObjectColumns = db.prepare('PRAGMA table_info(spatial_objects)').all() as Array<{ name: string }>;
+  if (legacyObjectColumns.length > 0 && !legacyObjectColumns.some((column) => column.name === 'entry_hash')) {
+    const legacyRows = db.prepare('SELECT json FROM spatial_objects').all() as Array<{ json: string }>;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE spatial_objects RENAME TO spatial_objects_legacy');
+      db.exec('CREATE TABLE spatial_objects (entry_hash TEXT PRIMARY KEY, op_json TEXT NOT NULL)');
+      const insertObject = db.prepare('INSERT OR IGNORE INTO spatial_objects (entry_hash, op_json) VALUES (?, ?)');
+      for (const legacy of legacyRows) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(legacy.json); } catch { continue; }
+        if (!Array.isArray(parsed)) continue;
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object' || typeof (item as { entryId?: unknown }).entryId !== 'string') continue;
+          const entry = item as SpatialWorkspaceEntry;
+          insertObject.run(spatialEntryHash(entry), JSON.stringify(entry));
+        }
+      }
+      db.exec('DROP TABLE spatial_objects_legacy');
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
   // No locking_mode=EXCLUSIVE (issue #65 P1): WAL already gives snapshot isolation for
   // readers while a writer commits; EXCLUSIVE only bought contention for other processes.
   db.exec(`
@@ -528,8 +891,8 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
     -- instead of failing instantly with SQLITE_BUSY.
     PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS spatial_objects (
-      content_hash TEXT PRIMARY KEY,
-      json TEXT NOT NULL
+      entry_hash TEXT PRIMARY KEY,
+      op_json TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS spatial_commits (
       commit_id TEXT PRIMARY KEY,
@@ -581,6 +944,8 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
     insertCommit: `INSERT OR IGNORE INTO spatial_commits
       (commit_id, host_key, branch, parent_commit_id, label, entries_hash, entries_json, created_ts)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    insertObject: 'INSERT OR IGNORE INTO spatial_objects (entry_hash, op_json) VALUES (?, ?)',
+    selectObject: 'SELECT op_json FROM spatial_objects WHERE entry_hash = ?',
     upsertHead: `INSERT INTO spatial_heads (host_key, branch, commit_id) VALUES (?, ?, ?)
       ON CONFLICT(host_key, branch) DO UPDATE SET commit_id = excluded.commit_id`,
     upsertState: `INSERT INTO spatial_state (host_key, branch, version, state_json, updated_ts) VALUES (?, ?, ?, ?, ?)
@@ -596,7 +961,7 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
       WHERE host_key = ? AND branch = ? AND version = ?`,
     selectState: 'SELECT * FROM spatial_state WHERE host_key = ? AND branch = ?',
     insertBlob: 'INSERT OR IGNORE INTO history_blobs (blob_hash, kind, payload_json, size_bytes, created_ts) VALUES (?, ?, ?, ?, ?)',
-    selectBlob: 'SELECT payload_json FROM history_blobs WHERE blob_hash = ?',
+    selectBlob: 'SELECT payload_json, kind, size_bytes, created_ts FROM history_blobs WHERE blob_hash = ?',
     listBlobsByKind: 'SELECT blob_hash, kind, size_bytes, created_ts FROM history_blobs WHERE kind = ? ORDER BY created_ts DESC LIMIT ? OFFSET ?',
     listBlobs: 'SELECT blob_hash, kind, size_bytes, created_ts FROM history_blobs ORDER BY created_ts DESC LIMIT ? OFFSET ?',
     selectCommitsByHost: 'SELECT * FROM spatial_commits WHERE host_key = ? ORDER BY created_ts ASC',
@@ -614,20 +979,51 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
     entries_json: string;
     created_ts: number;
   };
-  const rowToCommit = (row: CommitRow): SpatialCommit => ({
-    commitId: row.commit_id,
-    hostKey: row.host_key,
-    branch: row.branch,
-    ...(row.parent_commit_id ? { parentCommitId: row.parent_commit_id } : {}),
-    label: row.label,
-    entriesHash: row.entries_hash,
-    entries: JSON.parse(row.entries_json) as SpatialWorkspaceEntry[],
-    createdTs: row.created_ts,
-  });
-
   class SqliteSpatialLayerFS extends InMemorySpatialLayerFS {
     private readonly loadedHostKeys = new Set<string>();
     private allHostKeysLoaded = false;
+
+    /** Resolve a commit row: legacy rows hold the full entries array, new rows a
+     *  lightweight entryId -> entry_hash manifest pointing into spatial_objects. */
+    private resolveCommitRow(row: CommitRow): SpatialCommit {
+      const parsed = JSON.parse(row.entries_json) as unknown;
+      let entries: SpatialWorkspaceEntry[];
+      if (Array.isArray(parsed)) {
+        entries = parsed as SpatialWorkspaceEntry[];
+      } else if (parsed && typeof parsed === 'object') {
+        entries = [];
+        for (const [entryId, entryHash] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof entryHash !== 'string') continue;
+          const entry = this.resolveEntryObject(entryHash);
+          if (!entry) throw new Error(`spatial_objects missing ${entryHash} for entry ${entryId} in commit ${row.commit_id}`);
+          if (entry.entryId === entryId) entries.push(entry);
+        }
+      } else {
+        entries = [];
+      }
+      return {
+        commitId: row.commit_id,
+        hostKey: row.host_key,
+        branch: row.branch,
+        ...(row.parent_commit_id ? { parentCommitId: row.parent_commit_id } : {}),
+        label: row.label,
+        entriesHash: row.entries_hash,
+        entries,
+        createdTs: row.created_ts,
+      };
+    }
+
+    private resolveEntryObject(entryHash: string): SpatialWorkspaceEntry | undefined {
+      const cached = this.entryObjects.get(entryHash);
+      if (cached) return cached;
+      const row = prepared(SQL.selectObject).get(entryHash) as { op_json: string } | undefined;
+      if (!row) return undefined;
+      const entry = JSON.parse(row.op_json) as SpatialWorkspaceEntry;
+      // Seed the digest cache so an immediate re-commit never re-hashes the payload.
+      this.entryDigest(entry);
+      this.entryObjects.set(entryHash, entry);
+      return entry;
+    }
 
     /** Lazy-load commits/heads per hostKey instead of parsing the entire DB at open (issue #105). */
     private loadHost(hostKey: string): void {
@@ -635,7 +1031,7 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
       this.loadedHostKeys.add(hostKey);
       const rows = prepared(SQL.selectCommitsByHost).all(hostKey) as CommitRow[];
       for (const row of rows) {
-        if (!this.commits.has(row.commit_id)) this.commits.set(row.commit_id, rowToCommit(row));
+        if (!this.commits.has(row.commit_id)) this.commits.set(row.commit_id, this.resolveCommitRow(row));
       }
       const heads = prepared(SQL.selectHeadsByHost).all(hostKey) as Array<{ host_key: string; branch: string; commit_id: string }>;
       for (const head of heads) {
@@ -655,12 +1051,18 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
     }
 
     protected override persistCommit(commit: SpatialCommit): void {
-      const entriesJson = JSON.stringify(commit.entries);
-      // Commits + head commit atomically (issue #65 P1). The entries JSON lives on the
-      // commit row only — the legacy spatial_objects copy was pure double storage
-      // (issue #105) and is no longer written.
+      // Entry-level content-addressed dedupe (#134 proposal 8): one row per immutable
+      // entry object, while the commit row keeps only the lightweight entryId ->
+      // entry_hash manifest (legacy commits still hold a full entries_json array).
+      const manifest: Record<string, string> = {};
+      for (const entry of commit.entries) manifest[entry.entryId] = this.entryDigest(entry).entryHash;
+      const manifestJson = JSON.stringify(manifest);
       db.exec('BEGIN IMMEDIATE');
       try {
+        for (const entry of commit.entries) {
+          const digest = this.entryDigest(entry);
+          prepared(SQL.insertObject).run(digest.entryHash, digest.objectJson);
+        }
         prepared(SQL.insertCommit).run(
           commit.commitId,
           commit.hostKey,
@@ -668,7 +1070,7 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
           commit.parentCommitId ?? null,
           commit.label,
           commit.entriesHash,
-          entriesJson,
+          manifestJson,
           commit.createdTs,
         );
         prepared(SQL.upsertHead).run(commit.hostKey, commit.branch, commit.commitId);
@@ -770,8 +1172,21 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
     }
 
     override getHistoryBlob<T = unknown>(blobHash: string): T | undefined {
-      const row = prepared(SQL.selectBlob).get(blobHash) as { payload_json: string } | undefined;
-      return row ? JSON.parse(row.payload_json) as T : undefined;
+      return super.getHistoryBlob<T>(blobHash);
+    }
+
+    /** LRU-evicted history blobs come back from SQLite only when they are read again. */
+    protected override loadHistoryBlob(blobHash: string): CachedHistoryBlob | undefined {
+      const row = prepared(SQL.selectBlob).get(blobHash) as
+        | { payload_json: string; kind: string; size_bytes: number; created_ts: number }
+        | undefined;
+      if (!row) return undefined;
+      return {
+        kind: row.kind,
+        payload: JSON.parse(row.payload_json) as unknown,
+        sizeBytes: row.size_bytes,
+        createdTs: row.created_ts,
+      };
     }
 
     override listHistoryBlobs(kind?: string, offset = 0, limit = 50): HistoryBlobPage {
@@ -805,5 +1220,5 @@ export async function openSqliteSpatialLayerFS(dbPath: string): Promise<InMemory
   // Host-scoped lazy loading (issue #105): opening the DB no longer parses every
   // persisted commit JSON; rows load on the first access for their hostKey, and
   // full listings load all hosts once.
-  return new SqliteSpatialLayerFS();
+  return new SqliteSpatialLayerFS(options.maxUndoDepth, options.maxHistoryBlobCache);
 }

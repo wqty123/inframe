@@ -226,6 +226,75 @@ export interface AttentionEngineOptions {
   readonly maxBufferedSignals?: number;
   readonly eyeVoiceLeadMs?: number;
   readonly minGazeConfidence?: number;
+  /** Threshold (ms) for the gaze-free scroll-dwell blockage fallback. Default 2500. */
+  readonly scrollBlockageDwellMs?: number;
+}
+
+/**
+ * Scroll activity channel (#132 proposals 4/5): emitted for wheel/touch/keyboard
+ * scrolling. `deltaX`/`deltaY` are optional; a signal with both deltas explicitly
+ * set to zero is treated as a no-op and does not reset the scroll-dwell timer.
+ */
+export interface ScrollAttentionSignal {
+  readonly kind: 'scroll';
+  readonly ts: TimestampMs;
+  readonly deltaX?: number;
+  readonly deltaY?: number;
+}
+
+/**
+ * Scroll-hesitation channel (#132 proposals 4/5): reports how long the viewport
+ * has stayed at the same scroll offset. When `dwellMs` is omitted, the engine
+ * derives the dwell from the elapsed time since `ts`. Any later scroll activity
+ * invalidates the report.
+ */
+export interface ScrollHesitationAttentionSignal {
+  readonly kind: 'scroll_hesitation';
+  readonly ts: TimestampMs;
+  readonly dwellMs?: number;
+}
+
+/**
+ * AttentionEngine input union: every existing channel from types.ts plus the
+ * gaze-free scroll fallback channels introduced in #132.
+ */
+export type AttentionSignalInput = AttentionSignal | ScrollAttentionSignal | ScrollHesitationAttentionSignal;
+
+/** Evidence family that produced (or best explained) the blockage result. */
+export type CognitiveBlockageSource = 'gaze' | 'scroll' | 'pointer' | 'none';
+
+export interface CognitiveBlockageDetection {
+  readonly detected: boolean;
+  readonly regressionSaccades: number;
+  /** Gaze dwell when gaze is available, otherwise the derived scroll dwell. */
+  readonly dwellMs: number;
+  readonly source: CognitiveBlockageSource;
+  readonly scrollDwellMs: number;
+  readonly pointerMicroMovement: boolean;
+}
+
+// Gaze path constants (unchanged since #66/#78/#95).
+const GAZE_BLOCKAGE_WINDOW_MS = 2_000;
+const GAZE_BLOCKAGE_DWELL_MS = 2_500;
+// Gaze-free fallback (#132): secondary evidence for no-camera / weak-light use.
+const DEFAULT_SCROLL_BLOCKAGE_DWELL_MS = 2_500;
+/** A last-scroll or hesitation timestamp older than this is no longer evidence. */
+const SCROLL_EVIDENCE_TTL_MS = 10_000;
+/** Scroll activity within this window suppresses the pointer fallback. */
+const SCROLL_ACTIVE_WINDOW_MS = 750;
+const POINTER_MICRO_LOOKBACK_MS = 3_000;
+const POINTER_MICRO_MIN_SPAN_MS = 1_500;
+const POINTER_MICRO_MAX_SPREAD_PX = 18;
+const POINTER_MICRO_MIN_PATH_PX = 18;
+const POINTER_MICRO_MIN_SAMPLES = 4;
+
+function scrollSignalShowsMovement(signal: ScrollAttentionSignal): boolean {
+  // A bare {kind:'scroll', ts} still means the user scrolled; only explicit
+  // zero deltas (e.g. a wheel event that produced no motion) are a no-op.
+  if (signal.deltaX === undefined && signal.deltaY === undefined) return true;
+  const dx = signal.deltaX ?? 0;
+  const dy = signal.deltaY ?? 0;
+  return Number.isFinite(dx) && Number.isFinite(dy) && (dx !== 0 || dy !== 0);
 }
 
 /**
@@ -236,13 +305,17 @@ export class AttentionEngine {
   private readonly windowMs: number;
   private readonly eyeVoiceLeadMs: number;
   private readonly minGazeConfidence: number;
-  private readonly signals: RingBuffer<AttentionSignal>;
+  private readonly scrollBlockageDwellMs: number;
+  private readonly signals: RingBuffer<AttentionSignalInput>;
   private readonly fixations = new RingBuffer<Fixation>(128);
   private readonly deicticRefs = new RingBuffer<DeicticRef>(32);
+  private readonly pointerSamples = new RingBuffer<{ x: number; y: number; ts: TimestampMs }>(512);
 
   private lastPointer: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastSelection: { x: number; y: number; ts: TimestampMs } | null = null;
   private lastGaze: { x: number; y: number; confidence: number; sigmaPx: number; dwellMs: number; ts: TimestampMs } | null = null;
+  private lastScrollActivityTs: TimestampMs | null = null;
+  private lastScrollHesitation: { ts: TimestampMs; dwellMs: number } | null = null;
   /** Newest timestamp observed across ingested signals (expiry guard for late utterances). */
   private latestObservedTs: TimestampMs | null = null;
 
@@ -254,16 +327,18 @@ export class AttentionEngine {
     // ordinary lighting. The engine default must not contradict that upstream decision —
     // silent downstream drops at 0.65 previously ate nearly every valid sample.
     this.minGazeConfidence = options.minGazeConfidence ?? 0.15;
-    this.signals = new RingBuffer<AttentionSignal>(options.maxBufferedSignals ?? 4096);
+    this.scrollBlockageDwellMs = options.scrollBlockageDwellMs ?? DEFAULT_SCROLL_BLOCKAGE_DWELL_MS;
+    this.signals = new RingBuffer<AttentionSignalInput>(options.maxBufferedSignals ?? 4096);
   }
 
-  ingest(signal: AttentionSignal): void {
+  ingest(signal: AttentionSignalInput): void {
     const ts = signal.kind === 'utterance' ? signal.spokenTs : signal.ts;
     if (Number.isFinite(ts) && (this.latestObservedTs === null || ts > this.latestObservedTs)) {
       this.latestObservedTs = ts;
     }
     if (signal.kind === 'pointer') {
       this.lastPointer = { x: signal.x, y: signal.y, ts };
+      this.pointerSamples.push({ x: signal.x, y: signal.y, ts });
     } else if (signal.kind === 'selection') {
       this.lastSelection = { x: signal.x, y: signal.y, ts };
     } else if (signal.kind === 'gaze') {
@@ -275,6 +350,14 @@ export class AttentionEngine {
         sigmaPx: signal.sigmaPx,
         dwellMs: signal.dwellMs,
         ts,
+      };
+    } else if (signal.kind === 'scroll') {
+      if (scrollSignalShowsMovement(signal)) this.lastScrollActivityTs = ts;
+    } else if (signal.kind === 'scroll_hesitation') {
+      const dwellMs = signal.dwellMs;
+      this.lastScrollHesitation = {
+        ts,
+        dwellMs: typeof dwellMs === 'number' && Number.isFinite(dwellMs) ? Math.max(0, dwellMs) : 0,
       };
     } else if (signal.kind === 'utterance') {
       this.bindUtterance(signal.phrase, signal.spokenTs);
@@ -423,11 +506,7 @@ export class AttentionEngine {
   detectCognitiveBlockage(
     nowTs = Date.now(),
     sharedTrail?: ReadonlyArray<{ x: number; y: number; confidence: number; ts: TimestampMs }>,
-  ): {
-    readonly detected: boolean;
-    readonly regressionSaccades: number;
-    readonly dwellMs: number;
-  } {
+  ): CognitiveBlockageDetection {
     // Reuse the caller's gaze trail when provided (issue #95): one observe call
     // otherwise materialized the same ring buffer for pronouns and blockage scoring.
     const trail = sharedTrail ?? this.gazeTrail(2_000, nowTs);
@@ -458,12 +537,86 @@ export class AttentionEngine {
       previousY = sample.y;
       previousTs = sample.ts;
     }
-    const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= 2_000 ? this.lastGaze.dwellMs : 0;
+    const recentGaze = (this.lastGaze !== null && nowTs - this.lastGaze.ts <= GAZE_BLOCKAGE_WINDOW_MS)
+      || trail.some((sample) => nowTs - sample.ts <= GAZE_BLOCKAGE_WINDOW_MS);
+    if (recentGaze) {
+      // Gaze path: identical thresholds and semantics to the original heuristic.
+      const dwellMs = this.lastGaze && nowTs - this.lastGaze.ts <= GAZE_BLOCKAGE_WINDOW_MS ? this.lastGaze.dwellMs : 0;
+      return {
+        detected: reversals >= 3 || dwellMs >= GAZE_BLOCKAGE_DWELL_MS,
+        regressionSaccades: reversals,
+        dwellMs,
+        source: 'gaze',
+        scrollDwellMs: 0,
+        pointerMicroMovement: false,
+      };
+    }
+
+    // Gaze-free fallback (#132 proposals 4/5): a missing camera, weak light or
+    // dropped low-confidence gaze must not silently disable blockage detection.
+    // Sustained scroll dwell and pointer micro-movement (jitter without traversal)
+    // stand in for the gaze-dwell / regression-saccade evidence.
+    const scrollDwellMs = this.computeScrollDwellMs(nowTs);
+    const scrollActive = this.lastScrollActivityTs !== null
+      && nowTs - this.lastScrollActivityTs >= 0
+      && nowTs - this.lastScrollActivityTs <= SCROLL_ACTIVE_WINDOW_MS;
+    const pointerMicroMovement = !scrollActive && this.hasPointerMicroMovement(nowTs);
+    const scrollDetected = scrollDwellMs >= this.scrollBlockageDwellMs;
+    const detected = scrollDetected || pointerMicroMovement;
     return {
-      detected: reversals >= 3 || dwellMs >= 2_500,
+      detected,
       regressionSaccades: reversals,
-      dwellMs,
+      dwellMs: scrollDwellMs,
+      source: detected ? (scrollDetected ? 'scroll' : 'pointer') : scrollDwellMs > 0 ? 'scroll' : 'none',
+      scrollDwellMs,
+      pointerMicroMovement,
     };
+  }
+
+  /** Dwell accumulated at the same scroll offset, from explicit hesitation reports and/or the last scroll activity. */
+  private computeScrollDwellMs(nowTs: TimestampMs): number {
+    let dwellMs = 0;
+    const hesitation = this.lastScrollHesitation;
+    if (hesitation && nowTs - hesitation.ts >= 0 && nowTs - hesitation.ts <= SCROLL_EVIDENCE_TTL_MS) {
+      const invalidatedByScroll = this.lastScrollActivityTs !== null && this.lastScrollActivityTs > hesitation.ts;
+      if (!invalidatedByScroll) dwellMs = Math.max(dwellMs, hesitation.dwellMs + Math.max(0, nowTs - hesitation.ts));
+    }
+    const lastScroll = this.lastScrollActivityTs;
+    if (lastScroll !== null) {
+      const age = nowTs - lastScroll;
+      if (age >= 0 && age <= SCROLL_EVIDENCE_TTL_MS) dwellMs = Math.max(dwellMs, age);
+    }
+    return dwellMs;
+  }
+
+  private hasPointerMicroMovement(nowTs: TimestampMs): boolean {
+    const sinceTs = Math.max(nowTs - POINTER_MICRO_LOOKBACK_MS, this.lastScrollActivityTs ?? Number.NEGATIVE_INFINITY);
+    const samples = this.pointerSamples.toArray()
+      .filter((sample) => sample.ts >= sinceTs && sample.ts <= nowTs)
+      .sort((a, b) => a.ts - b.ts);
+    if (samples.length < POINTER_MICRO_MIN_SAMPLES) return false;
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    if (!first || !last || last.ts - first.ts < POINTER_MICRO_MIN_SPAN_MS) return false;
+    let minX = first.x;
+    let maxX = first.x;
+    let minY = first.y;
+    let maxY = first.y;
+    let pathPx = 0;
+    let previous = first;
+    for (let i = 1; i < samples.length; i += 1) {
+      const sample = samples[i];
+      if (!sample) continue;
+      pathPx += Math.hypot(sample.x - previous.x, sample.y - previous.y);
+      minX = Math.min(minX, sample.x);
+      maxX = Math.max(maxX, sample.x);
+      minY = Math.min(minY, sample.y);
+      maxY = Math.max(maxY, sample.y);
+      previous = sample;
+    }
+    const spreadPx = Math.max(maxX - minX, maxY - minY);
+    // Small-area jitter with real path length; purposeful large travel is not a hesitation.
+    return spreadPx <= POINTER_MICRO_MAX_SPREAD_PX && pathPx >= POINTER_MICRO_MIN_PATH_PX;
   }
 
   latestDeicticRef(): DeicticRef | null {
@@ -481,6 +634,9 @@ export class AttentionEngine {
     this.lastPointer = null;
     this.lastSelection = null;
     this.lastGaze = null;
+    this.lastScrollActivityTs = null;
+    this.lastScrollHesitation = null;
+    this.pointerSamples.clear();
     this.latestObservedTs = null;
   }
 }

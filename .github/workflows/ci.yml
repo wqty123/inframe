@@ -1,0 +1,69 @@
+name: inframe CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only token: no job writes to the repository and no secrets are used.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime:
+    name: Runtime build & tests (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies (lockfile-exact)
+        run: npm ci
+
+      - name: Build and test runtime (npm test)
+        run: npm test
+
+  native-win-layer1:
+    name: Native win-layer1 (Rust)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo check
+        working-directory: native/win-layer1
+        run: cargo check --locked
+
+      - name: cargo test --lib
+        working-directory: native/win-layer1
+        run: cargo test --lib --locked
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+
+      - name: Dependency policy gate (deny.toml)
+        working-directory: native/win-layer1
+        run: cargo deny check licenses bans
+
+      - name: Validate Layer 1 host bundle
+        run: py -3 native/win-layer1/scripts/validate-l1-host.py

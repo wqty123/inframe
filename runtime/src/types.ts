@@ -589,6 +589,17 @@ interface PaintUpsertFields {
     /** Persisted live/original toggle state (issue #91): the host page remounts
      * dissolved (showing the untouched original pixels) when true. */
     readonly dissolved?: boolean;
+    /** Optional safe derived-parameter DAG expression map (issue #144 proposal 22). */
+    readonly dependencies?: Readonly<Record<string, string>>;
+    /** Optional bidirectional slider <-> node-axis links. */
+    readonly links?: ReadonlyArray<{
+      readonly sliderId: string;
+      readonly nodeId: string;
+      readonly axis?: 'x' | 'y';
+      readonly invert?: boolean;
+    }>;
+    /** Optional opt-in to append unknown node ids on state updates. */
+    readonly allowDynamicNodes?: boolean;
   };
   /** replace_in_place erases dead pixels underneath with a paper-matched opaque
    * backdrop + feathered edges; margin keeps the default glass surface. */

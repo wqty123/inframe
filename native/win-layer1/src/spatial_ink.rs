@@ -26,20 +26,21 @@
 //! - Pointer moved beyond `INK_ANCHOR_DISTANCE_PX` then Space opens a new anchor
 //!   (multi-point continuation).
 //! - Deactivation and the idle TTL fuse clear `INK_POINTS` and request a repaint;
-//!   the fixed 560×44 window-region clip is gone (regions extend from each anchor
-//!   to the right edge of the virtual desktop with room for the ink shadow).
+//!   the fixed 560×44 window-region clip is gone and each anchor's reservation is
+//!   sized to its current line text width plus a 120 px predictive buffer, then
+//!   clamped to the virtual desktop (room for the ink shadow is kept).
 //!
-//! Chinese IME plan (issue #98, tracked, not in v1): pinyin composition needs
-//! `ICoreWebView2CompositionController3::SendKeyboardInput` together with a native
-//! IMM32/TSF-aware composition window that follows the ink caret. The planned
-//! split is: (1) the hook keeps swallowing VK_PROCESSKEY and forwards the raw
-//! virtual key to the page so WebView2's own TSF sees composition; (2) for
-//! candidate-window positioning, a COM vtable wrapper around
-//! `ITfThreadMgr`/`ITfUIElementSink` tracks the composition rectangle and feeds it
-//! through `SetCompositionWindow` relative to the overlay HWND (the vendored
-//! webview2-com 0.39 crate does not expose SendKeyboardInput yet, so this stays
-//! documented until the binding is regenerated). Until then ASCII text is typed
-//! directly; non-ASCII text is pasted via the runtime, never half-composed.
+//! Chinese IME plan (issue #98, tracked, not in v1): there is no WebView2
+//! keyboard-injection escape hatch to build on. `ICoreWebView2CompositionController3`
+//! is the pointer/mouse/drag-drop input interface — it has `SendMouseInput` /
+//! `SendPointerInput` and **no** `SendKeyboardInput`; keyboard focus cannot be
+//! handed to the composition controller. Pinyin composition therefore needs the
+//! native TSF route: a COM `ITfThreadMgr`/`ITfUIElementSink` implementation
+//! (with `ITextStoreACP` support as needed) tracks the composition and feeds its
+//! rectangle through `SetCompositionWindow` relative to the overlay HWND, while
+//! the hook keeps swallowing VK_PROCESSKEY and lets that TSF client own the
+//! composition. Until then ASCII text is typed directly; non-ASCII text is pasted
+//! via the runtime, never half-composed.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -84,23 +85,59 @@ pub fn ink_active() -> bool {
 /// fix): the overlay window is hard-clipped by SetWindowRgn to the union of patch
 /// rects, so zero-chrome ink text outside any patch would be invisible no matter
 /// how correctly the host page renders it. Each activation registers a reservation
-/// starting at the anchor and running to the right edge of the virtual desktop
-/// (ink is single-line and grows rightward); submit/deactivate/TTL clears the set.
-static INK_POINTS: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+/// around the anchor sized to its current line estimate plus the predictive
+/// buffer (ink is single-line and grows rightward); submit/deactivate/TTL clears
+/// the set.
+static INK_POINTS: std::sync::Mutex<Vec<InkAnchor>> = std::sync::Mutex::new(Vec::new());
+
+/// One open ink block anchor plus the estimated width of its current line.
+/// The host page owns the real text buffer; the native side only tracks the
+/// advances it forwards (see `ink_track_line_width`) so the window region can
+/// stay small while the page text grows.
+#[derive(Debug)]
+struct InkAnchor {
+    x: i32,
+    y: i32,
+    /// Estimated physical-pixel advance of every character on the current line.
+    line_advances: Vec<i32>,
+}
+
+impl InkAnchor {
+    fn new(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            line_advances: Vec::new(),
+        }
+    }
+
+    fn line_text_width_px(&self) -> i32 {
+        self.line_advances
+            .iter()
+            .fold(0i32, |sum, &advance| sum.saturating_add(advance))
+    }
+}
 
 const MAX_INK_ANCHORS: usize = 64;
 /// Moving the pointer farther than this from the newest anchor lets the next
 /// Space open another anchor instead of typing a space (issue #98).
 pub const INK_ANCHOR_DISTANCE_PX: i32 = 48;
 
-// Window-region reservation geometry (issue #111: the hard 560×44 clip cut off
-// long ink strings and the text shadow). Width is no longer capped at 560 px:
-// each anchor reserves from just left of the caret to the virtual desktop's right
-// edge; height covers the 17 px glyph plus its 14 px shadow bloom and font scale.
+// Window-region reservation geometry (issue #111/#132: the hard 560×44 clip cut
+// off long ink strings and the text shadow, while reserving from each anchor to
+// the virtual desktop's right edge kept a needlessly huge layered window alive).
+// Width is now the current line's estimated text width plus a 120 px predictive
+// buffer, clamped to the virtual desktop; height covers the 17 px glyph plus its
+// 14 px shadow bloom and font scale.
 const INK_REGION_PAD_LEFT: i32 = 16;
 const INK_REGION_PAD_TOP: i32 = 20;
 const INK_LINE_HEIGHT_PX: i32 = 64;
 const INK_MIN_REGION_WIDTH: i32 = 96;
+/// Look-ahead for the next few keystrokes so the region does not have to grow on
+/// every forwarded key. Also the reservation of a freshly opened, empty block.
+const INK_PREDICTIVE_BUFFER_PX: i32 = 120;
+/// The host page stops accepting printable input after this many UTF-16 units.
+const INK_MAX_TEXT_CHARS: usize = 500;
 
 pub const INK_DEACTIVATE_JSON: &str = "{\"kind\":\"ink_deactivate\"}";
 
@@ -125,27 +162,57 @@ fn virtual_desktop() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
 }
 
-fn ink_region_rect_for(x: i32, y: i32, virtual_right: i32) -> (i32, i32, i32, i32) {
-    let left = x.saturating_sub(INK_REGION_PAD_LEFT);
-    let width = virtual_right
-        .saturating_sub(left)
+/// Width reserved for a line whose estimated text width is `line_text_width_px`:
+/// the text plus the predictive buffer (at least the historical minimum), never
+/// extending past `available_width_px`.
+fn ink_region_width(line_text_width_px: i32, available_width_px: i32) -> i32 {
+    let desired = line_text_width_px
+        .max(0)
+        .saturating_add(INK_PREDICTIVE_BUFFER_PX)
         .max(INK_MIN_REGION_WIDTH);
+    desired.min(available_width_px.max(0))
+}
+
+fn ink_region_rect_for(
+    x: i32,
+    y: i32,
+    virtual_left: i32,
+    virtual_top: i32,
+    virtual_right: i32,
+    virtual_bottom: i32,
+    line_text_width_px: i32,
+) -> (i32, i32, i32, i32) {
+    let left = x.saturating_sub(INK_REGION_PAD_LEFT).max(virtual_left);
+    let top = y.saturating_sub(INK_REGION_PAD_TOP).max(virtual_top);
+    let available_width = virtual_right.saturating_sub(left);
+    let available_height = virtual_bottom.saturating_sub(top).max(0);
     (
         left,
-        y.saturating_sub(INK_REGION_PAD_TOP),
-        width,
-        INK_LINE_HEIGHT_PX,
+        top,
+        ink_region_width(line_text_width_px, available_width),
+        INK_LINE_HEIGHT_PX.min(available_height),
     )
 }
 
 pub fn ink_region_rects() -> Vec<(i32, i32, i32, i32)> {
-    let (vx, _vy, vw, _vh) = virtual_desktop();
+    let (vx, vy, vw, vh) = virtual_desktop();
     let virtual_right = vx.saturating_add(vw);
+    let virtual_bottom = vy.saturating_add(vh);
     INK_POINTS
         .lock()
         .map(|pts| {
             pts.iter()
-                .map(|&(x, y)| ink_region_rect_for(x, y, virtual_right))
+                .map(|anchor| {
+                    ink_region_rect_for(
+                        anchor.x,
+                        anchor.y,
+                        vx,
+                        vy,
+                        virtual_right,
+                        virtual_bottom,
+                        anchor.line_text_width_px(),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -156,7 +223,7 @@ fn ink_note_point(x: i32, y: i32) {
         if pts.len() >= MAX_INK_ANCHORS {
             pts.remove(0);
         }
-        pts.push((x, y));
+        pts.push(InkAnchor::new(x, y));
     }
 }
 
@@ -176,6 +243,89 @@ fn anchor_distance_exceeded(last: (i32, i32), current: (i32, i32), threshold: i3
     dx * dx + dy * dy > limit
 }
 
+/// Translate a forwarded VK into the printable ASCII character the host page
+/// appends (`None` for editing/navigation keys). Mirrors `vkToChar` in host.js.
+fn ink_vk_char(vk: u32, shift: bool) -> Option<char> {
+    if (65..=90).contains(&vk) {
+        let base = vk as u8;
+        return Some((if shift { base } else { base + 32 }) as char);
+    }
+    if (48..=57).contains(&vk) {
+        let shifted = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+        return Some(if shift {
+            shifted[(vk - 48) as usize]
+        } else {
+            (b'0' + (vk as u8 - 48)) as char
+        });
+    }
+    if (96..=105).contains(&vk) {
+        return Some((b'0' + (vk as u8 - 96)) as char); // numpad digits
+    }
+    if vk == 32 {
+        return Some(' ');
+    }
+    let pair = match vk {
+        186 => (';', ':'),
+        187 => ('=', '+'),
+        188 => (',', '<'),
+        189 => ('-', '_'),
+        190 => ('.', '>'),
+        191 => ('/', '?'),
+        192 => ('`', '~'),
+        219 => ('[', '{'),
+        220 => ('\\', '|'),
+        221 => (']', '}'),
+        222 => ('\'', '"'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
+/// Cheap advance-width estimate (physical pixels) for the 17 px ink font, with
+/// headroom for the host's 1.5x font-scale setting. The host page owns the real
+/// glyph metrics; the 120 px predictive buffer absorbs the error, and
+/// over-estimating is the safe direction (a region that is too small would clip
+/// ink text).
+fn ink_char_advance_px(vk: u32, shift: bool) -> Option<i32> {
+    let ch = ink_vk_char(vk, shift)?;
+    Some(match ch {
+        ' ' => 8,
+        'i' | 'l' | 'I' | '1' | '!' | '.' | ',' | '\'' | '`' | ';' | ':' | '|' => 8,
+        'W' | 'M' | 'w' | 'm' | '@' | '%' => 21,
+        _ if ch.is_ascii_uppercase() => 16,
+        _ => 14,
+    })
+}
+
+/// Track the newest anchor's current-line width from a forwarded key. Mirrors
+/// the host page's editing keys closely enough for window-region sizing:
+/// Backspace pops the last advance, Enter starts a new line (or submits, which
+/// clears the anchors via `ink_state` anyway), printable VKs append an advance.
+fn ink_track_line_width(vk: u32, down: bool, shift: bool) {
+    if !down {
+        return;
+    }
+    let Ok(mut pts) = INK_POINTS.lock() else {
+        return;
+    };
+    let Some(anchor) = pts.last_mut() else {
+        return;
+    };
+    match vk {
+        13 => anchor.line_advances.clear(),
+        8 => {
+            anchor.line_advances.pop();
+        }
+        _ => {
+            if anchor.line_advances.len() < INK_MAX_TEXT_CHARS {
+                if let Some(advance) = ink_char_advance_px(vk, shift) {
+                    anchor.line_advances.push(advance);
+                }
+            }
+        }
+    }
+}
+
 /// Should a Space press while ink is active open a new anchor at the cursor?
 /// Only after the pointer has moved away from the newest anchor by more than
 /// `INK_ANCHOR_DISTANCE_PX` (issue #98 multi-point continuation).
@@ -183,10 +333,10 @@ pub fn ink_should_open_anchor(x: i32, y: i32) -> bool {
     let Ok(pts) = INK_POINTS.lock() else {
         return false;
     };
-    let Some(&last) = pts.last() else {
+    let Some(last) = pts.last() else {
         return true;
     };
-    anchor_distance_exceeded(last, (x, y), INK_ANCHOR_DISTANCE_PX)
+    anchor_distance_exceeded((last.x, last.y), (x, y), INK_ANCHOR_DISTANCE_PX)
 }
 
 pub fn ink_set_active(active: bool) {
@@ -208,6 +358,30 @@ pub fn ink_set_active(active: bool) {
 // ---------------------------------------------------------------------------
 // Foreground editability — background WinEvent/UIA watcher (issue #98)
 // ---------------------------------------------------------------------------
+
+/// Conservative Space-ownership decision for a focused `ControlType::Document`.
+/// Each argument is an independent UIA probe where `None` means the attribute
+/// (or the whole pattern) was unavailable. Only explicit read-only evidence, or
+/// a TextPattern that explicitly reports editable/read-only, settles the answer;
+/// missing read-only attributes keep Space with the foreground rather than risk
+/// hijacking an editor whose attributes are not exposed.
+fn document_owns_space(
+    text_pattern_editable: Option<bool>,
+    value_pattern_available: Option<bool>,
+    value_is_read_only: Option<bool>,
+) -> bool {
+    if let Some(editable) = text_pattern_editable {
+        return editable;
+    }
+    if value_pattern_available == Some(true) {
+        // A ValuePattern is only positive evidence when it is explicitly not
+        // read-only. `ValueIsReadOnly == None` must not be treated as writable.
+        return value_is_read_only != Some(true);
+    }
+    // No inspectable read-only attribute: conservative — an editable surface is
+    // costlier to mis-hijack than a missed ink trigger.
+    true
+}
 
 /// Hook-safe foreground probe: a single atomic load. The value is maintained
 /// off the hook path by the background watcher started from
@@ -299,15 +473,11 @@ mod focus_watch {
             Some(ControlType::Document) => {
                 // Word / Electron editors (VS Code, Chrome contenteditable) expose
                 // their editing surface as Document; read-only PDF viewers do too.
-                if let Some(editable) = text_pattern_editable(&element) {
-                    return Some(editable);
-                }
-                if prop_bool(&element, UIProperty::IsValuePatternAvailable) == Some(true) {
-                    return Some(prop_bool(&element, UIProperty::ValueIsReadOnly) == Some(false));
-                }
-                // No inspectable read-only attribute: conservative — an editable
-                // surface is costlier to mis-hijack than a missed ink trigger.
-                Some(true)
+                Some(document_owns_space(
+                    text_pattern_editable(&element),
+                    prop_bool(&element, UIProperty::IsValuePatternAvailable),
+                    prop_bool(&element, UIProperty::ValueIsReadOnly),
+                ))
             }
             // Space activates the focused control — that key belongs to the
             // foreground app, never to ink.
@@ -641,6 +811,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
             // page keys off 16 and would treat 160/161 as unmapped.
             return;
         }
+        ink_track_line_width(vk, down, shift);
         crate::webview2_layer::queue_json(
             serde_json::json!({
                 "kind": "ink_key",
@@ -654,6 +825,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
     }
     #[cfg(not(windows))]
     {
+        ink_track_line_width(vk, down, false);
         crate::webview2_layer::queue_json(
             serde_json::json!({
                 "kind": "ink_key",
@@ -686,16 +858,42 @@ mod tests {
     }
 
     #[test]
-    fn ink_region_scales_past_old_hard_clip() {
-        let (left, top, width, height) = ink_region_rect_for(300, 200, 1920);
+    fn ink_region_width_uses_line_width_plus_predictive_buffer() {
+        let rect = |x, y, text_width| ink_region_rect_for(x, y, 0, 0, 1920, 1080, text_width);
+
+        // An empty line reserves only the predictive buffer, not the whole desktop.
+        let (left, top, width, height) = rect(300, 200, 0);
         assert_eq!(left, 300 - INK_REGION_PAD_LEFT);
         assert_eq!(top, 200 - INK_REGION_PAD_TOP);
-        assert_eq!(width, 1920 - left);
-        assert!(width > 560, "the old fixed 560 px clip must be gone");
+        assert_eq!(width, INK_PREDICTIVE_BUFFER_PX);
+        assert_eq!(height, INK_LINE_HEIGHT_PX);
+
+        // Width follows the current line's text width plus the 120 px buffer.
+        assert_eq!(rect(300, 200, 40).2, 40 + INK_PREDICTIVE_BUFFER_PX);
+        assert_eq!(rect(300, 200, 500).2, 500 + INK_PREDICTIVE_BUFFER_PX);
+        assert!(
+            rect(300, 200, 500).2 > 560,
+            "the old fixed 560 px clip must be gone"
+        );
         assert!(height >= 44, "region must leave room for the ink shadow");
-        // An anchor at the right edge still gets a usable minimum reservation.
-        let (_, _, width, _) = ink_region_rect_for(1910, 100, 1920);
-        assert_eq!(width, INK_MIN_REGION_WIDTH);
+
+        // Clamped to the virtual right edge (left = 1910 - 16, only 26 px remain).
+        let (_, _, at_right, _) = rect(1910, 100, 500);
+        assert_eq!(at_right, 1920 - (1910 - INK_REGION_PAD_LEFT));
+
+        // Saturation and negative requested widths cannot overflow the clamp.
+        assert_eq!(rect(300, 200, i32::MAX).2, 1920 - (300 - INK_REGION_PAD_LEFT));
+        assert_eq!(rect(300, 200, -50).2, INK_PREDICTIVE_BUFFER_PX);
+
+        // The left edge clamps to a negative-origin secondary virtual desktop.
+        let (left, _, width, _) = ink_region_rect_for(-1910, 100, -1920, 0, 0, 1080, 0);
+        assert_eq!(left, -1920);
+        assert_eq!(width, INK_PREDICTIVE_BUFFER_PX);
+
+        // ...and the height clamps to the virtual bottom.
+        let (_, top, _, height) = rect(300, 1070, 0);
+        assert_eq!(top, 1050);
+        assert_eq!(height, 30);
     }
 
     #[test]
@@ -721,11 +919,41 @@ mod tests {
         ink_note_point(300, 200);
         let rects = ink_region_rects();
         assert_eq!(rects.len(), 1);
-        assert!(rects[0].2 > 560);
+        assert_eq!(rects[0].2, INK_PREDICTIVE_BUFFER_PX);
+        for _ in 0..60 {
+            ink_track_line_width(65, true, false); // 'a'
+        }
+        assert!(ink_region_rects()[0].2 > 560, "long lines outgrow the old clip");
         ink_note_point(310, 230);
-        assert_eq!(ink_region_rects().len(), 2);
+        let rects = ink_region_rects();
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[1].2, INK_PREDICTIVE_BUFFER_PX, "new anchor starts empty");
         ink_clear_points();
         assert!(ink_region_rects().is_empty());
+    }
+
+    #[test]
+    fn line_width_tracker_handles_typing_backspace_and_newline() {
+        let _guard = crate::claims::test_guard();
+        let _ = ink_clear_points();
+        ink_note_point(300, 200);
+        ink_track_line_width(65, true, false); // a
+        ink_track_line_width(66, true, false); // b
+        let a = ink_char_advance_px(65, false).unwrap();
+        let b = ink_char_advance_px(66, false).unwrap();
+        assert_eq!(ink_region_rects()[0].2, a + b + INK_PREDICTIVE_BUFFER_PX);
+        // Key-up never changes the width; Backspace removes the last glyph.
+        ink_track_line_width(67, false, false);
+        assert_eq!(ink_region_rects()[0].2, a + b + INK_PREDICTIVE_BUFFER_PX);
+        ink_track_line_width(8, true, false);
+        assert_eq!(ink_region_rects()[0].2, a + INK_PREDICTIVE_BUFFER_PX);
+        // Enter either submits or starts a new line: the current line is empty.
+        ink_track_line_width(13, true, false);
+        assert_eq!(ink_region_rects()[0].2, INK_PREDICTIVE_BUFFER_PX);
+        // Unsupported navigation keys are ignored.
+        ink_track_line_width(37, true, false);
+        assert_eq!(ink_region_rects()[0].2, INK_PREDICTIVE_BUFFER_PX);
+        let _ = ink_clear_points();
     }
 
     #[test]
@@ -776,5 +1004,22 @@ mod tests {
         );
         assert_eq!(unknown_host["x"].as_i64(), Some(10));
         assert_eq!(unknown_host["y"].as_i64(), Some(20));
+    }
+
+    #[test]
+    fn document_missing_readonly_attributes_stay_conservative() {
+        // TextPattern that explicitly reports read-only: Space belongs to the foreground.
+        assert!(!document_owns_space(Some(false), None, None));
+        assert!(document_owns_space(Some(true), None, None));
+
+        // Document with a ValuePattern but no readable ValueIsReadOnly attribute:
+        // missing evidence stays conservative (never hijack an unknown editor).
+        assert!(document_owns_space(None, Some(true), None));
+        assert!(document_owns_space(None, Some(true), Some(false)));
+        assert!(!document_owns_space(None, Some(true), Some(true)));
+
+        // No pattern/read-only evidence at all is also conservative true.
+        assert!(document_owns_space(None, Some(false), None));
+        assert!(document_owns_space(None, None, None));
     }
 }
