@@ -5,7 +5,7 @@ import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextp
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
-import { AttentionEngine, buildAttentionSpotlight } from './attention.js';
+import { AttentionEngine, buildAttentionSpotlight, diffUiaSnapshots } from './attention.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import { applyLiveSurfaceDissolved, applyLiveSurfaceState, copyLiveSurfaceSpec, parseLiveSurfaceEvent, type LiveSurfaceEventUpdate, type LiveSurfaceSpec } from './live-surface-state.js';
 import { ReversibleExecutor } from './executor.js';
@@ -42,6 +42,7 @@ import type {
   SpeculativeLocalContext,
   UntrustedScreenContent,
   ExternalWindowActivity,
+  UiaStructuralDiff,
 } from './types.js';
 
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
@@ -236,6 +237,8 @@ export class InframeRuntime {
   private externalWindowActivity: ExternalWindowActivity[] = [];
   /** Latest native showDiff delta metadata (issue #114 Phase 2), forwarded into observe. */
   private observeDiff: { uiaDiff?: unknown; diffSupported?: boolean; diffFallback?: boolean; diffOccupation?: number } | undefined;
+  /** Last UIA scene snapshot for the runtime-side `showDiff` structural diff. */
+  private uiaDiffSnapshot: readonly SceneCandidate[] | undefined;
 
   constructor(options: InframeRuntimeOptions = {}) {
     this.executor = new ReversibleExecutor({
@@ -312,6 +315,34 @@ export class InframeRuntime {
   /** Forward native showDiff metadata/delta to the next observe result (issue #114 Phase 2). */
   ingestObserveDiff(meta: { uiaDiff?: unknown; diffSupported?: boolean; diffFallback?: boolean; diffOccupation?: number } | undefined): void {
     this.observeDiff = meta;
+  }
+
+  /**
+   * Runtime-side UIA structural diff (issue #114) used when native showDiff metadata
+   * is not being forwarded. Only added/removed/changed nodes with their stable
+   * handles are returned; the first call is a baseline and a busy or non-compressing
+   * delta falls back to the normal observe payload (`diffFallback: true`).
+   */
+  private computeUiaStructuralDiff(
+    candidates: readonly SceneCandidate[],
+    maxDiffNotifications: number,
+  ): { uiaDiff?: UiaStructuralDiff; diffSupported: true; diffFallback: boolean; diffOccupation: number } {
+    const previous = this.uiaDiffSnapshot;
+    this.uiaDiffSnapshot = [...candidates];
+    if (previous === undefined) {
+      return { diffSupported: true, diffFallback: true, diffOccupation: 1 };
+    }
+    const diff = diffUiaSnapshots(previous, candidates);
+    const fullEmpty = diff.fullBytes === 0;
+    const fallback = diff.changeCount > maxDiffNotifications
+      || diff.diffBytes >= diff.fullBytes
+      || (fullEmpty && diff.changeCount > 0);
+    return {
+      ...(fallback ? {} : { uiaDiff: diff }),
+      diffSupported: true,
+      diffFallback: fallback,
+      diffOccupation: fullEmpty ? (diff.diffBytes === 0 ? 0 : 1) : diff.diffBytes / diff.fullBytes,
+    };
   }
 
   /** Current monotonic state revision (used by slim pipeline success finalRev). */
@@ -792,15 +823,11 @@ export class InframeRuntime {
       ...(this.lastSceneHwnd !== undefined ? { hwnd: this.lastSceneHwnd } : {}),
       ...(req.tokenBudget !== undefined ? { tokenBudget: req.tokenBudget } : {}),
       ...this.spotlightDocumentContext(this.lastSceneHwnd),
+      untrustedScreenText: true,
     });
-    // Mark every fovea text/control as untrusted external content without changing sizing.
-    const spotlightForObserve = {
-      ...spotlight,
-      fovea: {
-        texts: spotlight.fovea.texts.map((entry) => ({ ...entry, untrusted: true as const })),
-        controls: spotlight.fovea.controls.map((entry) => ({ ...entry, untrusted: true as const })),
-      },
-    };
+    // Fovea text/control entries already carry `untrusted: true` from the builder, so
+    // the token budget accounts for the boundary field (hard budget, issue #114).
+    const spotlightForObserve = spotlight;
     const untrustedScreenContent = buildUntrustedScreenContent(candidates);
     const externalWindowActivity = this.externalWindowActivity;
 
@@ -892,12 +919,25 @@ export class InframeRuntime {
       putFresh('cognitiveBlockage', cognitiveBlockage, cognitiveBlockage.detected);
       putFresh('externalWindowActivity', externalWindowActivity, externalWindowActivity.length > 0);
     }
+    const runtimeDiff = req.showDiff === true && this.observeDiff === undefined
+      ? this.computeUiaStructuralDiff(candidates, req.maxDiffNotifications ?? 50)
+      : undefined;
     if (this.observeDiff) {
       const d = this.observeDiff;
       if (d.uiaDiff !== undefined) result.uiaDiff = d.uiaDiff;
       if (d.diffSupported !== undefined) result.diffSupported = d.diffSupported;
       if (d.diffFallback !== undefined) result.diffFallback = d.diffFallback;
       if (d.diffOccupation !== undefined) result.diffOccupation = d.diffOccupation;
+    } else if (runtimeDiff) {
+      // Idle zero-cost: with a sinceRev watermark proving nothing changed, emit no
+      // diff metadata at all so the response stays the minimal {ts, rev, viewMode}.
+      const unchangedSince = sinceRev !== undefined && this.stateRev <= sinceRev;
+      if (!unchangedSince) {
+        if (runtimeDiff.uiaDiff !== undefined) result.uiaDiff = runtimeDiff.uiaDiff;
+        result.diffSupported = runtimeDiff.diffSupported;
+        result.diffFallback = runtimeDiff.diffFallback;
+        result.diffOccupation = runtimeDiff.diffOccupation;
+      }
     }
     // WindowInputMonitor activity is a one-shot reminder: included above, then cleared.
     this.externalWindowActivity = [];

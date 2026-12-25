@@ -137,8 +137,16 @@ export interface NativeSegmentationMaskRle {
  * Marching Squares halo contours. `contours` is optional on the RPC contract so
  * mask-only providers and older fakes remain assignable; callers default to [].
  */
+export interface NativeTightBbox {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
 export interface NativeSegmentPointResult extends NativeSegmentationMaskRle {
   readonly contours?: readonly MaskContour[];
+  readonly tightBbox?: NativeTightBbox;
 }
 
 /** `layer1.ai.segmentShared` result: zero-copy mask descriptor + vector halo contours. */
@@ -148,6 +156,27 @@ export interface NativeSegmentPointSharedResult {
   readonly foregroundPixels: number;
   readonly bounds?: Rect;
   readonly contours?: readonly MaskContour[];
+  readonly tightBbox?: NativeTightBbox;
+}
+
+/**
+ * Issue #149 low-resolution contour-only result (`contoursOnly: true`): screen-space
+ * contours with svgPath + conservative screen bounds, with no full-resolution mask.
+ * `layer1.ai.segment` and `layer1.ai.segmentShared` both return this shape in that mode.
+ */
+export interface NativeLowResSegmentResult {
+  readonly contours?: readonly MaskContour[];
+  readonly tightBbox?: NativeTightBbox;
+  readonly bounds?: Rect;
+  readonly predictedIou: number;
+  readonly foregroundPixels: number;
+  readonly threshold: number;
+  readonly lowResWidth: number;
+  readonly lowResHeight: number;
+  readonly originalWidth: number;
+  readonly originalHeight: number;
+  readonly originX: number;
+  readonly originY: number;
 }
 
 export interface NativeDesktopElement {
@@ -260,6 +289,8 @@ export interface Layer1Rpc {
   aiStatus(): Promise<NativeAiStatus>;
   segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult>;
   segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult>;
+  segmentPointLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
+  segmentPointSharedLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
   captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor>;
   detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]>;
   shutdown(): Promise<void>;

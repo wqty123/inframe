@@ -21,6 +21,10 @@ import type {
   SpotlightWindowSkeleton,
   TimestampMs,
   UiEvent,
+  UiaDiffFieldChange,
+  UiaDiffNode,
+  UiaDiffNodeChange,
+  UiaStructuralDiff,
   VisualSample,
 } from './types.js';
 import type { SpatialObject } from './spatial.js';
@@ -816,6 +820,9 @@ export interface AttentionSpotlightInput {
   readonly windowTitle?: string;
   readonly documentUri?: string;
   readonly page?: number;
+  /** When true, fovea text/control entries carry `untrusted: true` *before* budgeting
+   * so the hard token budget accounts for the prompt-injection boundary field. */
+  readonly untrustedScreenText?: boolean;
 }
 
 /** Spatial Ink anchor carried in spatialInkPrompt/spatialInk.activated UI events. */
@@ -834,9 +841,24 @@ export interface SpatialInkAnchor {
  */
 export function estimateTokens(value: unknown): number {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+  // Fast ASCII path (the common case for tool payloads): one unit per code unit.
+  let ascii = 0;
+  while (ascii < text.length && text.charCodeAt(ascii) <= 0x7f) ascii += 1;
+  if (ascii === text.length) return Math.ceil(text.length / 4);
   let weighted = 0;
-  for (const char of text) {
-    weighted += (char.codePointAt(0) ?? 0) > 0x7f ? 4 : 1;
+  for (let i = 0; i < ascii; i += 1) weighted += 1;
+  for (let i = ascii; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      weighted += 1;
+    } else {
+      weighted += 4;
+      // A surrogate pair is one code point, matching for..of iteration.
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      }
+    }
   }
   return Math.ceil(weighted / 4);
 }
@@ -1226,6 +1248,7 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
   }
 
   const containerBox = input.focus.resolvedCandidate?.box;
+  const untrustedFlag = input.untrustedScreenText === true ? { untrusted: true as const } : {};
   const texts: SpotlightText[] = [];
   const controls: SpotlightControl[] = [];
   const landmarkPool: Array<{ landmark: SpotlightLandmark; distance: number; prior: number }> = [];
@@ -1249,10 +1272,14 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
         name: candidate.label,
         supportedPatterns: patterns,
         box: candidate.box,
+        ...untrustedFlag,
       };
       if (inFovea) {
         controls.push(control);
-      } else {
+      } else if (windowBox === undefined || pointInRect(windowBox, candidateCenter.x, candidateCenter.y)) {
+        // Quiet-window suppression (issue #114): a control outside the focused window
+        // stays a one-line periphery handle, never a parafovea landmark. Only the
+        // focused window contributes nearby landmarks.
         landmarkPool.push({
           landmark: { id: control.id, role: control.role, label: control.name, box: control.box },
           distance,
@@ -1264,7 +1291,7 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
     if (!inFovea) continue;
     const text = candidate.text ?? (candidate.kind.startsWith('ocr.') ? candidate.label : undefined);
     if (typeof text === 'string' && text.length > 0) {
-      texts.push({ id: candidate.id, text, box: candidate.box });
+      texts.push({ id: candidate.id, text, box: candidate.box, ...untrustedFlag });
     }
   }
 
@@ -1370,6 +1397,120 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
     draft = { ...draft, usedTokens: estimateTokens(draft) };
   }
   return draft;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Issue #114 - UIA structural incremental diff (changed nodes + handles).
+ * Operates on the flat UIA scene-candidate snapshot the runtime already holds,
+ * keyed by the stable candidate id (the node handle). Only changed nodes are
+ * emitted; unchanged nodes cost nothing. Deterministic and pure.
+ * ------------------------------------------------------------------------- */
+
+/** Build the compact, handle-keyed UIA snapshot (non-UIA candidates excluded). */
+export function buildUiaDiffSnapshot(candidates: readonly SceneCandidate[]): UiaDiffNode[] {
+  const nodes: UiaDiffNode[] = [];
+  for (const candidate of candidates) {
+    if (!candidate.kind.startsWith('uia.')) continue;
+    nodes.push({
+      handle: candidate.id,
+      kind: candidate.kind,
+      label: candidate.label,
+      box: candidate.box,
+      ...(candidate.text !== undefined ? { text: candidate.text } : {}),
+      ...(candidate.prior !== undefined ? { prior: candidate.prior } : {}),
+    });
+  }
+  nodes.sort((a, b) => (a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0));
+  return nodes;
+}
+
+const UI_DIFF_TEXT_ENCODER = new TextEncoder();
+
+function jsonByteLength(value: unknown): number {
+  return UI_DIFF_TEXT_ENCODER.encode(JSON.stringify(value) ?? '').length;
+}
+
+function uiaNodeFieldChanges(before: UiaDiffNode, after: UiaDiffNode): UiaDiffFieldChange[] {
+  const fields: UiaDiffFieldChange[] = [];
+  if (before.kind !== after.kind) fields.push({ field: 'kind', before: before.kind, after: after.kind });
+  if (before.label !== after.label) fields.push({ field: 'label', before: before.label, after: after.label });
+  const boxFields: ReadonlyArray<'x' | 'y' | 'width' | 'height'> = ['x', 'y', 'width', 'height'];
+  for (const key of boxFields) {
+    if (before.box[key] !== after.box[key]) {
+      fields.push({ field: 'box.' + key, before: before.box[key], after: after.box[key] });
+    }
+  }
+  if (before.text !== after.text) fields.push({ field: 'text', before: before.text, after: after.text });
+  if (before.prior !== after.prior) fields.push({ field: 'prior', before: before.prior, after: after.prior });
+  return fields;
+}
+
+/**
+ * Diff two UIA candidate snapshots. `previous === undefined` is the baseline call:
+ * every current node is reported as `added` and `baseline: true` is set. On later
+ * calls only added/removed/changed nodes (each with its stable `handle`) are kept.
+ * `fullBytes`/`diffBytes` mirror the native UiaDiff envelope so callers can use
+ * either source; `compressionRatio` is `diffBytes / fullBytes`.
+ */
+export function diffUiaSnapshots(
+  previous: readonly SceneCandidate[] | undefined,
+  current: readonly SceneCandidate[],
+): UiaStructuralDiff {
+  const before = new Map<string, UiaDiffNode>();
+  const after = new Map<string, UiaDiffNode>();
+  for (const node of buildUiaDiffSnapshot(previous ?? [])) before.set(node.handle, node);
+  const currentNodes = buildUiaDiffSnapshot(current);
+  for (const node of currentNodes) after.set(node.handle, node);
+
+  const handles = [...new Set([...before.keys(), ...after.keys()])].sort();
+  const changes: UiaDiffNodeChange[] = [];
+  let unchangedCount = 0;
+  for (const handle of handles) {
+    const oldNode = before.get(handle);
+    const newNode = after.get(handle);
+    if (!oldNode) {
+      changes.push({ handle, kind: 'added', node: newNode as UiaDiffNode });
+      continue;
+    }
+    if (!newNode) {
+      changes.push({ handle, kind: 'removed', node: oldNode });
+      continue;
+    }
+    const fields = uiaNodeFieldChanges(oldNode, newNode);
+    if (fields.length === 0) {
+      unchangedCount += 1;
+      continue;
+    }
+    changes.push({ handle, kind: 'changed', fields });
+  }
+
+  const fullBytes = jsonByteLength(currentNodes);
+  const fullTokens = estimateTokens(currentNodes);
+  const changeCount = changes.length;
+  const nodeCount = currentNodes.length;
+  const baseline = previous === undefined;
+  const build = (diffBytes: number): UiaStructuralDiff => ({
+    changes,
+    changeCount,
+    fullBytes,
+    diffBytes,
+    fullTokens,
+    diffTokens: estimateTokens(changes),
+    compressionRatio: fullBytes === 0 ? (diffBytes === 0 ? 0 : 1) : diffBytes / fullBytes,
+    nodeCount,
+    unchangedCount,
+    ...(baseline ? { baseline: true as const } : {}),
+  });
+  // diffBytes includes the envelope itself, so iterate until the digit width settles.
+  let diffBytes = 0;
+  let result = build(diffBytes);
+  for (let i = 0; i < 8; i += 1) {
+    const measured = jsonByteLength(result);
+    if (measured === diffBytes) break;
+    diffBytes = measured;
+    result = build(diffBytes);
+  }
+  return result;
 }
 
 

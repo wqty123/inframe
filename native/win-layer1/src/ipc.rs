@@ -1,3 +1,4 @@
+use crate::ai::{SegmentationMaskLowRes, TightBbox};
 use crate::ai_service::AiService;
 #[cfg(windows)]
 use crate::protocol::{
@@ -12,6 +13,7 @@ use crate::protocol::{
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(windows)]
 use std::collections::HashMap;
@@ -169,6 +171,139 @@ pub fn rle_mask_bounds(
         y: mask.origin_y.saturating_add(min_y as i32),
         width: (max_x - min_x + 1).min(i32::MAX as usize) as i32,
         height: (max_y - min_y + 1).min(i32::MAX as usize) as i32,
+    })
+}
+
+/// Optional additive request flags for `layer1.ai.segment` /
+/// `layer1.ai.segmentShared` (issue #149 Proposal 25). `AiSegmentRequest` in
+/// protocol.rs is left untouched so old clients and servers stay wire compatible.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentRequestWire {
+    #[serde(flatten)]
+    segment: AiSegmentRequest,
+    #[serde(default)]
+    contours_only: Option<bool>,
+    #[serde(default)]
+    include_full_mask: Option<bool>,
+}
+
+impl SegmentRequestWire {
+    fn mode(&self) -> Result<SegmentResponseMode, String> {
+        SegmentResponseMode::from_flags(self.contours_only, self.include_full_mask)
+    }
+}
+
+/// Which result payload a segmentation RPC should produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentResponseMode {
+    /// Legacy contract: full-resolution RLE mask (+ contours), unchanged.
+    FullMask,
+    /// Issue #149 fast path: low-res contours/tightBbox, no full mask.
+    ContoursOnly,
+}
+
+impl SegmentResponseMode {
+    /// Old clients send neither flag -> `FullMask`. The optional flags are aliases:
+    /// `contoursOnly: true` or `includeFullMask: false` opts into the low-res fast
+    /// path. Contradictory flag pairs are rejected instead of silently picking one.
+    fn from_flags(
+        contours_only: Option<bool>,
+        include_full_mask: Option<bool>,
+    ) -> Result<Self, String> {
+        match (contours_only, include_full_mask) {
+            (Some(true), Some(true)) => Err(
+                "contoursOnly=true conflicts with includeFullMask=true".to_string(),
+            ),
+            (Some(false), Some(false)) => Err(
+                "contoursOnly=false conflicts with includeFullMask=false".to_string(),
+            ),
+            (Some(true), _) | (_, Some(false)) => Ok(Self::ContoursOnly),
+            _ => Ok(Self::FullMask),
+        }
+    }
+}
+
+/// Wire shape of the contour-only fast-path response (issue #149 Proposal 25).
+/// `contours` is the same `MaskContour` contract as the legacy path (`points`,
+/// `areaPixels`, optional `svgPath`) but extracted in low-res mask space and
+/// projected back to absolute screen pixels. `tightBbox` is the normalized
+/// low-res foreground bbox; `bounds` is that bbox as a conservative absolute
+/// screen-space `Rect`. There is deliberately no `mask`/`shared` member: the
+/// whole point of the mode is to skip the 33.2 MB full-resolution upsample.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContoursOnlySegmentResult {
+    contours: Vec<crate::marching_squares::MaskContour>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tight_bbox: Option<TightBbox>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<crate::protocol::Rect>,
+    predicted_iou: f32,
+    /// Low-resolution (256x256) foreground pixel count at `threshold`.
+    foreground_pixels: u32,
+    threshold: f32,
+    low_res_width: u32,
+    low_res_height: u32,
+    original_width: u32,
+    original_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+}
+
+fn contours_only_segment_result(mask: &SegmentationMaskLowRes) -> ContoursOnlySegmentResult {
+    ContoursOnlySegmentResult {
+        contours: mask.screen_contours(),
+        tight_bbox: mask.tight_bbox,
+        bounds: crate::ai_service::low_res_tight_screen_bounds(mask),
+        predicted_iou: mask.predicted_iou,
+        foreground_pixels: crate::ai_service::low_res_foreground_pixels(mask),
+        threshold: mask.threshold,
+        low_res_width: mask.width,
+        low_res_height: mask.height,
+        original_width: mask.original_width,
+        original_height: mask.original_height,
+        origin_x: mask.origin_x,
+        origin_y: mask.origin_y,
+    }
+}
+
+/// Legacy full-mask responses keep `mask`/`shared` exactly as before; the new
+/// optional `tightBbox` is additive and omitted when the mask has no foreground.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSegmentResultWire {
+    #[serde(flatten)]
+    legacy: AiSegmentResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tight_bbox: Option<TightBbox>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSegmentSharedResultWire {
+    #[serde(flatten)]
+    legacy: AiSegmentSharedResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tight_bbox: Option<TightBbox>,
+}
+
+/// Normalized tight foreground bbox of a full-resolution RLE mask in its own
+/// frame-local `[0,1]` coordinates (same `TightBbox` convention as the low-res
+/// fast path). `rle_mask_bounds` returns absolute screen pixels, so the ROI
+/// origin is subtracted before normalizing.
+fn rle_mask_tight_bbox(mask: &crate::ai_service::SegmentationMaskRle) -> Option<TightBbox> {
+    let bounds = rle_mask_bounds(mask)?;
+    if mask.width == 0 || mask.height == 0 {
+        return None;
+    }
+    let local_x = bounds.x.saturating_sub(mask.origin_x);
+    let local_y = bounds.y.saturating_sub(mask.origin_y);
+    Some(TightBbox {
+        min_x: local_x as f32 / mask.width as f32,
+        min_y: local_y as f32 / mask.height as f32,
+        max_x: (local_x as i64 + bounds.width as i64) as f32 / mask.width as f32,
+        max_y: (local_y as i64 + bounds.height as i64) as f32 / mask.height as f32,
     })
 }
 
@@ -1076,31 +1211,69 @@ impl Layer1Daemon {
                 }
             }
             METHOD_AI_SEGMENT => {
-                match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
-                    Ok(params) => match self.latest_screen_frame() {
-                        Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
-                            frame.width,
-                            frame.height,
-                            frame.bgra.as_slice(),
-                            params.x,
-                            params.y,
-                            params.threshold,
-                            params.roi,
-                        ) {
-                            Ok(mask) => {
-                                let contours = crate::marching_squares::extract_contours(&mask);
-                                RpcResponse::ok(
+                match serde_json::from_value::<SegmentRequestWire>(request.params.clone()) {
+                    Ok(params) => match params.mode() {
+                        Ok(SegmentResponseMode::ContoursOnly) => {
+                            match self.latest_screen_frame() {
+                                Ok(Some(frame)) => match self.ai.segment_point_low_res_roi_bgra(
+                                    frame.width,
+                                    frame.height,
+                                    frame.bgra.as_slice(),
+                                    params.segment.x,
+                                    params.segment.y,
+                                    params.segment.threshold,
+                                    params.segment.roi,
+                                ) {
+                                    Ok(mask) => RpcResponse::ok(
+                                        id,
+                                        serde_json::to_value(contours_only_segment_result(&mask))
+                                            .unwrap_or(Value::Null),
+                                    ),
+                                    Err(err) => RpcResponse::err(id, -32024, err),
+                                },
+                                Ok(None) => RpcResponse::err(
                                     id,
-                                    serde_json::to_value(AiSegmentResult { mask, contours })
-                                        .unwrap_or(Value::Null),
-                                )
+                                    -32022,
+                                    "no WGC screen frame is available yet",
+                                ),
+                                Err(err) => RpcResponse::err(id, -32023, err),
                             }
-                            Err(err) => RpcResponse::err(id, -32024, err),
-                        },
-                        Ok(None) => {
-                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
                         }
-                        Err(err) => RpcResponse::err(id, -32023, err),
+                        Ok(SegmentResponseMode::FullMask) => match self.latest_screen_frame() {
+                            Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
+                                frame.width,
+                                frame.height,
+                                frame.bgra.as_slice(),
+                                params.segment.x,
+                                params.segment.y,
+                                params.segment.threshold,
+                                params.segment.roi,
+                            ) {
+                                Ok(mask) => {
+                                    let contours = crate::marching_squares::extract_contours(&mask);
+                                    RpcResponse::ok(
+                                        id,
+                                        serde_json::to_value(AiSegmentResultWire {
+                                            tight_bbox: rle_mask_tight_bbox(&mask),
+                                            legacy: AiSegmentResult { mask, contours },
+                                        })
+                                        .unwrap_or(Value::Null),
+                                    )
+                                }
+                                Err(err) => RpcResponse::err(id, -32024, err),
+                            },
+                            Ok(None) => RpcResponse::err(
+                                id,
+                                -32022,
+                                "no WGC screen frame is available yet",
+                            ),
+                            Err(err) => RpcResponse::err(id, -32023, err),
+                        },
+                        Err(err) => RpcResponse::err(
+                            id,
+                            -32602,
+                            format!("invalid layer1.ai.segment params: {err}"),
+                        ),
                     },
                     Err(err) => RpcResponse::err(
                         id,
@@ -1310,49 +1483,88 @@ impl Layer1Daemon {
                 }
             }
             METHOD_AI_SEGMENT_SHARED => {
-                match serde_json::from_value::<AiSegmentRequest>(request.params.clone()) {
-                    Ok(params) => match self.latest_screen_frame() {
-                        Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
-                            frame.width,
-                            frame.height,
-                            frame.bgra.as_slice(),
-                            params.x,
-                            params.y,
-                            params.threshold,
-                            params.roi,
-                        ) {
-                            Ok(mask) => {
-                                let payload = decode_rle_mask8(&mask);
-                                match self.shared_memory.publish(
-                                    "sam-mask",
-                                    "mask8",
-                                    mask.width,
-                                    mask.height,
-                                    mask.origin_x,
-                                    mask.origin_y,
-                                    0,
-                                    &payload,
+                match serde_json::from_value::<SegmentRequestWire>(request.params.clone()) {
+                    Ok(params) => match params.mode() {
+                        Ok(SegmentResponseMode::ContoursOnly) => {
+                            match self.latest_screen_frame() {
+                                Ok(Some(frame)) => match self.ai.segment_point_low_res_roi_bgra(
+                                    frame.width,
+                                    frame.height,
+                                    frame.bgra.as_slice(),
+                                    params.segment.x,
+                                    params.segment.y,
+                                    params.segment.threshold,
+                                    params.segment.roi,
                                 ) {
-                                    Ok(shared) => RpcResponse::ok(
+                                    Ok(mask) => RpcResponse::ok(
                                         id,
-                                        serde_json::to_value(AiSegmentSharedResult {
-                                            shared,
-                                            predicted_iou: mask.predicted_iou,
-                                            foreground_pixels: mask.foreground_pixels,
-                                            bounds: rle_mask_bounds(&mask),
-                                            contours: crate::marching_squares::extract_contours(&mask),
-                                        })
-                                        .unwrap_or(Value::Null),
+                                        serde_json::to_value(contours_only_segment_result(&mask))
+                                            .unwrap_or(Value::Null),
                                     ),
-                                    Err(err) => RpcResponse::err(id, -32030, err),
-                                }
+                                    Err(err) => RpcResponse::err(id, -32024, err),
+                                },
+                                Ok(None) => RpcResponse::err(
+                                    id,
+                                    -32022,
+                                    "no WGC screen frame is available yet",
+                                ),
+                                Err(err) => RpcResponse::err(id, -32023, err),
                             }
-                            Err(err) => RpcResponse::err(id, -32024, err),
-                        },
-                        Ok(None) => {
-                            RpcResponse::err(id, -32022, "no WGC screen frame is available yet")
                         }
-                        Err(err) => RpcResponse::err(id, -32023, err),
+                        Ok(SegmentResponseMode::FullMask) => match self.latest_screen_frame() {
+                            Ok(Some(frame)) => match self.ai.segment_point_roi_bgra(
+                                frame.width,
+                                frame.height,
+                                frame.bgra.as_slice(),
+                                params.segment.x,
+                                params.segment.y,
+                                params.segment.threshold,
+                                params.segment.roi,
+                            ) {
+                                Ok(mask) => {
+                                    let payload = decode_rle_mask8(&mask);
+                                    let tight_bbox = rle_mask_tight_bbox(&mask);
+                                    match self.shared_memory.publish(
+                                        "sam-mask",
+                                        "mask8",
+                                        mask.width,
+                                        mask.height,
+                                        mask.origin_x,
+                                        mask.origin_y,
+                                        0,
+                                        &payload,
+                                    ) {
+                                        Ok(shared) => RpcResponse::ok(
+                                            id,
+                                            serde_json::to_value(AiSegmentSharedResultWire {
+                                                tight_bbox,
+                                                legacy: AiSegmentSharedResult {
+                                                    shared,
+                                                    predicted_iou: mask.predicted_iou,
+                                                    foreground_pixels: mask.foreground_pixels,
+                                                    bounds: rle_mask_bounds(&mask),
+                                                    contours: crate::marching_squares::extract_contours(&mask),
+                                                },
+                                            })
+                                            .unwrap_or(Value::Null),
+                                        ),
+                                        Err(err) => RpcResponse::err(id, -32030, err),
+                                    }
+                                }
+                                Err(err) => RpcResponse::err(id, -32024, err),
+                            },
+                            Ok(None) => RpcResponse::err(
+                                id,
+                                -32022,
+                                "no WGC screen frame is available yet",
+                            ),
+                            Err(err) => RpcResponse::err(id, -32023, err),
+                        },
+                        Err(err) => RpcResponse::err(
+                            id,
+                            -32602,
+                            format!("invalid layer1.ai.segmentShared params: {err}"),
+                        ),
                     },
                     Err(err) => RpcResponse::err(
                         id,
@@ -1625,6 +1837,139 @@ mod tests {
             clip_rect_to_bounds(rect(i32::MAX - 1, 0, 100, 10), 0, 0, 100, 100),
             None
         );
+    }
+
+    #[test]
+    fn legacy_segment_params_still_select_the_full_mask_path() {
+        let legacy: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 12.5, "y": 34.5, "threshold": 0.25,
+            "roi": { "x": 1, "y": 2, "width": 3, "height": 4 }
+        }))
+        .expect("legacy params parse");
+        assert_eq!(legacy.mode(), Ok(SegmentResponseMode::FullMask));
+        assert_eq!(legacy.segment.x, 12.5);
+        assert_eq!(legacy.segment.roi.map(|r| (r.x, r.width)), Some((1, 3)));
+        // AiSegmentRequest itself ignores additive flags, so either side can be
+        // deployed independently.
+        let old: AiSegmentRequest = serde_json::from_value(serde_json::json!({
+            "x": 12.5, "y": 34.5, "contoursOnly": true, "includeFullMask": false
+        }))
+        .expect("old request parser accepts additive flags");
+        assert_eq!((old.x, old.y), (12.5, 34.5));
+    }
+
+    #[test]
+    fn segment_response_mode_is_opt_in_and_rejects_conflicting_flags() {
+        use SegmentResponseMode::{ContoursOnly, FullMask};
+        assert_eq!(SegmentResponseMode::from_flags(None, None), Ok(FullMask));
+        assert_eq!(SegmentResponseMode::from_flags(Some(false), None), Ok(FullMask));
+        assert_eq!(SegmentResponseMode::from_flags(None, Some(true)), Ok(FullMask));
+        assert_eq!(SegmentResponseMode::from_flags(Some(true), None), Ok(ContoursOnly));
+        assert_eq!(SegmentResponseMode::from_flags(None, Some(false)), Ok(ContoursOnly));
+        assert_eq!(SegmentResponseMode::from_flags(Some(true), Some(false)), Ok(ContoursOnly));
+        assert!(SegmentResponseMode::from_flags(Some(true), Some(true)).is_err());
+        assert!(SegmentResponseMode::from_flags(Some(false), Some(false)).is_err());
+        // The same flags drive the wire request parser.
+        let wire: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 1.0, "y": 2.0, "contoursOnly": true
+        }))
+        .unwrap();
+        assert_eq!(wire.mode(), Ok(ContoursOnly));
+        let conflict: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 1.0, "y": 2.0, "contoursOnly": true, "includeFullMask": true
+        }))
+        .unwrap();
+        assert!(conflict.mode().is_err());
+    }
+
+    fn low_res_contour_mask() -> SegmentationMaskLowRes {
+        use crate::ai::{NormalizedContour, TightBbox};
+        SegmentationMaskLowRes {
+            width: 256,
+            height: 256,
+            probabilities: vec![0.0, 0.9, 0.5, 0.49],
+            predicted_iou: 0.91,
+            threshold: 0.5,
+            original_width: 1920,
+            original_height: 1080,
+            resized_width: 1024,
+            resized_height: 576,
+            origin_x: 10,
+            origin_y: 20,
+            tight_bbox: Some(TightBbox {
+                min_x: 0.25,
+                min_y: 0.125,
+                max_x: 0.75,
+                max_y: 0.875,
+            }),
+            contours: vec![NormalizedContour {
+                points: vec![
+                    0.25, 0.125, 0.75, 0.125, 0.75, 0.875, 0.25, 0.875, 0.25, 0.125,
+                ],
+                area_pixels: 24_576,
+            }],
+        }
+    }
+
+    #[test]
+    fn contours_only_wire_has_tight_bbox_svg_path_and_no_mask_or_shared() {
+        let mask = low_res_contour_mask();
+        let json = serde_json::to_value(contours_only_segment_result(&mask)).unwrap();
+        assert!(json.get("mask").is_none());
+        assert!(json.get("shared").is_none());
+        assert_eq!(json["tightBbox"]["minX"], 0.25);
+        assert_eq!(json["tightBbox"]["minY"], 0.125);
+        assert_eq!(json["tightBbox"]["maxX"], 0.75);
+        assert_eq!(json["tightBbox"]["maxY"], 0.875);
+        assert_eq!(
+            json["bounds"],
+            serde_json::json!({"x": 489, "y": 155, "width": 961, "height": 810})
+        );
+        let contour = &json["contours"][0];
+        assert!(contour.get("areaPixels").and_then(Value::as_u64).unwrap() > 0);
+        let svg = contour["svgPath"].as_str().expect("svgPath present");
+        assert!(svg.starts_with('M') && svg.ends_with('Z'));
+        // Every screen-space contour vertex stays inside the reported bounds.
+        for point in contour["points"].as_array().unwrap().chunks_exact(2) {
+            let x = point[0].as_f64().unwrap();
+            let y = point[1].as_f64().unwrap();
+            assert!(x >= 489.0 && x <= 1450.0, "x={x}");
+            assert!(y >= 155.0 && y <= 965.0, "y={y}");
+        }
+        assert!((json["predictedIou"].as_f64().unwrap() - 0.91).abs() < 1e-6);
+        assert_eq!(json["lowResWidth"], 256);
+        assert_eq!(json["lowResHeight"], 256);
+        assert_eq!(json["originX"], 10);
+        assert_eq!(json["originY"], 20);
+        assert_eq!(json["foregroundPixels"], 2);
+        assert_eq!(json["threshold"], 0.5);
+
+        let mut empty = low_res_contour_mask();
+        empty.tight_bbox = None;
+        empty.contours.clear();
+        let json = serde_json::to_value(contours_only_segment_result(&empty)).unwrap();
+        assert!(json.get("tightBbox").is_none());
+        assert!(json.get("bounds").is_none());
+        assert_eq!(json["contours"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn legacy_full_mask_wire_keeps_mask_and_adds_normalized_tight_bbox() {
+        let json = serde_json::to_value(AiSegmentResultWire {
+            tight_bbox: rle_mask_tight_bbox(&mask(8, 4, vec![3, 4, 20, 5])),
+            legacy: AiSegmentResult {
+                mask: mask(8, 4, vec![3, 4, 20, 5]),
+                contours: vec![],
+            },
+        })
+        .unwrap();
+        assert!(json.get("mask").is_some());
+        assert_eq!(json["mask"]["counts"], serde_json::json!([3, 4, 20, 5]));
+        assert_eq!(json["tightBbox"]["minX"], 0.375);
+        assert_eq!(json["tightBbox"]["minY"], 0.0);
+        assert_eq!(json["tightBbox"]["maxX"], 1.0);
+        assert_eq!(json["tightBbox"]["maxY"], 1.0);
+        assert!(rle_mask_tight_bbox(&mask(8, 4, vec![32])).is_none());
     }
 }
 

@@ -21,6 +21,7 @@ import type {
   NativeObserveResult,
   NativeOcrWord,
   NativePointerSample,
+  NativeLowResSegmentResult,
   NativeSegmentationMaskRle,
   NativeSegmentPointResult,
   NativeSegmentPointSharedResult,
@@ -228,6 +229,30 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
     })) as Omit<NativeSegmentPointSharedResult, 'contours'> & { contours?: unknown };
+    return { ...result, contours: parseMaskContours(result.contours) };
+  }
+
+  /** Issue #149 fast path: low-res contours/tight bbox without a 4K mask. */
+  async segmentPointLowRes(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult> {
+    const result = (await this.call('layer1.ai.segment', {
+      x,
+      y,
+      ...(threshold !== undefined ? { threshold } : {}),
+      ...(roi ? { roi } : {}),
+      contoursOnly: true,
+    })) as Omit<NativeLowResSegmentResult, 'contours'> & { contours?: unknown };
+    return { ...result, contours: parseMaskContours(result.contours) };
+  }
+
+  /** Issue #149 shared-channel fast path; returns contours only (no shared mask blob). */
+  async segmentPointSharedLowRes(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult> {
+    const result = (await this.call('layer1.ai.segmentShared', {
+      x,
+      y,
+      ...(threshold !== undefined ? { threshold } : {}),
+      ...(roi ? { roi } : {}),
+      contoursOnly: true,
+    })) as Omit<NativeLowResSegmentResult, 'contours'> & { contours?: unknown };
     return { ...result, contours: parseMaskContours(result.contours) };
   }
 
@@ -1629,8 +1654,9 @@ export class Layer1RuntimeConnector {
     };
     // Heavy perception RPCs ride the background connection (issue #93/#94/#106/#112)
     // so a 100-500ms encoder/decoder pass never head-of-line blocks paint/act.
-    void this.bg.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
-      .then(async (result) => {
+    const runLegacy = async (): Promise<void> => {
+      try {
+        const result = await this.bg.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
         try {
           insertBox(result.bounds ?? mask8BoundsFromSharedPayload(shared));
@@ -1650,8 +1676,7 @@ export class Layer1RuntimeConnector {
         } finally {
           shared.close();
         }
-      })
-      .catch(async () => {
+      } catch {
         const mask = await this.bg.segmentPoint(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         insertBox(segmentationMaskBounds(mask) ?? undefined);
         // Contours ride the mask result for backwards compatibility; keep the mask blob
@@ -1663,7 +1688,25 @@ export class Layer1RuntimeConnector {
           foregroundPixels: mask.foregroundPixels,
           roi,
         });
-      })
+      }
+    };
+    // Issue #149: opt into the 256x256 contour-only fast path first; it returns the
+    // same screen-space contour/svgPath contract without allocating a 4K mask. Older
+    // daemons (or failures) fall back to the legacy shared-mask path.
+    const runFast = this.bg.segmentPointLowRes
+      ? this.bg.segmentPointLowRes(ref.targetPoint.x, ref.targetPoint.y, undefined, roi)
+          .then((result) => {
+            insertBox(result.bounds);
+            this.persistSegmentationContours(result.contours, {
+              predictedIou: result.predictedIou,
+              foregroundPixels: result.foregroundPixels,
+              ...(result.bounds ? { bounds: result.bounds } : {}),
+              roi,
+            });
+          })
+          .catch(runLegacy)
+      : runLegacy();
+    void runFast
       .catch(() => {
         // Segmentation is an optional refinement over UIA/OCR attention candidates.
       })
