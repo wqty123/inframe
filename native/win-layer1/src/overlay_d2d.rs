@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{GetDeviceCaps, HDC, LOGPIXELSY};
 use windows_numerics::Vector2;
 
 use crate::protocol::{ImagePayload, OverlayPatchKind};
-use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache};
+use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache, TextFormatKey};
 
 fn color(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -276,24 +276,43 @@ impl D2dPainter {
 
     /// DirectWrite text inside the rect: grayscale-antialiased, wrapped, Segoe UI with
     /// platform CJK fallback; clipped to the rect and colour-emoji capable.
+    ///
+    /// Static / committed text is served from the shared `IDWriteTextLayout` LRU
+    /// (proposal 34), so repeated frames reuse the shaped glyph run.
     pub fn text(&self, content: &str, rect: D2D_RECT_F, rgb: [u8; 3], alpha: f32) {
+        self.text_with_streaming(content, rect, rgb, alpha, false);
+    }
+
+    /// As [`Self::text`]; `streaming == true` forces the uncached layout fast
+    /// path for fast-growing draft text (it must never thrash the static LRU).
+    pub fn text_with_streaming(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+    ) {
         if content.is_empty() {
             return;
         }
-        self.set_brush(rgb, alpha);
-        let utf16 = wide(content);
-        let Some(text_format) = self.text_formats.format_for_key(self.active_dpi.get()) else {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let key = TextFormatKey::for_dpi(self.active_dpi.get());
+        let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };
+        self.set_brush(rgb, alpha);
         let target = self.target.borrow();
         unsafe {
-            let _ = target.dc_target.DrawText(
-                &utf16[..utf16.len().saturating_sub(1)],
-                &text_format,
-                &rect,
+            let _ = target.dc_target.DrawTextLayout(
+                Vector2 { x: rect.left, y: rect.top },
+                &layout,
                 &target.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
