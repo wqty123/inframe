@@ -25,7 +25,9 @@ mod platform {
 
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2CompositionController,
-        ICoreWebView2Controller2, ICoreWebView2Environment3,
+        ICoreWebView2Controller2, ICoreWebView2Environment12, ICoreWebView2Environment3,
+        ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_3,
+        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
     };
     use webview2_com::{
         CreateCoreWebView2CompositionControllerCompletedHandler,
@@ -40,6 +42,11 @@ mod platform {
         static WV2_CONTROLLER2: std::cell::RefCell<Option<ICoreWebView2Controller2>> =
             const { std::cell::RefCell::new(None) };
         static WV2_COMPOSITION_CONTROLLER: std::cell::RefCell<Option<ICoreWebView2CompositionController>> =
+            const { std::cell::RefCell::new(None) };
+        /// Shared-buffer factory (issue #141 / proposal 19): `CreateSharedBuffer`
+        /// lives on ICoreWebView2Environment12. `None` on old WebView2 runtimes, in
+        /// which case large payloads keep using PostWebMessageAsJson.
+        static WV2_ENVIRONMENT12: std::cell::RefCell<Option<ICoreWebView2Environment12>> =
             const { std::cell::RefCell::new(None) };
         /// Managed WebMessageReceived subscription (issue #110): owns the token and
         /// removes the handler when the overlay thread (and with it this TLS) goes
@@ -69,6 +76,104 @@ mod platform {
     /// `{"kind":"host_ready"}` must stay queued — the first paint batch would otherwise
     /// post into a page whose message listener is not registered yet and be lost forever.
     static PAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// True once the host page advertises `shared_buffer` in its host_ready
+    /// capabilities. Keeps an old host.js on the safe PostWebMessageAsJson path.
+    static SHARED_BUFFER_CAPABLE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Payloads strictly above 16 KiB take the WebView2 shared-buffer path
+    /// (issue #141 / proposal 19); 16 KiB and below stay on JSON web messages.
+    const L1_SHARED_BUFFER_THRESHOLD: usize = 16 * 1024;
+    /// Capability token the host page announces in host_ready.capabilities and
+    /// the `additionalDataAsJson` marker it matches on `sharedbufferreceived`.
+    const L1_SHARED_BUFFER_CAPABILITY: &str = "shared_buffer";
+    const L1_SHARED_BUFFER_MARKER: &str = "inframeL1SharedBuffer";
+
+    /// Stable origin for the bundled host bundle. A `.invalid` name is reserved
+    /// by RFC 6761, so it can never resolve to a real site (no DNS stall / leak).
+    const L1_HOST_VIRTUAL_HOSTNAME: &str = "inframe.l1-host.invalid";
+    const L1_HOST_PLACEHOLDER_URL: &str =
+        "data:text/html,<html><body style='background:transparent'></body></html>";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OutboxDelivery {
+        /// PostWebMessageAsJson: small payloads and the universal fallback.
+        WebMessage,
+        /// CreateSharedBuffer + PostSharedBufferToScript (large payloads only).
+        SharedBuffer,
+    }
+
+    /// Pure threshold routing: only payloads strictly above 16 KiB use the
+    /// shared-buffer path, and only while the page advertised support.
+    fn outbox_delivery(byte_len: usize, shared_buffer_available: bool) -> OutboxDelivery {
+        if shared_buffer_available && byte_len > L1_SHARED_BUFFER_THRESHOLD {
+            OutboxDelivery::SharedBuffer
+        } else {
+            OutboxDelivery::WebMessage
+        }
+    }
+
+    /// Deliver one outbox message, falling back to PostWebMessageAsJson whenever
+    /// the shared-buffer path is unavailable or fails (old runtime / OOM / QI).
+    fn deliver_outbox_message(
+        json: &str,
+        shared_buffer_available: bool,
+        post_web: impl FnOnce(&str) -> Result<(), String>,
+        post_shared: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if outbox_delivery(json.len(), shared_buffer_available) == OutboxDelivery::SharedBuffer {
+            match post_shared(json) {
+                Ok(()) => return Ok(()),
+                Err(err) => tracing::warn!(
+                    "L1 shared-buffer post failed; falling back to PostWebMessageAsJson: {err}"
+                ),
+            }
+        }
+        post_web(json)
+    }
+
+    /// Virtual-host landing URL for the bundled L1 host page (https origin, so
+    /// CSP/storage see an ordinary site rather than a file:// document).
+    fn l1_host_virtual_url(hostname: &str) -> String {
+        format!("https://{hostname}/index.html")
+    }
+
+    /// Legacy file URL, still used when ICoreWebView2_3 is unavailable or the
+    /// folder mapping call fails.
+    fn l1_host_file_url(index_path: &std::path::Path) -> String {
+        format!("file:///{}", index_path.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Pick the L1 host landing page: virtual host (preferred, stable origin),
+    /// file URL fallback, or transparent placeholder when assets are missing.
+    fn l1_host_landing_url(
+        host_dir: Option<&std::path::Path>,
+        virtual_host_available: bool,
+    ) -> String {
+        match host_dir {
+            Some(dir) if dir.join("index.html").is_file() => {
+                if virtual_host_available {
+                    l1_host_virtual_url(L1_HOST_VIRTUAL_HOSTNAME)
+                } else {
+                    l1_host_file_url(&dir.join("index.html"))
+                }
+            }
+            _ => L1_HOST_PLACEHOLDER_URL.to_string(),
+        }
+    }
+
+    /// host_ready.capabilities gate for the shared-buffer path.
+    fn host_ready_advertises_shared_buffer(value: &serde_json::Value) -> bool {
+        value
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.as_array())
+            .map(|capabilities| {
+                capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == Some(L1_SHARED_BUFFER_CAPABILITY))
+            })
+            .unwrap_or(false)
+    }
 
     // ------------------------------------------------------------------
     // Hit-region forwarding (issue #81 upgrade A): the host page reports
@@ -486,6 +591,7 @@ mod platform {
             Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
             _ => return,
         };
+        let shared_buffer_available = SHARED_BUFFER_CAPABLE.load(std::sync::atomic::Ordering::Acquire);
         WV2_WEBVIEW.with(|cell| {
             let borrow = cell.borrow();
             let Some(webview) = borrow.as_ref() else {
@@ -494,14 +600,75 @@ mod platform {
             };
             tracing::debug!(count = drained.len(), "L1 pump: posting to host page");
             for item in drained {
-                let wide: Vec<u16> = item.json.as_ref().encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    if let Err(e) = webview.PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr())) {
-                        tracing::warn!("L1 host page postMessage failed: {e}");
-                    }
+                if let Err(err) = deliver_outbox_message(
+                    item.json.as_ref(),
+                    shared_buffer_available,
+                    |json| unsafe {
+                        let wide: Vec<u16> =
+                            json.encode_utf16().chain(std::iter::once(0)).collect();
+                        webview
+                            .PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr()))
+                            .map_err(|e| format!("{e}"))
+                    },
+                    |json| post_shared_buffer_to_script(webview, json),
+                ) {
+                    tracing::warn!("L1 host page postMessage failed: {err}");
                 }
             }
         });
+    }
+
+    /// Metadata posted alongside the ArrayBuffer: the page matches this marker on
+    /// its `sharedbufferreceived` listener before decoding the UTF-8 JSON bytes.
+    fn shared_buffer_metadata(byte_len: usize) -> String {
+        format!(
+            "{{\"{}\":1,\"byteLength\":{}}}",
+            L1_SHARED_BUFFER_MARKER, byte_len
+        )
+    }
+
+    /// Post one outbox JSON via WebView2's shared-memory channel (issue #141,
+    /// proposal 19): write UTF-8 into an OS shared buffer and hand the page an
+    /// ArrayBuffer via `sharedbufferreceived` instead of a UTF-16 web message.
+    /// Returns Err so the caller can fall back to PostWebMessageAsJson.
+    fn post_shared_buffer_to_script(webview: &ICoreWebView2, json: &str) -> Result<(), String> {
+        let environment12 = WV2_ENVIRONMENT12
+            .with(|cell| cell.borrow().clone())
+            .ok_or_else(|| "ICoreWebView2Environment12 unavailable".to_string())?;
+        let webview17: ICoreWebView2_17 = webview
+            .cast()
+            .map_err(|err| format!("ICoreWebView2_17 unavailable: {err}"))?;
+        let bytes = json.as_bytes();
+        let size = u64::try_from(bytes.len()).map_err(|_| "payload size overflow".to_string())?;
+        let shared: ICoreWebView2SharedBuffer = unsafe { environment12.CreateSharedBuffer(size) }
+            .map_err(|err| format!("CreateSharedBuffer failed: {err}"))?;
+        let write_result = unsafe {
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            match shared.Buffer(&mut ptr) {
+                Ok(()) if !ptr.is_null() => {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    Ok(())
+                }
+                Ok(()) => Err("SharedBuffer::Buffer returned null".to_string()),
+                Err(err) => Err(format!("SharedBuffer::Buffer failed: {err}")),
+            }
+        };
+        if let Err(err) = write_result {
+            unsafe { let _ = shared.Close(); }
+            return Err(err);
+        }
+        let metadata_wide = wide(&shared_buffer_metadata(bytes.len()));
+        let posted = unsafe {
+            webview17.PostSharedBufferToScript(
+                &shared,
+                COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                windows062::core::PCWSTR::from_raw(metadata_wide.as_ptr()),
+            )
+        };
+        // The script holds its own reference to the ArrayBuffer; close our mapping
+        // promptly (the WebView2 shared-buffer lifetime contract) on both outcomes.
+        unsafe { let _ = shared.Close(); }
+        posted.map_err(|err| format!("PostSharedBufferToScript failed: {err}"))
     }
 
     /// Patch ids whose component is rendered by the host page (issue #83): the
@@ -651,6 +818,17 @@ mod platform {
                         return Ok(());
                     }
                 };
+                // Shared-buffer factory for >16 KiB outbox payloads (issue #141).
+                // Old runtimes without ICoreWebView2Environment12 keep the JSON
+                // web-message path (Capability-gated per host_ready).
+                match environment.cast::<ICoreWebView2Environment12>() {
+                    Ok(environment12) => WV2_ENVIRONMENT12.with(|cell| {
+                        *cell.borrow_mut() = Some(environment12);
+                    }),
+                    Err(err) => tracing::debug!(
+                        "ICoreWebView2Environment12 unavailable (shared-buffer path disabled): {err}"
+                    ),
+                }
                 let parent = HWND(parent_raw as *mut core::ffi::c_void);
                 let visual_for_controller = visual.clone();
                 let controller_handler =
@@ -729,13 +907,37 @@ mod platform {
                 .map_err(|err| format!("CoreWebView2 accessor failed: {err}"))?;
 
             // Prefer the bundled L1 host page (assets/l1-host/index.html, issue #73 rich
-            // components); fall back to a transparent placeholder when assets are absent.
-            let url = std::env::current_exe()
+            // components) through a virtual-host mapping (issue #141): a stable https
+            // origin for CSP/storage. Fall back to the legacy file:/// URL when the
+            // mapping API is unavailable and to a transparent placeholder when assets
+            // are absent.
+            let host_dir = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|p| p.join("assets").join("l1-host").join("index.html")))
-                .filter(|path| path.exists())
-                .map(|path| format!("file:///{}", path.to_string_lossy().replace('\\', "/")))
-                .unwrap_or_else(|| "data:text/html,<html><body style='background:transparent'></body></html>".to_string());
+                .and_then(|exe| exe.parent().map(|p| p.join("assets").join("l1-host")))
+                .filter(|dir| dir.join("index.html").is_file());
+            let mut virtual_host_available = false;
+            if let Some(dir) = host_dir.as_deref() {
+                match webview.cast::<ICoreWebView2_3>() {
+                    Ok(webview3) => {
+                        let hostname_wide = wide(L1_HOST_VIRTUAL_HOSTNAME);
+                        let folder_wide = wide(&dir.to_string_lossy());
+                        match webview3.SetVirtualHostNameToFolderMapping(
+                            windows062::core::PCWSTR::from_raw(hostname_wide.as_ptr()),
+                            windows062::core::PCWSTR::from_raw(folder_wide.as_ptr()),
+                            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
+                        ) {
+                            Ok(()) => virtual_host_available = true,
+                            Err(err) => tracing::warn!(
+                                "L1 virtual host mapping failed; using file URL: {err}"
+                            ),
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("ICoreWebView2_3 unavailable; using file URL: {err}")
+                    }
+                }
+            }
+            let url = l1_host_landing_url(host_dir.as_deref(), virtual_host_available);
             // Bounds + visibility (issue #81): a fresh composition controller defaults to
             // a 0x0 invisible rect — without this nothing ever reaches the screen. The
             // overlay spans the full virtual screen, so the L1 surface matches it.
@@ -824,6 +1026,10 @@ mod platform {
                                     replace_hit_regions(regions);
                                 }
                                 if kind == "host_ready" {
+                                    SHARED_BUFFER_CAPABLE.store(
+                                        host_ready_advertises_shared_buffer(&value),
+                                        std::sync::atomic::Ordering::Release,
+                                    );
                                     PAGE_READY.store(true, std::sync::atomic::Ordering::Release);
                                     tracing::info!("L1 host page ready — flushing buffered messages");
                                     // Flush queued paint/lifecycle messages immediately instead of
@@ -1256,6 +1462,124 @@ mod platform {
             let critical: Vec<&str> = outbox.iter().filter(|i| i.critical).map(|i| i.json.as_ref()).collect();
             assert_eq!(critical, critical_frames);
             assert!(outbox[OUTBOX_CAPACITY - critical_frames.len()..].iter().all(|i| i.critical));
+        }
+
+        #[test]
+        fn outbox_delivery_threshold_is_strictly_greater_than_16kb() {
+            assert_eq!(outbox_delivery(0, true), OutboxDelivery::WebMessage);
+            assert_eq!(outbox_delivery(L1_SHARED_BUFFER_THRESHOLD - 1, true), OutboxDelivery::WebMessage);
+            assert_eq!(outbox_delivery(L1_SHARED_BUFFER_THRESHOLD, true), OutboxDelivery::WebMessage);
+            assert_eq!(outbox_delivery(L1_SHARED_BUFFER_THRESHOLD + 1, true), OutboxDelivery::SharedBuffer);
+            assert_eq!(outbox_delivery(4 * 1024 * 1024, true), OutboxDelivery::SharedBuffer);
+            assert_eq!(outbox_delivery(L1_SHARED_BUFFER_THRESHOLD + 1, false), OutboxDelivery::WebMessage);
+        }
+
+        #[test]
+        fn small_payloads_stay_on_post_web_message_and_never_touch_shared_buffer() {
+            for len in [0usize, 1, L1_SHARED_BUFFER_THRESHOLD - 1, L1_SHARED_BUFFER_THRESHOLD] {
+                let json = "x".repeat(len);
+                let web_calls = std::cell::Cell::new(0u32);
+                let shared_calls = std::cell::Cell::new(0u32);
+                let result = deliver_outbox_message(
+                    &json,
+                    true,
+                    |_| { web_calls.set(web_calls.get() + 1); Ok(()) },
+                    |_| { shared_calls.set(shared_calls.get() + 1); Ok(()) },
+                );
+                assert!(result.is_ok());
+                assert_eq!(web_calls.get(), 1, "len {len} must use PostWebMessageAsJson");
+                assert_eq!(shared_calls.get(), 0, "len {len} must not allocate a shared buffer");
+            }
+        }
+
+        #[test]
+        fn large_payload_uses_shared_buffer_without_post_web_message() {
+            let json = "x".repeat(L1_SHARED_BUFFER_THRESHOLD + 1);
+            let web_called = std::cell::Cell::new(false);
+            let result = deliver_outbox_message(
+                &json,
+                true,
+                |_| { web_called.set(true); Ok(()) },
+                |payload| { assert_eq!(payload.len(), L1_SHARED_BUFFER_THRESHOLD + 1); Ok(()) },
+            );
+            assert!(result.is_ok());
+            assert!(!web_called.get(), "large payload must not be serialized as a web message");
+        }
+
+        #[test]
+        fn shared_buffer_failure_falls_back_to_post_web_message() {
+            let json = "x".repeat(L1_SHARED_BUFFER_THRESHOLD + 1);
+            let web_payloads = std::cell::RefCell::new(Vec::new());
+            let result = deliver_outbox_message(
+                &json,
+                true,
+                |payload| { web_payloads.borrow_mut().push(payload.len()); Ok(()) },
+                |_| Err("ICoreWebView2_17 unavailable".to_string()),
+            );
+            assert!(result.is_ok());
+            assert_eq!(*web_payloads.borrow(), vec![L1_SHARED_BUFFER_THRESHOLD + 1]);
+        }
+
+        #[test]
+        fn large_payload_without_host_capability_uses_web_message_fallback() {
+            let json = "x".repeat(L1_SHARED_BUFFER_THRESHOLD * 2);
+            let shared_called = std::cell::Cell::new(false);
+            let result = deliver_outbox_message(
+                &json,
+                false,
+                |payload| { assert_eq!(payload.len(), L1_SHARED_BUFFER_THRESHOLD * 2); Ok(()) },
+                |_| { shared_called.set(true); Ok(()) },
+            );
+            assert!(result.is_ok());
+            assert!(!shared_called.get());
+        }
+
+        #[test]
+        fn shared_buffer_metadata_carries_marker_and_exact_byte_length() {
+            let metadata = shared_buffer_metadata(20000);
+            let value: serde_json::Value = serde_json::from_str(&metadata).expect("metadata is JSON");
+            assert_eq!(value.get(L1_SHARED_BUFFER_MARKER).and_then(|v| v.as_u64()), Some(1));
+            assert_eq!(value.get("byteLength").and_then(|v| v.as_u64()), Some(20000));
+        }
+
+        #[test]
+        fn host_ready_capabilities_gate_the_shared_buffer_path() {
+            assert!(host_ready_advertises_shared_buffer(&serde_json::json!({
+                "kind": "host_ready",
+                "capabilities": ["quiz_card", "shared_buffer"]
+            })));
+            assert!(!host_ready_advertises_shared_buffer(&serde_json::json!({
+                "kind": "host_ready",
+                "capabilities": ["quiz_card", "live_surface"]
+            })));
+            assert!(!host_ready_advertises_shared_buffer(&serde_json::json!({"kind": "host_ready"})));
+        }
+
+        #[test]
+        fn virtual_host_landing_url_is_https_with_reserved_invalid_tld() {
+            let url = l1_host_virtual_url(L1_HOST_VIRTUAL_HOSTNAME);
+            assert_eq!(url, "https://inframe.l1-host.invalid/index.html");
+            assert!(L1_HOST_VIRTUAL_HOSTNAME.ends_with(".invalid"));
+            assert!(!L1_HOST_VIRTUAL_HOSTNAME.contains('/'));
+            assert!(!url.contains('\\'));
+        }
+
+        #[test]
+        fn landing_page_prefers_virtual_host_and_falls_back_to_file_then_placeholder() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("index.html"), "<html></html>").unwrap();
+            let host_dir = Some(dir.path());
+            assert_eq!(
+                l1_host_landing_url(host_dir, true),
+                l1_host_virtual_url(L1_HOST_VIRTUAL_HOSTNAME)
+            );
+            let fallback = l1_host_landing_url(host_dir, false);
+            assert!(fallback.starts_with("file:///"), "file URL fallback: {fallback}");
+            assert!(fallback.ends_with("/index.html"));
+            assert!(!fallback.contains('\\'));
+            assert_eq!(l1_host_landing_url(None, true), L1_HOST_PLACEHOLDER_URL);
+            let empty = tempfile::tempdir().unwrap();
+            assert_eq!(l1_host_landing_url(Some(empty.path()), true), L1_HOST_PLACEHOLDER_URL);
         }
     }
 }

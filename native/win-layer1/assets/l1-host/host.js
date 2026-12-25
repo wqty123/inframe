@@ -2625,6 +2625,29 @@
     const target = bridge();
     if (target && typeof target.addEventListener === 'function') {
       target.addEventListener('message', (event) => handleMessage(event.data));
+      // Large payloads (>16 KiB) arrive over the WebView2 shared-buffer channel
+      // (issue #141): additionalData is our marker and the UTF-8 JSON lives in the
+      // ArrayBuffer. Decode it back to a string for handleMessage and release the
+      // buffer on every path (including malformed/oversized messages).
+      target.addEventListener('sharedbufferreceived', (event) => {
+        const meta = event && event.additionalData;
+        if (!meta || meta.inframeL1SharedBuffer !== 1 || typeof event.getBuffer !== 'function') return;
+        let buffer = null;
+        try {
+          buffer = event.getBuffer();
+          if (meta.byteLength !== undefined && buffer.byteLength !== meta.byteLength) return;
+          const text = new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+          if (typeof target.releaseBuffer === 'function') target.releaseBuffer(buffer);
+          buffer = null;
+          handleMessage(text);
+        } catch {
+          // Drop malformed shared-buffer payloads; finally still releases the buffer.
+        } finally {
+          if (buffer && typeof target.releaseBuffer === 'function') {
+            try { target.releaseBuffer(buffer); } catch {}
+          }
+        }
+      });
     }
     window.addEventListener('resize', queueHitReport);
     installComponentDragHandlers();
@@ -2639,7 +2662,7 @@
     installDemo();
     post({
       kind: 'host_ready',
-      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface'],
+      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'shared_buffer'],
       coordinateSpace: 'physicalScreenPixels',
       tsMs: tsMs(),
     });
