@@ -139,6 +139,115 @@ export class OneEuroFilter2D {
   }
 }
 
+/** Absolute hard ceiling for the adaptive fixation-dispersion threshold (#132 proposal 5). */
+export const IDT_ACI_HARD_MAX_PX = 90;
+
+export interface AdaptiveConformalThresholdOptions {
+  /** Long-run coverage target (1 - α). Default 0.9. */
+  readonly targetCoverage?: number;
+  /** ACI step size γ applied to the miscoverage level. Default 0.01. */
+  readonly stepSize?: number;
+  /** Bounded window of recent dispersion scores used for the empirical quantile. Default 256. */
+  readonly windowSize?: number;
+  /** Threshold used before the score window has warmed up. Default 45. */
+  readonly initialThresholdPx?: number;
+  /** Lower floor for the adaptive threshold. Default 4. */
+  readonly minThresholdPx?: number;
+  /** Upper bound, itself clamped to the absolute 90 px hard cap. Default 90. */
+  readonly maxThresholdPx?: number;
+  /** Scores required before the empirical quantile replaces the initial threshold. Default 16. */
+  readonly warmupSamples?: number;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Online conformal (ACI) threshold for a non-negative dispersion score (#132 proposal 5).
+ *
+ * After each observation the miscoverage level is updated as
+ *   α_{t+1} = α_t + γ (α - 1{score > q_t})
+ * and q_{t+1} is the empirical (1 - α_{t+1}) quantile of a bounded window of recent
+ * scores. A miscovered score pushes α down (higher quantile / wider threshold), a
+ * covered score pushes α up. This is the Adaptive Conformal Inference loop, with the
+ * quantile clipped to [minThresholdPx, 90px] so noisy gaze can never widen the
+ * fixation gate beyond the hard 90 px ceiling.
+ */
+export class AdaptiveConformalThreshold {
+  private readonly alpha: number;
+  private readonly stepSize: number;
+  private readonly warmupSamples: number;
+  private readonly minThresholdPx: number;
+  private readonly maxThresholdPx: number;
+  private readonly initialThresholdPx: number;
+  private readonly scores: RingBuffer<number>;
+  private level: number;
+  private threshold: number;
+
+  constructor(options: AdaptiveConformalThresholdOptions = {}) {
+    const targetCoverage = clampNumber(options.targetCoverage ?? 0.9, 0.5, 0.99);
+    this.alpha = 1 - targetCoverage;
+    this.stepSize = clampNumber(options.stepSize ?? 0.01, 1e-4, 0.5);
+    this.maxThresholdPx = clampNumber(options.maxThresholdPx ?? IDT_ACI_HARD_MAX_PX, 1, IDT_ACI_HARD_MAX_PX);
+    this.minThresholdPx = clampNumber(options.minThresholdPx ?? 4, 0, this.maxThresholdPx);
+    this.initialThresholdPx = clampNumber(options.initialThresholdPx ?? 45, this.minThresholdPx, this.maxThresholdPx);
+    const windowSize = Math.max(1, Math.floor(options.windowSize ?? 256));
+    // A warmup longer than the window would never produce a quantile.
+    this.warmupSamples = Math.max(1, Math.min(Math.floor(options.warmupSamples ?? 16), windowSize));
+    this.scores = new RingBuffer<number>(windowSize);
+    this.level = this.alpha;
+    this.threshold = this.initialThresholdPx;
+  }
+
+  /** Current dispersion threshold in pixels; never above 90. */
+  get thresholdPx(): number {
+    return this.threshold;
+  }
+
+  /** Current conformal quantile level (1 - α_t). */
+  get quantileLevel(): number {
+    return 1 - this.level;
+  }
+
+  /** Number of scores in the bounded calibration window. */
+  get sampleCount(): number {
+    return this.scores.size;
+  }
+
+  /**
+   * Record a dispersion score. Callers compare the score with `thresholdPx` BEFORE
+   * calling observe; the returned value is the threshold for the next score.
+   */
+  observe(scorePx: number): number {
+    if (!Number.isFinite(scorePx)) return this.threshold;
+    const miscoverage = scorePx > this.threshold ? 1 : 0;
+    this.level = clampNumber(this.level + this.stepSize * (this.alpha - miscoverage), 0.001, 0.5);
+    this.scores.push(scorePx);
+    if (this.scores.size >= this.warmupSamples) {
+      const sorted = this.scores.toArray().sort((a, b) => a - b);
+      const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(this.quantileLevel * sorted.length) - 1));
+      this.threshold = clampNumber(sorted[index] ?? this.threshold, this.minThresholdPx, this.maxThresholdPx);
+    }
+    return this.threshold;
+  }
+
+  /** Deterministic reset to the initial level, empty window and initial threshold. */
+  reset(): void {
+    this.scores.clear();
+    this.level = this.alpha;
+    this.threshold = this.initialThresholdPx;
+  }
+}
+
+export interface IdtFixationDetectorOptions extends Omit<AdaptiveConformalThresholdOptions, 'initialThresholdPx'> {
+  /**
+   * Enable Online Conformal (ACI) adaptation of the dispersion threshold. Default
+   * false so existing callers keep the legacy fixed-threshold behavior exactly.
+   */
+  readonly adaptive?: boolean;
+}
+
 /** Dispersion-threshold fixation detector (I-DT) operating in screen pixels. */
 export class IdtFixationDetector {
   // Incremental bounding-box + running sums (issue #95/#103): the old detector
@@ -154,11 +263,35 @@ export class IdtFixationDetector {
   private sumConf = 0;
   private firstTs: TimestampMs = 0;
   private lastTs: TimestampMs = 0;
+  private readonly aci: AdaptiveConformalThreshold | null;
 
   constructor(
     private readonly maxDispersionPx = 45,
     private readonly minDurationMs = 100,
-  ) {}
+    options: IdtFixationDetectorOptions = {},
+  ) {
+    this.aci = options.adaptive
+      ? new AdaptiveConformalThreshold({
+          targetCoverage: options.targetCoverage,
+          stepSize: options.stepSize,
+          windowSize: options.windowSize,
+          minThresholdPx: options.minThresholdPx,
+          maxThresholdPx: options.maxThresholdPx,
+          warmupSamples: options.warmupSamples,
+          initialThresholdPx: maxDispersionPx,
+        })
+      : null;
+  }
+
+  /** Current dispersion gate in pixels (adaptive when enabled, fixed otherwise). */
+  get dispersionThresholdPx(): number {
+    return this.aci ? this.aci.thresholdPx : this.maxDispersionPx;
+  }
+
+  /** True when the ACI adaptive threshold is enabled. */
+  get adaptiveThresholdEnabled(): boolean {
+    return this.aci !== null;
+  }
 
   push(x: number, y: number, conf: number, ts: TimestampMs): Fixation | null {
     if (this.count === 0) {
@@ -170,7 +303,12 @@ export class IdtFixationDetector {
     const nextMinY = Math.min(this.minY, y);
     const nextMaxY = Math.max(this.maxY, y);
     const dispersion = (nextMaxX - nextMinX) + (nextMaxY - nextMinY);
-    if (dispersion <= this.maxDispersionPx) {
+    const accepted = dispersion <= this.dispersionThresholdPx;
+    // ACI calibration observes every candidate window dispersion (covered or not) and
+    // updates only the fixation gate. Saccade gating (detectCognitiveBlockage) reads
+    // the gaze trail independently and is intentionally untouched.
+    this.aci?.observe(dispersion);
+    if (accepted) {
       this.count += 1;
       this.minX = nextMinX;
       this.maxX = nextMaxX;
@@ -191,6 +329,21 @@ export class IdtFixationDetector {
     const flushed = this.buildFixation();
     this.count = 0;
     return flushed;
+  }
+
+  /** Clear the in-progress window and deterministic adaptive calibration state. */
+  reset(): void {
+    this.count = 0;
+    this.minX = 0;
+    this.maxX = 0;
+    this.minY = 0;
+    this.maxY = 0;
+    this.sumX = 0;
+    this.sumY = 0;
+    this.sumConf = 0;
+    this.firstTs = 0;
+    this.lastTs = 0;
+    this.aci?.reset();
   }
 
   private startWindow(x: number, y: number, conf: number, ts: TimestampMs): void {
@@ -1233,6 +1386,8 @@ export interface ExternalGazeStreamAdapterOptions {
   readonly minConfidence?: number;
   readonly defaultSigmaPx?: number;
   readonly dwellRadiusPx?: number;
+  /** Optional ACI adaptive I-DT dispersion threshold (#132 proposal 5); omitted keeps the legacy fixed 45 px gate. */
+  readonly adaptiveFixationThreshold?: IdtFixationDetectorOptions;
 }
 
 /**
@@ -1241,7 +1396,7 @@ export interface ExternalGazeStreamAdapterOptions {
  */
 export class ExternalGazeStreamAdapter {
   private readonly filter = new OneEuroFilter2D();
-  private readonly detector = new IdtFixationDetector();
+  private readonly detector: IdtFixationDetector;
   private readonly minConfidence: number;
   private readonly defaultSigmaPx: number;
   private readonly dwellRadiusPx: number;
@@ -1263,6 +1418,7 @@ export class ExternalGazeStreamAdapter {
     this.defaultSigmaPx = options.defaultSigmaPx ?? 65;
     this.dwellRadiusPx = options.dwellRadiusPx ?? 45;
     this.upstreamProcessed = options.upstreamProcessed ?? false;
+    this.detector = new IdtFixationDetector(undefined, undefined, options.adaptiveFixationThreshold);
   }
 
   pushSample(sample: ExternalGazeSample): boolean {
