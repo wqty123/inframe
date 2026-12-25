@@ -13,6 +13,10 @@ type StreamExtras = {
   readonly liveSurface?: UpsertPaintOp['liveSurface'];
   readonly surfaceMode?: UpsertPaintOp['surfaceMode'];
   readonly opacity?: UpsertPaintOp['opacity'];
+  readonly fontSize?: UpsertPaintOp['fontSize'];
+  readonly fontWeight?: UpsertPaintOp['fontWeight'];
+  readonly fontItalic?: UpsertPaintOp['fontItalic'];
+  readonly fontFamily?: UpsertPaintOp['fontFamily'];
   readonly ttlMs?: number;
 };
 
@@ -253,6 +257,10 @@ export class OverlaySurfaceManager {
           ...(extras.liveSurface !== undefined ? { liveSurface: extras.liveSurface } : {}),
           ...(extras.surfaceMode !== undefined ? { surfaceMode: extras.surfaceMode } : {}),
           ...(extras.opacity !== undefined ? { opacity: extras.opacity } : {}),
+          ...(extras.fontSize !== undefined ? { fontSize: extras.fontSize } : {}),
+          ...(extras.fontWeight !== undefined ? { fontWeight: extras.fontWeight } : {}),
+          ...(extras.fontItalic !== undefined ? { fontItalic: extras.fontItalic } : {}),
+          ...(extras.fontFamily !== undefined ? { fontFamily: extras.fontFamily } : {}),
           ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
         };
         if (op.op === 'ready') {

@@ -381,6 +381,16 @@ const paintLiveSurfaceSchema = z.object({
 
 const paintSurfaceModeSchema = z.enum(['margin', 'replace_in_place']);
 
+// Round17 multi-style text typography (protocol.rs OverlayPatch font fields):
+// strictly optional so legacy paints keep omitting all four. The native cache
+// normalizes out-of-range values; the wire types mirror protocol.rs (f32/u32/bool/String).
+const paintFontStyleShape = {
+  fontSize: z.number().optional(),
+  fontWeight: z.number().int().min(0).max(4_294_967_295).optional(),
+  fontItalic: z.boolean().optional(),
+  fontFamily: z.string().optional(),
+};
+
 // Issue #73 rich L1 components: rendered by the WebView2 host page, types documented
 // in native/win-layer1/src/protocol.rs (QuizDeckPayload/ChartPayload/TablePayload/FigurePayload).
 const paintChartSchema = z.object({
@@ -428,6 +438,7 @@ const upsertPaintOpSchema = z.object({
   zIndex: z.number().optional(),
   ttlMs: z.number().positive().optional(),
   opacity: z.number().min(0).max(1).optional(),
+  ...paintFontStyleShape,
   createdAt: z.number().optional(),
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
@@ -452,6 +463,7 @@ const streamPaintMutationShape = {
   zIndex: z.number().optional(),
   ttlMs: z.number().positive().optional(),
   opacity: z.number().min(0).max(1).optional(),
+  ...paintFontStyleShape,
   anchor: paintAnchorSchema.optional(),
   style: overlayStyleSchema.optional(),
   semantics: paintSemanticsSchema.optional(),
@@ -478,6 +490,7 @@ const paintOpSchema = z.discriminatedUnion('op', [
     zIndex: z.number().optional(),
     ttlMs: z.number().positive().optional(),
     opacity: z.number().min(0).max(1).optional(),
+    ...paintFontStyleShape,
     anchor: paintAnchorSchema.optional(),
     style: overlayStyleSchema.optional(),
     semantics: paintSemanticsSchema.optional(),

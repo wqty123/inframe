@@ -586,6 +586,14 @@ interface PaintUpsertFields {
   readonly ttlMs?: number;
   /** Optional patch opacity (0..1); mirrors protocol.rs top-level opacity. */
   readonly opacity?: number;
+  /** Optional per-patch font size in DIPs (96-DPI px). Omitted keeps the native 13.0px default. Mirrors protocol.rs fontSize. */
+  readonly fontSize?: number;
+  /** Optional DirectWrite font weight (400 normal, 700 bold). Omitted keeps 400. */
+  readonly fontWeight?: number;
+  /** Optional italic toggle. Omitted keeps upright. */
+  readonly fontItalic?: boolean;
+  /** Optional font family name. Omitted keeps Segoe UI. */
+  readonly fontFamily?: string;
   readonly createdAt?: TimestampMs;
   readonly anchor?: PaintAnchor;
   readonly style?: OverlayStyle;
@@ -707,6 +715,10 @@ export type PaintOp =
       readonly zIndex?: number;
       readonly ttlMs?: number;
       readonly opacity?: number;
+      readonly fontSize?: number;
+      readonly fontWeight?: number;
+      readonly fontItalic?: boolean;
+      readonly fontFamily?: string;
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;
@@ -732,6 +744,10 @@ export type PaintOp =
       readonly zIndex?: number;
       readonly ttlMs?: number;
       readonly opacity?: number;
+      readonly fontSize?: number;
+      readonly fontWeight?: number;
+      readonly fontItalic?: boolean;
+      readonly fontFamily?: string;
       readonly anchor?: PaintAnchor;
       readonly style?: OverlayStyle;
       readonly semantics?: SpatialPaintSemantics;

@@ -1,4 +1,6 @@
-import type { PaintOp, PaintUpsertOp, Rect, SceneCandidate, TimestampMs } from './types.js';
+import RBush from 'rbush';
+import type { BBox } from 'rbush';
+import type { PaintOp, PaintUpsertOp, Point, Rect, SceneCandidate, TimestampMs } from './types.js';
 
 export interface SpatialObjectRelations {
   readonly insideOf?: string;
@@ -68,11 +70,8 @@ function bucketKey(hwnd: number | undefined): number {
   return hwnd ?? UNSCOPED_HWND;
 }
 
-/** Nodes per hwnd above which the grid index replaces the O(N^2) pair scan. */
+/** Nodes per hwnd above which the rbush R-tree replaces the O(N^2) pair scan. */
 const DENSE_BUCKET_THRESHOLD = 100;
-
-/** Bound on grid cells one rectangle may occupy before it joins the always-checked overflow list. */
-const MAX_CELLS_PER_OBJECT = 64;
 
 const NEED_NEAREST = 1;
 const NEED_LEFT = 2;
@@ -193,70 +192,57 @@ function computeBucketRelationsBrute(objects: readonly MutableSpatialObject[]): 
   return checks;
 }
 
-interface GridIndex {
-  readonly originX: number;
-  readonly originY: number;
-  readonly cellSize: number;
-  readonly cols: number;
-  readonly rows: number;
-  /** cy * cols + cx -> bucket-local object indices. */
-  readonly cells: Map<number, number[]>;
-  /** Rectangles too large to stamp into cells (always checked explicitly). */
-  readonly oversized: number[];
+/** Item stored in a per-hwnd rbush index; `index` addresses the bucket's insertion-ordered object array. */
+interface IndexedSpatialObject {
+  readonly index: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
 }
 
-function buildGrid(objects: readonly MutableSpatialObject[], centers: readonly Center[]): GridIndex {
-  const n = objects.length;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const point of centers) {
-    if (point.x < minX) minX = point.x;
-    if (point.x > maxX) maxX = point.x;
-    if (point.y < minY) minY = point.y;
-    if (point.y > maxY) maxY = point.y;
+/** Normalize a Rect into rbush's min/max envelope (inclusive, tolerant of negative sizes). */
+function rectBBox(rect: Rect): BBox {
+  const x2 = rect.x + rect.width;
+  const y2 = rect.y + rect.height;
+  return {
+    minX: Math.min(rect.x, x2),
+    minY: Math.min(rect.y, y2),
+    maxX: Math.max(rect.x, x2),
+    maxY: Math.max(rect.y, y2),
+  };
+}
+
+function buildIndexedSpatialObjects(objects: readonly MutableSpatialObject[]): IndexedSpatialObject[] {
+  const items = new Array<IndexedSpatialObject>(objects.length);
+  for (let i = 0; i < objects.length; i++) {
+    const box = rectBBox(objects[i]!.box);
+    items[i] = { index: i, ...box };
   }
-  const side = Math.max(1, Math.ceil(Math.sqrt(n)));
-  const cellSize = Math.max(1, Math.max(maxX - minX, maxY - minY) / side);
-  const cols = Math.floor((maxX - minX) / cellSize) + 1;
-  const rows = Math.floor((maxY - minY) / cellSize) + 1;
-  const cellX = (x: number): number => Math.min(cols - 1, Math.max(0, Math.floor((x - minX) / cellSize)));
-  const cellY = (y: number): number => Math.min(rows - 1, Math.max(0, Math.floor((y - minY) / cellSize)));
-  const cells = new Map<number, number[]>();
-  const oversized: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const box = objects[i]!.box;
-    let c0x = cellX(box.x);
-    let c1x = cellX(box.x + box.width);
-    let c0y = cellY(box.y);
-    let c1y = cellY(box.y + box.height);
-    if (c0x > c1x) { const swap = c0x; c0x = c1x; c1x = swap; }
-    if (c0y > c1y) { const swap = c0y; c0y = c1y; c1y = swap; }
-    const span = (c1x - c0x + 1) * (c1y - c0y + 1);
-    if (!Number.isFinite(span) || span > MAX_CELLS_PER_OBJECT) {
-      oversized.push(i);
-      continue;
-    }
-    for (let cy = c0y; cy <= c1y; cy++) {
-      for (let cx = c0x; cx <= c1x; cx++) {
-        const key = cy * cols + cx;
-        let cell = cells.get(key);
-        if (!cell) {
-          cell = [];
-          cells.set(key, cell);
-        }
-        cell.push(i);
-      }
-    }
-  }
-  return { originX: minX, originY: minY, cellSize, cols, rows, cells, oversized };
+  return items;
+}
+
+/** Per-hwnd bucket: object membership plus one rbush R-tree scoped to exactly this window. */
+interface HwndBucket {
+  /** Object ids in this bucket (kept in sync with materialized bucket membership for O(bucket size) close cleanup). */
+  readonly ids: Set<string>;
+  /** Insertion-ordered objects mirrored by the R-tree indices; re-gathered from the global map order on recompute. */
+  ordered: MutableSpatialObject[];
+  /** Lazily rebuilt rbush index for this hwnd only; null until the bucket's relations are recomputed. */
+  tree: RBush<IndexedSpatialObject> | null;
+}
+
+/** Diagnostic snapshot of one per-hwnd spatial bucket (no object payloads). */
+export interface SpatialIndexStats {
+  readonly hwnd: number;
+  readonly objects: number;
+  readonly indexed: boolean;
 }
 
 /**
  * Cheap O(N log N) precheck: which directional cones can possibly contain a
  * candidate for each node? Without it, a node on the edge of a window would
- * scan the whole grid just to conclude that, say, no node is left of it.
+ * scan the whole bucket just to conclude that, say, no node is left of it.
  * Uses the rotated coordinates U = x + y, V = x - y in which the four cones
  * become quadrants. Comparisons are epsilon-conservative: a true mask may
  * cost extra scanning, a false mask never hides a candidate.
@@ -384,20 +370,44 @@ function computeNeedMask(centers: readonly Center[]): Uint8Array {
   return need;
 }
 
-function computeBucketRelationsGrid(objects: readonly MutableSpatialObject[]): number {
+/**
+ * Dense-bucket relations backed by the bucket's rbush R-tree.
+ *
+ * For each object we first search the box-intersection query (all containers
+ * and overlapping neighbours), then grow a square search window by doubling
+ * its radius until every needed directional best distance is <= the searched
+ * radius. Any node left outside that square is strictly farther than the
+ * radius (|dx| > r or |dy| > r), so it can neither win nor tie a best
+ * candidate. The `computeNeedMask` precheck skips cones that cannot contain
+ * a candidate at all (e.g. leftOf/rightOf in a single column). Exact ties are
+ * still resolved by `considerCandidate` using the insertion-order index, so
+ * the result matches the brute-force oracle exactly.
+ */
+function computeBucketRelationsRbush(
+  objects: readonly MutableSpatialObject[],
+  tree: RBush<IndexedSpatialObject>,
+  centers: readonly Center[],
+  areas: readonly number[],
+): number {
   const n = objects.length;
-  const centers = new Array<Center>(n);
-  const areas = new Array<number>(n);
-  for (let i = 0; i < n; i++) {
-    const object = objects[i]!;
-    centers[i] = center(object.box);
-    areas[i] = area(object.box);
-  }
-  const grid = buildGrid(objects, centers);
   const need = computeNeedMask(centers);
   const seen = new Int32Array(n);
   let stamp = 0;
   let checks = 0;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of centers) {
+    if (point.x < minX) minX = point.x;
+    if (point.x > maxX) maxX = point.x;
+    if (point.y < minY) minY = point.y;
+    if (point.y > maxY) maxY = point.y;
+  }
+  const spanArea = Math.max(1, maxX - minX) * Math.max(1, maxY - minY);
+  const startRadius = Math.max(1, Math.sqrt(spanArea / n));
+  const maxRadius = Math.max(1, Math.max(maxX - minX, maxY - minY));
 
   for (let i = 0; i < n; i++) {
     const q = objects[i]!;
@@ -406,91 +416,33 @@ function computeBucketRelationsGrid(objects: readonly MutableSpatialObject[]): n
     const best = emptyBest();
     stamp++;
 
-    // Oversized rectangles are not stamped into cells; they are always candidates.
-    for (const j of grid.oversized) {
-      if (j === i || seen[j] === stamp) continue;
+    const consider = (j: number): void => {
+      if (j === i || seen[j] === stamp) return;
       seen[j] = stamp;
       checks++;
       considerCandidate(q.box, qCenter, qArea, i, best, objects[j]!.box, centers[j]!, areas[j]!, j);
-    }
-
-    const qcx = Math.min(grid.cols - 1, Math.max(0, Math.floor((qCenter.x - grid.originX) / grid.cellSize)));
-    const qcy = Math.min(grid.rows - 1, Math.max(0, Math.floor((qCenter.y - grid.originY) / grid.cellSize)));
-    const mask = need[i]!;
-    const maxRing = Math.max(qcx, grid.cols - 1 - qcx, qcy, grid.rows - 1 - qcy);
-
-    const visit = (cx: number, cy: number): void => {
-      const cell = grid.cells.get(cy * grid.cols + cx);
-      if (!cell) return;
-      for (const j of cell) {
-        if (j === i || seen[j] === stamp) continue;
-        seen[j] = stamp;
-        checks++;
-        considerCandidate(q.box, qCenter, qArea, i, best, objects[j]!.box, centers[j]!, areas[j]!, j);
-      }
     };
 
-    for (let r = 0; r <= maxRing; r++) {
-      const cx0 = Math.max(0, qcx - r);
-      const cx1 = Math.min(grid.cols - 1, qcx + r);
-      const cy0 = Math.max(0, qcy - r);
-      const cy1 = Math.min(grid.rows - 1, qcy + r);
-      if (r === 0) {
-        visit(qcx, qcy);
-      } else {
-        for (let cx = cx0; cx <= cx1; cx++) {
-          visit(cx, cy0);
-          if (cy1 !== cy0) visit(cx, cy1);
-        }
-        for (let cy = cy0 + 1; cy < cy1; cy++) {
-          visit(cx0, cy);
-          if (cx1 !== cx0) visit(cx1, cy);
-        }
-      }
-      if (r === maxRing) break;
+    // Any container of q must intersect q's box; this also seeds nearby distance candidates.
+    for (const hit of tree.search(rectBBox(q.box))) consider(hit.index);
 
-      // Minimum possible centre distance to any cell outside the searched square.
-      const leftEdge = grid.originX + cx0 * grid.cellSize;
-      const rightEdge = grid.originX + (cx1 + 1) * grid.cellSize;
-      const topEdge = grid.originY + cy0 * grid.cellSize;
-      const bottomEdge = grid.originY + (cy1 + 1) * grid.cellSize;
-      const gridRight = grid.originX + grid.cols * grid.cellSize;
-      const gridBottom = grid.originY + grid.rows * grid.cellSize;
-      let bound = Infinity;
-      if (leftEdge > grid.originX) bound = Math.min(bound, qCenter.x - leftEdge);
-      if (rightEdge < gridRight) bound = Math.min(bound, rightEdge - qCenter.x);
-      if (topEdge > grid.originY) bound = Math.min(bound, qCenter.y - topEdge);
-      if (bottomEdge < gridBottom) bound = Math.min(bound, bottomEdge - qCenter.y);
-      if (bound === Infinity) break;
-      const pending =
-        ((mask & NEED_NEAREST) !== 0 && !(best.nearestDist < bound)) ||
-        ((mask & NEED_LEFT) !== 0 && !(best.leftDist < bound)) ||
-        ((mask & NEED_RIGHT) !== 0 && !(best.rightDist < bound)) ||
-        ((mask & NEED_ABOVE) !== 0 && !(best.aboveDist < bound)) ||
-        ((mask & NEED_BELOW) !== 0 && !(best.belowDist < bound));
-      if (!pending) break;
-    }
-
-    // Containers of q must overlap q's rectangle; look them up from the cells
-    // q spans instead of scanning the whole bucket.
-    stamp++;
-    let c0x = Math.min(grid.cols - 1, Math.max(0, Math.floor((q.box.x - grid.originX) / grid.cellSize)));
-    let c1x = Math.min(grid.cols - 1, Math.max(0, Math.floor((q.box.x + q.box.width - grid.originX) / grid.cellSize)));
-    let c0y = Math.min(grid.rows - 1, Math.max(0, Math.floor((q.box.y - grid.originY) / grid.cellSize)));
-    let c1y = Math.min(grid.rows - 1, Math.max(0, Math.floor((q.box.y + q.box.height - grid.originY) / grid.cellSize)));
-    if (c0x > c1x) { const swap = c0x; c0x = c1x; c1x = swap; }
-    if (c0y > c1y) { const swap = c0y; c0y = c1y; c1y = swap; }
-    for (let cy = c0y; cy <= c1y; cy++) {
-      for (let cx = c0x; cx <= c1x; cx++) {
-        const cell = grid.cells.get(cy * grid.cols + cx);
-        if (!cell) continue;
-        for (const j of cell) {
-          if (j === i || seen[j] === stamp) continue;
-          seen[j] = stamp;
-          checks++;
-          considerCandidate(q.box, qCenter, qArea, i, best, objects[j]!.box, centers[j]!, areas[j]!, j);
-        }
-      }
+    const mask = need[i]!;
+    let radius = startRadius;
+    while (true) {
+      const resolved =
+        best.nearestDist <= radius &&
+        ((mask & NEED_LEFT) === 0 || best.leftDist <= radius) &&
+        ((mask & NEED_RIGHT) === 0 || best.rightDist <= radius) &&
+        ((mask & NEED_ABOVE) === 0 || best.aboveDist <= radius) &&
+        ((mask & NEED_BELOW) === 0 || best.belowDist <= radius);
+      if (resolved || radius >= maxRadius) break;
+      radius = Math.min(maxRadius, radius * 2);
+      for (const hit of tree.search({
+        minX: qCenter.x - radius,
+        minY: qCenter.y - radius,
+        maxX: qCenter.x + radius,
+        maxY: qCenter.y + radius,
+      })) consider(hit.index);
     }
 
     applyBest(q, best, objects);
@@ -501,6 +453,8 @@ function computeBucketRelationsGrid(objects: readonly MutableSpatialObject[]): n
 /** Stateful spatial object graph for multi-turn object references and local edits. */
 export class SpatialObjectGraph {
   private readonly objects = new Map<string, MutableSpatialObject>();
+  /** Per-hwnd spatial subgraphs: each owns its membership set and rbush R-tree. */
+  private readonly hwndBuckets = new Map<number, HwndBucket>();
   /**
    * Window handles whose relation cache is stale (0 is the bucket for objects
    * without an hwnd). A single-window update only adds its own handle, so
@@ -526,10 +480,15 @@ export class SpatialObjectGraph {
     // from the snapshot are evicted immediately, without touching other windows.
     if (hwnd !== undefined) {
       const incoming = new Set(candidates.map((candidate) => candidate.id));
-      for (const [id, object] of this.objects) {
-        if (object.source !== 'overlay' && object.hwnd === hwnd && !incoming.has(id)) {
-          this.objects.delete(id);
-          this.dirtyHwnds.add(hwnd);
+      const bucket = this.hwndBuckets.get(bucketKey(hwnd));
+      if (bucket) {
+        for (const id of [...bucket.ids]) {
+          const object = this.objects.get(id);
+          if (object && object.source !== 'overlay' && object.hwnd === hwnd && !incoming.has(id)) {
+            this.objects.delete(id);
+            bucket.ids.delete(id);
+            this.dirtyHwnds.add(hwnd);
+          }
         }
       }
     }
@@ -559,7 +518,7 @@ export class SpatialObjectGraph {
       }
       for (const id of removed) {
         const object = this.objects.get(id);
-        if (object) this.dirtyHwnds.add(bucketKey(object.hwnd));
+        if (object) this.detachFromBucket(object);
         this.objects.delete(id);
       }
       return;
@@ -588,11 +547,19 @@ export class SpatialObjectGraph {
     }, nowTs);
   }
 
+  /** Remove an object from its hwnd bucket membership and mark that bucket stale. */
+  private detachFromBucket(object: MutableSpatialObject): void {
+    const key = bucketKey(object.hwnd);
+    const bucket = this.hwndBuckets.get(key);
+    if (bucket) bucket.ids.delete(object.objectId);
+    this.dirtyHwnds.add(key);
+  }
+
   private removeObject(objectId: string): boolean {
     const object = this.objects.get(objectId);
     if (!object) return false;
+    this.detachFromBucket(object);
     this.objects.delete(objectId);
-    this.dirtyHwnds.add(bucketKey(object.hwnd));
     return true;
   }
 
@@ -603,23 +570,38 @@ export class SpatialObjectGraph {
     this.removeObject('overlay:' + surfaceId);
   }
 
-  /** Evict every node belonging to a closed window handle (ghost-node isolation). */
+  /**
+   * Evict every node belonging to a closed window handle (ghost-node isolation).
+   * Only the closed window's bucket is touched: its membership set and rbush
+   * R-tree are dropped in one step, so cleanup is O(bucket size) rather than
+   * scanning (or rebuilding relations for) every other window.
+   */
   evictHwnd(hwnd: number): void {
+    const key = bucketKey(hwnd);
+    const bucket = this.hwndBuckets.get(key);
+    if (!bucket) return;
     let removed = false;
-    for (const [id, object] of this.objects) {
-      if (object.hwnd === hwnd) {
-        this.objects.delete(id);
-        removed = true;
-      }
+    for (const id of [...bucket.ids]) {
+      const object = this.objects.get(id);
+      if (!object || object.hwnd !== hwnd) continue;
+      this.objects.delete(id);
+      bucket.ids.delete(id);
+      removed = true;
     }
-    if (removed) this.dirtyHwnds.add(hwnd);
+    if (!removed) return;
+    if (bucket.ids.size === 0) {
+      this.hwndBuckets.delete(key);
+      this.dirtyHwnds.delete(key);
+    } else {
+      this.dirtyHwnds.add(key);
+    }
   }
 
   private pruneExpired(nowTs: TimestampMs): boolean {
     let pruned = false;
     for (const [id, object] of this.objects) {
       if (object.source !== 'overlay' && nowTs - object.lastSeenTs > this.staleAfterMs) {
-        this.dirtyHwnds.add(bucketKey(object.hwnd));
+        this.detachFromBucket(object);
         this.objects.delete(id);
         pruned = true;
       }
@@ -631,22 +613,33 @@ export class SpatialObjectGraph {
     if (this.dirtyHwnds.size === 0) return;
     const dirty = new Set(this.dirtyHwnds);
     this.dirtyHwnds.clear();
-    const buckets = new Map<number, MutableSpatialObject[]>();
-    for (const object of this.objects.values()) {
-      const hwnd = bucketKey(object.hwnd);
-      if (!dirty.has(hwnd)) continue;
-      let bucket = buckets.get(hwnd);
-      if (!bucket) {
-        bucket = [];
-        buckets.set(hwnd, bucket);
-      }
-      bucket.push(object);
-    }
     let checks = 0;
-    for (const bucket of buckets.values()) {
-      checks += bucket.length > DENSE_BUCKET_THRESHOLD
-        ? computeBucketRelationsGrid(bucket)
-        : computeBucketRelationsBrute(bucket);
+    for (const hwnd of dirty) {
+      const bucket = this.hwndBuckets.get(hwnd);
+      if (!bucket || bucket.ids.size === 0) {
+        this.hwndBuckets.delete(hwnd);
+        continue;
+      }
+      // Gather in global insertion order so tie-breaking matches the historical
+      // brute-force scan even when an existing object was updated in place.
+      const bucketObjects: MutableSpatialObject[] = [];
+      for (const object of this.objects.values()) {
+        if (bucketKey(object.hwnd) === hwnd) bucketObjects.push(object);
+      }
+      const centers = new Array<Center>(bucketObjects.length);
+      const areas = new Array<number>(bucketObjects.length);
+      for (let i = 0; i < bucketObjects.length; i++) {
+        const object = bucketObjects[i]!;
+        centers[i] = center(object.box);
+        areas[i] = area(object.box);
+      }
+      const tree = new RBush<IndexedSpatialObject>();
+      tree.load(buildIndexedSpatialObjects(bucketObjects));
+      bucket.ordered = bucketObjects;
+      bucket.tree = tree;
+      checks += bucketObjects.length > DENSE_BUCKET_THRESHOLD
+        ? computeBucketRelationsRbush(bucketObjects, tree, centers, areas)
+        : computeBucketRelationsBrute(bucketObjects);
     }
     this.lastRelationPairChecks = checks;
   }
@@ -667,6 +660,60 @@ export class SpatialObjectGraph {
     this.recomputeIfDirty();
     const object = this.objects.get(objectId);
     return object ? { ...object } : undefined;
+  }
+
+  /**
+   * Region query (#147 proposal 24). Returns active objects whose boxes
+   * intersect `region`. When `hwnd` is supplied only that window's isolated
+   * bucket and rbush R-tree are searched; omit it to query every window bucket.
+   * Results are deterministic: smallest area first (the most specific object),
+   * then insertion order, then objectId.
+   */
+  queryRegion(region: Rect, hwnd?: number, nowTs?: number): readonly SpatialObject[] {
+    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    this.observeClock(effectiveNow);
+    this.pruneExpired(effectiveNow);
+    this.recomputeIfDirty();
+    return this.queryIndexed(rectBBox(region), hwnd);
+  }
+
+  /**
+   * Point hit test against the per-hwnd rbush index (edges inclusive). Pass
+   * `hwnd` for window-isolated hit testing; omit it to hit-test every bucket.
+   */
+  hitTest(point: Point, hwnd?: number, nowTs?: number): readonly SpatialObject[] {
+    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    this.observeClock(effectiveNow);
+    this.pruneExpired(effectiveNow);
+    this.recomputeIfDirty();
+    return this.queryIndexed({ minX: point.x, minY: point.y, maxX: point.x, maxY: point.y }, hwnd);
+  }
+
+  private queryIndexed(bbox: BBox, hwnd: number | undefined): SpatialObject[] {
+    const keys = hwnd !== undefined ? [bucketKey(hwnd)] : [...this.hwndBuckets.keys()];
+    const hits: Array<{ readonly object: MutableSpatialObject; readonly index: number; readonly area: number }> = [];
+    for (const key of keys) {
+      const bucket = this.hwndBuckets.get(key);
+      if (!bucket || !bucket.tree) continue;
+      for (const item of bucket.tree.search(bbox)) {
+        const object = bucket.ordered[item.index];
+        if (object) hits.push({ object, index: item.index, area: area(object.box) });
+      }
+    }
+    hits.sort((a, b) => (a.area - b.area) ||
+      (a.index - b.index) ||
+      (a.object.objectId < b.object.objectId ? -1 : a.object.objectId > b.object.objectId ? 1 : 0));
+    return hits.map((hit) => ({ ...hit.object }));
+  }
+
+  /** Diagnostic snapshot of every per-hwnd bucket and whether its rbush index is built. */
+  hwndIndexStats(): readonly SpatialIndexStats[] {
+    this.recomputeIfDirty();
+    const stats: SpatialIndexStats[] = [];
+    for (const [hwnd, bucket] of this.hwndBuckets) {
+      stats.push({ hwnd, objects: bucket.ids.size, indexed: bucket.tree !== null });
+    }
+    return stats;
   }
 
   /**
@@ -730,6 +777,7 @@ export class SpatialObjectGraph {
 
   clear(): void {
     this.objects.clear();
+    this.hwndBuckets.clear();
     this.dirtyHwnds.clear();
     this.lastRelationPairChecks = 0;
   }
@@ -737,13 +785,24 @@ export class SpatialObjectGraph {
   private upsert(next: MutableSpatialObject, nowTs: TimestampMs): void {
     const existing = this.objects.get(next.objectId);
     const hwnd = next.hwnd !== undefined ? next.hwnd : existing?.hwnd;
+    const nextKey = bucketKey(hwnd);
     this.objects.set(next.objectId, {
       ...next,
       ...(hwnd !== undefined ? { hwnd } : {}),
       firstSeenTs: existing?.firstSeenTs ?? nowTs,
       lastSeenTs: nowTs,
     });
-    if (existing) this.dirtyHwnds.add(bucketKey(existing.hwnd));
-    this.dirtyHwnds.add(bucketKey(hwnd));
+    if (existing) {
+      const oldKey = bucketKey(existing.hwnd);
+      this.dirtyHwnds.add(oldKey);
+      if (oldKey !== nextKey) this.hwndBuckets.get(oldKey)?.ids.delete(next.objectId);
+    }
+    let bucket = this.hwndBuckets.get(nextKey);
+    if (!bucket) {
+      bucket = { ids: new Set<string>(), ordered: [], tree: null };
+      this.hwndBuckets.set(nextKey, bucket);
+    }
+    bucket.ids.add(next.objectId);
+    this.dirtyHwnds.add(nextKey);
   }
 }

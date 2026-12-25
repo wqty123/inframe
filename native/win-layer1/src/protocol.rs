@@ -856,6 +856,12 @@ pub struct ObserveResult {
     /// observe: only `{hwnd, reason}` pairs for the targeted window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_window_activity: Vec<ExternalWindowActivity>,
+    /// Metadata-only capture-stream events drained since the previous observe
+    /// (#156): ROI / text / geometry frames, incremental diff events and
+    /// sequence-gap padding. Absent unless events were pending, and never
+    /// carries bitmap bytes: a frame only names its opaque numeric `payloadRef`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_events: Vec<crate::capture_stream::CaptureStreamEvent>,
 }
 
 /// A single node-level change in a `showDiff` UIA delta. `path` is the
