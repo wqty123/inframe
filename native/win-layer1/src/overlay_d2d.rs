@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{GetDeviceCaps, HDC, LOGPIXELSY};
 use windows_numerics::Vector2;
 
 use crate::protocol::{ImagePayload, OverlayPatchKind};
-use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache, TextFormatKey};
+use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache, TextStyleOverride};
 
 fn color(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -293,6 +293,28 @@ impl D2dPainter {
         alpha: f32,
         streaming: bool,
     ) {
+        self.text_with_streaming_style(
+            content,
+            rect,
+            rgb,
+            alpha,
+            streaming,
+            TextStyleOverride::default(),
+        );
+    }
+
+    /// As [`Self::text_with_streaming`] with optional per-patch typography
+    /// overrides. `None` fields keep the default 13.0px / weight 400 / upright /
+    /// Segoe UI format; each distinct override routes to its own cache entry.
+    pub(crate) fn text_with_streaming_style(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+        style: TextStyleOverride<'_>,
+    ) {
         if content.is_empty() {
             return;
         }
@@ -301,7 +323,7 @@ impl D2dPainter {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let key = TextFormatKey::for_dpi(self.active_dpi.get());
+        let key = self.text_formats.style_key(self.active_dpi.get(), style);
         let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };

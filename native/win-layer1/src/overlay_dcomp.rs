@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows_numerics::Vector2;
-use crate::text_format_cache::{TextFormatCache, TextFormatKey};
+use crate::text_format_cache::{dpi_key, TextFormatCache, TextStyleOverride};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -1462,6 +1462,28 @@ impl DcompPipeline {
         alpha: f32,
         streaming: bool,
     ) {
+        self.text_with_streaming_style(
+            content,
+            rect,
+            rgb,
+            alpha,
+            streaming,
+            TextStyleOverride::default(),
+        );
+    }
+
+    /// As [`Self::text_with_streaming`] with optional per-patch typography
+    /// overrides. `None` fields keep the default 13.0px / weight 400 / upright /
+    /// Segoe UI format; each distinct override routes to its own cache entry.
+    pub(crate) fn text_with_streaming_style(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+        style: TextStyleOverride<'_>,
+    ) {
         if content.is_empty() {
             return;
         }
@@ -1471,7 +1493,7 @@ impl DcompPipeline {
             return;
         }
         self.set_brush(rgb, alpha);
-        let key = TextFormatKey::for_dpi_f32(self.dpi);
+        let key = self.text_formats.style_key(dpi_key(self.dpi), style);
         let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };

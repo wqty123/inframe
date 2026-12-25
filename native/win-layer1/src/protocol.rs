@@ -184,6 +184,14 @@ pub enum PaintOperation {
         surface_mode: Option<SurfaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_weight: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_family: Option<String>,
     },
     Begin {
         stream_id: String,
@@ -218,6 +226,14 @@ pub enum PaintOperation {
         surface_mode: Option<SurfaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_weight: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_family: Option<String>,
     },
     Delta {
         stream_id: String,
@@ -255,6 +271,14 @@ pub enum PaintOperation {
         surface_mode: Option<SurfaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_weight: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_family: Option<String>,
     },
     Ready {
         stream_id: String,
@@ -294,6 +318,14 @@ pub enum PaintOperation {
         surface_mode: Option<SurfaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_weight: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_family: Option<String>,
     },
     Cancelled {
         stream_id: String,
@@ -532,6 +564,19 @@ pub struct OverlayPatch {
     /// present and is clamped to 0..=1 by the renderer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// Optional per-patch font size in DIPs (96-DPI px). Unset (or a
+    /// non-finite/non-positive value) keeps the shared 13.0px default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    /// Optional DirectWrite font weight (400 normal, 700 bold). Unset keeps 400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<u32>,
+    /// Optional italic toggle. Unset keeps upright (normal style).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_italic: Option<bool>,
+    /// Optional font family name. Unset keeps Segoe UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_to: Option<LeaderPoint>,
     #[serde(skip)]
@@ -1007,6 +1052,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -1036,6 +1085,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);
@@ -1055,6 +1108,66 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn paint_operation_font_style_fields_roundtrip_camel_case() {
+        let case = serde_json::json!({
+            "op": "upsert", "id": "f", "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi", "fontSize": 18.5, "fontWeight": 700,
+            "fontItalic": true, "fontFamily": "Consolas"
+        });
+        let op: PaintOperation = serde_json::from_value(case).unwrap();
+        let out = serde_json::to_value(&op).unwrap();
+        assert_eq!(out["fontSize"], 18.5);
+        assert_eq!(out["fontWeight"], 700);
+        assert_eq!(out["fontItalic"], true);
+        assert_eq!(out["fontFamily"], "Consolas");
+        assert!(out.get("font_size").is_none(), "snake_case must never reach the wire");
+        assert_eq!(op, serde_json::from_value(out).unwrap());
+
+        // Legacy ops omit the font fields entirely and still deserialize.
+        let legacy: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "p", "rect": {"x": 0, "y": 0, "width": 1, "height": 1},
+            "kind": "text", "content": "hi"
+        }))
+        .unwrap();
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        for field in ["fontSize", "fontWeight", "fontItalic", "fontFamily"] {
+            assert!(legacy_json.get(field).is_none(), "default font fields stay absent: {field}");
+        }
+    }
+
+    #[test]
+    fn overlay_patch_font_style_fields_roundtrip_and_default_absent() {
+        let patch: OverlayPatch = serde_json::from_value(serde_json::json!({
+            "id": "t", "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi", "fontSize": 18.5, "fontWeight": 700,
+            "fontItalic": true, "fontFamily": "Consolas"
+        }))
+        .unwrap();
+        assert_eq!(patch.font_size, Some(18.5));
+        assert_eq!(patch.font_weight, Some(700));
+        assert_eq!(patch.font_italic, Some(true));
+        assert_eq!(patch.font_family.as_deref(), Some("Consolas"));
+        let out = serde_json::to_value(&patch).unwrap();
+        assert_eq!(out["fontSize"], 18.5);
+        assert_eq!(out["fontFamily"], "Consolas");
+        assert_eq!(patch, serde_json::from_value(out).unwrap());
+
+        let plain: OverlayPatch = serde_json::from_value(serde_json::json!({
+            "id": "t", "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi"
+        }))
+        .unwrap();
+        assert_eq!(plain.font_size, None);
+        assert_eq!(plain.font_weight, None);
+        assert_eq!(plain.font_italic, None);
+        assert_eq!(plain.font_family, None);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        for field in ["fontSize", "fontWeight", "fontItalic", "fontFamily"] {
+            assert!(plain_json.get(field).is_none());
+        }
     }
 
     #[test]

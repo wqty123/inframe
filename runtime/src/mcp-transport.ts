@@ -9,6 +9,7 @@ import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
+import type { BackgroundJobProgress } from './sla-budget.js';
 import {
   InframeRuntime,
   isStrictIPv4LoopbackHost,
@@ -259,6 +260,18 @@ const observeOutputSchema = z.object({
   diffFallback: z.boolean().optional(),
   diffOccupation: z.number().optional(),
   externalWindowActivity: z.unknown().optional(),
+  // Round17 interactive SLA: only present while background jobs exist (omitted at idle).
+  backgroundJobs: z.array(z.object({
+    jobId: z.string(),
+    label: z.string().optional(),
+    status: z.enum(['running', 'completed', 'failed', 'timed_out']),
+    startedTs: z.number(),
+    elapsedMs: z.number(),
+    progress: z.record(z.string(), z.unknown()),
+    result: z.unknown().optional(),
+    error: z.string().optional(),
+    errorCode: z.string().optional(),
+  }).strict()).optional(),
   // Issue #114 whole-envelope token clamp markers.
   envelopeTruncated: z.boolean().optional(),
   envelopeTokenBudget: z.number().int().positive().optional(),
@@ -604,7 +617,7 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
   });
 }
 
-const actOutputSchema = z.object({
+const actCompletedOutputSchema = z.object({
   ok: z.boolean(),
   actionId: z.string().optional(),
   details: z.unknown().optional(),
@@ -616,6 +629,16 @@ const actOutputSchema = z.object({
   message: z.string().optional(),
   yieldRoi: z.unknown().optional(),
 }).strict();
+
+/** Round17: an act that exceeded the soft-degrade deadline keeps running in the background. */
+const actBackgroundedOutputSchema = z.object({
+  status: z.literal('backgrounded'),
+  jobId: z.string().min(1),
+  progress: z.record(z.string(), z.unknown()),
+  elapsedMs: z.number().nonnegative(),
+}).strict();
+
+const actOutputSchema = z.union([actCompletedOutputSchema, actBackgroundedOutputSchema]);
 
 const recallInputSchema = z.object({
   text: z.string().optional(),
@@ -696,6 +719,8 @@ export interface ActionPipelineOptions {
   readonly getSceneCandidates?: () => readonly SceneCandidate[] | Promise<readonly SceneCandidate[]>;
   readonly roiChanged?: (step: PipelineStep, index: number) => boolean | Promise<boolean>;
   readonly yieldRoi?: (context: PipelineYieldRoiContext) => PipelineYieldRoiExtra | Promise<PipelineYieldRoiExtra>;
+  /** Round17: progress callback used to expose a backgrounded pipeline through observe. */
+  readonly onProgress?: (progress: BackgroundJobProgress) => void;
   /**
    * Explicit rollback lane for the whole pipeline (a hwnd / child-session id, or a
    * caller-defined group such as 'flow-1'). Takes precedence over per-step targets.
@@ -915,6 +940,17 @@ export async function runActionPipeline(
   const baselineSequence = await readInputSequence(options.inputSequence);
   const baseline = baselineSequence;
   let completedSteps = 0;
+  const reportProgress = (phase: string, currentStep?: number): void => {
+    if (!options.onProgress) return;
+    options.onProgress({
+      phase,
+      completedSteps,
+      totalSteps: pipeline.length,
+      percent: Math.round((completedSteps / pipeline.length) * 100),
+      ...(currentStep !== undefined ? { currentStep } : {}),
+    });
+  };
+  reportProgress('running', 0);
 
   const makeYield = async (step: PipelineStep, index: number, reason: string): Promise<PipelineFailure['yieldRoi']> => {
     let extra: PipelineYieldRoiExtra = {};
@@ -938,6 +974,7 @@ export async function runActionPipeline(
   for (let index = 0; index < pipeline.length; index += 1) {
     const step = pipeline[index]!;
     const onFail = step.onFail;
+    reportProgress('step', index);
     // Pre-step physical-input check: any user activity aborts remaining work.
     if (baseline !== undefined) {
       const nowSeq = await readInputSequence(options.inputSequence);
@@ -1000,6 +1037,7 @@ export async function runActionPipeline(
     }
 
     if (step.expect) {
+      reportProgress('waiting_expectation', index);
       const expect = step.expect;
       const timeoutMs = expect.timeoutMs ?? 0;
       const deadline = Date.now() + timeoutMs;
@@ -1090,7 +1128,9 @@ export async function runActionPipeline(
       }
     }
     completedSteps += 1;
+    reportProgress('step_completed', index);
   }
+  reportProgress('completed', pipeline.length - 1);
   return { ok: true, completedSteps, finalRev: runtime.stateRevision };
 }
 
@@ -1231,7 +1271,13 @@ export function registerInframeMcpTools(
       };
       const requestLaneId = laneId ?? hwndLaneId(hwnd) ?? childSessionLaneId(childSessionId);
       const interactionId = `act:${randomUUID()}`;
-      return runtime.traces.runInInteraction(interactionId, async () => {
+      const progress: BackgroundJobProgress = pipeline !== undefined
+        ? { phase: 'running', completedSteps: 0, totalSteps: pipeline.length, percent: 0 }
+        : { phase: 'running', completedSteps: 0, totalSteps: 1, percent: 0 };
+      const reportProgress = (patch: BackgroundJobProgress): void => {
+        Object.assign(progress, patch);
+      };
+      const execute = async (): Promise<Record<string, unknown>> => runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       if (inputGap) {
@@ -1240,10 +1286,10 @@ export function registerInframeMcpTools(
         // any action bytes are dispatched (issue #114 Phase 2).
         const gap = options.inputGap ? await options.inputGap(inputGap) : undefined;
         if (!gap) {
-          return jsonToolResult({ ok: false, code: 'FOREGROUND_REQUIRED', message: 'inputGap provider unavailable' });
+          return { ok: false, code: 'FOREGROUND_REQUIRED', message: 'inputGap provider unavailable' };
         }
         if (gap.status !== 'READY' || gap.ready === false) {
-          return jsonToolResult({ ok: false, code: 'USER_ACTIVE', message: `inputGap ${gap.status}` });
+          return { ok: false, code: 'USER_ACTIVE', message: `inputGap ${gap.status}` };
         }
       }
       if (pipeline !== undefined) {
@@ -1255,8 +1301,9 @@ export function registerInframeMcpTools(
           ...(options.getSceneCandidates ? { getSceneCandidates: options.getSceneCandidates } : {}),
           ...(options.roiChanged ? { roiChanged: options.roiChanged } : {}),
           ...(options.yieldRoi ? { yieldRoi: options.yieldRoi } : {}),
+          onProgress: reportProgress,
         });
-        return jsonToolResult(result as unknown as Record<string, unknown>);
+        return result as unknown as Record<string, unknown>;
       }
       if (!action) throw new ActError('INVALID_ACTION', 'inframe.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
@@ -1516,7 +1563,26 @@ export function registerInframeMcpTools(
           throw normalizeActError(error);
         }
       }
-      return jsonToolResult({ ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) });
+      reportProgress({ phase: 'completed', completedSteps: progress.totalSteps ?? 1, percent: 100 });
+      return { ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) };
+      });
+      const startedAt = runtime.slaGuard.now();
+      const outcome = await runtime.slaGuard.race(execute(), startedAt);
+      if (outcome.status === 'completed') return jsonToolResult(outcome.value);
+      // Round17: the soft-degrade deadline passed but the operation is still running.
+      // Adopt it visibly instead of hanging or faking early truncation; observe surfaces
+      // its progress and completion (no new top-level MCP tool).
+      const jobId = runtime.backgroundJobs.adopt(outcome.pending, {
+        label: pipeline !== undefined ? 'act.pipeline' : 'act',
+        startedAt,
+        progress,
+      });
+      const job = runtime.backgroundJobs.get(jobId);
+      return jsonToolResult({
+        status: 'backgrounded',
+        jobId,
+        progress: job?.progress ?? progress,
+        elapsedMs: outcome.elapsedMs,
       });
     },
   );

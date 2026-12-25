@@ -1,3 +1,5 @@
+import type { BackgroundJobProgress, BackgroundJobSnapshot } from './sla-budget.js';
+
 export type TimestampMs = number;
 
 export interface Point {
@@ -399,6 +401,23 @@ export interface ObserveResult {
   /** Whole serialized observe envelope was clamped to tokenBudget (issue #114). */
   readonly envelopeTruncated?: true;
   readonly envelopeTokenBudget?: number;
+  /**
+   * Round17 interactive SLA: background jobs started when an act exceeded the soft
+   * degrade budget. Omitted entirely when there is no running/unreported job, so
+   * idle observe keeps its exact pre-SLA shape and zero extra token cost.
+   */
+  readonly backgroundJobs?: readonly BackgroundJobSnapshot[];
+}
+
+/**
+ * Round17 structured response for an act that outlived INTERACTIVE_SOFT_DEGRADE_MS.
+ * The operation keeps running and progress/completion is surfaced through observe.
+ */
+export interface ActBackgroundedResult {
+  readonly status: 'backgrounded';
+  readonly jobId: string;
+  readonly progress: BackgroundJobProgress;
+  readonly elapsedMs: number;
 }
 
 /** One untrusted external screen text item (UIA name, OCR text, window title). */
