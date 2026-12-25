@@ -13,6 +13,24 @@ export interface RecallLedger {
   close(): void;
 }
 
+const HAN_CHAR = /^\p{Script=Han}$/u;
+const HAN_SHORT_QUERY = /^\p{Script=Han}{1,2}$/u;
+const HAN_ONLY_QUERY = /^\p{Script=Han}+$/u;
+
+/** Han unigram/bigram keys for the 1-2 char Chinese inverted index. */
+const recallQueryGrams = (text: string): string[] => {
+  const chars = Array.from(text);
+  const grams = new Set<string>();
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
+    if (!HAN_CHAR.test(ch)) continue;
+    grams.add(ch);
+    const next = chars[i + 1];
+    if (next !== undefined && HAN_CHAR.test(next)) grams.add(ch + next);
+  }
+  return Array.from(grams);
+};
+
 /** Fast in-memory RecallLedger for tests and ephemeral sessions. */
 export class InMemoryRecallLedger implements RecallLedger {
   private readonly entries: RecallEntry[] = [];
@@ -89,6 +107,7 @@ export class InMemoryRecallLedger implements RecallLedger {
 export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedger> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(dbPath);
+  let shortIndexReady = true;
   try {
     // Tokenizer migration (issue #89): a pre-existing unicode61 FTS table makes
     // CREATE IF NOT EXISTS a silent no-op, leaving CJK recall blind. Detect the
@@ -146,6 +165,19 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       CREATE TRIGGER IF NOT EXISTS recall_entries_ad AFTER DELETE ON recall_entries BEGIN
         INSERT INTO recall_entries_fts(recall_entries_fts, rowid, text) VALUES ('delete', old.id, old.text);
       END;
+      -- Short-query inverted index (issue #147 proposal 23): an FTS5 trigram
+      -- cannot match 1-2 character CJK keywords such as 公式/微信, which had to
+      -- fall back to a full-table LIKE scan. Index unique Han unigrams and
+      -- bigrams per entry so short queries are a targeted index lookup.
+      CREATE TABLE IF NOT EXISTS recall_entries_grams (
+        gram TEXT NOT NULL,
+        entry_id INTEGER NOT NULL,
+        PRIMARY KEY (gram, entry_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS recall_entries_grams_entry ON recall_entries_grams(entry_id);
+      CREATE TRIGGER IF NOT EXISTS recall_entries_grams_ad AFTER DELETE ON recall_entries BEGIN
+        DELETE FROM recall_entries_grams WHERE entry_id = old.id;
+      END;
       COMMIT;
     `);
     // FTS rebuild (issue #92): a migration drops the index but leaves entries in
@@ -160,6 +192,32 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       }
     } catch {
       // Rebuild failure must never block startup; recall degrades to LIKE below.
+    }
+    // Auto-migrate old databases (issue #147 proposal 23): entries written
+    // before the gram table existed get a one-time index backfill. Startup
+    // stays non-fatal; short queries fall back to LIKE if this fails.
+    try {
+      const missing = db.prepare(
+        'SELECT e.id, e.text FROM recall_entries e WHERE length(e.text) > 0 AND NOT EXISTS (SELECT 1 FROM recall_entries_grams g WHERE g.entry_id = e.id)',
+      ).all() as Array<{ id: number; text: string }>;
+      const toFill = missing
+        .map((row) => ({ id: row.id, grams: recallQueryGrams(row.text) }))
+        .filter((row) => row.grams.length > 0);
+      if (toFill.length > 0) {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const fill = db.prepare(
+            'INSERT OR IGNORE INTO recall_entries_grams(gram, entry_id) SELECT value, ? FROM json_each(?)',
+          );
+          for (const row of toFill) fill.run(row.id, JSON.stringify(row.grams));
+          db.exec('COMMIT;');
+        } catch (err) {
+          try { db.exec('ROLLBACK;'); } catch { /* ignore rollback failure */ }
+          throw err;
+        }
+      }
+    } catch {
+      shortIndexReady = false;
     }
   } catch (err) {
     db.close();
@@ -180,36 +238,100 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     'INSERT INTO recall_entries (ts, kind, text, region_json, metadata_json) VALUES (?, ?, ?, ?, ?)',
   );
 
-  // Memory hot ring (issue #92/#111): when every row since open/clear fits in the
-  // ring, filter/kind/time queries are answered without touching SQLite at all.
-  const HOT_CAPACITY = 128;
+  const insertGramStmt = prepared(
+    'INSERT OR IGNORE INTO recall_entries_grams(gram, entry_id) SELECT value, ? FROM json_each(?)',
+  );
+
+  type LedgerRow = {
+    id: number;
+    ts: number;
+    kind: string;
+    text: string;
+    region_json: string | null;
+    metadata_json: string | null;
+  };
+  const rowToEntry = (r: LedgerRow): RecallEntry => ({
+    id: r.id,
+    ts: r.ts,
+    kind: r.kind,
+    text: r.text,
+    ...(r.region_json ? { region: JSON.parse(r.region_json) as Rect } : {}),
+    ...(r.metadata_json ? { metadata: JSON.parse(r.metadata_json) as Record<string, unknown> } : {}),
+  });
+
+  // Sliding hot ring (issue #147 proposal 23): keep the newest 384 entries in
+  // the same (ts DESC, id DESC) order SQLite uses. Memory answers any query
+  // whose sinceTs is at/after hotOldestTs (complete window), or any page whose
+  // offset+limit matches all fit in the ring. This replaces the old ring that
+  // stopped serving memory after the very first eviction.
+  const HOT_CAPACITY = 384;
   const hotRing: RecallEntry[] = [];
+  // Smallest sinceTs for which the ring is complete: max evicted ts + 1, so
+  // timestamp ties at the boundary fall outside; -Infinity while no eviction.
+  let hotOldestTs = Number.NEGATIVE_INFINITY;
   let hotComplete = false;
+
+  const insertHot = (entry: RecallEntry): void => {
+    let lo = 0;
+    let hi = hotRing.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const other = hotRing[mid]!;
+      if (other.ts > entry.ts || (other.ts === entry.ts && other.id > entry.id)) lo = mid + 1;
+      else hi = mid;
+    }
+    hotRing.splice(lo, 0, entry);
+  };
+
   try {
     const existingRows = (prepared('SELECT COUNT(*) AS n FROM recall_entries').get() as { n: number }).n;
-    hotComplete = existingRows === 0;
+    if (existingRows === 0) {
+      hotComplete = true;
+    } else {
+      const rows = prepared('SELECT * FROM recall_entries ORDER BY ts DESC, id DESC LIMIT ?').all(HOT_CAPACITY) as LedgerRow[];
+      for (const row of rows) hotRing.push(rowToEntry(row));
+      if (existingRows <= HOT_CAPACITY) {
+        hotComplete = true;
+      } else {
+        const boundary = prepared('SELECT ts FROM recall_entries ORDER BY ts DESC, id DESC LIMIT 1 OFFSET ?').get(HOT_CAPACITY) as { ts: number } | undefined;
+        if (boundary) hotOldestTs = boundary.ts + 1;
+      }
+    }
   } catch {
     hotComplete = false;
   }
 
   const queryHot = (q: RecallQuery, needle: string | undefined): readonly RecallEntry[] | undefined => {
-    if (!hotComplete || needle) return undefined;
     const limit = q.limit ?? 50;
     const offset = q.offset ?? 0;
+    if (limit < 0) return undefined; // preserve SQLite's LIMIT -1 (unbounded) semantics
+    if (limit === 0) return [];
+    const lowerNeedle = needle?.toLowerCase();
+    const rawNeedle = needle !== undefined && HAN_ONLY_QUERY.test(needle);
     const out: RecallEntry[] = [];
     let skipped = 0;
-    for (let i = hotRing.length - 1; i >= 0 && out.length < limit; i -= 1) {
+    for (let i = 0; i < hotRing.length; i += 1) {
       const entry = hotRing[i]!;
       if (q.kind && entry.kind !== q.kind) continue;
       if (q.sinceTs !== undefined && entry.ts < q.sinceTs) continue;
       if (q.untilTs !== undefined && entry.ts > q.untilTs) continue;
+      if (needle) {
+        // Han has no case: avoid allocating a lowercased copy per entry.
+        if (rawNeedle ? !entry.text.includes(needle) : !entry.text.toLowerCase().includes(lowerNeedle!)) continue;
+      }
       if (skipped < offset) {
         skipped += 1;
         continue;
       }
       out.push(entry);
+      if (out.length >= limit) break;
     }
-    return out;
+    if (hotComplete) return out;
+    if (q.sinceTs !== undefined && hotOldestTs !== Number.NEGATIVE_INFINITY && q.sinceTs >= hotOldestTs) return out;
+    // The ring is a prefix of the global (ts DESC, id DESC) order. If it filled
+    // the whole page, no out-of-ring row can sort ahead of these matches.
+    if (out.length === limit) return out;
+    return undefined;
   };
 
   let closed = false;
@@ -218,19 +340,36 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       if (closed) throw new Error('SqliteRecallLedger is closed');
       const regionJson = input.region ? JSON.stringify(input.region) : null;
       const metaJson = input.metadata ? JSON.stringify(input.metadata) : null;
-      const res = insertStmt.run(input.ts, input.kind, input.text, regionJson, metaJson);
+      let entryId = 0;
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        const res = insertStmt.run(input.ts, input.kind, input.text, regionJson, metaJson);
+        entryId = Number(res.lastInsertRowid);
+        insertGramStmt.run(entryId, JSON.stringify(recallQueryGrams(input.text)));
+        db.exec('COMMIT;');
+      } catch (err) {
+        try { db.exec('ROLLBACK;'); } catch { /* ignore rollback failure */ }
+        throw err;
+      }
       const entry: RecallEntry = {
-        id: Number(res.lastInsertRowid),
+        id: entryId,
         ts: input.ts,
         kind: input.kind,
         text: input.text,
         ...(input.region ? { region: input.region } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       };
-      if (hotComplete) {
-        hotRing.push(entry);
-        if (hotRing.length > HOT_CAPACITY) {
-          hotRing.shift();
+      if (hotRing.length < HOT_CAPACITY) {
+        insertHot(entry);
+      } else {
+        const oldest = hotRing[hotRing.length - 1]!;
+        if (entry.ts > oldest.ts || (entry.ts === oldest.ts && entry.id > oldest.id)) {
+          insertHot(entry);
+          const evicted = hotRing.pop()!;
+          hotOldestTs = Math.max(hotOldestTs, evicted.ts + 1);
+          hotComplete = false;
+        } else {
+          hotOldestTs = Math.max(hotOldestTs, entry.ts + 1);
           hotComplete = false;
         }
       }
@@ -256,10 +395,24 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       const hotResult = queryHot(q, needle);
       if (hotResult) return hotResult;
       let sql: string;
-      // trigram requires >= 3 characters (issue #92): 1-2 char queries — every
-      // short CJK keyword like "微信"/"公式" — silently MATCH nothing, so they
-      // must take the parameterized LIKE path with %/_ escaped.
-      if (needle && needle.length >= 3) {
+      // trigram requires >= 3 characters (issue #92). Short 1-2 char queries
+      // (every short CJK keyword such as 微信/公式) use the gram index instead
+      // of a full-table LIKE scan (issue #147 proposal 23).
+      const needleLength = needle ? Array.from(needle).length : 0;
+      if (needle && HAN_SHORT_QUERY.test(needle)) {
+        if (shortIndexReady) {
+          clauses.push('g.gram = ?');
+          params.push(needle);
+          // CROSS JOIN pins the gram lookup as the driving table even when a
+          // kind/time filter could tempt the planner into scanning by kind.
+          sql = `SELECT e.* FROM recall_entries_grams g CROSS JOIN recall_entries e ON e.id = g.entry_id`;
+        } else {
+          const escaped = needle.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+          clauses.push("e.text LIKE ? ESCAPE '\\'");
+          params.push(`%${escaped}%`);
+          sql = `SELECT e.* FROM recall_entries e`;
+        }
+      } else if (needle && needleLength >= 3) {
         const quoted = `"${needle.replaceAll('"', '""')}"`;
         clauses.push('recall_entries_fts MATCH ?');
         params.push(quoted);
@@ -276,27 +429,14 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       sql += ' ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?';
       params.push(q.limit ?? 50, q.offset ?? 0);
 
-      const rows = prepared(sql).all(...params) as Array<{
-        id: number;
-        ts: number;
-        kind: string;
-        text: string;
-        region_json: string | null;
-        metadata_json: string | null;
-      }>;
-      return rows.map((r) => ({
-        id: r.id,
-        ts: r.ts,
-        kind: r.kind,
-        text: r.text,
-        ...(r.region_json ? { region: JSON.parse(r.region_json) as Rect } : {}),
-        ...(r.metadata_json ? { metadata: JSON.parse(r.metadata_json) as Record<string, unknown> } : {}),
-      }));
+      const rows = prepared(sql).all(...params) as LedgerRow[];
+      return rows.map(rowToEntry);
     },
     clear() {
       if (closed) throw new Error('SqliteRecallLedger is closed');
-      db.exec('BEGIN IMMEDIATE; DELETE FROM recall_entries; COMMIT;');
+      db.exec('BEGIN IMMEDIATE; DELETE FROM recall_entries; DELETE FROM recall_entries_grams; COMMIT;');
       hotRing.length = 0;
+      hotOldestTs = Number.NEGATIVE_INFINITY;
       hotComplete = true;
     },
     close() {

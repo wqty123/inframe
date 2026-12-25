@@ -6,7 +6,7 @@
 #![cfg(windows)]
 
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
@@ -14,18 +14,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDeviceContext, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush,
     CLSID_D2D1GaussianBlur, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
-};
-use windows::core::PCWSTR;
+use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows_numerics::Vector2;
+use crate::text_format_cache::TextFormatCache;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -38,10 +36,100 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
+    DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+
+/// Frames the waitable swapchain may queue before DXGI asks the caller to wait.
+/// One in-flight frame keeps the overlay's latency at one composited frame.
+const OVERLAY_FRAME_LATENCY: u32 = 1;
+/// Hard ceiling accepted by `bounded_frame_latency`; an interactive overlay has
+/// no reason to queue more than a handful of frames.
+const MAX_FRAME_LATENCY: u32 = 4;
+/// Bound for the waitable-object wait before Present: the overlay thread also
+/// pumps input/WebView2 messages and must never block indefinitely on DWM.
+const FRAME_LATENCY_WAIT_MS: u32 = 1;
+
+/// Clamp `SetMaximumFrameLatency` into the sane range `1..=MAX_FRAME_LATENCY`.
+fn bounded_frame_latency(requested: u32) -> u32 {
+    requested.clamp(1, MAX_FRAME_LATENCY)
+}
+
+/// Flags passed to `ResizeBuffers`: DXGI refuses to add or remove the
+/// frame-latency-waitable flag after creation, so it must mirror the chain.
+fn resize_swapchain_flag(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if waitable {
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+/// Owns the waitable handle from `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+/// The handle is not freed by releasing the swapchain: MSDN says to call
+/// CloseHandle when done, so Drop closes it on every teardown/resize path.
+struct FrameLatencyWaitable(HANDLE);
+
+impl FrameLatencyWaitable {
+    /// Bounded wait (never infinite) for the swapchain to accept another frame.
+    fn wait_bounded(&self) -> bool {
+        if self.0.is_invalid() {
+            return false;
+        }
+        unsafe {
+            let result = WaitForSingleObjectEx(self.0, FRAME_LATENCY_WAIT_MS, false);
+            result == WAIT_OBJECT_0 || result == WAIT_ABANDONED
+        }
+    }
+}
+
+impl Drop for FrameLatencyWaitable {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Configure `SetMaximumFrameLatency` and take ownership of the waitable handle.
+/// Returns None (and the caller retries without the flag) if anything fails.
+unsafe fn attach_frame_latency(swapchain: &IDXGISwapChain1) -> Option<FrameLatencyWaitable> {
+    let swapchain2: IDXGISwapChain2 = swapchain.cast().ok()?;
+    swapchain2
+        .SetMaximumFrameLatency(bounded_frame_latency(OVERLAY_FRAME_LATENCY))
+        .ok()?;
+    let handle = swapchain2.GetFrameLatencyWaitableObject();
+    if handle.is_invalid() {
+        return None;
+    }
+    Some(FrameLatencyWaitable(handle))
+}
+
+/// Create a flip-model composition swapchain, preferring DXGI's frame-latency
+/// waitable-object flag. On runtimes/adapters that reject it (or when the
+/// waitable setup fails) this falls back to the plain chain (`None`) instead of
+/// losing the overlay surface. The handle is owned by the returned guard.
+unsafe fn create_composition_swapchain(
+    factory: &IDXGIFactory2,
+    device: &windows::core::IUnknown,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> windows::core::Result<(IDXGISwapChain1, Option<FrameLatencyWaitable>)> {
+    let mut waitable_desc = *desc;
+    waitable_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+    match factory.CreateSwapChainForComposition(device, &waitable_desc, None) {
+        Ok(sc) => match attach_frame_latency(&sc) {
+            Some(waitable) => return Ok((sc, Some(waitable))),
+            None => tracing::warn!("dcomp: waitable swapchain setup failed; retrying without the flag"),
+        },
+        Err(e) => tracing::debug!("dcomp: waitable swapchain unsupported ({e}); retrying without the flag"),
+    }
+    let sc = factory.CreateSwapChainForComposition(device, desc, None)?;
+    Ok((sc, None))
+}
 
 /// One mounted spatial entity: its own small flip-model swapchain composited by a
 /// dedicated child visual (issue #68 upgrade 1). Moves are SetOffset-only; redraw
@@ -49,6 +137,7 @@ use windows::Win32::Graphics::Dxgi::{
 struct PatchVisual {
     visual: IDCompositionVisual,
     swapchain: IDXGISwapChain1,
+    frame_latency: Option<FrameLatencyWaitable>,
     surf_w: u32,
     surf_h: u32,
     content_key: u64,
@@ -60,9 +149,12 @@ pub struct DcompPipeline {
     target: IDCompositionTarget,
     visual: IDCompositionVisual,
     swapchain: IDXGISwapChain1,
+    /// Owned waitable handle for the main flip-model swapchain (issue #129 P1).
+    main_frame_latency: Option<FrameLatencyWaitable>,
     context: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
-    text_format: IDWriteTextFormat,
+    /// Shared per-DPI DirectWrite text-format cache (issue #129 P1).
+    text_formats: TextFormatCache,
     width: u32,
     height: u32,
     frame_bitmap: Option<ID2D1Bitmap1>,
@@ -86,6 +178,7 @@ pub struct DcompPipeline {
     #[allow(dead_code)]
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
+    glint_frame_latency: Option<FrameLatencyWaitable>,
     /// Per-anchor visual tree (issue #68 upgrade 1): each spatial entity gets its
     /// own visual + small swapchain so scroll-following becomes a compositor
     /// SetOffset — zero redraw, zero tearing.
@@ -188,8 +281,8 @@ impl DcompPipeline {
                 Flags: 0,
             };
             let d3d_unknown: windows::core::IUnknown = d3d.cast().ok()?;
-            let swapchain = match factory.CreateSwapChainForComposition(&d3d_unknown, &desc, None) {
-                Ok(sc) => sc,
+            let (swapchain, main_frame_latency) = match create_composition_swapchain(&factory, &d3d_unknown, &desc) {
+                Ok(pair) => pair,
                 Err(e) => { tracing::warn!("dcomp init: CreateSwapChainForComposition failed: {e}"); return None; }
             };
             let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
@@ -300,7 +393,8 @@ impl DcompPipeline {
             };
             let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_format = Self::build_text_format(&dwrite, dpi)?;
+            let text_formats = TextFormatCache::new(dwrite);
+            let _ = text_formats.format_for_dpi(dpi);
             tracing::info!("DirectComposition/DXGI/Direct2D overlay pipeline initialized");
 
             Some(Self {
@@ -308,9 +402,10 @@ impl DcompPipeline {
                 target,
                 visual,
                 swapchain,
+                main_frame_latency,
                 context,
                 brush,
-                text_format,
+                text_formats,
                 width,
                 height,
                 frame_bitmap: None,
@@ -327,6 +422,7 @@ impl DcompPipeline {
             glint_visual,
             glint_animation,
             glint_swapchain: None,
+            glint_frame_latency: None,
             patch_visuals: std::collections::HashMap::new(),
             patch_frame_bitmap: None,
             main_surface_cleared: false,
@@ -335,31 +431,6 @@ impl DcompPipeline {
             glint_seen_this_frame: false,
             commit_pending: false,
             })
-        }
-    }
-
-    /// Left/top-aligned text format scaled to the display DPI (issue #102/#105): the
-    /// ink-blend typography standard forbids centered blocks; annotations read like
-    /// document text, with LEADING/NEAR anchoring at the top-left of their rect.
-    fn build_text_format(
-        dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
-        dpi: f32,
-    ) -> Option<IDWriteTextFormat> {
-        unsafe {
-            let format = dwrite
-                .CreateTextFormat(
-                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    13.0 * (dpi / 96.0).max(1.0),
-                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
-                )
-                .ok()?;
-            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            Some(format)
         }
     }
 
@@ -465,14 +536,16 @@ impl DcompPipeline {
                     AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                     Flags: 0,
                 };
-                let swapchain = match self.dxgi_factory.CreateSwapChainForComposition(&self.d3d_unknown, &desc, None) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        tracing::warn!("glint visual: swapchain creation failed: {e}");
-                        return false;
-                    }
-                };
+                let (swapchain, frame_latency) =
+                    match create_composition_swapchain(&self.dxgi_factory, &self.d3d_unknown, &desc) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!("glint visual: swapchain creation failed: {e}");
+                            return false;
+                        }
+                    };
                 self.glint_swapchain = Some(swapchain);
+                self.glint_frame_latency = frame_latency;
                 self.glint_surface_key = Some(surface_key);
             }
             let Some(swapchain) = self.glint_swapchain.clone() else { return false };
@@ -538,6 +611,9 @@ impl DcompPipeline {
                 return false;
             }
             self.context.SetTarget(None);
+            if let Some(waitable) = &self.glint_frame_latency {
+                let _ = waitable.wait_bounded();
+            }
             let present_hr = swapchain.Present(0, DXGI_PRESENT::default());
             if present_hr.is_err() {
                 tracing::warn!("glint visual: present failed: {present_hr}");
@@ -663,11 +739,10 @@ impl DcompPipeline {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swapchain = match unsafe {
-                self.dxgi_factory
-                    .CreateSwapChainForComposition(&self.d3d_unknown, &desc, None)
+            let (swapchain, frame_latency) = match unsafe {
+                create_composition_swapchain(&self.dxgi_factory, &self.d3d_unknown, &desc)
             } {
-                Ok(sc) => sc,
+                Ok(pair) => pair,
                 Err(_) => return false,
             };
             self.patch_visuals.insert(
@@ -675,6 +750,7 @@ impl DcompPipeline {
                 PatchVisual {
                     visual,
                     swapchain,
+                    frame_latency,
                     surf_w,
                     surf_h,
                     content_key: 0,
@@ -700,11 +776,11 @@ impl DcompPipeline {
                 Flags: 0,
             };
             match unsafe {
-                self.dxgi_factory
-                    .CreateSwapChainForComposition(&self.d3d_unknown, &desc, None)
+                create_composition_swapchain(&self.dxgi_factory, &self.d3d_unknown, &desc)
             } {
-                Ok(sc) => {
+                Ok((sc, frame_latency)) => {
                     pv.swapchain = sc;
+                    pv.frame_latency = frame_latency;
                     pv.surf_w = surf_w;
                     pv.surf_h = surf_h;
                 }
@@ -773,6 +849,9 @@ impl DcompPipeline {
             let Some(pv) = self.patch_visuals.get_mut(id) else {
                 return false;
             };
+            if let Some(waitable) = &pv.frame_latency {
+                let _ = waitable.wait_bounded();
+            }
             if pv.swapchain.Present(0, DXGI_PRESENT::default()).is_err() {
                 return false;
             }
@@ -855,16 +934,14 @@ impl DcompPipeline {
             self.frame_bitmap = None;
             let _ = self.context.Flush(None, None);
             // Issue #84: display-geometry changes can also mean a DPI change —
-            // refresh dpi and rebuild the DWrite format or post-switch text is
-            // scaled wrong (blurry/offset), and drop glint assets so a stale-
+            // refresh dpi and warm the shared per-DPI format cache or post-switch
+            // text is scaled wrong (blurry/offset), and drop glint assets so a stale-
             // device surface is never presented into the resized pipeline.
             let raw = windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd);
             self.dpi = if raw == 0 { 96.0 } else { raw as f32 };
-            if let Ok(dwrite) = DWriteCreateFactory::<windows::Win32::Graphics::DirectWrite::IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) {
-                if let Some(format) = Self::build_text_format(&dwrite, self.dpi) {
-                    self.text_format = format;
-                }
-            }
+            // Warm the shared per-DPI cache entry for the new monitor; switching
+            // back to a previously seen DPI is then a pure cache hit (issue #129 P1).
+            let _ = self.text_formats.format_for_dpi(self.dpi);
             // Display-geometry/layout changes invalidate every per-anchor surface:
             // drop the cached patch visuals (and detach them from the tree) so
             // patch_id content keys are treated as misses and the next frame
@@ -879,11 +956,15 @@ impl DcompPipeline {
             }
             self.patch_frame_bitmap = None;
             self.glint_swapchain = None;
+            self.glint_frame_latency = None;
             self.glint_surface_key = None;
             self.glint_frame_key = None;
+            // DXGI requires the creation flags to be passed unchanged: the
+            // waitable-object flag cannot be added/removed by ResizeBuffers.
+            let swapchain_flags = resize_swapchain_flag(self.main_frame_latency.is_some());
             if self
                 .swapchain
-                .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0))
+                .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, swapchain_flags)
                 .is_err()
             {
                 return false;
@@ -1015,6 +1096,11 @@ impl DcompPipeline {
             // message loop whenever DWM throttles, starving input/WebView pumping.
             // DWM still composites at its own cadence (the swapchain is flip-model),
             // so immediate presents keep the UI thread responsive.
+            // The waitable object is only consulted with a bounded timeout so a
+            // busy compositor can never deadlock the UI thread (issue #129 P1).
+            if let Some(waitable) = &self.main_frame_latency {
+                let _ = waitable.wait_bounded();
+            }
             let hr = self
                 .swapchain
                 .Present1(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0), &params);
@@ -1023,6 +1109,7 @@ impl DcompPipeline {
                 // to the dying device so the caller's pipeline rebuild never presents
                 // stale-device surfaces.
                 self.glint_swapchain = None;
+                self.glint_frame_latency = None;
                 self.glint_surface_key = None;
                 self.glint_frame_key = None;
                 self.patch_visuals.clear();
@@ -1081,13 +1168,17 @@ impl DcompPipeline {
         }
         self.set_brush(rgb, alpha);
         let utf16 = wide(content);
+        // Per-DPI lookup from the shared cache (issue #129 P1).
+        let Some(text_format) = self.text_formats.format_for_dpi(self.dpi) else {
+            return;
+        };
         unsafe {
             let _ = self.context.DrawText(
                 &utf16[..utf16.len().saturating_sub(1)],
-                &self.text_format,
+                &text_format,
                 &rect,
                 &self.brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
@@ -1333,5 +1424,29 @@ mod tests {
     fn wide_is_nul_terminated() {
         let encoded = wide("ab");
         assert_eq!(encoded, vec!['a' as u16, 'b' as u16, 0]);
+    }
+
+    #[test]
+    fn frame_latency_bounds_keep_the_swapchain_queue_shallow() {
+        assert_eq!(bounded_frame_latency(0), 1);
+        assert_eq!(bounded_frame_latency(1), OVERLAY_FRAME_LATENCY);
+        assert_eq!(bounded_frame_latency(2), 2);
+        assert_eq!(bounded_frame_latency(u32::MAX), MAX_FRAME_LATENCY);
+        assert!(OVERLAY_FRAME_LATENCY >= 1 && OVERLAY_FRAME_LATENCY <= MAX_FRAME_LATENCY);
+        assert!(FRAME_LATENCY_WAIT_MS <= 4, "wait must stay a bounded, tiny timeout");
+    }
+
+    #[test]
+    fn resize_flags_mirror_the_waitable_creation_flag() {
+        assert_eq!(resize_swapchain_flag(true), DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        assert_eq!(resize_swapchain_flag(false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0, 0x40);
+    }
+
+    #[test]
+    fn invalid_waitable_handle_is_never_waited_or_closed() {
+        let invalid = FrameLatencyWaitable(HANDLE::default());
+        assert!(!invalid.wait_bounded());
+        drop(invalid);
     }
 }
