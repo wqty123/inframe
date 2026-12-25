@@ -15,9 +15,17 @@
 //! events for a frame's `diff_refs`, and a bounded pending queue that
 //! coalesces adjacent events instead of growing without bound.
 //!
+//! QPC continuity is tracked per [`CaptureSourceHandle`] in a [`SourceCursor`]
+//! (while the frame sequence stays globally monotonic through `publish_seq`),
+//! so interleaved ROI / text / geometry producers never reject each other's
+//! timestamps. Dirty-rect merges are bounded to [`MAX_DIFF_REFS_PER_EVENT`]:
+//! an over-limit merge degrades to one bounding-box ref flagged KEYFRAME.
+//! `payload_ref` tokens use the [`GenerationToken`] slot/epoch layout with
+//! lock-free tear validation for readers.
+//!
 //! There is deliberately no app-specific logic here.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -39,6 +47,21 @@ pub const CAPTURE_STAGE_PUBLISH: usize = 4;
 /// Names of the five QPC stages, in tick order.
 pub const CAPTURE_STAGE_NAMES: [&str; CAPTURE_STAGE_COUNT] =
     ["grab", "copy", "encode", "diff", "publish"];
+
+/// Hard bound on the number of dirty-rect refs a single diff event may carry.
+/// Adjacent diff batches for the same frame coalesce up to this many refs;
+/// past it the merged event degrades to one bounding-box ref (KEYFRAME) so
+/// the queue stays bounded without losing any dirty pixel.
+pub const MAX_DIFF_REFS_PER_EVENT: usize = 64;
+
+/// Low bits of a packed payload generation token: the slot id.
+pub const GENERATION_SLOT_BITS: u32 = 16;
+/// High bits of a packed payload generation token: the reuse epoch.
+pub const GENERATION_EPOCH_BITS: u32 = 48;
+/// Mask of the low 16-bit slot id field in a generation token.
+pub const GENERATION_SLOT_MASK: u64 = (1u64 << GENERATION_SLOT_BITS) - 1;
+/// Largest epoch that fits the 48-bit epoch field of a generation token.
+pub const GENERATION_EPOCH_MAX: u64 = (1u64 << GENERATION_EPOCH_BITS) - 1;
 
 /// Screen-space rectangle in physical pixels (same shape as the IPC `Rect`).
 /// Width and height are positive; the origin may be negative on multi-monitor
@@ -70,6 +93,122 @@ impl CaptureSourceHandle {
     pub const fn new(hwnd: isize, kind: CaptureKind) -> Self {
         Self { hwnd, kind }
     }
+}
+
+/// Generation token packed into [`CaptureStreamFrame::payload_ref`]:
+/// `slot_id` occupies the low 16 bits and `epoch` the high 48 bits.
+///
+/// A lock-free reader samples the packed token before and after copying the
+/// payload; if the two samples differ the slot was recycled mid-copy and the
+/// payload is torn (see [`validate_generation_read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationToken {
+    /// Ring-slot / pooled-frame id that currently owns the payload.
+    pub slot_id: u16,
+    /// Reuse epoch of that slot (64-bit storage, 48-bit field).
+    pub epoch: u64,
+}
+
+impl GenerationToken {
+    /// Build a token, masking the epoch to the 48-bit field.
+    pub const fn new(slot_id: u16, epoch: u64) -> Self {
+        Self {
+            slot_id,
+            epoch: epoch & GENERATION_EPOCH_MAX,
+        }
+    }
+
+    /// Pack into the u64 stored in `payload_ref`: `(epoch << 16) | slot_id`.
+    pub const fn pack(self) -> u64 {
+        ((self.epoch & GENERATION_EPOCH_MAX) << GENERATION_SLOT_BITS) | self.slot_id as u64
+    }
+
+    /// Decode a packed `payload_ref` u64.
+    pub const fn unpack(token: u64) -> Self {
+        Self {
+            slot_id: (token & GENERATION_SLOT_MASK) as u16,
+            epoch: token >> GENERATION_SLOT_BITS,
+        }
+    }
+
+    /// Decode an optional frame `payload_ref`.
+    pub const fn from_payload_ref(payload_ref: Option<u64>) -> Option<Self> {
+        match payload_ref {
+            Some(token) => Some(Self::unpack(token)),
+            None => None,
+        }
+    }
+
+    /// Encode as an optional frame `payload_ref`.
+    pub const fn to_payload_ref(self) -> Option<u64> {
+        Some(self.pack())
+    }
+}
+
+/// Encode `(slot_id, epoch)` into the packed generation-token layout
+/// (`epoch << 16 | slot_id`, epoch masked to 48 bits).
+pub const fn encode_generation_token(slot_id: u16, epoch: u64) -> u64 {
+    ((epoch & GENERATION_EPOCH_MAX) << GENERATION_SLOT_BITS) | slot_id as u64
+}
+
+/// Decode a packed generation token into `(slot_id, epoch)`.
+pub const fn decode_generation_token(token: u64) -> (u16, u64) {
+    (
+        (token & GENERATION_SLOT_MASK) as u16,
+        token >> GENERATION_SLOT_BITS,
+    )
+}
+
+/// Checked pack: returns `None` when `epoch` does not fit the 48-bit field.
+pub const fn pack_generation_token(slot_id: u16, epoch: u64) -> Option<u64> {
+    if epoch > GENERATION_EPOCH_MAX {
+        None
+    } else {
+        Some(encode_generation_token(slot_id, epoch))
+    }
+}
+
+/// Why a lock-free payload read is torn and must be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationTear {
+    /// The token sampled after the payload copy differs from the token
+    /// sampled before it: the slot was recycled mid-read.
+    TokenChanged { before: u64, after: u64 },
+    /// The stable token names a different slot than the one the reader opened.
+    SlotMismatch { expected: u16, actual: u16 },
+}
+
+/// True when two samples of a frame's packed generation token differ: the
+/// read spanned a slot recycle and its payload must be discarded / retried.
+pub const fn generation_token_torn(before: u64, after: u64) -> bool {
+    before != after
+}
+
+/// Validate a lock-free payload read bracketed by two samples of the packed
+/// generation token (`payload_ref` before and after the payload copy).
+///
+/// The token must be identical in both samples; any difference means the slot
+/// was recycled mid-read and the payload is torn. When `expected_slot` is
+/// supplied the stable token must also still name that slot.
+pub fn validate_generation_read(
+    before: u64,
+    after: u64,
+    expected_slot: Option<u16>,
+) -> Result<GenerationToken, GenerationTear> {
+    if before != after {
+        return Err(GenerationTear::TokenChanged { before, after });
+    }
+    let token = GenerationToken::unpack(before);
+    if let Some(expected) = expected_slot {
+        if token.slot_id != expected {
+            return Err(GenerationTear::SlotMismatch {
+                expected,
+                actual: token.slot_id,
+            });
+        }
+    }
+    Ok(token)
 }
 
 /// Bit flags carried by a [CaptureStreamFrame].
@@ -162,6 +301,11 @@ impl CaptureStreamFrame {
         self.flags.contains(CaptureFrameFlags::KEYFRAME)
     }
 
+    /// Decode `payload_ref` as a packed [`GenerationToken`] (slot + epoch).
+    pub fn payload_generation(&self) -> Option<GenerationToken> {
+        GenerationToken::from_payload_ref(self.payload_ref)
+    }
+
     /// The incremental diff event described by this frame, when it has refs
     /// and is not a skipped frame.
     pub fn diff_event(&self) -> Option<CaptureDiffEvent> {
@@ -176,7 +320,43 @@ impl CaptureStreamFrame {
                 .diff_refs
                 .iter()
                 .fold(0u32, |total, diff_ref| total.saturating_add(diff_ref.bytes)),
+            flags: CaptureFrameFlags::NONE,
         })
+    }
+}
+
+/// Per-source QPC / sequence baseline for one [`CaptureSourceHandle`].
+///
+/// Continuity is evaluated against the cursor of the *same* source, so a slow
+/// text / geometry producer is never rejected because a faster ROI producer
+/// published in between. `last_frame_seq` is the global frame sequence that
+/// was accepted for this source; `last_publish_tick` is the QPC floor for the
+/// next frame of the same source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCursor {
+    /// Sequence number of the last frame accepted for this source.
+    pub last_frame_seq: u64,
+    /// Publish tick of that frame: the QPC floor for this source's next frame.
+    pub last_publish_tick: u64,
+}
+
+impl SourceCursor {
+    /// Baseline captured from an accepted frame.
+    pub fn from_frame(frame: &CaptureStreamFrame) -> Self {
+        Self {
+            last_frame_seq: frame.frame_seq,
+            last_publish_tick: frame.qpc_ticks[CAPTURE_STAGE_PUBLISH],
+        }
+    }
+
+    /// Sequence number of the last frame accepted for this source.
+    pub const fn frame_seq(self) -> u64 {
+        self.last_frame_seq
+    }
+
+    /// Publish tick of that frame (the next grab must be >= it).
+    pub const fn publish_tick(self) -> u64 {
+        self.last_publish_tick
     }
 }
 
@@ -189,6 +369,28 @@ pub struct CaptureDiffEvent {
     pub diff_refs: Vec<CaptureDiffRef>,
     /// Total encoded patch bytes referenced by `diff_refs`.
     pub bytes: u32,
+    /// Set when a dirty-rect merge exceeded [`MAX_DIFF_REFS_PER_EVENT`] and
+    /// the refs were collapsed to one bounding box: the consumer treats the
+    /// bounding box as a KEYFRAME baseline (all dirty pixels are preserved).
+    #[serde(default, skip_serializing_if = "capture_diff_flags_is_empty")]
+    pub flags: CaptureFrameFlags,
+}
+
+fn capture_diff_flags_is_empty(flags: &CaptureFrameFlags) -> bool {
+    flags.is_empty()
+}
+
+impl CaptureDiffEvent {
+    /// True when the refs were degraded to a bounding-box KEYFRAME.
+    pub fn is_keyframe(&self) -> bool {
+        self.flags.contains(CaptureFrameFlags::KEYFRAME)
+    }
+
+    /// Bounding box covering every diff rect (the degraded single ref when
+    /// the merge was over the bound).
+    pub fn bounding_box(&self) -> Option<CaptureRect> {
+        bounding_box_of_refs(&self.diff_refs)
+    }
 }
 
 /// Sequence-gap padding for skipped or missing frame numbers.
@@ -326,6 +528,49 @@ fn rect_is_valid(rect: &CaptureRect) -> bool {
     rect.width > 0 && rect.height > 0
 }
 
+/// True when `outer` fully covers `inner` (both screen-space rectangles).
+pub fn rect_contains(outer: &CaptureRect, inner: &CaptureRect) -> bool {
+    if !rect_is_valid(outer) || !rect_is_valid(inner) {
+        return false;
+    }
+    let outer_right = outer.x as i64 + outer.width as i64;
+    let outer_bottom = outer.y as i64 + outer.height as i64;
+    let inner_right = inner.x as i64 + inner.width as i64;
+    let inner_bottom = inner.y as i64 + inner.height as i64;
+    inner.x as i64 >= outer.x as i64
+        && inner.y as i64 >= outer.y as i64
+        && inner_right <= outer_right
+        && inner_bottom <= outer_bottom
+}
+
+/// Bounding box covering every diff rect, or `None` when there are no refs.
+/// Uses i64 intermediates so the union cannot overflow at screen extremes.
+fn bounding_box_of_refs<'a, I>(refs: I) -> Option<CaptureRect>
+where
+    I: IntoIterator<Item = &'a CaptureDiffRef>,
+{
+    let mut iter = refs.into_iter();
+    let first = iter.next()?;
+    let mut min_x = first.rect.x as i64;
+    let mut min_y = first.rect.y as i64;
+    let mut max_x = min_x + first.rect.width as i64;
+    let mut max_y = min_y + first.rect.height as i64;
+    for diff_ref in iter {
+        let x = diff_ref.rect.x as i64;
+        let y = diff_ref.rect.y as i64;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + diff_ref.rect.width as i64);
+        max_y = max_y.max(y + diff_ref.rect.height as i64);
+    }
+    Some(CaptureRect {
+        x: min_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        y: min_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        width: (max_x - min_x).min(i32::MAX as i64) as i32,
+        height: (max_y - min_y).min(i32::MAX as i64) as i32,
+    })
+}
+
 /// Validate the five QPC stage ticks: every stage must be >= the previous one
 /// (equal ticks are allowed for fast stages).
 pub fn validate_qpc_ticks(
@@ -375,8 +620,9 @@ pub fn validate_frame(frame: &CaptureStreamFrame) -> Result<(), CaptureStreamErr
     Ok(())
 }
 
-/// Validate two consecutive frames: strict sequence increase, no QPC
-/// regression across frames, and a valid successor frame.
+/// Validate two consecutive frames of the same source: strict sequence
+/// increase, no QPC regression across frames, and a valid successor frame.
+/// (The state machine compares QPC against each source's [SourceCursor].)
 pub fn validate_transition(
     previous: &CaptureStreamFrame,
     next: &CaptureStreamFrame,
@@ -393,6 +639,23 @@ pub fn validate_transition(
     if grab < previous_publish {
         return Err(CaptureStreamError::QpcWentBackwards {
             previous_publish,
+            grab,
+        });
+    }
+    Ok(())
+}
+
+/// Validate the next frame of one source against that source's cursor:
+/// its grab tick must not precede the cursor's publish tick. Sequence
+/// monotonicity is global and enforced by [`CaptureStreamState`].
+pub fn validate_source_transition(
+    cursor: &SourceCursor,
+    next: &CaptureStreamFrame,
+) -> Result<(), CaptureStreamError> {
+    let grab = next.qpc_ticks[CAPTURE_STAGE_GRAB];
+    if grab < cursor.last_publish_tick {
+        return Err(CaptureStreamError::QpcWentBackwards {
+            previous_publish: cursor.last_publish_tick,
             grab,
         });
     }
@@ -527,6 +790,10 @@ pub struct CaptureStreamState {
     pending: VecDeque<CaptureStreamEvent>,
     pending_limit: usize,
     last_frame: Option<CaptureStreamFrame>,
+    /// Per-`CaptureSourceHandle` QPC baselines (window + capture kind).
+    source_cursors: HashMap<CaptureSourceHandle, SourceCursor>,
+    /// Lightweight global sequence cursor shared by every source.
+    publish_seq: Option<u64>,
     dropped_events: u64,
     coalesced_events: u64,
 }
@@ -539,6 +806,8 @@ impl CaptureStreamState {
             pending: VecDeque::new(),
             pending_limit: pending_limit.max(1),
             last_frame: None,
+            source_cursors: HashMap::new(),
+            publish_seq: None,
             dropped_events: 0,
             coalesced_events: 0,
         }
@@ -560,12 +829,58 @@ impl CaptureStreamState {
         self.last_frame.as_ref()
     }
 
+    /// QPC baseline for one source, if it has delivered a frame since the last
+    /// reset or cursor clear.
+    pub fn source_cursor(&self, source: CaptureSourceHandle) -> Option<&SourceCursor> {
+        self.source_cursors.get(&source)
+    }
+
+    /// Iterate every live per-source cursor (unordered).
+    pub fn source_cursors(
+        &self,
+    ) -> impl Iterator<Item = (&CaptureSourceHandle, &SourceCursor)> {
+        self.source_cursors.iter()
+    }
+
+    /// Number of live per-source baselines.
+    pub fn source_cursor_count(&self) -> usize {
+        self.source_cursors.len()
+    }
+
+    /// Global frame sequence of the most recently accepted frame (the single
+    /// lightweight sequence cursor shared by all sources), `None` before the
+    /// first frame or after a reset.
+    pub fn publish_seq(&self) -> Option<u64> {
+        self.publish_seq
+    }
+
+    /// Forget the baseline of one source, e.g. when its window closes. The
+    /// global publish sequence is retained, so later frames must still
+    /// advance; only QPC continuity restarts for this source.
+    pub fn clear_source_cursor(&mut self, source: CaptureSourceHandle) -> bool {
+        self.source_cursors.remove(&source).is_some()
+    }
+
+    /// Forget every capture kind belonging to `hwnd` (window closed).
+    /// Returns the number of cursors removed.
+    pub fn clear_source_hwnd(&mut self, hwnd: isize) -> usize {
+        let before = self.source_cursors.len();
+        self.source_cursors.retain(|source, _| source.hwnd != hwnd);
+        before - self.source_cursors.len()
+    }
+
+    /// Forget all per-source baselines while retaining the global sequence.
+    pub fn clear_source_cursors(&mut self) -> usize {
+        let removed = self.source_cursors.len();
+        self.source_cursors.clear();
+        removed
+    }
+
     /// Next strictly increasing frame sequence for a producer: 1 before any
     /// frame was accepted, otherwise the last frame's sequence + 1.
     pub fn next_frame_seq(&self) -> u64 {
-        self.last_frame
-            .as_ref()
-            .map(|frame| frame.frame_seq.saturating_add(1))
+        self.publish_seq
+            .map(|seq| seq.saturating_add(1))
             .unwrap_or(1)
     }
 
@@ -598,24 +913,41 @@ impl CaptureStreamState {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.last_frame = None;
+        self.source_cursors.clear();
+        self.publish_seq = None;
     }
 
-    /// Accept a frame: validate it against the previous frame, pad any
-    /// sequence gap, queue the frame, and queue its diff event (if any).
+    /// Accept a frame: validate it, pad any sequence gap, queue the frame,
+    /// and queue its diff event (if any).
+    ///
+    /// The frame sequence stays globally monotonic (`publish_seq`), while QPC
+    /// continuity is checked against the cursor of the same `source` only —
+    /// interleaved ROI / text / geometry frames never reject each other.
     pub fn accept_frame(&mut self, frame: CaptureStreamFrame) -> Result<(), CaptureStreamError> {
-        match &self.last_frame {
-            Some(previous) => validate_transition(previous, &frame)?,
-            None => validate_frame(&frame)?,
+        validate_frame(&frame)?;
+        if let Some(last_seq) = self.publish_seq {
+            if frame.frame_seq <= last_seq {
+                return Err(CaptureStreamError::SequenceNotAdvancing {
+                    last_seq,
+                    frame_seq: frame.frame_seq,
+                });
+            }
         }
-        if let Some(previous) = &self.last_frame {
-            if frame.frame_seq > previous.frame_seq.saturating_add(1) {
+        if let Some(cursor) = self.source_cursors.get(&frame.source) {
+            validate_source_transition(cursor, &frame)?;
+        }
+        if let Some(last_seq) = self.publish_seq {
+            if frame.frame_seq > last_seq.saturating_add(1) {
                 self.enqueue(CaptureStreamEvent::Padding(CaptureStreamPadding {
-                    after_seq: previous.frame_seq,
+                    after_seq: last_seq,
                     next_seq: frame.frame_seq,
                 }));
             }
         }
         let diff = frame.diff_event();
+        self.source_cursors
+            .insert(frame.source, SourceCursor::from_frame(&frame));
+        self.publish_seq = Some(frame.frame_seq);
         self.last_frame = Some(frame.clone());
         self.enqueue(CaptureStreamEvent::Frame(frame));
         if let Some(diff) = diff {
@@ -654,17 +986,47 @@ impl CaptureStreamState {
         Ok(())
     }
 
-    fn enqueue(&mut self, event: CaptureStreamEvent) {
+    fn enqueue(&mut self, mut event: CaptureStreamEvent) {
+        // A single diff batch that already exceeds the bound degrades before
+        // entering the queue: one bounding-box ref flagged KEYFRAME.
+        let mut degraded_bbox: Option<CaptureRect> = None;
+        if let CaptureStreamEvent::Diff(diff) = &mut event {
+            if diff.diff_refs.len() > MAX_DIFF_REFS_PER_EVENT {
+                degraded_bbox = degrade_diff_to_bounding_box(diff);
+            }
+        }
         // Coalesce adjacent incremental diffs for the same frame (multiple
-        // invalidation batches collapse into one event).
+        // invalidation batches collapse into one event), bounded to
+        // MAX_DIFF_REFS_PER_EVENT refs: crossing the limit collapses the
+        // merged refs to one bounding box (KEYFRAME) with no pixel lost.
         if let CaptureStreamEvent::Diff(diff) = &event {
-            if let Some(CaptureStreamEvent::Diff(previous)) = self.pending.back_mut() {
-                if previous.frame_seq == diff.frame_seq && previous.source == diff.source {
-                    previous.diff_refs.extend_from_slice(&diff.diff_refs);
-                    previous.bytes = previous.bytes.saturating_add(diff.bytes);
-                    self.coalesced_events += 1;
-                    return;
+            let same_batch = matches!(
+                self.pending.back(),
+                Some(CaptureStreamEvent::Diff(previous))
+                    if previous.frame_seq == diff.frame_seq && previous.source == diff.source
+            );
+            if same_batch {
+                let degraded = match self.pending.back_mut() {
+                    Some(CaptureStreamEvent::Diff(previous)) => {
+                        merge_bounded_diff(previous, diff)
+                    }
+                    _ => false,
+                };
+                self.coalesced_events += 1;
+                let frame_to_mark = match self.pending.back() {
+                    Some(CaptureStreamEvent::Diff(previous))
+                        if degraded || previous.is_keyframe() =>
+                    {
+                        previous.bounding_box().map(|bbox| {
+                            (previous.frame_seq, previous.source, bbox)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((frame_seq, source, bbox)) = frame_to_mark {
+                    self.mark_degraded_keyframe(frame_seq, source, bbox);
                 }
+                return;
             }
         }
         // Coalesce adjacent padding runs.
@@ -679,6 +1041,9 @@ impl CaptureStreamState {
                 }
             }
         }
+        if let (Some(bbox), CaptureStreamEvent::Diff(diff)) = (degraded_bbox, &event) {
+            self.mark_degraded_keyframe(diff.frame_seq, diff.source, bbox);
+        }
         // Bounded queue: evict the oldest event. The consumer can infer the
         // gap from the sequence numbers and the dropped_events counter.
         while self.pending.len() >= self.pending_limit {
@@ -687,19 +1052,100 @@ impl CaptureStreamState {
         }
         self.pending.push_back(event);
     }
+
+    /// When a dirty-rect merge degrades past the bound, the matching pending
+    /// frame (and the `last_frame` snapshot) become a KEYFRAME baseline whose
+    /// `roi` is the merged bounding box.
+    fn mark_degraded_keyframe(
+        &mut self,
+        frame_seq: u64,
+        source: CaptureSourceHandle,
+        bbox: CaptureRect,
+    ) {
+        for event in self.pending.iter_mut() {
+            if let CaptureStreamEvent::Frame(frame) = event {
+                if frame.frame_seq == frame_seq && frame.source == source {
+                    frame.flags = frame.flags.union(CaptureFrameFlags::KEYFRAME);
+                    frame.roi = Some(bbox);
+                }
+            }
+        }
+        if let Some(last) = self.last_frame.as_mut() {
+            if last.frame_seq == frame_seq && last.source == source {
+                last.flags = last.flags.union(CaptureFrameFlags::KEYFRAME);
+                last.roi = Some(bbox);
+            }
+        }
+    }
+}
+
+/// Collapse a diff event that exceeds [`MAX_DIFF_REFS_PER_EVENT`] to one
+/// bounding-box ref flagged KEYFRAME. Returns the bounding box.
+fn degrade_diff_to_bounding_box(diff: &mut CaptureDiffEvent) -> Option<CaptureRect> {
+    let bbox = bounding_box_of_refs(&diff.diff_refs)?;
+    let bytes = diff.bytes;
+    diff.diff_refs.clear();
+    diff.diff_refs.push(CaptureDiffRef {
+        frame_seq: diff.frame_seq,
+        rect: bbox,
+        bytes,
+    });
+    diff.flags = diff.flags.union(CaptureFrameFlags::KEYFRAME);
+    Some(bbox)
+}
+
+/// Merge `incoming` into `previous` while the total stays within
+/// [`MAX_DIFF_REFS_PER_EVENT`]. Crossing the bound collapses both sides to
+/// one bounding-box ref (KEYFRAME) — every dirty pixel remains covered.
+/// Degradation is sticky: later merges union the boxes into the same ref.
+/// Returns `true` when the merge degraded to the bounding box.
+fn merge_bounded_diff(
+    previous: &mut CaptureDiffEvent,
+    incoming: &CaptureDiffEvent,
+) -> bool {
+    previous.bytes = previous.bytes.saturating_add(incoming.bytes);
+    previous.flags = previous.flags.union(incoming.flags);
+    // Once the merge has degraded (either side is a KEYFRAME bounding box)
+    // stay collapsed: union the boxes instead of growing the ref list again.
+    let degraded = previous.is_keyframe() || incoming.is_keyframe();
+    if degraded
+        || previous.diff_refs.len().saturating_add(incoming.diff_refs.len())
+            > MAX_DIFF_REFS_PER_EVENT
+    {
+        if let Some(bbox) = bounding_box_of_refs(
+            previous
+                .diff_refs
+                .iter()
+                .chain(incoming.diff_refs.iter()),
+        ) {
+            let bytes = previous.bytes;
+            previous.diff_refs.clear();
+            previous.diff_refs.push(CaptureDiffRef {
+                frame_seq: previous.frame_seq,
+                rect: bbox,
+                bytes,
+            });
+            previous.flags = previous.flags.union(CaptureFrameFlags::KEYFRAME);
+            return true;
+        }
+    }
+    previous.diff_refs.extend_from_slice(&incoming.diff_refs);
+    false
 }
 
 /// Record one ROI capture frame into `state` and return the metadata envelope
 /// that was accepted. The backend already published the zero-copy payload
 /// (shared-memory mapping); this helper never copies or owns pixel bytes.
 ///
-/// `payload_ref` is the frame's own strictly increasing `frame_seq`: an opaque
-/// token the consumer pairs with the `shared` descriptor returned by the same
-/// capture response to resolve the payload without a copy.
+/// `payload_ref` is the frame's own strictly increasing `frame_seq`, viewed
+/// as a packed [`GenerationToken`] (low 16 bits slot id, high 48 bits epoch):
+/// an opaque token the consumer pairs with the `shared` descriptor returned
+/// by the same capture response to resolve the payload without a copy.
 ///
-/// QPC ticks below the previous frame's publish tick are clamped so an
-/// anomalous clock cannot make the transition fail. Every ROI frame is a
-/// `PARTIAL` keyframe envelope and carries no diff refs.
+/// QPC ticks below this ROI source's previous publish tick are clamped so an
+/// anomalous clock cannot make the transition fail (other sources' publish
+/// ticks do not raise this source's floor). Every ROI frame is a `PARTIAL`
+/// keyframe envelope and carries no diff refs.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_roi_capture(
     state: &mut CaptureStreamState,
@@ -711,8 +1157,9 @@ pub fn accept_roi_capture(
     height: u32,
     payload_bytes: usize,
 ) -> Result<CaptureStreamFrame, CaptureStreamError> {
-    if let Some(previous) = state.last_frame() {
-        let floor = previous.qpc_ticks[CAPTURE_STAGE_PUBLISH];
+    let source = CaptureSourceHandle::new(source_hwnd, CaptureKind::Roi);
+    if let Some(cursor) = state.source_cursor(source) {
+        let floor = cursor.last_publish_tick;
         for tick in &mut qpc_ticks {
             *tick = (*tick).max(floor);
         }
@@ -720,7 +1167,7 @@ pub fn accept_roi_capture(
     let frame_seq = state.next_frame_seq();
     let frame = CaptureStreamFrame {
         frame_seq,
-        source: CaptureSourceHandle::new(source_hwnd, CaptureKind::Roi),
+        source,
         qpc_ticks,
         bytes: payload_bytes.min(u32::MAX as usize) as u32,
         flags: CaptureFrameFlags::KEYFRAME | CaptureFrameFlags::PARTIAL,
@@ -783,7 +1230,14 @@ mod tests {
                 .iter()
                 .fold(0u32, |total, r| total.saturating_add(r.bytes)),
             diff_refs: refs,
+            flags: CaptureFrameFlags::NONE,
         }
+    }
+
+    fn frame_for(seq: u64, grab: u64, hwnd: isize, kind: CaptureKind) -> CaptureStreamFrame {
+        let mut f = frame(seq, grab);
+        f.source = CaptureSourceHandle::new(hwnd, kind);
+        f
     }
 
     #[test]
@@ -1276,5 +1730,355 @@ mod tests {
             .all(|&tick| tick >= ticks2[CAPTURE_STAGE_PUBLISH]));
         assert!(validate_frame(&third).is_ok());
         assert_eq!(third.payload_ref, Some(3));
+    }
+
+    #[test]
+    fn per_source_cursors_allow_interleaved_frames_without_false_qpc_rejects() {
+        let mut state = CaptureStreamState::new(32);
+        let roi = CaptureSourceHandle::new(0x1111, CaptureKind::Roi);
+        let text = CaptureSourceHandle::new(0x1111, CaptureKind::Text);
+        let geometry = CaptureSourceHandle::new(0x1111, CaptureKind::Geometry);
+
+        state
+            .accept_frame(frame_for(1, 100, 0x1111, CaptureKind::Roi))
+            .unwrap();
+        // Text grabbed at 50 is older than the ROI publish tick 104: the old
+        // single global last_frame rejected this as QpcWentBackwards.
+        state
+            .accept_frame(frame_for(2, 50, 0x1111, CaptureKind::Text))
+            .unwrap();
+        state
+            .accept_frame(frame_for(3, 10, 0x1111, CaptureKind::Geometry))
+            .unwrap();
+        assert_eq!(state.source_cursor_count(), 3);
+        assert_eq!(state.source_cursor(roi).unwrap().last_publish_tick, 104);
+        assert_eq!(state.source_cursor(text).unwrap().last_publish_tick, 54);
+        assert_eq!(state.source_cursor(geometry).unwrap().last_publish_tick, 14);
+        assert_eq!(state.source_cursor(geometry).unwrap().last_frame_seq, 3);
+        assert_eq!(state.publish_seq(), Some(3));
+
+        // The cursor of the same source still enforces its own QPC floor.
+        assert_eq!(
+            state.accept_frame(frame_for(4, 103, 0x1111, CaptureKind::Roi)),
+            Err(CaptureStreamError::QpcWentBackwards {
+                previous_publish: 104,
+                grab: 103,
+            })
+        );
+        state
+            .accept_frame(frame_for(4, 104, 0x1111, CaptureKind::Roi))
+            .unwrap();
+        assert_eq!(state.source_cursor(roi).unwrap().last_publish_tick, 108);
+        // Global sequence stays strictly monotonic across sources.
+        assert_eq!(
+            state.accept_frame(frame_for(4, 500, 0x1111, CaptureKind::Text)),
+            Err(CaptureStreamError::SequenceNotAdvancing {
+                last_seq: 4,
+                frame_seq: 4,
+            })
+        );
+        assert_eq!(state.last_frame().unwrap().frame_seq, 4);
+    }
+
+    #[test]
+    fn clearing_source_cursors_restarts_only_that_source_and_keeps_global_seq() {
+        let mut state = CaptureStreamState::new(32);
+        let roi = CaptureSourceHandle::new(0x2222, CaptureKind::Roi);
+        let text = CaptureSourceHandle::new(0x2222, CaptureKind::Text);
+        state
+            .accept_frame(frame_for(1, 1000, 0x2222, CaptureKind::Roi))
+            .unwrap();
+        state
+            .accept_frame(frame_for(2, 2000, 0x2222, CaptureKind::Text))
+            .unwrap();
+        state.drain();
+
+        // Window closes: drop every cursor for the hwnd, but keep publish_seq.
+        assert_eq!(state.clear_source_hwnd(0x2222), 2);
+        assert_eq!(state.source_cursor_count(), 0);
+        assert_eq!(state.publish_seq(), Some(2));
+
+        // A fresh window reusing the hwnd can start at any tick now.
+        state
+            .accept_frame(frame_for(3, 5, 0x2222, CaptureKind::Roi))
+            .unwrap();
+        // ...but the global sequence still has to advance.
+        assert_eq!(
+            state.accept_frame(frame_for(3, 1000, 0x2222, CaptureKind::Roi)),
+            Err(CaptureStreamError::SequenceNotAdvancing {
+                last_seq: 3,
+                frame_seq: 3,
+            })
+        );
+
+        state
+            .accept_frame(frame_for(4, 6000, 0x2222, CaptureKind::Text))
+            .unwrap();
+        // Clearing just one source leaves the other source's floor in place.
+        assert!(state.clear_source_cursor(text));
+        assert!(!state.clear_source_cursor(text));
+        assert!(state.source_cursor(roi).is_some());
+        assert_eq!(state.source_cursor_count(), 1);
+        state
+            .accept_frame(frame_for(5, 7, 0x2222, CaptureKind::Text))
+            .unwrap();
+        assert_eq!(
+            state.accept_frame(frame_for(6, 8, 0x2222, CaptureKind::Roi)),
+            Err(CaptureStreamError::QpcWentBackwards {
+                previous_publish: 9,
+                grab: 8,
+            })
+        );
+
+        // reset() clears the per-source cursors and the global sequence.
+        state.reset();
+        assert_eq!(state.source_cursor_count(), 0);
+        assert_eq!(state.publish_seq(), None);
+        assert!(state.last_frame().is_none());
+        assert_eq!(state.next_frame_seq(), 1);
+    }
+
+    #[test]
+    fn diff_merge_allows_64_refs_and_degrades_the_65th_to_keyframe() {
+        let mut state = CaptureStreamState::new(16);
+        state.accept_frame(frame(1, 100)).unwrap();
+        for i in 0..64 {
+            state
+                .accept_diff(diff(1, vec![diff_ref(1, i * 4, 2)]))
+                .unwrap();
+        }
+        let events = state.drain();
+        assert_eq!(events.len(), 2, "one Frame + one merged Diff");
+        let CaptureStreamEvent::Frame(f) = &events[0] else {
+            panic!("expected frame");
+        };
+        assert!(!f.is_keyframe());
+        let CaptureStreamEvent::Diff(merged) = &events[1] else {
+            panic!("expected diff");
+        };
+        assert_eq!(merged.diff_refs.len(), MAX_DIFF_REFS_PER_EVENT);
+        assert!(!merged.is_keyframe());
+        assert_eq!(merged.bytes, 128);
+
+        state.accept_frame(frame(2, 200)).unwrap();
+        for i in 0..64 {
+            state
+                .accept_diff(diff(2, vec![diff_ref(2, i * 4, 2)]))
+                .unwrap();
+        }
+        // 65th merged ref crosses the bound: one bounding-box ref + KEYFRAME.
+        state.accept_diff(diff(2, vec![diff_ref(2, 500, 2)])).unwrap();
+        let events = state.drain();
+        assert_eq!(events.len(), 2);
+        let CaptureStreamEvent::Frame(f) = &events[0] else {
+            panic!("expected frame");
+        };
+        assert!(f.is_keyframe());
+        assert_eq!(f.roi, Some(rect(0, 0, 508, 8)));
+        let CaptureStreamEvent::Diff(merged) = &events[1] else {
+            panic!("expected diff");
+        };
+        assert_eq!(merged.diff_refs.len(), 1);
+        assert!(merged.is_keyframe());
+        assert_eq!(merged.bytes, 130);
+        assert_eq!(merged.diff_refs[0].rect, rect(0, 0, 508, 8));
+        assert_eq!(merged.diff_refs[0].bytes, 130);
+    }
+
+    #[test]
+    fn diff_merge_bounds_500_overlapping_refs_to_bbox_without_pixel_loss() {
+        let mut state = CaptureStreamState::new(8);
+        state.accept_frame(frame(1, 100)).unwrap();
+        state.drain();
+        let mut originals = Vec::new();
+        let mut total_bytes = 0u32;
+        for i in 0..500i32 {
+            let r = CaptureDiffRef {
+                frame_seq: 1,
+                rect: rect((i * 7) % 300, (i * 13) % 200, 8, 8),
+                bytes: 3,
+            };
+            total_bytes += r.bytes;
+            originals.push(r.clone());
+            state.accept_diff(diff(1, vec![r])).unwrap();
+        }
+        let events = state.drain();
+        assert_eq!(events.len(), 1);
+        let CaptureStreamEvent::Diff(merged) = &events[0] else {
+            panic!("expected diff");
+        };
+        assert_eq!(merged.diff_refs.len(), 1);
+        assert!(merged.is_keyframe());
+        assert_eq!(merged.bytes, total_bytes);
+        assert_eq!(merged.diff_refs[0].bytes, total_bytes);
+        let bbox = merged.diff_refs[0].rect;
+        assert_eq!(merged.bounding_box(), Some(bbox));
+
+        // Every one of the 500 dirty rects is covered: zero pixel loss.
+        for r in &originals {
+            assert!(rect_contains(&bbox, &r.rect), "{:?} not inside {bbox:?}", r.rect);
+        }
+        let min_x = originals.iter().map(|r| r.rect.x).min().unwrap();
+        let min_y = originals.iter().map(|r| r.rect.y).min().unwrap();
+        let max_x = originals
+            .iter()
+            .map(|r| r.rect.x + r.rect.width)
+            .max()
+            .unwrap();
+        let max_y = originals
+            .iter()
+            .map(|r| r.rect.y + r.rect.height)
+            .max()
+            .unwrap();
+        assert_eq!(bbox, rect(min_x, min_y, max_x - min_x, max_y - min_y));
+    }
+
+    #[test]
+    fn a_single_oversized_diff_event_degrades_immediately() {
+        let mut state = CaptureStreamState::new(8);
+        state.accept_frame(frame(1, 100)).unwrap();
+        let refs: Vec<CaptureDiffRef> = (0..500i32)
+            .map(|i| CaptureDiffRef {
+                frame_seq: 1,
+                rect: rect((i % 50) * 10, (i / 50) * 10, 6, 6),
+                bytes: 1,
+            })
+            .collect();
+        state.accept_diff(diff(1, refs)).unwrap();
+        let events = state.drain();
+        assert_eq!(events.len(), 2);
+        let CaptureStreamEvent::Frame(f) = &events[0] else {
+            panic!("expected frame");
+        };
+        assert!(f.flags.contains(CaptureFrameFlags::KEYFRAME));
+        assert_eq!(f.roi, Some(rect(0, 0, 496, 96)));
+        let CaptureStreamEvent::Diff(d) = &events[1] else {
+            panic!("expected diff");
+        };
+        assert_eq!(d.diff_refs.len(), 1);
+        assert!(d.is_keyframe());
+        assert_eq!(d.bytes, 500);
+        assert_eq!(d.diff_refs[0].rect, rect(0, 0, 496, 96));
+        assert_eq!(state.last_frame().unwrap().roi, Some(rect(0, 0, 496, 96)));
+    }
+
+    #[test]
+    fn generation_token_packs_slot_into_low_16_bits_and_epoch_into_high_48() {
+        let slot = 0x1234u16;
+        let epoch = 0xABCD_EF01_2345u64;
+        let token = encode_generation_token(slot, epoch);
+        assert_eq!(token, (epoch << 16) | slot as u64);
+        assert_eq!(decode_generation_token(token), (slot, epoch));
+        let decoded = GenerationToken::unpack(token);
+        assert_eq!(
+            decoded,
+            GenerationToken {
+                slot_id: slot,
+                epoch
+            }
+        );
+        assert_eq!(decoded.pack(), token);
+        assert_eq!(
+            GenerationToken::new(slot, epoch).to_payload_ref(),
+            Some(token)
+        );
+        assert_eq!(
+            GenerationToken::from_payload_ref(Some(token)),
+            Some(decoded)
+        );
+        assert_eq!(GenerationToken::from_payload_ref(None), None);
+
+        // Full 16-bit slot + 48-bit epoch fills all 64 bits.
+        assert_eq!(
+            encode_generation_token(u16::MAX, GENERATION_EPOCH_MAX),
+            u64::MAX
+        );
+        assert_eq!(
+            decode_generation_token(u64::MAX),
+            (u16::MAX, GENERATION_EPOCH_MAX)
+        );
+        assert_eq!(pack_generation_token(7, GENERATION_EPOCH_MAX + 1), None);
+        assert_eq!(
+            pack_generation_token(7, GENERATION_EPOCH_MAX),
+            Some(encode_generation_token(7, GENERATION_EPOCH_MAX))
+        );
+        // Wider epochs are masked into the 48-bit field.
+        assert_eq!(
+            decode_generation_token(encode_generation_token(7, u64::MAX)),
+            (7, GENERATION_EPOCH_MAX)
+        );
+
+        let mut f = frame(5, 500);
+        f.payload_ref = Some(token);
+        assert_eq!(f.payload_generation(), Some(decoded));
+    }
+
+    #[test]
+    fn generation_read_detects_torn_and_recycled_slot_tokens() {
+        let stable = encode_generation_token(7, 9);
+        assert!(!generation_token_torn(stable, stable));
+        assert_eq!(
+            validate_generation_read(stable, stable, Some(7)),
+            Ok(GenerationToken::new(7, 9))
+        );
+        assert_eq!(
+            validate_generation_read(stable, stable, None),
+            Ok(GenerationToken::new(7, 9))
+        );
+
+        // Slot recycled between the two token samples: a torn read.
+        let recycled = encode_generation_token(7, 10);
+        assert!(generation_token_torn(stable, recycled));
+        assert_eq!(
+            validate_generation_read(stable, recycled, Some(7)),
+            Err(GenerationTear::TokenChanged {
+                before: stable,
+                after: recycled,
+            })
+        );
+        // A different slot id with the same epoch is also a changed token.
+        let moved = encode_generation_token(8, 9);
+        assert_eq!(
+            validate_generation_read(stable, moved, Some(7)),
+            Err(GenerationTear::TokenChanged {
+                before: stable,
+                after: moved,
+            })
+        );
+        // A stable value must still name the slot the reader opened.
+        assert_eq!(
+            validate_generation_read(stable, stable, Some(8)),
+            Err(GenerationTear::SlotMismatch {
+                expected: 8,
+                actual: 7
+            })
+        );
+        // u64::MAX is a valid slot/epoch sample: no sentinel collision.
+        assert_eq!(
+            validate_generation_read(u64::MAX, u64::MAX, Some(u16::MAX))
+                .unwrap()
+                .epoch,
+            GENERATION_EPOCH_MAX
+        );
+    }
+
+    #[test]
+    fn degraded_diff_keyframe_flag_survives_serde() {
+        let mut f = frame(5, 500);
+        f.diff_refs = vec![diff_ref(5, 12, 9)];
+        let plain = f.diff_event().unwrap();
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("flags")
+            .is_none());
+        let degraded = CaptureDiffEvent {
+            flags: CaptureFrameFlags::KEYFRAME,
+            ..plain
+        };
+        let value = serde_json::to_value(&degraded).unwrap();
+        assert_eq!(value["flags"], 1);
+        let round_tripped: CaptureDiffEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, degraded);
+        assert!(round_tripped.is_keyframe());
     }
 }
