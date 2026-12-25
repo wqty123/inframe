@@ -284,12 +284,15 @@ test('CoW snapshot store shares untouched objects through apply, undo, redo and 
     targetBounds: { x: 2, y: 3, width: 100, height: 50 },
   });
   const v1b = store.applyPatch(branchPatch);
-  assert.equal(v1b.version, 1);
+  // Lossless DAG: the fork gets a fresh monotonic version while v1/v2 survive.
+  assert.equal(v1b.version, 3);
   assert.equal(v1b.parentVersion, 0);
   assert.equal(store.canRedo, false);
-  assert.deepEqual(store.historyVersions, [0, 1]);
-  assert.equal(store.snapshotAt(1), v1b);
-  assert.equal(store.snapshotAt(2), undefined);
+  assert.deepEqual(store.historyVersions, [0, 1, 2, 3]);
+  assert.equal(store.snapshotAt(1), v1);
+  assert.equal(store.snapshotAt(2), v2);
+  assert.equal(store.snapshotAt(3), v1b);
+  assert.equal(store.branches.some((branch) => branch.headVersion === 2 && branch.auto), true);
   assert.equal(store.rollbackTo(99), false);
   // The store never mutated its input list or element references.
   assert.equal(objects[1], chart);
