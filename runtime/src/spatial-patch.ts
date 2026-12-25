@@ -571,6 +571,24 @@ function cloneAnnotation(annotation: SpatialAnnotation): SpatialAnnotation {
   return { ...annotation };
 }
 
+/** Default retained snapshot count for the CoW spatial history (issue #156 wiring). */
+export const DEFAULT_MAX_SNAPSHOTS = 128;
+
+export interface SpatialSnapshotStoreOptions {
+  /** Total snapshots kept (the current snapshot included); oldest snapshots are trimmed first. */
+  readonly maxSnapshots?: number;
+}
+
+/** Accept either the options object or a bare maxSnapshots number for ergonomic callers. */
+function resolveMaxSnapshots(options: SpatialSnapshotStoreOptions | number | undefined): number {
+  const raw = typeof options === 'number' ? options : options?.maxSnapshots;
+  if (raw === undefined) return DEFAULT_MAX_SNAPSHOTS;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 1) {
+    throw new RangeError('spatial snapshot maxSnapshots must be a positive integer');
+  }
+  return raw;
+}
+
 /**
  * Versioned snapshot history over an ordered overlay object list.
  *
@@ -581,11 +599,14 @@ function cloneAnnotation(annotation: SpatialAnnotation): SpatialAnnotation {
  * or rollback truncates the redo tail, exactly like an editor history.
  */
 export class SpatialSnapshotStore {
+  /** Bounded history capacity (current snapshot included); oldest entries are evicted first. */
+  readonly maxSnapshots: number;
   private readonly history: SpatialSnapshot[] = [];
   private cursor = 0;
 
-  constructor(objects: readonly OverlayObjectSnapshot[] = []) {
+  constructor(objects: readonly OverlayObjectSnapshot[] = [], options: SpatialSnapshotStoreOptions | number = {}) {
     validateObjectList(objects);
+    this.maxSnapshots = resolveMaxSnapshots(options);
     this.history.push({ version: 0, parentVersion: null, objects: [...objects] });
   }
 
@@ -632,8 +653,18 @@ export class SpatialSnapshotStore {
       objects,
     };
     this.history.push(next);
+    // Bounded history (issue #156 wiring): drop the oldest snapshots that fall
+    // outside the retained window. Versions stay monotonic; evicted versions are
+    // no longer reachable through snapshotAt/undo/rollbackTo.
+    const overflow = this.history.length - this.maxSnapshots;
+    if (overflow > 0) this.history.splice(0, overflow);
     this.cursor = this.history.length - 1;
     return next;
+  }
+
+  /** True when a version is still inside the retained snapshot window. */
+  hasVersion(version: number): boolean {
+    return this.history.some((snapshot) => snapshot.version === version);
   }
 
   /** Commits a caller-supplied object list as the next CoW version. */
@@ -662,6 +693,32 @@ export class SpatialSnapshotStore {
     };
     const objects = [...before.objects];
     objects[index] = nextObject;
+    return this.push(objects);
+  }
+
+  /**
+   * Applies a `spatial_transform` wire patch (one or more resize handles) atomically
+   * in a single CoW snapshot. Each item's originalBounds must still match the current
+   * snapshot; existing annotations stay attached to the transformed element.
+   */
+  applyTransformPatch(patch: SpatialTransformPatch): SpatialSnapshot {
+    const before = this.snapshot;
+    const indexById = new Map<string, number>();
+    before.objects.forEach((object, index) => indexById.set(object.elementId, index));
+    const seen = new Set<string>();
+    const objects = [...before.objects];
+    for (const item of patch.items) {
+      if (seen.has(item.elementId)) throw new Error(`duplicate spatial transform item: ${item.elementId}`);
+      seen.add(item.elementId);
+      const index = indexById.get(item.elementId);
+      if (index === undefined) throw new Error(`unknown spatial element: ${item.elementId}`);
+      const previous = before.objects[index];
+      if (!previous) throw new Error(`unknown spatial element: ${item.elementId}`);
+      if (!rectsEqual(previous.bounds, normalizeRect(item.originalBounds))) {
+        throw new Error(`stale spatial patch for ${item.elementId}: originalBounds no longer match the current snapshot`);
+      }
+      objects[index] = { ...previous, bounds: normalizeRect(item.targetBounds) };
+    }
     return this.push(objects);
   }
 

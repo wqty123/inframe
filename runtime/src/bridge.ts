@@ -7,6 +7,17 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import { AttentionEngine, buildAttentionSpotlight, diffUiaSnapshots, estimateTokens } from './attention.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
+import {
+  SpatialSnapshotStore,
+  compileDeletePatch,
+  compileSpatialPatch,
+  normalizeRect,
+  rectsEqual,
+  type OverlayObjectSnapshot,
+  type SpatialPatchDraft,
+  type SpatialTransformDelta,
+  type SpatialTransformPatch,
+} from './spatial-patch.js';
 import { applyLiveSurfaceDissolved, applyLiveSurfaceState, copyLiveSurfaceSpec, parseLiveSurfaceEvent, type LiveSurfaceEventUpdate, type LiveSurfaceSpec } from './live-surface-state.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
@@ -269,6 +280,65 @@ export function isAllowedLoopbackOrigin(originHeader: string | undefined): boole
   }
 }
 
+/** Runtime → L1 host generic control-message sink (issue #156 spatial edit bridge). */
+export type HostMessageSender = (message: Readonly<Record<string, unknown>>) => void | Promise<void>;
+
+/** Generic host control message that toggles universal L1 spatial editing. */
+export interface SpatialEditControlMessage {
+  readonly kind: 'spatial_edit';
+  readonly active: boolean;
+  readonly [key: string]: unknown;
+}
+
+/** Builds the host message that enables/disables universal L1 spatial edit mode. */
+export function spatialEditControlMessage(active: boolean): SpatialEditControlMessage {
+  return { kind: 'spatial_edit', active: Boolean(active) };
+}
+
+/** Generic L1 host → runtime spatial edit event actions (issue #156). */
+export const SPATIAL_HOST_EVENT_ACTIONS = [
+  'spatial_delete',
+  'targeted_regenerate',
+  'spatial_patch',
+  'spatial_transform',
+  'spatial_adjust',
+] as const;
+export type SpatialHostEventAction = (typeof SPATIAL_HOST_EVENT_ACTIONS)[number];
+const SPATIAL_HOST_EVENT_ACTION_SET: ReadonlySet<string> = new Set(SPATIAL_HOST_EVENT_ACTIONS);
+
+/** True for the universal spatial edit actions emitted by the L1 host page. */
+export function isSpatialHostEventAction(action: unknown): action is SpatialHostEventAction {
+  return typeof action === 'string' && SPATIAL_HOST_EVENT_ACTION_SET.has(action);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Extracts the structured payload of an L1 host spatial event. The host page posts
+ * `data` (CompiledSpatialPatch / SpatialDeletePatch / ...) and native forwards it
+ * verbatim; older/flat envelopes without `data` are tolerated like the native
+ * interaction_payload fallback (strip envelope keys, keep the rest).
+ */
+function spatialHostEventPayload(event: UiEvent): Record<string, unknown> | undefined {
+  let data: unknown = event.data;
+  if (typeof data === 'string') {
+    try {
+      data = JSON.parse(data) as unknown;
+    } catch {
+      data = undefined;
+    }
+  }
+  if (isPlainRecord(data)) return data;
+  const envelope = new Set(['cardId', 'action', 'selectedIds', 'latencyMs', 'data', 'event', 'id', 'params', 'nodes', 'dissolved', 'tsMs']);
+  const flat: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(event as unknown as Record<string, unknown>)) {
+    if (!envelope.has(key)) flat[key] = value;
+  }
+  return Object.keys(flat).length > 0 ? flat : undefined;
+}
+
 export interface InframeRuntimeOptions {
   readonly permissionMode?: PermissionMode;
   readonly onConfirmWrite?: ConfirmWriteHandler;
@@ -277,6 +347,10 @@ export interface InframeRuntimeOptions {
   readonly ownsLedger?: boolean;
   readonly spatialLayerFS?: InMemorySpatialLayerFS;
   readonly ownsSpatialLayerFS?: boolean;
+  /** CoW spatial snapshot history capacity (default SpatialSnapshotStore.maxSnapshots = 128). */
+  readonly maxSpatialSnapshots?: number;
+  /** Optional runtime → L1 host control-message sink; can also be set via setHostMessageSender. */
+  readonly hostMessageSender?: HostMessageSender;
 }
 
 /**
@@ -298,6 +372,13 @@ export class InframeRuntime {
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
+
+  /** CoW snapshot history for the overlay list (L1 spatial edit bridge, issue #156). */
+  private spatialSnapshotValue: SpatialSnapshotStore | null = null;
+  private readonly spatialSnapshotLimit: number | undefined;
+  /** Optional runtime → L1 host control-message sink (spatial_edit toggle). */
+  private hostMessageSender: HostMessageSender | null;
+  private spatialEditModeActive = false;
 
   private readonly ownsLedger: boolean;
   private readonly ownsSpatialLayerFS: boolean;
@@ -343,6 +424,55 @@ export class InframeRuntime {
     this.ownsLedger = options.ownsLedger ?? options.ledger === undefined;
     this.spatialLayerFS = options.spatialLayerFS ?? new InMemorySpatialLayerFS();
     this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
+    this.spatialSnapshotLimit = options.maxSpatialSnapshots;
+    this.hostMessageSender = options.hostMessageSender ?? null;
+  }
+
+  /** CoW snapshot history over the runtime overlay list (issue #156 spatial bridge). */
+  get spatialSnapshots(): SpatialSnapshotStore {
+    if (!this.spatialSnapshotValue) {
+      this.spatialSnapshotValue = new SpatialSnapshotStore(
+        this.overlaySnapshotObjects(),
+        this.spatialSnapshotLimit === undefined ? {} : { maxSnapshots: this.spatialSnapshotLimit },
+      );
+    }
+    return this.spatialSnapshotValue;
+  }
+
+  /** Alias exposing the same SpatialSnapshotStore instance. */
+  get spatialSnapshotStore(): SpatialSnapshotStore {
+    return this.spatialSnapshots;
+  }
+
+  /** Current universal L1 spatial edit mode requested through the host bridge. */
+  get spatialEditActive(): boolean {
+    return this.spatialEditModeActive;
+  }
+
+  /** Registers (or clears) the runtime → L1 host control-message sink. */
+  setHostMessageSender(sender: HostMessageSender | null): void {
+    this.hostMessageSender = sender;
+  }
+
+  /**
+   * Forwards a generic structured control message to the L1 host page through the
+   * wired host-message bridge. Returns false when no sender is registered.
+   */
+  async forwardHostMessage(message: Readonly<Record<string, unknown>>): Promise<boolean> {
+    const sender = this.hostMessageSender;
+    if (!sender) return false;
+    await sender(message);
+    return true;
+  }
+
+  /**
+   * Toggles universal L1 spatial edit mode by forwarding the generic host
+   * `spatial_edit` control message ({ kind, active }): no private debug host entry
+   * and no script injection. Other control messages use forwardHostMessage.
+   */
+  async setSpatialEdit(active: boolean): Promise<boolean> {
+    this.spatialEditModeActive = Boolean(active);
+    return this.forwardHostMessage(spatialEditControlMessage(this.spatialEditModeActive));
   }
 
   getState(): RuntimeState {
@@ -707,6 +837,197 @@ export class InframeRuntime {
     return this.voiceEventSeq;
   }
 
+  /**
+   * Projects the live overlay manager into immutable spatial snapshot objects.
+   * Untouched objects keep their previous snapshot reference (structural sharing).
+   */
+  private overlaySnapshotObjects(previous: readonly OverlayObjectSnapshot[] = []): OverlayObjectSnapshot[] {
+    const byId = new Map(previous.map((object) => [object.elementId, object]));
+    return this.overlay.listActive(Date.now()).map((op) => this.overlayObjectSnapshot(op, byId.get(op.id)));
+  }
+
+  private overlayObjectSnapshot(op: PaintUpsertOp, previous?: OverlayObjectSnapshot): OverlayObjectSnapshot {
+    if (
+      previous
+      && previous.kind === op.kind
+      && (previous.zIndex ?? 0) === (op.zIndex ?? 0)
+      && rectsEqual(previous.bounds, op.rect)
+    ) {
+      return previous;
+    }
+    return {
+      elementId: op.id,
+      bounds: normalizeRect(op.rect),
+      kind: op.kind,
+      ...(op.zIndex !== undefined ? { zIndex: op.zIndex } : {}),
+      ...(previous?.annotations !== undefined ? { annotations: previous.annotations } : {}),
+    };
+  }
+
+  /** Reconciles the CoW snapshot baseline with the current overlay layer list. */
+  private syncSpatialSnapshots(nowTs: number): SpatialSnapshotStore {
+    const store = this.spatialSnapshots;
+    const previous = new Map(store.objects.map((object) => [object.elementId, object]));
+    const objects = this.overlay.listActive(nowTs).map((op) => this.overlayObjectSnapshot(op, previous.get(op.id)));
+    const unchanged = objects.length === store.objects.length
+      && objects.every((object, index) => object === store.objects[index]);
+    if (!unchanged) store.commit(objects);
+    return store;
+  }
+
+  /** Removes one host-deleted element from every runtime overlay projection. */
+  private removeOverlayForSpatialEdit(elementId: string, nowTs: number): void {
+    const current = this.overlay.get(elementId);
+    if (!current) return;
+    const host = this.spatialHostByPaintId.get(elementId) ?? this.spatialHostForPaint(current);
+    const removeOp: PaintOp = { op: 'remove', id: elementId };
+    this.overlay.applyFast(removeOp, nowTs);
+    this.spatialObjects.updateFromPaint(removeOp, nowTs);
+    if (!elementId.startsWith('l0:')) {
+      this.spatialLayerFS.applyFast(host, removeOp, this.spatialBranch(host.hostKey), nowTs);
+    }
+    this.spatialHostByPaintId.delete(elementId);
+    this.liveSurfaceBaselines.delete(elementId);
+    this.queueSpatialOverlayOp(removeOp);
+    this.stateRev += 1;
+  }
+
+  /** Mirrors a host-committed geometry change onto the runtime overlay projections. */
+  private updateOverlayGeometryForSpatialEdit(elementId: string, bounds: Rect, nowTs: number): void {
+    const current = this.overlay.get(elementId);
+    if (!current) return;
+    const nextRect = normalizeRect(bounds);
+    if (rectsEqual(current.rect, nextRect)) return;
+    const next: PaintUpsertOp = { ...current, rect: nextRect };
+    this.overlay.applyFast(next, nowTs);
+    this.spatialObjects.updateFromPaint(next, nowTs, next);
+    if (!elementId.startsWith('l0:')) {
+      const host = this.spatialHostByPaintId.get(elementId) ?? this.spatialHostForPaint(next);
+      this.spatialLayerFS.applyFast(host, next, this.spatialBranch(host.hostKey), nowTs);
+    }
+    this.queueSpatialOverlayOp(next);
+    this.stateRev += 1;
+  }
+
+  /**
+   * Generic L1 host spatial edit ingestion (issue #156). Each action is a targeted
+   * element-level commit: it never clears/repaints the whole surface. The original
+   * uiEvent stays in the observe uiEvents ring with its action string untouched.
+   */
+  private applySpatialHostEvent(action: SpatialHostEventAction, event: UiEvent): void {
+    const payload = spatialHostEventPayload(event);
+    if (!payload) return;
+    const nowTs = Number.isFinite(event.tsMs) && event.tsMs > 0 ? event.tsMs : Date.now();
+    try {
+      switch (action) {
+        case 'spatial_delete':
+          this.applySpatialDeleteEvent(payload, event, nowTs);
+          break;
+        case 'spatial_patch':
+          this.applySpatialPatchEvent(payload, nowTs);
+          break;
+        case 'spatial_transform':
+          this.applySpatialTransformEvent(payload, nowTs);
+          break;
+        case 'spatial_adjust':
+          this.applySpatialAdjustEvent(payload, nowTs);
+          break;
+        case 'targeted_regenerate':
+          // Intent only: the targeted element's geometry/annotations stay as they are;
+          // the distinctly-actioned uiEvent is the model-facing regenerate signal.
+          break;
+      }
+    } catch {
+      // Malformed, stale or unknown host spatial events must never break the
+      // observe ui-event ring; the event itself remains visible to the model.
+    }
+  }
+
+  private applySpatialDeleteEvent(payload: Record<string, unknown>, event: UiEvent, nowTs: number): void {
+    const ids: string[] = [];
+    const pushId = (value: unknown): void => {
+      if (typeof value === 'string' && value.length > 0 && !ids.includes(value)) ids.push(value);
+    };
+    if (Array.isArray(payload.elementIds)) for (const id of payload.elementIds) pushId(id);
+    if (ids.length === 0 && Array.isArray(payload.items)) {
+      for (const item of payload.items) if (isPlainRecord(item)) pushId(item.elementId);
+    }
+    if (ids.length === 0) pushId(event.cardId);
+    if (ids.length === 0) return;
+    const store = this.syncSpatialSnapshots(nowTs);
+    for (const id of ids) this.removeOverlayForSpatialEdit(id, nowTs);
+    const retained = ids.filter((id) => store.getObject(id) !== undefined);
+    if (retained.length === 0) return;
+    const feedback = typeof payload.feedback === 'string' ? payload.feedback : undefined;
+    store.applyDelete(compileDeletePatch(store.objects, retained, feedback === undefined ? {} : { feedback }));
+  }
+
+  private applySpatialPatchEvent(payload: Record<string, unknown>, nowTs: number): void {
+    const elementId = typeof payload.elementId === 'string' ? payload.elementId : '';
+    if (!elementId || !isPlainRecord(payload.originalBounds)) return;
+    const draft: SpatialPatchDraft = {
+      elementId,
+      originalBounds: payload.originalBounds as unknown as Rect,
+      ...(isPlainRecord(payload.targetBounds) ? { targetBounds: payload.targetBounds as unknown as Rect } : {}),
+      ...(isPlainRecord(payload.transformDelta)
+        ? { transformDelta: payload.transformDelta as unknown as SpatialTransformDelta }
+        : {}),
+      ...(Array.isArray(payload.annotations)
+        ? { annotations: payload.annotations as unknown as SpatialPatchDraft['annotations'] }
+        : {}),
+    };
+    const store = this.syncSpatialSnapshots(nowTs);
+    let compiled = compileSpatialPatch(draft);
+    try {
+      store.applyPatch(compiled);
+    } catch (error) {
+      // Host baselines can lag one geometry step behind; re-anchor on the retained
+      // snapshot only when the patch failed because originalBounds were stale.
+      const current = store.getObject(elementId);
+      if (!current || !(error instanceof Error) || !error.message.startsWith('stale spatial patch')) throw error;
+      compiled = compileSpatialPatch({ ...draft, originalBounds: current.bounds });
+      store.applyPatch(compiled);
+    }
+    this.updateOverlayGeometryForSpatialEdit(elementId, compiled.targetBounds, nowTs);
+  }
+
+  private applySpatialTransformEvent(payload: Record<string, unknown>, nowTs: number): void {
+    if (!Array.isArray(payload.items)) return;
+    const items = payload.items.filter(isPlainRecord) as unknown as SpatialTransformPatch['items'];
+    if (items.length === 0) return;
+    const elementIds = Array.isArray(payload.elementIds)
+      ? payload.elementIds.filter((id): id is string => typeof id === 'string')
+      : items.map((item) => item.elementId);
+    const patch: SpatialTransformPatch = {
+      elementIds,
+      items,
+      handle: typeof payload.handle === 'string' ? payload.handle : '',
+      bounds: isPlainRecord(payload.bounds) ? payload.bounds as unknown as Rect : items[0]!.targetBounds,
+    };
+    const store = this.syncSpatialSnapshots(nowTs);
+    store.applyTransformPatch(patch);
+    for (const item of patch.items) this.updateOverlayGeometryForSpatialEdit(item.elementId, item.targetBounds, nowTs);
+  }
+
+  private applySpatialAdjustEvent(payload: Record<string, unknown>, nowTs: number): void {
+    const elementId = typeof payload.elementId === 'string' ? payload.elementId : '';
+    if (!elementId) return;
+    const bounds = isPlainRecord(payload.bounds)
+      ? payload.bounds
+      : isPlainRecord(payload.targetBounds) ? payload.targetBounds : undefined;
+    if (!bounds) return;
+    const store = this.syncSpatialSnapshots(nowTs);
+    const current = store.getObject(elementId);
+    if (!current) return;
+    const compiled = compileSpatialPatch({
+      elementId,
+      originalBounds: current.bounds,
+      targetBounds: bounds as unknown as Rect,
+    });
+    store.applyPatch(compiled);
+    this.updateOverlayGeometryForSpatialEdit(elementId, compiled.targetBounds, nowTs);
+  }
+
   /** UI interaction events from interactive overlay content (quiz answers, chip expands,
    * dismissals). The L1 WebView2 composition layer is the eventual producer; the contract
    * lands first so agents can already long-poll the channel (issue #70). */
@@ -729,6 +1050,10 @@ export class InframeRuntime {
           text: `liveSurface:${liveUpdate.id} ${liveUpdate.type === 'state' ? 'liveSurface.state' : 'liveSurface.dissolved'} ${JSON.stringify(event).slice(0, 2000)}`,
         });
       }
+      const spatialAction = isSpatialHostEventAction(event.action)
+        ? event.action
+        : isSpatialHostEventAction(name) ? name : undefined;
+      if (spatialAction) this.applySpatialHostEvent(spatialAction, event);
       if (event.action === 'component_moved' || name === 'component_moved') {
         this.applyComponentMovedEvent(event);
       }

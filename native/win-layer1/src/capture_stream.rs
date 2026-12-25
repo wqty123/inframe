@@ -399,6 +399,129 @@ pub fn validate_transition(
     Ok(())
 }
 
+/// Reader for one raw clock tick: `QueryPerformanceCounter` on Windows.
+pub type QpcTickReader = fn() -> u64;
+
+/// Read one tick from the real Windows `QueryPerformanceCounter`.
+///
+/// A failed or negative reading (or one that went backwards on a skewed core)
+/// is clamped to the highest tick seen so far, so this reader alone is
+/// monotonic non-decreasing across threads and frames. On non-Windows hosts a
+/// process-monotonic elapsed-nanosecond counter keeps the module compilable.
+#[cfg(windows)]
+pub fn query_performance_counter_tick() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut counter = 0i64;
+    let read_ok = unsafe {
+        windows::Win32::System::Performance::QueryPerformanceCounter(&mut counter).is_ok()
+    };
+    if !read_ok || counter < 0 {
+        return LAST.load(Ordering::Relaxed);
+    }
+    let raw = counter as u64;
+    // `fetch_max` returns the previous maximum: the clamped tick is the larger
+    // of that and the current raw reading.
+    LAST.fetch_max(raw, Ordering::Relaxed).max(raw)
+}
+
+/// Non-Windows stand-in for [`query_performance_counter_tick`]: elapsed
+/// nanoseconds since first use, clamped monotonic. Windows always uses QPC.
+#[cfg(not(windows))]
+pub fn query_performance_counter_tick() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_nanos();
+    let raw = elapsed.min(u64::MAX as u128) as u64;
+    LAST.fetch_max(raw, Ordering::Relaxed).max(raw)
+}
+
+/// Sample all five stages from an injected tick reader (the pure test seam),
+/// clamping any regression. The returned ticks are always non-decreasing.
+pub fn sample_qpc_stages_with<F: FnMut() -> u64>(
+    mut read_tick: F,
+) -> [u64; CAPTURE_STAGE_COUNT] {
+    let mut ticks = [0u64; CAPTURE_STAGE_COUNT];
+    let mut previous = 0u64;
+    for slot in ticks.iter_mut() {
+        previous = previous.max(read_tick());
+        *slot = previous;
+    }
+    ticks
+}
+
+/// Sample all five stages from the real QPC clock (grab -> copy -> encode ->
+/// diff -> publish). Readings are non-decreasing even if QPC repeats a tick.
+pub fn sample_qpc_stages() -> [u64; CAPTURE_STAGE_COUNT] {
+    sample_qpc_stages_with(query_performance_counter_tick)
+}
+
+/// Incremental five-stage QPC sampler used by production capture paths.
+///
+/// [`CaptureQpcSampler::start`] records the `grab` tick; each call to
+/// [`CaptureQpcSampler::advance`] records the next stage (`copy`, `encode`,
+/// `diff`, `publish`). Ticks are clamped to the previous stage so a clock
+/// anomaly can never make [`validate_qpc_ticks`] reject the sample.
+pub struct CaptureQpcSampler {
+    read_tick: QpcTickReader,
+    ticks: [u64; CAPTURE_STAGE_COUNT],
+    next_stage: usize,
+    last: u64,
+}
+
+impl CaptureQpcSampler {
+    /// Start sampling at the `grab` stage using the real Windows QPC.
+    pub fn start() -> Self {
+        Self::start_with(query_performance_counter_tick)
+    }
+
+    /// Start sampling with an injected tick reader (production uses QPC).
+    pub fn start_with(read_tick: QpcTickReader) -> Self {
+        let mut sampler = Self {
+            read_tick,
+            ticks: [0; CAPTURE_STAGE_COUNT],
+            next_stage: 0,
+            last: 0,
+        };
+        sampler.advance();
+        sampler
+    }
+
+    /// Record the next stage's tick, clamped to be >= the previous stage.
+    /// Returns `None` once all five stages have been recorded.
+    pub fn advance(&mut self) -> Option<u64> {
+        if self.next_stage >= CAPTURE_STAGE_COUNT {
+            return None;
+        }
+        let tick = (self.read_tick)().max(self.last);
+        self.last = tick;
+        self.ticks[self.next_stage] = tick;
+        self.next_stage += 1;
+        Some(tick)
+    }
+
+    /// Number of stage ticks recorded so far (0..=5).
+    pub fn stages_recorded(&self) -> usize {
+        self.next_stage
+    }
+
+    /// Tick of the most recently recorded stage (0 before `grab`).
+    pub fn last_tick(&self) -> u64 {
+        self.last
+    }
+
+    /// Fill any unrecorded stages with the last tick and return all five.
+    pub fn finish(mut self) -> [u64; CAPTURE_STAGE_COUNT] {
+        while self.next_stage < CAPTURE_STAGE_COUNT {
+            self.advance();
+        }
+        self.ticks
+    }
+}
+
 /// Transition state + bounded pending queue for one capture stream.
 pub struct CaptureStreamState {
     pending: VecDeque<CaptureStreamEvent>,
@@ -435,6 +558,15 @@ impl CaptureStreamState {
 
     pub fn last_frame(&self) -> Option<&CaptureStreamFrame> {
         self.last_frame.as_ref()
+    }
+
+    /// Next strictly increasing frame sequence for a producer: 1 before any
+    /// frame was accepted, otherwise the last frame's sequence + 1.
+    pub fn next_frame_seq(&self) -> u64 {
+        self.last_frame
+            .as_ref()
+            .map(|frame| frame.frame_seq.saturating_add(1))
+            .unwrap_or(1)
     }
 
     /// Events evicted because the pending queue was full.
@@ -555,6 +687,54 @@ impl CaptureStreamState {
         }
         self.pending.push_back(event);
     }
+}
+
+/// Record one ROI capture frame into `state` and return the metadata envelope
+/// that was accepted. The backend already published the zero-copy payload
+/// (shared-memory mapping); this helper never copies or owns pixel bytes.
+///
+/// `payload_ref` is the frame's own strictly increasing `frame_seq`: an opaque
+/// token the consumer pairs with the `shared` descriptor returned by the same
+/// capture response to resolve the payload without a copy.
+///
+/// QPC ticks below the previous frame's publish tick are clamped so an
+/// anomalous clock cannot make the transition fail. Every ROI frame is a
+/// `PARTIAL` keyframe envelope and carries no diff refs.
+#[allow(clippy::too_many_arguments)]
+pub fn accept_roi_capture(
+    state: &mut CaptureStreamState,
+    source_hwnd: isize,
+    mut qpc_ticks: [u64; CAPTURE_STAGE_COUNT],
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    payload_bytes: usize,
+) -> Result<CaptureStreamFrame, CaptureStreamError> {
+    if let Some(previous) = state.last_frame() {
+        let floor = previous.qpc_ticks[CAPTURE_STAGE_PUBLISH];
+        for tick in &mut qpc_ticks {
+            *tick = (*tick).max(floor);
+        }
+    }
+    let frame_seq = state.next_frame_seq();
+    let frame = CaptureStreamFrame {
+        frame_seq,
+        source: CaptureSourceHandle::new(source_hwnd, CaptureKind::Roi),
+        qpc_ticks,
+        bytes: payload_bytes.min(u32::MAX as usize) as u32,
+        flags: CaptureFrameFlags::KEYFRAME | CaptureFrameFlags::PARTIAL,
+        diff_refs: Vec::new(),
+        roi: Some(CaptureRect {
+            x: origin_x,
+            y: origin_y,
+            width: width.min(i32::MAX as u32) as i32,
+            height: height.min(i32::MAX as u32) as i32,
+        }),
+        payload_ref: Some(frame_seq),
+    };
+    state.accept_frame(frame.clone())?;
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -982,5 +1162,119 @@ mod tests {
         let round_tripped_event: CaptureStreamEvent =
             serde_json::from_value(event_value).unwrap();
         assert_eq!(round_tripped_event, event);
+    }
+
+    #[test]
+    fn injected_qpc_sampler_clamps_clock_anomalies() {
+        let scripted = [500u64, 420, 420, 610, 590];
+        let mut index = 0usize;
+        let ticks = sample_qpc_stages_with(|| {
+            let tick = scripted[index];
+            index += 1;
+            tick
+        });
+        assert_eq!(ticks, [500, 500, 500, 610, 610]);
+        assert!(validate_qpc_ticks(&ticks).is_ok());
+
+        // A completely flat clock is still a valid non-decreasing sample.
+        let ticks = sample_qpc_stages_with(|| 7);
+        assert_eq!(ticks, [7; CAPTURE_STAGE_COUNT]);
+    }
+
+    thread_local! {
+        static SCRIPTED_QPC_TICKS: std::cell::RefCell<VecDeque<u64>> =
+            std::cell::RefCell::new(VecDeque::new());
+    }
+
+    fn scripted_qpc_tick() -> u64 {
+        SCRIPTED_QPC_TICKS.with(|ticks| ticks.borrow_mut().pop_front().unwrap_or(0))
+    }
+
+    #[test]
+    fn incremental_qpc_sampler_records_five_clamped_stages() {
+        SCRIPTED_QPC_TICKS.with(|ticks| {
+            ticks.borrow_mut().extend([100u64, 90, 95, 200, 199]);
+        });
+        let mut sampler = CaptureQpcSampler::start_with(scripted_qpc_tick);
+        assert_eq!(sampler.stages_recorded(), 1);
+        assert_eq!(sampler.last_tick(), 100);
+        assert_eq!(sampler.advance(), Some(100)); // copy clamps 90
+        assert_eq!(sampler.advance(), Some(100)); // encode clamps 95
+        assert_eq!(sampler.advance(), Some(200)); // diff
+        assert_eq!(sampler.advance(), Some(200)); // publish clamps 199
+        assert_eq!(sampler.advance(), None);
+        assert_eq!(sampler.stages_recorded(), CAPTURE_STAGE_COUNT);
+        let ticks = sampler.finish();
+        assert_eq!(ticks, [100, 100, 100, 200, 200]);
+        assert!(validate_qpc_ticks(&ticks).is_ok());
+    }
+
+    #[test]
+    fn finish_fills_unrecorded_stages_without_regressing() {
+        SCRIPTED_QPC_TICKS.with(|ticks| ticks.borrow_mut().extend([42u64, 43, 44]));
+        let mut sampler = CaptureQpcSampler::start_with(scripted_qpc_tick);
+        let _ = sampler.advance();
+        let _ = sampler.advance();
+        assert_eq!(sampler.stages_recorded(), 3);
+        // The exhausted reader yields 0; the sampler clamps to the last tick.
+        assert_eq!(sampler.finish(), [42, 43, 44, 44, 44]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_qpc_five_stage_sample_is_non_decreasing() {
+        let ticks = sample_qpc_stages();
+        assert!(validate_qpc_ticks(&ticks).is_ok(), "{ticks:?}");
+        assert!(ticks[0] > 0, "QPC must return a real non-zero tick: {ticks:?}");
+
+        let mut sampler = CaptureQpcSampler::start();
+        assert_eq!(sampler.stages_recorded(), 1);
+        for _ in 0..4 {
+            assert!(sampler.advance().is_some());
+        }
+        assert!(sampler.advance().is_none());
+        let ticks = sampler.finish();
+        assert!(validate_qpc_ticks(&ticks).is_ok(), "{ticks:?}");
+        assert!(ticks[0] > 0);
+    }
+
+    #[test]
+    fn accept_roi_capture_advances_state_with_zero_copy_payload_ref() {
+        let mut state = CaptureStreamState::new(16);
+        let ticks = [1_000u64, 1_100, 1_200, 1_300, 1_400];
+        let first =
+            accept_roi_capture(&mut state, 0, ticks, 10, 20, 64, 48, 64 * 48 * 4).unwrap();
+        assert_eq!(first.frame_seq, 1);
+        assert_eq!(first.payload_ref, Some(1));
+        assert_eq!(first.bytes, 64 * 48 * 4);
+        assert_eq!(first.qpc_ticks, ticks);
+        assert_eq!(first.source, CaptureSourceHandle::new(0, CaptureKind::Roi));
+        assert!(first.flags.contains(CaptureFrameFlags::PARTIAL));
+        assert!(first.flags.contains(CaptureFrameFlags::KEYFRAME));
+        assert_eq!(first.roi, Some(rect(10, 20, 64, 48)));
+        assert!(first.diff_refs.is_empty());
+
+        // A second capture advances both the frame sequence and the payload token.
+        let ticks2 = [2_000u64, 2_100, 2_200, 2_300, 2_400];
+        let second =
+            accept_roi_capture(&mut state, 0, ticks2, 10, 20, 64, 48, 1).unwrap();
+        assert_eq!(second.frame_seq, 2);
+        assert_eq!(second.payload_ref, Some(2));
+        assert_eq!(second.qpc_ticks, ticks2);
+        let seqs: Vec<u64> = state.pending().map(CaptureStreamEvent::frame_seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        assert_eq!(state.last_frame().unwrap().frame_seq, 2);
+
+        // An anomalous clock going backwards across frames is clamped to the
+        // previous publish tick rather than rejected.
+        let third =
+            accept_roi_capture(&mut state, 0, [10, 11, 12, 13, 14], 0, 0, 8, 8, 1).unwrap();
+        assert_eq!(third.frame_seq, 3);
+        assert!(third
+            .qpc_ticks
+            .iter()
+            .all(|&tick| tick >= ticks2[CAPTURE_STAGE_PUBLISH]));
+        assert!(validate_frame(&third).is_ok());
+        assert_eq!(third.payload_ref, Some(3));
     }
 }
