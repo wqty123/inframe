@@ -458,7 +458,7 @@ export function segmentationMaskBounds(mask: NativeSegmentationMaskRle): Rect | 
  */
 export function parseMaskContour(value: unknown): MaskContour | null {
   const record = value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as { points?: unknown; areaPixels?: unknown }
+    ? value as { points?: unknown; areaPixels?: unknown; svgPath?: unknown }
     : null;
   if (!record || !Array.isArray(record.points)) return null;
   const rawPoints = record.points;
@@ -471,7 +471,11 @@ export function parseMaskContour(value: unknown): MaskContour | null {
   }
   const areaPixels = record.areaPixels;
   if (typeof areaPixels !== 'number' || !Number.isFinite(areaPixels) || areaPixels < 0) return null;
-  return { points, areaPixels };
+  // Optional smooth SVG path is additive; keep it only when it is a sane non-empty string.
+  const svgPath = typeof record.svgPath === 'string' && record.svgPath.length > 0 && record.svgPath.length <= 262_144
+    ? record.svgPath
+    : undefined;
+  return { points, areaPixels, ...(svgPath !== undefined ? { svgPath } : {}) };
 }
 
 /** Parse a wire contour array, silently dropping entries that fail `parseMaskContour`. */

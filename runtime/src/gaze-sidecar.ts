@@ -10,6 +10,80 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Writable, Readable } from 'node:stream';
 
+/** Hard cap for one NDJSON stdout line (issue #106/#115): a runaway helper that
+ * never emits a newline must not grow the runtime heap without bound. */
+export const GAZE_MAX_STDOUT_LINE_BYTES = 1_048_576;
+
+/** Confidence ceiling for off-screen samples (issue #138 proposal 16). The sidecar
+ * reports off-screen predictions (raw point clamped to the desktop edge) with
+ * confidence 0.2, just above the attention adapter's 0.18 quality gate, so without
+ * a decay they could still open or extend a fixation. 0.15 matches the existing
+ * layer1-client policy (pushExternalGazeSample) so both paths agree. */
+export const OFF_SCREEN_CONFIDENCE_CAP = 0.15;
+
+/** Pure confidence policy: only off-screen samples are decayed via a cap; on-screen
+ * samples pass through unchanged and the cap is idempotent. */
+export function decayOffScreenConfidence(confidence: number, offScreen: boolean): number {
+  return offScreen ? Math.min(confidence, OFF_SCREEN_CONFIDENCE_CAP) : confidence;
+}
+
+export interface GazeStdoutScan {
+  /** Complete, trimmed, non-empty lines in arrival order. */
+  lines: string[];
+  /** Trailing partial line to carry into the next chunk (at most maxLineBytes). */
+  remainder: string;
+  /** Count of complete or partial lines dropped for exceeding maxLineBytes. */
+  oversizedLinesDropped: number;
+  /** True when the remainder was dropped and scanning resumes at the next newline. */
+  discardingOversizedLine: boolean;
+}
+
+/**
+ * Scan one decoded stdout chunk with an index cursor (issue #138 proposal 16).
+ * Joining the previous trailing partial line happens once, and complete lines are
+ * sliced out by cursor instead of re-slicing the whole remaining buffer per line
+ * (which was O(n^2) for a large NDJSON chunk). Only the trailing partial line is
+ * retained as `remainder`. Lines longer than maxLineBytes are dropped without
+ * parsing; an incomplete oversized remainder is dropped and scanning resumes
+ * after the next newline.
+ */
+export function scanGazeStdoutChunk(
+  buffer: string,
+  chunk: string,
+  discardingOversizedLine: boolean,
+  maxLineBytes = GAZE_MAX_STDOUT_LINE_BYTES,
+): GazeStdoutScan {
+  const text = buffer + chunk;
+  let cursor = 0;
+  let discarding = discardingOversizedLine;
+  let oversizedLinesDropped = 0;
+  const lines: string[] = [];
+  for (;;) {
+    const newline = text.indexOf('\n', cursor);
+    if (newline < 0) break;
+    const start = cursor;
+    cursor = newline + 1;
+    if (discarding) {
+      // Resume after the newline that terminates the previously dropped line.
+      discarding = false;
+      continue;
+    }
+    if (newline - start > maxLineBytes) {
+      oversizedLinesDropped += 1;
+      continue;
+    }
+    const line = text.slice(start, newline).trim();
+    if (line) lines.push(line);
+  }
+  let remainder = discarding ? '' : text.slice(cursor);
+  if (!discarding && remainder.length > maxLineBytes) {
+    remainder = '';
+    discarding = true;
+    oversizedLinesDropped += 1;
+  }
+  return { lines, remainder, oversizedLinesDropped, discardingOversizedLine: discarding };
+}
+
 export interface GazeSidecarSample {
   tsMs: number;
   xNorm: number;
@@ -49,10 +123,6 @@ export class GazeSidecar {
   private screenWidth = 0;
   private screenHeight = 0;
 
-  /** Hard cap for one NDJSON stdout line (issue #106/#115): a runaway helper that
-   * never emits a newline must not grow the runtime heap without bound. */
-  private static readonly MAX_STDOUT_LINE_BYTES = 1_048_576;
-
   constructor(private readonly options: GazeSidecarOptions) {}
 
   /** PID of the spawned python sidecar, for lifecycle registration with the daemon's
@@ -74,36 +144,13 @@ export class GazeSidecar {
     this.child = child;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
-      this.buffer += chunk;
-      if (this.discardingOversizedLine) {
-        const newline = this.buffer.indexOf('\n');
-        if (newline < 0) {
-          this.buffer = '';
-          return;
-        }
-        this.buffer = this.buffer.slice(newline + 1);
-        this.discardingOversizedLine = false;
+      const scan = scanGazeStdoutChunk(this.buffer, chunk, this.discardingOversizedLine);
+      this.buffer = scan.remainder;
+      this.discardingOversizedLine = scan.discardingOversizedLine;
+      for (let i = 0; i < scan.oversizedLinesDropped; i += 1) {
+        this.options.onError?.(`gaze sidecar stdout line exceeded ${GAZE_MAX_STDOUT_LINE_BYTES} bytes; dropped`);
       }
-      for (;;) {
-        const newline = this.buffer.indexOf('\n');
-        if (newline < 0) break;
-        if (newline > GazeSidecar.MAX_STDOUT_LINE_BYTES) {
-          // Complete but oversized line: drop it without JSON-parsing or retaining it.
-          this.buffer = this.buffer.slice(newline + 1);
-          this.options.onError?.(`gaze sidecar stdout line exceeded ${GazeSidecar.MAX_STDOUT_LINE_BYTES} bytes; dropped`);
-          continue;
-        }
-        const line = this.buffer.slice(0, newline).trim();
-        this.buffer = this.buffer.slice(newline + 1);
-        if (line) this.handleLine(line);
-      }
-      if (this.buffer.length > GazeSidecar.MAX_STDOUT_LINE_BYTES) {
-        // Drop the incomplete oversized line and discard everything until the next
-        // newline so subsequent valid events can still be parsed.
-        this.buffer = '';
-        this.discardingOversizedLine = true;
-        this.options.onError?.(`gaze sidecar stdout line exceeded ${GazeSidecar.MAX_STDOUT_LINE_BYTES} bytes; dropped`);
-      }
+      for (const line of scan.lines) this.handleLine(line);
     });
     let errBuf = '';
     child.stderr.setEncoding('utf8');
@@ -160,20 +207,24 @@ export class GazeSidecar {
       const tsMs = Number(event.tsMs);
       const xNorm = Number(event.xNorm);
       const yNorm = Number(event.yNorm);
-      const confidence = Number(event.confidence ?? 1);
-      if (![tsMs, xNorm, yNorm, confidence].every(Number.isFinite)) return;
+      const rawConfidence = Number(event.confidence ?? 1);
+      if (![tsMs, xNorm, yNorm, rawConfidence].every(Number.isFinite)) return;
       // DPI-adaptive uncertainty + offScreen passthrough (issue #85): the fixed
       // 60px sigma disconnected the error radius from physical pixels on 4K/200%
       // screens, and the offScreen flag was dropped even though the sidecar
       // already computes it honestly.
       const sigmaPx = Math.round(60 * Math.max(1, this.screenHeight / 1080));
+      const offScreen = event.offScreen !== undefined ? Boolean(event.offScreen) : undefined;
+      // Off-screen (clamped) predictions are calibration drift: decay confidence
+      // below the attention quality gate so they never trigger focus (#138).
+      const confidence = decayOffScreenConfidence(rawConfidence, offScreen === true);
       this.options.onSample({
         tsMs,
         xNorm,
         yNorm,
         confidence,
         sourceSigmaPx: sigmaPx,
-        ...(event.offScreen !== undefined ? { offScreen: Boolean(event.offScreen) } : {}),
+        ...(offScreen !== undefined ? { offScreen } : {}),
       });
       return;
     }

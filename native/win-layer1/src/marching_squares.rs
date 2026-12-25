@@ -14,18 +14,105 @@ pub struct MaskContour {
     /// Flattened [x0,y0,x1,y1,...] screen-space vertices.
     pub points: Vec<f32>,
     pub area_pixels: u32,
+    /// Optional smooth closed path (SVG `d` syntax) through the same simplified ring.
+    /// Kept alongside `points` for host renderers that can draw cubic Béziers;
+    /// `points` remains the canonical wire polygon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_path: Option<String>,
 }
 
-fn decode_mask(mask: &SegmentationMaskRle) -> Vec<bool> {
-    let total = (mask.width * mask.height) as usize;
-    let mut grid = vec![false; total];
+/// Inclusive foreground bounding box in mask-local pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForegroundBbox {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+}
+
+/// Computes the foreground bounding box in O(runs) over the RLE counts (issue #136
+/// proposal 11). The old decoder materialised the entire `Vec<bool>` grid before
+/// scanning it; only foreground runs can extend the box.
+fn foreground_bbox(mask: &SegmentationMaskRle) -> Option<ForegroundBbox> {
+    let w = mask.width as usize;
+    if w == 0 {
+        return None;
+    }
+    let total = w.saturating_mul(mask.height as usize);
     let mut idx = 0usize;
     let mut foreground = false; // counts always start with a background run
+    let mut bbox: Option<ForegroundBbox> = None;
     for count in &mask.counts {
-        let end = (idx + *count as usize).min(total);
-        if foreground {
-            for cell in grid[idx..end].iter_mut() {
-                *cell = true;
+        let end = idx.saturating_add(*count as usize).min(total);
+        if foreground && end > idx {
+            let first_row = idx / w;
+            let last_row = (end - 1) / w;
+            let (min_x, max_x) = if first_row == last_row {
+                (idx % w, (end - 1) % w)
+            } else {
+                (0, w - 1)
+            };
+            bbox = Some(match bbox {
+                Some(b) => ForegroundBbox {
+                    min_x: b.min_x.min(min_x),
+                    min_y: b.min_y.min(first_row),
+                    max_x: b.max_x.max(max_x),
+                    max_y: b.max_y.max(last_row),
+                },
+                None => ForegroundBbox {
+                    min_x,
+                    min_y: first_row,
+                    max_x,
+                    max_y: last_row,
+                },
+            });
+        }
+        idx = end;
+        foreground = !foreground;
+        if idx >= total {
+            break;
+        }
+    }
+    bbox
+}
+
+/// Decodes only the `cw x ch` crop at `(x0, y0)` from the RLE runs, avoiding the
+/// full-frame `Vec<bool>` allocation (8.3M cells on a 4K mask). Pixel values
+/// inside the crop are identical to the former whole-grid decoder: runs are
+/// clipped to the crop rectangle, zero-length runs still toggle parity, and runs
+/// past the final cell are clamped as before.
+fn decode_mask_cropped(
+    mask: &SegmentationMaskRle,
+    x0: usize,
+    y0: usize,
+    cw: usize,
+    ch: usize,
+) -> Vec<bool> {
+    let w = mask.width as usize;
+    let total = w.saturating_mul(mask.height as usize);
+    let mut grid = vec![false; cw * ch];
+    let mut idx = 0usize;
+    let mut foreground = false; // counts always start with a background run
+    let x1_excl = x0 + cw;
+    let y_last = y0 + ch - 1;
+    for count in &mask.counts {
+        let end = idx.saturating_add(*count as usize).min(total);
+        if foreground && end > idx {
+            let row_start = idx / w;
+            let row_end = (end - 1) / w;
+            let clipped_start = row_start.max(y0);
+            let clipped_end = row_end.min(y_last);
+            if clipped_start <= clipped_end {
+                for y in clipped_start..=clipped_end {
+                    let seg_start = if y == row_start { idx % w } else { 0 };
+                    let seg_end = if y == row_end { (end - 1) % w + 1 } else { w };
+                    let a = seg_start.max(x0);
+                    let b = seg_end.min(x1_excl);
+                    if a < b {
+                        let row_base = (y - y0) * cw;
+                        grid[row_base + (a - x0)..row_base + (b - x0)].fill(true);
+                    }
+                }
             }
         }
         idx = end;
@@ -45,47 +132,36 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
     if w < 2 || h < 2 {
         return Vec::new();
     }
-    let grid = decode_mask(mask);
-    // Foreground bounding box (issue #94): the old scan visited every cell of the
-    // 830万-cell full mask even when the segmented object occupies a tiny corner.
-    // Only cells touching foreground pixels can produce contour segments.
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    for y in 0..h {
-        let row = &grid[y * w..(y + 1) * w];
-        for x in 0..w {
-            if row[x] {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-    if min_x >= w {
-        return Vec::new();
-    }
+    // Foreground bounding box in O(runs) (#136 proposal 11); then decode and run
+    // marching squares only on the 1px-expanded box. Only cells touching
+    // foreground pixels can produce contour segments.
+    let bbox = match foreground_bbox(mask) {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let crop_x0 = bbox.min_x.saturating_sub(1);
+    let crop_y0 = bbox.min_y.saturating_sub(1);
+    let crop_x1 = (bbox.max_x + 1).min(w - 1);
+    let crop_y1 = (bbox.max_y + 1).min(h - 1);
+    let cw = crop_x1 - crop_x0 + 1;
+    let ch = crop_y1 - crop_y0 + 1;
+    let grid = decode_mask_cropped(mask, crop_x0, crop_y0, cw, ch);
     // Cell-based marching squares: cells are (w-1)x(h-1); a contour line passes
     // through cells whose corners are mixed. We gather contour segments then chain
     // them into polygons.
     let mut segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
-    let cx_start = min_x.saturating_sub(1);
-    let cx_end = max_x.min(w - 2);
-    let cy_start = min_y.saturating_sub(1);
-    let cy_end = max_y.min(h - 2);
-    for cy in cy_start..=cy_end {
-        for cx in cx_start..=cx_end {
-            let tl = grid[cy * w + cx];
-            let tr = grid[cy * w + cx + 1];
-            let br = grid[(cy + 1) * w + cx + 1];
-            let bl = grid[(cy + 1) * w + cx];
+    for cy in 0..ch - 1 {
+        for cx in 0..cw - 1 {
+            let tl = grid[cy * cw + cx];
+            let tr = grid[cy * cw + cx + 1];
+            let br = grid[(cy + 1) * cw + cx + 1];
+            let bl = grid[(cy + 1) * cw + cx];
             let case = (tl as u8) << 3 | (tr as u8) << 2 | (br as u8) << 1 | bl as u8;
             if case == 0 || case == 15 {
                 continue;
             }
-            // Edge crossing points (pixel centers at integer lattice).
+            // Edge crossing points (pixel centers at integer lattice), in crop-local
+            // coordinates; the crop offset is restored when the points are emitted.
             let top = (cx as f32 + 0.5, cy as f32);
             let right = (cx as f32 + 1.0, cy as f32 + 0.5);
             let bottom = (cx as f32 + 0.5, cy as f32 + 1.0);
@@ -191,24 +267,97 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
             };
             let mut points = Vec::with_capacity(simplified.len() * 2);
             let mut area = 0f32;
+            let offset_x = crop_x0 as f32 + mask.origin_x as f32;
+            let offset_y = crop_y0 as f32 + mask.origin_y as f32;
             for i in 0..simplified.len() {
                 let (x0, y0) = simplified[i];
                 let (x1, y1) = simplified[(i + 1) % simplified.len()];
                 area += x0 * y1 - x1 * y0;
-                points.push(x0 + mask.origin_x as f32);
-                points.push(y0 + mask.origin_y as f32);
+                points.push(x0 + offset_x);
+                points.push(y0 + offset_y);
             }
+            let svg_path = smooth_svg_path(&points);
             MaskContour {
                 points,
                 // A marching-squares ring around a 4x4 foreground block encloses 15.5
                 // lattice units; round so cell-sized contours survive the noise filter.
                 area_pixels: (area.abs() / 2.0).round() as u32,
+                svg_path,
             }
         })
         // RDP trims the chamfered corners of a 4x4 block to ~12.5px²; keep cell-sized
         // shapes while still dropping one/two-pixel noise.
         .filter(|c| c.area_pixels >= 8)
         .collect()
+}
+
+/// Rounds a screen-space coordinate to 1/1000 px so SVG path strings stay compact
+/// while staying well below the point coordinates' f32 precision.
+fn round_coord(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+/// Builds an optional SVG path string for a simplified contour using a closed
+/// Catmull-Rom spline converted to cubic Béziers (kurbo `BezPath`). The curve
+/// interpolates every `points` vertex, so the smooth path and the polygon describe
+/// the same ring; the polygon stays the canonical wire representation.
+fn smooth_svg_path(points: &[f32]) -> Option<String> {
+    use kurbo::{BezPath, Point};
+    let n = points.len() / 2;
+    if n < 3 {
+        return None;
+    }
+    let pt = |i: usize| -> Point {
+        Point::new(
+            round_coord(points[i * 2] as f64),
+            round_coord(points[i * 2 + 1] as f64),
+        )
+    };
+    let closed = (points[0] - points[(n - 1) * 2]).abs() < 0.01
+        && (points[1] - points[(n - 1) * 2 + 1]).abs() < 0.01;
+    let mut path = BezPath::new();
+    if closed {
+        let ring = n - 1; // the last vertex repeats the first
+        if ring < 3 {
+            return None;
+        }
+        path.move_to(pt(0));
+        for i in 0..ring {
+            let p0 = pt(i);
+            let p1 = pt((i + 1) % ring);
+            let prev = pt((i + ring - 1) % ring);
+            let next = pt((i + 2) % ring);
+            let c1 = Point::new(
+                round_coord(p0.x + (p1.x - prev.x) / 6.0),
+                round_coord(p0.y + (p1.y - prev.y) / 6.0),
+            );
+            let c2 = Point::new(
+                round_coord(p1.x - (next.x - p0.x) / 6.0),
+                round_coord(p1.y - (next.y - p0.y) / 6.0),
+            );
+            path.curve_to(c1, c2, p1);
+        }
+        path.close_path();
+    } else {
+        // Border-clipped contours are open; clamp the endpoint neighbours.
+        path.move_to(pt(0));
+        for i in 0..n - 1 {
+            let p0 = pt(i);
+            let p1 = pt(i + 1);
+            let prev = pt(i.saturating_sub(1));
+            let next = pt((i + 2).min(n - 1));
+            let c1 = Point::new(
+                round_coord(p0.x + (p1.x - prev.x) / 6.0),
+                round_coord(p0.y + (p1.y - prev.y) / 6.0),
+            );
+            let c2 = Point::new(
+                round_coord(p1.x - (next.x - p0.x) / 6.0),
+                round_coord(p1.y - (next.y - p0.y) / 6.0),
+            );
+            path.curve_to(c1, c2, p1);
+        }
+    }
+    Some(path.to_svg())
 }
 
 /// Ramer-Douglas-Peucker simplification.
@@ -251,6 +400,61 @@ fn point_line_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mask_from_grid(
+        width: u32,
+        height: u32,
+        grid: &[bool],
+        origin_x: i32,
+        origin_y: i32,
+    ) -> SegmentationMaskRle {
+        assert_eq!(grid.len(), (width * height) as usize);
+        let mut counts = Vec::new();
+        let mut run = 0u32;
+        let mut fg = false;
+        for cell in grid {
+            if *cell == fg {
+                run += 1;
+            } else {
+                counts.push(run);
+                run = 1;
+                fg = *cell;
+            }
+        }
+        counts.push(run);
+        SegmentationMaskRle {
+            width,
+            height,
+            origin_x,
+            origin_y,
+            threshold: 0.5,
+            predicted_iou: 0.9,
+            counts,
+            foreground_pixels: grid.iter().filter(|c| **c).count() as u32,
+        }
+    }
+
+    /// The former whole-grid decoder, kept as the reference for cropped decoding.
+    fn decode_mask_reference(mask: &SegmentationMaskRle) -> Vec<bool> {
+        let total = (mask.width * mask.height) as usize;
+        let mut grid = vec![false; total];
+        let mut idx = 0usize;
+        let mut foreground = false;
+        for count in &mask.counts {
+            let end = (idx + *count as usize).min(total);
+            if foreground {
+                for cell in grid[idx..end].iter_mut() {
+                    *cell = true;
+                }
+            }
+            idx = end;
+            foreground = !foreground;
+            if idx >= total {
+                break;
+            }
+        }
+        grid
+    }
 
     #[test]
     fn solid_square_produces_one_contour() {
@@ -339,5 +543,117 @@ mod tests {
             assert!((106.0..=111.0).contains(&chunk[0]), "x out of range: {}", chunk[0]);
             assert!((202.0..=207.0).contains(&chunk[1]), "y out of range: {}", chunk[1]);
         }
+    }
+
+    #[test]
+    fn full_hd_corner_mask_crops_decode_and_restores_offset() {
+        // 1920x1080 frame with only a 120x80 foreground block in the bottom-right corner.
+        // Crop is the block plus the 1px marching-squares halo: 122x82 = 10,004 cells
+        // instead of allocating the 2,073,600-cell full grid.
+        let width = 1920usize;
+        let height = 1080usize;
+        let mut grid = vec![false; width * height];
+        for y in 998..1078 {
+            for x in 1798..1918 {
+                grid[y * width + x] = true;
+            }
+        }
+        let mask = mask_from_grid(width as u32, height as u32, &grid, 0, 0);
+        let bbox = foreground_bbox(&mask).expect("bbox");
+        assert_eq!((bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y), (1798, 998, 1917, 1077));
+        let crop_x0 = bbox.min_x - 1;
+        let crop_y0 = bbox.min_y - 1;
+        let cw = (bbox.max_x + 1).min(width - 1) - crop_x0 + 1;
+        let ch = (bbox.max_y + 1).min(height - 1) - crop_y0 + 1;
+        assert_eq!((cw, ch), (122, 82));
+        let cropped = decode_mask_cropped(&mask, crop_x0, crop_y0, cw, ch);
+        assert_eq!(cropped.len(), 122 * 82);
+        assert!(cropped.len() < width * height / 100);
+        // Every crop cell matches the former full-grid decoder, including the halo.
+        let reference = decode_mask_reference(&mask);
+        for cy in 0..ch {
+            for cx in 0..cw {
+                assert_eq!(
+                    cropped[cy * cw + cx],
+                    reference[(crop_y0 + cy) * width + crop_x0 + cx],
+                    "crop cell ({cx},{cy}) differs from full decode"
+                );
+            }
+        }
+        let contours = extract_contours(&mask);
+        assert_eq!(contours.len(), 1, "expected one contour, got {}", contours.len());
+        let points = &contours[0].points;
+        assert!(points.len() >= 8);
+        for chunk in points.chunks_exact(2) {
+            assert!((1797.0..=1918.0).contains(&chunk[0]), "x out of range: {}", chunk[0]);
+            assert!((997.0..=1078.0).contains(&chunk[1]), "y out of range: {}", chunk[1]);
+        }
+        // Same block in a small 124x84 mask must yield the same ring shifted by the
+        // crop offset: 1796 in x, 996 in y (the block moved from (2,2) to (1798,998)).
+        let mut small = vec![false; 124 * 84];
+        for y in 2..82 {
+            for x in 2..122 {
+                small[y * 124 + x] = true;
+            }
+        }
+        let small_mask = mask_from_grid(124, 84, &small, 0, 0);
+        let small_contours = extract_contours(&small_mask);
+        assert_eq!(small_contours.len(), 1);
+        assert_eq!(points.len(), small_contours[0].points.len());
+        for (big_pt, small_pt) in points
+            .chunks_exact(2)
+            .zip(small_contours[0].points.chunks_exact(2))
+        {
+            assert!((big_pt[0] - (small_pt[0] + 1796.0)).abs() < 1e-3, "x offset lost: {big_pt:?}");
+            assert!((big_pt[1] - (small_pt[1] + 996.0)).abs() < 1e-3, "y offset lost: {big_pt:?}");
+        }
+        assert_eq!(contours[0].area_pixels, small_contours[0].area_pixels);
+    }
+
+    #[test]
+    fn empty_mask_has_no_bbox_and_no_contours() {
+        let mask = mask_from_grid(64, 48, &vec![false; 64 * 48], 0, 0);
+        assert!(foreground_bbox(&mask).is_none());
+        assert!(extract_contours(&mask).is_empty());
+    }
+
+    #[test]
+    fn svg_path_is_optional_cubic_and_backward_compatible() {
+        let width = 10u32;
+        let height = 10u32;
+        let mut grid = vec![false; 100];
+        for y in 3..7usize {
+            for x in 3..7usize {
+                grid[y * 10 + x] = true;
+            }
+        }
+        let mask = mask_from_grid(width, height, &grid, 0, 0);
+        let contours = extract_contours(&mask);
+        assert_eq!(contours.len(), 1);
+        let contour = &contours[0];
+        let svg = contour.svg_path.as_deref().expect("svgPath present");
+        assert!(svg.starts_with('M'), "svg path: {svg}");
+        assert!(svg.contains('C'), "expected cubic segments: {svg}");
+        assert!(svg.ends_with('Z'), "expected closed path: {svg}");
+        let parsed = kurbo::BezPath::from_svg(svg).expect("valid SVG path");
+        let curves = parsed
+            .elements()
+            .iter()
+            .filter(|el| matches!(el, kurbo::PathEl::CurveTo(..)))
+            .count();
+        assert!(curves >= 3, "expected smooth cubic ring, got {curves} curves: {svg}");
+        let json = serde_json::to_value(contour).expect("contour serializes");
+        assert_eq!(json.get("svgPath").and_then(|v| v.as_str()), Some(svg));
+        // The polygon wire field stays unchanged alongside the optional smooth path.
+        assert!(json.get("points").is_some());
+        // Old payloads without svgPath still deserialize; absent paths serialize omitted.
+        let old: MaskContour = serde_json::from_value(serde_json::json!({
+            "points": [0.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+            "areaPixels": 1
+        }))
+        .expect("legacy contour payload");
+        assert!(old.svg_path.is_none());
+        let old_json = serde_json::to_value(&old).expect("legacy contour serializes");
+        assert!(old_json.get("svgPath").is_none());
     }
 }
