@@ -764,4 +764,6 @@ export interface RecallQuery {
 export interface MaskContour {
   readonly points: readonly number[];
   readonly areaPixels: number;
+  /** Optional smooth cubic Bézier SVG path from native kurbo fitting (issue #136 P11). */
+  readonly svgPath?: string;
 }

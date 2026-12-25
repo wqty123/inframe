@@ -53,34 +53,102 @@ fn scroll_state_from_pattern(pattern: &uiautomation::patterns::UIScrollPattern) 
     if !vertically_scrollable && !horizontally_scrollable {
         return None;
     }
+    scroll_state_from_values(
+        vertically_scrollable,
+        horizontally_scrollable,
+        pattern.get_horizontal_scroll_percent().ok(),
+        pattern.get_vertical_scroll_percent().ok(),
+        pattern.get_horizontal_view_size().ok(),
+        pattern.get_vertical_view_size().ok(),
+    )
+}
+
+/// Pure state assembly shared by the live-pattern and cached-pattern readers so the
+/// point fast path, the cached fallback scan and the subscription path all interpret
+/// the same UIA numbers identically (issue #135 proposal 10).
+#[cfg(windows)]
+fn scroll_state_from_values(
+    vertically_scrollable: bool,
+    horizontally_scrollable: bool,
+    horizontal_percent: Option<f64>,
+    vertical_percent: Option<f64>,
+    horizontal_view_size: Option<f64>,
+    vertical_view_size: Option<f64>,
+) -> Option<ScrollState> {
+    if !vertically_scrollable && !horizontally_scrollable {
+        return None;
+    }
     let ratio = |percent: f64| {
         (percent.is_finite() && percent >= 0.0).then_some((percent / 100.0) as f32)
     };
-    let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
-    let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
+    let x_ratio = horizontal_percent.and_then(ratio);
+    let y_ratio = vertical_percent.and_then(ratio);
     if x_ratio.is_none() && y_ratio.is_none() {
         return None;
     }
     Some(ScrollState {
         x_ratio,
         y_ratio,
-        x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
-        y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
+        x_view_percent: horizontal_view_size.unwrap_or(100.0) as f32,
+        y_view_percent: vertical_view_size.unwrap_or(100.0) as f32,
     })
 }
 
+/// Cached-pattern variant: every getter here reads from the batched snapshot built
+/// by `FindAllBuildCache`, never from a live cross-process property call.
 #[cfg(windows)]
-/// Fast path: the scrollable viewport of a document host almost always contains the host's
-/// client-center point, so element-from-point plus a short ancestor walk finds it in
-/// O(depth) cross-process calls instead of an O(tree) full-subtree scan. Dense hosts (a
-/// browser or a WPF document with hundreds of realized elements) take seconds for the
-/// subtree scan; this walk returns in milliseconds.
-fn query_uia_scroll_state_by_point(
+fn scroll_state_from_cached_pattern(
+    pattern: &uiautomation::patterns::UIScrollPattern,
+) -> Option<ScrollState> {
+    let vertically_scrollable = pattern.is_cached_vertically_scrollable().unwrap_or(false);
+    let horizontally_scrollable = pattern.is_cached_horizontally_scrollable().unwrap_or(false);
+    if !vertically_scrollable && !horizontally_scrollable {
+        return None;
+    }
+    scroll_state_from_values(
+        vertically_scrollable,
+        horizontally_scrollable,
+        pattern.get_cached_horizontal_scroll_percent().ok(),
+        pattern.get_cached_vertical_scroll_percent().ok(),
+        pattern.get_cached_horizontal_view_size().ok(),
+        pattern.get_cached_vertical_view_size().ok(),
+    )
+}
+
+/// Maximum control-view ancestor steps walked from the element under the host client
+/// center up to the host element (issue #95 occlusion boundary walk).
+#[cfg(windows)]
+const SCROLL_ANCESTOR_LIMIT: usize = 14;
+
+/// Both the automation runtime id AND the owning process must match the target hwnd
+/// (issue #95). A covering window can share a UIA provider shape or expose a stale
+/// runtime id; a PID mismatch must never contribute a foreign scrollbar reading to
+/// the occluded host.
+#[cfg(windows)]
+fn scroll_host_runtime_matches(
+    host_process_id: u32,
+    host_runtime_id: &[i32],
+    process_id: u32,
+    runtime_id: &[i32],
+) -> bool {
+    host_process_id != 0
+        && process_id == host_process_id
+        && !host_runtime_id.is_empty()
+        && runtime_id == host_runtime_id
+}
+
+/// Hit-test the host client-center point and walk at most `SCROLL_ANCESTOR_LIMIT`
+/// control-view ancestors. Returns the chain (hit first) only when an ancestor is
+/// proven to be the host element; otherwise the hit belongs to a covering window and
+/// must not be trusted (issue #95). Shared by the point probe and the subscription
+/// discovery so both apply the same boundary validation (issue #135 proposal 10).
+#[cfg(windows)]
+fn host_scroll_ancestor_chain(
     automation: &uiautomation::UIAutomation,
     hwnd_value: isize,
-) -> Option<ScrollState> {
-    use uiautomation::patterns::UIScrollPattern;
-    use uiautomation::types::{Handle as UiaHandle, Point};
+    host: &uiautomation::UIElement,
+) -> Option<Vec<uiautomation::UIElement>> {
+    use uiautomation::types::Point;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -97,51 +165,62 @@ fn query_uia_scroll_state_by_point(
     if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
         return None;
     }
-    let host_element = automation
-        .element_from_handle(UiaHandle::from(hwnd_value))
-        .ok()?;
     let hit = automation
         .element_from_point(Point::new(center.x, center.y))
         .ok()?;
-    // Occlusion-safe hit validation (issue #95): when another window covers the host
-    // center, element_from_point returns the COVERING window's tree — eagerly accepting
-    // its scroll pattern would misattribute a foreign scrollbar to the occluded host
-    // and break spatial anchoring. Walk the full chain first and only trust patterns
-    // on elements proven to live inside the host boundary.
-    let runtime_id_host = host_element.get_runtime_id().unwrap_or_default();
-    let process_id_host = host_element.get_process_id().unwrap_or(0);
+    let host_runtime_id = host.get_runtime_id().unwrap_or_default();
+    let host_process_id = host.get_process_id().unwrap_or(0);
     let walker = automation.get_control_view_walker().ok();
-    let mut chain: Vec<uiautomation::UIElement> = Vec::new();
+    let mut chain: Vec<uiautomation::UIElement> = Vec::with_capacity(SCROLL_ANCESTOR_LIMIT);
     let mut current = Some(hit);
-    let mut inside_host = false;
-    for _ in 0..14 {
+    while chain.len() < SCROLL_ANCESTOR_LIMIT {
         let Some(element) = current else { break };
-        let runtime_id_hit = element.get_runtime_id().unwrap_or_default();
-        let process_id_hit = element.get_process_id().unwrap_or(0);
-        // Both the automation runtime id AND the owning process must match the
-        // target hwnd (issue #95). A covering window can share a UIA provider shape
-        // or expose a stale runtime id; a PID mismatch must never contribute a
-        // foreign scrollbar reading to the occluded host.
-        let is_host = process_id_host != 0
-            && process_id_hit == process_id_host
-            && !runtime_id_hit.is_empty()
-            && runtime_id_hit == runtime_id_host;
+        let runtime_id = element.get_runtime_id().unwrap_or_default();
+        let process_id = element.get_process_id().unwrap_or(0);
+        let is_host = scroll_host_runtime_matches(
+            host_process_id,
+            &host_runtime_id,
+            process_id,
+            &runtime_id,
+        );
         chain.push(element);
         if is_host {
-            inside_host = true;
-            break;
+            return Some(chain);
         }
         current = match &walker {
             Some(walker) => walker.get_parent(chain.last()?).ok(),
             None => None,
         };
     }
-    if inside_host {
-        for element in &chain {
-            if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
-                if let Some(state) = scroll_state_from_pattern(&pattern) {
-                    return Some(state);
-                }
+    None
+}
+
+/// Fast path: the scrollable viewport of a document host almost always contains the host's
+/// client-center point, so element-from-point plus a short ancestor walk finds it in
+/// O(depth) cross-process calls instead of an O(tree) full-subtree scan. Dense hosts (a
+/// browser or a WPF document with hundreds of realized elements) take seconds for the
+/// subtree scan; this walk returns in milliseconds.
+#[cfg(windows)]
+fn query_uia_scroll_state_by_point(
+    automation: &uiautomation::UIAutomation,
+    hwnd_value: isize,
+) -> Option<ScrollState> {
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::Handle as UiaHandle;
+
+    let host_element = automation
+        .element_from_handle(UiaHandle::from(hwnd_value))
+        .ok()?;
+    // Occlusion-safe hit validation (issue #95): when another window covers the host
+    // center, element_from_point returns the COVERING window's tree — eagerly accepting
+    // its scroll pattern would misattribute a foreign scrollbar to the occluded host.
+    // The shared helper walks the chain and only yields it when the host boundary is
+    // proven, so patterns on foreign elements are never trusted.
+    let chain = host_scroll_ancestor_chain(automation, hwnd_value, &host_element)?;
+    for element in &chain {
+        if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
+            if let Some(state) = scroll_state_from_pattern(&pattern) {
+                return Some(state);
             }
         }
     }
@@ -178,48 +257,42 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     // scrollable document is a descendant pane. There may also be several scrollable panes
     // (for example browser sidebars plus the main document), so select the largest genuinely
     // scrollable provider rather than merely the first element advertising pattern support.
+    // One batched cache request replaces the per-candidate property/pattern RPC storm
+    // (issue #135 proposal 10): ProcessId, BoundingRectangle and the ScrollPattern plus
+    // its scroll-percent/view-size/scrollable fields all arrive with each element.
+    let cache_request = scroll_cache_request(&automation)?;
     let mut candidates = Vec::new();
-    if element.get_pattern::<UIScrollPattern>().is_ok() {
-        candidates.push(element.clone());
+    if let Ok(cached_host) = element.build_updated_cache(&cache_request) {
+        if cached_host.get_cached_pattern::<UIScrollPattern>().is_ok() {
+            candidates.push(cached_host);
+        }
     }
     let condition = automation
         .create_property_condition(UIProperty::IsScrollPatternAvailable, true.into(), None)
         .ok()?;
-    if let Ok(mut descendants) = element.find_all(TreeScope::Subtree, &condition) {
+    if let Ok(mut descendants) =
+        element.find_all_build_cache(TreeScope::Subtree, &condition, &cache_request)
+    {
         candidates.append(&mut descendants);
     }
     let mut best: Option<(i64, ScrollState)> = None;
     for candidate in candidates {
         // Descendants discovered through the host element should stay in the host
         // process; a cross-process child (embedded browser/provider) is not the
-        // occluded host's own scrollbar (issue #95).
-        if host_process_id != 0 && candidate.get_process_id().unwrap_or(0) != host_process_id {
+        // occluded host's own scrollbar (issue #95). All reads below are cache-only.
+        if host_process_id != 0
+            && candidate.get_cached_process_id().unwrap_or(0) as u32 != host_process_id
+        {
             continue;
         }
-        let Ok(pattern) = candidate.get_pattern::<UIScrollPattern>() else {
+        let Ok(pattern) = candidate.get_cached_pattern::<UIScrollPattern>() else {
             continue;
         };
-        let vertically_scrollable = pattern.is_vertically_scrollable().unwrap_or(false);
-        let horizontally_scrollable = pattern.is_horizontally_scrollable().unwrap_or(false);
-        if !vertically_scrollable && !horizontally_scrollable {
+        let Some(state) = scroll_state_from_cached_pattern(&pattern) else {
             continue;
-        }
-        let ratio = |percent: f64| {
-            (percent.is_finite() && percent >= 0.0).then_some((percent / 100.0) as f32)
-        };
-        let x_ratio = pattern.get_horizontal_scroll_percent().ok().and_then(ratio);
-        let y_ratio = pattern.get_vertical_scroll_percent().ok().and_then(ratio);
-        if x_ratio.is_none() && y_ratio.is_none() {
-            continue;
-        }
-        let state = ScrollState {
-            x_ratio,
-            y_ratio,
-            x_view_percent: pattern.get_horizontal_view_size().unwrap_or(100.0) as f32,
-            y_view_percent: pattern.get_vertical_view_size().unwrap_or(100.0) as f32,
         };
         let area = candidate
-            .get_bounding_rectangle()
+            .get_cached_bounding_rectangle()
             .map(|rect| i64::from(rect.get_width().max(0)) * i64::from(rect.get_height().max(0)))
             .unwrap_or(0);
         if best
@@ -232,6 +305,31 @@ fn query_uia_scroll_state(hwnd_value: isize) -> Option<ScrollState> {
     }
     let (_, state) = best?;
     Some(state)
+}
+
+/// Cache request shared by the fallback subtree scan (issue #135 proposal 10).
+#[cfg(windows)]
+fn scroll_cache_request(
+    automation: &uiautomation::UIAutomation,
+) -> Option<uiautomation::core::UICacheRequest> {
+    use uiautomation::patterns::UIPatternType;
+    use uiautomation::types::UIProperty;
+
+    let request = automation.create_cache_request().ok()?;
+    for property in [
+        UIProperty::ProcessId,
+        UIProperty::BoundingRectangle,
+        UIProperty::ScrollHorizontalScrollPercent,
+        UIProperty::ScrollVerticalScrollPercent,
+        UIProperty::ScrollHorizontalViewSize,
+        UIProperty::ScrollVerticalViewSize,
+        UIProperty::ScrollHorizontallyScrollable,
+        UIProperty::ScrollVerticallyScrollable,
+    ] {
+        request.add_property(property).ok()?;
+    }
+    request.add_pattern(UIPatternType::Scroll).ok()?;
+    Some(request)
 }
 
 /// Fast Win32 scrollbar probe first, then the richer UIA provider search as fallback.
@@ -279,6 +377,54 @@ fn no_scroll_backoff_ms(streak: u32) -> u64 {
 #[cfg(windows)]
 pub(crate) static SCROLL_CACHE_STATIC: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
 
+/// Throttle for dropping dead hwnds from the live-subscription set. Kept off the
+/// scroll-cache lock: `scroll_state_async` runs at IPC/overlay cadence, while the
+/// Win32 `IsWindow` sweep only needs to run occasionally (issue #135 proposal 10).
+#[cfg(windows)]
+const SUBSCRIBED_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+static SCROLL_SUBSCRIBED_SWEEP_LAST: OnceLock<Mutex<Option<StdInstant>>> = OnceLock::new();
+
+/// True when the dead-subscription sweep is due at `now`. Pure clock logic so the
+/// throttle can be unit-tested without touching Win32 state.
+#[cfg(windows)]
+fn subscribed_sweep_due(last_sweep: Option<StdInstant>, now: StdInstant) -> bool {
+    match last_sweep {
+        Some(last) => now.saturating_duration_since(last) >= SUBSCRIBED_SWEEP_INTERVAL,
+        None => true,
+    }
+}
+
+/// Drop hwnds whose window has gone away from the live-subscription set. Called
+/// before the scroll-cache lock and at most once per `SUBSCRIBED_SWEEP_INTERVAL`, so
+/// the hot path no longer runs `IsWindow` per call while holding the cache lock.
+#[cfg(windows)]
+fn sweep_dead_scroll_subscriptions() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() else {
+        return;
+    };
+    let last_sweep = SCROLL_SUBSCRIBED_SWEEP_LAST.get_or_init(|| Mutex::new(None));
+    let now = StdInstant::now();
+    match last_sweep.lock() {
+        Ok(mut last) => {
+            if !subscribed_sweep_due(*last, now) {
+                return;
+            }
+            *last = Some(now);
+        }
+        Err(_) => return,
+    }
+    if let Ok(mut set) = active.lock() {
+        set.retain(|hwnd| unsafe {
+            IsWindow(Some(HWND(*hwnd as *mut core::ffi::c_void))).as_bool()
+        });
+    }
+}
+
 #[cfg(windows)]
 /// Non-blocking last-known scroll state. A missing/stale entry refreshes on a worker so
 /// neither IPC nor overlay rendering ever waits on a cross-process UIA tree scan.
@@ -286,6 +432,9 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
     use std::time::{Duration, Instant};
 
     let cache = SCROLL_CACHE_STATIC.get_or_init(|| Mutex::new(ScrollCache::default()));
+    // Issue #135 proposal 10: the dead-window sweep is throttled and runs before the
+    // scroll-cache lock, never inside it.
+    sweep_dead_scroll_subscriptions();
     let mut should_refresh = false;
     let cached = if let Ok(mut cache) = cache.lock() {
         let cached = cache.entries.get(&hwnd_value).copied();
@@ -298,8 +447,9 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         // 33ms hot path, so a scrolling document doesn't cost a UIA tree scan
         // every frame.
         let subscribed = SCROLL_SUBSCRIBED_ACTIVE
-            .get()
-            .and_then(|set| set.lock().ok().map(|set| set.contains(&hwnd_value)))
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|set| set.contains(&hwnd_value))
             .unwrap_or(false);
         let no_scroll = cached.map(|(_, state)| state.is_none()).unwrap_or(false);
         let staleness_ms = if subscribed {
@@ -324,19 +474,6 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
         for hwnd in wedged {
             cache.pending.remove(&hwnd);
             cache.pending_since.remove(&hwnd);
-        }
-        // Drop the ACTIVE mark for closed hosts so they return to the 33ms path
-        // if the hwnd is reused; the subscription thread sweeps its keepalive on
-        // the next registration.
-        if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
-            if let Ok(mut set) = active.lock() {
-                set.retain(|hwnd| unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::IsWindow(
-                        Some(windows::Win32::Foundation::HWND(*hwnd as *mut core::ffi::c_void)),
-                    )
-                    .as_bool()
-                });
-            }
         }
         if stale && cache.pending.insert(hwnd_value) {
             cache.pending_since.insert(hwnd_value, Instant::now());
@@ -579,10 +716,9 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
         ));
         match registered {
             Ok(Ok(())) => {
-                if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
-                    if let Ok(mut set) = active.lock() {
-                        set.insert(hwnd_value);
-                    }
+                let active = SCROLL_SUBSCRIBED_ACTIVE.get_or_init(|| Mutex::new(HashSet::new()));
+                if let Ok(mut set) = active.lock() {
+                    set.insert(hwnd_value);
                 }
             }
             Ok(Err(e)) => eprintln!(
@@ -604,65 +740,19 @@ fn find_scrollable_element(
     host: &uiautomation::UIElement,
 ) -> Option<uiautomation::UIElement> {
     use uiautomation::patterns::UIScrollPattern;
-    use uiautomation::types::Point;
-    use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-
-    let hwnd = HWND(hwnd_value as *mut core::ffi::c_void);
-    let mut rect = windows::Win32::Foundation::RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
-        return None;
-    }
-    let mut center = POINT {
-        x: (rect.right - rect.left) / 2,
-        y: (rect.bottom - rect.top) / 2,
-    };
-    if !unsafe { ClientToScreen(hwnd, &mut center) }.as_bool() {
-        return None;
-    }
-    let hit = automation
-        .element_from_point(Point::new(center.x, center.y))
-        .ok()?;
-    let host_runtime = host.get_runtime_id().unwrap_or_default();
-    let host_pid = host.get_process_id().unwrap_or(0);
-    let walker = automation.get_control_view_walker().ok();
-    // Walk the element-from-point chain UP to the host FIRST, verifying both runtime
+    // Walk the element-from-point chain UP to the host first, verifying both runtime
     // id and process id (issue #95). Only patterns on elements proven inside the host
     // may be accepted: a covering window's scrollbar at the same screen point must
-    // never be attributed to the occluded host.
-    let mut chain: Vec<uiautomation::UIElement> = Vec::new();
-    let mut current = Some(hit);
-    let mut inside_host = false;
-    for _ in 0..14 {
-        let Some(element) = current else { break };
-        let runtime = element.get_runtime_id().unwrap_or_default();
-        let process_id = element.get_process_id().unwrap_or(0);
-        let is_host = host_pid != 0
-            && process_id == host_pid
-            && !host_runtime.is_empty()
-            && runtime == host_runtime;
-        chain.push(element);
-        if is_host {
-            inside_host = true;
-            break;
-        }
-        current = match &walker {
-            Some(walker) => walker.get_parent(chain.last()?).ok(),
-            None => None,
-        };
-    }
-    if !inside_host {
-        return None;
-    }
-    for element in chain {
-        if let Ok(pattern) = element.get_pattern::<UIScrollPattern>() {
-            if scroll_state_from_pattern(&pattern).is_some() {
-                return Some(element);
-            }
-        }
-    }
-    None
+    // never be attributed to the occluded host. The shared helper applies exactly the
+    // same boundary validation as the point probe (issue #135 proposal 10).
+    let chain = host_scroll_ancestor_chain(automation, hwnd_value, host)?;
+    chain.into_iter().find(|element| {
+        element
+            .get_pattern::<UIScrollPattern>()
+            .ok()
+            .and_then(|pattern| scroll_state_from_pattern(&pattern))
+            .is_some()
+    })
 }
 
 #[cfg(windows)]
@@ -689,7 +779,11 @@ fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::no_scroll_backoff_ms;
+    use super::{
+        no_scroll_backoff_ms, scroll_host_runtime_matches, scroll_state_from_values,
+        subscribed_sweep_due, SUBSCRIBED_SWEEP_INTERVAL,
+    };
+    use std::time::{Duration, Instant as StdInstant};
 
     #[test]
     fn no_scroll_backoff_grows_exponentially_and_caps() {
@@ -699,5 +793,70 @@ mod tests {
         assert_eq!(no_scroll_backoff_ms(4), 528);
         assert_eq!(no_scroll_backoff_ms(6), 2_000);
         assert_eq!(no_scroll_backoff_ms(50), 2_000);
+    }
+
+    #[test]
+    fn sweep_throttle_waits_the_full_interval() {
+        let start = StdInstant::now();
+        assert!(subscribed_sweep_due(None, start));
+        assert!(!subscribed_sweep_due(Some(start), start));
+        assert!(!subscribed_sweep_due(Some(start), start + Duration::from_millis(4_999)));
+        assert!(subscribed_sweep_due(Some(start), start + SUBSCRIBED_SWEEP_INTERVAL));
+        assert!(subscribed_sweep_due(Some(start), start + Duration::from_secs(12)));
+        // A clock that goes backwards must not force an early sweep (nor panic).
+        assert!(!subscribed_sweep_due(Some(start), start - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn scroll_state_from_values_matches_live_uia_math() {
+        let state = scroll_state_from_values(
+            true,
+            true,
+            Some(25.0),
+            Some(50.0),
+            Some(40.0),
+            Some(80.0),
+        )
+        .expect("scrollable state");
+        assert_eq!(state.x_ratio, Some(0.25));
+        assert_eq!(state.y_ratio, Some(0.5));
+        assert_eq!(state.x_view_percent, 40.0);
+        assert_eq!(state.y_view_percent, 80.0);
+    }
+
+    #[test]
+    fn scroll_state_from_values_defaults_missing_view_size_to_100() {
+        let state = scroll_state_from_values(true, false, Some(0.0), None, None, None)
+            .expect("vertically scrollable state");
+        assert_eq!(state.x_ratio, Some(0.0));
+        assert_eq!(state.y_ratio, None);
+        assert_eq!(state.x_view_percent, 100.0);
+        assert_eq!(state.y_view_percent, 100.0);
+    }
+
+    #[test]
+    fn scroll_state_from_values_rejects_non_scrollable_or_invalid_percent() {
+        assert!(
+            scroll_state_from_values(false, false, Some(10.0), Some(10.0), None, None).is_none()
+        );
+        assert!(
+            scroll_state_from_values(true, false, Some(f64::NAN), Some(-1.0), None, None)
+                .is_none()
+        );
+        let state = scroll_state_from_values(true, false, Some(-5.0), Some(100.0), None, None)
+            .expect("one valid axis is enough");
+        assert_eq!(state.x_ratio, None);
+        assert_eq!(state.y_ratio, Some(1.0));
+    }
+
+    #[test]
+    fn host_validation_requires_same_pid_and_nonempty_matching_runtime_id() {
+        let runtime = [42, 7];
+        assert!(scroll_host_runtime_matches(100, &runtime, 100, &runtime));
+        assert!(!scroll_host_runtime_matches(100, &runtime, 101, &runtime));
+        assert!(!scroll_host_runtime_matches(0, &runtime, 0, &runtime));
+        assert!(!scroll_host_runtime_matches(100, &[], 100, &[]));
+        assert!(!scroll_host_runtime_matches(100, &runtime, 100, &[42, 8]));
+        assert!(!scroll_host_runtime_matches(100, &runtime, 100, &[]));
     }
 }
