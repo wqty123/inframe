@@ -16,6 +16,7 @@ import type {
   NativeGazeCalibrationPoint,
   NativeGazeSample,
   NativeHotkeyEvent,
+  NativeInputGapResult,
   NativeObserveRequest,
   NativeObserveResult,
   NativeOcrWord,
@@ -36,6 +37,7 @@ export class Layer1RpcError extends Error {
   constructor(
     readonly code: number,
     message: string,
+    readonly data?: unknown,
   ) {
     super(message);
     this.name = 'Layer1RpcError';
@@ -182,6 +184,20 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     await this.call('layer1.act.rollback', { token });
   }
 
+  /** Monotonic physical-input sequence used for pipeline preemption (issue #114 Phase 2). */
+  async inputSequence(): Promise<{ readonly sequence: number }> {
+    const result = (await this.call('layer1.inputSequence', {})) as { sequence?: unknown };
+    if (typeof result?.sequence !== 'number' || !Number.isFinite(result.sequence)) {
+      throw new Layer1RpcError(-32000, 'layer1.inputSequence returned no numeric sequence');
+    }
+    return { sequence: result.sequence };
+  }
+
+  /** Controlled-foreground quiet-window check before a foreground action (issue #114 Phase 2). */
+  async inputGap(params: { quietForMs?: number; maxWaitMs?: number } = {}): Promise<NativeInputGapResult> {
+    return (await this.call('layer1.inputGap', params)) as NativeInputGapResult;
+  }
+
   async aiStatus(): Promise<NativeAiStatus> {
     return (await this.call('layer1.ai.status', {})) as NativeAiStatus;
   }
@@ -284,7 +300,7 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (!line) continue;
-      let message: { id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } };
+      let message: { id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } };
       try {
         message = JSON.parse(line) as typeof message;
       } catch {
@@ -300,6 +316,7 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
           new Layer1RpcError(
             typeof message.error.code === 'number' ? message.error.code : -32000,
             typeof message.error.message === 'string' ? message.error.message : 'layer1 RPC error',
+            message.error.data,
           ),
         );
       } else {
@@ -1474,6 +1491,20 @@ export class Layer1RuntimeConnector {
         }
       }
     }
+    if (native.externalWindowActivity?.length) {
+      this.runtime.ingestExternalWindowActivity(native.externalWindowActivity);
+    }
+    this.runtime.ingestObserveDiff(
+      native.uiaDiff !== undefined || native.diffSupported !== undefined
+        || native.diffFallback !== undefined || native.diffOccupation !== undefined
+        ? {
+            ...(native.uiaDiff !== undefined ? { uiaDiff: native.uiaDiff } : {}),
+            ...(native.diffSupported !== undefined ? { diffSupported: native.diffSupported } : {}),
+            ...(native.diffFallback !== undefined ? { diffFallback: native.diffFallback } : {}),
+            ...(typeof native.diffOccupation === 'number' ? { diffOccupation: native.diffOccupation } : {}),
+          }
+        : undefined,
+    );
     if (native.pointer) {
       this.runtime.attention.ingest({
         kind: 'pointer',

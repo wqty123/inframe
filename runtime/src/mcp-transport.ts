@@ -6,6 +6,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import type { ReversibleAction } from './types.js';
+import { ActError } from './types.js';
+import { ACT_ERROR_CODES } from './types.js';
 import { ExecutorError } from './executor.js';
 import {
   InframeRuntime,
@@ -21,6 +23,11 @@ import type {
   ObserveResult,
   PaintOp,
   RecallQuery,
+  PipelineStep,
+  PipelineFailure,
+  PipelineSuccess,
+  PipelineOnFail,
+  SceneCandidate,
 } from './types.js';
 
 export const UNIVERSAL_MCP_TOOL_NAMES = [
@@ -165,6 +172,8 @@ const observeInputSchema = z.object({
   sinceRev: z.number().int().nonnegative().optional(),
   viewMode: z.enum(['spotlight', 'delta', 'full']).optional(),
   tokenBudget: z.number().int().positive().max(10_000).optional(),
+  showDiff: z.boolean().optional(),
+  maxDiffNotifications: z.number().int().positive().max(1000).optional(),
 }).strict();
 
 const observeOutputSchema = z.object({
@@ -242,6 +251,9 @@ const observeOutputSchema = z.object({
   cognitiveBlockage: z.unknown().optional(),
   latencyTraces: z.array(z.unknown()).optional(),
   speculativeContext: z.unknown().optional(),
+  untrustedScreenContent: z.unknown().optional(),
+  diff: z.unknown().optional(),
+  externalWindowActivity: z.unknown().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
@@ -503,17 +515,84 @@ const actionOpSchema = z.object({
   payload: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
-const actInputSchema = z.object({
-  action: actionOpSchema,
-  withPreview: z.boolean().optional(),
-  nowTs: z.number().nonnegative().optional(),
-  trace: modelTimingHintSchema.optional(),
+export interface ActPolicy {
+  /** Expose controlled foreground fallback params (issue #114 Phase 2). */
+  readonly allowForeground?: boolean;
+  /** Expose raw system-input (SendInput) params. */
+  readonly allowSystemInput?: boolean;
+}
+
+export interface ResolvedActPolicy {
+  readonly allowForeground: boolean;
+  readonly allowSystemInput: boolean;
+}
+
+/** Resolve explicit policy first, then optional env defaults (default allow). */
+export function resolveActPolicy(policy: ActPolicy = {}): ResolvedActPolicy {
+  const envFlag = (name: string): boolean => {
+    const raw = process.env[name];
+    return raw === undefined ? true : raw !== '0' && raw.toLowerCase() !== 'false';
+  };
+  return {
+    allowForeground: policy.allowForeground ?? envFlag('INFRAME_ACT_ALLOW_FOREGROUND'),
+    allowSystemInput: policy.allowSystemInput ?? envFlag('INFRAME_ACT_ALLOW_SYSTEM_INPUT'),
+  };
+}
+
+const pipelineExpectSchema = z.object({
+  uiaNameContains: z.string().min(1).max(200).optional(),
+  roiChanged: z.boolean().optional(),
+  timeoutMs: z.number().int().nonnegative().max(30_000).optional(),
 }).strict();
 
+const pipelineStepSchema = z.object({
+  action: actionOpSchema,
+  expect: pipelineExpectSchema.optional(),
+  onFail: z.enum(['abort', 'fallback_next', 'yield_roi']).optional(),
+}).strict();
+
+/** Dynamic act schema: disallowed capability branches disappear from JSON Schema. */
+export function buildActInputSchema(policy: ActPolicy = {}) {
+  const resolved = resolveActPolicy(policy);
+  const shape: Record<string, z.ZodTypeAny> = {
+    action: actionOpSchema.optional(),
+    pipeline: z.array(pipelineStepSchema).min(1).max(16).optional(),
+    withPreview: z.boolean().optional(),
+    nowTs: z.number().nonnegative().optional(),
+    trace: modelTimingHintSchema.optional(),
+  };
+  if (resolved.allowForeground) {
+    shape.foreground = z.boolean().optional();
+    shape.inputGap = z.object({
+      quietForMs: z.number().int().nonnegative().max(30_000).optional(),
+      maxWaitMs: z.number().int().nonnegative().max(60_000).optional(),
+    }).strict().optional();
+  }
+  if (resolved.allowSystemInput) shape.systemInput = z.boolean().optional();
+  return z.object(shape).strict().superRefine((value, ctx) => {
+    const hasAction = value.action !== undefined;
+    const hasPipeline = value.pipeline !== undefined;
+    if (hasAction === hasPipeline) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'inframe.act requires exactly one of action or pipeline',
+        path: ['action'],
+      });
+    }
+  });
+}
+
 const actOutputSchema = z.object({
-  ok: z.literal(true),
-  actionId: z.string(),
+  ok: z.boolean(),
+  actionId: z.string().optional(),
   details: z.unknown().optional(),
+  completedSteps: z.number().int().nonnegative().optional(),
+  finalRev: z.number().int().nonnegative().optional(),
+  code: z.string().optional(),
+  failedStep: z.number().int().nonnegative().optional(),
+  onFail: z.enum(['abort', 'fallback_next', 'yield_roi']).optional(),
+  message: z.string().optional(),
+  yieldRoi: z.unknown().optional(),
 }).strict();
 
 const recallInputSchema = z.object({
@@ -559,6 +638,321 @@ export interface InframeMcpServerOptions {
   /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
   readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
   readonly maxToolInputElements?: number;
+  /** Issue #114 Phase 2: dynamic act schema policy (defaults allow both). */
+  readonly actPolicy?: ActPolicy;
+  /** Physical-input sequence source used to preempt pipelines before each step and commit. */
+  readonly inputSequence?: InputSequenceProvider;
+  /** Latest scene candidates for the deterministic `uiaNameContains` expectation. */
+  readonly getSceneCandidates?: () => readonly SceneCandidate[] | Promise<readonly SceneCandidate[]>;
+  /** Local ROI-change observation hook; unavailable when omitted. */
+  readonly roiChanged?: (step: PipelineStep, index: number) => boolean | Promise<boolean>;
+  /** Optional bounded local ROI snapshot returned by `onFail: 'yield_roi'`. */
+  readonly yieldRoi?: (context: PipelineYieldRoiContext) => PipelineYieldRoiExtra | Promise<PipelineYieldRoiExtra>;
+  /** Optional quiet-window probe before a caller opts into controlled foreground input. */
+  readonly inputGap?: (params: { quietForMs?: number; maxWaitMs?: number }) =>
+    { readonly status: string; readonly ready?: boolean } | Promise<{ readonly status: string; readonly ready?: boolean }>;
+}
+
+export type InputSequenceValue = number | { readonly sequence: number } | null | undefined;
+export type InputSequenceProvider = () => InputSequenceValue | Promise<InputSequenceValue>;
+
+export interface PipelineYieldRoiContext {
+  readonly step: PipelineStep;
+  readonly index: number;
+  readonly reason: string;
+}
+
+export interface PipelineYieldRoiExtra {
+  readonly rect?: Rect;
+  readonly snapshot?: unknown;
+}
+
+export interface ActionPipelineOptions {
+  readonly withPreview?: boolean;
+  readonly nowTs?: number;
+  readonly inputSequence?: InputSequenceProvider;
+  readonly getSceneCandidates?: () => readonly SceneCandidate[] | Promise<readonly SceneCandidate[]>;
+  readonly roiChanged?: (step: PipelineStep, index: number) => boolean | Promise<boolean>;
+  readonly yieldRoi?: (context: PipelineYieldRoiContext) => PipelineYieldRoiExtra | Promise<PipelineYieldRoiExtra>;
+}
+
+function inputSequenceNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value && typeof value === 'object') {
+    const sequence = (value as { sequence?: unknown }).sequence;
+    if (typeof sequence === 'number' && Number.isFinite(sequence)) return sequence;
+  }
+  return undefined;
+}
+
+async function readInputSequence(provider?: InputSequenceProvider): Promise<number | undefined> {
+  if (!provider) return undefined;
+  try {
+    return inputSequenceNumber(await provider());
+  } catch {
+    // Older daemons lack layer1.inputSequence: degrade to no runtime preemption check.
+    return undefined;
+  }
+}
+
+function semanticCodeToken(raw: string): string | undefined {
+  const normalized = raw.trim().toUpperCase().replace(/[.\-\s]+/g, '_');
+  for (const code of ACT_ERROR_CODES) {
+    if (normalized === code || normalized.includes(code)) return code;
+  }
+  if (normalized.includes('WINDOWTHOUSANDTHS') || normalized.includes('WINDOW_THOUSANDTHS') || normalized.includes('COORDINATE_OUT_OF_BOUNDS')) return 'COORDINATE_OUT_OF_BOUNDS';
+  if (normalized.includes('TARGET_INVALID') || normalized.includes('TARGET_STALE')) return 'TARGET_STALE';
+  if (normalized.includes('PERMISSION_DENIED')) return 'PERMISSION_DENIED';
+  if (normalized === 'PREEMPTED' || normalized === 'INPUT_NACK' || normalized === 'INPUT_PREEMPTED'
+    || normalized.includes('INPUT_NACK') || normalized.includes('INPUT_PREEMPTED')) return 'USER_ACTIVE';
+  return undefined;
+}
+
+/** Map common driver/executor errors to a machine-readable strong semantic code. */
+export function actErrorCodeFromError(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const record = error as {
+    code?: unknown; message?: unknown; data?: unknown; cause?: unknown;
+  };
+  if (typeof record.code === 'string') {
+    const mapped = semanticCodeToken(record.code);
+    if (mapped) return mapped;
+  }
+  const data = record.data;
+  if (typeof data === 'string') {
+    const mapped = semanticCodeToken(data);
+    if (mapped) return mapped;
+  } else if (data && typeof data === 'object') {
+    const dataRecord = data as Record<string, unknown>;
+    for (const key of ['code', 'errorCode', 'reasonCode', 'kind', 'reason']) {
+      const value = dataRecord[key];
+      if (typeof value === 'string') {
+        const mapped = semanticCodeToken(value);
+        if (mapped) return mapped;
+      }
+    }
+  }
+  if (typeof record.message === 'string') {
+    const mapped = semanticCodeToken(record.message);
+    if (mapped) return mapped;
+    if (/input\.nack|input\.preempt/i.test(record.message)) return 'USER_ACTIVE';
+  }
+  if (typeof record.code === 'string' && record.code.length > 0) return record.code;
+  if (record.cause !== undefined) return actErrorCodeFromError(record.cause);
+  return undefined;
+}
+
+/** Wrap a throwable driver error in ActError with a code prefix when a semantic code is known. */
+export function normalizeActError(error: unknown): unknown {
+  if (error instanceof ActError) return error;
+  const code = actErrorCodeFromError(error);
+  if (!code) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  return new ActError(code, message.startsWith(code) ? message : `${code}: ${message}`);
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function failedPipeline(
+  runtime: InframeRuntime,
+  code: string,
+  message: string,
+  completedSteps: number,
+  failedStep: number,
+  onFail: PipelineOnFail | undefined,
+  yieldRoi?: PipelineFailure['yieldRoi'],
+): PipelineFailure {
+  return {
+    ok: false,
+    code,
+    completedSteps,
+    failedStep,
+    ...(onFail !== undefined ? { onFail } : {}),
+    message,
+    finalRev: runtime.stateRevision,
+    ...(yieldRoi ? { yieldRoi } : {}),
+  };
+}
+
+/**
+ * Bounded declarative pipeline runner (issue #114 Phase 2). Each step runs through
+ * runtime.act -> ReversibleExecutor -> RuntimeActionDriver (trace + confirm flow).
+ * Success intentionally returns only {ok, completedSteps, finalRev}.
+ */
+export async function runActionPipeline(
+  runtime: InframeRuntime,
+  actionDriver: RuntimeActionDriver,
+  pipeline: readonly PipelineStep[],
+  options: ActionPipelineOptions = {},
+): Promise<PipelineSuccess | PipelineFailure> {
+  if (pipeline.length === 0 || pipeline.length > 16) {
+    return failedPipeline(runtime, 'INVALID_PIPELINE', 'pipeline must contain 1..16 steps', 0, 0, undefined);
+  }
+  const baselineSequence = await readInputSequence(options.inputSequence);
+  const baseline = baselineSequence;
+  let completedSteps = 0;
+
+  const makeYield = async (step: PipelineStep, index: number, reason: string): Promise<PipelineFailure['yieldRoi']> => {
+    let extra: PipelineYieldRoiExtra = {};
+    if (options.yieldRoi) {
+      try {
+        extra = await options.yieldRoi({ step, index, reason }) ?? {};
+      } catch {
+        extra = {};
+      }
+    }
+    return {
+      kind: 'roi',
+      bounded: true,
+      step: index,
+      reason,
+      ...(extra.rect ? { rect: extra.rect } : {}),
+      ...(extra.snapshot !== undefined ? { snapshot: extra.snapshot } : {}),
+    };
+  };
+
+  for (let index = 0; index < pipeline.length; index += 1) {
+    const step = pipeline[index]!;
+    const onFail = step.onFail;
+    // Pre-step physical-input check: any user activity aborts remaining work.
+    if (baseline !== undefined) {
+      const nowSeq = await readInputSequence(options.inputSequence);
+      if (nowSeq !== undefined && nowSeq !== baseline) {
+        return failedPipeline(runtime, 'USER_ACTIVE', `input.preempted before step ${index}`, completedSteps, index, onFail);
+      }
+    }
+
+    const committedBefore = runtime.executor.committedCount;
+    let stepState: unknown;
+    const checkSequence = async (phase: string): Promise<void> => {
+      if (baseline === undefined) return;
+      const nowSeq = await readInputSequence(options.inputSequence);
+      if (nowSeq !== undefined && nowSeq !== baseline) {
+        throw new ActError('USER_ACTIVE', `USER_ACTIVE: input.preempted ${phase}`);
+      }
+    };
+    const guardedDriver: RuntimeActionDriver = {
+      prepare: async (op) => {
+        const state = await actionDriver.prepare(op);
+        stepState = state;
+        return state;
+      },
+      ...(actionDriver.preview
+        ? { preview: async (op: ActionOp, state: unknown) => {
+            await checkSequence('before preview');
+            await actionDriver.preview!(op, state);
+          } }
+        : {}),
+      commit: async (op, state) => {
+        await checkSequence('before commit');
+        await actionDriver.commit(op, state);
+      },
+      rollback: async (op, state) => {
+        await actionDriver.rollback(op, state);
+      },
+    };
+
+    try {
+      await runtime.act(createDriverBackedAction(step.action, guardedDriver), options.withPreview ?? false, options.nowTs ?? Date.now());
+    } catch (error) {
+      const code = actErrorCodeFromError(error) ?? 'ACTION_FAILED';
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === 'USER_ACTIVE' || onFail === undefined || onFail === 'abort') {
+        return failedPipeline(runtime, code, message, completedSteps, index, onFail);
+      }
+      if (onFail === 'fallback_next') continue;
+      const yieldRoi = await makeYield(step, index, message);
+      return failedPipeline(runtime, code, message, completedSteps, index, onFail, yieldRoi);
+    }
+
+    if (step.expect) {
+      const expect = step.expect;
+      const timeoutMs = expect.timeoutMs ?? 0;
+      const deadline = Date.now() + timeoutMs;
+      let matched = false;
+      let reason = 'expectation failed';
+      let preempted = false;
+      for (;;) {
+        if (baseline !== undefined) {
+          const nowSeq = await readInputSequence(options.inputSequence);
+          if (nowSeq !== undefined && nowSeq !== baseline) {
+            preempted = true;
+            break;
+          }
+        }
+        matched = true;
+        if (expect.uiaNameContains !== undefined) {
+          let candidates: readonly SceneCandidate[] = [];
+          try {
+            candidates = options.getSceneCandidates
+              ? await options.getSceneCandidates()
+              : runtime.latestSceneCandidates();
+          } catch {
+            candidates = [];
+          }
+          const needle = expect.uiaNameContains.toLowerCase();
+          const found = candidates.some((candidate) =>
+            candidate.label.toLowerCase().includes(needle)
+            || (typeof candidate.text === 'string' && candidate.text.toLowerCase().includes(needle)));
+          if (!found) {
+            matched = false;
+            reason = `uiaNameContains(${JSON.stringify(expect.uiaNameContains)}) not found`;
+          }
+        }
+        if (matched && expect.roiChanged !== undefined) {
+          if (!options.roiChanged) {
+            matched = false;
+            reason = 'roiChanged unavailable (no local hook configured)';
+          } else {
+            let changed = false;
+            try {
+              changed = (await options.roiChanged(step, index)) === true;
+            } catch {
+              changed = false;
+            }
+            if (changed !== expect.roiChanged) {
+              matched = false;
+              reason = `roiChanged expected ${String(expect.roiChanged)} but observed ${String(changed)}`;
+            }
+          }
+        }
+        if (matched) break;
+        if (Date.now() >= deadline) break;
+        await delayMs(Math.max(1, Math.min(25, deadline - Date.now())));
+      }
+      if (preempted) {
+        return failedPipeline(runtime, 'USER_ACTIVE', `USER_ACTIVE: input.preempted while waiting for step ${index}`, completedSteps, index, onFail);
+      }
+      if (!matched) {
+        const effectiveOnFail = onFail ?? 'abort';
+        if (effectiveOnFail === 'fallback_next') continue;
+        if (effectiveOnFail === 'yield_roi') {
+          const yieldRoi = await makeYield(step, index, reason);
+          return failedPipeline(runtime, 'YIELD_ROI', reason, completedSteps, index, effectiveOnFail, yieldRoi);
+        }
+        // Abort: best-effort rollback of the just-committed reversible step.
+        let rollbackFailure: string | undefined;
+        try {
+          if (runtime.executor.committedCount > committedBefore) await runtime.executor.rollbackLast();
+          else if (stepState !== undefined) await actionDriver.rollback(step.action, stepState);
+        } catch (rollbackError) {
+          rollbackFailure = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+        }
+        return failedPipeline(
+          runtime,
+          'EXPECTATION_FAILED',
+          rollbackFailure ? `${reason}; rollback failed: ${rollbackFailure}` : reason,
+          completedSteps,
+          index,
+          effectiveOnFail,
+        );
+      }
+    }
+    completedSteps += 1;
+  }
+  return { ok: true, completedSteps, finalRev: runtime.stateRevision };
 }
 
 /** Mounts the four universal Inframe primitives onto an official MCP server instance. */
@@ -568,6 +962,8 @@ export function registerInframeMcpTools(
   options: InframeMcpServerOptions = {},
 ): void {
   const actionDriver = options.actionDriver ?? new UnsupportedRuntimeActionDriver();
+  // Issue #114 Phase 2: capability policy shapes the model-visible act JSON Schema.
+  const actInputSchema = buildActInputSchema(options.actPolicy);
   // Serialized native paint dispatch queue (issue #115): concurrent inframe.paint calls
   // may be answered out of order by the MCP transport, but the daemon must observe them
   // in arrival order. Every sink invocation chains onto the previous one; failures are
@@ -687,11 +1083,40 @@ export function registerInframeMcpTools(
       outputSchema: actOutputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
-    async ({ action, withPreview, nowTs, trace }) => {
+    async (args) => {
+      const { action, pipeline, withPreview, nowTs, trace, inputGap } = args as unknown as {
+        action?: ActionOp; pipeline?: PipelineStep[]; withPreview?: boolean; nowTs?: number;
+        trace?: z.infer<typeof modelTimingHintSchema>;
+        foreground?: boolean; systemInput?: boolean; inputGap?: { quietForMs?: number; maxWaitMs?: number };
+      };
       const interactionId = `act:${randomUUID()}`;
       return runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
+      if (inputGap) {
+        // Only consumed when the caller explicitly opts into a controlled foreground
+        // fallback. A busy/active quiet-window returns strong code USER_ACTIVE before
+        // any action bytes are dispatched (issue #114 Phase 2).
+        const gap = options.inputGap ? await options.inputGap(inputGap) : undefined;
+        if (!gap) {
+          return jsonToolResult({ ok: false, code: 'FOREGROUND_REQUIRED', message: 'inputGap provider unavailable' });
+        }
+        if (gap.status !== 'READY' || gap.ready === false) {
+          return jsonToolResult({ ok: false, code: 'USER_ACTIVE', message: `inputGap ${gap.status}` });
+        }
+      }
+      if (pipeline !== undefined) {
+        const result = await runActionPipeline(runtime, actionDriver, pipeline, {
+          ...(withPreview !== undefined ? { withPreview } : {}),
+          ...(nowTs !== undefined ? { nowTs } : {}),
+          ...(options.inputSequence ? { inputSequence: options.inputSequence } : {}),
+          ...(options.getSceneCandidates ? { getSceneCandidates: options.getSceneCandidates } : {}),
+          ...(options.roiChanged ? { roiChanged: options.roiChanged } : {}),
+          ...(options.yieldRoi ? { yieldRoi: options.yieldRoi } : {}),
+        });
+        return jsonToolResult(result as unknown as Record<string, unknown>);
+      }
+      if (!action) throw new ActError('INVALID_ACTION', 'inframe.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
       let details: unknown;
       if (op.kind.startsWith('spatial.')) {
@@ -937,7 +1362,11 @@ export function registerInframeMcpTools(
           metadata: payload,
         });
       } else {
-        await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
+        try {
+          await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
+        } catch (error) {
+          throw normalizeActError(error);
+        }
       }
       return jsonToolResult({ ok: true, actionId: action.id, ...(details === undefined ? {} : { details }) });
       });

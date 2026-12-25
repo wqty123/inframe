@@ -875,7 +875,14 @@ impl Layer1Daemon {
             #[cfg(windows)]
             METHOD_ACT_PREPARE => {
                 match serde_json::from_value::<ActionOp>(request.params.clone()) {
-                    Ok(op) => match self.actions.prepare(&op) {
+                    Ok(op) => {
+                        // Arm the 30s WindowInputMonitor for an explicit act target (issue #114 Phase 2).
+                        if let Some(hwnd) = op.payload.get("targetHwnd").and_then(Value::as_i64) {
+                            if hwnd > 0 {
+                                self.sense.note_target_hwnd(hwnd as isize);
+                            }
+                        }
+                        match self.actions.prepare(&op) {
                         Ok(token) => {
                             if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
                                 sequences.insert(
@@ -894,7 +901,8 @@ impl Layer1Daemon {
                             )
                         }
                         Err(err) => RpcResponse::err(id, -32012, err),
-                    },
+                        }
+                    }
                     Err(err) => RpcResponse::err(
                         id,
                         -32602,
@@ -936,6 +944,7 @@ impl Layer1Daemon {
                             code: -32014,
                             message: "input.nack".into(),
                             data: Some(serde_json::json!({
+                                "code": "USER_ACTIVE",
                                 "kind": "physical_input",
                                 "reason": "physical input preempted prepared action before commit"
                             })),
@@ -955,6 +964,26 @@ impl Layer1Daemon {
                             }
                         }
                         RpcResponse::ok(id, serde_json::json!({"ok": true}))
+                    }
+                    Err(err) if err.contains(crate::act::WINDOW_CHANGED_CODE) => {
+                        if request.method.as_str() != METHOD_ACT_PREVIEW {
+                            if let Ok(mut sequences) = self.prepared_input_sequences.lock() {
+                                sequences.remove(&token);
+                            }
+                        }
+                        RpcResponse {
+                            jsonrpc: "2.0".into(),
+                            id,
+                            result: None,
+                            error: Some(crate::protocol::RpcError {
+                                code: -32016,
+                                message: "WINDOW_CHANGED".into(),
+                                data: Some(serde_json::json!({
+                                    "code": "WINDOW_CHANGED",
+                                    "reason": err,
+                                })),
+                            }),
+                        }
                     }
                     Err(err) if err.contains("input.nack") => RpcResponse {
                         jsonrpc: "2.0".into(),
@@ -1166,6 +1195,58 @@ impl Layer1Daemon {
                 RpcResponse::ok(
                     id,
                     serde_json::to_value(crate::monitors::enumerate_monitors())
+                        .unwrap_or(Value::Null),
+                )
+            }
+            "layer1.inputSequence" => RpcResponse::ok(
+                id,
+                serde_json::json!({"sequence": self.input_preemption.sequence()}),
+            ),
+            "layer1.inputGap" => {
+                // Issue #114 Phase 2: controlled Tier 3 foreground fallback gate.
+                use crate::input_preemption::{
+                    last_physical_input_ms, now_ms, InputGapOutcome, INPUT_GAP_DEFAULT_MAX_WAIT_MS,
+                    INPUT_GAP_DEFAULT_QUIET_MS, INPUT_GAP_MAX_WAIT_MS,
+                };
+                let quiet_for_ms = request
+                    .params
+                    .get("quietForMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(INPUT_GAP_DEFAULT_QUIET_MS);
+                let requested_max_wait_ms = request
+                    .params
+                    .get("maxWaitMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(INPUT_GAP_DEFAULT_MAX_WAIT_MS);
+                let max_wait_ms = requested_max_wait_ms.min(INPUT_GAP_MAX_WAIT_MS);
+                let started_ms = now_ms();
+                let outcome = self
+                    .input_preemption
+                    .wait_for_input_gap(quiet_for_ms, max_wait_ms);
+                let last_input_ms = last_physical_input_ms();
+                let last_input_age_ms = if last_input_ms == 0 {
+                    Value::Null
+                } else {
+                    serde_json::json!(now_ms().saturating_sub(last_input_ms))
+                };
+                RpcResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "status": outcome.wire(),
+                        "ready": outcome == InputGapOutcome::Ready,
+                        "quietForMs": quiet_for_ms,
+                        "maxWaitMs": max_wait_ms,
+                        "waitedMs": now_ms().saturating_sub(started_ms),
+                        "sequence": self.input_preemption.sequence(),
+                        "lastInputAgeMs": last_input_age_ms,
+                    }),
+                )
+            }
+            "layer1.childSession.enable" => {
+                // Issue #90: explicit opt-in only; the probe above stays read-only.
+                RpcResponse::ok(
+                    id,
+                    serde_json::to_value(crate::child_session::enable_child_sessions())
                         .unwrap_or(Value::Null),
                 )
             }
