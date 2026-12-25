@@ -56,6 +56,19 @@ interface CommittedAction {
 interface LaneState {
   preemptGeneration: number;
   readonly committed: CommittedAction[];
+  /** FIFO of execute() calls waiting for this lane's single execution slot. */
+  readonly queue: QueuedExecution[];
+  /** True while one queued execute() call owns the lane's execution slot. */
+  running: boolean;
+}
+
+interface QueuedExecution {
+  readonly actionId: string;
+  /** Lane preemption generation captured when this call was queued. */
+  readonly generation: number;
+  readonly run: () => Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (err: unknown) => void;
 }
 
 /** Per-lane rollback bound (previously the bound of the single global stack). */
@@ -92,6 +105,8 @@ function resolveExecuteSelection(
  * - Hard-protected targets (`password_field`, `secure_input`) are always blocked
  * - Physical user preemption immediately aborts and rolls back LIFO, per lane
  * - Preempting one lane (a window or child session) never invalidates another lane
+ * - Concurrent execute() calls on one lane are a strict async FIFO queue (one
+ *   prepare→commit→rollback lifecycle at a time); other lanes run concurrently
  */
 export class ReversibleExecutor {
   /** Per-lane committed stacks and preemption generations. */
@@ -149,7 +164,74 @@ export class ReversibleExecutor {
     }
 
     const laneState = this.getOrCreateLane(laneId);
-    const gen = laneState.preemptGeneration;
+    // Queue per lane: the preemption generation is captured at enqueue time so a
+    // preemption between enqueue and dequeue aborts the waiting call unredeemed.
+    return this.enqueueLaneExecution(laneState, action, withPreview, laneState.preemptGeneration);
+  }
+
+  private enqueueLaneExecution(
+    laneState: LaneState,
+    action: ReversibleAction,
+    withPreview: boolean,
+    generation: number,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      laneState.queue.push({
+        actionId: action.op.id,
+        generation,
+        run: () => this.runLaneExecution(laneState, action, withPreview, generation),
+        resolve,
+        reject,
+      });
+      this.pumpLane(laneState);
+    });
+  }
+
+  /** Start the next queued call when this lane has no execution slot in use. */
+  private pumpLane(laneState: LaneState): void {
+    if (laneState.running) return;
+    for (;;) {
+      const next = laneState.queue.shift();
+      if (!next) return;
+      if (next.generation !== laneState.preemptGeneration) {
+        next.reject(new ExecutorError('PREEMPTED', `Action "${next.actionId}" preempted while queued`));
+        continue;
+      }
+      laneState.running = true;
+      void (async () => {
+        try {
+          await next.run();
+          next.resolve();
+        } catch (err) {
+          next.reject(err);
+        } finally {
+          laneState.running = false;
+          this.pumpLane(laneState);
+        }
+      })();
+      return;
+    }
+  }
+
+  /** Reject every execute() call still waiting for this lane's execution slot. */
+  private cancelQueuedLaneExecutions(laneState: LaneState): number {
+    if (laneState.queue.length === 0) return 0;
+    const queued = laneState.queue.splice(0);
+    for (const task of queued) {
+      task.reject(
+        new ExecutorError('PREEMPTED', `Action "${task.actionId}" preempted while queued on its lane`),
+      );
+    }
+    return queued.length;
+  }
+
+  /** One dequeued lane execution: the original prepare → preview → confirm → commit → rollback lifecycle. */
+  private async runLaneExecution(
+    laneState: LaneState,
+    action: ReversibleAction,
+    withPreview: boolean,
+    gen: number,
+  ): Promise<void> {
     await action.prepare();
     // Issue #105/#112: prepare() has handed us a native PreparedAction token. From
     // this instant every exit path — preemption, rejection, preview/commit failure —
@@ -247,12 +329,16 @@ export class ReversibleExecutor {
   async preemptLane(laneId: LaneId = DEFAULT_LANE_ID): Promise<number> {
     const lane = this.getOrCreateLane(normalizeLaneId(laneId));
     lane.preemptGeneration += 1;
+    this.cancelQueuedLaneExecutions(lane);
     return this.rollbackEntries(lane.committed.splice(0).reverse());
   }
 
   /** Called on global physical user preemption / Escape: invalidates all in-flight actions and rolls back every lane LIFO. */
   async preemptAndRollbackAll(): Promise<number> {
-    for (const lane of this.lanes.values()) lane.preemptGeneration += 1;
+    for (const lane of this.lanes.values()) {
+      lane.preemptGeneration += 1;
+      this.cancelQueuedLaneExecutions(lane);
+    }
     return this.rollbackEntries(this.takeAllCommitted());
   }
 
@@ -285,7 +371,7 @@ export class ReversibleExecutor {
   private getOrCreateLane(laneId: string): LaneState {
     let lane = this.lanes.get(laneId);
     if (!lane) {
-      lane = { preemptGeneration: 0, committed: [] };
+      lane = { preemptGeneration: 0, committed: [], queue: [], running: false };
       this.lanes.set(laneId, lane);
     }
     return lane;

@@ -1,5 +1,6 @@
 use crate::ai::{SegmentationMaskLowRes, TightBbox};
 use crate::ai_service::AiService;
+use crate::capture_stream::{accept_roi_capture, CaptureQpcSampler, CaptureStreamState};
 #[cfg(windows)]
 use crate::protocol::{
     ActPrepareResult, ActionOp, METHOD_ACT_COMMIT, METHOD_ACT_PREPARE, METHOD_ACT_PREVIEW,
@@ -26,6 +27,11 @@ use std::time::Duration;
 /// sends `\n` could allocate until the daemon OOMs. Oversized lines are rejected and the
 /// connection is dropped with the partial buffer freed.
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Pending-event capacity for the metadata-only ROI capture stream (#156).
+const CAPTURE_STREAM_PENDING_LIMIT: usize = 256;
+/// Upper bound on events returned by one `layer1.captureStream.poll` call.
+const CAPTURE_STREAM_POLL_MAX_EVENTS: usize = 256;
 
 /// Promptness bound for the `observe` long-poll wait when a producer does not signal the
 /// wakeup bus. Producers that call [`notify_observe_event`] wake the waiter immediately.
@@ -312,6 +318,9 @@ pub struct Layer1Daemon {
     pub sense: crate::sense::SenseHandle,
     pub ai: std::sync::Arc<AiService>,
     pub shared_memory: crate::shared_memory::SharedMemoryBroker,
+    /// Metadata-only ROI capture stream (#156): every `layer1.capture.roi` frame
+    /// advances this state with five QPC stage ticks and a zero-copy payload ref.
+    capture_stream: Mutex<CaptureStreamState>,
     pub input_preemption: crate::input_preemption::InputPreemptionMonitor,
     #[cfg(windows)]
     pub actions: crate::act::ActionExecutor,
@@ -731,6 +740,7 @@ impl Layer1Daemon {
             sense,
             ai: std::sync::Arc::new(AiService::start_from_env()),
             shared_memory: crate::shared_memory::SharedMemoryBroker::new(),
+            capture_stream: Mutex::new(CaptureStreamState::new(CAPTURE_STREAM_PENDING_LIMIT)),
             input_preemption,
             #[cfg(windows)]
             actions: crate::act::ActionExecutor::new(),
@@ -1301,12 +1311,17 @@ impl Layer1Daemon {
                         // sees, including WebView2 composition content that WGC cannot capture),
                         // which makes it the automated visual-verification channel for L1 cards.
                         let bitblt_response = |id: u64| -> RpcResponse {
-                            match crate::bitblt_capture::bitblt_roi(
+                            // grab stage: sampled immediately before the BitBlt call.
+                            let mut qpc = CaptureQpcSampler::start();
+                            let captured = crate::bitblt_capture::bitblt_roi(
                                 roi.x,
                                 roi.y,
                                 roi.width as u32,
                                 roi.height as u32,
-                            ) {
+                            );
+                            // copy stage: the backend has returned the ROI pixel buffer.
+                            let _ = qpc.advance();
+                            match captured {
                                 Ok(frame) => self.publish_roi_response(
                                     id,
                                     frame.width,
@@ -1315,6 +1330,7 @@ impl Layer1Daemon {
                                     roi.y,
                                     0,
                                     &frame.bgra,
+                                    qpc,
                                 ),
                                 Err(err) => RpcResponse::err(id, -32023, err),
                             }
@@ -1322,6 +1338,8 @@ impl Layer1Daemon {
                         if params.renderer.as_deref() == Some("gdi") {
                             return bitblt_response(id);
                         }
+                        // grab stage: sampled immediately before the WGC ROI lookup.
+                        let mut qpc = CaptureQpcSampler::start();
                         match self.sense.latest_roi_frame(roi) {
                             // Multi-monitor gap (issue #75): the WGC session covers one
                             // monitor — ROIs outside it are a blind spot. BitBlt reads the
@@ -1338,6 +1356,8 @@ impl Layer1Daemon {
                                 bitblt_response(id)
                             }
                             Ok(Some((frame, origin_x, origin_y))) => {
+                                // copy stage: latest_roi_frame handed back the ROI pixels.
+                                let _ = qpc.advance();
                                 let frame_seq = self
                                     .sense
                                     .latest_capture_meta()
@@ -1353,6 +1373,7 @@ impl Layer1Daemon {
                                     origin_y,
                                     frame_seq,
                                     &frame.bgra,
+                                    qpc,
                                 )
                             }
                         }
@@ -1363,6 +1384,22 @@ impl Layer1Daemon {
                         format!("invalid layer1.capture.roi params: {err}"),
                     ),
                 }
+            }
+            // Read-only metadata poll for the ROI capture stream (#156). Drains at
+            // most `maxEvents` pending Frame/Diff/Padding envelopes; no pixels move.
+            "layer1.captureStream.poll" => {
+                let limit = request
+                    .params
+                    .get("maxEvents")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(64)
+                    .clamp(1, CAPTURE_STREAM_POLL_MAX_EVENTS as u64)
+                    as usize;
+                let mut state = self
+                    .capture_stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                RpcResponse::ok(id, poll_capture_stream_value(&mut state, limit))
             }
             "layer1.monitors" => {
                 RpcResponse::ok(
@@ -1601,8 +1638,12 @@ impl Layer1Daemon {
         self.handle_rpc_for_client(request, shutdown, client_id)
     }
 
-    /// Publishes a captured ROI frame to shared memory and wraps it in the RPC
-    /// response shape shared by the WGC and BitBlt capture paths.
+    /// Publishes a captured ROI frame to shared memory, advances the metadata-only
+    /// capture stream (#156), and wraps both in the RPC response shape shared by the
+    /// WGC and BitBlt capture paths.
+    ///
+    /// `qpc` has already recorded `grab` and `copy`; the remaining `encode` (after
+    /// the shared-memory publication), `diff` and `publish` stages are sampled here.
     #[allow(clippy::too_many_arguments)]
     fn publish_roi_response(
         &self,
@@ -1613,6 +1654,7 @@ impl Layer1Daemon {
         origin_y: i32,
         frame_seq: u64,
         bgra: &[u8],
+        mut qpc: CaptureQpcSampler,
     ) -> RpcResponse {
         match self.shared_memory.publish(
             "capture-roi",
@@ -1624,10 +1666,47 @@ impl Layer1Daemon {
             frame_seq,
             bgra,
         ) {
-            Ok(shared) => RpcResponse::ok(
-                id,
-                serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null),
-            ),
+            Ok(shared) => {
+                // encode stage: shared_memory.publish has written the payload and
+                // seqlock header into the mapping the descriptor names.
+                let _ = qpc.advance();
+                // diff stage: the ROI payload is complete for `roi` (no incremental
+                // changed rectangles), so this stage only records its QPC tick.
+                let _ = qpc.advance();
+                // publish stage: sampled just before the envelope is enqueued.
+                let _ = qpc.advance();
+                let ticks = qpc.finish();
+                let mut value =
+                    serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null);
+                let mut state = self
+                    .capture_stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match accept_roi_capture(
+                    &mut state,
+                    0,
+                    ticks,
+                    origin_x,
+                    origin_y,
+                    width,
+                    height,
+                    bgra.len(),
+                ) {
+                    Ok(frame) => {
+                        if let Value::Object(map) = &mut value {
+                            map.insert(
+                                "captureStream".to_string(),
+                                serde_json::to_value(&frame).unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                    Err(err) => tracing::warn!(
+                        error = %err,
+                        "layer1.capture.roi metadata was rejected by the capture stream"
+                    ),
+                }
+                RpcResponse::ok(id, value)
+            }
             Err(err) => RpcResponse::err(id, -32030, err),
         }
     }
@@ -1701,6 +1780,29 @@ impl Layer1Daemon {
             tracing::warn!(error = %err, "overlay shutdown failed");
         }
     }
+}
+
+/// Drains at most `limit` pending metadata envelopes from the ROI capture
+/// stream and wraps them in the `layer1.captureStream.poll` response value.
+/// Only Frame/Diff/Padding envelopes are moved; pixel bytes stay in the shared
+/// mapping referenced (without a copy) by each frame's `payload_ref`.
+fn poll_capture_stream_value(state: &mut CaptureStreamState, limit: usize) -> Value {
+    let limit = limit.max(1);
+    let mut events = Vec::new();
+    while events.len() < limit {
+        match state.pop() {
+            Some(event) => events.push(event),
+            None => break,
+        }
+    }
+    serde_json::json!({
+        "events": events,
+        "pending": state.pending_len(),
+        "pendingLimit": state.pending_limit(),
+        "droppedEvents": state.dropped_events(),
+        "coalescedEvents": state.coalesced_events(),
+        "lastFrame": state.last_frame(),
+    })
 }
 
 pub fn encode_response(response: &RpcResponse) -> Result<String, serde_json::Error> {
@@ -1970,6 +2072,99 @@ mod tests {
         assert_eq!(json["tightBbox"]["maxX"], 1.0);
         assert_eq!(json["tightBbox"]["maxY"], 1.0);
         assert!(rle_mask_tight_bbox(&mask(8, 4, vec![32])).is_none());
+    }
+
+    #[test]
+    fn capture_stream_poll_returns_frame_metadata_with_zero_copy_payload_ref() {
+        let mut state = CaptureStreamState::new(8);
+        let ticks = crate::capture_stream::sample_qpc_stages_with(|| 100);
+        let frame =
+            accept_roi_capture(&mut state, 0, ticks, 10, 20, 64, 48, 64 * 48 * 4).unwrap();
+        assert_eq!(frame.frame_seq, 1);
+        assert_eq!(frame.payload_ref, Some(1));
+        assert_eq!(frame.bytes, 64 * 48 * 4);
+        assert!(frame.qpc_ticks.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let poll = poll_capture_stream_value(&mut state, 8);
+        assert_eq!(poll["events"].as_array().unwrap().len(), 1);
+        // CaptureStreamEvent is externally tagged: {"frame": {...}}.
+        let event_frame = &poll["events"][0]["frame"];
+        assert_eq!(event_frame["frameSeq"], 1);
+        assert_eq!(event_frame["payloadRef"], 1);
+        assert_eq!(event_frame["bytes"], 64 * 48 * 4);
+        assert_eq!(event_frame["roi"]["width"], 64);
+        assert_eq!(event_frame["qpcTicks"].as_array().unwrap().len(), 5);
+        assert_eq!(poll["pending"], 0);
+        assert_eq!(poll["droppedEvents"], 0);
+        assert_eq!(poll["lastFrame"]["frameSeq"], 1);
+        // Metadata only: no pixel payload is embedded in the envelope.
+        assert!(event_frame.get("bgra").is_none());
+        assert!(event_frame.get("pixels").is_none());
+
+        // A second capture advances the stream state's frame sequence.
+        let second = accept_roi_capture(
+            &mut state,
+            0,
+            [200, 201, 202, 203, 204],
+            10,
+            20,
+            64,
+            48,
+            64 * 48 * 4,
+        )
+        .unwrap();
+        assert_eq!(second.frame_seq, 2);
+        assert_eq!(second.payload_ref, Some(2));
+        let poll = poll_capture_stream_value(&mut state, 1);
+        assert_eq!(poll["events"].as_array().unwrap().len(), 1);
+        assert_eq!(poll["events"][0]["frame"]["frameSeq"], 2);
+        assert_eq!(poll["pending"], 0);
+
+        // An empty poll is a stable no-op.
+        let empty = poll_capture_stream_value(&mut state, 8);
+        assert_eq!(empty["events"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["lastFrame"]["frameSeq"], 2);
+    }
+
+    #[test]
+    fn capture_roi_response_embeds_capture_stream_metadata_additively() {
+        let shared = crate::shared_memory::SharedMemoryDescriptor {
+            name: "Local\\inframe-capture-roi-test".into(),
+            size_bytes: 64 + 64 * 48 * 4,
+            header_bytes: 64,
+            width: 64,
+            height: 48,
+            origin_x: 10,
+            origin_y: 20,
+            format: "bgra8".into(),
+            frame_seq: 7,
+        };
+        let mut value = serde_json::to_value(CaptureRoiResult { shared }).unwrap();
+        let mut state = CaptureStreamState::new(8);
+        let frame = accept_roi_capture(
+            &mut state,
+            0,
+            [1, 2, 3, 4, 5],
+            10,
+            20,
+            64,
+            48,
+            64 * 48 * 4,
+        )
+        .unwrap();
+        value["captureStream"] = serde_json::to_value(&frame).unwrap();
+
+        // The legacy `shared` descriptor is untouched and the metadata is additive.
+        assert_eq!(value["shared"]["name"], "Local\\inframe-capture-roi-test");
+        assert_eq!(value["shared"]["width"], 64);
+        let stream = &value["captureStream"];
+        assert_eq!(stream["frameSeq"], 1);
+        assert_eq!(stream["payloadRef"], 1);
+        assert_eq!(stream["source"]["kind"], "roi");
+        assert_eq!(stream["qpcTicks"].as_array().unwrap().len(), 5);
+        assert_eq!(stream["roi"]["x"], 10);
+        assert_eq!(stream["roi"]["y"], 20);
+        assert_eq!(stream["flags"], 5); // KEYFRAME | PARTIAL
     }
 }
 
