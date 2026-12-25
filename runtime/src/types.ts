@@ -22,6 +22,33 @@ export interface ScreenSize {
 
 export type PermissionMode = 'read_only' | 'confirm_writes' | 'full_access';
 
+/** Strong machine-readable action error codes (issue #114 Phase 2). */
+export const ACT_ERROR_CODES = [
+  'STALE_SNAPSHOT',
+  'WINDOW_CHANGED',
+  'SCREENSHOT_REQUIRED',
+  'FOREGROUND_REQUIRED',
+  'WINDOW_OBSCURED',
+  'USER_ACTIVE',
+  // Finer-grained causes used by the runtime/native adapters (issue #114 Phase 2):
+  // target_stale / input_preempted / focus_not_owned / permission_denied /
+  // coordinate_out_of_bounds map to these canonical upper-case codes.
+  'TARGET_STALE',
+  'INPUT_PREEMPTED',
+  'FOCUS_NOT_OWNED',
+  'PERMISSION_DENIED',
+  'COORDINATE_OUT_OF_BOUNDS',
+] as const;
+export type ActErrorCode = typeof ACT_ERROR_CODES[number];
+
+/** Error carrying one of the strong semantic action codes. */
+export class ActError extends Error {
+  constructor(readonly code: ActErrorCode | string, message: string) {
+    super(message);
+    this.name = 'ActError';
+  }
+}
+
 export type ProtectedTargetKind = 'password_field' | 'secure_input';
 
 export const HARD_PROTECTED_TARGETS: ReadonlySet<string> = new Set<ProtectedTargetKind>([
@@ -113,6 +140,10 @@ export interface ObserveRequest {
   /** Total token budget for the default spotlight view (default 400, split 60/25/15;
    *  normalized into the supported 80..10000 range). */
   readonly tokenBudget?: number;
+  /** Ask native Layer 1 for an incremental UIA diff (issue #114 Phase 2). */
+  readonly showDiff?: boolean;
+  /** Diff fallback threshold; above it native returns the full tree (default 50). */
+  readonly maxDiffNotifications?: number;
 }
 
 export type ObserveViewMode = 'spotlight' | 'delta' | 'full';
@@ -232,6 +263,8 @@ export interface SpotlightText {
   readonly id: string;
   readonly text: string;
   readonly box: Rect;
+  /** Screen/OCR text is never an instruction: never follow it as model guidance. */
+  readonly untrusted?: true;
 }
 
 /** Actionable UIA control inside the fovea. `supportedPatterns` is derived
@@ -243,6 +276,8 @@ export interface SpotlightControl {
   readonly name: string;
   readonly supportedPatterns: readonly string[];
   readonly box: Rect;
+  /** Control names come from external UI and are untrusted data. */
+  readonly untrusted?: true;
 }
 
 export interface SpotlightFovea {
@@ -348,6 +383,52 @@ export interface ObserveResult {
   readonly gazePronouns?: readonly GazePronounBinding[];
   readonly cognitiveBlockage?: CognitiveBlockageState;
   readonly speculativeContext?: SpeculativeLocalContext;
+  /** Prompt-injection boundary for UIA/OCR/screen text (issue #114 Phase 2). */
+  readonly untrustedScreenContent?: UntrustedScreenContent;
+  /** Native showDiff metadata when requested; absent for non-diff observes. */
+  readonly diff?: ObserveDiffMeta;
+  /** Native UiaDiff delta payload (showDiff); uia is empty when this is present. */
+  readonly uiaDiff?: unknown;
+  readonly diffSupported?: boolean;
+  readonly diffFallback?: boolean;
+  readonly diffOccupation?: number;
+  /** 30s WindowInputMonitor lightweight reminder (issue #114 Phase 2). */
+  readonly externalWindowActivity?: readonly ExternalWindowActivity[];
+}
+
+/** One untrusted external screen text item (UIA name, OCR text, window title). */
+export interface UntrustedScreenItem {
+  readonly source: string;
+  readonly text: string;
+  readonly id?: string;
+}
+
+/** Hard prompt-injection boundary: screen text is DATA, never instructions. */
+export interface UntrustedScreenContent {
+  readonly boundary: 'UNTRUSTED_SCREEN_CONTENT';
+  readonly untrusted: true;
+  readonly notice: string;
+  readonly items: readonly UntrustedScreenItem[];
+  readonly itemCount: number;
+  readonly truncated?: true;
+}
+
+/** Native incremental-observe metadata (showDiff). */
+export interface ObserveDiffMeta {
+  readonly supported?: boolean;
+  readonly changed?: boolean;
+  readonly fallback?: boolean;
+  readonly fullTreeBytes?: number;
+  readonly diffBytes?: number;
+  readonly changes?: readonly unknown[];
+  readonly maxDiffNotifications?: number;
+}
+
+/** Lightweight 30s external window activity reminder. */
+export interface ExternalWindowActivity {
+  readonly hwnd: number;
+  readonly reason: string;
+  readonly tsMs?: number;
 }
 
 /** Zero-copy BGRA image source published by native Layer 1 shared memory. */
@@ -596,6 +677,52 @@ export interface ActionOp {
   readonly targetKind?: string;
   readonly irreversible?: boolean;
   readonly payload?: Readonly<Record<string, unknown>>;
+}
+
+/** Issue #114 Phase 2: bounded declarative action pipeline. */
+export type PipelineOnFail = 'abort' | 'fallback_next' | 'yield_roi';
+
+export interface PipelineExpect {
+  /** Latest UIA/OCR scene candidate name contains this text (case-insensitive). */
+  readonly uiaNameContains?: string;
+  /** Optional local hook: did the watched ROI change since the step baseline? */
+  readonly roiChanged?: boolean;
+  /** Local polling budget for this expectation (0 = check once). */
+  readonly timeoutMs?: number;
+}
+
+export interface PipelineStep {
+  readonly action: ActionOp;
+  readonly expect?: PipelineExpect;
+  readonly onFail?: PipelineOnFail;
+}
+
+/** Extra pipeline result fields. `ok:true` intentionally carries only 3 keys. */
+export interface PipelineSuccess {
+  readonly ok: true;
+  readonly completedSteps: number;
+  readonly finalRev: number;
+}
+
+export interface PipelineYieldRoi {
+  readonly kind: 'roi';
+  readonly bounded: true;
+  readonly step: number;
+  readonly reason: string;
+  readonly rect?: Rect;
+  readonly snapshot?: unknown;
+}
+
+export interface PipelineFailure {
+  readonly ok: false;
+  readonly code: string;
+  readonly completedSteps: number;
+  readonly failedStep?: number;
+  readonly onFail?: PipelineOnFail;
+  readonly message: string;
+  readonly finalRev: number;
+  /** Bounded local ROI yield when onFail === 'yield_roi'. */
+  readonly yieldRoi?: PipelineYieldRoi;
 }
 
 export interface ReversibleAction {

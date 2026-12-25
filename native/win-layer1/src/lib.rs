@@ -31,3 +31,4 @@ pub mod scroll;
 pub mod selection;
 pub mod sense;
 pub mod shared_memory;
+pub mod window_monitor;

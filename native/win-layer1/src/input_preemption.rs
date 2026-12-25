@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static INPUT_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Wall-clock time (ms since epoch) of the most recent physical input event.
+static LAST_PHYSICAL_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static LAST_MOUSE_NACK_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -477,12 +479,75 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Last physical input timestamp (ms since epoch), 0 when none was observed.
+pub fn last_physical_input_ms() -> u64 {
+    LAST_PHYSICAL_INPUT_MS.load(Ordering::Relaxed)
+}
+
+/// Issue #114 Phase 2: controlled Tier 3 foreground fallback quiet-window policy.
+pub const INPUT_GAP_DEFAULT_QUIET_MS: u64 = 800;
+pub const INPUT_GAP_DEFAULT_MAX_WAIT_MS: u64 = 3000;
+pub const INPUT_GAP_MAX_WAIT_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputGapOutcome {
+    Ready,
+    UserActive,
+    Timeout,
+}
+
+impl InputGapOutcome {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Ready => "READY",
+            Self::UserActive => "USER_ACTIVE",
+            Self::Timeout => "TIMEOUT",
+        }
+    }
+}
+
+/// Pure quiet-window decision used before a controlled foreground fallback.
+///
+/// READY: the physical-input sequence did not advance and the last physical
+/// input is at least quiet_for_ms old (or none has ever been observed).
+/// USER_ACTIVE: new physical input arrived during the wait, or the user typed /
+/// moved recently and the wait budget is not exhausted.
+/// TIMEOUT: the wait budget (max_wait_ms) was exhausted without reaching a quiet gap.
+pub fn decide_input_gap(
+    sequence_at_start: u64,
+    sequence_now: u64,
+    last_input_ms: u64,
+    now_ms: u64,
+    quiet_for_ms: u64,
+    max_wait_ms: u64,
+    waited_ms: u64,
+) -> InputGapOutcome {
+    if sequence_now != sequence_at_start {
+        return InputGapOutcome::UserActive;
+    }
+    let quiet_for = if last_input_ms == 0 {
+        u64::MAX
+    } else {
+        now_ms.saturating_sub(last_input_ms)
+    };
+    if quiet_for >= quiet_for_ms {
+        return InputGapOutcome::Ready;
+    }
+    if waited_ms >= max_wait_ms {
+        return InputGapOutcome::Timeout;
+    }
+    InputGapOutcome::UserActive
+}
+
 #[cfg(windows)]
 fn note_physical_input(kind: &str, reason: &str) {
     let now = now_ms();
     // The sequence is the act-preemption witness and must advance for every physical input,
     // even when the user-visible event queue is coalesced below.
     let seq = INPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(kind, "mouse" | "key" | "esc") {
+        LAST_PHYSICAL_INPUT_MS.store(now, Ordering::Relaxed);
+    }
     // Low-level hook callbacks must never block on a contended mutex: a stalled hook
     // freezes input system-wide. try_lock keeps the hook path non-blocking; in the
     // (extremely rare) contended case the callback fires on the next event instead.
@@ -667,6 +732,30 @@ impl InputPreemptionMonitor {
 
     pub fn sequence(&self) -> u64 {
         INPUT_EVENT_SEQ.load(Ordering::Relaxed)
+    }
+
+    /// Wait up to max_wait_ms for a quiet_for_ms physical-input gap. Returns
+    /// immediately on new physical input (USER_ACTIVE) or once quiet (READY).
+    pub fn wait_for_input_gap(&self, quiet_for_ms: u64, max_wait_ms: u64) -> InputGapOutcome {
+        let max_wait_ms = max_wait_ms.min(INPUT_GAP_MAX_WAIT_MS);
+        let baseline = self.sequence();
+        let started = std::time::Instant::now();
+        loop {
+            let waited_ms = started.elapsed().as_millis() as u64;
+            let outcome = decide_input_gap(
+                baseline,
+                self.sequence(),
+                last_physical_input_ms(),
+                now_ms(),
+                quiet_for_ms,
+                max_wait_ms,
+                waited_ms,
+            );
+            if outcome != InputGapOutcome::UserActive || waited_ms >= max_wait_ms {
+                return outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     pub fn drain(&self) -> Vec<InputNackEvent> {
@@ -1483,6 +1572,38 @@ mod tests {
         monitor.shutdown();
         #[cfg(windows)]
         assert_eq!(HOOK_THREAD_ID.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn input_gap_ready_when_idle_or_quiet() {
+        assert_eq!(
+            decide_input_gap(5, 5, 0, 10_000, 800, 3000, 0),
+            InputGapOutcome::Ready,
+            "no physical input ever observed is ready"
+        );
+        assert_eq!(decide_input_gap(5, 5, 1_000, 1_800, 800, 3000, 0), InputGapOutcome::Ready);
+        assert_eq!(decide_input_gap(5, 5, 1_000, 2_500, 800, 3000, 0), InputGapOutcome::Ready);
+        assert_eq!(
+            decide_input_gap(5, 5, 1_000, 1_799, 800, 3000, 0),
+            InputGapOutcome::UserActive,
+            "quiet window boundary is inclusive on the quiet side"
+        );
+    }
+
+    #[test]
+    fn input_gap_user_active_and_timeout_semantics() {
+        assert_eq!(
+            decide_input_gap(5, 6, 1_000, 1_100, 800, 3000, 0),
+            InputGapOutcome::UserActive,
+            "new physical input during the wait preempts immediately"
+        );
+        assert_eq!(decide_input_gap(5, 5, 1_000, 1_100, 800, 3000, 500), InputGapOutcome::UserActive);
+        assert_eq!(decide_input_gap(5, 5, 1_000, 1_100, 800, 3000, 3000), InputGapOutcome::Timeout);
+        assert_eq!(decide_input_gap(5, 5, 1_000, 1_100, 800, 3000, 2999), InputGapOutcome::UserActive);
+        assert_eq!(decide_input_gap(0, 0, 2_000, 1_000, 800, 3000, 0), InputGapOutcome::UserActive);
+        assert_eq!(InputGapOutcome::Ready.wire(), "READY");
+        assert_eq!(InputGapOutcome::UserActive.wire(), "USER_ACTIVE");
+        assert_eq!(InputGapOutcome::Timeout.wire(), "TIMEOUT");
     }
 
     #[cfg(windows)]

@@ -683,6 +683,15 @@ pub struct ObserveRequest {
     /// soon as a voice/hotkey trigger is pending instead of adding a fixed polling quantum.
     #[serde(default)]
     pub wait_events_ms: u64,
+    /// Issue #114 Phase 2: return a minimal UIA diff against this daemon's previous
+    /// showDiff read (same shape: depth/max nodes/ROI) instead of the full tree when
+    /// it is small enough. The first read always returns the full tree.
+    #[serde(default)]
+    pub show_diff: bool,
+    /// Maximum number of node-level change notifications accepted in a UIA diff.
+    /// The default is 50; `0` forces any changed snapshot to fall back to full.
+    #[serde(default = "default_max_diff_notifications")]
+    pub max_diff_notifications: usize,
 }
 
 impl Default for ObserveRequest {
@@ -696,12 +705,17 @@ impl Default for ObserveRequest {
             visual_samples: Vec::new(),
             roi: None,
             wait_events_ms: 0,
+            show_diff: false,
+            max_diff_notifications: default_max_diff_notifications(),
         }
     }
 }
 
 const fn default_true() -> bool {
     true
+}
+const fn default_max_diff_notifications() -> usize {
+    50
 }
 const fn default_uia_depth() -> usize {
     4
@@ -760,6 +774,21 @@ pub struct ObserveResult {
     pub ocr_words: Vec<OcrWord>,
     #[serde(default)]
     pub uia: Vec<UiaNode>,
+    /// Present only for a successful `showDiff` delta: `uia` is then empty and
+    /// this carries node-level changes against the previous UIA snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uia_diff: Option<UiaDiff>,
+    /// True when this observe used the showDiff-capable native path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_supported: Option<bool>,
+    /// True when showDiff could not return a delta (first read, too many
+    /// notifications, or the diff is not smaller than the full tree) and `uia`
+    /// carries the full current tree instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_fallback: Option<bool>,
+    /// Serialized diff bytes divided by serialized full-tree bytes (0.0..=1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_occupation: Option<f32>,
     #[serde(default)]
     pub hotkey_events: Vec<HotkeyEvent>,
     #[serde(default)]
@@ -778,7 +807,62 @@ pub struct ObserveResult {
     pub pointer: Option<PointerSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_selection: Option<TextSelectionInfo>,
+    /// Short-lived (30s) WindowInputMonitor signals collected since the previous
+    /// observe: only `{hwnd, reason}` pairs for the targeted window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_window_activity: Vec<ExternalWindowActivity>,
 }
+
+/// A single node-level change in a `showDiff` UIA delta. `path` is the
+/// dot-separated child-index path from the top-level window list (for example
+/// `0.2.1`). For `changed`, `fields` lists only the differing scalar fields;
+/// for `added`/`removed`, `node` is the compact record without `children`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaNodeChange {
+    pub path: String,
+    pub kind: UiaChangeKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<UiaFieldChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum UiaChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaFieldChange {
+    pub field: String,
+    pub before: Value,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaDiff {
+    pub changes: Vec<UiaNodeChange>,
+    pub change_count: usize,
+    pub full_bytes: usize,
+    pub diff_bytes: usize,
+}
+
+/// Compact 30s WindowInputMonitor observation. `reason` is a stable short token
+/// such as `foreground_changed`, `foreground_lost`, `physical_input`,
+/// `pointer_entered`, or `window_closed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalWindowActivity {
+    pub hwnd: isize,
+    pub reason: String,
+}
+
 
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

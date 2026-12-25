@@ -1,6 +1,9 @@
 #[cfg(not(windows))]
 use crate::protocol::CaptureFrameMeta;
-use crate::protocol::{ObserveRequest, ObserveResult};
+use crate::protocol::{
+    ObserveRequest, ObserveResult, UiaChangeKind, UiaDiff, UiaFieldChange, UiaNodeChange,
+};
+use serde_json::Value;
 
 pub fn empty_observe(ts_ms: u64) -> ObserveResult {
     ObserveResult {
@@ -17,6 +20,164 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         foreground_window: None,
         pointer: None,
         text_selection: None,
+        uia_diff: None,
+        diff_supported: None,
+        diff_fallback: None,
+        diff_occupation: None,
+        external_window_activity: Vec::new(),
+    }
+}
+
+/// Issue #114 Phase 2: flatten a UIA forest into index paths (`0.2.1`) and compact
+/// node records (children cleared so an `added` subtree is covered by one entry per
+/// node rather than duplicated nested copies).
+fn flatten_uia_records(
+    nodes: &[crate::protocol::UiaNode],
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, Value>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let path = if prefix.is_empty() {
+            index.to_string()
+        } else {
+            format!("{prefix}.{index}")
+        };
+        let mut record = serde_json::to_value(node).unwrap_or(Value::Null);
+        if let Some(object) = record.as_object_mut() {
+            if let Some(children) = object.get_mut("children").and_then(Value::as_array_mut) {
+                children.clear();
+            }
+        }
+        out.insert(path.clone(), record);
+        flatten_uia_records(&node.children, &path, out);
+    }
+}
+
+/// Pure full-vs-next UIA snapshot differ used by `showDiff` (issue #114 Phase 2).
+/// Returns only node-level changes, sorted by path, plus the serialized sizes used
+/// for the caller's fallback decision (`change_count > maxDiffNotifications` or
+/// `diff_bytes >= full_bytes`). It never touches UIA/COM and is fully deterministic.
+pub fn diff_uia_snapshots(
+    previous: &[crate::protocol::UiaNode],
+    current: &[crate::protocol::UiaNode],
+    _max_diff_notifications: usize,
+) -> UiaDiff {
+    let mut before = std::collections::BTreeMap::new();
+    let mut after = std::collections::BTreeMap::new();
+    flatten_uia_records(previous, "", &mut before);
+    flatten_uia_records(current, "", &mut after);
+    let mut paths: Vec<String> = before.keys().chain(after.keys()).cloned().collect();
+    paths.sort();
+    paths.dedup();
+    let mut changes = Vec::new();
+    for path in paths {
+        match (before.get(&path), after.get(&path)) {
+            (Some(old), Some(new)) if old != new => {
+                let mut keys: Vec<&String> = old
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|o| o.keys())
+                    .chain(new.as_object().into_iter().flat_map(|o| o.keys()))
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                let fields = keys
+                    .into_iter()
+                    .filter_map(|key| {
+                        let before = old.get(key.as_str()).cloned().unwrap_or(Value::Null);
+                        let after = new.get(key.as_str()).cloned().unwrap_or(Value::Null);
+                        (before != after).then(|| UiaFieldChange {
+                            field: key.clone(),
+                            before,
+                            after,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if !fields.is_empty() {
+                    changes.push(UiaNodeChange {
+                        path,
+                        kind: UiaChangeKind::Changed,
+                        fields,
+                        node: None,
+                    });
+                }
+            }
+            (None, Some(new)) => changes.push(UiaNodeChange {
+                path,
+                kind: UiaChangeKind::Added,
+                fields: Vec::new(),
+                node: Some(new.clone()),
+            }),
+            (Some(old), None) => changes.push(UiaNodeChange {
+                path,
+                kind: UiaChangeKind::Removed,
+                fields: Vec::new(),
+                node: Some(old.clone()),
+            }),
+            _ => {}
+        }
+    }
+    let full_bytes = serde_json::to_vec(current).map(|bytes| bytes.len()).unwrap_or(0);
+    let change_count = changes.len();
+    let mut diff = UiaDiff {
+        changes,
+        change_count,
+        full_bytes,
+        diff_bytes: 0,
+    };
+    // diff_bytes includes the UiaDiff envelope, so iterate until the decimal
+    // width of the number itself is stable.
+    let mut diff_bytes = 0usize;
+    for _ in 0..8 {
+        diff.diff_bytes = diff_bytes;
+        let next = serde_json::to_vec(&diff).map(|bytes| bytes.len()).unwrap_or(0);
+        if next == diff_bytes {
+            break;
+        }
+        diff_bytes = next;
+    }
+    diff.diff_bytes = diff_bytes;
+    diff
+}
+
+pub fn uia_diff_should_fallback(diff: &UiaDiff, max_diff_notifications: usize) -> bool {
+    diff.change_count > max_diff_notifications || diff.diff_bytes >= diff.full_bytes
+}
+
+/// Apply the `showDiff` decision to an observe result. `previous == None` is the
+/// first (or shape-changed) read and returns the full tree. Returns true only when
+/// the result carries a delta in `uiaDiff` (the full `uia` is then empty).
+pub fn apply_show_diff(
+    result: &mut ObserveResult,
+    previous: Option<&[crate::protocol::UiaNode]>,
+    current: &[crate::protocol::UiaNode],
+    max_diff_notifications: usize,
+) -> bool {
+    result.diff_supported = Some(true);
+    let Some(previous) = previous else {
+        result.uia = current.to_vec();
+        result.uia_diff = None;
+        result.diff_fallback = None;
+        result.diff_occupation = Some(1.0);
+        return false;
+    };
+    let diff = diff_uia_snapshots(previous, current, max_diff_notifications);
+    let occupation = if diff.full_bytes == 0 {
+        if diff.diff_bytes == 0 { 0.0 } else { 1.0 }
+    } else {
+        diff.diff_bytes as f32 / diff.full_bytes as f32
+    };
+    result.diff_occupation = Some(occupation);
+    if uia_diff_should_fallback(&diff, max_diff_notifications) {
+        result.uia = current.to_vec();
+        result.uia_diff = None;
+        result.diff_fallback = Some(true);
+        false
+    } else {
+        result.uia.clear();
+        result.uia_diff = Some(diff);
+        result.diff_fallback = Some(false);
+        true
     }
 }
 
@@ -185,6 +346,144 @@ mod tests {
         assert_eq!(sample.background_rgb, [0, 0, 0]);
         assert_eq!(sample.margin_rgb, [255, 255, 255]);
         assert!(sample.margin_whitespace_ratio > 0.99);
+    }
+
+    fn diff_test_node(name: &str, children: Vec<crate::protocol::UiaNode>) -> crate::protocol::UiaNode {
+        crate::protocol::UiaNode {
+            name: name.to_string(),
+            automation_id: format!("id-{name}"),
+            class_name: "Button".to_string(),
+            control_type: "Button".to_string(),
+            process_id: 7,
+            native_window_handle: 42,
+            runtime_id: vec![1, 2],
+            rect: crate::protocol::Rect { x: 1, y: 2, width: 30, height: 20 },
+            enabled: true,
+            offscreen: false,
+            hard_protected: false,
+            children,
+        }
+    }
+
+    #[test]
+    fn show_diff_request_wire_defaults_and_overrides() {
+        let default = serde_json::from_value::<ObserveRequest>(serde_json::json!({})).unwrap();
+        assert!(!default.show_diff);
+        assert_eq!(default.max_diff_notifications, 50);
+        let explicit = serde_json::from_value::<ObserveRequest>(serde_json::json!({
+            "showDiff": true, "maxDiffNotifications": 9
+        }))
+        .unwrap();
+        assert!(explicit.show_diff);
+        assert_eq!(explicit.max_diff_notifications, 9);
+    }
+
+    #[test]
+    fn show_diff_first_read_is_full_then_small_change_is_a_delta() {
+        let first = diff_test_node("Save", vec![diff_test_node("Label", Vec::new())]);
+        let mut result = empty_observe(1);
+        assert!(!apply_show_diff(&mut result, None, std::slice::from_ref(&first), 50));
+        assert_eq!(result.uia, vec![first.clone()]);
+        assert_eq!(result.diff_supported, Some(true));
+        assert_eq!(result.diff_occupation, Some(1.0));
+        assert!(result.uia_diff.is_none());
+        assert!(result.diff_fallback.is_none());
+
+        let mut second = first.clone();
+        second.children[0].name = "Saving".to_string();
+        let mut delta = empty_observe(2);
+        assert!(apply_show_diff(&mut delta, Some(std::slice::from_ref(&first)), std::slice::from_ref(&second), 50));
+        assert!(delta.uia.is_empty());
+        assert_eq!(delta.diff_fallback, Some(false));
+        let diff = delta.uia_diff.clone().unwrap();
+        assert_eq!(diff.change_count, 1);
+        assert!(diff.diff_bytes < diff.full_bytes);
+        assert_eq!(diff.changes[0].path, "0.0");
+        assert_eq!(diff.changes[0].kind, UiaChangeKind::Changed);
+        assert_eq!(diff.changes[0].fields[0].field, "name");
+        assert_eq!(diff.changes[0].fields[0].before, serde_json::json!("Label"));
+        assert_eq!(diff.changes[0].fields[0].after, serde_json::json!("Saving"));
+        let wire = serde_json::to_value(&delta).unwrap();
+        assert!(wire.get("uiaDiff").is_some());
+        assert_eq!(wire["diffFallback"], serde_json::json!(false));
+        assert_eq!(wire["diffSupported"], serde_json::json!(true));
+        assert!(wire.get("diffOccupation").is_some());
+        assert!(wire.get("uiaDiff").unwrap()["changes"][0]["fields"][0].get("before").is_some());
+    }
+
+    #[test]
+    fn show_diff_unchanged_snapshot_is_an_empty_delta() {
+        let tree = vec![diff_test_node("Root", vec![diff_test_node("Child", Vec::new())])];
+        let mut result = empty_observe(1);
+        assert!(apply_show_diff(&mut result, Some(&tree), &tree, 50));
+        assert!(result.uia.is_empty());
+        let diff = result.uia_diff.unwrap();
+        assert_eq!(diff.change_count, 0);
+        assert!(diff.changes.is_empty());
+        assert_eq!(result.diff_fallback, Some(false));
+    }
+
+    #[test]
+    fn show_diff_added_and_removed_nodes_use_compact_records() {
+        let child = diff_test_node("Child", Vec::new());
+        let with_child = vec![diff_test_node("Root", vec![child])];
+        let without_child = vec![diff_test_node("Root", Vec::new())];
+        let removed = diff_uia_snapshots(&with_child, &without_child, 50);
+        assert_eq!(removed.changes.len(), 1);
+        assert_eq!(removed.changes[0].kind, UiaChangeKind::Removed);
+        assert_eq!(removed.changes[0].path, "0.0");
+        assert_eq!(
+            removed.changes[0].node.as_ref().unwrap()["children"],
+            serde_json::json!([])
+        );
+        let added = diff_uia_snapshots(&without_child, &with_child, 50);
+        assert_eq!(added.changes.len(), 1);
+        assert_eq!(added.changes[0].kind, UiaChangeKind::Added);
+        assert_eq!(added.changes[0].path, "0.0");
+        assert_eq!(
+            added.changes[0].node.as_ref().unwrap()["children"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn show_diff_falls_back_when_change_count_exceeds_maximum() {
+        let before = (0..51).map(|i| diff_test_node(&format!("old-{i}"), Vec::new())).collect::<Vec<_>>();
+        let after = (0..51).map(|i| diff_test_node(&format!("new-{i}"), Vec::new())).collect::<Vec<_>>();
+        let diff = diff_uia_snapshots(&before, &after, 50);
+        assert_eq!(diff.change_count, 51);
+        assert!(uia_diff_should_fallback(&diff, 50));
+        let mut result = empty_observe(1);
+        assert!(!apply_show_diff(&mut result, Some(&before), &after, 50));
+        assert_eq!(result.uia, after);
+        assert!(result.uia_diff.is_none());
+        assert_eq!(result.diff_fallback, Some(true));
+    }
+
+    #[test]
+    fn show_diff_falls_back_when_delta_bytes_are_not_smaller_than_full_tree() {
+        let previous: Vec<crate::protocol::UiaNode> = Vec::new();
+        let current = vec![diff_test_node("OnlyNode", Vec::new())];
+        let diff = diff_uia_snapshots(&previous, &current, 50);
+        assert_eq!(diff.change_count, 1);
+        assert!(diff.diff_bytes >= diff.full_bytes);
+        assert!(uia_diff_should_fallback(&diff, 50));
+        let mut result = empty_observe(1);
+        assert!(!apply_show_diff(&mut result, Some(&previous), &current, 50));
+        assert_eq!(result.uia, current);
+        assert!(result.uia_diff.is_none());
+        assert_eq!(result.diff_fallback, Some(true));
+    }
+
+    #[test]
+    fn show_diff_limit_zero_forces_full_for_any_change() {
+        let before = vec![diff_test_node("A", Vec::new())];
+        let mut after = before.clone();
+        after[0].enabled = false;
+        let mut result = empty_observe(1);
+        assert!(!apply_show_diff(&mut result, Some(&before), &after, 0));
+        assert_eq!(result.diff_fallback, Some(true));
+        assert_eq!(result.uia, after);
     }
 }
 
@@ -479,9 +778,18 @@ mod platform {
     type UiaRoiCacheKey = (i32, i32, i32, i32, isize, usize, usize);
     type UiaRoiCache = Mutex<HashMap<UiaRoiCacheKey, (std::time::Instant, Vec<UiaNode>)>>;
 
+    #[derive(Clone, PartialEq, Eq)]
+    struct UiaDiffKey {
+        roi: Option<(i32, i32, i32, i32)>,
+        depth: usize,
+        max_nodes: usize,
+    }
+
     pub struct SenseHandle {
         shared: Arc<CaptureShared>,
         uia_roi_cache: Arc<UiaRoiCache>,
+        uia_diff_state: Mutex<Option<(UiaDiffKey, Vec<UiaNode>)>>,
+        window_monitor: crate::window_monitor::WindowInputMonitor,
         hotkey_events: Arc<Mutex<Vec<HotkeyEvent>>>,
         hotkey_stop: Arc<AtomicBool>,
         hotkey_thread_id: Arc<AtomicU32>,
@@ -551,6 +859,8 @@ mod platform {
             Ok(Self {
                 shared,
                 uia_roi_cache: Arc::new(Mutex::new(HashMap::new())),
+                uia_diff_state: Mutex::new(None),
+                window_monitor: crate::window_monitor::WindowInputMonitor::start(),
                 hotkey_events,
                 hotkey_stop,
                 hotkey_thread_id,
@@ -564,6 +874,9 @@ mod platform {
 
         pub fn observe(&self, request: &ObserveRequest) -> Result<ObserveResult, String> {
             let mut result = empty_observe(now_ms());
+            // Drain only what the background monitor observed since the previous
+            // observe; the target is re-armed against the current foreground below.
+            result.external_window_activity = self.window_monitor.drain();
             if request.include_capture_meta {
                 result.capture = self
                     .shared
@@ -646,6 +959,28 @@ mod platform {
                     collect_uia(request.uia_depth, request.max_uia_nodes)?
                 };
             }
+            if request.show_diff && request.include_uia {
+                let key = UiaDiffKey {
+                    roi: request.roi.map(|r| (r.x, r.y, r.width, r.height)),
+                    depth: request.uia_depth,
+                    max_nodes: request.max_uia_nodes,
+                };
+                let current = result.uia.clone();
+                let previous = self.uia_diff_state.lock().ok().and_then(|state| {
+                    state.as_ref().and_then(|(prev_key, nodes)| {
+                        (*prev_key == key).then(|| nodes.clone())
+                    })
+                });
+                apply_show_diff(
+                    &mut result,
+                    previous.as_deref(),
+                    &current,
+                    request.max_diff_notifications,
+                );
+                if let Ok(mut state) = self.uia_diff_state.lock() {
+                    *state = Some((key, current));
+                }
+            }
             if !request.visual_samples.is_empty() {
                 if let Some(samples) = self.with_latest_frame(|frame| {
                     request
@@ -685,6 +1020,9 @@ mod platform {
                     ts_ms: selection.ts_ms,
                 });
             }
+            // Issue #114 Phase 2: start a fresh 30s WindowInputMonitor window for
+            // the current foreground target after this observe was served.
+            self.window_monitor.arm_foreground();
             Ok(result)
         }
 
@@ -734,7 +1072,15 @@ mod platform {
             Ok(cropped.map(|cropped| (cropped, roi.x, roi.y)))
         }
 
+        /// Let the IPC act path arm the monitor for a non-foreground action target
+        /// without editing the sense module's observe loop. p2-native-act may call
+        /// `self.sense.note_target_hwnd(hwnd)` after a commit if desired.
+        pub fn note_target_hwnd(&self, hwnd: isize) {
+            self.window_monitor.arm_hwnd(hwnd);
+        }
+
         pub fn shutdown(&self) {
+            self.window_monitor.shutdown();
             // Stop the monitor-follow and OCR workers first (issue #93): they must not
             // restart or re-target the WGC capture after shutdown stopped it.
             self.follow_stop.store(true, Ordering::SeqCst);

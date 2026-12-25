@@ -260,6 +260,10 @@ export async function startLayer1McpRuntime(
     const serverOptions: InframeMcpServerOptions = {
       ...options.server,
       actionDriver,
+      // Issue #114 Phase 2: pre-step physical-input sequence for pipeline preemption.
+      inputSequence: options.server?.inputSequence
+        ?? (async () => (await client.inputSequence()).sequence),
+      inputGap: options.server?.inputGap ?? ((params) => client.inputGap(params)),
       // Issue #93/#105: adapt/stabilize the op locally before the synchronous runtime
       // paint, then let the handler return its compact ack immediately; the native
       // dispatch runs on the transport's ordered FIFO sink queue instead of blocking

@@ -54,6 +54,20 @@ export interface NativeObserveRequest {
   readonly visualSamples?: readonly NativeVisualSampleRequest[];
   readonly roi?: Rect;
   readonly waitEventsMs?: number;
+  /** Issue #114 Phase 2: incremental UIA diff request. */
+  readonly showDiff?: boolean;
+  readonly maxDiffNotifications?: number;
+}
+
+/** Single-flight result of native `layer1.inputGap` quiet-window check. */
+export interface NativeInputGapResult {
+  readonly status: 'READY' | 'USER_ACTIVE' | 'TIMEOUT' | string;
+  readonly ready: boolean;
+  readonly quietForMs: number;
+  readonly maxWaitMs: number;
+  readonly waitedMs: number;
+  readonly sequence: number;
+  readonly lastInputAgeMs: number;
 }
 
 export interface NativeGazeSample {
@@ -196,6 +210,14 @@ export interface NativeObserveResult {
   readonly foregroundWindow?: NativeWindowInfo;
   readonly pointer?: NativePointerSample;
   readonly textSelection?: NativeTextSelectionInfo;
+  /** showDiff metadata from native sense (issue #114 Phase 2). */
+  readonly diff?: import('./types.js').ObserveDiffMeta;
+  readonly uiaDiff?: unknown;
+  readonly diffSupported?: boolean;
+  readonly diffFallback?: boolean;
+  readonly diffOccupation?: unknown;
+  /** 30s WindowInputMonitor reminder. */
+  readonly externalWindowActivity?: readonly import('./types.js').ExternalWindowActivity[];
 }
 
 export interface NativeWindowInfo {
@@ -232,6 +254,9 @@ export interface Layer1Rpc {
   previewAction(token: string): Promise<void>;
   commitAction(token: string): Promise<void>;
   rollbackAction(token: string): Promise<void>;
+  /** Monotonic physical-input sequence; optional for older fakes/daemons. */
+  inputSequence?(): Promise<{ readonly sequence: number }>;
+  inputGap?(params?: { quietForMs?: number; maxWaitMs?: number }): Promise<NativeInputGapResult>;
   aiStatus(): Promise<NativeAiStatus>;
   segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult>;
   segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult>;

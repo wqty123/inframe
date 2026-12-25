@@ -6,6 +6,7 @@ pub enum ActionValidationError {
     MissingPayloadField(&'static str),
     UnsupportedKind(String),
     IrreversibleWithoutRollback,
+    InvalidWindowThousandths(String),
 }
 
 impl std::fmt::Display for ActionValidationError {
@@ -17,6 +18,9 @@ impl std::fmt::Display for ActionValidationError {
             Self::MissingPayloadField(field) => write!(f, "missing action payload field: {field}"),
             Self::UnsupportedKind(kind) => write!(f, "unsupported action kind: {kind}"),
             Self::IrreversibleWithoutRollback => write!(f, "action cannot provide rollback"),
+            Self::InvalidWindowThousandths(reason) => {
+                write!(f, "invalid windowThousandths coordinate: {reason}")
+            }
         }
     }
 }
@@ -42,6 +46,19 @@ pub fn is_protected_target_kind(target_kind: Option<&str>) -> Option<&'static st
 pub fn validate_action(op: &ActionOp) -> Result<(), ActionValidationError> {
     if let Some(reason) = is_protected_target_kind(op.target_kind.as_deref()) {
         return Err(ActionValidationError::ProtectedTarget(reason.into()));
+    }
+    if op.payload.contains_key("coordinateSpace") {
+        let Some(space) = coordinate_space(op) else {
+            return Err(ActionValidationError::InvalidWindowThousandths(
+                "coordinateSpace must be a string".into(),
+            ));
+        };
+        if space != WINDOW_THOUSANDTHS_COORDINATE_SPACE {
+            return Err(ActionValidationError::InvalidWindowThousandths(format!(
+                "unsupported coordinateSpace: {space}"
+            )));
+        }
+        validate_window_thousandths_fields(op)?;
     }
     match op.kind.as_str() {
         "pointer.move" => {
@@ -76,6 +93,157 @@ fn payload_string(op: &ActionOp, field: &'static str) -> Result<String, ActionVa
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
         .ok_or(ActionValidationError::MissingPayloadField(field))
+}
+/// Issue #114 Phase 2: window-local thousandths coordinate contract.
+pub const WINDOW_THOUSANDTHS_COORDINATE_SPACE: &str = "windowThousandths";
+/// Machine-readable error marker when the target client rect changed.
+pub const WINDOW_CHANGED_CODE: &str = "WINDOW_CHANGED";
+
+/// Target-window client rectangle snapshot (physical screen origin + client size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientRectSnapshot {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ClientRectSnapshot {
+    pub fn same_client_size(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height
+    }
+}
+
+/// Map an integer 0..=999 window-local thousandth onto an inclusive client pixel
+/// offset 0..=extent-1 (0 stays at the first pixel, 999 at the last pixel).
+pub fn window_thousandth_to_client_pixel(value: i64, extent: i32) -> Result<i32, String> {
+    if !(0..=999).contains(&value) {
+        return Err(format!(
+            "windowThousandths coordinate must be an integer in 0..=999, got {value}"
+        ));
+    }
+    if extent <= 0 {
+        return Err("windowThousandths requires a non-empty target client rect".into());
+    }
+    Ok(((value * (extent as i64 - 1) + 499) / 999) as i32)
+}
+
+/// Convert a window-local thousandth point to physical screen coordinates.
+pub fn window_thousandths_to_screen(
+    x: i64,
+    y: i64,
+    snapshot: &ClientRectSnapshot,
+) -> Result<(i32, i32), String> {
+    let dx = window_thousandth_to_client_pixel(x, snapshot.width)?;
+    let dy = window_thousandth_to_client_pixel(y, snapshot.height)?;
+    Ok((
+        snapshot.left.saturating_add(dx),
+        snapshot.top.saturating_add(dy),
+    ))
+}
+
+pub fn coordinate_space(op: &ActionOp) -> Option<&str> {
+    op.payload
+        .get("coordinateSpace")
+        .and_then(serde_json::Value::as_str)
+}
+
+pub fn is_window_thousandths_action(op: &ActionOp) -> bool {
+    coordinate_space(op) == Some(WINDOW_THOUSANDTHS_COORDINATE_SPACE)
+}
+
+fn thousandths_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "pointer.move" | "pointer.click" | "pointer.scroll" => &["x", "y"],
+        "pointer.drag" => &["fromX", "fromY", "toX", "toY"],
+        _ => &[],
+    }
+}
+
+fn validate_window_thousandths_fields(op: &ActionOp) -> Result<(), ActionValidationError> {
+    let fields = thousandths_fields(op.kind.as_str());
+    if fields.is_empty() {
+        return Err(ActionValidationError::InvalidWindowThousandths(format!(
+            "coordinateSpace=windowThousandths only applies to pointer.move/click/drag/scroll, not {}",
+            op.kind
+        )));
+    }
+    if op
+        .payload
+        .get("targetHwnd")
+        .and_then(serde_json::Value::as_i64)
+        .is_none()
+    {
+        return Err(ActionValidationError::InvalidWindowThousandths(
+            "targetHwnd is required".into(),
+        ));
+    }
+    for field in fields {
+        let value = op
+            .payload
+            .get(*field)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| {
+                ActionValidationError::InvalidWindowThousandths(format!(
+                    "missing integer field {field}"
+                ))
+            })?;
+        if !(0..=999).contains(&value) {
+            return Err(ActionValidationError::InvalidWindowThousandths(format!(
+                "{field}={value} must be 0..=999"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Replace window-local thousandths fields with physical screen pixels using the
+/// client rect snapshot and drop coordinateSpace from the normalized payload.
+pub fn normalize_window_thousandths_action(
+    op: &ActionOp,
+    snapshot: &ClientRectSnapshot,
+) -> Result<ActionOp, String> {
+    let fields = thousandths_fields(op.kind.as_str());
+    if fields.is_empty() {
+        return Err(format!(
+            "coordinateSpace=windowThousandths only applies to pointer actions, not {}",
+            op.kind
+        ));
+    }
+    let mut normalized = op.clone();
+    for field in fields {
+        let value = normalized
+            .payload
+            .get(*field)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| format!("windowThousandths requires integer field {field}"))?;
+        let is_y = field.ends_with('Y') || *field == "y";
+        let (origin, extent) = if is_y {
+            (snapshot.top, snapshot.height)
+        } else {
+            (snapshot.left, snapshot.width)
+        };
+        let pixel = window_thousandth_to_client_pixel(value, extent)?;
+        normalized
+            .payload
+            .insert((*field).to_string(), serde_json::json!(origin.saturating_add(pixel)));
+    }
+    normalized.payload.remove("coordinateSpace");
+    Ok(normalized)
+}
+
+/// Some(reason) when the client size changed between prepare and commit.
+pub fn window_changed_reason(
+    prepared: &ClientRectSnapshot,
+    current: &ClientRectSnapshot,
+) -> Option<String> {
+    if prepared.same_client_size(current) {
+        return None;
+    }
+    Some(format!(
+        "{WINDOW_CHANGED_CODE}: target window resized from {}x{} to {}x{}",
+        prepared.width, prepared.height, current.width, current.height
+    ))
 }
 
 #[cfg(test)]
@@ -114,11 +282,123 @@ mod tests {
             Err(ActionValidationError::MissingPayloadField("y"))
         );
     }
+
+    fn thousandths_op(kind: &str, payload: serde_json::Value) -> ActionOp {
+        ActionOp {
+            id: "w".into(),
+            kind: kind.into(),
+            summary: "test".into(),
+            target_kind: None,
+            irreversible: false,
+            payload: payload.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn window_thousandths_map_endpoints_and_midpoint() {
+        let snapshot = ClientRectSnapshot {
+            left: 100,
+            top: 50,
+            width: 1000,
+            height: 500,
+        };
+        assert_eq!(window_thousandths_to_screen(0, 0, &snapshot).unwrap(), (100, 50));
+        assert_eq!(
+            window_thousandths_to_screen(999, 999, &snapshot).unwrap(),
+            (1099, 549)
+        );
+        assert_eq!(window_thousandths_to_screen(500, 500, &snapshot).unwrap(), (600, 300));
+        assert!(window_thousandths_to_screen(1000, 0, &snapshot).is_err());
+        assert!(window_thousandths_to_screen(-1, 0, &snapshot).is_err());
+        let empty = ClientRectSnapshot { left: 0, top: 0, width: 0, height: 10 };
+        assert!(window_thousandths_to_screen(0, 0, &empty).is_err());
+    }
+
+    #[test]
+    fn window_thousandths_validation_rejects_bad_values() {
+        let valid = thousandths_op(
+            "pointer.move",
+            json!({"x": 0, "y": 999, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+        );
+        assert!(validate_action(&valid).is_ok());
+        for payload in [
+            json!({"x": 1.5, "y": 2.0, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+            json!({"x": 1000, "y": 2, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+            json!({"x": -1, "y": 2, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+            json!({"x": 1, "y": 2, "coordinateSpace": "windowThousandths"}),
+            json!({"x": 1, "y": 2, "targetHwnd": 42, "coordinateSpace": "screenPixels"}),
+            json!({"keys": "enter", "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+        ] {
+            let op = thousandths_op("pointer.move", payload.clone());
+            let op = if payload.get("keys").is_some() {
+                thousandths_op("keyboard.press", payload)
+            } else {
+                op
+            };
+            assert!(
+                matches!(
+                    validate_action(&op),
+                    Err(ActionValidationError::InvalidWindowThousandths(_))
+                ),
+                "payload should be rejected: {op:?}"
+            );
+        }
+        let drag_missing = thousandths_op(
+            "pointer.drag",
+            json!({"fromX": 0, "fromY": 0, "toX": 10, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+        );
+        assert!(validate_action(&drag_missing).is_err());
+    }
+
+    #[test]
+    fn window_thousandths_normalizes_pointer_payloads_to_physical_pixels() {
+        let snapshot = ClientRectSnapshot {
+            left: 100,
+            top: 50,
+            width: 1000,
+            height: 500,
+        };
+        let drag = thousandths_op(
+            "pointer.drag",
+            json!({"fromX": 0, "fromY": 0, "toX": 999, "toY": 999,
+                   "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+        );
+        validate_action(&drag).unwrap();
+        let normalized = normalize_window_thousandths_action(&drag, &snapshot).unwrap();
+        assert_eq!(normalized.payload.get("fromX").unwrap().as_i64(), Some(100));
+        assert_eq!(normalized.payload.get("fromY").unwrap().as_i64(), Some(50));
+        assert_eq!(normalized.payload.get("toX").unwrap().as_i64(), Some(1099));
+        assert_eq!(normalized.payload.get("toY").unwrap().as_i64(), Some(549));
+        assert!(normalized.payload.get("coordinateSpace").is_none());
+        assert_eq!(normalized.payload.get("targetHwnd").unwrap().as_i64(), Some(42));
+
+        let click = thousandths_op(
+            "pointer.click",
+            json!({"x": 500, "y": 500, "targetHwnd": 42, "coordinateSpace": "windowThousandths"}),
+        );
+        let normalized = normalize_window_thousandths_action(&click, &snapshot).unwrap();
+        assert_eq!(normalized.payload.get("x").unwrap().as_i64(), Some(600));
+        assert_eq!(normalized.payload.get("y").unwrap().as_i64(), Some(300));
+    }
+
+    #[test]
+    fn window_changed_reason_detects_resize_but_not_move_only() {
+        let prepared = ClientRectSnapshot { left: 100, top: 50, width: 1000, height: 500 };
+        let moved = ClientRectSnapshot { left: 300, top: 80, width: 1000, height: 500 };
+        let resized = ClientRectSnapshot { left: 100, top: 50, width: 800, height: 500 };
+        assert_eq!(window_changed_reason(&prepared, &moved), None);
+        let reason = window_changed_reason(&prepared, &resized).expect("resize must be detected");
+        assert!(reason.contains("WINDOW_CHANGED"));
+    }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::{payload_i32, payload_string, validate_action};
+    use super::{
+        is_window_thousandths_action, normalize_window_thousandths_action, payload_i32,
+        payload_string, validate_action, window_changed_reason, ClientRectSnapshot,
+        WINDOW_CHANGED_CODE,
+    };
     use crate::protocol::ActionOp;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,6 +452,7 @@ mod platform {
         #[allow(dead_code)]
         pub token: String,
         state: PreparedState,
+        window_snapshot: Option<(isize, ClientRectSnapshot)>,
     }
 
     pub struct ActionExecutor {
@@ -198,6 +479,16 @@ mod platform {
 
         pub fn prepare(&self, op: &ActionOp) -> Result<String, String> {
             validate_action(op).map_err(|err| err.to_string())?;
+            let (normalized_op, window_snapshot) = if is_window_thousandths_action(op) {
+                let target_hwnd = payload_isize(op, "targetHwnd")
+                    .ok_or_else(|| "windowThousandths requires targetHwnd".to_string())?;
+                let snapshot = client_rect_snapshot(hwnd_from_isize(target_hwnd))?;
+                let normalized = normalize_window_thousandths_action(op, &snapshot)?;
+                (normalized, Some((target_hwnd, snapshot)))
+            } else {
+                (op.clone(), None)
+            };
+            let op = &normalized_op;
             let state = match op.kind.as_str() {
                 "pointer.move" => {
                     let to_x = payload_i32(op, "x").map_err(|err| err.to_string())?;
@@ -257,6 +548,7 @@ mod platform {
             let prepared_action = PreparedAction {
                 token: token.clone(),
                 state,
+                window_snapshot,
             };
             self.prepared
                 .lock()
@@ -288,6 +580,20 @@ mod platform {
                     .ok_or_else(|| "unknown prepared action token".to_string())?
             };
             let state = clone_state(&action.state);
+            if let Some((target_hwnd, snapshot)) = action.window_snapshot {
+                match client_rect_snapshot(hwnd_from_isize(target_hwnd)) {
+                    Ok(current) => {
+                        if let Some(reason) = window_changed_reason(&snapshot, &current) {
+                            return Err(reason);
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{WINDOW_CHANGED_CODE}: target window is no longer measurable: {err}"
+                        ));
+                    }
+                }
+            }
             // Archive for potential rollback in a bounded queue (oldest evicted first).
             if let Ok(mut committed) = self.committed.lock() {
                 committed.push_back((token.to_string(), action));
@@ -405,6 +711,38 @@ mod platform {
             .get(field)
             .and_then(serde_json::Value::as_i64)
             .and_then(|value| isize::try_from(value).ok())
+    }
+
+    /// Issue #114 Phase 2: physical client origin + size snapshot for windowThousandths.
+    fn client_rect_snapshot(hwnd: HWND) -> Result<ClientRectSnapshot, String> {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err(format!("window {} is not valid", hwnd.0 as isize));
+            }
+            let mut rect = RECT::default();
+            GetClientRect(hwnd, &mut rect)
+                .map_err(|err| format!("GetClientRect failed: {err}"))?;
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return Err(format!(
+                    "target window client rect is empty: {width}x{height}"
+                ));
+            }
+            let mut origin = POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return Err("ClientToScreen failed".into());
+            }
+            Ok(ClientRectSnapshot {
+                left: origin.x,
+                top: origin.y,
+                width,
+                height,
+            })
+        }
     }
 
     fn window_hwnd_at_point(x: i32, y: i32) -> Option<isize> {
