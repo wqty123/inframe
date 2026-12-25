@@ -1,6 +1,9 @@
 use crate::ai::{SegmentationMaskLowRes, TightBbox};
 use crate::ai_service::AiService;
-use crate::capture_stream::{accept_roi_capture, CaptureQpcSampler, CaptureStreamState};
+use crate::capture_stream::{
+    accept_roi_capture, CaptureQpcSampler, CaptureStreamEvent, CaptureStreamFrame,
+    CaptureStreamState,
+};
 #[cfg(windows)]
 use crate::protocol::{
     ActPrepareResult, ActionOp, METHOD_ACT_COMMIT, METHOD_ACT_PREPARE, METHOD_ACT_PREVIEW,
@@ -772,6 +775,14 @@ impl Layer1Daemon {
         }
     }
 
+    /// True when metadata-only capture stream events are waiting for a consumer.
+    fn has_pending_capture_stream_events(&self) -> bool {
+        self.capture_stream
+            .lock()
+            .map(|state| !state.is_empty())
+            .unwrap_or(false)
+    }
+
     /// Handles one RPC for a direct (non-pipe) caller. Connectionless callers use
     /// client id 0, which is never recorded as the interaction owner.
     pub fn handle_rpc(
@@ -817,6 +828,7 @@ impl Layer1Daemon {
                                     || !prefetched_input_nacks.is_empty()
                                     || self.ai.status().buffered_asr_events > 0
                                     || self.sense.has_pending_hotkeys()
+                                    || self.has_pending_capture_stream_events()
                                 {
                                     break;
                                 }
@@ -846,6 +858,28 @@ impl Layer1Daemon {
                                 result.ui_events = prefetched_ui_events;
                                 result.ui_events.extend(crate::overlay::drain_ui_events());
                                 result.ai_status = Some(self.ai.status());
+                                // Window-close cleanup: the WindowInputMonitor's
+                                // `window_closed` activity is the daemon's window
+                                // teardown signal for capture-stream source cursors.
+                                // Forget every kind belonging to that hwnd (the global
+                                // publish sequence is retained) so the per-source QPC
+                                // map cannot grow with dead windows. Pending metadata
+                                // envelopes ride along additively; an empty queue leaves
+                                // `streamEvents` absent on the wire.
+                                {
+                                    let mut state = self
+                                        .capture_stream
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    clear_capture_stream_for_window_activity(
+                                        &mut state,
+                                        &result.external_window_activity,
+                                    );
+                                    result.stream_events = take_capture_stream_events(
+                                        &mut state,
+                                        CAPTURE_STREAM_POLL_MAX_EVENTS,
+                                    );
+                                }
                                 RpcResponse::ok(
                                     id,
                                     serde_json::to_value(result).unwrap_or(Value::Null),
@@ -1705,6 +1739,10 @@ impl Layer1Daemon {
                         "layer1.capture.roi metadata was rejected by the capture stream"
                     ),
                 }
+                drop(state);
+                // An accepted ROI frame enqueues metadata events: wake any
+                // observe long-poll waiting on `streamEvents`.
+                notify_observe_event();
                 RpcResponse::ok(id, value)
             }
             Err(err) => RpcResponse::err(id, -32030, err),
@@ -1782,27 +1820,70 @@ impl Layer1Daemon {
     }
 }
 
-/// Drains at most `limit` pending metadata envelopes from the ROI capture
-/// stream and wraps them in the `layer1.captureStream.poll` response value.
-/// Only Frame/Diff/Padding envelopes are moved; pixel bytes stay in the shared
-/// mapping referenced (without a copy) by each frame's `payload_ref`.
-fn poll_capture_stream_value(state: &mut CaptureStreamState, limit: usize) -> Value {
+/// Drains at most `limit` pending capture-stream events, oldest first, from the
+/// shared metadata queue. Both `layer1.observe` (`streamEvents`) and
+/// `layer1.captureStream.poll` consume this same queue; only Frame/Diff/Padding
+/// envelopes move and pixel bytes never do.
+fn take_capture_stream_events(
+    state: &mut CaptureStreamState,
+    limit: usize,
+) -> Vec<CaptureStreamEvent> {
     let limit = limit.max(1);
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(limit.min(state.pending_len()));
     while events.len() < limit {
         match state.pop() {
             Some(event) => events.push(event),
             None => break,
         }
     }
-    serde_json::json!({
-        "events": events,
-        "pending": state.pending_len(),
-        "pendingLimit": state.pending_limit(),
-        "droppedEvents": state.dropped_events(),
-        "coalescedEvents": state.coalesced_events(),
-        "lastFrame": state.last_frame(),
+    events
+}
+
+/// Applies the WindowInputMonitor `window_closed` activity carried by one
+/// observe result to the capture-stream per-source QPC cursor map. Only the
+/// closed hwnd's cursors (every capture kind) are removed; the global publish
+/// sequence is retained by `clear_source_hwnd`. Returns the number removed.
+fn clear_capture_stream_for_window_activity(
+    state: &mut CaptureStreamState,
+    activities: &[crate::protocol::ExternalWindowActivity],
+) -> usize {
+    activities
+        .iter()
+        .filter(|activity| activity.reason == crate::window_monitor::REASON_WINDOW_CLOSED)
+        .map(|activity| state.clear_source_hwnd(activity.hwnd))
+        .sum()
+}
+
+/// `layer1.captureStream.poll` wire shape, camelCase-aligned with the runtime
+/// `NativeCaptureStreamPoll` contract. `lastFrame` is omitted (never `null`)
+/// before the first frame so the optional TS field matches exactly.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureStreamPollValue<'a> {
+    events: Vec<CaptureStreamEvent>,
+    pending: usize,
+    pending_limit: usize,
+    dropped_events: u64,
+    coalesced_events: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_frame: Option<&'a CaptureStreamFrame>,
+}
+
+/// Drains at most `limit` pending metadata envelopes and wraps them in the
+/// `layer1.captureStream.poll` response value. Only Frame/Diff/Padding envelopes
+/// are moved; pixel bytes stay in the shared mapping referenced (without a copy)
+/// by each frame's `payload_ref`.
+fn poll_capture_stream_value(state: &mut CaptureStreamState, limit: usize) -> Value {
+    let events = take_capture_stream_events(state, limit);
+    serde_json::to_value(CaptureStreamPollValue {
+        events,
+        pending: state.pending_len(),
+        pending_limit: state.pending_limit(),
+        dropped_events: state.dropped_events(),
+        coalesced_events: state.coalesced_events(),
+        last_frame: state.last_frame(),
     })
+    .unwrap_or(Value::Null)
 }
 
 pub fn encode_response(response: &RpcResponse) -> Result<String, serde_json::Error> {
@@ -2165,6 +2246,313 @@ mod tests {
         assert_eq!(stream["roi"]["x"], 10);
         assert_eq!(stream["roi"]["y"], 20);
         assert_eq!(stream["flags"], 5); // KEYFRAME | PARTIAL
+    }
+
+    fn stream_test_frame(
+        seq: u64,
+        grab: u64,
+        hwnd: isize,
+        kind: crate::capture_stream::CaptureKind,
+    ) -> CaptureStreamFrame {
+        use crate::capture_stream::{CaptureFrameFlags, CaptureSourceHandle};
+        CaptureStreamFrame {
+            frame_seq: seq,
+            source: CaptureSourceHandle::new(hwnd, kind),
+            qpc_ticks: [grab, grab + 1, grab + 2, grab + 3, grab + 4],
+            bytes: 64,
+            flags: CaptureFrameFlags::KEYFRAME,
+            diff_refs: Vec::new(),
+            roi: Some(crate::protocol::Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            }),
+            payload_ref: Some(seq),
+        }
+    }
+
+    /// Mirrors the Round18 TS STREAM_EVENTS sample: ROI frame+diff, TEXT frame,
+    /// sequence-gap padding, GEOMETRY frame and another ROI frame.
+    fn interleaved_capture_stream() -> CaptureStreamState {
+        use crate::capture_stream::{CaptureDiffRef, CaptureFrameFlags, CaptureKind};
+        let mut state = CaptureStreamState::new(8);
+        let mut roi = stream_test_frame(1, 100, 0x1234, CaptureKind::Roi);
+        roi.bytes = 4096;
+        roi.flags = CaptureFrameFlags::KEYFRAME | CaptureFrameFlags::PARTIAL;
+        roi.diff_refs = vec![CaptureDiffRef {
+            frame_seq: 1,
+            rect: crate::protocol::Rect {
+                x: 4,
+                y: 4,
+                width: 8,
+                height: 8,
+            },
+            bytes: 64,
+        }];
+        state.accept_frame(roi).unwrap();
+
+        let mut text = stream_test_frame(2, 110, 0x1234, CaptureKind::Text);
+        text.bytes = 240;
+        text.flags = CaptureFrameFlags::NONE;
+        state.accept_frame(text).unwrap();
+
+        let mut geometry = stream_test_frame(4, 120, 0x5678, CaptureKind::Geometry);
+        geometry.bytes = 96;
+        geometry.flags = CaptureFrameFlags::KEYFRAME;
+        state.accept_frame(geometry).unwrap();
+
+        let mut roi_again = stream_test_frame(5, 130, 0x1234, CaptureKind::Roi);
+        roi_again.bytes = 4096;
+        roi_again.flags = CaptureFrameFlags::KEYFRAME | CaptureFrameFlags::PARTIAL;
+        state.accept_frame(roi_again).unwrap();
+        state
+    }
+
+    fn assert_no_snake_case_wire_keys(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, nested) in map {
+                    assert!(!key.contains('_'), "snake_case key leaked to wire: {key}");
+                    assert_no_snake_case_wire_keys(nested);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_snake_case_wire_keys(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn capture_stream_poll_serializes_interleaved_kinds_in_ts_camel_case() {
+        let mut state = interleaved_capture_stream();
+        assert_eq!(state.pending_len(), 6);
+        let poll = poll_capture_stream_value(&mut state, 8);
+
+        let events = poll["events"].as_array().unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(
+            events[0],
+            serde_json::json!({
+                "frame": {
+                    "frameSeq": 1,
+                    "source": {"hwnd": 0x1234, "kind": "roi"},
+                    "qpcTicks": [100, 101, 102, 103, 104],
+                    "bytes": 4096,
+                    "flags": 5,
+                    "diffRefs": [{"frameSeq": 1, "rect": {"x": 4, "y": 4, "width": 8, "height": 8}, "bytes": 64}],
+                    "roi": {"x": 0, "y": 0, "width": 64, "height": 48},
+                    "payloadRef": 1
+                }
+            })
+        );
+        assert_eq!(
+            events[1],
+            serde_json::json!({
+                "diff": {
+                    "frameSeq": 1,
+                    "source": {"hwnd": 0x1234, "kind": "roi"},
+                    "diffRefs": [{"frameSeq": 1, "rect": {"x": 4, "y": 4, "width": 8, "height": 8}, "bytes": 64}],
+                    "bytes": 64
+                }
+            })
+        );
+        assert_eq!(events[2]["frame"]["source"]["kind"], "text");
+        assert_eq!(events[2]["frame"]["payloadRef"], 2);
+        assert_eq!(
+            events[2]["frame"]["qpcTicks"],
+            serde_json::json!([110, 111, 112, 113, 114])
+        );
+        assert_eq!(events[2]["frame"]["flags"], 0);
+        assert_eq!(
+            events[3],
+            serde_json::json!({"padding": {"afterSeq": 2, "nextSeq": 4}})
+        );
+        assert_eq!(
+            events[4]["frame"]["source"],
+            serde_json::json!({"hwnd": 0x5678, "kind": "geometry"})
+        );
+        assert_eq!(events[4]["frame"]["flags"], 1);
+        assert_eq!(events[5]["frame"]["source"]["kind"], "roi");
+
+        // Round18 TS maps the same sequence to ['roi', '', 'text', '', 'geometry', 'roi'].
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| event["frame"]["source"]["kind"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(kinds, vec!["roi", "", "text", "", "geometry", "roi"]);
+
+        // qpcTicks is always the fixed five-stage tuple and payloadRef a numeric token.
+        for index in [0, 2, 4, 5] {
+            assert_eq!(
+                events[index]["frame"]["qpcTicks"].as_array().unwrap().len(),
+                5
+            );
+            assert!(
+                events[index]["frame"]["payloadRef"].is_u64(),
+                "event {index} payloadRef must be numeric"
+            );
+            assert!(events[index]["frame"].get("bgra").is_none());
+            assert!(events[index]["frame"].get("pixels").is_none());
+        }
+        assert_eq!(poll["pending"], 0);
+        assert_eq!(poll["pendingLimit"], 8);
+        assert_eq!(poll["droppedEvents"], 0);
+        assert_eq!(poll["coalescedEvents"], 0);
+        assert_eq!(poll["lastFrame"]["frameSeq"], 5);
+        assert_no_snake_case_wire_keys(&poll);
+
+        let empty = poll_capture_stream_value(&mut state, 8);
+        assert_eq!(empty["events"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["lastFrame"]["frameSeq"], 5);
+
+        // A virgin poll omits the optional TS lastFrame instead of sending null.
+        let mut virgin = CaptureStreamState::new(4);
+        let first_empty = poll_capture_stream_value(&mut virgin, 8);
+        assert!(first_empty.get("lastFrame").is_none());
+        assert_eq!(first_empty["events"], serde_json::json!([]));
+        assert_no_snake_case_wire_keys(&first_empty);
+    }
+
+    #[test]
+    fn observe_with_no_pending_stream_events_omits_stream_events() {
+        let mut result = crate::sense::empty_observe(11);
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("streamEvents").is_none());
+        assert!(!json.to_string().contains("streamEvents"));
+
+        // Draining an empty shared queue leaves the field absent too.
+        let mut state = CaptureStreamState::new(8);
+        result.stream_events =
+            take_capture_stream_events(&mut state, CAPTURE_STREAM_POLL_MAX_EVENTS);
+        assert!(result.stream_events.is_empty());
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("streamEvents").is_none());
+
+        // Legacy observe responses without the optional field still deserialize.
+        let legacy: crate::protocol::ObserveResult = serde_json::from_value(json).unwrap();
+        assert!(legacy.stream_events.is_empty());
+    }
+
+    #[test]
+    fn observe_attaches_pending_interleaved_stream_events_and_drains_shared_queue() {
+        let mut state = interleaved_capture_stream();
+        let mut result = crate::sense::empty_observe(21);
+        result.stream_events =
+            take_capture_stream_events(&mut state, CAPTURE_STREAM_POLL_MAX_EVENTS);
+        assert_eq!(result.stream_events.len(), 6);
+        assert_eq!(state.pending_len(), 0);
+
+        let json = serde_json::to_value(&result).unwrap();
+        let events = json["streamEvents"].as_array().unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0]["frame"]["frameSeq"], 1);
+        assert_eq!(events[0]["frame"]["source"]["kind"], "roi");
+        assert_eq!(events[0]["frame"]["payloadRef"], 1);
+        assert_eq!(
+            events[0]["frame"]["qpcTicks"],
+            serde_json::json!([100, 101, 102, 103, 104])
+        );
+        assert_eq!(events[1]["diff"]["frameSeq"], 1);
+        assert_eq!(events[2]["frame"]["source"]["kind"], "text");
+        assert_eq!(
+            events[3]["padding"],
+            serde_json::json!({"afterSeq": 2, "nextSeq": 4})
+        );
+        assert_eq!(events[4]["frame"]["source"]["kind"], "geometry");
+        assert_eq!(events[5]["frame"]["frameSeq"], 5);
+        assert_no_snake_case_wire_keys(&json);
+        for event in events {
+            let frame = &event["frame"];
+            assert!(frame.get("bgra").is_none());
+            assert!(frame.get("pixels").is_none());
+        }
+        let round_trip: crate::protocol::ObserveResult =
+            serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, result);
+
+        // The shared queue was consumed: a second observe omits the field and poll is empty.
+        result.stream_events =
+            take_capture_stream_events(&mut state, CAPTURE_STREAM_POLL_MAX_EVENTS);
+        assert!(result.stream_events.is_empty());
+        let json2 = serde_json::to_value(&result).unwrap();
+        assert!(json2.get("streamEvents").is_none());
+        assert_eq!(
+            poll_capture_stream_value(&mut state, 8)["events"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn window_closed_activity_clears_only_that_hwnds_capture_stream_cursors() {
+        use crate::capture_stream::CaptureKind;
+        use crate::protocol::ExternalWindowActivity;
+
+        let mut state = CaptureStreamState::new(16);
+        state
+            .accept_frame(stream_test_frame(1, 100, 0x1111, CaptureKind::Roi))
+            .unwrap();
+        state
+            .accept_frame(stream_test_frame(2, 110, 0x1111, CaptureKind::Text))
+            .unwrap();
+        state
+            .accept_frame(stream_test_frame(3, 120, 0x2222, CaptureKind::Geometry))
+            .unwrap();
+        assert_eq!(state.source_cursor_count(), 3);
+        let publish_seq = state.publish_seq();
+
+        let activities = vec![
+            ExternalWindowActivity {
+                hwnd: 0x1111,
+                reason: "window_closed".into(),
+            },
+            ExternalWindowActivity {
+                hwnd: 0x2222,
+                reason: "foreground_changed".into(),
+            },
+            ExternalWindowActivity {
+                hwnd: 0x3333,
+                reason: "window_closed".into(),
+            },
+        ];
+        assert_eq!(
+            clear_capture_stream_for_window_activity(&mut state, &activities),
+            2
+        );
+        assert_eq!(state.source_cursor_count(), 1);
+        let closed_roi =
+            crate::capture_stream::CaptureSourceHandle::new(0x1111, CaptureKind::Roi);
+        let closed_text =
+            crate::capture_stream::CaptureSourceHandle::new(0x1111, CaptureKind::Text);
+        let open_geometry =
+            crate::capture_stream::CaptureSourceHandle::new(0x2222, CaptureKind::Geometry);
+        assert!(state.source_cursor(closed_roi).is_none());
+        assert!(state.source_cursor(closed_text).is_none());
+        assert!(state.source_cursor(open_geometry).is_some());
+        assert_eq!(
+            state.publish_seq(),
+            publish_seq,
+            "window cleanup keeps the global sequence"
+        );
+
+        // A fresh window reusing the closed hwnd may restart its QPC floor.
+        state
+            .accept_frame(stream_test_frame(4, 5, 0x1111, CaptureKind::Roi))
+            .unwrap();
+        assert_eq!(state.source_cursor_count(), 2);
+
+        let close_rest = vec![ExternalWindowActivity {
+            hwnd: 0x2222,
+            reason: crate::window_monitor::REASON_WINDOW_CLOSED.into(),
+        }];
+        assert_eq!(
+            clear_capture_stream_for_window_activity(&mut state, &close_rest),
+            1
+        );
+        assert!(state.source_cursor(open_geometry).is_none());
     }
 }
 

@@ -25,6 +25,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         diff_fallback: None,
         diff_occupation: None,
         external_window_activity: Vec::new(),
+        stream_events: Vec::new(),
     }
 }
 

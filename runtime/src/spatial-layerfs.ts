@@ -124,6 +124,10 @@ type StreamExtras = {
   readonly liveSurface?: PaintUpsertFieldsView['liveSurface'];
   readonly surfaceMode?: PaintUpsertFieldsView['surfaceMode'];
   readonly opacity?: PaintUpsertFieldsView['opacity'];
+  readonly fontSize?: PaintUpsertFieldsView['fontSize'];
+  readonly fontWeight?: PaintUpsertFieldsView['fontWeight'];
+  readonly fontItalic?: PaintUpsertFieldsView['fontItalic'];
+  readonly fontFamily?: PaintUpsertFieldsView['fontFamily'];
   readonly ttlMs?: number;
 };
 
@@ -378,6 +382,10 @@ export class InMemorySpatialLayerFS {
             ...(extras.liveSurface !== undefined ? { liveSurface: extras.liveSurface } : {}),
             ...(extras.surfaceMode !== undefined ? { surfaceMode: extras.surfaceMode } : {}),
             ...(extras.opacity !== undefined ? { opacity: extras.opacity } : {}),
+            ...(extras.fontSize !== undefined ? { fontSize: extras.fontSize } : {}),
+            ...(extras.fontWeight !== undefined ? { fontWeight: extras.fontWeight } : {}),
+            ...(extras.fontItalic !== undefined ? { fontItalic: extras.fontItalic } : {}),
+            ...(extras.fontFamily !== undefined ? { fontFamily: extras.fontFamily } : {}),
             ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
           },
           updatedTs: nowTs,
