@@ -45,22 +45,52 @@ export function eyetraxPythonAvailable(pythonExe: string): boolean {
 
 /** Async availability probe (issue #106/#112): startup must not block the event loop
  * for up to 1s per candidate interpreter while the gaze sidecar is merely optional. */
-export async function eyetraxPythonAvailableAsync(pythonExe: string): Promise<boolean> {
-  const cached = pythonAvailabilityCache.get(pythonExe);
-  if (cached !== undefined) return cached;
-  if (!isBareCommand(pythonExe)) {
-    const available = existsSync(pythonExe);
-    pythonAvailabilityCache.set(pythonExe, available);
-    return available;
-  }
-  return await new Promise<boolean>((resolve) => {
+/** Issue #153: `--version` only proves python runs; the sidecar also needs the EyeTrax
+ * package importable. Probe the actual requirement once so a bare python without
+ * eyetrax fails closed instead of spawning a sidecar that immediately dies. */
+export const EYETRAX_PYTHON_PROBE_ARGS: readonly string[] = [
+  '-c',
+  "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('eyetrax') else 1)",
+];
+
+/** Single-flight cache for the async EyeTrax probe, keyed by interpreter. Kept separate
+ * from the sync `--version` cache above: a runnable python is not necessarily an
+ * EyeTrax-capable python. */
+const eyetraxProbeCache = new Map<string, Promise<boolean>>();
+let eyetraxProbeOverride: ((pythonExe: string) => Promise<boolean>) | null = null;
+
+/** Test seam: replace the spawn-backed async probe and clear cached results. */
+export function setEyetraxPythonProbeForTests(
+  probe: ((pythonExe: string) => Promise<boolean>) | null,
+): void {
+  eyetraxProbeOverride = probe;
+  eyetraxProbeCache.clear();
+}
+
+export function eyetraxPythonAvailableAsync(pythonExe: string): Promise<boolean> {
+  const cached = eyetraxProbeCache.get(pythonExe);
+  if (cached) return cached;
+  const probe = eyetraxProbeOverride
+    ? Promise.resolve().then(() => eyetraxProbeOverride!(pythonExe))
+    : isBareCommand(pythonExe)
+      ? probeEyetraxPythonCommand(pythonExe)
+      : Promise.resolve(existsSync(pythonExe));
+  // Cache synchronously (before any await) so concurrent callers share one probe and
+  // a failed/timed-out probe is only paid once per interpreter. Probe errors degrade
+  // to unavailable rather than rejecting startup.
+  const settledProbe = probe.catch(() => false);
+  eyetraxProbeCache.set(pythonExe, settledProbe);
+  return settledProbe;
+}
+
+function probeEyetraxPythonCommand(pythonExe: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
     let settled = false;
     let child: ReturnType<typeof spawn> | null = null;
     const finish = (available: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      pythonAvailabilityCache.set(pythonExe, available);
       resolve(available);
     };
     const timer = setTimeout(() => {
@@ -73,7 +103,7 @@ export async function eyetraxPythonAvailableAsync(pythonExe: string): Promise<bo
     }, 1_000);
     timer.unref();
     try {
-      child = spawn(pythonExe, ['--version'], { stdio: 'ignore', windowsHide: true });
+      child = spawn(pythonExe, [...EYETRAX_PYTHON_PROBE_ARGS], { stdio: 'ignore', windowsHide: true });
     } catch {
       finish(false);
       return;
@@ -125,6 +155,29 @@ import {
   type NativeObserveRequest,
   type WindowsLayer1IpcClientOptions,
 } from './native-layer1.js';
+import type { PaintImageSource, Rect } from './types.js';
+
+type Layer1RoiCaptureClient = Pick<WindowsLayer1IpcClient, 'captureRoi'>;
+
+/**
+ * Issue #153: ROI captures can move large bgra8 shared-memory descriptors. Route them
+ * over the independent background pipe (already used for observe/segment) so the
+ * control pipe stays free for paintSink, actionDriver and inputSequence. Falls back to
+ * the control client when no separate background client is available.
+ */
+export function createLayer1CaptureRoi(
+  controlClient: Layer1RoiCaptureClient,
+  backgroundClient?: Layer1RoiCaptureClient,
+): (roi: Rect) => Promise<PaintImageSource> {
+  return async (roi: Rect): Promise<PaintImageSource> => {
+    const captureClient = backgroundClient && typeof backgroundClient.captureRoi === 'function'
+      ? backgroundClient
+      : controlClient;
+    const image = await captureClient.captureRoi(roi);
+    if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
+    return { ...image, format: 'bgra8' };
+  };
+}
 
 export interface Layer1McpRuntimeOptions {
   /** Automatic L0 glints/cognitive hints; validation harnesses disable for deterministic pixels. */
@@ -216,12 +269,17 @@ export async function startLayer1McpRuntime(
       const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
         ?? scriptCandidates.find((candidate) => existsSync(candidate))
         ?? fallbackScript;
-      if (!existsSync(scriptPath)) {
+      const scriptExists = existsSync(scriptPath);
+      if (!scriptExists) {
         console.error(`[layer1-mcp] gaze sidecar script not found at ${scriptPath} — eye tracking disabled`);
-      } else if (!(await eyetraxPythonAvailableAsync(pythonExe))) {
+      }
+      // Probe availability once and reuse the (cached) result for both diagnostics
+      // and sidecar gating instead of probing/existsSync() twice per startup.
+      const eyetraxAvailable = scriptExists ? await eyetraxPythonAvailableAsync(pythonExe) : false;
+      if (scriptExists && !eyetraxAvailable) {
         console.error(`[layer1-mcp] no python with EyeTrax found (probed ${pythonExe}) — eye tracking disabled`);
       }
-      if (await eyetraxPythonAvailableAsync(pythonExe) && existsSync(scriptPath)) {
+      if (scriptExists && eyetraxAvailable) {
         gazeSidecar = new GazeSidecar({
           pythonExe,
           scriptPath,
@@ -272,11 +330,8 @@ export async function startLayer1McpRuntime(
       paintSink: async (op) => {
         await connector.paintNativeOnly(op);
       },
-      captureRoi: async (roi) => {
-        const image = await client.captureRoi(roi);
-        if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
-        return { ...image, format: 'bgra8' };
-      },
+      // Issue #153: large ROI captures go over the background pipe, never the control pipe.
+      captureRoi: createLayer1CaptureRoi(client, backgroundClient),
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {
