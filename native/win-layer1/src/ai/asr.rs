@@ -1,6 +1,6 @@
 use libloading::Library;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_char, c_float, c_int, CStr, CString};
 use std::path::{Path, PathBuf};
 use super::onnx::*;
@@ -367,6 +367,24 @@ pub(crate) enum SysOnlineRecognizer {}
 pub(crate) enum SysOnlineStream {}
 pub(crate) enum SysVoiceActivityDetector {}
 
+/// `SherpaOnnxOnlineRecognizerResult` from sherpa-onnx's `c-api.h`.
+///
+/// `tokens_arr` is an array of `count` pointers into the contiguous `tokens`
+/// block; `timestamps` (when non-NULL) holds `count` parallel entries in
+/// seconds. The C API allocates this snapshot; free it with
+/// `SherpaOnnxDestroyOnlineRecognizerResult`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+#[allow(dead_code)]
+pub(crate) struct SysOnlineRecognizerResult {
+    pub(crate) text: *const c_char,
+    pub(crate) tokens: *const c_char,
+    pub(crate) tokens_arr: *const *const c_char,
+    pub(crate) timestamps: *mut c_float,
+    pub(crate) count: c_int,
+    pub(crate) json: *const c_char,
+}
+
 type CreateRecognizer = unsafe extern "C" fn(*const std::ffi::c_void) -> *const SysOnlineRecognizer;
 type DestroyRecognizer = unsafe extern "C" fn(*const SysOnlineRecognizer);
 type CreateStream = unsafe extern "C" fn(*const SysOnlineRecognizer) -> *const SysOnlineStream;
@@ -377,6 +395,11 @@ type Decode = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineS
 type GetResultJson =
     unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream) -> *const c_char;
 type DestroyResultJson = unsafe extern "C" fn(*const c_char);
+type GetOnlineStreamResult = unsafe extern "C" fn(
+    *const SysOnlineRecognizer,
+    *const SysOnlineStream,
+) -> *const SysOnlineRecognizerResult;
+type DestroyOnlineRecognizerResult = unsafe extern "C" fn(*const SysOnlineRecognizerResult);
 type InputFinished = unsafe extern "C" fn(*const SysOnlineStream);
 type IsEndpoint = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream) -> c_int;
 type ResetStream = unsafe extern "C" fn(*const SysOnlineRecognizer, *const SysOnlineStream);
@@ -405,6 +428,10 @@ pub struct SherpaApi {
     pub(crate) decode: Decode,
     pub(crate) get_result_json: GetResultJson,
     pub(crate) destroy_result_json: DestroyResultJson,
+    /// Optional direct-result accessors. Older sherpa-onnx DLLs do not export
+    /// them; `current_events` then falls back to the JSON API.
+    pub(crate) get_online_stream_result: Option<GetOnlineStreamResult>,
+    pub(crate) destroy_online_recognizer_result: Option<DestroyOnlineRecognizerResult>,
     pub(crate) input_finished: InputFinished,
     pub(crate) is_endpoint: IsEndpoint,
     pub(crate) reset_stream: ResetStream,
@@ -468,6 +495,18 @@ impl SherpaApi {
                 b"SherpaOnnxDestroyOnlineStreamResultJson\0",
                 DestroyResultJson
             ),
+            get_online_stream_result: unsafe {
+                library.get::<GetOnlineStreamResult>(b"SherpaOnnxGetOnlineStreamResult\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
+            destroy_online_recognizer_result: unsafe {
+                library.get::<DestroyOnlineRecognizerResult>(
+                    b"SherpaOnnxDestroyOnlineRecognizerResult\0",
+                )
+            }
+            .ok()
+            .map(|symbol| *symbol),
             input_finished: symbol!(b"SherpaOnnxOnlineStreamInputFinished\0", InputFinished),
             is_endpoint: symbol!(b"SherpaOnnxOnlineStreamIsEndpoint\0", IsEndpoint),
             reset_stream: symbol!(b"SherpaOnnxOnlineStreamReset\0", ResetStream),
@@ -584,6 +623,226 @@ pub(crate) struct SherpaResultJson {
     pub(crate) is_final: bool,
 }
 
+type AsrEventKey = (String, String, u64, u64);
+
+/// Cap for the drift-tolerant deictic dedupe set (kind, text, start_ms).
+const MAX_EMITTED_EVENT_KEYS: usize = 256;
+
+
+/// Per-utterance emission state. `emitted_event_key_order` mirrors
+/// `emitted_event_keys` so the oldest key can be evicted once the cap is
+/// reached; without it a long utterance could grow the set without bound.
+/// Endpoint and stream reset clear the dedupe state.
+#[derive(Default)]
+struct EmissionState {
+    emitted_token_cursor: usize,
+    emitted_event_keys: HashSet<AsrEventKey>,
+    emitted_event_key_order: VecDeque<AsrEventKey>,
+}
+
+impl EmissionState {
+    fn reset(&mut self) {
+        self.emitted_token_cursor = 0;
+        self.clear_event_keys();
+    }
+
+    fn clear_event_keys(&mut self) {
+        self.emitted_event_keys.clear();
+        self.emitted_event_key_order.clear();
+    }
+
+    /// True when `key` has not been emitted yet (and remembers it); false for
+    /// a duplicate. Evicts the oldest key once the cap would be exceeded.
+    fn remember(&mut self, key: AsrEventKey) -> bool {
+        if self.emitted_event_keys.contains(&key) {
+            return false;
+        }
+        while self.emitted_event_keys.len() >= MAX_EMITTED_EVENT_KEYS {
+            let Some(oldest) = self.emitted_event_key_order.pop_front() else {
+                self.emitted_event_keys.clear();
+                break;
+            };
+            self.emitted_event_keys.remove(&oldest);
+        }
+        self.emitted_event_keys.insert(key.clone());
+        self.emitted_event_key_order.push_back(key);
+        true
+    }
+}
+
+/// Builds the incremental slice from a parsed JSON result (fallback path for
+/// older sherpa-onnx DLLs that do not export the direct result accessors).
+fn incremental_slice_from_json(json: &str, cursor: usize) -> AiResult<IncrementalSlice> {
+    let result: SherpaResultJson = serde_json::from_str(json)
+        .map_err(|err| AiError::Sherpa(format!("invalid recognizer JSON result: {err}")))?;
+    let timestamps_all = result.timestamps.unwrap_or_default();
+    let total = result.tokens.len().min(timestamps_all.len());
+    let start = overlapping_start(cursor, total);
+    Ok(IncrementalSlice {
+        text: result.text,
+        tokens: result.tokens[start..total].to_vec(),
+        timestamps: timestamps_all[start..total].to_vec(),
+        total,
+        first_timestamp: timestamps_all.first().copied(),
+        last_timestamp: timestamps_all.get(total.saturating_sub(1)).copied(),
+        is_final: result.is_final,
+    })
+}
+
+/// Reads `is_final` out of the result's embedded JSON string without allocating
+/// or deserializing. The C struct has no dedicated field for it, so this is the
+/// only place we touch the string; only the flag is recovered.
+unsafe fn embedded_json_is_final(json: *const c_char) -> bool {
+    if json.is_null() {
+        return false;
+    }
+    let bytes = CStr::from_ptr(json).to_bytes();
+    let key = b"\"is_final\"";
+    let Some(pos) = bytes.windows(key.len()).position(|window| window == key) else {
+        return false;
+    };
+    let rest = &bytes[pos + key.len()..];
+    let Some(colon) = rest.iter().position(|byte| *byte == b':') else {
+        return false;
+    };
+    rest[colon + 1..]
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b't')
+}
+
+/// Direct C struct fast path (`SherpaOnnxGetOnlineStreamResult`): reads
+/// `tokens_arr`/`timestamps` for only the newly relevant slice instead of
+/// allocating and serde-parsing the full JSON snapshot on every push.
+unsafe fn incremental_slice_from_c_result(
+    result: *const SysOnlineRecognizerResult,
+    cursor: usize,
+) -> IncrementalSlice {
+    let r = &*result;
+    let count = r.count.max(0) as usize;
+    let has_timestamps = !r.timestamps.is_null();
+    // Without timestamps there is nothing `extract_deictic_events` can time;
+    // the JSON path treats a missing timestamps array the same way (total = 0).
+    let total = if has_timestamps { count } else { 0 };
+    let start = overlapping_start(cursor, total);
+    let text = if r.text.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(r.text).to_string_lossy().into_owned()
+    };
+    let mut tokens = Vec::new();
+    let mut timestamps = Vec::new();
+    if total > cursor {
+        tokens.reserve(total - start);
+        timestamps.reserve(total - start);
+        for index in start..total {
+            let token = if r.tokens_arr.is_null() {
+                std::ptr::null()
+            } else {
+                *r.tokens_arr.add(index)
+            };
+            tokens.push(if token.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(token).to_string_lossy().into_owned()
+            });
+            timestamps.push(*r.timestamps.add(index));
+        }
+    }
+    IncrementalSlice {
+        text,
+        tokens,
+        timestamps,
+        total,
+        first_timestamp: (has_timestamps && count > 0).then(|| *r.timestamps),
+        last_timestamp: (has_timestamps && total > 0).then(|| *r.timestamps.add(total - 1)),
+        is_final: embedded_json_is_final(r.json),
+    }
+}
+
+/// One recognizer snapshot reduced to the token slice that can still yield new
+/// events: the 3-token overlap plus every token after the emitted cursor.
+/// Only this slice is materialized on the direct C struct path.
+#[derive(Debug)]
+struct IncrementalSlice {
+    text: String,
+    tokens: Vec<String>,
+    timestamps: Vec<f32>,
+    total: usize,
+    first_timestamp: Option<f32>,
+    last_timestamp: Option<f32>,
+    is_final: bool,
+}
+
+fn overlapping_start(cursor: usize, total: usize) -> usize {
+    if total > cursor {
+        cursor.saturating_sub(3)
+    } else {
+        total
+    }
+}
+
+/// Applies one incremental snapshot to the emission state and returns the newly
+/// emitted events. This is the shared core of the direct C struct fast path and
+/// the JSON fallback.
+fn emit_incremental(
+    state: &mut EmissionState,
+    slice: &IncrementalSlice,
+    utterance_complete: bool,
+) -> Vec<AsrWordEvent> {
+    let start = slice.total.saturating_sub(slice.tokens.len());
+    let mut events = Vec::new();
+    if slice.total > state.emitted_token_cursor {
+        // Keep a small overlap so a phrase split across the previous emission
+        // boundary is still detected. `extract_deictic_events_with_offset`
+        // needs the absolute token offset to respect word boundaries (issue #89).
+        events.extend(extract_deictic_events_with_offset(
+            &slice.tokens,
+            &slice.timestamps,
+            slice.is_final,
+            start,
+        ));
+        state.emitted_token_cursor = slice.total;
+    }
+    let transcript_text = slice.text.trim();
+    if utterance_complete && !transcript_text.is_empty() {
+        let start_ms = slice
+            .first_timestamp
+            .map(|ts| (ts * 1000.0).max(0.0) as u64)
+            .unwrap_or(0);
+        let end_ms = slice
+            .last_timestamp
+            .map(|ts| ((ts + 0.2) * 1000.0).max(0.0) as u64)
+            .unwrap_or(start_ms + 200);
+        events.push(AsrWordEvent {
+            text: transcript_text.to_string(),
+            kind: "transcript".into(),
+            start_ms,
+            end_ms,
+            is_final: true,
+            emitted_ts_ms: None,
+            end_to_emit_ms: None,
+            vad_end_to_emit_ms: None,
+        });
+    }
+    let mut emitted = Vec::with_capacity(events.len());
+    for event in events {
+        // Drift-tolerant dedupe (issue #89 P1): streaming re-decodes shift
+        // end_ms slightly, so keying on the exact end timestamp re-emitted
+        // the same deictic word twice. Token onsets are stable across
+        // passes — kind+text+start identifies the event.
+        if state.remember((event.kind.clone(), event.text.clone(), event.start_ms, 0u64)) {
+            emitted.push(event);
+        }
+    }
+    if utterance_complete {
+        // A new utterance restarts at token 0; stale keys from the finished
+        // utterance must not suppress its identical phrases.
+        state.clear_event_keys();
+    }
+    emitted
+}
+
 /// Streaming sherpa-onnx ASR session. Audio is pushed in small chunks; every call decodes all
 /// currently available frames and returns newly observed deictic word events with token timing.
 pub struct SherpaStreamingAsr {
@@ -591,8 +850,7 @@ pub struct SherpaStreamingAsr {
     pub(crate) recognizer: *const SysOnlineRecognizer,
     pub(crate) stream: *const SysOnlineStream,
     pub(crate) sample_rate: i32,
-    pub(crate) emitted_token_cursor: usize,
-    pub(crate) emitted_event_keys: HashSet<(String, String, u64, u64)>,
+    emission: EmissionState,
 }
 
 impl SherpaStreamingAsr {
@@ -744,8 +1002,7 @@ impl SherpaStreamingAsr {
             recognizer,
             stream,
             sample_rate: config.sample_rate,
-            emitted_token_cursor: 0,
-            emitted_event_keys: HashSet::new(),
+            emission: EmissionState::default(),
         })
     }
 
@@ -779,72 +1036,36 @@ impl SherpaStreamingAsr {
 
     pub fn reset(&mut self) {
         unsafe { (self.api.reset_stream)(self.recognizer, self.stream) };
-        self.emitted_token_cursor = 0;
-        self.emitted_event_keys.clear();
+        self.emission.reset();
     }
 
     pub(crate) fn current_events(&mut self, utterance_complete: bool) -> AiResult<Vec<AsrWordEvent>> {
+        if let (Some(get_result), Some(destroy_result)) = (
+            self.api.get_online_stream_result,
+            self.api.destroy_online_recognizer_result,
+        ) {
+            // Direct C struct fast path: slice tokens_arr/timestamps instead of
+            // allocating and serde-parsing the whole JSON snapshot every push.
+            let result = unsafe { get_result(self.recognizer, self.stream) };
+            if result.is_null() {
+                return Ok(Vec::new());
+            }
+            let slice = unsafe {
+                incremental_slice_from_c_result(result, self.emission.emitted_token_cursor)
+            };
+            unsafe { destroy_result(result) };
+            return Ok(emit_incremental(&mut self.emission, &slice, utterance_complete));
+        }
+        // Older sherpa-onnx DLLs do not export the direct accessors: keep the
+        // JSON result path as a smooth fallback.
         let ptr = unsafe { (self.api.get_result_json)(self.recognizer, self.stream) };
         if ptr.is_null() {
             return Ok(Vec::new());
         }
-        let json = unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned();
+        let json = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
         unsafe { (self.api.destroy_result_json)(ptr) };
-        let result: SherpaResultJson = serde_json::from_str(&json)
-            .map_err(|err| AiError::Sherpa(format!("invalid recognizer JSON result: {err}")))?;
-        let transcript_text = result.text.trim().to_string();
-        let timestamps = result.timestamps.unwrap_or_default();
-        let total = result.tokens.len().min(timestamps.len());
-        let mut events = Vec::new();
-        if total > self.emitted_token_cursor {
-            // Keep a small overlap so a phrase split across the previous emission boundary is still detected.
-            let overlap = 3usize.min(self.emitted_token_cursor);
-            let start = self.emitted_token_cursor - overlap;
-            events.extend(extract_deictic_events_with_offset(
-                &result.tokens[start..total],
-                &timestamps[start..total],
-                result.is_final,
-                start,
-            ));
-            self.emitted_token_cursor = total;
-        }
-        if utterance_complete && !transcript_text.is_empty() {
-            let start_ms = timestamps
-                .first()
-                .map(|ts| (ts * 1000.0).max(0.0) as u64)
-                .unwrap_or(0);
-            let end_ms = timestamps
-                .get(total.saturating_sub(1))
-                .map(|ts| ((ts + 0.2) * 1000.0).max(0.0) as u64)
-                .unwrap_or(start_ms + 200);
-            events.push(AsrWordEvent {
-                text: transcript_text,
-                kind: "transcript".into(),
-                start_ms,
-                end_ms,
-                is_final: true,
-                emitted_ts_ms: None,
-                end_to_emit_ms: None,
-                vad_end_to_emit_ms: None,
-            });
-        }
-        Ok(events
-            .into_iter()
-            .filter(|event| {
-                // Drift-tolerant dedupe (issue #89 P1): streaming re-decodes shift
-                // end_ms slightly, so keying on the exact end timestamp re-emitted
-                // the same deictic word twice. Token onsets are stable across
-                // passes — kind+text+start identifies the event.
-                self.emitted_event_keys.insert((
-                    event.kind.clone(),
-                    event.text.clone(),
-                    event.start_ms,
-                    0u64,
-                ))
-            })
-            .collect())
+        let slice = incremental_slice_from_json(&json, self.emission.emitted_token_cursor)?;
+        Ok(emit_incremental(&mut self.emission, &slice, utterance_complete))
     }
 }
 
@@ -871,4 +1092,182 @@ pub fn load_sherpa_api(path: impl AsRef<Path>) -> AiResult<&'static SherpaApi> {
     SHERPA_API
         .get()
         .ok_or_else(|| AiError::Sherpa("sherpa-onnx API cache unavailable".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json_result(tokens: &[&str], timestamps: &[f32], text: &str, is_final: bool) -> String {
+        serde_json::json!({
+            "text": text,
+            "tokens": tokens,
+            "timestamps": timestamps,
+            "is_final": is_final,
+        })
+        .to_string()
+    }
+
+    /// Builds a `SherpaOnnxOnlineRecognizerResult` over temporary C buffers.
+    fn direct_slice(
+        tokens: &[&str],
+        timestamps: &[f32],
+        text: &str,
+        json: &str,
+        cursor: usize,
+    ) -> IncrementalSlice {
+        let text = CString::new(text).unwrap();
+        let json = CString::new(json).unwrap();
+        let token_strings: Vec<CString> = tokens
+            .iter()
+            .map(|token| CString::new(*token).unwrap())
+            .collect();
+        let token_ptrs: Vec<*const c_char> = token_strings.iter().map(|token| token.as_ptr()).collect();
+        let mut timestamps = timestamps.to_vec();
+        let result = SysOnlineRecognizerResult {
+            text: text.as_ptr(),
+            tokens: std::ptr::null(),
+            tokens_arr: if token_ptrs.is_empty() {
+                std::ptr::null()
+            } else {
+                token_ptrs.as_ptr()
+            },
+            timestamps: if timestamps.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                timestamps.as_mut_ptr()
+            },
+            count: token_ptrs.len() as c_int,
+            json: json.as_ptr(),
+        };
+        unsafe { incremental_slice_from_c_result(&result, cursor) }
+    }
+
+    #[test]
+    fn direct_c_result_fast_path_matches_the_json_fallback() {
+        let tokens = ["▁move", "▁this", "▁button", "▁click", "▁that"];
+        let timestamps = [0.1f32, 0.2, 0.3, 0.4, 0.5];
+        let text = "move this button click that";
+        let json = json_result(&tokens, &timestamps, text, false);
+
+        let direct = direct_slice(&tokens, &timestamps, text, &json, 0);
+        let fallback = incremental_slice_from_json(&json, 0).unwrap();
+        assert_eq!(direct.tokens, fallback.tokens);
+        assert_eq!(direct.timestamps, fallback.timestamps);
+        assert_eq!(direct.total, 5);
+        assert_eq!(direct.first_timestamp, Some(0.1));
+        assert_eq!(direct.last_timestamp, Some(0.5));
+
+        let mut direct_state = EmissionState::default();
+        let mut json_state = EmissionState::default();
+        let direct_events = emit_incremental(&mut direct_state, &direct, false);
+        let json_events = emit_incremental(&mut json_state, &fallback, false);
+        assert_eq!(direct_events, json_events);
+        assert!(direct_events.iter().any(|event| event.text == "this"));
+        assert!(direct_events.iter().any(|event| event.text == "that"));
+        assert_eq!(direct_state.emitted_token_cursor, 5);
+    }
+
+    #[test]
+    fn incremental_slices_materialize_only_the_overlap_and_new_tokens() {
+        let first = ["▁move", "▁this", "▁button", "▁click", "▁that"];
+        let first_ts = [0.1f32, 0.2, 0.3, 0.4, 0.5];
+        let first_json = json_result(&first, &first_ts, "move this button click that", false);
+        let mut state = EmissionState::default();
+        let slice = direct_slice(&first, &first_ts, "move this button click that", &first_json, 0);
+        let events = emit_incremental(&mut state, &slice, false);
+        assert!(events.iter().any(|event| event.text == "this"));
+        assert_eq!(state.emitted_token_cursor, 5);
+
+        let second = [
+            "▁move",
+            "▁this",
+            "▁button",
+            "▁click",
+            "▁that",
+            "▁one",
+            "▁now",
+        ];
+        let second_ts = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+        let second_json = json_result(&second, &second_ts, "move this button click that one now", false);
+        let slice = direct_slice(&second, &second_ts, "move this button click that one now", &second_json, 5);
+        assert_eq!(slice.total, 7);
+        assert_eq!(slice.tokens.len(), 5);
+        assert_eq!(slice.tokens[0], "▁button");
+        let events = emit_incremental(&mut state, &slice, false);
+        assert_eq!(state.emitted_token_cursor, 7);
+        let texts: Vec<&str> = events.iter().map(|event| event.text.as_str()).collect();
+        assert_eq!(texts, vec!["thatone"]);
+    }
+
+    #[test]
+    fn emitted_event_keys_are_bounded_and_cleared_at_endpoint() {
+        let tokens: Vec<&str> = (0..600)
+            .map(|index| if index % 2 == 0 { "▁this" } else { "▁word" })
+            .collect();
+        let timestamps: Vec<f32> = (0..600).map(|index| index as f32).collect();
+        let json = json_result(&tokens, &timestamps, "", false);
+        let mut state = EmissionState::default();
+        let slice = incremental_slice_from_json(&json, 0).unwrap();
+        let events = emit_incremental(&mut state, &slice, false);
+        assert_eq!(events.len(), 300);
+        assert_eq!(state.emitted_event_keys.len(), MAX_EMITTED_EVENT_KEYS);
+        assert_eq!(state.emitted_event_key_order.len(), MAX_EMITTED_EVENT_KEYS);
+
+        // An endpoint clears the per-utterance dedupe set.
+        let end = direct_slice(&[], &[], "", r#"{"is_final": false}"#, 600);
+        assert!(emit_incremental(&mut state, &end, true).is_empty());
+        assert!(state.emitted_event_keys.is_empty());
+        assert!(state.emitted_event_key_order.is_empty());
+
+        // The same phrase at the same onset in a later utterance emits again.
+        let utterance = json_result(&["▁this", "▁button"], &[0.1, 0.2], "this button", false);
+        for _ in 0..5 {
+            state.reset();
+            let slice = incremental_slice_from_json(&utterance, 0).unwrap();
+            let events = emit_incremental(&mut state, &slice, true);
+            assert!(events
+                .iter()
+                .any(|event| event.kind == "deictic" && event.text == "this"));
+            assert!(state.emitted_event_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn json_fallback_parses_results_and_reports_invalid_json() {
+        let json = json_result(&["▁this", "▁button"], &[0.1, 0.2], "this button", false);
+        let slice = incremental_slice_from_json(&json, 0).unwrap();
+        let mut state = EmissionState::default();
+        let events = emit_incremental(&mut state, &slice, true);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].text, "this");
+        assert_eq!(events[1].kind, "transcript");
+        assert_eq!(events[1].start_ms, 100);
+        assert_eq!(events[1].end_ms, 400);
+
+        let error = incremental_slice_from_json("{not json", 0).unwrap_err();
+        assert!(error.to_string().contains("invalid recognizer JSON result"));
+
+        let legacy = r#"{"text":"hello","tokens":["▁hello"]}"#;
+        let slice = incremental_slice_from_json(legacy, 0).unwrap();
+        assert_eq!(slice.total, 0);
+        let mut state = EmissionState::default();
+        let events = emit_incremental(&mut state, &slice, true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "transcript");
+        assert_eq!(events[0].start_ms, 0);
+        assert_eq!(events[0].end_ms, 200);
+    }
+
+    #[test]
+    fn direct_c_result_reads_is_final_from_its_embedded_json() {
+        let final_json = json_result(&["▁this"], &[0.1], "this", true);
+        assert!(direct_slice(&["▁this"], &[0.1], "this", &final_json, 0).is_final);
+        let partial_json = json_result(&["▁this"], &[0.1], "this", false);
+        assert!(!direct_slice(&["▁this"], &[0.1], "this", &partial_json, 0).is_final);
+        assert!(!unsafe { embedded_json_is_final(std::ptr::null()) });
+        let no_ts = direct_slice(&["▁this"], &[], "this", &final_json, 0);
+        assert_eq!(no_ts.total, 0);
+        assert!(no_ts.tokens.is_empty());
+    }
 }

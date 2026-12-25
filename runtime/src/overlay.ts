@@ -126,6 +126,12 @@ function shiftAnchorByDelta(anchor: PaintAnchor, dx: number, dy: number, previou
 export class OverlaySurfaceManager {
   private readonly layers = new Map<string, UpsertPaintOp>();
   private readonly streams = new Map<string, StreamStatus>();
+  /** Streaming content deltas not yet joined into `layers[].content` (proposal 28). */
+  private readonly streamChunks = new Map<string, string[]>();
+  /** Streaming diagram deltas not yet joined into `layers[].diagram.content`. */
+  private readonly diagramChunks = new Map<string, string[]>();
+  /** Earliest TTL expiry of any live layer; Infinity when no layer has a TTL. */
+  private nextExpiryTs: TimestampMs = Infinity;
   /** TTL-expired surface ids since the last drain — consumers (spatial object
    * graph) sync deletions so ghost cards stop inflating the relation matrix. */
   private readonly evictedIds: string[] = [];
@@ -139,7 +145,7 @@ export class OverlaySurfaceManager {
 
   apply(op: PaintOp, nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
     this.applyFast(op, nowTs);
-    return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+    return this.listActive(nowTs);
   }
 
   /**
@@ -152,13 +158,18 @@ export class OverlaySurfaceManager {
       case 'clear_all':
         this.layers.clear();
         this.streams.clear();
+        this.streamChunks.clear();
+        this.diagramChunks.clear();
+        this.nextExpiryTs = Infinity;
         break;
       case 'remove':
-        this.layers.delete(op.id);
-        this.streams.delete(op.id);
+        this.deleteLayer(op.id);
         break;
       case 'upsert':
-        this.layers.set(op.id, {
+        // A full upsert replaces any pending streaming chunk buffer for this layer.
+        this.streamChunks.delete(op.id);
+        this.diagramChunks.delete(op.id);
+        this.setLayer(op.id, {
           ...op,
           createdAt: op.createdAt ?? nowTs,
         });
@@ -166,7 +177,9 @@ export class OverlaySurfaceManager {
       case 'begin': {
         const { streamId, op: _op, ...fields } = op;
         this.streams.set(streamId, 'open');
-        this.layers.set(streamId, {
+        this.streamChunks.delete(streamId);
+        this.diagramChunks.delete(streamId);
+        this.setLayer(streamId, {
           op: 'upsert',
           id: streamId,
           ...fields,
@@ -180,27 +193,46 @@ export class OverlaySurfaceManager {
         const existing = this.layers.get(op.streamId);
         if (!existing) break;
         const extras = op as unknown as StreamExtras;
-        const replacement = op.content ?? existing.content;
-        const content = `${replacement}${op.contentDelta ?? ''}`;
+        let content = existing.content;
+        if (op.content !== undefined) {
+          // Full content overwrite discards every pending delta from the old text.
+          this.streamChunks.delete(op.streamId);
+          content = op.content;
+        }
+        if (op.contentDelta !== undefined) {
+          let chunks = this.streamChunks.get(op.streamId);
+          if (chunks === undefined) {
+            chunks = [];
+            this.streamChunks.set(op.streamId, chunks);
+          }
+          chunks.push(op.contentDelta);
+        }
         // Streaming rich payloads (issue #74): quiz/image/leaderTo ride along with
         // delta/ready, and diagram deltas accumulate exactly like the Rust compositor —
         // otherwise spatial commits and workspace remounts restore empty shells.
-        const mergedDiagram = (() => {
-          if (op.diagram === undefined) return existing.diagram;
+        let mergedDiagram = existing.diagram;
+        if (op.diagram !== undefined) {
           const base = existing.diagram ?? { format: op.diagram.format };
           let mergedContent = base.content;
           if (op.diagram.content !== undefined) {
+            // Full diagram overwrite discards every pending diagram delta.
+            this.diagramChunks.delete(op.streamId);
             mergedContent = op.diagram.content;
           }
           if (op.diagram.contentDelta !== undefined) {
-            mergedContent = `${mergedContent ?? ''}${op.diagram.contentDelta}`;
+            let chunks = this.diagramChunks.get(op.streamId);
+            if (chunks === undefined) {
+              chunks = [];
+              this.diagramChunks.set(op.streamId, chunks);
+            }
+            chunks.push(op.diagram.contentDelta);
           }
-          return {
+          mergedDiagram = {
             ...base,
             format: op.diagram.format ?? base.format,
             ...(mergedContent !== undefined ? { content: mergedContent } : {}),
           } as NonNullable<UpsertPaintOp['diagram']>;
-        })();
+        }
         const next: UpsertPaintOp = {
           ...existing,
           content,
@@ -225,27 +257,32 @@ export class OverlaySurfaceManager {
         };
         if (op.op === 'ready') {
           this.streams.set(op.streamId, 'ready');
+          // Materialize buffered deltas exactly once when the stream completes.
+          const joined = this.joinPending(op.streamId, next);
           const finalized: UpsertPaintOp = {
-            ...next,
+            ...joined,
             ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
             createdAt: extras.ttlMs !== undefined ? nowTs : (next.createdAt ?? nowTs),
           };
-          this.layers.set(op.streamId, finalized);
+          this.setLayer(op.streamId, finalized);
         } else {
-          this.layers.set(op.streamId, next);
+          this.setLayer(op.streamId, next);
         }
         break;
       }
       case 'cancelled':
-        this.layers.delete(op.streamId);
-        this.streams.delete(op.streamId);
+        this.deleteLayer(op.streamId);
         break;
     }
     this.evictExpired(nowTs);
   }
 
   get(id: string): UpsertPaintOp | undefined {
-    return this.layers.get(id);
+    const layer = this.layers.get(id);
+    if (layer === undefined) return undefined;
+    const joined = this.joinPending(id, layer);
+    if (joined !== layer) this.layers.set(id, joined);
+    return joined;
   }
 
   /**
@@ -263,7 +300,9 @@ export class OverlaySurfaceManager {
     rect?: Rect,
     anchor?: PaintAnchor | null,
   ): UpsertPaintOp | undefined {
-    const current = this.layers.get(id);
+    // Materializes (and clears) any pending streaming chunks before the move so a
+    // buffered delta cannot be applied twice or left stranded after the geometry edit.
+    const current = this.get(id);
     if (!current) return undefined;
     const safeDx = Number.isFinite(dx) ? dx : 0;
     const safeDy = Number.isFinite(dy) ? dy : 0;
@@ -303,7 +342,7 @@ export class OverlaySurfaceManager {
       rect: nextRect,
       ...(nextAnchor !== undefined ? { anchor: nextAnchor } : {}),
     };
-    this.layers.set(id, next);
+    this.setLayer(id, next);
     return next;
   }
 
@@ -320,31 +359,112 @@ export class OverlaySurfaceManager {
 
   listActive(nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
     this.evictExpired(nowTs);
+    this.materializePending();
     return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
   }
 
+  private expiryOf(layer: UpsertPaintOp): number {
+    return layer.ttlMs !== undefined && layer.createdAt !== undefined
+      ? layer.createdAt + layer.ttlMs
+      : Infinity;
+  }
+
+  private recomputeNextExpiry(): void {
+    let next = Infinity;
+    for (const layer of this.layers.values()) {
+      const expiry = this.expiryOf(layer);
+      if (expiry < next) next = expiry;
+    }
+    this.nextExpiryTs = next;
+  }
+
+  private setLayer(id: string, next: UpsertPaintOp): void {
+    const previous = this.layers.get(id);
+    this.layers.set(id, next);
+    const previousExpiry = previous === undefined ? Infinity : this.expiryOf(previous);
+    const nextExpiry = this.expiryOf(next);
+    if (nextExpiry < this.nextExpiryTs) this.nextExpiryTs = nextExpiry;
+    // The earliest expiry may have moved later (or vanished): rescan only then.
+    if (previousExpiry === this.nextExpiryTs && nextExpiry > previousExpiry) {
+      this.recomputeNextExpiry();
+    }
+  }
+
+  private deleteLayer(id: string): void {
+    const previous = this.layers.get(id);
+    this.layers.delete(id);
+    this.streams.delete(id);
+    this.streamChunks.delete(id);
+    this.diagramChunks.delete(id);
+    if (previous !== undefined && this.expiryOf(previous) === this.nextExpiryTs) {
+      this.recomputeNextExpiry();
+    }
+  }
+
+  /** Join buffered text/diagram deltas into the layer and clear both buffers. */
+  private joinPending(id: string, layer: UpsertPaintOp): UpsertPaintOp {
+    let joined = layer;
+    const contentChunks = this.streamChunks.get(id);
+    if (contentChunks !== undefined) {
+      if (contentChunks.length > 0) {
+        joined = { ...joined, content: joined.content + contentChunks.join('') };
+      }
+      this.streamChunks.delete(id);
+    }
+    const diagramPending = this.diagramChunks.get(id);
+    if (diagramPending !== undefined) {
+      if (diagramPending.length > 0 && joined.diagram !== undefined) {
+        joined = {
+          ...joined,
+          diagram: { ...joined.diagram, content: `${joined.diagram.content ?? ''}${diagramPending.join('')}` },
+        };
+      }
+      this.diagramChunks.delete(id);
+    }
+    return joined;
+  }
+
+  private materializePending(): void {
+    for (const [id, layer] of this.layers) {
+      if (!this.streamChunks.has(id) && !this.diagramChunks.has(id)) continue;
+      const joined = this.joinPending(id, layer);
+      if (joined !== layer) this.layers.set(id, joined);
+    }
+  }
+
   private evictExpired(nowTs: TimestampMs): void {
+    if (nowTs < this.nextExpiryTs) return;
+    let nextExpiry = Infinity;
     for (const [id, item] of this.layers.entries()) {
       if (item.ttlMs !== undefined && item.createdAt !== undefined && nowTs - item.createdAt >= item.ttlMs) {
         this.layers.delete(id);
         // Recycle stream bookkeeping alongside the layer (issue #105): TTL-expired
         // completed/abandoned streams otherwise leaked in `streams` forever.
         this.streams.delete(id);
+        this.streamChunks.delete(id);
+        this.diagramChunks.delete(id);
         this.evictedIds.push(id);
         if (this.evictedIds.length > MAX_EVICTED_IDS) {
           this.evictedIds.splice(0, this.evictedIds.length - MAX_EVICTED_IDS);
         }
         this.evictionListener?.(id);
+      } else if (item.ttlMs !== undefined && item.createdAt !== undefined) {
+        const expiry = item.createdAt + item.ttlMs;
+        if (expiry < nextExpiry) nextExpiry = expiry;
       }
     }
     // Drop any stream status whose layer vanished through another path.
     for (const streamId of this.streams.keys()) {
       if (!this.layers.has(streamId)) this.streams.delete(streamId);
     }
+    this.nextExpiryTs = nextExpiry;
   }
 
   clear(): void {
     this.layers.clear();
     this.streams.clear();
+    this.streamChunks.clear();
+    this.diagramChunks.clear();
+    this.nextExpiryTs = Infinity;
   }
 }
