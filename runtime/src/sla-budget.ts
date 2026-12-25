@@ -182,6 +182,8 @@ export interface BackgroundJobProgress {
   readonly totalSteps?: number;
   readonly currentStep?: number;
   readonly percent?: number;
+  /** Optional estimated time remaining (ms). Omitted from snapshots when undefined. */
+  readonly etaMs?: number;
   readonly [key: string]: unknown;
 }
 
@@ -204,6 +206,12 @@ export interface BackgroundJobTrackerOptions {
   /** Default hard deadline for adopted jobs (default INTERACTIVE_HARD_SLA_MS). */
   readonly hardSlaMs?: number;
   readonly idPrefix?: string;
+  /**
+   * Maximum number of terminal (completed/failed/timed_out) jobs retained for a
+   * later observe acknowledgement. Oldest terminal jobs are evicted first. Running
+   * jobs are never evicted. Omit for unbounded retention.
+   */
+  readonly maxRetainedJobs?: number;
 }
 
 export interface BackgroundJobAdoptOptions {
@@ -216,6 +224,11 @@ export interface BackgroundJobAdoptOptions {
   readonly timeoutMs?: number | null;
   /** Best-effort cleanup hook invoked on cancel or hard-SLA timeout. */
   readonly onCancel?: () => void;
+  /**
+   * Optional controller aborted (before onCancel) when the job is cancelled or its
+   * hard SLA expires. adoptWithSignal() creates/passes one automatically.
+   */
+  readonly abortController?: AbortController;
 }
 
 interface TrackedJob {
@@ -233,6 +246,9 @@ interface TrackedJob {
   timerArmed: boolean;
   onCancel?: () => void;
   cancelNotified: boolean;
+  abortController?: AbortController;
+  /** Monotonic order in which this job became terminal (for oldest-first eviction). */
+  terminalSequence?: number;
 }
 
 interface JobSettlement {
@@ -269,13 +285,19 @@ export class BackgroundJobTracker {
   private readonly clock: SlaClock;
   private readonly hardSlaMs: number;
   private readonly idPrefix: string;
+  private readonly maxRetainedJobs: number | undefined;
   private readonly jobs = new Map<string, TrackedJob>();
   private nextId = 0;
+  private nextTerminalSequence = 0;
 
   constructor(options: BackgroundJobTrackerOptions = {}) {
     this.clock = options.clock ?? DEFAULT_SLA_CLOCK;
     this.hardSlaMs = budgetValue(options.hardSlaMs, INTERACTIVE_HARD_SLA_MS);
     this.idPrefix = options.idPrefix ?? 'bg';
+    const maxRetainedJobs = options.maxRetainedJobs;
+    this.maxRetainedJobs = typeof maxRetainedJobs === 'number' && Number.isFinite(maxRetainedJobs) && maxRetainedJobs >= 0
+      ? Math.floor(maxRetainedJobs)
+      : undefined;
   }
 
   /** Number of jobs currently retained (running + not yet acknowledged terminal). */
@@ -311,6 +333,7 @@ export class BackgroundJobTracker {
       timerArmed: false,
       ...(options.onCancel ? { onCancel: options.onCancel } : {}),
       cancelNotified: false,
+      ...(options.abortController ? { abortController: options.abortController } : {}),
     };
     this.jobs.set(jobId, job);
     const timeoutMs = options.timeoutMs === undefined
@@ -332,6 +355,33 @@ export class BackgroundJobTracker {
   /** Alias for adopt(). */
   track<T>(operation: Promise<T>, options: BackgroundJobAdoptOptions = {}): string {
     return this.adopt(operation, options);
+  }
+
+  /**
+   * Adopt an operation that accepts an AbortSignal. The tracker owns the controller
+   * and aborts it with SLA_TIMEOUT on the hard deadline, or with the cancel reason on
+   * cancel()/cancelAll(). Existing bare-Promise adopt() callers are unaffected.
+   */
+  adoptWithSignal<T>(
+    operation: (signal: AbortSignal) => Promise<T> | T,
+    options: BackgroundJobAdoptOptions = {},
+  ): string {
+    const abortController = options.abortController ?? new AbortController();
+    let pending: Promise<T>;
+    try {
+      pending = Promise.resolve(operation(abortController.signal));
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    return this.adopt(pending, { ...options, abortController });
+  }
+
+  /** Alias for adoptWithSignal(). */
+  runWithSignal<T>(
+    operation: (signal: AbortSignal) => Promise<T> | T,
+    options: BackgroundJobAdoptOptions = {},
+  ): string {
+    return this.adoptWithSignal(operation, options);
   }
 
   setProgress(jobId: string, patch: BackgroundJobProgress): boolean {
@@ -365,6 +415,9 @@ export class BackgroundJobTracker {
     for (const jobId of jobIds) {
       const job = this.jobs.get(jobId);
       if (!job) continue;
+      // A stale/unfiltered acknowledgement must never clear an active timer or drop
+      // a running job without going through cancel()/timeout cleanup.
+      if (job.status === 'running') continue;
       this.clearJobTimer(job);
       this.jobs.delete(jobId);
       removed += 1;
@@ -372,25 +425,30 @@ export class BackgroundJobTracker {
     return removed;
   }
 
-  /** Remove a job immediately (cleanup), invoking its best-effort cancel hook. */
-  cancel(jobId: string): boolean {
+  /**
+   * Remove a job immediately (cleanup). Aborts its AbortController first (when
+   * present), then invokes its best-effort cancel hook.
+   */
+  cancel(jobId: string, reason: string = 'SLA_CANCELLED'): boolean {
     const job = this.jobs.get(jobId);
     if (!job) return false;
     this.clearJobTimer(job);
     this.jobs.delete(jobId);
+    this.abortJob(job, reason);
     this.notifyCancel(job);
     return true;
   }
 
   /** Cancel and drop every tracked job (runtime stop / shutdown cleanup). */
-  cancelAll(): number {
-    const count = this.jobs.size;
-    for (const job of [...this.jobs.values()]) {
+  cancelAll(reason: string = 'SLA_CANCELLED'): number {
+    const jobs = [...this.jobs.values()];
+    this.jobs.clear();
+    for (const job of jobs) {
       this.clearJobTimer(job);
+      this.abortJob(job, reason);
       this.notifyCancel(job);
     }
-    this.jobs.clear();
-    return count;
+    return jobs.length;
   }
 
   dispose(): void {
@@ -406,6 +464,8 @@ export class BackgroundJobTracker {
         error: `interactive hard SLA exceeded after ${elapsedMs}ms`,
         errorCode: 'SLA_TIMEOUT',
       });
+      // Cooperative cancellation: signal the operation before running its cleanup hook.
+      this.abortJob(job, 'SLA_TIMEOUT');
       this.notifyCancel(job);
     }, Math.max(0, timeoutMs));
     job.timerArmed = true;
@@ -423,6 +483,8 @@ export class BackgroundJobTracker {
     if (patch.errorCode !== undefined) job.errorCode = patch.errorCode;
     job.elapsedMs = Math.max(0, this.clock.now() - job.startedTs);
     this.clearJobTimer(job);
+    job.terminalSequence = ++this.nextTerminalSequence;
+    this.enforceRetention();
   }
 
   private clearJobTimer(job: TrackedJob): void {
@@ -442,6 +504,49 @@ export class BackgroundJobTracker {
     }
   }
 
+  /** Abort cooperatively; abort listeners are best-effort and must not leak jobs. */
+  private abortJob(job: TrackedJob, reason: string): void {
+    const controller = job.abortController;
+    if (!controller || controller.signal.aborted) return;
+    try {
+      controller.abort(reason);
+    } catch {
+      // Best-effort cancellation: a throwing abort listener must not leak the job.
+    }
+  }
+
+  /**
+   * Enforce bounded terminal retention: evict the oldest terminal jobs only.
+   * Running jobs are never evicted by the cap.
+   */
+  private enforceRetention(): void {
+    const maxRetainedJobs = this.maxRetainedJobs;
+    if (maxRetainedJobs === undefined) return;
+    let terminalCount = 0;
+    for (const job of this.jobs.values()) {
+      if (job.status !== 'running') terminalCount += 1;
+    }
+    while (terminalCount > maxRetainedJobs) {
+      let oldest: TrackedJob | undefined;
+      for (const job of this.jobs.values()) {
+        if (job.status === 'running') continue;
+        if (oldest === undefined || (job.terminalSequence ?? 0) < (oldest.terminalSequence ?? 0)) {
+          oldest = job;
+        }
+      }
+      if (oldest === undefined) break;
+      this.jobs.delete(oldest.jobId);
+      terminalCount -= 1;
+    }
+  }
+
+  /** Copy progress, omitting an explicitly-undefined etaMs so snapshots stay stable. */
+  private progressSnapshot(progress: BackgroundJobProgress): BackgroundJobProgress {
+    const copy = { ...progress };
+    if (copy.etaMs === undefined) delete copy.etaMs;
+    return copy;
+  }
+
   private toSnapshot(job: TrackedJob): BackgroundJobSnapshot {
     const elapsedMs = job.status === 'running'
       ? Math.max(0, this.clock.now() - job.startedTs)
@@ -452,7 +557,7 @@ export class BackgroundJobTracker {
       status: job.status,
       startedTs: job.startedTs,
       elapsedMs,
-      progress: { ...job.progress },
+      progress: this.progressSnapshot(job.progress),
       ...(job.hasResult ? { result: job.result } : {}),
       ...(job.error !== undefined ? { error: job.error } : {}),
       ...(job.errorCode !== undefined ? { errorCode: job.errorCode } : {}),
