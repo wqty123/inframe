@@ -14,3 +14,6 @@ export * from './shared-memory.js';
 
 export * from './trace.js';
 export * from './sla-budget.js';
+
+export * from './semantic-pipe.js';
+export * from './transform-interlayer.js';
