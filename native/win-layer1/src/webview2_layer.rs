@@ -88,9 +88,19 @@ mod platform {
 
     /// Mouse events queued by the hook thread for the overlay thread to forward —
     /// SendMouseInput is thread-affine to the composition controller's thread.
-    /// Fields: (kind, x, y). kind uses COREWEBVIEW2_MOUSE_EVENT_KIND numeric values.
-    /// (kind, mouseData, x, y) — mouseData carries wheel deltas for 522/526.
-    static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<(i32, i32, i32, i32)>> =
+    /// kind uses COREWEBVIEW2_MOUSE_EVENT_KIND numeric values; mouseData carries
+    /// wheel deltas for 522/526. `mk_flags` is snapshotted per event at enqueue
+    /// time (issue #141) so a drained batch cannot overwrite earlier buttons.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MouseForwardItem {
+        kind: i32,
+        data: i32,
+        x: i32,
+        y: i32,
+        mk_flags: i32,
+    }
+
+    static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<MouseForwardItem>> =
         std::sync::Mutex::new(Vec::new());
 
     const MOUSE_FORWARD_QUEUE_CAPACITY: usize = 256;
@@ -139,12 +149,16 @@ mod platform {
         // monitors left/above the primary (negative origin) hit the right components
         // (issue #110).
         let (origin_x, origin_y) = virtual_origin();
-        let item = (
+        let item = MouseForwardItem {
             kind,
             data,
-            surface_coord(x, origin_x),
-            surface_coord(y, origin_y),
-        );
+            x: surface_coord(x, origin_x),
+            y: surface_coord(y, origin_y),
+            // Sample MK_* BEFORE enqueue (issue #141): the hook thread sees the
+            // physical button state for this event, even if the overlay drains
+            // several events together much later.
+            mk_flags: current_mk_flags(),
+        };
         let mut queued = false;
         if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
             queued = push_mouse_forward(&mut queue, item);
@@ -163,12 +177,61 @@ mod platform {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         };
-        unsafe {
+        cached_virtual_origin(
+            &VIRTUAL_ORIGIN_GENERATION,
+            &VIRTUAL_ORIGIN_CACHED_GENERATION,
+            &VIRTUAL_ORIGIN_PACKED,
+            || unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
                 GetSystemMetrics(SM_YVIRTUALSCREEN),
             )
+            },
+        )
+    }
+
+    // Cached virtual-desktop origin (issue #141): GetSystemMetrics is a system
+    // call and the mouse-forward hot path ran it for EVERY hook event. The cache
+    // is invalidated from `resize_bounds` (called by the WM_DISPLAYCHANGE handler
+    // in overlay.rs) so a monitor rearrangement refreshes it exactly then.
+    static VIRTUAL_ORIGIN_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    /// u64::MAX means "nothing cached yet"; generation 0 is the first valid one.
+    static VIRTUAL_ORIGIN_CACHED_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(u64::MAX);
+    static VIRTUAL_ORIGIN_PACKED: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(0);
+
+    fn pack_virtual_origin(x: i32, y: i32) -> i64 {
+        (((x as u32) as u64) << 32 | (y as u32) as u64) as i64
+    }
+
+    fn unpack_virtual_origin(packed: i64) -> (i32, i32) {
+        (((packed as u64) >> 32) as u32 as i32, packed as u32 as i32)
+    }
+
+    /// Pure generation-stamped cache helper: sample once per generation. Stamping
+    /// the generation (instead of a plain valid flag) makes a display-change
+    /// invalidation racing an in-flight sample still take effect on the next read.
+    fn cached_virtual_origin(
+        generation: &std::sync::atomic::AtomicU64,
+        cached_generation: &std::sync::atomic::AtomicU64,
+        packed: &std::sync::atomic::AtomicI64,
+        sample: impl FnOnce() -> (i32, i32),
+    ) -> (i32, i32) {
+        use std::sync::atomic::Ordering;
+        let current = generation.load(Ordering::Acquire);
+        if cached_generation.load(Ordering::Acquire) == current {
+            return unpack_virtual_origin(packed.load(Ordering::Relaxed));
         }
+        let (x, y) = sample();
+        packed.store(pack_virtual_origin(x, y), Ordering::Relaxed);
+        cached_generation.store(current, Ordering::Release);
+        (x, y)
+    }
+
+    fn invalidate_virtual_origin_cache() {
+        VIRTUAL_ORIGIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     // MK_* button/modifier bits; identical to COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS.
@@ -217,21 +280,21 @@ mod platform {
     }
 
     fn push_mouse_forward(
-        queue: &mut Vec<(i32, i32, i32, i32)>,
-        item: (i32, i32, i32, i32),
+        queue: &mut Vec<MouseForwardItem>,
+        item: MouseForwardItem,
     ) -> bool {
         if queue.len() < MOUSE_FORWARD_QUEUE_CAPACITY {
             queue.push(item);
             return true;
         }
-        if item.0 != MOUSE_KIND_LBUTTON_UP {
+        if item.kind != MOUSE_KIND_LBUTTON_UP {
             return false;
         }
         // Critical event on a full queue: evict an older non-critical entry so the
         // button-up is delivered (and the ring never needs to grow unboundedly).
         if let Some(position) = queue
             .iter()
-            .position(|entry| entry.0 != MOUSE_KIND_LBUTTON_UP)
+            .position(|entry| entry.kind != MOUSE_KIND_LBUTTON_UP)
         {
             queue.remove(position);
             queue.push(item);
@@ -312,17 +375,26 @@ mod platform {
         Some((card_id.to_string(), delta("dx")?, delta("dy")?))
     }
 
-    fn push_outbox_message(outbox: &mut Vec<Cow<'static, str>>, message: Cow<'static, str>) -> bool {
+    /// A queued outbox message with the safety-critical decision made ONCE, before
+    /// entering the outbox lock (issue #141). Previously the mutex holder parsed
+    /// every queued message with serde_json while scanning for a victim, making
+    /// enqueue O(N) JSON parses on the render thread.
+    struct OutboxItem {
+        json: Cow<'static, str>,
+        critical: bool,
+    }
+
+    fn push_outbox_message(outbox: &mut Vec<OutboxItem>, message: OutboxItem) -> bool {
         if outbox.len() < OUTBOX_CAPACITY {
             outbox.push(message);
             return true;
         }
-        if !is_critical_outbox_message(&message) {
+        if !message.critical {
             return false;
         }
         if let Some(position) = outbox
             .iter()
-            .position(|queued| !is_critical_outbox_message(queued))
+            .position(|queued| !queued.critical)
         {
             outbox.remove(position);
             outbox.push(message);
@@ -337,7 +409,7 @@ mod platform {
     /// the overlay thread drains it inside its message loop and posts into the page.
     /// WebView2 objects may only be touched on the creating thread, which is why the
     /// indirection exists.
-    static WV2_OUTBOX: std::sync::Mutex<Vec<Cow<'static, str>>> = std::sync::Mutex::new(Vec::new());
+    static WV2_OUTBOX: std::sync::Mutex<Vec<OutboxItem>> = std::sync::Mutex::new(Vec::new());
 
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
     pub fn queue_json(json: String) {
@@ -352,10 +424,13 @@ mod platform {
     }
 
     fn enqueue_outbox(message: Cow<'static, str>) {
+        // Classify BEFORE taking the queue lock (issue #141).
+        let critical = is_critical_outbox_message(&message);
+        let item = OutboxItem { json: message, critical };
         let mut queued = false;
         if let Ok(mut outbox) = WV2_OUTBOX.lock() {
             // Bound the queue but never drop critical teardown events (issue #110).
-            queued = push_outbox_message(&mut outbox, message);
+            queued = push_outbox_message(&mut outbox, item);
         }
         if queued {
             // The overlay thread sleeps in GetMessageW between paints — without a wake
@@ -372,7 +447,7 @@ mod platform {
         // Forward queued mouse input first — clicks swallowed by the hook are user-visible
         // interactions and must not wait behind paint traffic. Runs on the overlay thread,
         // which owns the composition controller.
-        let forwards: Vec<(i32, i32, i32, i32)> = match MOUSE_FORWARD_QUEUE.lock() {
+        let forwards: Vec<MouseForwardItem> = match MOUSE_FORWARD_QUEUE.lock() {
             Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
             _ => Vec::new(),
         };
@@ -386,14 +461,13 @@ mod platform {
                 WV2_COMPOSITION_CONTROLLER.with(|ccell| {
                     let cborrow = ccell.borrow();
                     let Some(composition) = cborrow.as_ref() else { return };
-                    let virtual_keys = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(current_mk_flags());
-                    for (kind, data, x, y) in forwards.iter().copied() {
+                    for event in forwards.iter().copied() {
                         unsafe {
                             if let Err(e) = composition.SendMouseInput(
-                                COREWEBVIEW2_MOUSE_EVENT_KIND(kind),
-                                virtual_keys,
-                                data as u32,
-                                windows062::Win32::Foundation::POINT { x, y },
+                                COREWEBVIEW2_MOUSE_EVENT_KIND(event.kind),
+                                COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(event.mk_flags),
+                                event.data as u32,
+                                windows062::Win32::Foundation::POINT { x: event.x, y: event.y },
                             ) {
                                 tracing::warn!("L1 SendMouseInput forward failed: {e}");
                             }
@@ -408,7 +482,7 @@ mod platform {
         if !PAGE_READY.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let drained: Vec<Cow<'static, str>> = match WV2_OUTBOX.lock() {
+        let drained: Vec<OutboxItem> = match WV2_OUTBOX.lock() {
             Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
             _ => return,
         };
@@ -419,8 +493,8 @@ mod platform {
                 return;
             };
             tracing::debug!(count = drained.len(), "L1 pump: posting to host page");
-            for json in drained {
-                let wide: Vec<u16> = json.as_ref().encode_utf16().chain(std::iter::once(0)).collect();
+            for item in drained {
+                let wide: Vec<u16> = item.json.as_ref().encode_utf16().chain(std::iter::once(0)).collect();
                 unsafe {
                     if let Err(e) = webview.PostWebMessageAsJson(windows062::core::PCWSTR::from_raw(wide.as_ptr())) {
                         tracing::warn!("L1 host page postMessage failed: {e}");
@@ -476,6 +550,9 @@ mod platform {
     /// Resize the L1 surface to match the virtual screen (display change / overlay resize).
     /// Overlay-thread only.
     pub fn resize_bounds(width: i32, height: i32) {
+        // WM_DISPLAYCHANGE handler in overlay.rs calls this: monitor arrangement
+        // may have moved the virtual origin, so drop the cached sample (issue #141).
+        invalidate_virtual_origin_cache();
         WV2_CONTROLLER2.with(|cell| {
             if let Some(controller) = cell.borrow().as_ref() {
                 unsafe {
@@ -977,29 +1054,117 @@ mod platform {
             assert_eq!(surface_coord(i32::MAX, i32::MIN), i32::MAX);
         }
 
+        fn mouse_item(kind: i32, x: i32, y: i32, mk_flags: i32) -> MouseForwardItem {
+            MouseForwardItem { kind, data: 0, x, y, mk_flags }
+        }
+
+        fn outbox_item(json: Cow<'static, str>) -> OutboxItem {
+            let critical = is_critical_outbox_message(&json);
+            OutboxItem { json, critical }
+        }
+
+        #[test]
+        fn virtual_origin_is_cached_until_invalidated() {
+            use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+            let generation = AtomicU64::new(0);
+            let cached_generation = AtomicU64::new(u64::MAX);
+            let packed = AtomicI64::new(0);
+            let calls = std::cell::Cell::new(0u32);
+            let sample = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 { (-1920, -1080) } else { (0, 0) }
+            };
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (-1920, -1080)
+            );
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (-1920, -1080)
+            );
+            assert_eq!(calls.get(), 1, "second read must hit the cache");
+            generation.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (0, 0)
+            );
+            assert_eq!(calls.get(), 2, "invalidation must resample once");
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (0, 0)
+            );
+            assert_eq!(calls.get(), 2);
+        }
+
+        #[test]
+        fn virtual_origin_invalidation_during_sample_is_not_lost() {
+            use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+            let generation = AtomicU64::new(0);
+            let cached_generation = AtomicU64::new(u64::MAX);
+            let packed = AtomicI64::new(0);
+            let calls = std::cell::Cell::new(0u32);
+            let sample = || {
+                calls.set(calls.get() + 1);
+                // Simulate WM_DISPLAYCHANGE (invalidate) landing while the sample
+                // is in flight: the stale stamp must force a fresh sample next time.
+                generation.fetch_add(1, Ordering::AcqRel);
+                if calls.get() == 1 { (-1920, 0) } else { (0, 0) }
+            };
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (-1920, 0)
+            );
+            assert_eq!(
+                cached_virtual_origin(&generation, &cached_generation, &packed, sample),
+                (0, 0)
+            );
+            assert_eq!(calls.get(), 2);
+        }
+
+        #[test]
+        fn virtual_origin_pack_roundtrips_extremes() {
+            for (x, y) in [(0, 0), (-1920, -1080), (i32::MIN, i32::MAX), (-1, -1), (i32::MAX, i32::MIN)] {
+                assert_eq!(unpack_virtual_origin(pack_virtual_origin(x, y)), (x, y));
+            }
+        }
+
+        #[test]
+        fn mouse_forward_keeps_per_event_mk_flags_snapshot() {
+            let mut queue: Vec<MouseForwardItem> = Vec::new();
+            assert!(push_mouse_forward(&mut queue, mouse_item(512, 10, 10, MK_LBUTTON)));
+            assert!(push_mouse_forward(&mut queue, mouse_item(512, 14, 14, MK_LBUTTON | MK_SHIFT)));
+            assert!(push_mouse_forward(&mut queue, mouse_item(MOUSE_KIND_LBUTTON_UP, 16, 16, MK_SHIFT)));
+            // Draining as one batch must not overwrite earlier snapshots with a single
+            // current_mk_flags() sampled at pump time.
+            let flags: Vec<i32> = queue.iter().map(|e| e.mk_flags).collect();
+            assert_eq!(flags, vec![MK_LBUTTON, MK_LBUTTON | MK_SHIFT, MK_SHIFT]);
+            assert_eq!(queue[0].kind, 512);
+            assert_eq!(queue[2].kind, MOUSE_KIND_LBUTTON_UP);
+        }
+
         #[test]
         fn full_mouse_queue_keeps_lbutton_up() {
-            let mut queue: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut queue: Vec<MouseForwardItem> = Vec::new();
             for i in 0..MOUSE_FORWARD_QUEUE_CAPACITY {
-                assert!(push_mouse_forward(&mut queue, (512, 0, i as i32, 0)));
+                assert!(push_mouse_forward(&mut queue, mouse_item(512, i as i32, 0, 0)));
             }
             // Non-critical move is dropped when full.
-            assert!(!push_mouse_forward(&mut queue, (512, 0, 999, 999)));
+            assert!(!push_mouse_forward(&mut queue, mouse_item(512, 999, 999, 0)));
             // Button-up evicts an older move and is delivered.
-            assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 5, 5)));
+            assert!(push_mouse_forward(&mut queue, mouse_item(MOUSE_KIND_LBUTTON_UP, 5, 5, 0)));
             assert_eq!(queue.len(), MOUSE_FORWARD_QUEUE_CAPACITY);
-            assert_eq!(queue.last().map(|e| e.0), Some(MOUSE_KIND_LBUTTON_UP));
+            assert_eq!(queue.last().map(|e| e.kind), Some(MOUSE_KIND_LBUTTON_UP));
         }
 
         #[test]
         fn full_mouse_queue_of_ups_never_drops_an_up() {
-            let mut queue: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut queue: Vec<MouseForwardItem> = Vec::new();
             for _ in 0..MOUSE_FORWARD_QUEUE_CAPACITY {
-                assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 0, 0)));
+                assert!(push_mouse_forward(&mut queue, mouse_item(MOUSE_KIND_LBUTTON_UP, 0, 0, 0)));
             }
-            assert!(push_mouse_forward(&mut queue, (MOUSE_KIND_LBUTTON_UP, 0, 1, 0)));
+            assert!(push_mouse_forward(&mut queue, mouse_item(MOUSE_KIND_LBUTTON_UP, 1, 0, 0)));
             assert_eq!(queue.len(), MOUSE_FORWARD_QUEUE_CAPACITY + 1);
-            assert!(queue.iter().all(|e| e.0 == MOUSE_KIND_LBUTTON_UP));
+            assert!(queue.iter().all(|e| e.kind == MOUSE_KIND_LBUTTON_UP));
         }
 
         #[test]
@@ -1014,52 +1179,83 @@ mod platform {
 
         #[test]
         fn full_outbox_never_drops_remove_clear_or_ink_deactivate() {
-            let mut outbox: Vec<Cow<'static, str>> = Vec::new();
+            let mut outbox: Vec<OutboxItem> = Vec::new();
             for i in 0..OUTBOX_CAPACITY {
                 assert!(push_outbox_message(
                     &mut outbox,
-                    Cow::Owned(format!(r#"{{"kind":"render","i":{i}}}"#))
+                    outbox_item(Cow::Owned(format!(r#"{{"kind":"render","i":{i}}}"#)))
                 ));
             }
             // Ordinary paint traffic is dropped under pressure.
             assert!(!push_outbox_message(
                 &mut outbox,
-                Cow::Borrowed(r#"{"kind":"render","component":{}}"#)
+                outbox_item(Cow::Borrowed(r#"{"kind":"render","component":{}}"#))
             ));
             // Critical control messages evict older render traffic and survive.
             assert!(push_outbox_message(
                 &mut outbox,
-                Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#)
+                outbox_item(Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#))
             ));
             assert!(push_outbox_message(
                 &mut outbox,
-                Cow::Borrowed(r#"{"kind":"lifecycle","op":"clear_all"}"#)
+                outbox_item(Cow::Borrowed(r#"{"kind":"lifecycle","op":"clear_all"}"#))
             ));
             assert!(push_outbox_message(
                 &mut outbox,
-                Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#)
+                outbox_item(Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#))
             ));
             assert_eq!(outbox.len(), OUTBOX_CAPACITY);
-            assert!(is_critical_outbox_message(outbox.last().unwrap()));
-            assert!(outbox.iter().any(|m| m.contains("\"clear_all\"")));
-            assert!(outbox.iter().any(|m| m.contains("ink_deactivate")));
+            assert!(outbox.last().unwrap().critical);
+            assert!(outbox.iter().any(|m| m.json.contains("\"clear_all\"")));
+            assert!(outbox.iter().any(|m| m.json.contains("ink_deactivate")));
         }
 
         #[test]
         fn full_outbox_of_only_critical_messages_keeps_all() {
-            let mut outbox: Vec<Cow<'static, str>> = Vec::new();
+            let mut outbox: Vec<OutboxItem> = Vec::new();
             for _ in 0..OUTBOX_CAPACITY {
                 assert!(push_outbox_message(
                     &mut outbox,
-                    Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#)
+                    outbox_item(Cow::Borrowed(r#"{"kind":"ink_deactivate"}"#))
                 ));
             }
             assert!(push_outbox_message(
                 &mut outbox,
-                Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"z"}"#)
+                outbox_item(Cow::Borrowed(r#"{"kind":"lifecycle","op":"remove","id":"z"}"#))
             ));
             assert_eq!(outbox.len(), OUTBOX_CAPACITY + 1);
-            assert!(outbox.last().unwrap().contains("remove"));
+            assert!(outbox.last().unwrap().json.contains("remove"));
+        }
+
+        #[test]
+        fn outbox_stress_keeps_critical_frames_ordered_under_render_overflow() {
+            let mut outbox: Vec<OutboxItem> = Vec::new();
+            for i in 0..OUTBOX_CAPACITY {
+                assert!(push_outbox_message(
+                    &mut outbox,
+                    outbox_item(Cow::Owned(format!(r#"{{"kind":"render","i":{i}}}"#)))
+                ));
+            }
+            let critical_frames = [
+                r#"{"kind":"lifecycle","op":"remove","id":"a"}"#,
+                r#"{"kind":"lifecycle","op":"remove","id":"b"}"#,
+                r#"{"kind":"ink_deactivate"}"#,
+                r#"{"kind":"lifecycle","op":"clear_all"}"#,
+            ];
+            for frame in critical_frames {
+                assert!(push_outbox_message(&mut outbox, outbox_item(Cow::Borrowed(frame))));
+            }
+            // Normal overflow after the critical burst must be dropped, not displace them.
+            for i in 0..OUTBOX_CAPACITY {
+                assert!(!push_outbox_message(
+                    &mut outbox,
+                    outbox_item(Cow::Owned(format!(r#"{{"kind":"render","late":{i}}}"#)))
+                ));
+            }
+            assert_eq!(outbox.len(), OUTBOX_CAPACITY);
+            let critical: Vec<&str> = outbox.iter().filter(|i| i.critical).map(|i| i.json.as_ref()).collect();
+            assert_eq!(critical, critical_frames);
+            assert!(outbox[OUTBOX_CAPACITY - critical_frames.len()..].iter().all(|i| i.critical));
         }
     }
 }

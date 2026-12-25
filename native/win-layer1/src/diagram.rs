@@ -78,10 +78,9 @@ pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Option<(ImagePayload
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     // tiny-skia pixels are premultiplied RGBA; the overlay pipeline wants premultiplied BGRA.
-    let mut bgra = pixmap.data().to_vec();
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    // `take()` hands back the rasterizer's own allocation so the swap below is in place
+    // (issue #137 proposal 13) — no full-image `to_vec()` copy at 4K.
+    let bgra = take_bgra_pixels(pixmap);
     Some((
         ImagePayload {
             width: out_w,
@@ -92,19 +91,62 @@ pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Option<(ImagePayload
     ))
 }
 
-/// Small bounded LRU: diagrams repaint at frame rate during anchor tracking, so hits
-/// must stay cheap while the cache still evicts least-recently-used documents instead
-/// of wiping everything on overflow (issue #102/#105).
-struct LruCache<K, V> {
-    capacity: usize,
-    clock: u64,
-    entries: HashMap<K, (u64, V)>,
+/// Convert tiny-skia's premultiplied RGBA pixmap into the overlay's premultiplied BGRA
+/// layout. Consumes the pixmap via `Pixmap::take()` and swaps the R/B bytes of every
+/// pixel in place, so no temporary full-image copy is allocated.
+fn take_bgra_pixels(pixmap: resvg::tiny_skia::Pixmap) -> Vec<u8> {
+    let mut bgra = pixmap.take();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    bgra
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
+/// Total byte budget for cached raster payloads (issue #137 proposal 13). The item cap
+/// alone still allowed 24 distinct full-size 4K SVGs (~1.5GB of BGRA pixels) to accumulate;
+/// 64MB holds four 4K rasters or many small diagrams while bounding worst-case memory.
+const CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Per-entry byte cost for the aggregate cache budget. Only the pixel buffer counts: the
+/// `ImagePayload` handle itself is a few dozen bytes next to a multi-megabyte raster.
+trait CacheCost {
+    fn cache_bytes(&self) -> usize;
+}
+
+impl CacheCost for u32 {
+    fn cache_bytes(&self) -> usize {
+        std::mem::size_of::<u32>()
+    }
+}
+
+impl CacheCost for ImagePayload {
+    fn cache_bytes(&self) -> usize {
+        self.bgra.len()
+    }
+}
+
+/// Small bounded LRU: diagrams repaint at frame rate during anchor tracking, so hits
+/// must stay cheap while the cache still evicts least-recently-used documents instead
+/// of wiping everything on overflow (issue #102/#105). Eviction is bounded by BOTH the
+/// entry count and the aggregate pixel-byte budget (issue #137 proposal 13).
+struct LruCache<K, V> {
+    capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<K, (u64, V, usize)>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone + CacheCost> LruCache<K, V> {
     fn new(capacity: usize) -> Self {
+        Self::with_byte_budget(capacity, CACHE_BYTE_BUDGET)
+    }
+
+    fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes,
+            total_bytes: 0,
             clock: 0,
             entries: HashMap::new(),
         }
@@ -120,22 +162,47 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 
     fn insert(&mut self, key: K, value: V) {
         self.clock = self.clock.wrapping_add(1);
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
-            if let Some(oldest) = self
+        let clock = self.clock;
+        let bytes = value.cache_bytes();
+        // Replacing an existing key returns its old bytes to the budget first.
+        if let Some((_, _, old_bytes)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        // A value bigger than the whole budget can never be cached without breaking
+        // the invariant, so skip it rather than evicting every other entry first.
+        if bytes > self.max_bytes {
+            return;
+        }
+        // Evict least-recently-used entries until BOTH the item cap and the byte budget
+        // can admit the new entry.
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
+                .min_by_key(|(_, (stamp, _, _))| *stamp)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some((_, _, evicted_bytes)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
             }
         }
-        self.entries.insert(key, (self.clock, value));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, (clock, value, bytes));
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -206,5 +273,97 @@ mod tests {
     fn svg_cache_key_is_content_sensitive_and_stable() {
         assert_eq!(svg_cache_key("<svg/>"), svg_cache_key("<svg/>"));
         assert_ne!(svg_cache_key("<svg/>"), svg_cache_key("<svg> </svg>"));
+    }
+
+    /// Synthetic cache value with a caller-chosen footprint, so byte-budget tests can use
+    /// small numbers without allocating real megapixel buffers.
+    #[derive(Clone)]
+    struct Bytes(usize);
+
+    impl CacheCost for Bytes {
+        fn cache_bytes(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    fn byte_budget_evicts_least_recently_used_when_total_exceeds_limit() {
+        // Capacity 24 is deliberately loose: only the aggregate byte budget binds here.
+        let mut cache: LruCache<u32, Bytes> = LruCache::with_byte_budget(24, 10);
+        cache.insert(1, Bytes(6));
+        cache.insert(2, Bytes(4));
+        assert_eq!(cache.total_bytes(), 10);
+        // Touch 1 so 2 becomes the least-recently-used entry.
+        assert!(cache.get(&1).is_some());
+        cache.insert(3, Bytes(4));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 10);
+        assert!(cache.get(&2).is_none());
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&3).is_some());
+    }
+
+    #[test]
+    fn byte_budget_counts_replacements_and_skips_oversized_entries() {
+        let mut cache: LruCache<u32, Bytes> = LruCache::with_byte_budget(4, 10);
+        cache.insert(1, Bytes(4));
+        cache.insert(2, Bytes(4));
+        // Replacing a key must return its old bytes before charging the new size.
+        cache.insert(1, Bytes(6));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 10);
+        // A single value larger than the whole budget is skipped, not cached forever.
+        cache.insert(3, Bytes(11));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 10);
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&2).is_some());
+        assert!(cache.get(&3).is_none());
+    }
+
+    #[test]
+    fn twenty_five_high_res_diagrams_stay_within_the_64mb_byte_budget() {
+        // 25 distinct 1024x1024 BGRA diagrams = 100MB total; the 64MB budget holds 16.
+        const SIDE: u32 = 1024;
+        const ENTRY_BYTES: usize = (SIDE as usize) * (SIDE as usize) * 4; // 4MB
+        assert_eq!(CACHE_BYTE_BUDGET, 64 * 1024 * 1024);
+        assert_eq!(CACHE_CAPACITY, 24);
+        let mut cache: LruCache<u32, ImagePayload> = LruCache::new(CACHE_CAPACITY);
+        let mut peak_resident_bytes = 0usize;
+        for i in 0..25u32 {
+            let payload = ImagePayload {
+                width: SIDE,
+                height: SIDE,
+                bgra: vec![i as u8; ENTRY_BYTES].into(),
+            };
+            cache.insert(i, payload);
+            assert!(cache.total_bytes() <= CACHE_BYTE_BUDGET);
+            peak_resident_bytes = peak_resident_bytes.max(cache.total_bytes());
+        }
+        // The item cap (24) would allow 25 x 4MB in; the byte budget is what bounds it.
+        assert_eq!(cache.len(), 16);
+        assert_eq!(cache.total_bytes(), CACHE_BYTE_BUDGET);
+        assert!(peak_resident_bytes <= CACHE_BYTE_BUDGET);
+        // Byte-budget eviction is LRU: the newest 16 remain, the oldest 9 are gone.
+        for i in 0..9 {
+            assert!(cache.get(&i).is_none(), "entry {i} should have been evicted");
+        }
+        for i in 9..25 {
+            assert!(cache.get(&i).is_some(), "entry {i} should still be cached");
+        }
+    }
+
+    #[test]
+    fn pixmap_take_swaps_red_and_blue_in_place() {
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(2, 1).unwrap();
+        // Premultiplied RGBA: opaque orange, then a 50%-alpha bluish pixel.
+        pixmap
+            .data_mut()
+            .copy_from_slice(&[200, 100, 50, 255, 10, 20, 30, 128]);
+        let pixmap_ptr = pixmap.data().as_ptr() as usize;
+        let bgra = take_bgra_pixels(pixmap);
+        // The swap ran in the rasterizer's own buffer: `take()` moved the Vec, no copy.
+        assert_eq!(bgra.as_ptr() as usize, pixmap_ptr);
+        assert_eq!(bgra, vec![50, 100, 200, 255, 30, 20, 10, 128]);
     }
 }
