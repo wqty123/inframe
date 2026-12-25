@@ -218,6 +218,26 @@ pub fn ink_region_rects() -> Vec<(i32, i32, i32, i32)> {
         .unwrap_or_default()
 }
 
+/// Screen-space composition rect for the newest ink anchor (issue #132): the
+/// future TSF/IME adapter feeds this to `ime_candidate::CandidateWindowTracker`
+/// as the composition rect. It is the same clamped `ink_region_rect_for`
+/// geometry as the anchor's window-region reservation, so long lines and
+/// negative-origin monitors stay consistent. `None` while no ink block is open.
+pub fn ink_composition_screen_rect() -> Option<(i32, i32, i32, i32)> {
+    let (vx, vy, vw, vh) = virtual_desktop();
+    let pts = INK_POINTS.lock().ok()?;
+    let anchor = pts.last()?;
+    Some(ink_region_rect_for(
+        anchor.x,
+        anchor.y,
+        vx,
+        vy,
+        vx.saturating_add(vw),
+        vy.saturating_add(vh),
+        anchor.line_text_width_px(),
+    ))
+}
+
 fn ink_note_point(x: i32, y: i32) {
     if let Ok(mut pts) = INK_POINTS.lock() {
         if pts.len() >= MAX_INK_ANCHORS {
@@ -1021,5 +1041,24 @@ mod tests {
         // No pattern/read-only evidence at all is also conservative true.
         assert!(document_owns_space(None, Some(false), None));
         assert!(document_owns_space(None, None, None));
+    }
+
+    #[test]
+    fn composition_screen_rect_tracks_the_newest_anchor_region() {
+        let _guard = crate::claims::test_guard();
+        let _ = ink_clear_points();
+        assert!(ink_composition_screen_rect().is_none());
+
+        ink_note_point(300, 200);
+        assert_eq!(ink_composition_screen_rect(), Some(ink_region_rects()[0]));
+        ink_note_point(310, 230);
+        let rects = ink_region_rects();
+        assert_eq!(ink_composition_screen_rect(), rects.last().copied(), "newest anchor wins");
+
+        ink_track_line_width(65, true, false); // 'a'
+        let rects = ink_region_rects();
+        assert_eq!(ink_composition_screen_rect(), rects.last().copied(), "line width is reflected");
+        let _ = ink_clear_points();
+        assert!(ink_composition_screen_rect().is_none());
     }
 }

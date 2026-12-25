@@ -430,6 +430,99 @@ export interface CognitiveBlockageDetection {
   readonly pointerMicroMovement: boolean;
 }
 
+/** Baseline fixed I-DT gate (px) the ACI threshold starts from, when not supplied. */
+const ACI_FUSION_BASELINE_GATE_PX = 45;
+/** Below this gate-quality score a gaze verdict is treated as unreliable. */
+const ACI_FUSION_UNRELIABLE_BELOW = 0.5;
+
+/** Inputs for the pure scroll-hesitation + ACI attention fusion (#132 follow-up). */
+export interface ScrollAciFusionInput {
+  /** Current gaze/pointer/scroll verdict from `AttentionEngine.detectCognitiveBlockage`. */
+  readonly blockage: CognitiveBlockageDetection;
+  /**
+   * Scroll-hesitation dwell measured independently of the winning blockage source
+   * (e.g. `engine.scrollHesitationDwellMs(nowTs)`). The gaze verdict zeroes
+   * `blockage.scrollDwellMs`, so the fusion path needs the raw channel value.
+   */
+  readonly scrollDwellMs: number;
+  /** Current ACI dispersion threshold (`IdtFixationDetector.dispersionThresholdPx`). */
+  readonly adaptiveThresholdPx: number;
+  /** Baseline fixed gate the ACI threshold started from. Default 45 px. */
+  readonly baselineThresholdPx?: number;
+  /** Scroll dwell that counts as hesitation evidence (ms). Default 2500. */
+  readonly scrollBlockageDwellMs?: number;
+}
+
+/** Fused scroll-hesitation + ACI guidance (#132 follow-up). All values are bounded. */
+export interface ScrollAciFusionSignal {
+  readonly detected: boolean;
+  readonly source: CognitiveBlockageSource;
+  /**
+   * 0..1 reliability of the current ACI fixation gate: 1 while the adaptive
+   * threshold is at or below the baseline gate, fading to 0 at the 90 px cap.
+   */
+  readonly gazeGateQuality: number;
+  /** 0..1 normalization of scroll dwell against the hesitation threshold. */
+  readonly scrollWeight: number;
+  /** 0..1 hint priority: converging evidence raises it, an unreliable ACI gate lowers gaze weight. */
+  readonly priority: number;
+  /** True when scroll hesitation overrode a negative gaze verdict with an unreliable ACI gate. */
+  readonly scrollPromoted: boolean;
+}
+
+/**
+ * Pure scroll-hesitation + ACI fusion (#132 follow-up). It never mutates engine
+ * state and never touches the existing `detectCognitiveBlockage` verdict, so the
+ * legacy gaze/scroll precedence and the fixed I-DT gate stay bit-for-bit stable.
+ *
+ * Rules:
+ * - `gazeGateQuality` is 1 at/below the baseline gate and 0 at the 90 px ACI cap.
+ * - A negative gaze verdict is *not* overridden while the ACI gate is reliable.
+ *   Once the gate has widened past the midpoint of [baseline, 90] the gaze gate
+ *   is treated as unreliable and sustained scroll hesitation promotes the verdict
+ *   to source `scroll` (the gaze-free fallback).
+ * - Priority sums independent channel evidence (gaze weighted by gate quality,
+ *   scroll hesitation, pointer micro-movement) and is 0 when nothing is detected.
+ */
+export function fuseScrollHesitationWithAci(input: ScrollAciFusionInput): ScrollAciFusionSignal {
+  const baseline = input.baselineThresholdPx !== undefined
+    && Number.isFinite(input.baselineThresholdPx)
+    && input.baselineThresholdPx > 0
+    ? clampNumber(input.baselineThresholdPx, 1, IDT_ACI_HARD_MAX_PX)
+    : ACI_FUSION_BASELINE_GATE_PX;
+  const gate = Number.isFinite(input.adaptiveThresholdPx)
+    ? clampNumber(input.adaptiveThresholdPx, 0, IDT_ACI_HARD_MAX_PX)
+    : baseline;
+  const gazeGateQuality = gate <= baseline
+    ? 1
+    : gate >= IDT_ACI_HARD_MAX_PX || baseline >= IDT_ACI_HARD_MAX_PX
+      ? 0
+      : clampNumber(1 - (gate - baseline) / (IDT_ACI_HARD_MAX_PX - baseline), 0, 1);
+  const dwellThreshold = input.scrollBlockageDwellMs !== undefined
+    && Number.isFinite(input.scrollBlockageDwellMs)
+    && input.scrollBlockageDwellMs > 0
+    ? input.scrollBlockageDwellMs
+    : DEFAULT_SCROLL_BLOCKAGE_DWELL_MS;
+  const rawDwell = Number.isFinite(input.scrollDwellMs) ? Math.max(0, input.scrollDwellMs) : 0;
+  const scrollWeight = clampNumber(rawDwell / dwellThreshold, 0, 1);
+  const scrollHesitation = scrollWeight >= 1;
+  const gazeSource = input.blockage.source === 'gaze';
+  const gazeDetected = gazeSource && input.blockage.detected;
+  const scrollFallback = !input.blockage.detected
+    && scrollHesitation
+    && (!gazeSource || gazeGateQuality < ACI_FUSION_UNRELIABLE_BELOW);
+  const scrollPromoted = scrollFallback && gazeSource;
+  const detected = input.blockage.detected || scrollFallback;
+  const source: CognitiveBlockageSource = scrollFallback ? 'scroll' : input.blockage.source;
+  const evidence: number[] = [];
+  if (gazeDetected) evidence.push(0.5 + 0.5 * gazeGateQuality);
+  if (scrollHesitation) evidence.push(0.75);
+  if (input.blockage.pointerMicroMovement) evidence.push(0.75);
+  const summed = evidence.reduce((sum, value) => sum + value, 0);
+  const priority = detected ? clampNumber(Math.max(0.5, summed), 0, 1) : 0;
+  return { detected, source, gazeGateQuality, scrollWeight, priority, scrollPromoted };
+}
+
 // Gaze path constants (unchanged since #66/#78/#95).
 const GAZE_BLOCKAGE_WINDOW_MS = 2_000;
 const GAZE_BLOCKAGE_DWELL_MS = 2_500;
@@ -728,6 +821,36 @@ export class AttentionEngine {
       scrollDwellMs,
       pointerMicroMovement,
     };
+  }
+
+  /**
+   * Scroll-hesitation dwell at `nowTs`, independent of whether recent gaze
+   * currently wins `detectCognitiveBlockage` (the gaze verdict zeroes its own
+   * `scrollDwellMs`). Pure read; exposes the raw channel to fusion callers.
+   */
+  scrollHesitationDwellMs(nowTs: TimestampMs = Date.now()): number {
+    return this.computeScrollDwellMs(nowTs);
+  }
+
+  /**
+   * Scroll-hesitation + ACI fusion signal (#132 follow-up): combines the existing
+   * blockage verdict, the raw scroll-hesitation dwell and the caller's current
+   * ACI dispersion threshold (`IdtFixationDetector.dispersionThresholdPx`).
+   * Purely additive: it mutates no state and leaves `detectCognitiveBlockage`
+   * (and the legacy fixed-gate path) exactly as they were.
+   */
+  detectAciAttentionFusion(
+    nowTs: TimestampMs,
+    adaptiveThresholdPx: number,
+    options: { readonly baselineThresholdPx?: number; readonly scrollBlockageDwellMs?: number } = {},
+  ): ScrollAciFusionSignal {
+    return fuseScrollHesitationWithAci({
+      blockage: this.detectCognitiveBlockage(nowTs),
+      scrollDwellMs: this.computeScrollDwellMs(nowTs),
+      adaptiveThresholdPx,
+      baselineThresholdPx: options.baselineThresholdPx,
+      scrollBlockageDwellMs: options.scrollBlockageDwellMs ?? this.scrollBlockageDwellMs,
+    });
   }
 
   /** Dwell accumulated at the same scroll offset, from explicit hesitation reports and/or the last scroll activity. */

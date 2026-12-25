@@ -15,6 +15,7 @@ pub mod marching_squares;
 pub mod monitors;
 pub mod bitblt_capture;
 pub mod spatial_ink;
+pub mod ime_candidate;
 pub mod window_capture;
 pub mod debug_override;
 pub mod webview2_layer;

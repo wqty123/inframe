@@ -396,6 +396,9 @@ export interface ObserveResult {
   readonly diffOccupation?: number;
   /** 30s WindowInputMonitor lightweight reminder (issue #114 Phase 2). */
   readonly externalWindowActivity?: readonly ExternalWindowActivity[];
+  /** Whole serialized observe envelope was clamped to tokenBudget (issue #114). */
+  readonly envelopeTruncated?: true;
+  readonly envelopeTokenBudget?: number;
 }
 
 /** One untrusted external screen text item (UIA name, OCR text, window title). */
