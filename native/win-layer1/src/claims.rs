@@ -23,6 +23,8 @@
 //!   drag keeps owning the pointer and its UP is always paired.
 //! - `ink_active()` has an idle TTL fuse: a crashed L1 page can never hold the
 //!   keyboard forever.
+//! - Drag moves renew through an allocation-free atomic heartbeat (issue #138):
+//!   `renew_drag()` is a single store, not a snapshot clone/RCU publish.
 
 use arc_swap::ArcSwap;
 use serde::Serialize;
@@ -89,8 +91,9 @@ pub struct ClaimSnapshot {
     pub swallow_since_ms: u64,
     /// Which click target owns the pending swallow (issue #111).
     pub swallow_target: SwallowTarget,
-    /// ms timestamp of the last drag-relevant down/move inside a hit region
-    /// (0 = no active drag). Expires after DRAG_TTL_MS.
+    /// ms timestamp of the initial drag-relevant down inside a hit region
+    /// (0 = no active drag). Later moves slide the TTL through the heartbeat;
+    /// expires after DRAG_TTL_MS.
     pub drag_since_ms: u64,
     /// Spatial ink keyboard grab.
     pub ink_active: bool,
@@ -134,6 +137,13 @@ static SNAPSHOT: LazyLock<ArcSwap<ClaimSnapshot>> =
 /// Kept outside the snapshot so the hook's per-keystroke refresh is a single
 /// atomic store (no allocation, no RCU retry).
 static INK_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free drag-activity heartbeat (issue #138). The snapshot's
+/// `drag_since_ms` is still written on the initial DOWN; while a drag moves,
+/// `renew_drag` is a single store here (no ArcSwap clone/RCU at 125-1000 Hz).
+/// Readers use the max of the snapshot stamp and this heartbeat so the
+/// initial DOWN still arms the claim and the shared swallow TTL slides with it.
+static DRAG_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Unpaired pointer-down capture (issue #125): independent from the TTL'd
 /// snapshot so a still-held drag survives idle pauses and its paired UP always
@@ -197,7 +207,10 @@ fn fresh_swallow(snap: &ClaimSnapshot, at_ms: u64) -> SwallowTarget {
     if snap.swallow_target == SwallowTarget::None || snap.swallow_since_ms == 0 {
         return SwallowTarget::None;
     }
-    if at_ms.saturating_sub(snap.swallow_since_ms) > SWALLOW_TTL_MS {
+    // renew_drag() slides the paired swallow through the drag heartbeat (issue
+    // #138) instead of rewriting both snapshot stamps on every mouse move.
+    let last = snap.swallow_since_ms.max(DRAG_ACTIVITY_MS.load(Ordering::Acquire));
+    if at_ms.saturating_sub(last) > SWALLOW_TTL_MS {
         return SwallowTarget::None;
     }
     snap.swallow_target
@@ -232,24 +245,27 @@ pub fn take_swallow() -> bool {
 
 pub fn note_drag() {
     let since = now();
+    DRAG_ACTIVITY_MS.store(since, Ordering::Release);
     mutate(|s| s.drag_since_ms = since);
 }
 
 /// Sliding renewal while a drag is moving (issue #125): a long drag must not
 /// hit the TTL; every move refreshes the drag and its paired L1 swallow so the
-/// UP still forwards 514 to the page.
+/// UP still forwards 514 to the page. Issue #138 makes this a single atomic
+/// store: no snapshot clone, no allocation, no RCU retry on the hook's move
+/// path. Readers see the heartbeat through `drag_active`/`fresh_swallow`.
 pub fn renew_drag() {
-    let since = now();
-    mutate(|s| {
-        s.drag_since_ms = since;
-        if s.swallow_target != SwallowTarget::None {
-            s.swallow_since_ms = since;
-        }
-    });
+    DRAG_ACTIVITY_MS.store(now(), Ordering::Release);
 }
 
 pub fn clear_drag() {
+    // Reset the heartbeat as well as the published stamp: otherwise
+    // max(snapshot = 0, heartbeat = recent) would resurrect the cleared drag.
+    DRAG_ACTIVITY_MS.store(0, Ordering::Release);
     mutate(|s| s.drag_since_ms = 0);
+    // Close the store-vs-publish race: a renewal that landed between those two
+    // writes must not survive the clear either.
+    DRAG_ACTIVITY_MS.store(0, Ordering::Release);
 }
 
 /// Record an unpaired pointer-down capture (issue #125). Lock-free on purpose:
@@ -312,9 +328,19 @@ pub fn swallow_since_ms() -> u64 {
     load().swallow_since_ms
 }
 
+fn fresh_drag(snap: &ClaimSnapshot, at_ms: u64) -> bool {
+    let last = snap.drag_since_ms.max(DRAG_ACTIVITY_MS.load(Ordering::Acquire));
+    last != 0 && at_ms.saturating_sub(last) <= DRAG_TTL_MS
+}
+
 pub fn drag_active() -> bool {
-    let since = load().drag_since_ms;
-    since != 0 && now().saturating_sub(since) <= DRAG_TTL_MS
+    fresh_drag(&load(), now())
+}
+
+/// Effective last drag activity: snapshot DOWN stamp or lock-free heartbeat.
+pub fn drag_since_ms() -> u64 {
+    let snap = load();
+    snap.drag_since_ms.max(DRAG_ACTIVITY_MS.load(Ordering::Acquire))
 }
 
 /// Ink keyboard grab with an idle TTL fuse (issue #100/#125).
@@ -341,6 +367,7 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn debug_reset() {
     POINTER_CAPTURE.store(0, Ordering::Release);
     INK_ACTIVITY_MS.store(0, Ordering::Release);
+    DRAG_ACTIVITY_MS.store(0, Ordering::Release);
     SNAPSHOT.store(Arc::new(ClaimSnapshot::default()));
 }
 
@@ -356,12 +383,46 @@ pub(crate) fn debug_backdate_ink(age_ms: u64) {
 #[cfg(test)]
 pub(crate) fn debug_backdate_drag(age_ms: u64) {
     let stamp = now().saturating_sub(age_ms);
+    DRAG_ACTIVITY_MS.store(stamp, Ordering::Release);
     mutate(|s| s.drag_since_ms = stamp);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Thread-local allocation probe for the renew_drag fast-path test (issue
+    /// #138). Only `cfg(test)` builds of this crate are wrapped; the counting
+    /// allocator is a thin `System` pass-through.
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub struct CountingAllocator;
+
+        thread_local! {
+            static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        unsafe impl GlobalAlloc for CountingAllocator {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let _ = ALLOCATIONS.try_with(|n| n.set(n.get().wrapping_add(1)));
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: CountingAllocator = CountingAllocator;
+
+        /// Allocations made on THIS thread so far.
+        pub fn allocations() -> usize {
+            ALLOCATIONS.try_with(|n| n.get()).unwrap_or(0)
+        }
+    }
 
     fn guard() -> std::sync::MutexGuard<'static, ()> {
         let guard = test_guard();
@@ -421,18 +482,19 @@ mod tests {
         assert_eq!(SWALLOW_TTL_MS, DRAG_TTL_MS);
         note_swallow_target(SwallowTarget::L1WebView);
         note_drag();
-        mutate(|s| {
-            let at = now();
-            s.drag_since_ms = at.saturating_sub(DRAG_TTL_MS - 1);
-            s.swallow_since_ms = at.saturating_sub(SWALLOW_TTL_MS - 1);
-        });
+        debug_backdate_drag(DRAG_TTL_MS - 1);
+        mutate(|s| s.swallow_since_ms = now().saturating_sub(SWALLOW_TTL_MS - 1));
         assert!(drag_active() && swallow_pending());
+        let initial_stamp = load().drag_since_ms;
         let before = now();
         renew_drag();
+        assert!(drag_since_ms() >= before, "drag must slide forward via the heartbeat");
+        assert!(drag_active() && swallow_pending(), "paired swallow renews with the drag");
         let snap = load();
-        assert!(snap.drag_since_ms >= before, "drag must slide forward");
-        assert_eq!(snap.swallow_since_ms, snap.drag_since_ms, "paired swallow renews with the drag");
-        assert!(drag_active() && swallow_pending());
+        assert_eq!(
+            snap.drag_since_ms, initial_stamp,
+            "renew_drag leaves the snapshot's DOWN stamp alone"
+        );
     }
 
     #[test]
@@ -481,6 +543,130 @@ mod tests {
         assert!(ink_active());
         set_ink(false);
         assert!(!ink_active());
+        assert!(!swallow_pending());
+    }
+
+    #[test]
+    fn renew_drag_is_a_zero_allocation_heartbeat() {
+        let _guard = guard();
+        note_swallow_target(SwallowTarget::L1WebView);
+        note_drag();
+        renew_drag(); // warm up any lazy state outside the measurement
+
+        let snapshot_before: Arc<ClaimSnapshot> = Arc::clone(&load());
+        let ptr_before = Arc::as_ptr(&snapshot_before);
+        let epoch_before = snapshot_before.epoch;
+        let stamp_before = snapshot_before.drag_since_ms;
+        let _ = alloc_probe::allocations();
+        let allocations_before = alloc_probe::allocations();
+        for _ in 0..10_000 {
+            renew_drag();
+        }
+        let allocations_after = alloc_probe::allocations();
+
+        assert_eq!(
+            allocations_after - allocations_before,
+            0,
+            "10,000 renew_drag heartbeats must not allocate"
+        );
+        let snap = load();
+        assert_eq!(snap.epoch, epoch_before, "renew_drag must not publish a new snapshot");
+        assert_eq!(snap.drag_since_ms, stamp_before, "snapshot keeps the initial DOWN stamp");
+        assert!(
+            std::ptr::eq(Arc::as_ptr(&*snap), ptr_before),
+            "snapshot Arc must not be cloned/replaced by renewal"
+        );
+        assert!(drag_active(), "the heartbeat keeps the drag alive");
+        assert!(swallow_pending(), "the heartbeat slides the paired swallow too");
+        drop(snap);
+        drop(snapshot_before);
+    }
+
+    #[test]
+    fn drag_heartbeat_preserves_ttl_boundaries_and_expiry() {
+        let _guard = guard();
+        note_drag();
+        let initial = load().drag_since_ms;
+        assert_ne!(initial, 0);
+        assert_eq!(drag_since_ms(), initial);
+
+        // Boundary: exactly at the TTL the claim is still fresh; one ms past is not.
+        let at = initial + DRAG_TTL_MS;
+        assert!(fresh_drag(&load(), at));
+        assert!(!fresh_drag(&load(), at + 1));
+
+        // A renewal through the heartbeat slides the effective stamp without
+        // touching the snapshot's diagnostic DOWN stamp.
+        DRAG_ACTIVITY_MS.store(at + 1, Ordering::Release);
+        assert_eq!(load().drag_since_ms, initial);
+        assert_eq!(drag_since_ms(), at + 1);
+        assert!(fresh_drag(&load(), at + 1 + DRAG_TTL_MS));
+        assert!(!fresh_drag(&load(), at + 2 + DRAG_TTL_MS));
+
+        // Both halves expire once the heartbeat itself ages out.
+        debug_backdate_drag(DRAG_TTL_MS + 1);
+        assert!(!drag_active());
+        // A captured move revives an expired drag through the heartbeat (same
+        // as the pre-#138 renew path).
+        renew_drag();
+        assert!(drag_active());
+    }
+
+    #[test]
+    fn take_swallow_target_uses_the_drag_heartbeat_for_freshness() {
+        let _guard = guard();
+        note_swallow_target(SwallowTarget::L1WebView);
+        note_drag();
+        // Age only the snapshot stamps past the TTL while a live drag heartbeat
+        // (what renew_drag leaves) is fresh: the paired swallow must still be
+        // consumable, exactly as renew_drag used to extend swallow_since_ms.
+        let stale = now().saturating_sub(INTERACTION_TTL_MS + 1);
+        mutate(|s| {
+            s.swallow_since_ms = stale;
+            s.drag_since_ms = stale;
+        });
+        DRAG_ACTIVITY_MS.store(now(), Ordering::Release);
+        assert!(swallow_pending());
+        assert_eq!(take_swallow_target(), SwallowTarget::L1WebView);
+        assert!(!swallow_pending());
+        assert_eq!(take_swallow_target(), SwallowTarget::None);
+        // Consuming the swallow must not drop the still-live drag claim.
+        assert!(drag_active());
+    }
+
+    #[test]
+    fn clearing_drag_resets_the_heartbeat_so_stale_activity_cannot_revive_it() {
+        let _guard = guard();
+        note_drag();
+        renew_drag();
+        clear_drag();
+        assert!(!drag_active(), "a cleared drag must not be kept alive by a stale heartbeat");
+        assert_eq!(load().drag_since_ms, 0);
+        assert_eq!(drag_since_ms(), 0, "clear_drag must zero the heartbeat as well");
+
+        // An expired drag whose heartbeat aged out stays expired.
+        note_drag();
+        debug_backdate_drag(DRAG_TTL_MS + 1);
+        assert!(!drag_active());
+        clear_drag();
+        assert!(!drag_active());
+
+        // Clearing the swallow must not disturb the shared drag heartbeat.
+        note_drag();
+        note_swallow_target(SwallowTarget::L1WebView);
+        renew_drag();
+        clear_swallow();
+        assert!(!swallow_pending());
+        assert!(drag_active(), "clear_swallow must leave the shared drag heartbeat alone");
+        // ...and a cleared swallow stays cleared while that drag keeps renewing.
+        renew_drag();
+        assert!(!swallow_pending());
+
+        // Full disconnect reset: every interaction claim is gone.
+        clear_drag();
+        clear_swallow();
+        clear_pointer_capture();
+        assert!(!drag_active());
         assert!(!swallow_pending());
     }
 }
