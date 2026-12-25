@@ -4,7 +4,7 @@ import { computePosition, offset, shift, type Placement, type Platform } from '.
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, UiEvent } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
-import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
+import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
 import { LAYER1_PIPE_NAME } from './native-layer1.js';
 import type {
@@ -2142,5 +2142,7 @@ export class Layer1RuntimeConnector {
     this.spatialInkRoiCache.clear();
     this.client.close();
     if (this.ownsBackgroundClient) this.bg.close();
+    // Release cached shared-memory views on daemon close/reconnect (issue #129).
+    clearSharedMemoryMappingCache();
   }
 }

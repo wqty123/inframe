@@ -18,6 +18,7 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
 
     // Interception userspace ABI (interception.h, stable since 2012).
@@ -227,19 +228,45 @@ mod imp {
         *state >> 33
     }
 
+    /// Monotonic call counter for the evolving humanization seed (issue #136).
+    /// The old `OnceLock<u64>` froze one process-wide seed for the daemon's
+    /// lifetime, so actions started in the same subsecond window could draw
+    /// identical hold/cadence streams. Each sample now advances this atomic
+    /// counter and mixes it with the nanosecond clock.
+    static HUMAN_SEED: AtomicU64 = AtomicU64::new(0);
+
+    /// Pure seed mixer: `nanos` is the high-resolution clock reading and `call`
+    /// is the monotonically increasing per-sample counter. The splitmix64
+    /// finalizer diffuses both so adjacent samples diverge even when the clock
+    /// reading repeats. Never returns zero (a degenerate LCG state).
+    fn mix_human_seed(nanos: u64, call: u64) -> u64 {
+        let mut x = nanos.rotate_left(32)
+            ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ 0xa5a5_5a5a_dead_beef;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        x | 1
+    }
+
+    /// Fresh non-zero seed per sample: nanosecond clock + atomic call counter.
     fn human_seed() -> u64 {
-        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *SEED.get_or_init(|| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as u64)
-                .unwrap_or(0x9e3779b9);
-            nanos ^ 0xa5a5_5a5a_dead_beef
-        })
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let call = HUMAN_SEED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        mix_human_seed(nanos, call)
     }
 
     fn human_range(rng: &mut u64, lo: u64, hi: u64) -> u64 {
         lo + human_rng_next(rng) % (hi - lo + 1)
+    }
+
+    /// Human button-hold duration in milliseconds (~35-95ms), pure so tests
+    /// can sample it without sleeping the real clock.
+    fn human_press_duration_ms(rng: &mut u64) -> u64 {
+        human_range(rng, 35, 95)
     }
 
     /// Humanized absolute move (issue #84 CUA hardening): a single instantaneous
@@ -355,7 +382,9 @@ mod imp {
         })?;
         // Human button-hold distribution (~35-95ms); an instant down/up pair is a
         // classic synthetic-input fingerprint.
-        std::thread::sleep(std::time::Duration::from_millis(human_range(&mut rng, 35, 95)));
+        std::thread::sleep(std::time::Duration::from_millis(human_press_duration_ms(
+            &mut rng,
+        )));
         send_mouse(InterceptionMouseStroke {
             state: up,
             flags: 0,
@@ -518,6 +547,73 @@ mod imp {
             }
         }
         Ok(injected)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn human_seed_mixes_clock_and_counter_without_once_lock() {
+            // Same clock reading, different call counter: seeds must still differ.
+            let clock = 1_700_000_000_123_456_789u64;
+            let fixed_clock: std::collections::HashSet<u64> =
+                (0..64).map(|call| mix_human_seed(clock, call)).collect();
+            assert_eq!(
+                fixed_clock.len(),
+                64,
+                "call counter must break clock-resolution ties"
+            );
+            assert!(
+                fixed_clock.iter().all(|&seed| seed != 0),
+                "zero is a degenerate LCG state"
+            );
+
+            // Different clock reading, same counter: also distinct.
+            assert_ne!(mix_human_seed(1, 7), mix_human_seed(2, 7));
+
+            // Live calls evolve instead of freezing the old OnceLock seed.
+            let live: Vec<u64> = (0..64).map(|_| human_seed()).collect();
+            assert!(live.iter().all(|&seed| seed != 0));
+            let unique: std::collections::HashSet<u64> = live.iter().copied().collect();
+            assert!(unique.len() >= 60, "live seeds collapsed: {unique:?}");
+        }
+
+        #[test]
+        fn press_duration_samples_vary_within_human_range() {
+            // Pure sampling: no thread::sleep, so this runs in microseconds.
+            let mut rng = human_seed();
+            let samples: Vec<u64> = (0..20)
+                .map(|_| human_press_duration_ms(&mut rng))
+                .collect();
+            assert!(
+                samples.iter().all(|&ms| (35..=95).contains(&ms)),
+                "press durations out of [35,95]: {samples:?}"
+            );
+            let min = *samples.iter().min().unwrap();
+            let max = *samples.iter().max().unwrap();
+            assert!(
+                max > min,
+                "20 consecutive press durations must vary: {samples:?}"
+            );
+            let mean = samples.iter().sum::<u64>() as f64 / samples.len() as f64;
+            let variance = samples
+                .iter()
+                .map(|&ms| (ms as f64 - mean).powi(2))
+                .sum::<f64>()
+                / samples.len() as f64;
+            assert!(variance > 0.0, "variance must be positive: {samples:?}");
+        }
+
+        #[test]
+        fn press_duration_fixed_seed_is_reproducible_and_varied() {
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            let samples: Vec<u64> = (0..20)
+                .map(|_| human_press_duration_ms(&mut rng))
+                .collect();
+            assert!(samples.iter().all(|&ms| (35..=95).contains(&ms)));
+            assert!(samples.iter().any(|&ms| ms != samples[0]));
+        }
     }
 }
 

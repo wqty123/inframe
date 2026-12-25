@@ -26,12 +26,64 @@ export interface SharedMemoryView {
   close(): void;
 }
 
-interface Kernel32MemoryApi {
+export interface Kernel32MemoryApi {
   view(address: unknown, size: number): ArrayBuffer;
   OpenFileMappingW(access: number, inherit: number, name: string): unknown;
   MapViewOfFile(handle: unknown, access: number, offsetHigh: number, offsetLow: number, size: number): unknown;
   UnmapViewOfFile(address: unknown): number;
   CloseHandle(handle: unknown): number;
+}
+
+/**
+ * Issue #129: read-only views are reused across reads. The capacity matches the native
+ * shared-memory ring (SHARED_MEMORY_RING_SLOTS = 8 / 96 MB budget): one cached mapping
+ * per distinct descriptor name, LRU-evicted beyond eight live names.
+ */
+export const SHARED_MEMORY_MAPPING_CACHE_LIMIT = 8;
+
+interface CachedSharedMemoryMapping {
+  readonly name: string;
+  readonly api: Kernel32MemoryApi;
+  readonly handle: unknown;
+  readonly address: unknown;
+  readonly memory: ArrayBuffer;
+  released: boolean;
+}
+
+const sharedMemoryMappingCache = new Map<string, CachedSharedMemoryMapping>();
+let sharedMemoryCacheHits = 0;
+let sharedMemoryCacheMisses = 0;
+let sharedMemoryCacheEvictions = 0;
+let sharedMemoryCacheReleases = 0;
+let sharedMemoryKernel32ForTests: Kernel32MemoryApi | null = null;
+let sharedMemoryExitHookRegistered = false;
+
+export interface SharedMemoryMappingCacheStats {
+  readonly size: number;
+  readonly limit: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+  readonly releases: number;
+}
+
+export function getSharedMemoryMappingCacheStats(): SharedMemoryMappingCacheStats {
+  return {
+    size: sharedMemoryMappingCache.size,
+    limit: SHARED_MEMORY_MAPPING_CACHE_LIMIT,
+    hits: sharedMemoryCacheHits,
+    misses: sharedMemoryCacheMisses,
+    evictions: sharedMemoryCacheEvictions,
+    releases: sharedMemoryCacheReleases,
+  };
+}
+
+/**
+ * Test-only seam: substitutes the kernel32 binding so cache/LRU/handle-release behavior
+ * can be exercised without opening real Windows sections. Pass null to restore the loader.
+ */
+export function setSharedMemoryKernel32ApiForTests(api: Kernel32MemoryApi | null): void {
+  sharedMemoryKernel32ForTests = api;
 }
 
 // Consumers map read-only (issue #65 P1): FILE_MAP_ALL_ACCESS would let any runtime-side
@@ -41,6 +93,7 @@ const FILE_MAP_READ = 0x0004;
 let kernel32Promise: Promise<Kernel32MemoryApi> | null = null;
 
 async function loadKernel32MemoryApi(): Promise<Kernel32MemoryApi> {
+  if (sharedMemoryKernel32ForTests) return sharedMemoryKernel32ForTests;
   if (process.platform !== 'win32') {
     throw new Error('Windows CreateFileMapping shared memory can only be opened on win32');
   }
@@ -66,6 +119,69 @@ async function loadKernel32MemoryApi(): Promise<Kernel32MemoryApi> {
   }
 }
 
+/**
+ * Releases one cached mapping. UnmapViewOfFile and CloseHandle are attempted exactly once
+ * each, in a pair, even if the first call throws (a failed unmap must not leak the handle).
+ */
+function releaseCachedSharedMemoryMapping(entry: CachedSharedMemoryMapping): void {
+  if (entry.released) return;
+  entry.released = true;
+  sharedMemoryCacheReleases += 1;
+  let firstError: unknown;
+  try {
+    entry.api.UnmapViewOfFile(entry.address);
+  } catch (err) {
+    firstError = err;
+  }
+  try {
+    entry.api.CloseHandle(entry.handle);
+  } catch (err) {
+    if (firstError === undefined) firstError = err;
+  }
+  if (firstError !== undefined) throw firstError;
+}
+
+function evictOldestSharedMemoryMapping(): void {
+  const oldest = sharedMemoryMappingCache.keys().next();
+  if (oldest.done) return;
+  const entry = sharedMemoryMappingCache.get(oldest.value);
+  sharedMemoryMappingCache.delete(oldest.value);
+  sharedMemoryCacheEvictions += 1;
+  if (!entry) return;
+  try {
+    releaseCachedSharedMemoryMapping(entry);
+  } catch {
+    // Both the unmap and the close were still attempted by the helper.
+  }
+}
+
+/**
+ * Issue #129: drop every cached read-only mapping, releasing each address/handle pair.
+ * Call this on daemon close/reconnect (a restarted daemon publishes new section names)
+ * and on process teardown. Idempotent: repeated calls release nothing further.
+ */
+export function clearSharedMemoryMappingCache(): void {
+  const entries = [...sharedMemoryMappingCache.values()];
+  sharedMemoryMappingCache.clear();
+  for (const entry of entries) {
+    try {
+      releaseCachedSharedMemoryMapping(entry);
+    } catch {
+      // Keep releasing the remaining entries; every pair was already attempted.
+    }
+  }
+  sharedMemoryCacheHits = 0;
+  sharedMemoryCacheMisses = 0;
+  sharedMemoryCacheEvictions = 0;
+  sharedMemoryCacheReleases = 0;
+}
+
+function registerSharedMemoryExitHook(): void {
+  if (sharedMemoryExitHookRegistered) return;
+  sharedMemoryExitHookRegistered = true;
+  process.once('exit', () => clearSharedMemoryMappingCache());
+}
+
 /** Reads the native seqlock counter from the reserved header bytes (32-bit LE). */
 export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
   if (memory.byteLength < SHARED_MEMORY_SEQLOCK_OFFSET + 4) return 0;
@@ -86,9 +202,42 @@ function descriptorFrameSeq(descriptor: NativeSharedMemoryDescriptor): bigint {
  * requires an even seqlock before and after, plus frameSeq/geometry matching the
  * control-plane descriptor.
  */
-export function assertSharedMemoryFrameStable(view: SharedMemoryView): void {
-  const current = parseSharedMemoryHeader(view.memory);
+export function assertSharedMemoryFrameStable(
+  view: SharedMemoryView,
+  options?: SharedMemoryStabilityOptions,
+): void {
   const expectedSeq = descriptorFrameSeq(view.descriptor);
+  const attempts = Math.max(1, Math.floor(options?.attempts ?? SHARED_MEMORY_STABILITY_ATTEMPTS));
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      assertSharedMemoryFrameStableOnce(view, expectedSeq);
+      return;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < attempts) options?.onRetry?.(attempt, lastError);
+    }
+  }
+  throw lastError ?? new Error('shared memory frame stability check failed');
+}
+
+/** Number of seqlock validation attempts (issue #129) before a torn read is reported. */
+export const SHARED_MEMORY_STABILITY_ATTEMPTS = 3;
+
+export interface SharedMemoryStabilityOptions {
+  /** Validation attempts to make (default SHARED_MEMORY_STABILITY_ATTEMPTS). */
+  readonly attempts?: number;
+  /** Invoked between attempts; lets tests simulate a publish settling mid-check. */
+  readonly onRetry?: (failedAttempt: number, error: Error) => void;
+}
+
+function assertSharedMemoryFrameStableOnce(view: SharedMemoryView, expectedSeq: bigint): void {
+  // Seqlock read: the sequence sampled before/after the header read must be even and
+  // unchanged. `view.seqlock` is the generation sampled before the payload scan, so it
+  // must match too — a changed even value means the frame was republished underneath us.
+  const before = readSharedMemorySeqlock(view.memory);
+  const current = parseSharedMemoryHeader(view.memory);
+  const after = readSharedMemorySeqlock(view.memory);
   if (current.frameSeq !== view.header.frameSeq || current.frameSeq !== expectedSeq) {
     throw new Error(
       `shared memory frame changed while reading (descriptor=${expectedSeq}, header=${current.frameSeq})`,
@@ -103,11 +252,10 @@ export function assertSharedMemoryFrameStable(view: SharedMemoryView): void {
   ) {
     throw new Error('shared memory header changed while reading (torn read)');
   }
-  const seqlock = readSharedMemorySeqlock(view.memory);
-  if ((seqlock & 1) !== 0) {
+  if ((before & 1) !== 0 || (after & 1) !== 0) {
     throw new Error('shared memory publish in flight while reading (torn read)');
   }
-  if (view.seqlock !== undefined && seqlock !== view.seqlock) {
+  if (before !== after || (view.seqlock !== undefined && before !== view.seqlock)) {
     throw new Error('shared memory frame overwritten while reading (torn read)');
   }
 }
@@ -133,11 +281,53 @@ export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader
  * Opens a daemon-published Windows named file mapping without copying payload bytes.
  * The returned ArrayBuffer is a direct view onto the mapped pages; close it before
  * process exit and do not retain it after `close()`.
+ *
+ * This low-level opener is deliberately uncached: its views own the handle pair and
+ * `close()` unmaps them. The repeated mask-read path goes through
+ * openValidatedWindowsSharedMemory, which reuses an LRU cache of read-only mappings.
  */
 export async function openWindowsSharedMemory(
   descriptor: NativeSharedMemoryDescriptor,
 ): Promise<SharedMemoryView> {
   const kernel32 = await loadKernel32MemoryApi();
+  const section = mapSharedMemorySection(kernel32, descriptor);
+  let header: SharedMemoryHeader;
+  try {
+    header = parseSharedMemoryHeader(section.memory);
+    if (header.payloadBytes + descriptor.headerBytes > section.memory.byteLength) {
+      throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${section.memory.byteLength}`);
+    }
+  } catch (err) {
+    // Handle-leak fix (issue #89 P0): a corrupt/foreign mapping must release both the
+    // mapping and the handle before rethrowing.
+    unmapSharedMemorySection(section);
+    throw err;
+  }
+  let closed = false;
+  return {
+    descriptor,
+    header,
+    memory: section.memory,
+    payload: new Uint8Array(section.memory, descriptor.headerBytes, header.payloadBytes),
+    close: () => {
+      if (closed) return;
+      closed = true;
+      unmapSharedMemorySection(section);
+    },
+  };
+}
+
+interface MappedSharedMemorySection {
+  readonly api: Kernel32MemoryApi;
+  readonly handle: unknown;
+  readonly address: unknown;
+  readonly memory: ArrayBuffer;
+}
+
+function mapSharedMemorySection(
+  kernel32: Kernel32MemoryApi,
+  descriptor: NativeSharedMemoryDescriptor,
+): MappedSharedMemorySection {
   const handle = kernel32.OpenFileMappingW(FILE_MAP_READ, 0, descriptor.name);
   if (!handle) throw new Error(`OpenFileMappingW failed for ${descriptor.name}`);
   const address = kernel32.MapViewOfFile(handle, FILE_MAP_READ, 0, 0, descriptor.sizeBytes);
@@ -145,40 +335,83 @@ export async function openWindowsSharedMemory(
     kernel32.CloseHandle(handle);
     throw new Error(`MapViewOfFile failed for ${descriptor.name}`);
   }
-  const memory = kernel32.view(address, descriptor.sizeBytes);
-  // Handle-leak fix (issue #89 P0): a corrupt/foreign mapping throws out of the
-  // header parse — without the try/catch both the OS handle and the mapping
-  // leaked per failure. Everything after MapViewOfFile is guarded.
-  let header: SharedMemoryHeader;
   try {
-    header = parseSharedMemoryHeader(memory);
+    const memory = kernel32.view(address, descriptor.sizeBytes);
+    return { api: kernel32, handle, address, memory };
   } catch (err) {
     kernel32.UnmapViewOfFile(address);
     kernel32.CloseHandle(handle);
     throw err;
   }
-  if (header.payloadBytes + descriptor.headerBytes > memory.byteLength) {
-    kernel32.UnmapViewOfFile(address);
-    kernel32.CloseHandle(handle);
-    throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${memory.byteLength}`);
+}
+
+function unmapSharedMemorySection(section: MappedSharedMemorySection): void {
+  try {
+    section.api.UnmapViewOfFile(section.address);
+  } finally {
+    section.api.CloseHandle(section.handle);
   }
-  let closed = false;
+}
+
+function validateSharedMemorySection(
+  memory: ArrayBuffer,
+  descriptor: NativeSharedMemoryDescriptor,
+  expectedSeq: bigint,
+): { readonly header: SharedMemoryHeader; readonly seqlock: number } {
+  const seqlock = readSharedMemorySeqlock(memory);
+  const header = parseSharedMemoryHeader(memory);
+  // Bind the payload length to the size the caller would have mapped explicitly (a
+  // cached view may be larger when a ring slot was reused for a smaller publication).
+  if (header.payloadBytes + descriptor.headerBytes > descriptor.sizeBytes) {
+    throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${descriptor.sizeBytes}`);
+  }
+  // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
+  // a newer (or older) frame with different geometry, which must be rejected, not read.
+  if ((seqlock & 1) !== 0 || header.frameSeq !== expectedSeq) {
+    throw new Error(
+      `shared memory header frameSeq ${header.frameSeq} does not match descriptor frameSeq ${expectedSeq}`,
+    );
+  }
+  if (
+    header.width !== descriptor.width ||
+    header.height !== descriptor.height ||
+    header.originX !== descriptor.originX ||
+    header.originY !== descriptor.originY
+  ) {
+    throw new Error('shared memory header does not match its control-plane descriptor');
+  }
+  if (readSharedMemorySeqlock(memory) !== seqlock) {
+    throw new Error('shared memory frame was republished while opening (torn read)');
+  }
+  return { header, seqlock };
+}
+
+function sharedMemoryViewForCachedMapping(
+  entry: CachedSharedMemoryMapping,
+  descriptor: NativeSharedMemoryDescriptor,
+  header: SharedMemoryHeader,
+  seqlock: number,
+): SharedMemoryView {
   return {
     descriptor,
     header,
-    memory,
-    payload: new Uint8Array(memory, descriptor.headerBytes, header.payloadBytes),
-    close: () => {
-      if (closed) return;
-      closed = true;
-      kernel32.UnmapViewOfFile(address);
-      kernel32.CloseHandle(handle);
-    },
+    memory: entry.memory,
+    payload: new Uint8Array(entry.memory, descriptor.headerBytes, header.payloadBytes),
+    seqlock,
+    // The cache owns one handle pair per descriptor.name, so closing an individual view
+    // must not unmap it. Reuse/eviction/clearSharedMemoryMappingCache() release the pair.
+    // Like the previous explicit-close contract this is idempotent; consumers still call
+    // it in a finally after their synchronous payload scan.
+    close: () => {},
   };
 }
 
-
-/** Validate and open a shared mask/image descriptor, returning direct mapped bytes. */
+/**
+ * Validate and open a shared mask/image descriptor, returning direct mapped bytes.
+ * Issue #129: validated views are reused from an 8-entry LRU cache keyed by
+ * descriptor.name, so steady-state mask reads do not reopen the named section or
+ * re-map it. Eviction clears both the view and its kernel handle in a pair.
+ */
 export async function openValidatedWindowsSharedMemory(
   descriptor: NativeSharedMemoryDescriptor,
   expectedFormat?: string,
@@ -187,37 +420,63 @@ export async function openValidatedWindowsSharedMemory(
     throw new Error(`unexpected shared memory format "${descriptor.format}", expected "${expectedFormat}"`);
   }
   const expectedSeq = descriptorFrameSeq(descriptor);
-  const view = await openWindowsSharedMemory(descriptor);
+  const kernel32 = await loadKernel32MemoryApi();
+
+  const cached = sharedMemoryMappingCache.get(descriptor.name);
+  // The native broker may reuse a ring slot for a smaller payload: descriptor.sizeBytes
+  // (published payload + header) can shrink while the section name stays the same. A
+  // cached view at least as large as the descriptor is reusable; a larger request must
+  // remap. (Issue #103 slot reuse.)
+  if (cached && cached.memory.byteLength >= descriptor.sizeBytes) {
+    try {
+      const { header, seqlock } = validateSharedMemorySection(cached.memory, descriptor, expectedSeq);
+      // LRU touch: deleting and re-inserting moves the entry to the most-recently-used end.
+      sharedMemoryMappingCache.delete(descriptor.name);
+      sharedMemoryMappingCache.set(descriptor.name, cached);
+      sharedMemoryCacheHits += 1;
+      return sharedMemoryViewForCachedMapping(cached, descriptor, header, seqlock);
+    } catch (err) {
+      // A cached view that no longer validates must not linger: release it like the old
+      // open-failure path did, then surface the same error to the caller.
+      sharedMemoryMappingCache.delete(descriptor.name);
+      try {
+        releaseCachedSharedMemoryMapping(cached);
+      } catch {
+        // Both the unmap and the close were still attempted by the helper.
+      }
+      throw err;
+    }
+  }
+  if (cached) {
+    // Same name but the cached view is too small for the requested mapping size: drop it.
+    sharedMemoryMappingCache.delete(descriptor.name);
+    try {
+      releaseCachedSharedMemoryMapping(cached);
+    } catch {
+      // Both the unmap and the close were still attempted by the helper.
+    }
+  }
+
+  sharedMemoryCacheMisses += 1;
+  const section = mapSharedMemorySection(kernel32, descriptor);
   try {
-    const seqlock = readSharedMemorySeqlock(view.memory);
-    // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
-    // a newer (or older) frame with different geometry, which must be rejected, not read.
-    if ((seqlock & 1) !== 0 || view.header.frameSeq !== expectedSeq) {
-      throw new Error(
-        `shared memory header frameSeq ${view.header.frameSeq} does not match descriptor frameSeq ${expectedSeq}`,
-      );
-    }
-    if (
-      view.header.width !== descriptor.width ||
-      view.header.height !== descriptor.height ||
-      view.header.originX !== descriptor.originX ||
-      view.header.originY !== descriptor.originY
-    ) {
-      throw new Error('shared memory header does not match its control-plane descriptor');
-    }
-    if (readSharedMemorySeqlock(view.memory) !== seqlock) {
-      throw new Error('shared memory frame was republished while opening (torn read)');
-    }
-    return {
-      descriptor,
-      header: view.header,
-      memory: view.memory,
-      payload: view.payload,
-      seqlock,
-      close: view.close,
+    const { header, seqlock } = validateSharedMemorySection(section.memory, descriptor, expectedSeq);
+    const entry: CachedSharedMemoryMapping = {
+      name: descriptor.name,
+      api: kernel32,
+      handle: section.handle,
+      address: section.address,
+      memory: section.memory,
+      released: false,
     };
+    if (sharedMemoryMappingCache.size >= SHARED_MEMORY_MAPPING_CACHE_LIMIT) {
+      evictOldestSharedMemoryMapping();
+    }
+    sharedMemoryMappingCache.set(descriptor.name, entry);
+    registerSharedMemoryExitHook();
+    return sharedMemoryViewForCachedMapping(entry, descriptor, header, seqlock);
   } catch (err) {
-    view.close();
+    unmapSharedMemorySection(section);
     throw err;
   }
 }
