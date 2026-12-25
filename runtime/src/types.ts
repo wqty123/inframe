@@ -140,7 +140,9 @@ export interface ObserveRequest {
   /** Total token budget for the default spotlight view (default 400, split 60/25/15;
    *  normalized into the supported 80..10000 range). */
   readonly tokenBudget?: number;
-  /** Ask native Layer 1 for an incremental UIA diff (issue #114 Phase 2). */
+  /** Ask for an incremental UIA structural diff (issue #114). Native Layer 1's
+   * showDiff payload is forwarded when present; otherwise the runtime derives one
+   * from its UIA scene candidates (changed nodes + stable handles only). */
   readonly showDiff?: boolean;
   /** Diff fallback threshold; above it native returns the full tree (default 50). */
   readonly maxDiffNotifications?: number;
@@ -422,6 +424,53 @@ export interface ObserveDiffMeta {
   readonly diffBytes?: number;
   readonly changes?: readonly unknown[];
   readonly maxDiffNotifications?: number;
+}
+
+/** Compact UIA node snapshot entry used by the runtime structural diff. `handle`
+ * is the stable candidate id (`uia:<pid>:<runtimeId/path>`), so callers can target
+ * a node without re-reading the whole tree. */
+export interface UiaDiffNode {
+  readonly handle: string;
+  readonly kind: string;
+  readonly label: string;
+  readonly box: Rect;
+  readonly text?: string;
+  readonly prior?: number;
+}
+
+/** Only the scalar fields that actually differ for a `changed` node. */
+export interface UiaDiffFieldChange {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
+
+/** One structural node change: unchanged nodes are never included. */
+export interface UiaDiffNodeChange {
+  readonly handle: string;
+  readonly kind: 'added' | 'removed' | 'changed';
+  readonly fields?: readonly UiaDiffFieldChange[];
+  readonly node?: UiaDiffNode;
+}
+
+/**
+ * Runtime-side UIA structural incremental diff (issue #114). Mirrors the native
+ * `UiaDiff` envelope (changes/changeCount/fullBytes/diffBytes) so callers can use
+ * either source, and adds handle/token/compression accounting. `baseline` marks
+ * the first snapshot (no previous tree; every node is reported as added).
+ */
+export interface UiaStructuralDiff {
+  readonly changes: readonly UiaDiffNodeChange[];
+  readonly changeCount: number;
+  readonly fullBytes: number;
+  readonly diffBytes: number;
+  readonly fullTokens: number;
+  readonly diffTokens: number;
+  /** `diffBytes / fullBytes` (0..1): lower is a better compression. */
+  readonly compressionRatio: number;
+  readonly nodeCount: number;
+  readonly unchangedCount: number;
+  readonly baseline?: true;
 }
 
 /** Lightweight 30s external window activity reminder. */

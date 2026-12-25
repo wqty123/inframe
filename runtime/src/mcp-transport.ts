@@ -253,6 +253,11 @@ const observeOutputSchema = z.object({
   speculativeContext: z.unknown().optional(),
   untrustedScreenContent: z.unknown().optional(),
   diff: z.unknown().optional(),
+  // Issue #114 showDiff payload/metadata validated on the wire (native or runtime).
+  uiaDiff: z.unknown().optional(),
+  diffSupported: z.boolean().optional(),
+  diffFallback: z.boolean().optional(),
+  diffOccupation: z.number().optional(),
   externalWindowActivity: z.unknown().optional(),
 }).strict();
 
@@ -996,7 +1001,7 @@ export function registerInframeMcpTools(
     'inframe.observe',
     {
       title: 'Observe desktop focus and attention context',
-      description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; viewMode full returns complete PaintOps.',
+      description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; showDiff returns only changed UIA nodes with stable handles; viewMode full returns complete PaintOps.',
       inputSchema: observeInputSchema,
       outputSchema: observeOutputSchema,
       annotations: { readOnlyHint: true },

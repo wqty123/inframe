@@ -11,8 +11,8 @@ use rubato::{Resampler as _, SincFixedIn, SincInterpolationParameters, SincInter
 use crate::ai::{
     load_sherpa_api, AsrWordEvent, DesktopElement, ImageFrame, MobileSam,
     MobileSamConfig, OmniParserConfig, OmniParserDetector, OnnxRuntimeConfig, OnnxRuntimeHost,
-    PixelFormat, PointPrompt, SegmentationMask, SherpaApi, SherpaAsrConfig,
-    SherpaSileroVadConfig,
+    PixelFormat, PointPrompt, SegmentationMask, SegmentationMaskLowRes, SherpaApi,
+    SherpaAsrConfig, SherpaSileroVadConfig,
 };
 #[cfg(windows)]
 use crate::ai::{AiError, AiResult};
@@ -740,54 +740,17 @@ impl AiService {
             .runtime
             .as_ref()
             .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
-        let cropped = if let Some(roi) = roi {
-            Some(
-                crate::ai::crop_image_frame(
-                    ImageFrame {
-                        width,
-                        height,
-                        format: PixelFormat::Bgra8,
-                        pixels: bgra,
-                    },
-                    roi.x as f32,
-                    roi.y as f32,
-                    roi.width as f32,
-                    roi.height as f32,
-                    1.0,
-                )
-                .map_err(|err| err.to_string())?,
-            )
-        } else {
-            None
+        let (cropped, prompt_x, prompt_y, origin_x, origin_y) =
+            prepare_point_segment_frame(width, height, bgra, x, y, roi)?;
+        let frame = match cropped.as_ref() {
+            Some(crop) => crop.as_frame(),
+            None => ImageFrame {
+                width,
+                height,
+                format: PixelFormat::Bgra8,
+                pixels: bgra,
+            },
         };
-        let (frame, prompt_x, prompt_y, origin_x, origin_y) =
-            if let (Some(crop), Some(roi)) = (cropped.as_ref(), roi) {
-                (
-                    ImageFrame {
-                        width: crop.width,
-                        height: crop.height,
-                        format: crop.format,
-                        pixels: crop.pixels.as_slice(),
-                    },
-                    (x - roi.x as f32).clamp(0.0, crop.width.saturating_sub(1) as f32),
-                    (y - roi.y as f32).clamp(0.0, crop.height.saturating_sub(1) as f32),
-                    roi.x,
-                    roi.y,
-                )
-            } else {
-                (
-                    ImageFrame {
-                        width,
-                        height,
-                        format: PixelFormat::Bgra8,
-                        pixels: bgra,
-                    },
-                    x,
-                    y,
-                    0,
-                    0,
-                )
-            };
         let mut guard = self
             .mobile_sam
             .lock()
@@ -804,33 +767,7 @@ impl AiService {
         let sam = guard
             .as_mut()
             .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
-        let mut hash = 0xcbf29ce484222325_u64;
-        for byte in frame.pixels {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let key = SamEmbeddingKey::new(hash, frame.width, frame.height, roi);
-        let embedding = {
-            let cache_hit = self
-                .sam_embedding_cache
-                .lock()
-                .ok()
-                .and_then(|mut cache| cache.get(&key));
-            match cache_hit {
-                Some(embedding) => embedding,
-                None => {
-                    let embedding = sam.encode_image(frame).map_err(|err| {
-                        self.record_vision_error(err.to_string());
-                        err.to_string()
-                    })?;
-                    let embedding = Arc::new(embedding);
-                    if let Ok(mut cache) = self.sam_embedding_cache.lock() {
-                        cache.insert(key, Arc::clone(&embedding));
-                    }
-                    embedding
-                }
-            }
-        };
+        let embedding = self.sam_embedding_for_frame(sam, frame, roi)?;
         let mask = sam
             .segment_point(
                 embedding.as_ref(),
@@ -847,6 +784,114 @@ impl AiService {
         encoded.origin_x = origin_x;
         encoded.origin_y = origin_y;
         Ok(encoded)
+    }
+
+    /// Contour-first point segmentation (issue #149 Proposal 25).
+    ///
+    /// Same ROI crop, embedding cache and MobileSAM decoder as
+    /// [`Self::segment_point_roi_bgra`], but thresholds in the decoder's native
+    /// 256x256 mask space and extracts the tight bbox + subpixel contours there.
+    /// The caller projects them to screen space with
+    /// [`SegmentationMaskLowRes::screen_contours`]. No full-frame f32 mask is
+    /// allocated, so a 4K click skips the 33.2 MB bilinear upsample.
+    #[allow(clippy::too_many_arguments)]
+    pub fn segment_point_low_res_roi_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        x: f32,
+        y: f32,
+        threshold: Option<f32>,
+        roi: Option<crate::protocol::Rect>,
+    ) -> Result<SegmentationMaskLowRes, String> {
+        if !self.config.enable_vision {
+            return Err("vision AI is disabled or its models are not provisioned".into());
+        }
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "shared ONNX Runtime host is not loaded".to_string())?;
+        let (cropped, prompt_x, prompt_y, origin_x, origin_y) =
+            prepare_point_segment_frame(width, height, bgra, x, y, roi)?;
+        let frame = match cropped.as_ref() {
+            Some(crop) => crop.as_frame(),
+            None => ImageFrame {
+                width,
+                height,
+                format: PixelFormat::Bgra8,
+                pixels: bgra,
+            },
+        };
+        let mut guard = self
+            .mobile_sam
+            .lock()
+            .map_err(|_| "MobileSAM mutex poisoned".to_string())?;
+        if guard.is_none() {
+            match MobileSam::create(runtime, self.config.mobile_sam.clone()) {
+                Ok(sam) => *guard = Some(sam),
+                Err(err) => {
+                    self.record_vision_error(err.to_string());
+                    return Err(err.to_string());
+                }
+            }
+        }
+        let sam = guard
+            .as_mut()
+            .ok_or_else(|| "MobileSAM session is unavailable".to_string())?;
+        let embedding = self.sam_embedding_for_frame(sam, frame, roi)?;
+        let mut mask = sam
+            .segment_point_low_res(
+                embedding.as_ref(),
+                PointPrompt {
+                    x: prompt_x,
+                    y: prompt_y,
+                },
+                threshold.unwrap_or(0.0),
+            )
+            .map_err(|err| {
+                self.record_vision_error(err.to_string());
+                err.to_string()
+            })?;
+        mask.origin_x = origin_x;
+        mask.origin_y = origin_y;
+        Ok(mask)
+    }
+
+    /// Returns the (possibly cached) MobileSAM image embedding for an already
+    /// prepared frame. Shared by the legacy full-mask path and the low-resolution
+    /// contour fast path so both use the same cache key and encoder cost.
+    fn sam_embedding_for_frame(
+        &self,
+        sam: &mut MobileSam,
+        frame: ImageFrame<'_>,
+        roi: Option<crate::protocol::Rect>,
+    ) -> Result<Arc<crate::ai::vision::SamImageEmbedding>, String> {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in frame.pixels {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let key = SamEmbeddingKey::new(hash, frame.width, frame.height, roi);
+        let cache_hit = self
+            .sam_embedding_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(&key));
+        match cache_hit {
+            Some(embedding) => Ok(embedding),
+            None => {
+                let embedding = sam.encode_image(frame).map_err(|err| {
+                    self.record_vision_error(err.to_string());
+                    err.to_string()
+                })?;
+                let embedding = Arc::new(embedding);
+                if let Ok(mut cache) = self.sam_embedding_cache.lock() {
+                    cache.insert(key, Arc::clone(&embedding));
+                }
+                Ok(embedding)
+            }
+        }
     }
 
     fn record_vision_error(&self, error: String) {
@@ -873,6 +918,80 @@ impl Drop for AiService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+}
+
+
+/// Crops the optional ROI and translates the point prompt into frame-local pixel
+/// coordinates. Returns the owned crop (`None` for a full-frame request), the local
+/// prompt and the ROI origin. Both point-segmentation paths share this so their
+/// prompt/origin mapping cannot drift apart.
+fn prepare_point_segment_frame(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    x: f32,
+    y: f32,
+    roi: Option<crate::protocol::Rect>,
+) -> Result<(Option<crate::ai::OwnedImageFrame>, f32, f32, i32, i32), String> {
+    let cropped = if let Some(roi) = roi {
+        Some(
+            crate::ai::crop_image_frame(
+                ImageFrame {
+                    width,
+                    height,
+                    format: PixelFormat::Bgra8,
+                    pixels: bgra,
+                },
+                roi.x as f32,
+                roi.y as f32,
+                roi.width as f32,
+                roi.height as f32,
+                1.0,
+            )
+            .map_err(|err| err.to_string())?,
+        )
+    } else {
+        None
+    };
+    if let (Some(crop), Some(roi)) = (cropped.as_ref(), roi) {
+        let prompt_x = (x - roi.x as f32).clamp(0.0, crop.width.saturating_sub(1) as f32);
+        let prompt_y = (y - roi.y as f32).clamp(0.0, crop.height.saturating_sub(1) as f32);
+        Ok((cropped, prompt_x, prompt_y, roi.x, roi.y))
+    } else {
+        Ok((cropped, x, y, 0, 0))
+    }
+}
+
+/// Count of low-resolution mask pixels at or above the mask threshold. This is the
+/// contour fast path's equivalent of the legacy full-resolution `foreground_pixels`.
+pub fn low_res_foreground_pixels(mask: &SegmentationMaskLowRes) -> u32 {
+    mask.probabilities
+        .iter()
+        .filter(|value| **value >= mask.threshold)
+        .count() as u32
+}
+
+/// Projects the normalized low-resolution `tightBbox` to an absolute screen-space
+/// rectangle through the same letterbox inverse used by `screen_contours`. The
+/// floor/ceil rounding yields a conservative integer `Rect` enclosing the bbox.
+/// Returns `None` when the low-res mask has no foreground bbox.
+pub fn low_res_tight_screen_bounds(mask: &SegmentationMaskLowRes) -> Option<crate::protocol::Rect> {
+    let bbox = mask.tight_bbox?;
+    let mapping = crate::ai::vision::LowResMaskMapping::from_mask(mask);
+    let width = mask.width.max(1) as f32;
+    let height = mask.height.max(1) as f32;
+    let (min_x, min_y) = mapping.screen_point(bbox.min_x * width, bbox.min_y * height);
+    let (max_x, max_y) = mapping.screen_point(bbox.max_x * width, bbox.max_y * height);
+    let left = min_x.floor() as i32;
+    let top = min_y.floor() as i32;
+    let right = max_x.ceil() as i32;
+    let bottom = max_y.ceil() as i32;
+    Some(crate::protocol::Rect {
+        x: mask.origin_x.saturating_add(left),
+        y: mask.origin_y.saturating_add(top),
+        width: (right - left).max(1),
+        height: (bottom - top).max(1),
+    })
 }
 
 #[cfg(windows)]
@@ -1269,5 +1388,70 @@ mod tests {
         assert!(!first.is_empty());
         let second = resampler.push(&vec![0.0; 480]);
         assert!(!second.is_empty());
+    }
+
+    fn low_res_mask_for_bounds_test(
+        tight_bbox: Option<crate::ai::TightBbox>,
+    ) -> SegmentationMaskLowRes {
+        SegmentationMaskLowRes {
+            width: 256,
+            height: 256,
+            probabilities: vec![0.0; 256 * 256],
+            predicted_iou: 0.9,
+            threshold: 0.5,
+            original_width: 1920,
+            original_height: 1080,
+            resized_width: 1024,
+            resized_height: 576,
+            origin_x: 10,
+            origin_y: 20,
+            tight_bbox,
+            contours: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prepare_point_segment_frame_crops_roi_and_clamps_prompt() {
+        let bgra = vec![0u8; 4 * 4 * 4];
+        let roi = crate::protocol::Rect { x: 1, y: 1, width: 2, height: 2 };
+        let (crop, prompt_x, prompt_y, origin_x, origin_y) =
+            prepare_point_segment_frame(4, 4, &bgra, 100.0, -5.0, Some(roi)).unwrap();
+        let crop = crop.expect("roi crop");
+        assert_eq!((crop.width, crop.height), (2, 2));
+        assert_eq!((prompt_x, prompt_y), (1.0, 0.0)); // clamped to crop-local bounds
+        assert_eq!((origin_x, origin_y), (1, 1));
+        let (crop, prompt_x, prompt_y, origin_x, origin_y) =
+            prepare_point_segment_frame(4, 4, &bgra, 2.5, 3.5, None).unwrap();
+        assert!(crop.is_none());
+        assert_eq!((prompt_x, prompt_y, origin_x, origin_y), (2.5, 3.5, 0, 0));
+    }
+
+    #[test]
+    fn low_res_tight_bbox_maps_through_letterbox_and_roi_origin() {
+        let bbox = crate::ai::TightBbox {
+            min_x: 0.25,
+            min_y: 0.125,
+            max_x: 0.75,
+            max_y: 0.875,
+        };
+        let mask = low_res_mask_for_bounds_test(Some(bbox));
+        let bounds = low_res_tight_screen_bounds(&mask).expect("screen bounds");
+        // 256 -> 1024x576 letterbox -> 1920x1080 frame, plus the (10,20) ROI origin.
+        // f32 round-trip of 480 lands a hair below 480, so the conservative
+        // floor/ceil rect starts one pixel earlier (489 = 10 + 479) and is 961 wide.
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (489, 155, 961, 810)
+        );
+        // An empty low-res mask has no tight bbox and therefore no screen bounds.
+        let empty = low_res_mask_for_bounds_test(None);
+        assert!(low_res_tight_screen_bounds(&empty).is_none());
+    }
+
+    #[test]
+    fn low_res_foreground_pixels_counts_at_or_above_threshold() {
+        let mut mask = low_res_mask_for_bounds_test(None);
+        mask.probabilities = vec![0.0, 0.9, 0.5, 0.49];
+        assert_eq!(low_res_foreground_pixels(&mask), 2);
     }
 }

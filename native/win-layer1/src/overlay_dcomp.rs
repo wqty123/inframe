@@ -30,10 +30,13 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
+    IDCompositionDevice3, IDCompositionGaussianBlurEffect, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
@@ -64,6 +67,59 @@ fn resize_swapchain_flag(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
     } else {
         DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+/// Explicit opt-in for the HDR (16-bit float) main swapchain (issue #129 P2).
+/// The default stays B8G8R8A8_UNORM; only an affirmative value enables HDR.
+const HDR_SWAPCHAIN_ENV: &str = "INFRAME_DCOMP_HDR";
+/// Documented Direct2D Gaussian blur standard-deviation ceiling (DIPs).
+/// The same D2D Gaussian kernel backs the DComp blur effect, so values outside
+/// this range are rejected before they reach the COM property setter.
+const MAX_GAUSSIAN_SIGMA: f32 = 250.0;
+
+/// Parse the explicit HDR switch. Absent, malformed or non-affirmative values
+/// keep the default SDR swapchain (B8G8R8A8_UNORM).
+fn hdr_switch(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("on")
+    )
+}
+
+/// Main swapchain format choice (issue #129 P2): SDR BGRA8 by default,
+/// R16G16B16A16_FLOAT only when the explicit switch is on. The HDR attempt is
+/// best-effort at creation time and falls back to SDR when the adapter rejects it.
+fn main_swapchain_format(hdr: bool) -> DXGI_FORMAT {
+    if hdr {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    }
+}
+
+/// Validate a Gaussian blur standard deviation before it reaches COM. Zero is
+/// valid (the effect is disabled); negative, non-finite and out-of-range values
+/// are rejected instead of leaking a failing HRESULT into the draw path.
+fn gaussian_sigma(raw: f32) -> Option<f32> {
+    (raw.is_finite() && (0.0..=MAX_GAUSSIAN_SIGMA).contains(&raw)).then_some(raw)
+}
+
+/// Compositor tier decision (issue #129): Device3 + CreateGaussianBlurEffect
+/// when the runtime exposes them, otherwise the Device2 / D2D-glow fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DcompBlurTier {
+    Device3Effect,
+    Device2Fallback,
+}
+
+fn dcomp_blur_tier(device3_available: bool) -> DcompBlurTier {
+    if device3_available {
+        DcompBlurTier::Device3Effect
+    } else {
+        DcompBlurTier::Device2Fallback
     }
 }
 
@@ -131,6 +187,25 @@ unsafe fn create_composition_swapchain(
     Ok((sc, None))
 }
 
+/// Create the newest DirectComposition device available (issue #129): Device3
+/// exposes `CreateGaussianBlurEffect`; when `DCompositionCreateDevice3` is
+/// missing or the ADD/Device3 cast fails, gracefully fall back to the legacy
+/// `DCompositionCreateDevice` (QI'd to Device2) so the overlay still comes up.
+unsafe fn create_composition_device(
+    dxgi_device: &IDXGIDevice,
+    d3d_unknown: &windows::core::IUnknown,
+) -> Option<(IDCompositionDevice, Option<IDCompositionDevice3>)> {
+    match DCompositionCreateDevice3::<_, IDCompositionDevice3>(d3d_unknown) {
+        Ok(device3) => match device3.cast::<IDCompositionDevice>() {
+            Ok(device) => return Some((device, Some(device3))),
+            Err(e) => tracing::warn!("dcomp init: Device3→Device cast failed: {e}"),
+        },
+        Err(e) => tracing::debug!("dcomp init: DCompositionCreateDevice3 unavailable ({e}); falling back to Device2"),
+    }
+    let legacy: IDCompositionDevice = DCompositionCreateDevice(dxgi_device).ok()?;
+    Some((legacy, None))
+}
+
 /// One mounted spatial entity: its own small flip-model swapchain composited by a
 /// dedicated child visual (issue #68 upgrade 1). Moves are SetOffset-only; redraw
 /// happens only when content_key changes.
@@ -149,6 +224,9 @@ pub struct DcompPipeline {
     target: IDCompositionTarget,
     visual: IDCompositionVisual,
     swapchain: IDXGISwapChain1,
+    /// Main swapchain format: B8G8R8A8_UNORM by default, R16G16B16A16_FLOAT
+    /// only with the explicit `INFRAME_DCOMP_HDR` switch (issue #129 P2).
+    swapchain_format: DXGI_FORMAT,
     /// Owned waitable handle for the main flip-model swapchain (issue #129 P1).
     main_frame_latency: Option<FrameLatencyWaitable>,
     context: ID2D1DeviceContext,
@@ -179,6 +257,13 @@ pub struct DcompPipeline {
     glint_animation: Option<IDCompositionAnimation>,
     glint_swapchain: Option<IDXGISwapChain1>,
     glint_frame_latency: Option<FrameLatencyWaitable>,
+    /// Crisp frame child of `glint_visual` (hosts `glint_swapchain`).
+    glint_frame_visual: Option<IDCompositionVisual>,
+    /// Device3 Gaussian-blurred halo child of `glint_visual` (hosts `glint_glow_swapchain`).
+    glint_glow_visual: Option<IDCompositionVisual>,
+    glint_blur: Option<IDCompositionGaussianBlurEffect>,
+    glint_glow_swapchain: Option<IDXGISwapChain1>,
+    glint_glow_frame_latency: Option<FrameLatencyWaitable>,
     /// Per-anchor visual tree (issue #68 upgrade 1): each spatial entity gets its
     /// own visual + small swapchain so scroll-following becomes a compositor
     /// SetOffset — zero redraw, zero tearing.
@@ -246,10 +331,17 @@ impl DcompPipeline {
                 Ok(d) => d,
                 Err(e) => { tracing::warn!("dcomp init: IDXGIDevice cast failed: {e}"); return None; }
             };
-            let device: IDCompositionDevice = match DCompositionCreateDevice(&dxgi_device) {
-                Ok(d) => d,
-                Err(e) => { tracing::warn!("dcomp init: DCompositionCreateDevice failed: {e}"); return None; }
+            let d3d_unknown: windows::core::IUnknown = match d3d.cast() {
+                Ok(u) => u,
+                Err(e) => { tracing::warn!("dcomp init: IUnknown cast failed: {e}"); return None; }
             };
+            // Issue #129: Device3 exposes CreateGaussianBlurEffect; the helper falls
+            // back to the legacy Device2 path when the runtime lacks Device3.
+            let (device, device3) = match create_composition_device(&dxgi_device, &d3d_unknown) {
+                Some(pair) => pair,
+                None => { tracing::warn!("dcomp init: DirectComposition device creation failed"); return None; }
+            };
+            tracing::debug!("dcomp init: blur tier {:?}", dcomp_blur_tier(device3.is_some()));
             let target = match device.CreateTargetForHwnd(hwnd, true) {
                 Ok(t) => t,
                 Err(e) => { tracing::warn!("dcomp init: CreateTargetForHwnd failed: {e}"); return None; }
@@ -267,10 +359,12 @@ impl DcompPipeline {
                 Ok(f) => f,
                 Err(e) => { tracing::warn!("dcomp init: GetParent(IDXGIFactory2) failed: {e}"); return None; }
             };
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let hdr_requested = hdr_switch(std::env::var(HDR_SWAPCHAIN_ENV).ok().as_deref());
+            let mut swapchain_format = main_swapchain_format(hdr_requested);
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: swapchain_format,
                 Stereo: false.into(),
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -280,9 +374,19 @@ impl DcompPipeline {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let d3d_unknown: windows::core::IUnknown = d3d.cast().ok()?;
             let (swapchain, main_frame_latency) = match create_composition_swapchain(&factory, &d3d_unknown, &desc) {
                 Ok(pair) => pair,
+                Err(e) if swapchain_format != DXGI_FORMAT_B8G8R8A8_UNORM => {
+                    // HDR is opt-in and best-effort: an adapter/output that rejects the
+                    // float composition format keeps the default SDR swapchain.
+                    tracing::warn!("dcomp init: HDR swapchain creation failed ({e}); falling back to B8G8R8A8_UNORM");
+                    swapchain_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    desc.Format = swapchain_format;
+                    match create_composition_swapchain(&factory, &d3d_unknown, &desc) {
+                        Ok(pair) => pair,
+                        Err(e) => { tracing::warn!("dcomp init: CreateSwapChainForComposition failed: {e}"); return None; }
+                    }
+                }
                 Err(e) => { tracing::warn!("dcomp init: CreateSwapChainForComposition failed: {e}"); return None; }
             };
             let swapchain_unknown: windows::core::IUnknown = swapchain.cast().ok()?;
@@ -323,6 +427,9 @@ impl DcompPipeline {
             // repaint, no dirty rect churn. Inserted above the ink content.
             let mut glint_visual = None;
             let mut glint_animation = None;
+            let mut glint_frame_visual = None;
+            let mut glint_glow_visual = None;
+            let mut glint_blur = None;
             match device.CreateVisual() {
                 Ok(gv) => {
                     match device.CreateAnimation() {
@@ -368,7 +475,48 @@ impl DcompPipeline {
                     if let Err(e) = insertion {
                         tracing::warn!("dcomp init: glint visual insertion failed: {e}");
                     } else {
-                        glint_visual = Some(gv);
+                        glint_visual = Some(gv.clone());
+                        // Issue #129: split the breathing glint into a crisp frame
+                        // child and a Device3 Gaussian-blurred halo child, so the
+                        // softening runs at composite time (no D2D blur / glow_scratch
+                        // round trip). Device2 runtimes keep the D2D glow fallback.
+                        match device.CreateVisual() {
+                            Ok(frame_child) => {
+                                if let Err(e) = gv.AddVisual(&frame_child, false, None) {
+                                    tracing::warn!("dcomp init: glint frame child insertion failed: {e}");
+                                } else {
+                                    glint_frame_visual = Some(frame_child);
+                                }
+                            }
+                            Err(e) => tracing::warn!("dcomp init: glint frame child creation failed: {e}"),
+                        }
+                        if let Some(d3) = device3.as_ref() {
+                            match d3.CreateGaussianBlurEffect() {
+                                Ok(effect) => {
+                                    let configured = effect
+                                        .SetBorderMode(D2D1_BORDER_MODE_SOFT)
+                                        .and_then(|()| effect.SetStandardDeviation2(0.0));
+                                    match configured {
+                                        Ok(()) => match device.CreateVisual() {
+                                            Ok(glow_child) => {
+                                                let attached = glow_child.SetEffect(&effect).and_then(|()| {
+                                                    gv.AddVisual(&glow_child, false, glint_frame_visual.as_ref())
+                                                });
+                                                if let Err(e) = attached {
+                                                    tracing::warn!("dcomp init: glint glow child setup failed: {e}");
+                                                } else {
+                                                    glint_glow_visual = Some(glow_child);
+                                                    glint_blur = Some(effect);
+                                                }
+                                            }
+                                            Err(e) => tracing::warn!("dcomp init: glint glow child creation failed: {e}"),
+                                        },
+                                        Err(e) => tracing::warn!("dcomp init: Gaussian blur effect configure failed: {e}"),
+                                    }
+                                }
+                                Err(e) => tracing::warn!("dcomp init: CreateGaussianBlurEffect failed ({e}); keeping D2D glow fallback"),
+                            }
+                        }
                     }
                 }
                 Err(e) => tracing::warn!("dcomp init: glint visual creation failed: {e}"),
@@ -402,6 +550,7 @@ impl DcompPipeline {
                 target,
                 visual,
                 swapchain,
+                swapchain_format,
                 main_frame_latency,
                 context,
                 brush,
@@ -423,6 +572,11 @@ impl DcompPipeline {
             glint_animation,
             glint_swapchain: None,
             glint_frame_latency: None,
+            glint_frame_visual,
+            glint_glow_visual,
+            glint_blur,
+            glint_glow_swapchain: None,
+            glint_glow_frame_latency: None,
             patch_visuals: std::collections::HashMap::new(),
             patch_frame_bitmap: None,
             main_surface_cleared: false,
@@ -472,6 +626,68 @@ impl DcompPipeline {
     /// Reset the per-frame glint sighting flag. Call before compositing a frame's patches.
     pub fn glint_frame_begin(&mut self) {
         self.glint_seen_this_frame = false;
+    }
+
+    /// Bind a small glint swapchain backbuffer as a D2D target (mirrors the main
+    /// frame's TARGET|CANNOT_DRAW flags — flip-model backbuffers need CANNOT_DRAW).
+    unsafe fn glint_surface_bitmap(&self, swapchain: &IDXGISwapChain1) -> Option<ID2D1Bitmap1> {
+        let backbuffer: ID3D11Texture2D = swapchain.GetBuffer(0).ok()?;
+        let surface: IDXGISurface = backbuffer.cast().ok()?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
+                | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: core::mem::ManuallyDrop::new(None),
+        };
+        self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)).ok()
+    }
+
+    /// Render + present the crisp glint frame layer into its own swapchain.
+    unsafe fn render_glint_frame(
+        &mut self,
+        swapchain: &IDXGISwapChain1,
+        rect: D2D_RECT_F,
+        w: f32,
+        h: f32,
+        rgb: [u8; 3],
+        alpha: f32,
+    ) -> bool {
+        let Some(surface_bitmap) = self.glint_surface_bitmap(swapchain) else {
+            tracing::warn!("glint visual: CreateBitmapFromDxgiSurface failed");
+            return false;
+        };
+        self.context.SetTarget(&surface_bitmap);
+        self.context.BeginDraw();
+        self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        self.frame(rect, rgb, alpha, 1.0);
+        if w > 8.0 && h > 8.0 {
+            let inner = D2D_RECT_F {
+                left: rect.left + 3.0,
+                top: rect.top + 3.0,
+                right: rect.right - 3.0,
+                bottom: rect.bottom - 3.0,
+            };
+            self.frame(inner, rgb, alpha, 1.0);
+        }
+        if let Err(e) = self.context.EndDraw(None, None) {
+            tracing::warn!("glint visual: EndDraw failed: {e:?}");
+            self.context.SetTarget(None);
+            return false;
+        }
+        self.context.SetTarget(None);
+        if let Some(waitable) = &self.glint_frame_latency {
+            let _ = waitable.wait_bounded();
+        }
+        if swapchain.Present(0, DXGI_PRESENT::default()).is_err() {
+            tracing::warn!("glint visual: present failed");
+            return false;
+        }
+        true
     }
 
     /// Route the frame's attention glint into the dedicated breathing visual (issue #79
@@ -546,19 +762,27 @@ impl DcompPipeline {
                     };
                 self.glint_swapchain = Some(swapchain);
                 self.glint_frame_latency = frame_latency;
+                if self.glint_blur.is_some() {
+                    match create_composition_swapchain(&self.dxgi_factory, &self.d3d_unknown, &desc) {
+                        Ok((glow_swapchain, glow_latency)) => {
+                            self.glint_glow_swapchain = Some(glow_swapchain);
+                            self.glint_glow_frame_latency = glow_latency;
+                        }
+                        Err(e) => {
+                            tracing::warn!("glint visual: glow swapchain creation failed: {e}");
+                            self.glint_glow_swapchain = None;
+                            self.glint_glow_frame_latency = None;
+                        }
+                    }
+                }
                 self.glint_surface_key = Some(surface_key);
             }
             let Some(swapchain) = self.glint_swapchain.clone() else { return false };
 
-            // Render the glow + crisp frame into the small surface in one standalone batch.
-            let backbuffer: ID3D11Texture2D = match swapchain.GetBuffer(0) {
-                Ok(b) => b,
-                Err(e) => { tracing::warn!("glint visual: GetBuffer failed: {e}"); return false; }
-            };
-            let surface: IDXGISurface = match backbuffer.cast() {
-                Ok(s) => s,
-                Err(e) => { tracing::warn!("glint visual: surface cast failed: {e}"); return false; }
-            };
+            let frame_visual = self
+                .glint_frame_visual
+                .clone()
+                .unwrap_or_else(|| glint_visual.clone());
             // Inside the small surface the shape sits at (spread, spread) so the Gaussian
             // spill lands exactly within the surface bounds — glow() positions its output
             // at rect - spread, i.e. the surface origin.
@@ -568,64 +792,113 @@ impl DcompPipeline {
                 right: spread as f32 + w,
                 bottom: spread as f32 + h,
             };
-            if !self.prepare_glow(rect, radius, rgb, alpha * 0.35, deviation) {
-                tracing::warn!("glint visual: prepare_glow failed");
-                return false;
-            }
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                // Mirrors the main frame's surface binding exactly (issue #79): flip-model
-                // swapchain backbuffers reject bitmap creation without CANNOT_DRAW — the
-                // flag only forbids using the bitmap as a DrawImage source, which the glint
-                // surface never needs.
-                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET
-                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                colorContext: core::mem::ManuallyDrop::new(None),
-            };
-            let surface_bitmap: ID2D1Bitmap1 = match self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
-                Ok(b) => b,
-                Err(e) => { tracing::warn!("glint visual: CreateBitmapFromDxgiSurface failed: {e}"); return false; }
-            };
-            self.context.SetTarget(&surface_bitmap);
-            self.context.BeginDraw();
-            self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            self.glow(rect, radius, rgb, alpha * 0.35, deviation);
-            self.frame(rect, rgb, alpha, 1.0);
-            if w > 8.0 && h > 8.0 {
-                let inner = D2D_RECT_F {
-                    left: rect.left + 3.0,
-                    top: rect.top + 3.0,
-                    right: rect.right - 3.0,
-                    bottom: rect.bottom - 3.0,
+            let use_dcomp_blur = self.glint_blur.is_some() && self.glint_glow_swapchain.is_some();
+            if use_dcomp_blur {
+                // Halo layer (issue #129): draw the ring only into the glow swapchain;
+                // the Device3 Gaussian blur effect on its visual softens it at composite
+                // time (no D2D blur pass, no glow_scratch bitmap / SetTarget bounce).
+                let Some(glow_swapchain) = self.glint_glow_swapchain.clone() else { return false };
+                let Some(glow_bitmap) = self.glint_surface_bitmap(&glow_swapchain) else {
+                    tracing::warn!("glint visual: glow bitmap creation failed");
+                    return false;
                 };
-                self.frame(inner, rgb, alpha, 1.0);
-            }
-            if let Err(e) = self.context.EndDraw(None, None) {
-                tracing::warn!("glint visual: EndDraw failed: {e:?}");
+                self.context.SetTarget(&glow_bitmap);
+                self.context.BeginDraw();
+                self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                self.set_brush(rgb, alpha * 0.35);
+                self.context.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius },
+                    &self.brush,
+                    3.0,
+                    None,
+                );
+                if let Err(e) = self.context.EndDraw(None, None) {
+                    tracing::warn!("glint visual: glow EndDraw failed: {e:?}");
+                    self.context.SetTarget(None);
+                    return false;
+                }
                 self.context.SetTarget(None);
-                return false;
-            }
-            self.context.SetTarget(None);
-            if let Some(waitable) = &self.glint_frame_latency {
-                let _ = waitable.wait_bounded();
-            }
-            let present_hr = swapchain.Present(0, DXGI_PRESENT::default());
-            if present_hr.is_err() {
-                tracing::warn!("glint visual: present failed: {present_hr}");
-                return false;
+                if let Some(waitable) = &self.glint_glow_frame_latency {
+                    let _ = waitable.wait_bounded();
+                }
+                if glow_swapchain.Present(0, DXGI_PRESENT::default()).is_err() {
+                    tracing::warn!("glint visual: glow present failed");
+                    return false;
+                }
+                let Some(sigma) = gaussian_sigma(deviation) else {
+                    tracing::warn!("glint visual: invalid blur sigma {deviation}");
+                    return false;
+                };
+                if let Some(effect) = &self.glint_blur {
+                    if let Err(e) = effect.SetStandardDeviation2(sigma) {
+                        tracing::warn!("glint visual: SetStandardDeviation2 failed: {e}");
+                        return false;
+                    }
+                }
+                if !self.render_glint_frame(&swapchain, rect, w, h, rgb, alpha) {
+                    return false;
+                }
+            } else {
+                // Device2 fallback: render the D2D Gaussian-blurred glow + crisp frame
+                // into the small surface in one standalone batch.
+                if !self.prepare_glow(rect, radius, rgb, alpha * 0.35, deviation) {
+                    tracing::warn!("glint visual: prepare_glow failed");
+                    return false;
+                }
+                let Some(surface_bitmap) = self.glint_surface_bitmap(&swapchain) else {
+                    tracing::warn!("glint visual: CreateBitmapFromDxgiSurface failed");
+                    return false;
+                };
+                self.context.SetTarget(&surface_bitmap);
+                self.context.BeginDraw();
+                self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                self.glow(rect, radius, rgb, alpha * 0.35, deviation);
+                self.frame(rect, rgb, alpha, 1.0);
+                if w > 8.0 && h > 8.0 {
+                    let inner = D2D_RECT_F {
+                        left: rect.left + 3.0,
+                        top: rect.top + 3.0,
+                        right: rect.right - 3.0,
+                        bottom: rect.bottom - 3.0,
+                    };
+                    self.frame(inner, rgb, alpha, 1.0);
+                }
+                if let Err(e) = self.context.EndDraw(None, None) {
+                    tracing::warn!("glint visual: EndDraw failed: {e:?}");
+                    self.context.SetTarget(None);
+                    return false;
+                }
+                self.context.SetTarget(None);
+                if let Some(waitable) = &self.glint_frame_latency {
+                    let _ = waitable.wait_bounded();
+                }
+                let present_hr = swapchain.Present(0, DXGI_PRESENT::default());
+                if present_hr.is_err() {
+                    tracing::warn!("glint visual: present failed: {present_hr}");
+                    return false;
+                }
             }
 
             // Mount the surface and position the visual — compositor-side from here on.
             let content: Option<windows::core::IUnknown> = swapchain.cast().ok();
             if let Some(content) = content {
-                if let Err(e) = glint_visual.SetContent(&content) {
+                if let Err(e) = frame_visual.SetContent(&content) {
                     tracing::warn!("glint visual: SetContent failed: {e}");
                     return false;
+                }
+            }
+            if let Some(glow_visual) = self.glint_glow_visual.as_ref() {
+                if use_dcomp_blur {
+                    if let Some(glow_swapchain) = self.glint_glow_swapchain.as_ref() {
+                        if let Ok(glow_content) = glow_swapchain.cast::<windows::core::IUnknown>() {
+                            if let Err(e) = glow_visual.SetContent(&glow_content) {
+                                tracing::warn!("glint visual: glow SetContent failed: {e}");
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    let _ = glow_visual.SetContent(None::<&windows::core::IUnknown>);
                 }
             }
             if let Err(e) = glint_visual.SetOffsetX2(x - spread as f32) {
@@ -646,11 +919,18 @@ impl DcompPipeline {
     /// frame's patches are composited.
     pub fn glint_frame_end(&mut self) {
         if !self.glint_seen_this_frame && self.glint_frame_key.is_some() {
-            if let Some(glint_visual) = self.glint_visual.as_ref() {
-                unsafe {
-                    let _ = glint_visual.SetContent(None::<&windows::core::IUnknown>);
-                    self.commit_pending = true;
+            unsafe {
+                if let Some(frame_visual) = self.glint_frame_visual.as_ref() {
+                    let _ = frame_visual.SetContent(None::<&windows::core::IUnknown>);
                 }
+                if let Some(glow_visual) = self.glint_glow_visual.as_ref() {
+                    let _ = glow_visual.SetContent(None::<&windows::core::IUnknown>);
+                }
+                // Also clear any content that may have been mounted on the container.
+                if let Some(glint_visual) = self.glint_visual.as_ref() {
+                    let _ = glint_visual.SetContent(None::<&windows::core::IUnknown>);
+                }
+                self.commit_pending = true;
             }
             self.glint_frame_key = None;
         }
@@ -957,6 +1237,8 @@ impl DcompPipeline {
             self.patch_frame_bitmap = None;
             self.glint_swapchain = None;
             self.glint_frame_latency = None;
+            self.glint_glow_swapchain = None;
+            self.glint_glow_frame_latency = None;
             self.glint_surface_key = None;
             self.glint_frame_key = None;
             // DXGI requires the creation flags to be passed unchanged: the
@@ -964,7 +1246,7 @@ impl DcompPipeline {
             let swapchain_flags = resize_swapchain_flag(self.main_frame_latency.is_some());
             if self
                 .swapchain
-                .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, swapchain_flags)
+                .ResizeBuffers(2, width, height, self.swapchain_format, swapchain_flags)
                 .is_err()
             {
                 return false;
@@ -998,7 +1280,7 @@ impl DcompPipeline {
             };
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    format: self.swapchain_format,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 // 96 DPI here is deliberate (issue #69): one D2D unit must equal one
@@ -1110,6 +1392,8 @@ impl DcompPipeline {
                 // stale-device surfaces.
                 self.glint_swapchain = None;
                 self.glint_frame_latency = None;
+                self.glint_glow_swapchain = None;
+                self.glint_glow_frame_latency = None;
                 self.glint_surface_key = None;
                 self.glint_frame_key = None;
                 self.patch_visuals.clear();
@@ -1354,11 +1638,12 @@ impl DcompPipeline {
                 Some(e) => e.clone(),
                 None => return false,
             };
+            let Some(sigma) = gaussian_sigma(deviation) else { return false };
             if effect
                 .SetValue(
                     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                     D2D1_PROPERTY_TYPE_FLOAT,
-                    &deviation.to_le_bytes(),
+                    &sigma.to_le_bytes(),
                 )
                 .is_err()
             {
@@ -1448,5 +1733,42 @@ mod tests {
         let invalid = FrameLatencyWaitable(HANDLE::default());
         assert!(!invalid.wait_bounded());
         drop(invalid);
+    }
+
+    #[test]
+    fn hdr_switch_is_explicit_and_defaults_to_sdr_swapchain() {
+        assert!(!hdr_switch(None), "absent env must keep SDR");
+        for raw in ["", "0", "false", "off", "no", "2", " 1 2 ", "hdr"] {
+            assert!(!hdr_switch(Some(raw)), "{raw:?} must not enable HDR");
+        }
+        for raw in ["1", "true", "TRUE", "on", " On "] {
+            assert!(hdr_switch(Some(raw)), "{raw:?} should enable HDR");
+        }
+        assert_eq!(main_swapchain_format(false), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(main_swapchain_format(true), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(
+            main_swapchain_format(hdr_switch(None)),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            "default swapchain format must be BGRA8"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_sigma_stays_within_valid_d2d_range() {
+        assert_eq!(gaussian_sigma(0.0), Some(0.0));
+        assert_eq!(gaussian_sigma(3.5), Some(3.5));
+        assert_eq!(gaussian_sigma(14.0), Some(14.0));
+        assert_eq!(gaussian_sigma(MAX_GAUSSIAN_SIGMA), Some(MAX_GAUSSIAN_SIGMA));
+        assert_eq!(gaussian_sigma(-0.01), None);
+        assert_eq!(gaussian_sigma(MAX_GAUSSIAN_SIGMA + 0.01), None);
+        assert_eq!(gaussian_sigma(f32::NAN), None);
+        assert_eq!(gaussian_sigma(f32::INFINITY), None);
+        assert_eq!(gaussian_sigma(f32::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn device3_blur_tier_falls_back_to_device2() {
+        assert_eq!(dcomp_blur_tier(true), DcompBlurTier::Device3Effect);
+        assert_eq!(dcomp_blur_tier(false), DcompBlurTier::Device2Fallback);
     }
 }
