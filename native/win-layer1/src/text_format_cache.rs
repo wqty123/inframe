@@ -1,33 +1,64 @@
-//! Shared multi-DPI DirectWrite text-format cache (issue #129 P1).
+//! Shared multi-DPI / multi-style DirectWrite caches (issue #129 P1, proposal 34).
 //!
-//! Both overlay backends (`overlay_d2d` and `overlay_dcomp`) draw DirectWrite text
-//! at the DPI of the monitor they currently target. Recreating an
-//! `IDWriteTextFormat` on every paint is expensive, and keeping a single format
-//! makes mixed-DPI desktops (1.0 / 1.25 / 1.5) reuse the wrong physical size.
-//! This module owns one bounded LRU keyed by normalized DPI so both backends
-//! share the same builder and cache semantics (Segoe UI with CJK fallback,
-//! LEADING/NEAR typography) without duplicating the DWrite setup.
+//! Overlay backends (`overlay_d2d` and `overlay_dcomp`) draw DirectWrite text at
+//! the DPI of the monitor they currently target. Recreating an
+//! `IDWriteTextFormat` or a shaped `IDWriteTextLayout` on every paint is
+//! expensive (mixed-DPI desktops 1.0 / 1.25 / 1.5, plus 60/120Hz full-frame
+//! redraws). This module owns:
+//!
+//! * a bounded `IDWriteTextFormat` LRU keyed by the stack-allocated
+//!   [`TextFormatKey`] (`dpi`, `size_tenths`, `weight`, `style`, `family_id`);
+//! * a bounded `IDWriteTextLayout` LRU for static / committed / scrolling
+//!   overlay text, keyed by `(format, text, box extents)`; the paint origin is
+//!   deliberately not part of the key so moving or scrolling a text block
+//!   reuses its shaped glyph run;
+//! * an uncached fast path for fast-growing streaming draft text and for text
+//!   longer than [`TEXT_LAYOUT_MAX_TEXT_LEN`] UTF-16 code units, so one huge or
+//!   churning entry cannot evict the hot static working set.
+//!
+//! Both backends share the same builder and cache semantics (Segoe UI with CJK
+//! fallback, LEADING/NEAR typography) without duplicating the DWrite setup.
 
 #![cfg(windows)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, IDWriteFactory,
-    IDWriteTextFormat,
+    IDWriteTextFormat, IDWriteTextLayout,
 };
 
-/// Number of per-DPI text formats kept alive; a desktop rarely has more than a
-/// handful of active DPIs, so 16 is generous and bounds DWrite object lifetime.
+/// Number of styled text formats kept alive; a desktop rarely has more than a
+/// handful of active DPIs/styles, so 16 is generous and bounds DWrite object
+/// lifetime.
 pub(crate) const TEXT_FORMAT_CACHE_CAPACITY: usize = 16;
 
-const BASE_FONT_SIZE: f32 = 13.0;
+/// Bounded number of shaped `IDWriteTextLayout`s kept alive for static text.
+/// Small enough to bound GPU-side glyph-run memory, large enough for a screen
+/// of committed annotations plus the quiz/label fragments of one card.
+pub(crate) const TEXT_LAYOUT_CACHE_CAPACITY: usize = 64;
+
+/// Static text up to this many UTF-16 code units may enter the layout LRU.
+/// Longer text is shaped uncached; streaming draft text always bypasses.
+pub(crate) const TEXT_LAYOUT_MAX_TEXT_LEN: usize = 512;
+
 const DEFAULT_DPI: u32 = 96;
 const MIN_DPI: i32 = 48;
 const MAX_DPI: i32 = 480;
+/// 13.0 DIPs expressed in tenths of a pixel (the pre-proposal fixed size).
+pub(crate) const DEFAULT_SIZE_TENTHS: u32 = 130;
+pub(crate) const DEFAULT_WEIGHT: u32 = DWRITE_FONT_WEIGHT_NORMAL.0 as u32;
+pub(crate) const DEFAULT_FONT_STYLE: u32 = DWRITE_FONT_STYLE_NORMAL.0 as u32;
+pub(crate) const DEFAULT_FAMILY_ID: u16 = 0;
+const MIN_SIZE_TENTHS: u32 = 10;
+const MAX_SIZE_TENTHS: u32 = 640;
+const MAX_WEIGHT: u32 = 999;
+const DEFAULT_FAMILY_NAME: &str = "Segoe UI";
 
 /// Monitor DPI quantized to the cache key. Failure or a bogus value falls back
 /// to 96 DPI instead of poisoning the cache with a zero-size format.
@@ -50,9 +81,135 @@ pub(crate) fn dpi_key(dpi: f32) -> u32 {
     }
 }
 
-/// Small bounded LRU shared by the text-format cache and the D2D bitmap cache.
-/// Entries are keyed by identity; reads refresh recency so a hot entry is never
-/// evicted by one-shot traffic.
+/// Stack-allocated identity of one `IDWriteTextFormat` (proposal 34).
+///
+/// Replaces the old DPI-only `u32` key: two text blocks on the same monitor
+/// can use different sizes, weights, styles or families and must never share
+/// a DirectWrite format. Size is quantized to tenths of a DIP (no float hashing
+/// or NAN equality traps) and every field is normalized by [`Self::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TextFormatKey {
+    pub(crate) dpi: u32,
+    pub(crate) size_tenths: u32,
+    pub(crate) weight: u32,
+    pub(crate) style: u32,
+    pub(crate) family_id: u16,
+}
+
+impl TextFormatKey {
+    /// Normalized key: bogus DPI falls back to 96, zero size/weight to the
+    /// 13.0px / 400 defaults, out-of-range sizes/weights are clamped, and
+    /// unknown style values fall back to normal.
+    pub(crate) fn new(dpi: u32, size_tenths: u32, weight: u32, style: u32, family_id: u16) -> Self {
+        Self {
+            dpi: normalize_dpi(dpi.min(i32::MAX as u32) as i32),
+            size_tenths: normalize_size_tenths(size_tenths),
+            weight: normalize_weight(weight),
+            style: normalize_style(style),
+            family_id,
+        }
+    }
+
+    /// Default typography for a DPI: Segoe UI, 13.0px, weight 400, upright.
+    pub(crate) fn for_dpi(dpi: u32) -> Self {
+        Self::new(
+            dpi,
+            DEFAULT_SIZE_TENTHS,
+            DEFAULT_WEIGHT,
+            DEFAULT_FONT_STYLE,
+            DEFAULT_FAMILY_ID,
+        )
+    }
+
+    /// Default typography for a float DPI (e.g. GetDpiForWindow).
+    pub(crate) fn for_dpi_f32(dpi: f32) -> Self {
+        Self::for_dpi(dpi_key(dpi))
+    }
+
+    /// Unscaled font size in DIPs (96-DPI pixels); the builder applies the
+    /// per-DPI scale.
+    pub(crate) fn size_dips(&self) -> f32 {
+        self.size_tenths as f32 / 10.0
+    }
+}
+
+impl Default for TextFormatKey {
+    fn default() -> Self {
+        Self::for_dpi(DEFAULT_DPI)
+    }
+}
+
+fn normalize_size_tenths(size_tenths: u32) -> u32 {
+    if size_tenths == 0 {
+        DEFAULT_SIZE_TENTHS
+    } else {
+        size_tenths.clamp(MIN_SIZE_TENTHS, MAX_SIZE_TENTHS)
+    }
+}
+
+fn normalize_weight(weight: u32) -> u32 {
+    if weight == 0 {
+        DEFAULT_WEIGHT
+    } else {
+        weight.clamp(1, MAX_WEIGHT)
+    }
+}
+
+fn normalize_style(style: u32) -> u32 {
+    if style <= DWRITE_FONT_STYLE_ITALIC.0 as u32 {
+        style
+    } else {
+        DEFAULT_FONT_STYLE
+    }
+}
+
+/// Interned family names referenced by [`TextFormatKey::family_id`]. Id 0 is
+/// always the shared default (Segoe UI), so the common path needs no lookup of
+/// a string key and never allocates for the family name.
+pub(crate) struct FontFamilyRegistry {
+    names: Vec<String>,
+}
+
+impl FontFamilyRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            names: vec![DEFAULT_FAMILY_NAME.to_owned()],
+        }
+    }
+
+    /// Stable id for a family name (case-insensitive). Blank names and a full
+    /// table fall back to the default family instead of growing unbounded.
+    pub(crate) fn intern(&mut self, family: &str) -> u16 {
+        let name = family.trim();
+        if name.is_empty() {
+            return DEFAULT_FAMILY_ID;
+        }
+        if let Some(index) = self
+            .names
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return index as u16;
+        }
+        if self.names.len() >= u16::MAX as usize {
+            return DEFAULT_FAMILY_ID;
+        }
+        let id = self.names.len() as u16;
+        self.names.push(name.to_owned());
+        id
+    }
+
+    pub(crate) fn name(&self, family_id: u16) -> &str {
+        self.names
+            .get(family_id as usize)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_FAMILY_NAME)
+    }
+}
+
+/// Small bounded LRU shared by the text-format cache, the text-layout cache
+/// and the D2D bitmap cache. Entries are keyed by identity; reads refresh
+/// recency so a hot entry is never evicted by one-shot traffic.
 pub(crate) struct LruCache<K, V> {
     capacity: usize,
     clock: u64,
@@ -101,21 +258,90 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
     }
 }
 
-/// Build the shared overlay typography: Segoe UI at a DPI-scaled size with
-/// platform CJK fallback, LEADING/NEAR anchored so annotation blocks read like
-/// document text (issue #86/#102/#105).
-pub(crate) fn build_text_format(factory: &IDWriteFactory, dpi: f32) -> Option<IDWriteTextFormat> {
+/// Identity of a shaped `IDWriteTextLayout` (proposal 34).
+///
+/// The paint origin (rect left/top) is intentionally NOT part of the key:
+/// moving or scrolling an unchanged text block must keep using the same
+/// shaped glyph run. Width/height are stored as exact f32 bits, and text is
+/// owned by the key so unchanged text still hits after the caller's buffer is
+/// replaced (as happens on every overlay rebuild).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TextLayoutKey {
+    pub(crate) format: TextFormatKey,
+    pub(crate) text: String,
+    pub(crate) max_width_bits: u32,
+    pub(crate) max_height_bits: u32,
+}
+
+impl TextLayoutKey {
+    /// Build a layout identity, or `None` when the text/box cannot produce a
+    /// meaningful layout (empty text, non-finite or non-positive extents).
+    pub(crate) fn new(
+        format: TextFormatKey,
+        text: &str,
+        max_width: f32,
+        max_height: f32,
+    ) -> Option<Self> {
+        if text.is_empty()
+            || !max_width.is_finite()
+            || !max_height.is_finite()
+            || max_width <= 0.0
+            || max_height <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            format,
+            text: text.to_owned(),
+            max_width_bits: max_width.to_bits(),
+            max_height_bits: max_height.to_bits(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_width(&self) -> f32 {
+        f32::from_bits(self.max_width_bits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_height(&self) -> f32 {
+        f32::from_bits(self.max_height_bits)
+    }
+}
+
+/// Whether `text` may enter the layout LRU. Streaming draft text is rewritten
+/// on every delta (fast-growing), so it always takes the uncached fast path;
+/// text longer than the per-entry cap is also shaped uncached so one huge
+/// entry cannot evict the hot static working set. Length is measured in UTF-16
+/// code units, matching what `IDWriteFactory::CreateTextLayout` consumes.
+pub(crate) fn should_cache_layout(text: &str, streaming: bool) -> bool {
+    !streaming
+        && !text.is_empty()
+        && text
+            .encode_utf16()
+            .take(TEXT_LAYOUT_MAX_TEXT_LEN + 1)
+            .count()
+            <= TEXT_LAYOUT_MAX_TEXT_LEN
+}
+
+fn build_text_format_with_family(
+    factory: &IDWriteFactory,
+    key: &TextFormatKey,
+    family: &str,
+) -> Option<IDWriteTextFormat> {
     unsafe {
-        let scale = (dpi / 96.0).clamp(0.75, 4.0);
+        let scale = (key.dpi as f32 / 96.0).clamp(0.75, 4.0);
+        let family_wide = wide(family);
+        let locale_wide = wide("zh-cn");
         let format = factory
             .CreateTextFormat(
-                PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
+                PCWSTR::from_raw(family_wide.as_ptr()),
                 None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_WEIGHT(key.weight as i32),
+                DWRITE_FONT_STYLE(key.style as i32),
                 DWRITE_FONT_STRETCH_NORMAL,
-                BASE_FONT_SIZE * scale,
-                PCWSTR::from_raw(wide("zh-cn").as_ptr()),
+                key.size_dips() * scale,
+                PCWSTR::from_raw(locale_wide.as_ptr()),
             )
             .ok()?;
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -124,34 +350,127 @@ pub(crate) fn build_text_format(factory: &IDWriteFactory, dpi: f32) -> Option<ID
     }
 }
 
-/// Per-DPI `IDWriteTextFormat` LRU (issue #129 P1). Interior mutability lets
-/// `&self` draw paths (D2D `paint`/`text`, DComp `text`) share the cache.
+fn create_text_layout(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+    max_height: f32,
+) -> Option<IDWriteTextLayout> {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if utf16.is_empty() {
+        return None;
+    }
+    unsafe { factory.CreateTextLayout(&utf16, format, max_width, max_height).ok() }
+}
+
+/// Per-format + per-layout DirectWrite LRUs (proposal 34). Interior mutability
+/// lets `&self` draw paths (D2D `paint`/`text`, DComp `text`) share the caches.
 pub(crate) struct TextFormatCache {
     factory: IDWriteFactory,
-    formats: std::cell::RefCell<LruCache<u32, IDWriteTextFormat>>,
+    formats: RefCell<LruCache<TextFormatKey, IDWriteTextFormat>>,
+    layouts: RefCell<LruCache<TextLayoutKey, IDWriteTextLayout>>,
+    families: RefCell<FontFamilyRegistry>,
 }
 
 impl TextFormatCache {
     pub(crate) fn new(factory: IDWriteFactory) -> Self {
+        Self::with_capacities(
+            factory,
+            TEXT_FORMAT_CACHE_CAPACITY,
+            TEXT_LAYOUT_CACHE_CAPACITY,
+        )
+    }
+
+    fn with_capacities(
+        factory: IDWriteFactory,
+        format_capacity: usize,
+        layout_capacity: usize,
+    ) -> Self {
         Self {
             factory,
-            formats: std::cell::RefCell::new(LruCache::new(TEXT_FORMAT_CACHE_CAPACITY)),
+            formats: RefCell::new(LruCache::new(format_capacity)),
+            layouts: RefCell::new(LruCache::new(layout_capacity)),
+            families: RefCell::new(FontFamilyRegistry::new()),
         }
     }
 
+    /// Intern a font family name for [`TextFormatKey::family_id`]. Id 0 is
+    /// always Segoe UI; re-interning the same name returns the same id.
+    /// (Public API for styled text callers; current overlay text uses the
+    /// default family and therefore does not intern one yet.)
+    #[allow(dead_code)]
+    pub(crate) fn intern_family(&self, family: &str) -> u16 {
+        self.families.borrow_mut().intern(family)
+    }
+
     /// Cached format for a normalized DPI key, created on first use.
+    /// Delegates to the default (13.0px Segoe UI normal) style key.
     pub(crate) fn format_for_key(&self, dpi_key: u32) -> Option<IDWriteTextFormat> {
-        if let Some(format) = self.formats.borrow_mut().get(&dpi_key) {
-            return Some(format);
-        }
-        let format = build_text_format(&self.factory, dpi_key as f32)?;
-        self.formats.borrow_mut().insert(dpi_key, format.clone());
-        Some(format)
+        self.format(TextFormatKey::for_dpi(dpi_key))
     }
 
     /// Cached format for a float DPI (e.g. GetDpiForWindow).
     pub(crate) fn format_for_dpi(&self, dpi: f32) -> Option<IDWriteTextFormat> {
-        self.format_for_key(dpi_key(dpi))
+        self.format(TextFormatKey::for_dpi_f32(dpi))
+    }
+
+    /// Cached format for a full style key (proposal 34).
+    pub(crate) fn format(&self, key: TextFormatKey) -> Option<IDWriteTextFormat> {
+        if let Some(format) = self.formats.borrow_mut().get(&key) {
+            return Some(format);
+        }
+        let format = {
+            let families = self.families.borrow();
+            build_text_format_with_family(&self.factory, &key, families.name(key.family_id))?
+        };
+        self.formats.borrow_mut().insert(key, format.clone());
+        Some(format)
+    }
+
+    /// Shaped `IDWriteTextLayout` for `text` in a `max_width` x `max_height`
+    /// box (proposal 34).
+    ///
+    /// Static / committed text is served from the bounded layout LRU;
+    /// repeated frames with the same text, format and box extents reuse the
+    /// shaped glyph run even when the block has moved. `streaming == true`
+    /// forces a fresh, uncached layout for fast-growing draft text, and text
+    /// above [`TEXT_LAYOUT_MAX_TEXT_LEN`] UTF-16 code units is also built
+    /// uncached. The caller owns the returned layout for that frame.
+    pub(crate) fn layout(
+        &self,
+        format: TextFormatKey,
+        text: &str,
+        max_width: f32,
+        max_height: f32,
+        streaming: bool,
+    ) -> Option<IDWriteTextLayout> {
+        if text.is_empty() {
+            return None;
+        }
+        let text_format = self.format(format)?;
+        if should_cache_layout(text, streaming) {
+            if let Some(key) = TextLayoutKey::new(format, text, max_width, max_height) {
+                if let Some(layout) = self.layouts.borrow_mut().get(&key) {
+                    return Some(layout);
+                }
+                let layout =
+                    create_text_layout(&self.factory, &text_format, text, max_width, max_height)?;
+                self.layouts.borrow_mut().insert(key, layout.clone());
+                return Some(layout);
+            }
+        }
+        create_text_layout(&self.factory, &text_format, text, max_width, max_height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layout_len(&self) -> usize {
+        self.layouts.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format_len(&self) -> usize {
+        self.formats.borrow().len()
     }
 }
 
@@ -162,6 +481,12 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
+
+    fn dwrite_factory() -> IDWriteFactory {
+        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .expect("DirectWrite shared factory must be available to the unit tests")
+    }
 
     #[test]
     fn normalize_dpi_falls_back_and_clamps() {
@@ -225,5 +550,220 @@ mod tests {
     fn text_format_cache_capacity_is_bounded() {
         assert!(TEXT_FORMAT_CACHE_CAPACITY >= 4);
         assert!(TEXT_FORMAT_CACHE_CAPACITY <= 64);
+        assert!(TEXT_LAYOUT_CACHE_CAPACITY >= 16);
+        assert!(TEXT_LAYOUT_CACHE_CAPACITY <= 256);
+        assert!(TEXT_LAYOUT_MAX_TEXT_LEN >= 64);
+        assert!(TEXT_LAYOUT_MAX_TEXT_LEN <= 4096);
+    }
+
+    #[test]
+    fn text_format_key_is_stack_small_copy_and_separates_every_style_dimension() {
+        assert!(std::mem::size_of::<TextFormatKey>() <= 32);
+        let base = TextFormatKey::for_dpi(96);
+        assert_eq!(base, TextFormatKey::new(96, 130, 400, 0, 0));
+        assert_eq!(base.size_dips(), 13.0);
+        assert_eq!(base.family_id, DEFAULT_FAMILY_ID);
+        // Copy semantics: a copy compares equal without heap ownership.
+        let copy = base;
+        assert_eq!(copy, base);
+
+        let variants = [
+            TextFormatKey::new(120, 130, 400, 0, 0),  // dpi
+            TextFormatKey::new(96, 140, 400, 0, 0),   // size_tenths
+            TextFormatKey::new(96, 130, 700, 0, 0),   // weight
+            TextFormatKey::new(96, 130, 400, 2, 0),   // style (italic)
+            TextFormatKey::new(96, 130, 400, 0, 1),   // family_id
+        ];
+        for variant in variants {
+            assert_ne!(variant, base, "every style dimension must be part of the key");
+        }
+        let mut set = std::collections::HashSet::new();
+        set.insert(base);
+        for variant in variants {
+            set.insert(variant);
+        }
+        assert_eq!(set.len(), 6, "hash/eq agree across all style dimensions");
+    }
+
+    #[test]
+    fn text_format_key_normalizes_bogus_values() {
+        assert_eq!(TextFormatKey::new(0, 0, 0, 99, 0), TextFormatKey::for_dpi(96));
+        assert_eq!(TextFormatKey::new(10_000, 130, 400, 0, 0).dpi, 480);
+        assert_eq!(TextFormatKey::new(96, 100_000, 400, 0, 0).size_tenths, 640);
+        assert_eq!(TextFormatKey::new(96, 1, 400, 0, 0).size_tenths, 10);
+        assert_eq!(TextFormatKey::new(96, 130, 5_000, 0, 0).weight, 999);
+        assert_eq!(TextFormatKey::new(96, 130, 400, 1, 0).style, 1);
+        assert_eq!(TextFormatKey::new(96, 130, 400, 3, 0).style, 0);
+        // Fractional sizes survive as tenths and stay distinct keys.
+        assert_eq!(TextFormatKey::new(96, 125, 400, 0, 0).size_dips(), 12.5);
+        assert_ne!(
+            TextFormatKey::new(96, 125, 400, 0, 0),
+            TextFormatKey::new(96, 130, 400, 0, 0)
+        );
+    }
+
+    #[test]
+    fn lru_cache_evicts_multi_style_format_keys_independently() {
+        let mut cache: LruCache<TextFormatKey, &'static str> = LruCache::new(2);
+        let regular = TextFormatKey::for_dpi(120);
+        let bold = TextFormatKey::new(120, 130, 700, 0, 0);
+        let italic = TextFormatKey::new(120, 130, 400, 2, 0);
+        cache.insert(regular, "regular");
+        cache.insert(bold, "bold");
+        // A hit on the regular style refreshes it, leaving bold as the LRU.
+        assert_eq!(cache.get(&regular), Some("regular"));
+        cache.insert(italic, "italic");
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&regular), Some("regular"));
+        assert_eq!(cache.get(&italic), Some("italic"));
+        assert_eq!(cache.get(&bold), None, "style entry evicted, not aliased");
+    }
+
+    #[test]
+    fn font_family_registry_interns_stable_ids_and_falls_back() {
+        let mut registry = FontFamilyRegistry::new();
+        assert_eq!(registry.name(DEFAULT_FAMILY_ID), DEFAULT_FAMILY_NAME);
+        let id = registry.intern("Consolas");
+        assert_ne!(id, DEFAULT_FAMILY_ID);
+        assert_eq!(registry.intern("  consolas "), id, "intern is case-insensitive");
+        assert_eq!(registry.name(id), "Consolas");
+        assert_eq!(registry.intern("--"), id + 1);
+        assert_eq!(registry.intern(""), DEFAULT_FAMILY_ID);
+        assert_eq!(registry.intern("Segoe UI"), DEFAULT_FAMILY_ID);
+        assert_eq!(registry.name(9_999), DEFAULT_FAMILY_NAME);
+    }
+
+    #[test]
+    fn layout_key_semantics_include_format_text_and_extents_but_not_position() {
+        let regular = TextFormatKey::for_dpi(96);
+        let bold = TextFormatKey::new(96, 130, 700, 0, 0);
+        let a = TextLayoutKey::new(regular, "hello", 200.0, 40.0).unwrap();
+        // Identical geometry rebuilds the same identity (new String each frame).
+        assert_eq!(a, TextLayoutKey::new(regular, "hello", 200.0, 40.0).unwrap());
+        assert_eq!(a.max_width(), 200.0);
+        assert_eq!(a.max_height(), 40.0);
+        // Text and style dimensions are part of the identity.
+        assert_ne!(a, TextLayoutKey::new(regular, "hellO", 200.0, 40.0).unwrap());
+        assert_ne!(a, TextLayoutKey::new(bold, "hello", 200.0, 40.0).unwrap());
+        // Both box extents matter (wrap/reflow changes the shaped layout).
+        assert_ne!(a, TextLayoutKey::new(regular, "hello", 201.0, 40.0).unwrap());
+        assert_ne!(a, TextLayoutKey::new(regular, "hello", 200.0, 41.0).unwrap());
+        // The key has no position field at all: only the two extents encode the box.
+        assert_eq!(
+            std::mem::size_of::<TextLayoutKey>(),
+            std::mem::size_of::<(TextFormatKey, String, u32, u32)>()
+        );
+    }
+
+    #[test]
+    fn layout_key_rejects_empty_text_and_degenerate_extents() {
+        let format = TextFormatKey::for_dpi(96);
+        assert!(TextLayoutKey::new(format, "", 200.0, 40.0).is_none());
+        assert!(TextLayoutKey::new(format, "hi", 0.0, 40.0).is_none());
+        assert!(TextLayoutKey::new(format, "hi", 200.0, 0.0).is_none());
+        assert!(TextLayoutKey::new(format, "hi", -1.0, 40.0).is_none());
+        assert!(TextLayoutKey::new(format, "hi", f32::NAN, 40.0).is_none());
+        assert!(TextLayoutKey::new(format, "hi", 200.0, f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn layout_policy_bypasses_streaming_drafts_and_overlong_text() {
+        assert!(should_cache_layout("hello", false));
+        assert!(should_cache_layout("hello", false));
+        assert!(!should_cache_layout("hello", true), "streaming draft never cached");
+        assert!(!should_cache_layout("", false), "empty text never cached");
+
+        let at_limit = "a".repeat(TEXT_LAYOUT_MAX_TEXT_LEN);
+        assert!(should_cache_layout(&at_limit, false));
+        let over_limit = "a".repeat(TEXT_LAYOUT_MAX_TEXT_LEN + 1);
+        assert!(!should_cache_layout(&over_limit, false), "overlong text bypasses");
+        assert!(!should_cache_layout(&at_limit, true), "streaming bypass wins even at limit");
+
+        // Budget is UTF-16 code units: CJK chars count 1, emoji count 2.
+        let cjk_at_limit = "字".repeat(TEXT_LAYOUT_MAX_TEXT_LEN);
+        assert!(should_cache_layout(&cjk_at_limit, false));
+        let emoji = "😀".repeat(TEXT_LAYOUT_MAX_TEXT_LEN / 2);
+        assert_eq!(emoji.encode_utf16().count(), TEXT_LAYOUT_MAX_TEXT_LEN);
+        assert!(should_cache_layout(&emoji, false));
+        let emoji_over = "😀".repeat(TEXT_LAYOUT_MAX_TEXT_LEN / 2 + 1);
+        assert!(!should_cache_layout(&emoji_over, false));
+    }
+
+    #[test]
+    fn dwrite_legacy_dpi_lookups_delegate_to_the_default_style_key() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let by_dpi = cache.format_for_dpi(120.0).unwrap();
+        let by_key = cache.format(TextFormatKey::for_dpi(120)).unwrap();
+        assert_eq!(by_dpi, by_key, "format_for_dpi must hit the default style key");
+        assert_eq!(cache.format_len(), 1);
+        assert_eq!(cache.format_for_key(120).unwrap(), by_key);
+        // Another DPI still allocates its own format, not the 96-DPI one.
+        let other = cache.format_for_key(144).unwrap();
+        assert_ne!(other, by_key);
+        assert_eq!(cache.format_len(), 2);
+    }
+
+    #[test]
+    fn dwrite_layout_cache_reuses_identical_static_layouts_and_separates_styles() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let regular = TextFormatKey::for_dpi(96);
+        let bold = TextFormatKey::new(96, 130, 700, 0, 0);
+        assert_eq!(cache.layout_len(), 0);
+        let a = cache.layout(regular, "hello", 200.0, 40.0, false).unwrap();
+        let a_again = cache.layout(regular, "hello", 200.0, 40.0, false).unwrap();
+        assert_eq!(a, a_again, "same key must reuse the shaped layout");
+        assert_eq!(cache.layout_len(), 1);
+        // Same text/box but a different weight must be a distinct layout.
+        let b = cache.layout(bold, "hello", 200.0, 40.0, false).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(cache.layout_len(), 2);
+        // Same text moved to a new origin: same box extents -> still a hit.
+        let moved = cache.layout(regular, "hello", 200.0, 40.0, false).unwrap();
+        assert_eq!(a, moved);
+        assert_eq!(cache.layout_len(), 2);
+        // Format cache holds one entry per style key as well.
+        assert_eq!(cache.format_len(), 2);
+        let regular_format = cache.format(regular).unwrap();
+        let bold_format = cache.format(bold).unwrap();
+        assert_ne!(regular_format, bold_format);
+    }
+
+    #[test]
+    fn dwrite_layout_cache_bypasses_streaming_drafts_and_overlong_text() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let key = TextFormatKey::for_dpi(96);
+        let draft1 = cache.layout(key, "draft", 200.0, 40.0, true).unwrap();
+        let draft2 = cache.layout(key, "draft", 200.0, 40.0, true).unwrap();
+        assert_ne!(draft1, draft2, "streaming drafts are shaped fresh");
+        assert_eq!(cache.layout_len(), 0, "streaming never enters the LRU");
+
+        let long = "a".repeat(TEXT_LAYOUT_MAX_TEXT_LEN + 1);
+        let long1 = cache.layout(key, &long, 200.0, 40.0, false).unwrap();
+        let long2 = cache.layout(key, &long, 200.0, 40.0, false).unwrap();
+        assert_ne!(long1, long2, "overlong text is shaped every call");
+        assert_eq!(cache.layout_len(), 0, "overlong text is not inserted");
+
+        let cached = cache.layout(key, "cache me", 200.0, 40.0, false).unwrap();
+        let cached_again = cache.layout(key, "cache me", 200.0, 40.0, false).unwrap();
+        assert_eq!(cached, cached_again);
+        assert_eq!(cache.layout_len(), 1);
+    }
+
+    #[test]
+    fn dwrite_layout_cache_is_bounded_and_evicts_least_recently_used_style() {
+        let cache = TextFormatCache::with_capacities(dwrite_factory(), 4, 2);
+        let regular = TextFormatKey::for_dpi(96);
+        let bold = TextFormatKey::new(96, 130, 700, 0, 0);
+        let a = cache.layout(regular, "alpha", 200.0, 40.0, false).unwrap();
+        let b = cache.layout(bold, "bravo", 200.0, 40.0, false).unwrap();
+        // Refresh `a`; `b` becomes the least recently used entry.
+        assert_eq!(a, cache.layout(regular, "alpha", 200.0, 40.0, false).unwrap());
+        let c = cache.layout(regular, "charlie", 200.0, 40.0, false).unwrap();
+        assert_eq!(cache.layout_len(), 2, "layout cache stays bounded at capacity");
+        assert_eq!(a, cache.layout(regular, "alpha", 200.0, 40.0, false).unwrap());
+        let b_again = cache.layout(bold, "bravo", 200.0, 40.0, false).unwrap();
+        assert_ne!(b, b_again, "evicted bold layout must be re-shaped, not stale");
+        assert_eq!(cache.layout_len(), 2);
+        assert_ne!(c, b_again);
     }
 }

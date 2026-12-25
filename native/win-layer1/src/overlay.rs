@@ -2020,6 +2020,9 @@ mod platform {
         content_key: u64,
     ) {
         use crate::overlay_d2d::rectf_pub;
+        // Streaming draft text is reshaped on every delta: keep it on the
+        // uncached layout fast path (proposal 34) so it cannot thrash the static LRU.
+        let streaming = patch.ephemeral;
         let patch_rect = resolved_patch_rect(patch);
         let rect = rectf_pub(
             patch_rect.x - origin_x,
@@ -2062,7 +2065,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2090,9 +2093,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text(&patch.content, qrect, text_color, opacity);
+                        painter.text_with_streaming(&patch.content, qrect, text_color, opacity, streaming);
                     } else {
-                        painter.text(&quiz.question, qrect, text_color, opacity);
+                        painter.text_with_streaming(&quiz.question, qrect, text_color, opacity, streaming);
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2105,10 +2108,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text(&option.label, rrect, text_color, opacity);
+                        painter.text_with_streaming(&option.label, rrect, text_color, opacity, streaming);
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2143,7 +2146,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
 
@@ -2169,6 +2172,9 @@ mod platform {
             return;
         }
         use crate::overlay_dcomp::rectf as rectf_pub;
+        // Streaming draft text is reshaped on every delta: keep it on the
+        // uncached layout fast path (proposal 34) so it cannot thrash the static LRU.
+        let streaming = patch.ephemeral;
         let patch_rect = resolved_patch_rect(patch);
         let rect = rectf_pub(
             patch_rect.x - origin_x,
@@ -2221,7 +2227,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2249,9 +2255,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text(&patch.content, qrect, text_color, opacity);
+                        painter.text_with_streaming(&patch.content, qrect, text_color, opacity, streaming);
                     } else {
-                        painter.text(&quiz.question, qrect, text_color, opacity);
+                        painter.text_with_streaming(&quiz.question, qrect, text_color, opacity, streaming);
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2264,10 +2270,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text(&option.label, rrect, text_color, opacity);
+                        painter.text_with_streaming(&option.label, rrect, text_color, opacity, streaming);
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2302,7 +2308,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text(&patch.content, rect, text_color, opacity);
+                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
                 }
             }
 

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows_numerics::Vector2;
-use crate::text_format_cache::TextFormatCache;
+use crate::text_format_cache::{TextFormatCache, TextFormatKey};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -1446,24 +1446,41 @@ impl DcompPipeline {
         }
     }
 
+    /// Static / committed text is served from the shared `IDWriteTextLayout` LRU
+    /// (proposal 34), so repeated frames reuse the shaped glyph run.
     pub fn text(&self, content: &str, rect: D2D_RECT_F, rgb: [u8; 3], alpha: f32) {
+        self.text_with_streaming(content, rect, rgb, alpha, false);
+    }
+
+    /// As [`Self::text`]; `streaming == true` forces the uncached layout fast
+    /// path for fast-growing draft text (it must never thrash the static LRU).
+    pub fn text_with_streaming(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+    ) {
         if content.is_empty() {
             return;
         }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
         self.set_brush(rgb, alpha);
-        let utf16 = wide(content);
-        // Per-DPI lookup from the shared cache (issue #129 P1).
-        let Some(text_format) = self.text_formats.format_for_dpi(self.dpi) else {
+        let key = TextFormatKey::for_dpi_f32(self.dpi);
+        let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };
         unsafe {
-            let _ = self.context.DrawText(
-                &utf16[..utf16.len().saturating_sub(1)],
-                &text_format,
-                &rect,
+            let _ = self.context.DrawTextLayout(
+                Vector2 { x: rect.left, y: rect.top },
+                &layout,
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
@@ -1673,6 +1690,7 @@ impl DcompPipeline {
     }
 }
 
+#[cfg(test)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
