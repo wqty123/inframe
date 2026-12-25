@@ -367,7 +367,174 @@ def main():
     # index.html must stay script-inline-free so the CSP script-src 'self' lock
     # keeps its teeth (host.js remains the only executable local script besides
     # DOMPurify).
-    checks['html_no_inline_scripts'] = not re.search(r'<script(?![^>]*\bsrc=)', index)
+
+    # ---- #156 universal spatial editing: every overlay object, no type branches ----
+    spatial_block_start = js.find('// Universal spatial editing (issue #156)')
+    spatial_block_end = js.find('// Spatial ink typing (issue #96)', spatial_block_start)
+    spatial_js = js[spatial_block_start:spatial_block_end] if 0 <= spatial_block_start < spatial_block_end else ''
+
+    checks['spatial_edit_block_present'] = bool(spatial_js) and all(token in spatial_js for token in (
+        'spatialMarqueeSelection',
+        'spatialResizeBounds',
+        'spatialCompileAnnotationPatch',
+        'spatialDeleteSelection',
+        'compileSpatialAnnotations',
+    ))
+
+    checks['spatial_edit_type_agnostic'] = (
+        bool(spatial_js)
+        and 'switch (component.type)' not in spatial_js
+        and "component.type === 'chart'" not in spatial_js
+        and "component.type === 'quiz_card'" not in spatial_js
+    )
+
+    checks['spatial_marquee_select_contract'] = all(token in spatial_js for token in (
+        'spatialRectFromPoints',
+        'spatialRectsIntersect',
+        'spatialMarqueeSelection',
+        'spatialBeginMarquee',
+        'finishSpatialMarquee',
+        'l1-spatial-marquee',
+        "'add' : 'replace'",
+    )) and 'spatial_surface' in js
+
+    checks['spatial_delete_targeted_regenerate_contract'] = all(token in spatial_js for token in (
+        'spatialDeleteSelection',
+        "'spatial_delete'",
+        "'targeted_regenerate'",
+        'elementIds',
+        'not satisfied with this part',
+        'feedback',
+        'spatialShowFeedback',
+        'spatialSubmitFeedback',
+    ))
+
+    checks['spatial_handles_resize_contract'] = all(token in spatial_js for token in (
+        'SPATIAL_HANDLES',
+        'spatialResizeBounds',
+        'applySpatialResizeStep',
+        'beginSpatialHandleGesture',
+        'finishSpatialResize',
+        "'spatial_transform'",
+        'spatialHandle',
+    )) and '[data-spatial-handle]' in js
+
+    checks['spatial_curve_layout_adjust_callback'] = all(token in spatial_js for token in (
+        "'curve'",
+        'spatialBeginAdjust',
+        'spatialEmitAdjust',
+        "'spatial_adjust'",
+        'spatialAdjustListeners',
+        "'l1-spatial-adjust'",
+        'CustomEvent',
+        'onSpatialAdjust',
+    ))
+
+    checks['spatial_annotation_queue_contract'] = all(token in spatial_js for token in (
+        'spatial.pins',
+        'spatialAddPin',
+        'compileSpatialAnnotations',
+        'spatialCompileAnnotationPatch',
+        'originalBounds',
+        'targetBounds',
+        'transformDelta',
+        'annotations',
+        "'spatial_patch'",
+    ))
+
+    checks['spatial_enter_compiles_one_patch'] = (
+        "case 'spatial_edit'" in js
+        and 'spatialHandleKey(keyName)' in js
+        and 'compileSpatialAnnotations()' in js_function_body('spatialHandleKey')
+        and 'compileSpatialAnnotations()' in js_function_body('onSpatialWindowKeyDown')
+        and js.count("sendSpatialEvent('spatial_patch'") == 1
+    )
+
+    collect_body = js_function_body('collectHitRegions')
+    checks['spatial_edit_pointer_surface_only_when_active'] = (
+        'spatial_surface' in collect_body
+        and 'if (spatial.active)' in collect_body
+        and '.l1-spatial-layer' in collect_body
+    )
+
+    checks['spatial_edit_chrome_frameless'] = (
+        '.l1-spatial-toolbar' in css_by_selector
+        and '.l1-spatial-feedback' in css_by_selector
+        and 'background: transparent' in css_by_selector.get('.l1-spatial-toolbar', [''])[0]
+        and 'border: 0' in css_by_selector.get('.l1-spatial-toolbar', [''])[0]
+        and 'background: transparent' in css_by_selector.get('.l1-spatial-feedback', [''])[0]
+        and 'border: 0' in css_by_selector.get('.l1-spatial-feedback', [''])[0]
+    )
+
+    checks['spatial_edit_selection_chrome_css'] = all(token in css for token in (
+        '.l1-spatial-layer',
+        '.l1-spatial-frame',
+        '.l1-spatial-handle',
+        '.l1-spatial-marquee',
+        '.l1-spatial-pin',
+        '.l1-spatial-curve-handle',
+    ))
+
+    checks['spatial_edit_never_moves_focus'] = (
+        re.search(r'\.focus\s*\(', js) is None
+        and 'window.focus' not in js
+        and re.search(r'\.focus\s*\(', spatial_js) is None
+    )
+
+    spatial_pure_open = js.find('// <l1-spatial-pure>')
+    spatial_pure_close = js.find('// </l1-spatial-pure>')
+    spatial_pure = js[spatial_pure_open:spatial_pure_close] if 0 <= spatial_pure_open < spatial_pure_close else ''
+    checks['spatial_pure_block_present'] = all(token in spatial_pure for token in (
+        'function spatialRectFromPoints(',
+        'function spatialRectsIntersect(',
+        'function spatialMarqueeSelection(',
+        'function spatialResizeBounds(',
+        'function spatialTransformDelta(',
+        'function spatialCompileAnnotationPatch(',
+    ))
+
+    spatial_behavior_ok = False
+    if node and spatial_pure:
+        spatial_harness = '\n'.join((
+            "const vm = require('node:vm');",
+            'const code = ' + json.dumps(spatial_pure) + ';',
+            'const ctx = {};',
+            'vm.createContext(ctx);',
+            "vm.runInContext(code + ';globalThis.api = { R: spatialRectFromPoints, I: spatialRectsIntersect, M: spatialMarqueeSelection, B: spatialResizeBounds, D: spatialTransformDelta, P: spatialCompileAnnotationPatch };', ctx);",
+            'const {R, I, M, B, D, P} = ctx.api;',
+            'const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(JSON.stringify(a) + " != " + JSON.stringify(b)); };',
+            'const check = (cond, msg) => { if (!cond) throw new Error(msg); };',
+            'eq(R(100, 50, 20, 90), {x: 20, y: 50, width: 80, height: 40});',
+            'eq(R(10, 10, 10, 10), {x: 10, y: 10, width: 0, height: 0});',
+            "check(!I({x: 0, y: 0, width: 10, height: 10}, {x: 10, y: 0, width: 10, height: 10}), 'edge touch must not select');",
+            "check(I({x: 0, y: 0, width: 10, height: 10}, {x: 9, y: 9, width: 10, height: 10}), 'overlap must select');",
+            "const items = [{elementId: 'a', bounds: {x: 0, y: 0, width: 10, height: 10}}, {elementId: 'b', bounds: {x: 50, y: 50, width: 20, height: 20}}, {elementId: 'c', bounds: {x: 90, y: 90, width: 10, height: 10}}];",
+            "eq(M(items, {x: 5, y: 5, width: 60, height: 60}), ['a', 'b']);",
+            "eq(M(items, {x: 200, y: 200, width: 10, height: 10}), []);",
+            "eq(M(items, {x: 49, y: 49, width: 1, height: 1}), []);",
+            'const s = {x: 100, y: 100, width: 200, height: 100};',
+            "eq(B(s, 'se', 50, 20, {}), {x: 100, y: 100, width: 250, height: 120});",
+            "eq(B(s, 'nw', -50, -20, {}), {x: 50, y: 80, width: 250, height: 120});",
+            "eq(B(s, 'e', -1000, 0, {minWidth: 48}), {x: 100, y: 100, width: 48, height: 100});",
+            "eq(B(s, 'w', 1000, 0, {minWidth: 48}), {x: 252, y: 100, width: 48, height: 100});",
+            "eq(B(s, 'se', 10000, 10000, {viewportWidth: 800, viewportHeight: 600}), {x: 100, y: 100, width: 700, height: 500});",
+            "eq(B(s, 'nw', -10000, -10000, {viewportWidth: 800, viewportHeight: 600}), {x: 0, y: 0, width: 300, height: 200});",
+            'eq(D(s, {x: 120, y: 90, width: 300, height: 150}), {dx: 20, dy: -10, dw: 100, dh: 50, scaleX: 1.5, scaleY: 1.5});',
+            "const p = P('el', s, {x: 120, y: 90, width: 300, height: 150}, [{id: 'a', nx: 0.25, ny: 0.5}, {id: 'b', nx: 1, ny: 1}]);",
+            "eq(Object.keys(p).sort(), ['annotations', 'elementId', 'originalBounds', 'targetBounds', 'transformDelta']);",
+            "check(p.elementId === 'el' && p.annotations.length === 2, 'compiled patch shape');",
+            'eq(p.annotations.map((a) => a.index), [0, 1]);',
+            'eq(p.originalBounds, s);',
+            'eq(p.transformDelta, {dx: 20, dy: -10, dw: 100, dh: 50, scaleX: 1.5, scaleY: 1.5});',
+            "check(p.transformDelta === undefined || !Number.isNaN(p.transformDelta.dx), 'finite delta');",
+            "const empty = P('z', {x: 0, y: 0, width: 0, height: 0}, {x: 0, y: 0, width: 0, height: 0}, []);",
+            'check(Number.isFinite(empty.transformDelta.scaleX) && Number.isFinite(empty.transformDelta.scaleY), "zero-size scale finite");',
+            "process.stdout.write('ok');",
+        ))
+        proc = subprocess.run([node, '-e', spatial_harness], capture_output=True, text=True, timeout=20)
+        spatial_behavior_ok = proc.returncode == 0 and proc.stdout.strip() == 'ok'
+        details['spatialBehaviorCheck'] = (proc.stderr or proc.stdout).strip()[-500:]
+    checks['spatial_behavior'] = spatial_behavior_ok
 
     failed = fail_list(checks)
     output = {

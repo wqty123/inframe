@@ -1698,6 +1698,7 @@
     if (existing) existing.replaceWith(node);
     else root.appendChild(node);
     if (component.type === 'quiz_card') scheduleQuizFit(node);
+    syncSpatialChrome();
     queueHitReport();
   }
 
@@ -1724,6 +1725,7 @@
     state.chart.delete(String(id));
     const existing = root.querySelector(`[data-component-id="${CSS.escape(String(id))}"]`);
     if (existing) existing.remove();
+    if (spatial.selected.delete(String(id))) spatialSelectionChanged();
     queueHitReport();
   }
 
@@ -1734,17 +1736,30 @@
     state.table.clear();
     state.chart.clear();
     root.textContent = '';
+    spatial.selected = new Set();
+    spatial.baseline.clear();
+    spatial.pins = [];
+    spatial.annotating = false;
+    spatial.pinTargetId = null;
+    spatial.feedback = null;
+    spatial.marquee = null;
+    spatial.resize = null;
+    spatial.adjust = null;
+    spatialLayerNode = null;
     queueHitReport();
   }
 
   function renderAll() {
     const components = [...state.components.values()];
+    spatialCloseFeedback();
     root.textContent = '';
+    spatialLayerNode = null;
     for (const component of components) {
       const node = buildComponent(component);
       root.appendChild(node);
       if (component.type === 'quiz_card') scheduleQuizFit(node);
     }
+    syncSpatialChrome();
     queueHitReport();
   }
 
@@ -1821,6 +1836,31 @@
         });
       }
     }
+    // #156 universal spatial editing: the transient selection toolbar, handles
+    // and feedback input live in .l1-spatial-layer (outside .l1-component), so
+    // report their rects explicitly for pointer forwarding.
+    const spatialLayerEl = root.querySelector('.l1-spatial-layer');
+    if (spatialLayerEl) {
+      const chromeDpr = window.devicePixelRatio || 1;
+      for (const node of spatialLayerEl.querySelectorAll('[data-hit-action]')) {
+        const rect = node.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1) continue;
+        regions.push(buildHitRegion(
+          { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          '', node.dataset.hitId ?? node.dataset.hitAction, node.dataset.hitAction,
+          { role: 'spatial_chrome' }, chromeDpr,
+        ));
+      }
+    }
+    // While edit mode is active the whole viewport is a forwarded surface so a
+    // left-drag marquee can start on empty overlay space. Inactive = zero change.
+    if (spatial.active) {
+      const surfaceDpr = window.devicePixelRatio || 1;
+      regions.push(buildHitRegion(
+        { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+        '', 'spatial_surface', 'spatial_surface', { role: 'surface' }, surfaceDpr,
+      ));
+    }
     return regions;
   }
 
@@ -1860,7 +1900,7 @@
   // the node (__l1DragDx/Dy) so layout_sync can keep rebasing the layout
   // transform while the pointer is down without losing the drag.
   // -----------------------------------------------------------------------
-  const DRAG_EXCLUDE_SELECTOR = 'button, input, textarea, select, a, [contenteditable="true"], [data-hit-action], [role=button], [data-no-drag], .l1-live-slider';
+  const DRAG_EXCLUDE_SELECTOR = 'button, input, textarea, select, a, [contenteditable="true"], [data-hit-action], [data-spatial-handle], [role=button], [data-no-drag], .l1-live-slider, .l1-spatial-toolbar, .l1-spatial-feedback';
   const COMPONENT_DRAG_SLOP = 2;
   let componentDrag = null;
 
@@ -1983,6 +2023,7 @@
       drag.node.__l1DragDx = 0;
       drag.node.__l1DragDy = 0;
       applyComponentTransform(drag.node);
+      refreshSpatialFrameGeometry();
       if (drag.moved) queueHitReport();
       return;
     }
@@ -2030,6 +2071,7 @@
     }
     // Arm the stale-sync guard with the pre-drop and dropped rects (issue #99 review).
     if (before && (dx !== 0 || dy !== 0)) armPendingDrop(node, component, before, rect);
+    refreshSpatialFrameGeometry();
     queueHitReport();
     sendUiEvent(component.id, 'component_moved', {
       event: 'component_moved',
@@ -2054,6 +2096,7 @@
     drag.node.__l1DragDx = 0;
     drag.node.__l1DragDy = 0;
     applyComponentTransform(drag.node);
+    refreshSpatialFrameGeometry();
     if (drag.moved) queueHitReport();
   }
 
@@ -2130,6 +2173,7 @@
         drag.raf = 0;
         if (componentDrag !== drag) return;
         applyComponentTransform(drag.node);
+        if (spatial.selected.size) refreshSpatialFrameGeometry();
       });
     }
     if (event.cancelable) event.preventDefault();
@@ -2169,6 +2213,903 @@
       if (event.cancelable) event.preventDefault();
       cancelComponentDrag();
     });
+  }
+
+
+  // -----------------------------------------------------------------------
+  // Universal spatial editing (issue #156): marquee box-select, targeted
+  // delete + regenerate feedback, direct resize/move/curve handles and a
+  // multi-point annotation queue compiled by a single Enter. Everything here
+  // reads only component frames + state.components, so it is type-agnostic
+  // (formulas, charts, UI, text, cards all get the same primitives). Edit
+  // mode is explicit (spatial_edit message / __inframeL1Host.spatial) so the
+  // default pass-through overlay never captures clicks on empty space.
+  // -----------------------------------------------------------------------
+  const spatial = {
+    active: false,
+    selected: new Set(),
+    annotating: false,
+    pinTargetId: null,
+    pins: [],
+    baseline: new Map(),
+    marquee: null,
+    resize: null,
+    adjust: null,
+    feedback: null,
+    seq: 0,
+  };
+  const SPATIAL_MIN_WIDTH = 48;
+  const SPATIAL_MIN_HEIGHT = 32;
+  const spatialAdjustListeners = new Set();
+  let spatialLayerNode = null;
+
+  // <l1-spatial-pure>
+  function spatialRectFromPoints(x1, y1, x2, y2) {
+    const left = Math.min(Number(x1), Number(x2));
+    const top = Math.min(Number(y1), Number(y2));
+    return { x: left, y: top, width: Math.abs(Number(x2) - Number(x1)), height: Math.abs(Number(y2) - Number(y1)) };
+  }
+
+  function spatialRectsIntersect(a, b) {
+    if (!a || !b) return false;
+    return Number(a.x) < Number(b.x) + Number(b.width)
+      && Number(b.x) < Number(a.x) + Number(a.width)
+      && Number(a.y) < Number(b.y) + Number(b.height)
+      && Number(b.y) < Number(a.y) + Number(a.height);
+  }
+
+  function spatialMarqueeSelection(items, box) {
+    const hits = [];
+    if (!Array.isArray(items) || !box) return hits;
+    for (const item of items) {
+      if (!item || item.elementId === undefined) continue;
+      if (spatialRectsIntersect(item.bounds, box)) hits.push(item.elementId);
+    }
+    return hits;
+  }
+
+  function spatialResizeBounds(start, handle, dx, dy, limits) {
+    const minW = limits && Number(limits.minWidth) > 0 ? Number(limits.minWidth) : 32;
+    const minH = limits && Number(limits.minHeight) > 0 ? Number(limits.minHeight) : 24;
+    const viewportW = limits && Number(limits.viewportWidth) > 0 ? Number(limits.viewportWidth) : Infinity;
+    const viewportH = limits && Number(limits.viewportHeight) > 0 ? Number(limits.viewportHeight) : Infinity;
+    const name = String(handle || '');
+    let left = Number(start.x);
+    let top = Number(start.y);
+    let right = left + Number(start.width);
+    let bottom = top + Number(start.height);
+    if (name.indexOf('e') >= 0) right = Math.max(left + minW, Math.min(viewportW, right + Number(dx)));
+    if (name.indexOf('w') >= 0) left = Math.min(right - minW, Math.max(0, left + Number(dx)));
+    if (name.indexOf('s') >= 0) bottom = Math.max(top + minH, Math.min(viewportH, bottom + Number(dy)));
+    if (name.indexOf('n') >= 0) top = Math.min(bottom - minH, Math.max(0, top + Number(dy)));
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+
+  function spatialTransformDelta(originalBounds, targetBounds) {
+    const o = originalBounds || {};
+    const t = targetBounds || {};
+    const round = (value) => Math.round(Number(value) * 1000) / 1000;
+    const ow = Number(o.width) || 0;
+    const oh = Number(o.height) || 0;
+    return {
+      dx: round((Number(t.x) || 0) - (Number(o.x) || 0)),
+      dy: round((Number(t.y) || 0) - (Number(o.y) || 0)),
+      dw: round((Number(t.width) || 0) - ow),
+      dh: round((Number(t.height) || 0) - oh),
+      scaleX: ow > 0 ? round((Number(t.width) || 0) / ow) : 1,
+      scaleY: oh > 0 ? round((Number(t.height) || 0) / oh) : 1,
+    };
+  }
+
+  function spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations) {
+    const copyBounds = (bounds) => ({
+      x: Number(bounds && bounds.x) || 0,
+      y: Number(bounds && bounds.y) || 0,
+      width: Number(bounds && bounds.width) || 0,
+      height: Number(bounds && bounds.height) || 0,
+    });
+    const original = copyBounds(originalBounds);
+    const target = copyBounds(targetBounds);
+    return {
+      elementId: String(elementId === undefined || elementId === null ? '' : elementId),
+      originalBounds: original,
+      targetBounds: target,
+      transformDelta: spatialTransformDelta(original, target),
+      annotations: (Array.isArray(annotations) ? annotations : []).map((entry, index) => ({ index: index, ...(entry || {}) })),
+    };
+  }
+  // </l1-spatial-pure>
+
+  function spatialUnionRect(a, b) {
+    const left = Math.min(a.x, b.x);
+    const top = Math.min(a.y, b.y);
+    const right = Math.max(a.x + a.width, b.x + b.width);
+    const bottom = Math.max(a.y + a.height, b.y + b.height);
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+
+  function spatialUnionBounds(list) {
+    let union = null;
+    for (const rect of list) {
+      if (!rect) continue;
+      union = union ? spatialUnionRect(union, rect) : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    }
+    return union;
+  }
+
+  function spatialComponentNode(id) {
+    return root.querySelector('.l1-component[data-component-id="' + CSS.escape(String(id)) + '"]');
+  }
+
+  function spatialElementBounds(id) {
+    const key = String(id);
+    const component = state.components.get(key);
+    const node = spatialComponentNode(key);
+    const dpr = window.devicePixelRatio || 1;
+    if (component) {
+      const bounds = componentPhysicalRect(component);
+      if (bounds) return bounds;
+    }
+    if (node) {
+      const rect = node.getBoundingClientRect();
+      return { x: rect.x * dpr, y: rect.y * dpr, width: rect.width * dpr, height: rect.height * dpr };
+    }
+    return null;
+  }
+
+  function spatialLayer() {
+    if (spatialLayerNode && spatialLayerNode.isConnected) return spatialLayerNode;
+    let layer = root.querySelector('.l1-spatial-layer');
+    if (!layer) {
+      layer = el('div', 'l1-spatial-layer');
+      root.appendChild(layer);
+    }
+    spatialLayerNode = layer;
+    return layer;
+  }
+
+  function spatialUnionCss() {
+    let union = null;
+    for (const id of spatial.selected) {
+      const node = spatialComponentNode(id);
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      const box = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      union = union ? spatialUnionRect(union, box) : box;
+    }
+    return union;
+  }
+
+  const SPATIAL_HANDLES = [
+    ['nw', 0, 0], ['n', 50, 0], ['ne', 100, 0], ['e', 100, 50],
+    ['se', 100, 100], ['s', 50, 100], ['sw', 0, 100], ['w', 0, 50],
+  ];
+
+  function positionSpatialToolbar(toolbar, union) {
+    const maxLeft = Math.max(4, window.innerWidth - 230);
+    let left = clamp(union.x, 4, maxLeft);
+    let top = union.y - 32;
+    if (top < 4) top = Math.min(Math.max(4, window.innerHeight - 30), union.y + union.height + 8);
+    toolbar.style.left = left + 'px';
+    toolbar.style.top = top + 'px';
+  }
+
+  function positionSpatialPins() {
+    const layer = spatialLayerNode;
+    if (!layer) return;
+    const targetNode = spatial.pinTargetId ? spatialComponentNode(spatial.pinTargetId) : null;
+    if (!targetNode) return;
+    const rect = targetNode.getBoundingClientRect();
+    const pinEls = layer.querySelectorAll('.l1-spatial-pin');
+    for (let i = 0; i < pinEls.length && i < spatial.pins.length; i++) {
+      pinEls[i].style.left = (rect.x + spatial.pins[i].nx * rect.width) + 'px';
+      pinEls[i].style.top = (rect.y + spatial.pins[i].ny * rect.height) + 'px';
+    }
+  }
+
+  function refreshSpatialFrameGeometry() {
+    if (!spatial.selected.size) return;
+    const layer = spatialLayerNode;
+    if (!layer || !layer.isConnected) { syncSpatialChrome(); return; }
+    const frame = layer.querySelector('.l1-spatial-frame');
+    const union = spatialUnionCss();
+    if (!frame || !union) { syncSpatialChrome(); return; }
+    frame.style.left = union.x + 'px';
+    frame.style.top = union.y + 'px';
+    frame.style.width = union.width + 'px';
+    frame.style.height = union.height + 'px';
+    const toolbar = layer.querySelector('.l1-spatial-toolbar');
+    if (toolbar) positionSpatialToolbar(toolbar, union);
+    positionSpatialPins();
+  }
+
+  function syncSpatialChrome() {
+    if (!spatial.selected.size) {
+      if (spatialLayerNode && spatialLayerNode.isConnected) {
+        const stale = spatialLayerNode.querySelector('.l1-spatial-selection');
+        if (stale) stale.textContent = '';
+      }
+      return;
+    }
+    const union = spatialUnionCss();
+    if (!union) return;
+    const layer = spatialLayer();
+    let selection = layer.querySelector('.l1-spatial-selection');
+    if (!selection) {
+      selection = el('div', 'l1-spatial-selection');
+      layer.appendChild(selection);
+    }
+    selection.textContent = '';
+    const frame = el('div', 'l1-spatial-frame');
+    frame.style.left = union.x + 'px';
+    frame.style.top = union.y + 'px';
+    frame.style.width = union.width + 'px';
+    frame.style.height = union.height + 'px';
+    selection.appendChild(frame);
+    if (!spatial.annotating) {
+      for (const entry of SPATIAL_HANDLES) {
+        const handle = el('div', 'l1-spatial-handle is-' + entry[0]);
+        handle.dataset.spatialHandle = entry[0];
+        handle.dataset.hitAction = 'spatial_handle';
+        handle.style.left = entry[1] + '%';
+        handle.style.top = entry[2] + '%';
+        handle.setAttribute('aria-hidden', 'true');
+        frame.appendChild(handle);
+      }
+      if (spatial.selected.size === 1) {
+        const curve = el('div', 'l1-spatial-handle l1-spatial-curve-handle', '~');
+        curve.dataset.spatialHandle = 'curve';
+        curve.dataset.hitAction = 'spatial_handle';
+        curve.setAttribute('aria-hidden', 'true');
+        frame.appendChild(curve);
+      }
+    }
+    const targetNode = spatial.pinTargetId ? spatialComponentNode(spatial.pinTargetId) : null;
+    if (targetNode) {
+      const rect = targetNode.getBoundingClientRect();
+      for (let i = 0; i < spatial.pins.length; i++) {
+        const pin = el('div', 'l1-spatial-pin', String(i + 1));
+        pin.style.left = (rect.x + spatial.pins[i].nx * rect.width) + 'px';
+        pin.style.top = (rect.y + spatial.pins[i].ny * rect.height) + 'px';
+        selection.appendChild(pin);
+      }
+    }
+    const toolbar = el('div', 'l1-spatial-toolbar');
+    positionSpatialToolbar(toolbar, union);
+    const deleteButton = el('button', 'l1-spatial-delete', spatial.selected.size > 1 ? 'Delete ' + spatial.selected.size : 'Delete');
+    deleteButton.type = 'button';
+    deleteButton.dataset.hitAction = 'spatial_delete';
+    deleteButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      spatialDeleteSelection();
+    });
+    toolbar.appendChild(deleteButton);
+    if (spatial.selected.size === 1) {
+      const pinButton = el('button', 'l1-spatial-pin-toggle' + (spatial.annotating ? ' is-active' : ''), spatial.annotating ? 'Done pinning' : 'Pin');
+      pinButton.type = 'button';
+      pinButton.dataset.hitAction = 'spatial_pin_toggle';
+      pinButton.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        spatialSetAnnotating(!spatial.annotating);
+      });
+      toolbar.appendChild(pinButton);
+      if (spatial.annotating) {
+        toolbar.appendChild(el('span', 'l1-spatial-hint', spatial.pins.length + ' pin' + (spatial.pins.length === 1 ? '' : 's') + ' - Enter to apply'));
+      }
+    }
+    selection.appendChild(toolbar);
+  }
+
+  function spatialSelectionChanged() {
+    for (const id of [...spatial.baseline.keys()]) {
+      if (!spatial.selected.has(id)) spatial.baseline.delete(id);
+    }
+    for (const id of spatial.selected) {
+      if (spatial.baseline.has(id)) continue;
+      const bounds = spatialElementBounds(id);
+      if (bounds) spatial.baseline.set(id, bounds);
+    }
+    const target = spatial.selected.size === 1 ? [...spatial.selected][0] : null;
+    if (target !== spatial.pinTargetId) {
+      spatial.pinTargetId = target;
+      spatial.pins = [];
+      spatial.annotating = false;
+    }
+    syncSpatialChrome();
+    queueHitReport();
+  }
+
+  function spatialSetSelection(ids, mode = 'replace') {
+    const incoming = Array.isArray(ids) ? ids : (ids instanceof Set ? [...ids] : (ids === undefined || ids === null ? [] : [ids]));
+    const valid = incoming.map(String).filter((id) => state.components.has(id));
+    const next = (mode === 'add' || mode === 'toggle') ? new Set(spatial.selected) : new Set();
+    for (const id of valid) {
+      if (mode === 'toggle' && next.has(id)) next.delete(id);
+      else next.add(id);
+    }
+    spatial.selected = next;
+    spatialSelectionChanged();
+  }
+
+  function spatialSetAnnotating(active) {
+    if (active && !spatial.pinTargetId) return;
+    spatial.annotating = Boolean(active) && Boolean(spatial.pinTargetId);
+    syncSpatialChrome();
+  }
+
+  function spatialAddPin(clientX, clientY) {
+    const id = spatial.pinTargetId;
+    if (!id) return;
+    const node = spatialComponentNode(id);
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const nx = Math.round(clamp((clientX - rect.x) / rect.width, 0, 1) * 10000) / 10000;
+    const ny = Math.round(clamp((clientY - rect.y) / rect.height, 0, 1) * 10000) / 10000;
+    spatial.pins.push({ id: 'spatial-pin-' + (++spatial.seq), elementId: id, nx: nx, ny: ny, label: '' });
+    if (!spatial.baseline.has(id)) {
+      const bounds = spatialElementBounds(id);
+      if (bounds) spatial.baseline.set(id, bounds);
+    }
+    syncSpatialChrome();
+  }
+
+  function compileSpatialAnnotations() {
+    if (!spatial.pins.length) return null;
+    const elementId = spatial.pinTargetId || spatial.pins[0].elementId;
+    const component = state.components.get(elementId);
+    if (!component) return null;
+    const targetBounds = spatialElementBounds(elementId);
+    if (!targetBounds) return null;
+    const originalBounds = spatial.baseline.get(elementId) || targetBounds;
+    const annotations = spatial.pins.map((pin, index) => {
+      const nx = clamp(Number(pin.nx) || 0, 0, 1);
+      const ny = clamp(Number(pin.ny) || 0, 0, 1);
+      return {
+        id: pin.id,
+        index: index,
+        label: String(pin.label === undefined ? '' : pin.label),
+        nx: nx,
+        ny: ny,
+        x: Math.round(nx * targetBounds.width * 1000) / 1000,
+        y: Math.round(ny * targetBounds.height * 1000) / 1000,
+        px: Math.round((targetBounds.x + nx * targetBounds.width) * 1000) / 1000,
+        py: Math.round((targetBounds.y + ny * targetBounds.height) * 1000) / 1000,
+      };
+    });
+    const patch = spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations);
+    spatial.pins = [];
+    spatial.annotating = false;
+    spatial.baseline.set(elementId, targetBounds);
+    syncSpatialChrome();
+    sendSpatialEvent('spatial_patch', elementId, patch);
+    return patch;
+  }
+
+  function sendSpatialEvent(action, cardId, payload = {}) {
+    sendUiEvent(cardId || 'spatial-edit', action, { event: action, ...payload, data: payload });
+  }
+
+  function spatialDeleteSelection() {
+    if (!spatial.selected.size) return;
+    const ids = [...spatial.selected];
+    const items = [];
+    for (const id of ids) {
+      const component = state.components.get(id);
+      const bounds = spatialElementBounds(id);
+      if (!bounds) continue;
+      items.push({ elementId: id, bounds: bounds, kind: component ? component.type : 'unknown' });
+    }
+    if (!items.length) return;
+    const feedbackItem = items.length === 1 ? items[0] : null;
+    spatial.selected = new Set();
+    spatial.baseline.clear();
+    for (const item of items) removeComponent(item.elementId);
+    spatial.pinTargetId = null;
+    spatial.pins = [];
+    spatial.annotating = false;
+    spatialSelectionChanged();
+    sendSpatialEvent('spatial_delete', items[0].elementId, { elementIds: ids, items: items, feedback: '' });
+    if (feedbackItem) spatialShowFeedback(feedbackItem.elementId, feedbackItem.bounds);
+    queueHitReport();
+  }
+
+  function spatialShowFeedback(elementId, bounds) {
+    spatialCloseFeedback();
+    const layer = spatialLayer();
+    const wrap = el('div', 'l1-spatial-feedback');
+    const dpr = window.devicePixelRatio || 1;
+    const cssLeft = bounds.x / dpr;
+    const cssTop = bounds.y / dpr;
+    wrap.style.left = Math.max(4, Math.min(Math.max(4, window.innerWidth - 280), cssLeft)) + 'px';
+    wrap.style.top = Math.max(4, Math.min(Math.max(4, window.innerHeight - 32), cssTop)) + 'px';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'l1-spatial-feedback-input';
+    input.placeholder = 'not satisfied with this part';
+    input.setAttribute('aria-label', 'Describe what should change');
+    input.maxLength = 400;
+    input.dataset.hitAction = 'spatial_feedback_input';
+    const send = el('button', 'l1-spatial-feedback-send', 'Regenerate');
+    send.type = 'button';
+    send.dataset.hitAction = 'spatial_feedback_send';
+    const dismiss = el('button', 'l1-spatial-feedback-dismiss', 'x');
+    dismiss.type = 'button';
+    dismiss.setAttribute('aria-label', 'Dismiss feedback');
+    dismiss.dataset.hitAction = 'spatial_feedback_dismiss';
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        spatialSubmitFeedback();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        spatialCloseFeedback();
+      }
+    });
+    send.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      spatialSubmitFeedback();
+    });
+    dismiss.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      spatialCloseFeedback();
+    });
+    wrap.appendChild(input);
+    wrap.appendChild(send);
+    wrap.appendChild(dismiss);
+    layer.appendChild(wrap);
+    spatial.feedback = { elementId: elementId, bounds: bounds, input: input, node: wrap };
+    queueHitReport();
+  }
+
+  function spatialCloseFeedback() {
+    const feedback = spatial.feedback;
+    if (!feedback) return;
+    spatial.feedback = null;
+    if (feedback.node) feedback.node.remove();
+    queueHitReport();
+  }
+
+  function spatialSubmitFeedback() {
+    const feedback = spatial.feedback;
+    if (!feedback) return;
+    const text = String(feedback.input ? feedback.input.value : '').trim();
+    const elementId = feedback.elementId;
+    const bounds = feedback.bounds;
+    spatialCloseFeedback();
+    if (!text) return;
+    sendSpatialEvent('targeted_regenerate', elementId, { elementId: elementId, bounds: bounds, feedback: text });
+  }
+
+  function spatialBeginMarquee(event) {
+    const layer = spatialLayer();
+    const node = el('div', 'l1-spatial-marquee');
+    node.style.left = event.clientX + 'px';
+    node.style.top = event.clientY + 'px';
+    layer.appendChild(node);
+    spatial.marquee = {
+      startX: event.clientX, startY: event.clientY, lastX: event.clientX, lastY: event.clientY,
+      node: node, pointerId: event.pointerId, additive: event.shiftKey === true,
+      moved: false, captured: false,
+    };
+    try {
+      if (event.pointerId !== undefined) {
+        document.documentElement.setPointerCapture(event.pointerId);
+        spatial.marquee.captured = true;
+      }
+    } catch {}
+    if (event.cancelable) event.preventDefault();
+  }
+
+  function finishSpatialMarquee(commit) {
+    const marquee = spatial.marquee;
+    if (!marquee) return;
+    spatial.marquee = null;
+    if (marquee.captured) {
+      try { document.documentElement.releasePointerCapture(marquee.pointerId); } catch {}
+    }
+    if (marquee.node) marquee.node.remove();
+    if (!commit) return;
+    if (!marquee.moved) {
+      if (!marquee.additive) spatialSetSelection([], 'replace');
+      return;
+    }
+    const box = spatialRectFromPoints(marquee.startX, marquee.startY, marquee.lastX, marquee.lastY);
+    const items = [];
+    for (const [id, component] of state.components) {
+      const node = spatialComponentNode(id);
+      if (!node || node.classList.contains('is-layout-hidden')) continue;
+      const rect = node.getBoundingClientRect();
+      items.push({ elementId: id, bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+    }
+    const hits = spatialMarqueeSelection(items, box);
+    spatialSetSelection(hits, marquee.additive ? 'add' : 'replace');
+  }
+
+  function spatialWriteComponentBounds(component, bounds) {
+    const viewportCss = component.rectCoordinateSpace === 'viewportCssPixels';
+    const div = viewportCss ? layoutScale(component) : 1;
+    component.rect = {
+      ...(isPlainObject(component.rect) ? component.rect : {}),
+      x: bounds.x / div, y: bounds.y / div, width: bounds.width / div, height: bounds.height / div,
+    };
+    component.x = bounds.x;
+    component.y = bounds.y;
+  }
+
+  function spatialApplyNodeGeometry(node, component) {
+    node.__l1LayoutTransform = { x: 0, y: 0 };
+    node.__l1DragDx = 0;
+    node.__l1DragDy = 0;
+    applyPosition(node, component);
+    applyComponentTransform(node);
+    const rect = rectFor(component);
+    if (rect) {
+      const css = cssRect(rect, component.rectCoordinateSpace, component);
+      node.dataset.layoutBaseX = String(css.x);
+      node.dataset.layoutBaseY = String(css.y);
+      node.dataset.layoutW = String(css.width);
+      node.dataset.layoutH = String(css.height);
+    }
+  }
+
+  function spatialArmResizeGuard(component, fromBounds, toBounds) {
+    if (!component || !fromBounds || !toBounds) return;
+    component.__l1SpatialGuard = {
+      at: tsMs(),
+      from: { x: fromBounds.x, y: fromBounds.y, width: fromBounds.width, height: fromBounds.height },
+      to: { x: toBounds.x, y: toBounds.y, width: toBounds.width, height: toBounds.height },
+    };
+  }
+
+  function spatialShouldIgnoreStaleSync(component, x, y, width, height, now) {
+    const guard = component && component.__l1SpatialGuard;
+    if (!guard) return false;
+    const age = now - Number(guard.at || 0);
+    const matches = (b) => Boolean(b) && Math.abs(x - b.x) <= 1 && Math.abs(y - b.y) <= 1
+      && (width === null || Math.abs(width - b.width) <= 1)
+      && (height === null || Math.abs(height - b.height) <= 1);
+    if (age > PENDING_DROP_TTL_MS || matches(guard.to)) {
+      component.__l1SpatialGuard = undefined;
+      return false;
+    }
+    if (matches(guard.from)) return true;
+    component.__l1SpatialGuard = undefined;
+    return false;
+  }
+
+  function beginSpatialHandleGesture(event, handleEl) {
+    if (event.button !== 0 || event.defaultPrevented) return;
+    const kind = handleEl.dataset.spatialHandle || '';
+    if (kind === 'curve') { spatialBeginAdjust(event, handleEl); return; }
+    if (!spatial.selected.size) return;
+    if (!/^(n|s|e|w|nw|ne|sw|se)$/.test(kind)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const items = [];
+    let union = null;
+    for (const id of spatial.selected) {
+      const component = state.components.get(id);
+      const node = spatialComponentNode(id);
+      if (!component || !node) continue;
+      const rect = node.getBoundingClientRect();
+      const box = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      union = union ? spatialUnionRect(union, box) : box;
+      items.push({ id: id, component: component, node: node, startCss: box, startBounds: spatialElementBounds(id) });
+    }
+    if (!union || !items.length) return;
+    spatial.resize = {
+      pointerId: event.pointerId, handle: kind, startX: event.clientX, startY: event.clientY,
+      union: union, items: items, moved: false, captured: false, handleEl: handleEl,
+    };
+    try {
+      if (event.pointerId !== undefined) {
+        handleEl.setPointerCapture(event.pointerId);
+        spatial.resize.captured = true;
+      }
+    } catch {}
+  }
+
+  function applySpatialResizeStep(resize, dx, dy) {
+    const next = spatialResizeBounds(resize.union, resize.handle, dx, dy, {
+      minWidth: SPATIAL_MIN_WIDTH, minHeight: SPATIAL_MIN_HEIGHT,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+    });
+    const sx = resize.union.width > 0 ? next.width / resize.union.width : 1;
+    const sy = resize.union.height > 0 ? next.height / resize.union.height : 1;
+    for (const item of resize.items) {
+      const start = item.startCss;
+      const base = item.startBounds;
+      if (!base) continue;
+      const kx = start.width > 0 ? base.width / start.width : 1;
+      const ky = start.height > 0 ? base.height / start.height : 1;
+      const cssX = next.x + (start.x - resize.union.x) * sx;
+      const cssY = next.y + (start.y - resize.union.y) * sy;
+      const bounds = {
+        x: base.x + (cssX - start.x) * kx,
+        y: base.y + (cssY - start.y) * ky,
+        width: start.width > 0 ? start.width * sx * kx : base.width,
+        height: start.height > 0 ? start.height * sy * ky : base.height,
+      };
+      spatialWriteComponentBounds(item.component, bounds);
+      spatialApplyNodeGeometry(item.node, item.component);
+    }
+    resize.moved = true;
+    resize.lastDx = dx;
+    resize.lastDy = dy;
+    refreshSpatialFrameGeometry();
+  }
+
+  function finishSpatialResize(commit) {
+    const resize = spatial.resize;
+    if (!resize) return;
+    spatial.resize = null;
+    if (resize.captured) {
+      try { resize.handleEl.releasePointerCapture(resize.pointerId); } catch {}
+    }
+    if (!commit || !resize.moved) { syncSpatialChrome(); return; }
+    const items = [];
+    for (const item of resize.items) {
+      const targetBounds = spatialElementBounds(item.id);
+      if (!targetBounds || !item.startBounds) continue;
+      const originalBounds = item.startBounds;
+      items.push({
+        elementId: item.id,
+        originalBounds: originalBounds,
+        targetBounds: targetBounds,
+        transformDelta: spatialTransformDelta(originalBounds, targetBounds),
+      });
+      spatialArmResizeGuard(item.component, originalBounds, targetBounds);
+    }
+    if (!items.length) { syncSpatialChrome(); return; }
+    const first = items[0];
+    const payload = {
+      elementIds: items.map((entry) => entry.elementId),
+      items: items,
+      handle: resize.handle,
+      bounds: spatialUnionBounds(items.map((entry) => entry.targetBounds)),
+    };
+    if (items.length === 1) {
+      payload.elementId = first.elementId;
+      payload.originalBounds = first.originalBounds;
+      payload.targetBounds = first.targetBounds;
+      payload.transformDelta = first.transformDelta;
+    }
+    sendSpatialEvent('spatial_transform', first.elementId, payload);
+    syncSpatialChrome();
+    queueHitReport();
+  }
+
+  function spatialBeginAdjust(event, handleEl) {
+    if (!spatial.selected.size) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const id = spatial.pinTargetId || [...spatial.selected][0];
+    const bounds = spatialElementBounds(id);
+    if (!bounds) return;
+    spatial.adjust = {
+      pointerId: event.pointerId, handle: 'curve', elementId: id,
+      startX: event.clientX, startY: event.clientY,
+      startBounds: bounds, originalBounds: spatial.baseline.get(id) || bounds,
+      latestDx: 0, latestDy: 0, moved: false, captured: false, handleEl: handleEl,
+    };
+    try {
+      if (event.pointerId !== undefined) {
+        handleEl.setPointerCapture(event.pointerId);
+        spatial.adjust.captured = true;
+      }
+    } catch {}
+  }
+
+  function spatialEmitAdjust(adjust, phase, dx, dy) {
+    const payload = {
+      elementId: adjust.elementId,
+      handle: adjust.handle,
+      phase: phase,
+      dx: dx,
+      dy: dy,
+      bounds: spatialElementBounds(adjust.elementId) || adjust.startBounds,
+      originalBounds: adjust.originalBounds,
+      targetBounds: adjust.startBounds,
+    };
+    for (const listener of [...spatialAdjustListeners]) {
+      try { listener({ ...payload }); } catch {}
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('l1-spatial-adjust', { detail: payload }));
+    } catch {}
+    if (phase === 'commit') sendSpatialEvent('spatial_adjust', adjust.elementId, payload);
+  }
+
+  function finishSpatialAdjust(commit) {
+    const adjust = spatial.adjust;
+    if (!adjust) return;
+    spatial.adjust = null;
+    if (adjust.captured) {
+      try { adjust.handleEl.releasePointerCapture(adjust.pointerId); } catch {}
+    }
+    if (!commit || !adjust.moved) return;
+    spatialEmitAdjust(adjust, 'commit', adjust.latestDx, adjust.latestDy);
+  }
+
+  function onSpatialPointerMove(event) {
+    const marquee = spatial.marquee;
+    if (marquee) {
+      if (marquee.pointerId !== undefined && event.pointerId !== undefined && marquee.pointerId !== event.pointerId) return;
+      marquee.lastX = event.clientX;
+      marquee.lastY = event.clientY;
+      const box = spatialRectFromPoints(marquee.startX, marquee.startY, marquee.lastX, marquee.lastY);
+      marquee.node.style.left = box.x + 'px';
+      marquee.node.style.top = box.y + 'px';
+      marquee.node.style.width = box.width + 'px';
+      marquee.node.style.height = box.height + 'px';
+      marquee.moved = box.width >= 3 || box.height >= 3;
+      if (event.cancelable) event.preventDefault();
+      return;
+    }
+    const resize = spatial.resize;
+    if (resize) {
+      if (resize.pointerId !== undefined && event.pointerId !== undefined && resize.pointerId !== event.pointerId) return;
+      const dx = event.clientX - resize.startX;
+      const dy = event.clientY - resize.startY;
+      if (!resize.moved && Math.hypot(dx, dy) < 2) return;
+      applySpatialResizeStep(resize, dx, dy);
+      if (event.cancelable) event.preventDefault();
+      return;
+    }
+    const adjust = spatial.adjust;
+    if (adjust) {
+      if (adjust.pointerId !== undefined && event.pointerId !== undefined && adjust.pointerId !== event.pointerId) return;
+      const dx = event.clientX - adjust.startX;
+      const dy = event.clientY - adjust.startY;
+      if (Math.hypot(dx, dy) < 1 && !adjust.moved) return;
+      adjust.moved = true;
+      adjust.latestDx = dx;
+      adjust.latestDy = dy;
+      spatialEmitAdjust(adjust, 'move', dx, dy);
+      if (event.cancelable) event.preventDefault();
+    }
+  }
+
+  function onSpatialPointerUp(event) {
+    const marquee = spatial.marquee;
+    if (marquee) {
+      if (marquee.pointerId !== undefined && event.pointerId !== undefined && marquee.pointerId !== event.pointerId) return;
+      marquee.lastX = event.clientX;
+      marquee.lastY = event.clientY;
+      finishSpatialMarquee(true);
+      return;
+    }
+    const resize = spatial.resize;
+    if (resize) {
+      if (resize.pointerId !== undefined && event.pointerId !== undefined && resize.pointerId !== event.pointerId) return;
+      finishSpatialResize(true);
+      return;
+    }
+    if (spatial.adjust) {
+      const adjust = spatial.adjust;
+      if (adjust.pointerId !== undefined && event.pointerId !== undefined && adjust.pointerId !== event.pointerId) return;
+      finishSpatialAdjust(true);
+    }
+  }
+
+  function onSpatialPointerCancel() {
+    if (spatial.marquee) finishSpatialMarquee(false);
+    if (spatial.resize) finishSpatialResize(false);
+    if (spatial.adjust) finishSpatialAdjust(false);
+  }
+
+  function spatialHandleKey(key) {
+    const name = String(key || '').toLowerCase();
+    if (name === 'esc') { return spatialHandleKey('escape'); }
+    if (name === 'escape') {
+      if (spatial.marquee) { finishSpatialMarquee(false); return true; }
+      if (spatial.resize) { finishSpatialResize(false); return true; }
+      if (spatial.adjust) { finishSpatialAdjust(false); return true; }
+      if (spatial.feedback) { spatialCloseFeedback(); return true; }
+      if (spatial.annotating) { spatial.annotating = false; syncSpatialChrome(); return true; }
+      if (spatial.pins.length) { spatial.pins = []; syncSpatialChrome(); return true; }
+      if (spatial.selected.size) { spatialSetSelection([], 'replace'); return true; }
+      if (spatial.active) { spatialSetActive(false); return true; }
+      return false;
+    }
+    if (name === 'enter' || name === 'return') {
+      if (spatial.pins.length) { compileSpatialAnnotations(); return true; }
+      return false;
+    }
+    if (name === 'delete' || name === 'backspace') {
+      if (spatial.selected.size) { spatialDeleteSelection(); return true; }
+      return false;
+    }
+    return false;
+  }
+
+  function onSpatialWindowKeyDown(event) {
+    if (componentDrag) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target && target.closest('input, textarea, [contenteditable="true"]')) return;
+    const key = String(event.key || '').toLowerCase();
+    if (key === 'escape') {
+      if (spatialHandleKey('escape') && event.cancelable) event.preventDefault();
+      return;
+    }
+    if ((key === 'enter' || key === 'return') && spatial.pins.length) {
+      if (event.cancelable) event.preventDefault();
+      compileSpatialAnnotations();
+      return;
+    }
+    if ((key === 'delete' || key === 'backspace') && spatial.selected.size) {
+      if (event.cancelable) event.preventDefault();
+      spatialDeleteSelection();
+    }
+  }
+
+  function installSpatialHandlers() {
+    window.addEventListener('pointerdown', (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const handleEl = target ? target.closest('.l1-spatial-handle') : null;
+      if (handleEl) {
+        beginSpatialHandleGesture(event, handleEl);
+        return;
+      }
+      if (spatial.annotating && event.button === 0 && spatial.pinTargetId) {
+        const targetNode = spatialComponentNode(spatial.pinTargetId);
+        if (targetNode && target && targetNode.contains(target)) {
+          event.preventDefault();
+          event.stopPropagation();
+          spatialAddPin(event.clientX, event.clientY);
+          return;
+        }
+      }
+      if (!spatial.active || event.button !== 0) return;
+      const componentEl = target ? target.closest('.l1-component') : null;
+      const insideChrome = target ? Boolean(target.closest('.l1-spatial-layer')) : false;
+      if (componentEl) {
+        // #156: a click anywhere on the object (including its data-hit-action
+        // children) selects it in edit mode; shift toggles it in the group.
+        const componentId = componentEl.dataset.componentId || '';
+        if (componentId) spatialSetSelection([componentId], event.shiftKey ? 'toggle' : 'replace');
+      } else if (!insideChrome) {
+        spatialBeginMarquee(event);
+      }
+    }, true);
+    window.addEventListener('pointermove', onSpatialPointerMove, { passive: false });
+    window.addEventListener('pointerup', onSpatialPointerUp);
+    window.addEventListener('pointercancel', onSpatialPointerCancel);
+    window.addEventListener('keydown', onSpatialWindowKeyDown, true);
+  }
+
+  function spatialSetActive(active, options = {}) {
+    const next = Boolean(active);
+    if (!next) {
+      if (spatial.marquee) finishSpatialMarquee(false);
+      if (spatial.resize) finishSpatialResize(false);
+      if (spatial.adjust) finishSpatialAdjust(false);
+      spatialCloseFeedback();
+      spatial.selected = new Set();
+      spatial.baseline.clear();
+      spatial.pins = [];
+      spatial.annotating = false;
+      spatial.pinTargetId = null;
+    }
+    spatial.active = next;
+    if (next) root.dataset.spatialEdit = '1';
+    else delete root.dataset.spatialEdit;
+    if (next && options.mode === 'annotate' && spatial.selected.size === 1) spatial.annotating = true;
+    syncSpatialChrome();
+    queueHitReport();
+  }
+
+  function onSpatialAdjustListener(listener) {
+    if (typeof listener !== 'function') return () => {};
+    spatialAdjustListeners.add(listener);
+    return () => { spatialAdjustListeners.delete(listener); };
   }
 
   // -----------------------------------------------------------------------
@@ -2389,6 +3330,12 @@
       const x = finiteNumber(patch.x);
       const y = finiteNumber(patch.y);
       if (x === null || y === null) continue;
+      // #156: a layout_sync computed before the daemon drains our optimistic
+      // resize must not snap the frame back. Ignore the pre-resize rect for a
+      // short window (same TTL as the drag guard), then apply everything else.
+      const guardW = finiteNumber(patch.width);
+      const guardH = finiteNumber(patch.height);
+      if (component && spatialShouldIgnoreStaleSync(component, x, y, guardW, guardH, tsMs())) continue;
       // Mixed-DPI multi-monitor (issue #113): the patch may name the DPR of the
       // display under this component; fall back to the component/window scale.
       const patchDpr = finiteNumber(patch.dpr ?? patch.devicePixelRatio);
@@ -2527,6 +3474,7 @@
       if (node) node.classList.add('is-layout-hidden');
       if (component) component.__layoutHidden = true;
     }
+    if (spatial.selected.size) refreshSpatialFrameGeometry();
     queueHitReport();
     // No per-frame visibility diagnostics here (issues #92/#98/#113): the old
     // computed-style/bbox loop forced synchronous reflow on every layout_sync tick.
@@ -2582,9 +3530,25 @@
       case 'key': {
         // §3.4: daemon forwards swallowed-elsewhere keys (e.g. Esc over a hit
         // region). Esc cancels an in-flight component drag (issue #99).
-        if (String(message.key ?? '').toLowerCase() === 'escape') cancelComponentDrag();
+        const keyName = String(message.key ?? '').toLowerCase();
+        if (keyName === 'escape' && componentDrag) { cancelComponentDrag(); break; }
+        // #156: Enter compiles the queued annotation pins into ONE patch;
+        // Delete removes the selection; Esc walks the spatial edit state back.
+        spatialHandleKey(keyName);
         break;
       }
+      case 'spatial_edit':
+        spatialSetActive(message.active !== false, message);
+        break;
+      case 'spatial_select':
+        spatialSetSelection(
+          Array.isArray(message.elementIds) ? message.elementIds : (message.elementId !== undefined ? [message.elementId] : []),
+          String(message.mode ?? 'replace'),
+        );
+        break;
+      case 'spatial_annotate':
+        spatialSetAnnotating(message.active !== false);
+        break;
       case 'theme':
         applyTheme(message.theme ?? message, { rerender: true });
         break;
@@ -2701,7 +3665,9 @@
       });
     }
     window.addEventListener('resize', queueHitReport);
+    window.addEventListener('resize', refreshSpatialFrameGeometry);
     installComponentDragHandlers();
+    installSpatialHandlers();
     // Only child-list mutations are observed (issues #92/#113): listening to
     // style/class attributes made every layout_sync translate3d/clipPath write
     // schedule a global hit-region recount. All style/class paths call
@@ -2713,7 +3679,7 @@
     installDemo();
     post({
       kind: 'host_ready',
-      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'shared_buffer'],
+      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'shared_buffer', 'spatial_edit'],
       coordinateSpace: 'physicalScreenPixels',
       tsMs: tsMs(),
     });
@@ -2728,6 +3694,24 @@
     clear: clearComponents,
     hitRegions: collectHitRegions,
     applyTheme,
+    onSpatialAdjust: onSpatialAdjustListener,
+    spatial: {
+      activate: (options) => spatialSetActive(true, options || {}),
+      deactivate: () => spatialSetActive(false),
+      select: (ids, mode) => spatialSetSelection(ids, mode || 'replace'),
+      clearSelection: () => spatialSetSelection([], 'replace'),
+      deleteSelection: () => spatialDeleteSelection(),
+      annotate: (active) => spatialSetAnnotating(active !== false),
+      addPin: (clientX, clientY) => spatialAddPin(clientX, clientY),
+      compile: () => compileSpatialAnnotations(),
+      state: () => ({
+        active: spatial.active,
+        selected: [...spatial.selected],
+        annotating: spatial.annotating,
+        pins: spatial.pins.map((pin) => ({ ...pin })),
+        hasFeedback: Boolean(spatial.feedback),
+      }),
+    },
   };
 
   start();

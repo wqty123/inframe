@@ -9,6 +9,7 @@ export * from './layer1-mcp.js';
 
 export * from './spatial.js';
 export * from './spatial-layerfs.js';
+export * from './spatial-patch.js';
 export * from './shared-memory.js';
 
 export * from './trace.js';

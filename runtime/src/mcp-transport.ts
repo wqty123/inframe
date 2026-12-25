@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
-import { ExecutorError } from './executor.js';
+import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
 import {
   InframeRuntime,
   isStrictIPv4LoopbackHost,
@@ -577,6 +577,11 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
     withPreview: z.boolean().optional(),
     nowTs: z.number().nonnegative().optional(),
     trace: modelTimingHintSchema.optional(),
+    // Issue #156: explicit rollback-lane wiring. laneId is authoritative; hwnd and
+    // childSessionId are convenience target fields mapped to canonical lane keys.
+    laneId: z.union([z.string().min(1).max(256), z.number().int()]).optional(),
+    hwnd: z.number().int().positive().optional(),
+    childSessionId: z.union([z.string().min(1).max(256), z.number().int()]).optional(),
   };
   if (resolved.allowForeground) {
     shape.foreground = z.boolean().optional();
@@ -691,6 +696,17 @@ export interface ActionPipelineOptions {
   readonly getSceneCandidates?: () => readonly SceneCandidate[] | Promise<readonly SceneCandidate[]>;
   readonly roiChanged?: (step: PipelineStep, index: number) => boolean | Promise<boolean>;
   readonly yieldRoi?: (context: PipelineYieldRoiContext) => PipelineYieldRoiExtra | Promise<PipelineYieldRoiExtra>;
+  /**
+   * Explicit rollback lane for the whole pipeline (a hwnd / child-session id, or a
+   * caller-defined group such as 'flow-1'). Takes precedence over per-step targets.
+   */
+  readonly laneId?: LaneId;
+  /** Optional per-step lane resolver; return undefined to fall back to target hwnd/session or the default lane. */
+  readonly laneIdForStep?: (step: PipelineStep, index: number) => LaneId | undefined;
+  /** Request-level target window hwnd; maps to the 'hwnd:<n>' lane when no explicit laneId is set. */
+  readonly hwnd?: number;
+  /** Request-level child-session id; maps to the 'childSession:<id>' lane when no explicit laneId is set. */
+  readonly childSessionId?: LaneId;
 }
 
 function inputSequenceNumber(value: unknown): number | undefined {
@@ -793,6 +809,95 @@ function failedPipeline(
   };
 }
 
+function positiveHwnd(value: unknown): number | undefined {
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number.NaN;
+  if (!Number.isFinite(parsed)) return undefined;
+  const hwnd = Math.trunc(parsed);
+  return hwnd > 0 ? hwnd : undefined;
+}
+
+/** Canonical lane key for a target window: `hwnd:<n>` (same host-key convention as bridge.ts). */
+export function hwndLaneId(hwnd: unknown): string | undefined {
+  const value = positiveHwnd(hwnd);
+  return value === undefined ? undefined : `hwnd:${value}`;
+}
+
+/** Canonical lane key for a #90 child session: `childSession:<id>`. */
+export function childSessionLaneId(id: unknown): string | undefined {
+  if (typeof id === 'number' && Number.isFinite(id)) return `childSession:${Math.trunc(id)}`;
+  if (typeof id === 'string' && id.trim().length > 0) return `childSession:${id.trim()}`;
+  return undefined;
+}
+
+/**
+ * Infer the rollback lane from an action's target: explicit payload.laneId, then a
+ * target window hwnd ('hwnd:<n>'), then a #90 child-session id ('childSession:<id>').
+ * Undefined means the caller should use the default lane.
+ */
+export function actionLaneId(op: ActionOp): string | undefined {
+  const payload = op.payload;
+  if (!payload) return undefined;
+  const explicit = payload.laneId;
+  if (typeof explicit === 'number' && Number.isFinite(explicit)) return String(explicit);
+  if (typeof explicit === 'string' && explicit.trim().length > 0) return explicit.trim();
+  for (const key of ['hwnd', 'targetHwnd', 'windowHwnd'] as const) {
+    const lane = hwndLaneId(payload[key]);
+    if (lane !== undefined) return lane;
+  }
+  for (const key of ['childSessionId', 'child_session_id'] as const) {
+    const lane = childSessionLaneId(payload[key]);
+    if (lane !== undefined) return lane;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the rollback lane for one pipeline step. Priority: explicit pipeline lane,
+ * per-step resolver, request target, payload target, then the default lane.
+ */
+export function pipelineStepLaneId(
+  step: PipelineStep,
+  index: number,
+  options: Pick<ActionPipelineOptions, 'laneId' | 'laneIdForStep' | 'hwnd' | 'childSessionId'> = {},
+): LaneId {
+  const candidates: (LaneId | undefined)[] = [
+    options.laneId,
+    options.laneIdForStep ? options.laneIdForStep(step, index) : undefined,
+    hwndLaneId(options.hwnd),
+    childSessionLaneId(options.childSessionId),
+    actionLaneId(step.action),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate;
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate;
+  }
+  return DEFAULT_LANE_ID;
+}
+
+/** Execute in an explicit lane while keeping runtime.act's active-state gate and ledger entry. */
+async function actInLane(
+  runtime: InframeRuntime,
+  action: ReversibleAction,
+  withPreview: boolean,
+  nowTs: number | undefined,
+  laneId: LaneId | undefined,
+): Promise<void> {
+  const laneKey = typeof laneId === 'number' ? String(laneId) : laneId?.trim();
+  if (laneKey === undefined || laneKey.length === 0 || laneKey === DEFAULT_LANE_ID) {
+    await runtime.act(action, withPreview, nowTs);
+    return;
+  }
+  runtime.assertActive();
+  await runtime.executor.execute(action, withPreview, laneId);
+  runtime.ledger.append({
+    ts: nowTs ?? Date.now(),
+    kind: 'act',
+    text: `${action.op.kind}: ${action.op.summary}`,
+  });
+}
+
 /**
  * Bounded declarative pipeline runner (issue #114 Phase 2). Each step runs through
  * runtime.act -> ReversibleExecutor -> RuntimeActionDriver (trace + confirm flow).
@@ -841,7 +946,11 @@ export async function runActionPipeline(
       }
     }
 
-    const committedBefore = runtime.executor.committedCount;
+    // Every step is scoped to its own rollback lane (request laneId, per-step target
+    // hwnd / child-session id, or the default lane). Never compare against, or unwind,
+    // another lane's committed stack.
+    const laneId = pipelineStepLaneId(step, index, options);
+    const committedBefore = runtime.executor.committedCountFor(laneId);
     let stepState: unknown;
     const checkSequence = async (phase: string): Promise<void> => {
       if (baseline === undefined) return;
@@ -872,7 +981,13 @@ export async function runActionPipeline(
     };
 
     try {
-      await runtime.act(createDriverBackedAction(step.action, guardedDriver), options.withPreview ?? false, options.nowTs ?? Date.now());
+      await actInLane(
+        runtime,
+        createDriverBackedAction(step.action, guardedDriver),
+        options.withPreview ?? false,
+        options.nowTs ?? Date.now(),
+        laneId,
+      );
     } catch (error) {
       const code = actErrorCodeFromError(error) ?? 'ACTION_FAILED';
       const message = error instanceof Error ? error.message : String(error);
@@ -949,11 +1064,18 @@ export async function runActionPipeline(
           const yieldRoi = await makeYield(step, index, reason);
           return failedPipeline(runtime, 'YIELD_ROI', reason, completedSteps, index, effectiveOnFail, yieldRoi);
         }
-        // Abort: best-effort rollback of the just-committed reversible step.
+        // Abort: best-effort rollback of the just-committed reversible step, scoped to
+        // this step's lane. rollbackLane unwinds the whole lane when this step is its
+        // only content; if the lane already held earlier commits, pop only this step
+        // so unrelated earlier lane work is not collateral damage.
         let rollbackFailure: string | undefined;
         try {
-          if (runtime.executor.committedCount > committedBefore) await runtime.executor.rollbackLast();
-          else if (stepState !== undefined) await actionDriver.rollback(step.action, stepState);
+          if (runtime.executor.committedCountFor(laneId) > committedBefore) {
+            if (committedBefore === 0) await runtime.executor.rollbackLane(laneId);
+            else await runtime.executor.rollbackLast(laneId);
+          } else if (stepState !== undefined) {
+            await actionDriver.rollback(step.action, stepState);
+          }
         } catch (rollbackError) {
           rollbackFailure = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
         }
@@ -1101,11 +1223,13 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async (args) => {
-      const { action, pipeline, withPreview, nowTs, trace, inputGap } = args as unknown as {
+      const { action, pipeline, withPreview, nowTs, trace, inputGap, laneId, hwnd, childSessionId } = args as unknown as {
         action?: ActionOp; pipeline?: PipelineStep[]; withPreview?: boolean; nowTs?: number;
         trace?: z.infer<typeof modelTimingHintSchema>;
         foreground?: boolean; systemInput?: boolean; inputGap?: { quietForMs?: number; maxWaitMs?: number };
+        laneId?: LaneId; hwnd?: number; childSessionId?: LaneId;
       };
+      const requestLaneId = laneId ?? hwndLaneId(hwnd) ?? childSessionLaneId(childSessionId);
       const interactionId = `act:${randomUUID()}`;
       return runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
@@ -1126,6 +1250,7 @@ export function registerInframeMcpTools(
         const result = await runActionPipeline(runtime, actionDriver, pipeline, {
           ...(withPreview !== undefined ? { withPreview } : {}),
           ...(nowTs !== undefined ? { nowTs } : {}),
+          ...(requestLaneId !== undefined ? { laneId: requestLaneId } : {}),
           ...(options.inputSequence ? { inputSequence: options.inputSequence } : {}),
           ...(options.getSceneCandidates ? { getSceneCandidates: options.getSceneCandidates } : {}),
           ...(options.roiChanged ? { roiChanged: options.roiChanged } : {}),
@@ -1380,7 +1505,13 @@ export function registerInframeMcpTools(
         });
       } else {
         try {
-          await runtime.act(createDriverBackedAction(op, actionDriver), withPreview ?? false, nowTs);
+          await actInLane(
+            runtime,
+            createDriverBackedAction(op, actionDriver),
+            withPreview ?? false,
+            nowTs,
+            requestLaneId ?? actionLaneId(op),
+          );
         } catch (error) {
           throw normalizeActError(error);
         }
