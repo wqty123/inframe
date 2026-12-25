@@ -4,6 +4,7 @@ import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
+import { FIRST_VISUAL_FEEDBACK_SLA_MS } from './sla-budget.js';
 
 export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
@@ -57,6 +58,330 @@ export interface NativeObserveRequest {
   /** Issue #114 Phase 2: incremental UIA diff request. */
   readonly showDiff?: boolean;
   readonly maxDiffNotifications?: number;
+}
+
+/**
+ * Capture stream contracts mirrored from the Rust `capture_stream.rs` module
+ * (#156 / PR #159). One metadata-only envelope covers ROI pixels, recognised
+ * text and vector geometry; pixel bytes stay behind the opaque numeric
+ * `payloadRef` and are never serialised into JSON.
+ */
+export const CAPTURE_STAGE_COUNT = 5;
+export const CAPTURE_STAGE_NAMES = ['grab', 'copy', 'encode', 'diff', 'publish'] as const;
+export type CaptureQpcStageName = (typeof CAPTURE_STAGE_NAMES)[number];
+/** QPC ticks for grab -> copy -> encode -> diff -> publish (non-decreasing). */
+export type CaptureQpcTicks = readonly [number, number, number, number, number];
+
+/** Bit flags carried by a CaptureStreamFrame (same bits as the Rust contract). */
+export const CAPTURE_FRAME_FLAGS = {
+  NONE: 0,
+  KEYFRAME: 1 << 0,
+  SKIPPED: 1 << 1,
+  PARTIAL: 1 << 2,
+} as const;
+
+/** Capture payload family; serialises to the Rust camelCase enum names. */
+export type CaptureKind = 'roi' | 'text' | 'geometry';
+
+/** Stable identity of a capture source: window handle plus capture kind. */
+export interface CaptureSourceHandle {
+  /** Window handle; 0 denotes a global / virtual-desktop source. */
+  readonly hwnd: number;
+  readonly kind: CaptureKind;
+}
+
+/** One changed screen-space rectangle produced for a frame. */
+export interface CaptureDiffRef {
+  readonly frameSeq: number;
+  readonly rect: Rect;
+  /** Encoded patch bytes attributable to this rectangle (0 if unknown). */
+  readonly bytes: number;
+}
+
+/** Metadata-only frame envelope. `payloadRef` is opaque, never pixel bytes. */
+export interface CaptureStreamFrame {
+  readonly frameSeq: number;
+  readonly source: CaptureSourceHandle;
+  readonly qpcTicks: CaptureQpcTicks;
+  /** Backend payload size in bytes (0 on a skipped frame). */
+  readonly bytes: number;
+  readonly flags?: number;
+  readonly diffRefs?: readonly CaptureDiffRef[];
+  readonly roi?: Rect;
+  /** Opaque numeric backend token (shared-memory slot / generation). */
+  readonly payloadRef?: number;
+  /**
+   * Optional runtime-only geometry streaming hint; native captures omit it.
+   * See `orderCaptureStreamEventsByPriority` for the viewport-first transform.
+   */
+  readonly priority?: CapturePriorityHint;
+}
+
+/** Incremental changed rectangles for one frame. */
+export interface CaptureDiffEvent {
+  readonly frameSeq: number;
+  readonly source: CaptureSourceHandle;
+  readonly diffRefs: readonly CaptureDiffRef[];
+  /** Total encoded patch bytes referenced by `diffRefs`. */
+  readonly bytes: number;
+  readonly flags?: number;
+}
+
+/** Sequence-gap padding for skipped or missing frame numbers. */
+export interface CaptureStreamPadding {
+  /** Last observed frame sequence before the gap. */
+  readonly afterSeq: number;
+  /** Next frame sequence that follows the gap. */
+  readonly nextSeq: number;
+}
+
+/**
+ * Unified stream envelope, externally tagged exactly like Rust serde:
+ * `{frame}`, `{diff}` or `{padding}` (exactly one key).
+ */
+export type NativeCaptureStreamEvent =
+  | { readonly frame: CaptureStreamFrame }
+  | { readonly diff: CaptureDiffEvent }
+  | { readonly padding: CaptureStreamPadding };
+
+/** Alias for the mirrored contract name used by `NativeObserveResult.streamEvents`. */
+export type CaptureStreamEvent = NativeCaptureStreamEvent;
+
+/** Response of `layer1.captureStream.poll` (metadata only, never pixels). */
+export interface NativeCaptureStreamPoll {
+  readonly events: readonly NativeCaptureStreamEvent[];
+  readonly pending: number;
+  readonly pendingLimit: number;
+  readonly droppedEvents: number;
+  readonly coalescedEvents: number;
+  readonly lastFrame?: CaptureStreamFrame;
+}
+
+/**
+ * Generic viewport-first geometry streaming hint: `viewport` geometry belongs to
+ * the current viewport, `visible` is other on-screen geometry, `offscreen` is
+ * the rest and is delivered only after the visible tiers.
+ */
+export type CapturePriorityHint = 'viewport' | 'visible' | 'offscreen';
+
+/** The fixed viewport-first delivery order. */
+export const CAPTURE_PRIORITY_ORDER: readonly CapturePriorityHint[] = ['viewport', 'visible', 'offscreen'];
+
+/**
+ * Viewport-tier geometry is due inside the existing first-visual-feedback SLA
+ * from `sla-budget.ts`; offscreen geometry is drained after the visible tiers.
+ */
+export const CAPTURE_VIEWPORT_FIRST_BUDGET_MS = FIRST_VISUAL_FEEDBACK_SLA_MS;
+
+/** True when viewport-tier geometry's first feedback fits the shared SLA budget. */
+export function viewportFirstFeedbackWithinBudget(elapsedMs: number): boolean {
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= CAPTURE_VIEWPORT_FIRST_BUDGET_MS;
+}
+
+/** Stable viewport-first rank (unknown/absent hints count as `visible`). */
+export function capturePriorityRank(priority: CapturePriorityHint | undefined): number {
+  return priority === 'viewport' ? 0 : priority === 'offscreen' ? 2 : 1;
+}
+
+/** Why a frame or diff event cannot enter the stream (Rust error-code mirror). */
+export type CaptureStreamViolationCode =
+  | 'qpc_regressed'
+  | 'qpc_went_backwards'
+  | 'sequence_not_advancing'
+  | 'diff_ref_frame_mismatch'
+  | 'diff_ref_empty_rect'
+  | 'empty_roi'
+  | 'skipped_frame_has_payload'
+  | 'skipped_frame_is_keyframe'
+  | 'diff_without_frame'
+  | 'diff_frame_mismatch'
+  | 'empty_diff';
+
+export interface CaptureStreamViolation {
+  readonly code: CaptureStreamViolationCode;
+  readonly frameSeq?: number;
+  readonly stage?: number;
+  readonly previous?: number;
+  readonly current?: number;
+}
+
+function captureRectIsValid(rect: Rect): boolean {
+  return rect.width > 0 && rect.height > 0;
+}
+
+/** Mirrors Rust `validate_qpc_ticks`: every stage must be >= the previous one. */
+export function validateCaptureQpcTicks(ticks: CaptureQpcTicks): CaptureStreamViolation | null {
+  if (!(ticks[0] >= 0)) return { code: 'qpc_regressed', stage: 0, previous: 0, current: ticks[0] };
+  let previous = ticks[0];
+  for (let stage = 1; stage < CAPTURE_STAGE_COUNT; stage += 1) {
+    const current = ticks[stage]!;
+    if (!(current >= previous)) {
+      return { code: 'qpc_regressed', stage, previous, current };
+    }
+    previous = current;
+  }
+  return null;
+}
+
+/** Mirrors Rust `validate_frame`: all history-free frame checks. */
+export function validateCaptureStreamFrame(frame: CaptureStreamFrame): CaptureStreamViolation | null {
+  const tickViolation = validateCaptureQpcTicks(frame.qpcTicks);
+  if (tickViolation) return tickViolation;
+  const flags = frame.flags ?? 0;
+  if ((flags & CAPTURE_FRAME_FLAGS.SKIPPED) !== 0) {
+    if ((flags & CAPTURE_FRAME_FLAGS.KEYFRAME) !== 0) return { code: 'skipped_frame_is_keyframe', frameSeq: frame.frameSeq };
+    if (frame.bytes !== 0 || (frame.diffRefs?.length ?? 0) !== 0) {
+      return { code: 'skipped_frame_has_payload', frameSeq: frame.frameSeq };
+    }
+  }
+  if (frame.roi && !captureRectIsValid(frame.roi)) return { code: 'empty_roi', frameSeq: frame.frameSeq };
+  for (const diffRef of frame.diffRefs ?? []) {
+    if (diffRef.frameSeq !== frame.frameSeq) {
+      return { code: 'diff_ref_frame_mismatch', frameSeq: frame.frameSeq, previous: frame.frameSeq, current: diffRef.frameSeq };
+    }
+    if (!captureRectIsValid(diffRef.rect)) return { code: 'diff_ref_empty_rect', frameSeq: frame.frameSeq };
+  }
+  return null;
+}
+
+/** Mirrors Rust `validate_transition` for two consecutive frames of one source. */
+export function validateCaptureStreamTransition(
+  previous: CaptureStreamFrame,
+  next: CaptureStreamFrame,
+): CaptureStreamViolation | null {
+  const frameViolation = validateCaptureStreamFrame(next);
+  if (frameViolation) return frameViolation;
+  if (next.frameSeq <= previous.frameSeq) {
+    return { code: 'sequence_not_advancing', previous: previous.frameSeq, current: next.frameSeq };
+  }
+  const previousPublish = previous.qpcTicks[CAPTURE_STAGE_COUNT - 1]!;
+  const grab = next.qpcTicks[0];
+  if (grab < previousPublish) return { code: 'qpc_went_backwards', previous: previousPublish, current: grab };
+  return null;
+}
+
+/** Mirrors Rust `accept_diff` validation against the most recently accepted frame. */
+export function validateCaptureStreamDiffEvent(
+  diff: CaptureDiffEvent,
+  lastFrame: CaptureStreamFrame | null,
+): CaptureStreamViolation | null {
+  if (!lastFrame) return { code: 'diff_without_frame' };
+  if (diff.frameSeq !== lastFrame.frameSeq) {
+    return { code: 'diff_frame_mismatch', frameSeq: lastFrame.frameSeq, current: diff.frameSeq };
+  }
+  if (diff.diffRefs.length === 0) return { code: 'empty_diff', frameSeq: diff.frameSeq };
+  for (const diffRef of diff.diffRefs) {
+    if (diffRef.frameSeq !== diff.frameSeq) {
+      return { code: 'diff_ref_frame_mismatch', frameSeq: diff.frameSeq, previous: diff.frameSeq, current: diffRef.frameSeq };
+    }
+    if (!captureRectIsValid(diffRef.rect)) return { code: 'diff_ref_empty_rect', frameSeq: diff.frameSeq };
+  }
+  return null;
+}
+
+/** Mirrors Rust `CaptureStreamFrame::diff_event` (skipped frames have no diff). */
+export function captureFrameDiffEvent(frame: CaptureStreamFrame): CaptureDiffEvent | null {
+  if (((frame.flags ?? 0) & CAPTURE_FRAME_FLAGS.SKIPPED) !== 0 || (frame.diffRefs?.length ?? 0) === 0) return null;
+  const bytes = (frame.diffRefs ?? []).reduce((total, ref) => Math.min(0xffffffff, total + ref.bytes), 0);
+  return { frameSeq: frame.frameSeq, source: frame.source, diffRefs: frame.diffRefs ?? [], bytes };
+}
+
+/** The frame sequence an event belongs to (padding reports its next sequence). */
+export function captureStreamEventFrameSeq(event: NativeCaptureStreamEvent): number {
+  if ('frame' in event) return event.frame.frameSeq;
+  if ('diff' in event) return event.diff.frameSeq;
+  return event.padding.nextSeq;
+}
+
+/** Clock seam for the five-stage QPC sampler. */
+export type CaptureTickReader = () => number;
+
+/** High-resolution Node clock (QPC-backed on Windows); reported as microseconds. */
+export function readCaptureQpcTick(): number {
+  return Math.round(performance.now() * 1000);
+}
+
+/** Mirrors `sample_qpc_stages_with`: five readings, each clamped to the last. */
+export function sampleCaptureQpcStagesWith(readTick: CaptureTickReader): CaptureQpcTicks {
+  let previous = 0;
+  const ticks: number[] = [];
+  for (let stage = 0; stage < CAPTURE_STAGE_COUNT; stage += 1) {
+    const raw = readTick();
+    previous = Math.max(previous, Number.isFinite(raw) ? raw : previous);
+    ticks.push(previous);
+  }
+  return ticks as unknown as CaptureQpcTicks;
+}
+
+/** Mirrors `sample_qpc_stages` using the real high-resolution clock. */
+export function sampleCaptureQpcStages(): CaptureQpcTicks {
+  return sampleCaptureQpcStagesWith(readCaptureQpcTick);
+}
+
+/** Mirrors `CaptureQpcSampler`: start records grab, advance records the next stage. */
+export class CaptureQpcSampler {
+  private readonly ticks: number[] = [];
+  private last = 0;
+
+  constructor(private readonly readTick: CaptureTickReader = readCaptureQpcTick) {
+    this.advance();
+  }
+
+  /** Number of stage ticks recorded so far (1..=5 after construction). */
+  get stagesRecorded(): number {
+    return this.ticks.length;
+  }
+
+  /** Tick of the most recently recorded stage. */
+  get lastTick(): number {
+    return this.last;
+  }
+
+  /** Record the next stage, clamped to be >= the previous stage. */
+  advance(): number | null {
+    if (this.ticks.length >= CAPTURE_STAGE_COUNT) return null;
+    const raw = this.readTick();
+    this.last = Math.max(this.last, Number.isFinite(raw) ? raw : this.last);
+    this.ticks.push(this.last);
+    return this.last;
+  }
+
+  /** Fill any unrecorded stages with the last tick and return all five. */
+  finish(): CaptureQpcTicks {
+    while (this.ticks.length < CAPTURE_STAGE_COUNT) this.advance();
+    return this.ticks as unknown as CaptureQpcTicks;
+  }
+}
+
+/**
+ * Generic viewport-first streaming transform. Stream events are grouped by
+ * frame sequence (so the `{frame}` envelope, its `{diff}` and its leading
+ * `{padding}` stay contiguous) and groups are stably ordered `viewport` ->
+ * `visible` -> `offscreen` using the optional frame `priority` hint. Absent
+ * hints rank as `visible`, so an unhinted stream keeps its original order.
+ */
+export function orderCaptureStreamEventsByPriority(
+  events: readonly NativeCaptureStreamEvent[],
+): NativeCaptureStreamEvent[] {
+  interface Group {
+    priority: CapturePriorityHint | undefined;
+    readonly events: NativeCaptureStreamEvent[];
+  }
+  const groups = new Map<number, Group>();
+  for (const event of events) {
+    const seq = captureStreamEventFrameSeq(event);
+    let group = groups.get(seq);
+    if (!group) {
+      group = { priority: undefined, events: [] };
+      groups.set(seq, group);
+    }
+    if ('frame' in event && event.frame.priority !== undefined) group.priority = event.frame.priority;
+    group.events.push(event);
+  }
+  return [...groups.values()]
+    .map((group, index) => ({ group, index, rank: capturePriorityRank(group.priority) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .flatMap((entry) => entry.group.events);
 }
 
 /** Single-flight result of native `layer1.inputGap` quiet-window check. */
@@ -247,6 +572,12 @@ export interface NativeObserveResult {
   readonly diffOccupation?: unknown;
   /** 30s WindowInputMonitor reminder. */
   readonly externalWindowActivity?: readonly import('./types.js').ExternalWindowActivity[];
+  /**
+   * Optional metadata-only capture stream (#156): ROI / text / geometry frames,
+   * incremental diff events and sequence padding. Absent on older daemons (the
+   * field is then omitted entirely); never carries bitmap bytes in JSON.
+   */
+  readonly streamEvents?: readonly NativeCaptureStreamEvent[];
 }
 
 export interface NativeWindowInfo {
@@ -292,6 +623,8 @@ export interface Layer1Rpc {
   segmentPointLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
   segmentPointSharedLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
   captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor>;
+  /** Optional metadata-only capture stream drain (mirrors `layer1.captureStream.poll`). */
+  captureStreamPoll?(maxEvents?: number): Promise<NativeCaptureStreamPoll>;
   detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]>;
   shutdown(): Promise<void>;
   close(): void;

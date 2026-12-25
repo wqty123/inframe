@@ -6,11 +6,13 @@ import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAc
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
-import { LAYER1_PIPE_NAME } from './native-layer1.js';
+import { LAYER1_PIPE_NAME, orderCaptureStreamEventsByPriority } from './native-layer1.js';
 import type {
   NativeAiStatus,
   NativeAsrWordEvent,
   NativeCaptureFrameMeta,
+  NativeCaptureStreamEvent,
+  NativeCaptureStreamPoll,
   NativeDesktopElement,
   NativeGazeCalibration,
   NativeGazeCalibrationPoint,
@@ -262,6 +264,11 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     };
     if (!result.shared) throw new Layer1RpcError(-32000, 'layer1.capture.roi returned no shared-memory descriptor');
     return result.shared;
+  }
+
+  /** Metadata-only capture stream drain (mirrors `layer1.captureStream.poll`; never pixels). */
+  async captureStreamPoll(maxEvents = 64): Promise<NativeCaptureStreamPoll> {
+    return (await this.call('layer1.captureStream.poll', { maxEvents })) as NativeCaptureStreamPoll;
   }
 
   async detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]> {
@@ -927,6 +934,7 @@ export class Layer1RuntimeConnector {
   private pendingAppResponseInteractionId: string | null = null;
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
+  private lastCaptureStreamEvents: readonly NativeCaptureStreamEvent[] = [];
   private readonly stableHostKeysByHwnd = new Map<number, string>();
   // Hot windowInfo cache (issue #93): every anchored paint used to pay a synchronous
   // cross-process UIA scroll query (30-300ms) before dispatch. The 40ms observe poll
@@ -957,6 +965,14 @@ export class Layer1RuntimeConnector {
   ) {
     this.bg = backgroundClient ?? client;
     this.ownsBackgroundClient = backgroundClient !== undefined && backgroundClient !== client;
+  }
+
+  /**
+   * Latest observe capture-stream metadata, ordered viewport-first by the
+   * optional frame `priority` hint (generic geometry transform, no pixels).
+   */
+  get latestCaptureStreamEvents(): readonly NativeCaptureStreamEvent[] {
+    return this.lastCaptureStreamEvents;
   }
 
   /**
@@ -1496,6 +1512,9 @@ export class Layer1RuntimeConnector {
       );
       this.lastTraceFrameSeq = native.capture.frameSeq;
     }
+    this.lastCaptureStreamEvents = native.streamEvents?.length
+      ? orderCaptureStreamEventsByPriority(native.streamEvents)
+      : [];
     if (native.uiEvents?.length) {
       // Issue #96: filter spatialInk.activated lifecycle signals out of the model-facing
       // stream (they only warm ROI context) and enrich spatialInkPrompt anchors

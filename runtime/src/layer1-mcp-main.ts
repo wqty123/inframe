@@ -11,6 +11,7 @@ import {
 import { startLayer1McpRuntime } from './layer1-mcp.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
+import { openSqliteStoresInParallel } from './sqlite-startup.js';
 
 function argValue(name: string): string | undefined {
   return readCliOptionValue(process.argv.slice(2), name);
@@ -30,8 +31,12 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
 
 const dataDir = process.env.INFRAME_DATA_DIR ?? path.join(homedir(), '.inframe');
 mkdirSync(dataDir, { recursive: true });
-const ledger = await openSqliteRecallLedger(path.join(dataDir, 'recall.sqlite'));
-const spatialLayerFS = await openSqliteSpatialLayerFS(path.join(dataDir, 'spatial-layerfs.sqlite'));
+// Both stores are independent SQLite files: open them concurrently and close
+// whichever handle did open if the other startup fails (no leaked handles).
+const { ledger, spatialLayerFS } = await openSqliteStoresInParallel(
+  () => openSqliteRecallLedger(path.join(dataDir, 'recall.sqlite')),
+  () => openSqliteSpatialLayerFS(path.join(dataDir, 'spatial-layerfs.sqlite')),
+);
 
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
