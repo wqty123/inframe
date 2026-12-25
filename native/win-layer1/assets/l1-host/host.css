@@ -933,3 +933,142 @@ input:focus-visible,
   0%, 100% { opacity: 1; }
   50% { opacity: 0; }
 }
+
+/* ---- #156 universal spatial editing chrome --------------------------------
+   Transient ONLY: these nodes exist while edit mode / a selection is active
+   (host.js spatial* functions). The default frameless ink surface stays
+   background: transparent / border: 0, so selection adds no card or hard
+   border and no node ever moves keyboard focus. */
+.l1-spatial-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483600;
+}
+
+.l1-spatial-selection { position: absolute; inset: 0; pointer-events: none; }
+
+.l1-spatial-frame {
+  position: absolute;
+  pointer-events: none;
+  outline: 1px dashed rgba(var(--l1-accent-rgb), .72);
+  outline-offset: 3px;
+}
+
+.l1-spatial-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: rgba(var(--l1-accent-rgb), .92);
+  box-shadow: 0 0 0 1px rgba(var(--host-bg-rgb), .55);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+}
+.l1-spatial-handle.is-nw { cursor: nwse-resize; }
+.l1-spatial-handle.is-se { cursor: nwse-resize; }
+.l1-spatial-handle.is-ne { cursor: nesw-resize; }
+.l1-spatial-handle.is-sw { cursor: nesw-resize; }
+.l1-spatial-handle.is-n, .l1-spatial-handle.is-s { cursor: ns-resize; }
+.l1-spatial-handle.is-e, .l1-spatial-handle.is-w { cursor: ew-resize; }
+
+.l1-spatial-curve-handle {
+  top: -24px !important;
+  left: 50% !important;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  text-align: center;
+  font-size: 13px;
+  color: rgb(var(--host-bg-rgb));
+  cursor: crosshair;
+  background: rgba(var(--l1-accent-rgb), .82);
+}
+
+.l1-spatial-marquee {
+  position: absolute;
+  border: 1px dashed rgba(var(--l1-accent-rgb), .85);
+  background: rgba(var(--l1-accent-rgb), .08);
+  pointer-events: none;
+}
+
+.l1-spatial-toolbar {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.l1-spatial-toolbar button,
+.l1-spatial-feedback button {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: rgba(var(--l1-ink-rgb), .92);
+  cursor: pointer;
+  text-shadow: 0 0 8px rgba(var(--host-bg-rgb), .65);
+}
+.l1-spatial-toolbar button:hover,
+.l1-spatial-feedback button:hover { background: rgba(var(--l1-accent-rgb), .16); }
+.l1-spatial-toolbar button.is-active { color: rgb(var(--l1-accent-rgb)); }
+
+.l1-spatial-hint {
+  font-size: 10px;
+  color: rgba(var(--l1-ink-rgb), .72);
+  padding: 0 4px;
+}
+
+.l1-spatial-pin {
+  position: absolute;
+  width: 17px;
+  height: 17px;
+  line-height: 17px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgb(var(--l1-accent-rgb));
+  color: rgb(var(--host-bg-rgb));
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(var(--host-bg-rgb), .4);
+}
+
+.l1-spatial-feedback {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  background: transparent;
+  border: 0;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+.l1-spatial-feedback input {
+  min-width: 210px;
+  padding: 3px 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  font: inherit;
+  font-size: 12px;
+  color: rgb(var(--l1-ink-rgb));
+  box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);
+  text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
+}
+.l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
