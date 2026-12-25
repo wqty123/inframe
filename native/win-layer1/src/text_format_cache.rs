@@ -81,6 +81,17 @@ pub(crate) fn dpi_key(dpi: f32) -> u32 {
     }
 }
 
+/// Half-pixel grid step for layout box extents.
+pub(crate) const LAYOUT_EXTENT_STEP_PX: f32 = 0.5;
+
+/// Quantize a positive finite layout box extent onto the 0.5px grid and
+/// return it in half-pixels. Sub-pixel extent jitter during scroll/drag then
+/// lands in the same bucket and keeps hitting the shaped layout LRU instead
+/// of re-shaping on every frame. Tiny extents clamp to one half-pixel.
+pub(crate) fn quantize_layout_extent(extent: f32) -> u32 {
+    (extent * (1.0 / LAYOUT_EXTENT_STEP_PX)).round().clamp(1.0, u32::MAX as f32) as u32
+}
+
 /// Stack-allocated identity of one `IDWriteTextFormat` (proposal 34).
 ///
 /// Replaces the old DPI-only `u32` key: two text blocks on the same monitor
@@ -137,6 +148,16 @@ impl Default for TextFormatKey {
     fn default() -> Self {
         Self::for_dpi(DEFAULT_DPI)
     }
+}
+
+/// Optional per-patch typography overrides. `None` leaves the shared default:
+/// 13.0 DIPs, weight 400, upright, Segoe UI. Sizes are in DIPs (96-DPI px).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TextStyleOverride<'a> {
+    pub(crate) size_dips: Option<f32>,
+    pub(crate) weight: Option<u32>,
+    pub(crate) italic: Option<bool>,
+    pub(crate) family: Option<&'a str>,
 }
 
 fn normalize_size_tenths(size_tenths: u32) -> u32 {
@@ -262,15 +283,17 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
 ///
 /// The paint origin (rect left/top) is intentionally NOT part of the key:
 /// moving or scrolling an unchanged text block must keep using the same
-/// shaped glyph run. Width/height are stored as exact f32 bits, and text is
-/// owned by the key so unchanged text still hits after the caller's buffer is
-/// replaced (as happens on every overlay rebuild).
+/// shaped glyph run. Width/height are quantized onto a 0.5px half-pixel grid
+/// (see [`quantize_layout_extent`]) rather than exact f32 bits, so sub-pixel
+/// extent jitter while scrolling or dragging reuses the same shaped layout.
+/// Text is owned by the key so unchanged text still hits after the caller's
+/// buffer is replaced (as happens on every overlay rebuild).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TextLayoutKey {
     pub(crate) format: TextFormatKey,
     pub(crate) text: String,
-    pub(crate) max_width_bits: u32,
-    pub(crate) max_height_bits: u32,
+    pub(crate) max_width_half_px: u32,
+    pub(crate) max_height_half_px: u32,
 }
 
 impl TextLayoutKey {
@@ -293,19 +316,19 @@ impl TextLayoutKey {
         Some(Self {
             format,
             text: text.to_owned(),
-            max_width_bits: max_width.to_bits(),
-            max_height_bits: max_height.to_bits(),
+            max_width_half_px: quantize_layout_extent(max_width),
+            max_height_half_px: quantize_layout_extent(max_height),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn max_width(&self) -> f32 {
-        f32::from_bits(self.max_width_bits)
+        self.max_width_half_px as f32 * LAYOUT_EXTENT_STEP_PX
     }
 
     #[cfg(test)]
     pub(crate) fn max_height(&self) -> f32 {
-        f32::from_bits(self.max_height_bits)
+        self.max_height_half_px as f32 * LAYOUT_EXTENT_STEP_PX
     }
 }
 
@@ -426,6 +449,33 @@ impl TextFormatCache {
         };
         self.formats.borrow_mut().insert(key, format.clone());
         Some(format)
+    }
+
+    /// Resolve optional per-patch typography overrides into a normalized
+    /// cache key for `dpi`, interning the family name when present. Missing or
+    /// bogus overrides fall back to the shared default style (13.0px, weight
+    /// 400, upright, Segoe UI family id 0), exactly like [`TextFormatKey::for_dpi`].
+    pub(crate) fn style_key(&self, dpi: u32, style: TextStyleOverride<'_>) -> TextFormatKey {
+        let mut key = TextFormatKey::for_dpi(dpi);
+        if let Some(size) = style.size_dips {
+            if size.is_finite() && size > 0.0 {
+                key.size_tenths = normalize_size_tenths((size * 10.0).round().max(1.0) as u32);
+            }
+        }
+        if let Some(weight) = style.weight {
+            key.weight = normalize_weight(weight);
+        }
+        if let Some(italic) = style.italic {
+            key.style = if italic {
+                DWRITE_FONT_STYLE_ITALIC.0 as u32
+            } else {
+                DEFAULT_FONT_STYLE
+            };
+        }
+        if let Some(family) = style.family {
+            key.family_id = self.intern_family(family);
+        }
+        TextFormatKey::new(key.dpi, key.size_tenths, key.weight, key.style, key.family_id)
     }
 
     /// Shaped `IDWriteTextLayout` for `text` in a `max_width` x `max_height`
@@ -747,6 +797,104 @@ mod tests {
         let cached_again = cache.layout(key, "cache me", 200.0, 40.0, false).unwrap();
         assert_eq!(cached, cached_again);
         assert_eq!(cache.layout_len(), 1);
+    }
+
+    #[test]
+    fn layout_key_quantizes_extents_to_the_half_pixel_grid() {
+        let format = TextFormatKey::for_dpi(96);
+        // 0.1px jitter lands in the same half-pixel bucket -> same cache key.
+        let a = TextLayoutKey::new(format, "hello", 100.1, 40.1).unwrap();
+        let b = TextLayoutKey::new(format, "hello", 100.2, 40.2).unwrap();
+        assert_eq!(a, b, "sub-pixel jitter must not miss the layout LRU");
+        assert_eq!(a.max_width(), 100.0);
+        assert_eq!(a.max_height(), 40.0);
+        // A real half-pixel boundary change is still a distinct key.
+        let c = TextLayoutKey::new(format, "hello", 100.4, 40.4).unwrap();
+        assert_ne!(a, c);
+        assert_eq!(c.max_width(), 100.5);
+        assert_eq!(c.max_height(), 40.5);
+        // Quantized extents are stable across repeats and the axes are independent.
+        assert_eq!(c, TextLayoutKey::new(format, "hello", 100.4, 40.4).unwrap());
+        assert_ne!(c, TextLayoutKey::new(format, "hello", 100.4, 40.1).unwrap());
+        assert_eq!(quantize_layout_extent(0.01), 1, "tiny extents clamp to half a pixel");
+        assert_eq!(quantize_layout_extent(f32::MAX), u32::MAX);
+        assert_eq!(quantize_layout_extent(100.1) as f32 * LAYOUT_EXTENT_STEP_PX, 100.0);
+    }
+
+    #[test]
+    fn style_key_routes_optional_overrides_to_distinct_normalized_keys() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let base = cache.style_key(96, TextStyleOverride::default());
+        assert_eq!(base, TextFormatKey::for_dpi(96));
+        // Explicit default-valued overrides collapse to the default key.
+        assert_eq!(
+            cache.style_key(
+                96,
+                TextStyleOverride {
+                    size_dips: Some(13.0),
+                    weight: Some(400),
+                    italic: Some(false),
+                    family: Some("Segoe UI"),
+                },
+            ),
+            base
+        );
+        let size = cache.style_key(96, TextStyleOverride { size_dips: Some(18.5), ..Default::default() });
+        assert_eq!(size.size_tenths, 185);
+        assert_eq!(size.size_dips(), 18.5);
+        let bold = cache.style_key(96, TextStyleOverride { weight: Some(700), ..Default::default() });
+        assert_eq!(bold.weight, 700);
+        let italic = cache.style_key(96, TextStyleOverride { italic: Some(true), ..Default::default() });
+        assert_eq!(italic.style, DWRITE_FONT_STYLE_ITALIC.0 as u32);
+        let family = cache.style_key(96, TextStyleOverride { family: Some("Consolas"), ..Default::default() });
+        assert_ne!(family.family_id, DEFAULT_FAMILY_ID);
+        assert_eq!(cache.families.borrow().name(family.family_id), "Consolas");
+        // Re-interning the same family case-insensitively reuses its key.
+        assert_eq!(family, cache.style_key(96, TextStyleOverride { family: Some("  consolas "), ..Default::default() }));
+        // Bogus overrides fall back to defaults instead of poisoning the cache.
+        let bogus = cache.style_key(
+            96,
+            TextStyleOverride {
+                size_dips: Some(f32::NAN),
+                weight: Some(0),
+                italic: Some(false),
+                family: Some("   "),
+            },
+        );
+        assert_eq!(bogus, base);
+        assert_eq!(cache.style_key(96, TextStyleOverride { size_dips: Some(-4.0), ..Default::default() }), base);
+        assert_eq!(cache.style_key(96, TextStyleOverride { size_dips: Some(1.0), ..Default::default() }).size_tenths, 10);
+        assert_eq!(cache.style_key(96, TextStyleOverride { size_dips: Some(9_999.0), ..Default::default() }).size_tenths, 640);
+    }
+
+    #[test]
+    fn dwrite_layout_cache_hits_quantized_extents_and_separates_optional_styles() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let regular = cache.style_key(96, TextStyleOverride::default());
+        let a = cache.layout(regular, "hello", 100.1, 40.1, false).unwrap();
+        let jitter = cache.layout(regular, "hello", 100.2, 40.2, false).unwrap();
+        assert_eq!(a, jitter, "quantized layout key must hit under sub-pixel jitter");
+        assert_eq!(cache.layout_len(), 1);
+
+        // Optional style overrides route to distinct format + layout entries.
+        let styles = [
+            TextStyleOverride { size_dips: Some(18.5), ..Default::default() },
+            TextStyleOverride { weight: Some(700), ..Default::default() },
+            TextStyleOverride { italic: Some(true), ..Default::default() },
+            TextStyleOverride { family: Some("Consolas"), ..Default::default() },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(regular);
+        for style in styles {
+            let key = cache.style_key(96, style);
+            assert!(seen.insert(key), "each optional style override is a distinct format key");
+            let styled = cache.layout(key, "hello", 100.1, 40.1, false).unwrap();
+            assert_ne!(styled, a, "styled text must not reuse the default layout");
+        }
+        assert_eq!(cache.layout_len(), 5);
+        assert_eq!(cache.format_len(), 5);
+        // The default layout still hits after all the styled variants entered the LRU.
+        assert_eq!(a, cache.layout(regular, "hello", 100.2, 40.2, false).unwrap());
     }
 
     #[test]

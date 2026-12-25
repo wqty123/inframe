@@ -27,6 +27,18 @@ fn effective_patch_opacity(patch: &OverlayPatch) -> f32 {
     }
 }
 
+/// Per-patch typography overrides handed to both the L0 D2D and DComp text
+/// backends. `None` fields fall back to the shared defaults: 13.0px DIPs,
+/// weight 400, upright, Segoe UI.
+fn patch_text_style(patch: &OverlayPatch) -> crate::text_format_cache::TextStyleOverride<'_> {
+    crate::text_format_cache::TextStyleOverride {
+        size_dips: patch.font_size,
+        weight: patch.font_weight,
+        italic: patch.font_italic,
+        family: patch.font_family.as_deref(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn patch_from_upsert(
     id: String,
@@ -53,6 +65,10 @@ pub fn patch_from_upsert(
         anchor,
         style,
         opacity: None,
+        font_size: None,
+        font_weight: None,
+        font_italic: None,
+        font_family: None,
         leader_to,
         image_pixels: None,
         quiz,
@@ -318,6 +334,10 @@ pub fn apply_patch_operation_with_image(
             table,
             figure,
             opacity,
+            font_size,
+            font_weight,
+            font_italic,
+            font_family,
             ..
         } => {
             patches.retain(|patch| patch.id != id);
@@ -325,6 +345,10 @@ pub fn apply_patch_operation_with_image(
                 id, rect, kind, content, z_index, ttl_ms, created_at, anchor, style, leader_to, quiz, diagram,
             );
             patch.opacity = opacity;
+            patch.font_size = font_size;
+            patch.font_weight = font_weight;
+            patch.font_italic = font_italic;
+            patch.font_family = font_family;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -350,6 +374,10 @@ pub fn apply_patch_operation_with_image(
             table,
             figure,
             opacity,
+            font_size,
+            font_weight,
+            font_italic,
+            font_family,
             ..
         } => {
             patches.retain(|patch| patch.id != stream_id);
@@ -357,6 +385,10 @@ pub fn apply_patch_operation_with_image(
                 stream_id, rect, kind, content, z_index, ttl_ms, None, anchor, style, leader_to, quiz, diagram,
             );
             patch.opacity = opacity;
+            patch.font_size = font_size;
+            patch.font_weight = font_weight;
+            patch.font_italic = font_italic;
+            patch.font_family = font_family;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -383,6 +415,10 @@ pub fn apply_patch_operation_with_image(
             table,
             figure,
             opacity,
+            font_size,
+            font_weight,
+            font_italic,
+            font_family,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -403,6 +439,18 @@ pub fn apply_patch_operation_with_image(
                 }
                 if opacity.is_some() {
                     patch.opacity = opacity;
+                }
+                if font_size.is_some() {
+                    patch.font_size = font_size;
+                }
+                if font_weight.is_some() {
+                    patch.font_weight = font_weight;
+                }
+                if font_italic.is_some() {
+                    patch.font_italic = font_italic;
+                }
+                if font_family.is_some() {
+                    patch.font_family = font_family;
                 }
                 if anchor.is_some() {
                     patch.anchor = anchor;
@@ -470,6 +518,10 @@ pub fn apply_patch_operation_with_image(
             table,
             figure,
             opacity,
+            font_size,
+            font_weight,
+            font_italic,
+            font_family,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -490,6 +542,18 @@ pub fn apply_patch_operation_with_image(
                 }
                 if opacity.is_some() {
                     patch.opacity = opacity;
+                }
+                if font_size.is_some() {
+                    patch.font_size = font_size;
+                }
+                if font_weight.is_some() {
+                    patch.font_weight = font_weight;
+                }
+                if font_italic.is_some() {
+                    patch.font_italic = font_italic;
+                }
+                if font_family.is_some() {
+                    patch.font_family = font_family;
                 }
                 if let Some(ttl_ms) = ttl_ms {
                     patch.ttl_ms = Some(ttl_ms);
@@ -915,6 +979,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         apply_patch_operation(
@@ -939,6 +1007,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -977,6 +1049,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
@@ -1001,6 +1077,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         assert_eq!(patches[0].content, "a+b");
@@ -1027,6 +1107,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         assert_eq!(patches[0].content, "a+b+c");
@@ -1076,6 +1160,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
             Some(image.clone()),
         );
@@ -1101,6 +1189,10 @@ mod tests {
             live_surface: None,
             surface_mode: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             },
         );
         assert_eq!(patches[0].image_pixels, Some(image));
@@ -1149,6 +1241,10 @@ mod tests {
             anchor,
             style: None,
             opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
             leader_to: None,
             image_pixels: None,
             quiz: None,
@@ -1492,6 +1588,74 @@ mod tests {
             drained.last().unwrap().id,
             format!("c{}", PENDING_COMPONENT_MOVES_CAPACITY + 2)
         );
+    }
+
+    #[test]
+    fn font_style_fields_flow_from_paint_ops_to_patch_defaults_and_stream_updates() {
+        let mut patches = Vec::new();
+        let upsert: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "styled",
+            "rect": {"x": 0, "y": 0, "width": 120, "height": 40},
+            "kind": "text", "content": "hi",
+            "fontSize": 18.5, "fontWeight": 700, "fontItalic": true, "fontFamily": "Consolas"
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, upsert);
+        let styled = patches.iter().find(|p| p.id == "styled").unwrap();
+        assert_eq!(styled.font_size, Some(18.5));
+        assert_eq!(styled.font_weight, Some(700));
+        assert_eq!(styled.font_italic, Some(true));
+        assert_eq!(styled.font_family.as_deref(), Some("Consolas"));
+        let style = patch_text_style(styled);
+        assert_eq!(style.size_dips, Some(18.5));
+        assert_eq!(style.weight, Some(700));
+        assert_eq!(style.italic, Some(true));
+        assert_eq!(style.family, Some("Consolas"));
+
+        // Default patch: all four fields are absent and the override stays all-None.
+        let plain: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "plain",
+            "rect": {"x": 0, "y": 0, "width": 120, "height": 40},
+            "kind": "text", "content": "hi"
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, plain);
+        let plain = patches.iter().find(|p| p.id == "plain").unwrap();
+        assert_eq!(plain.font_size, None);
+        assert_eq!(plain.font_weight, None);
+        assert_eq!(plain.font_italic, None);
+        assert_eq!(plain.font_family, None);
+        assert_eq!(patch_text_style(plain), crate::text_format_cache::TextStyleOverride::default());
+        let plain_json = serde_json::to_value(plain).unwrap();
+        assert!(plain_json.get("fontSize").is_none());
+        assert!(plain_json.get("fontWeight").is_none());
+        assert!(plain_json.get("fontItalic").is_none());
+        assert!(plain_json.get("fontFamily").is_none());
+
+        // Streaming delta/ready replace supplied fields and preserve the rest.
+        let begin: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "begin", "streamId": "s",
+            "rect": {"x": 0, "y": 0, "width": 120, "height": 40},
+            "kind": "text", "content": "h", "fontSize": 22.0, "fontFamily": "Georgia"
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, begin);
+        let delta: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "delta", "streamId": "s", "fontWeight": 600
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, delta);
+        let streamed = patches.iter().find(|p| p.id == "s").unwrap();
+        assert_eq!(streamed.font_size, Some(22.0));
+        assert_eq!(streamed.font_family.as_deref(), Some("Georgia"));
+        assert_eq!(streamed.font_weight, Some(600));
+        assert_eq!(streamed.font_italic, None);
+        let ready: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "ready", "streamId": "s", "fontItalic": true
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, ready);
+        assert_eq!(patches.iter().find(|p| p.id == "s").unwrap().font_italic, Some(true));
     }
 
 }
@@ -2065,7 +2229,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2093,9 +2257,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text_with_streaming(&patch.content, qrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch));
                     } else {
-                        painter.text_with_streaming(&quiz.question, qrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch));
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2108,10 +2272,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text_with_streaming(&option.label, rrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch));
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2146,7 +2310,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
 
@@ -2227,7 +2391,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2255,9 +2419,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text_with_streaming(&patch.content, qrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch));
                     } else {
-                        painter.text_with_streaming(&quiz.question, qrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch));
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2270,10 +2434,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text_with_streaming(&option.label, rrect, text_color, opacity, streaming);
+                        painter.text_with_streaming_style(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch));
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2308,7 +2472,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming(&patch.content, rect, text_color, opacity, streaming);
+                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
                 }
             }
 

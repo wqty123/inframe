@@ -1,19 +1,28 @@
-//! Pure TSF/IME candidate-window tracking contract for Spatial Ink (issue #132).
+//! TSF/IME candidate-window tracking contract for Spatial Ink (issue #132).
 //!
 //! ## Scope (honest)
 //!
-//! This module contains **no COM/TSF calls and no HWND access**. It is the pure
-//! contract + state machine an adapter would drive from `ITfThreadMgr` /
-//! `ITfUIElementSink` / `ITfCandidateListUIElement`; the live COM implementation
-//! (sink registration, `ITfUIElement::GetRect`, the real `ImmSetCompositionWindow`)
-//! is NOT part of this change. What is fixed here is the geometry, candidate
-//! state, paging and lifecycle: the composition rect (physical screen pixels) is
-//! converted to the overlay client and clamped, candidate UI elements and their
-//! strings are only accepted while ink is active, and nothing in this path can
-//! activate the overlay, take foreground focus or move the caret/cursor (see
-//! [`ZERO_FOCUS_CONTRACT`]).
+//! The geometry, candidate state, paging and lifecycle below are pure, FFI-free
+//! and testable without a live TSF server. Behind `#[cfg(windows)]`, [`tsf_com`]
+//! adds the real COM adapters that drive the same state machine:
 //!
-//! ## Adapter mapping (for the future live implementation)
+//! * [`tsf_com::CandidateUiElementSink`] is a real COM object implementing
+//!   `ITfUIElementSink_Impl`; [`tsf_com::advise_ui_element_sink`] advises it on
+//!   the `ITfSource` of an `ITfThreadMgr`.
+//! * [`tsf_com::CandidateListElementAdapter`] forwards the
+//!   `ITfCandidateListUIElement` members to [`CandidateListUiElementBoundary`]
+//!   and pairs every returned `BSTR` with `SysFreeString` through
+//!   [`tsf_com::BstrReleaseGuard`].
+//!
+//! Still NOT wired here: host-side thread-manager startup / `Activate` call
+//! sites, `ITfUIElement::GetRect`, and the real `ImmSetCompositionWindow` call.
+//! What is fixed is the geometry, candidate state, paging and lifecycle: the
+//! composition rect (physical screen pixels) is converted to the overlay client
+//! and clamped, candidate UI elements and their strings are only accepted while
+//! ink is active, and nothing in this path can activate the overlay, take
+//! foreground focus or move the caret/cursor (see [`ZERO_FOCUS_CONTRACT`]).
+//!
+//! ## Adapter mapping (implemented by [`tsf_com`] on Windows)
 //!
 //! ```text
 //! ITfUIElementSink::BeginUIElement(id, pbShow)
@@ -43,8 +52,10 @@
 //! `ImmSetCompositionWindow`; IMM32 has no UI-element sink, so the OS candidate
 //! list still draws and is not captured or suppressed here.
 
+use serde::{Deserialize, Serialize};
+
 /// A physical-pixel rectangle; `right`/`bottom` are exclusive.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImeRect {
     pub left: i32,
     pub top: i32,
@@ -112,7 +123,7 @@ impl ImeRect {
 }
 
 /// A client-relative physical-pixel point (the `ptCurrentPos` analogue).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImePoint {
     pub x: i32,
     pub y: i32,
@@ -158,7 +169,7 @@ pub const MAX_CANDIDATE_COUNT: usize = 512;
 /// Current candidate page: a page size plus the zero-based page index. After a
 /// `ITfCandidateListUIElement` sync the size is the largest `GetPageIndex` page
 /// span, while `current_page()` uses the exact reported page starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidatePageRange {
     pub page_size: usize,
     pub page_index: usize,
@@ -313,6 +324,66 @@ impl CandidateListUiElementBoundary for CandidateListSnapshot {
     }
 }
 
+/// One candidate row in the read-only renderer snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateEntrySnapshot {
+    /// Index into the full candidate list.
+    pub index: usize,
+    pub text: String,
+    /// This entry is the candidate currently selected by the IME.
+    pub selected: bool,
+    /// This entry is on the visible candidate page.
+    pub on_current_page: bool,
+}
+
+/// Read-only snapshot of the candidate window, directly consumable by the L0
+/// Direct2D and L1 WebView2 renderers and serde-serializable for IPC.
+///
+/// It is an owned copy: mutating it cannot affect the tracker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateWindowSnapshot {
+    /// Active UI element id; `None` until a `BeginUIElement` is admitted.
+    pub ui_element_id: Option<u32>,
+    /// All candidate strings in IME order (already copied out of their BSTRs).
+    pub candidates: Vec<String>,
+    /// One row per candidate, with selection/page flags resolved.
+    pub entries: Vec<CandidateEntrySnapshot>,
+    pub selected_index: usize,
+    pub page_index: usize,
+    pub page_size: usize,
+    pub page_count: usize,
+    /// Candidate index at which each page starts (same order as the tracker).
+    pub page_starts: Vec<usize>,
+    /// Clamped client-relative composition rect for the frameless candidate box.
+    pub client_rect: Option<ImeRect>,
+    /// Client anchor; the top-left of `client_rect`.
+    pub client_point: Option<ImePoint>,
+}
+
+impl Default for CandidateWindowSnapshot {
+    fn default() -> Self {
+        Self {
+            ui_element_id: None,
+            candidates: Vec::new(),
+            entries: Vec::new(),
+            selected_index: 0,
+            page_index: 0,
+            page_size: DEFAULT_CANDIDATE_PAGE_SIZE,
+            page_count: 0,
+            page_starts: Vec::new(),
+            client_rect: None,
+            client_point: None,
+        }
+    }
+}
+
+impl CandidateWindowSnapshot {
+    /// The entries on the visible page, in display order.
+    pub fn current_page_entries(&self) -> impl Iterator<Item = &CandidateEntrySnapshot> {
+        self.entries.iter().filter(|entry| entry.on_current_page)
+    }
+}
+
 /// `ITfUIElementSink::BeginUIElement(id, pbShow)` boundary result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeginUiElementBoundary {
@@ -424,6 +495,47 @@ impl CandidateWindowTracker {
                 &self.candidates[start..end.min(self.candidates.len())]
             }
             None => &[],
+        }
+    }
+
+    /// Read-only candidate snapshot for the L0 Direct2D / L1 WebView2 renderers.
+    /// Owned copy: no tracker state is shared or mutable through it. The
+    /// placement fields are `None` until a UI element is being tracked.
+    pub fn snapshot(&self) -> CandidateWindowSnapshot {
+        let placement = self.placement();
+        let page_start = self.page_starts.get(self.page_range.page_index).copied();
+        let page_end = page_start.map(|_| {
+            self.page_starts
+                .get(self.page_range.page_index + 1)
+                .copied()
+                .unwrap_or(self.candidates.len())
+                .min(self.candidates.len())
+        });
+        let entries = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, text)| CandidateEntrySnapshot {
+                index,
+                text: text.clone(),
+                selected: index == self.selected_index,
+                on_current_page: matches!(
+                    (page_start, page_end),
+                    (Some(start), Some(end)) if index >= start && index < end
+                ),
+            })
+            .collect();
+        CandidateWindowSnapshot {
+            ui_element_id: self.active_ui_element,
+            candidates: self.candidates.clone(),
+            entries,
+            selected_index: self.selected_index,
+            page_index: self.page_range.page_index,
+            page_size: self.page_range.page_size,
+            page_count: self.page_starts.len(),
+            page_starts: self.page_starts.clone(),
+            client_rect: placement.map(|placement| placement.client_rect),
+            client_point: placement.map(|placement| placement.client_point),
         }
     }
 
@@ -734,6 +846,234 @@ impl CandidateWindowTracker {
         self.page_starts = page_starts;
         self.page_range = CandidatePageRange { page_size, page_index };
         true
+    }
+}
+
+/// Real Windows Text Services COM adapters for the candidate contract above.
+///
+/// The sink is an actual COM object implementing `ITfUIElementSink_Impl`; the
+/// candidate-list boundary forwards to a live `ITfCandidateListUIElement`.
+/// `ITfUIElement::GetRect` / `ImmSetCompositionWindow` and host-side thread-manager
+/// startup remain outside this module.
+#[cfg(windows)]
+pub mod tsf_com {
+    use super::*;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use windows::core::{implement, Interface, Result, BOOL, BSTR};
+    use windows::Win32::Foundation::SysFreeString;
+    use windows::Win32::UI::TextServices::{
+        ITfCandidateListUIElement, ITfSource, ITfThreadMgr, ITfUIElementMgr, ITfUIElementSink,
+        ITfUIElementSink_Impl,
+    };
+
+    /// Lock the shared tracker, recovering from poison: a panic in another
+    /// tracker caller must not turn the COM sink into an abort.
+    fn lock_tracker(
+        tracker: &Mutex<CandidateWindowTracker>,
+    ) -> MutexGuard<'_, CandidateWindowTracker> {
+        tracker.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Releases a COM `BSTR` through `SysFreeString` exactly once.
+    ///
+    /// Owns the `BSTR` returned by `ITfCandidateListUIElement::GetString` until
+    /// drop. `Drop` calls the releaser and then `mem::forget`s the `BSTR`, so
+    /// its own `Drop` cannot free it a second time. Unwinding still runs this
+    /// `Drop`, so an early return or panic cannot leak the BSTR.
+    pub struct BstrReleaseGuard {
+        bstr: Option<BSTR>,
+        release: unsafe fn(&BSTR),
+    }
+
+    unsafe fn sys_free_bstr(bstr: &BSTR) {
+        unsafe { SysFreeString(bstr) };
+    }
+
+    impl BstrReleaseGuard {
+        pub fn new(bstr: BSTR) -> Self {
+            Self { bstr: Some(bstr), release: sys_free_bstr }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_release(bstr: BSTR, release: unsafe fn(&BSTR)) -> Self {
+            Self { bstr: Some(bstr), release }
+        }
+
+        /// Copy the UTF-16 text (lossy; never retains the BSTR).
+        pub fn text(&self) -> String {
+            match &self.bstr {
+                Some(bstr) => String::from_utf16_lossy(bstr),
+                None => String::new(),
+            }
+        }
+
+        /// Copy the text into a [`CandidateStringLease`] whose release hook
+        /// drops this guard. Early drop or panic then still runs `SysFreeString`.
+        pub fn into_lease(self) -> CandidateStringLease {
+            let text = self.text();
+            CandidateStringLease::with_release(text, move || drop(self))
+        }
+    }
+
+    impl Drop for BstrReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(bstr) = self.bstr.take() {
+                unsafe { (self.release)(&bstr) };
+                std::mem::forget(bstr); // released above; never double free
+            }
+        }
+    }
+
+    /// Copy a fresh COM `BSTR` into a boundary lease paired with `SysFreeString`.
+    pub fn bstr_into_lease(bstr: BSTR) -> CandidateStringLease {
+        BstrReleaseGuard::new(bstr).into_lease()
+    }
+
+    /// Live `ITfCandidateListUIElement` -> [`CandidateListUiElementBoundary`]
+    /// adapter: every method forwards to the matching COM getter.
+    pub struct CandidateListElementAdapter<'a> {
+        element: &'a ITfCandidateListUIElement,
+    }
+
+    impl<'a> CandidateListElementAdapter<'a> {
+        pub fn new(element: &'a ITfCandidateListUIElement) -> Self {
+            Self { element }
+        }
+    }
+
+    impl CandidateListUiElementBoundary for CandidateListElementAdapter<'_> {
+        fn get_count(&self) -> usize {
+            unsafe { self.element.GetCount().map(|count| count as usize).unwrap_or(0) }
+        }
+
+        fn get_string(&self, index: usize) -> Option<CandidateStringLease> {
+            let index = u32::try_from(index).ok()?;
+            let bstr = unsafe { self.element.GetString(index).ok()? };
+            Some(bstr_into_lease(bstr))
+        }
+
+        fn get_selection(&self) -> usize {
+            unsafe { self.element.GetSelection().map(|index| index as usize).unwrap_or(0) }
+        }
+
+        fn get_current_page(&self) -> usize {
+            unsafe { self.element.GetCurrentPage().map(|page| page as usize).unwrap_or(0) }
+        }
+
+        fn get_page_index(&self) -> Vec<usize> {
+            let count = self.get_count().min(MAX_CANDIDATE_COUNT);
+            if count == 0 {
+                return Vec::new();
+            }
+            let mut indexes = vec![0u32; count];
+            let mut page_count = 0u32;
+            if unsafe { self.element.GetPageIndex(&mut indexes, &mut page_count) }.is_err() {
+                return Vec::new();
+            }
+            indexes.truncate((page_count as usize).min(count));
+            indexes.into_iter().map(|index| index as usize).collect()
+        }
+    }
+
+    /// Real COM `ITfUIElementSink`: `BeginUIElement` always answers
+    /// `*pbShow = FALSE` (the OS candidate window never paints over the
+    /// frameless overlay) and drives [`CandidateWindowTracker`].
+    ///
+    /// Share the tracker with the host through [`CandidateUiElementSink::tracker`]
+    /// and render [`CandidateWindowSnapshot`] from it.
+    #[implement(ITfUIElementSink)]
+    pub struct CandidateUiElementSink {
+        tracker: Arc<Mutex<CandidateWindowTracker>>,
+    }
+
+    impl CandidateUiElementSink {
+        pub fn new(tracker: Arc<Mutex<CandidateWindowTracker>>) -> Self {
+            Self { tracker }
+        }
+
+        pub fn tracker(&self) -> Arc<Mutex<CandidateWindowTracker>> {
+            Arc::clone(&self.tracker)
+        }
+
+        /// Owned read-only candidate snapshot for the renderer.
+        pub fn snapshot(&self) -> CandidateWindowSnapshot {
+            lock_tracker(&self.tracker).snapshot()
+        }
+
+        /// Sync a candidate list directly (the `UpdateUIElement` work without
+        /// needing the manager): returns false while ink is inactive.
+        pub fn sync_candidate_list(&self, list: &ITfCandidateListUIElement) -> bool {
+            let mut tracker = lock_tracker(&self.tracker);
+            let adapter = CandidateListElementAdapter::new(list);
+            tracker.sync_candidate_list(&adapter)
+        }
+
+        /// Fetch the UI element for the active id from `manager`, cast it to
+        /// `ITfCandidateListUIElement`, and sync it. Returns false when nothing
+        /// is tracked, the manager has no such element, or the element is not a
+        /// candidate list.
+        pub fn sync_active_candidate_list(&self, manager: &ITfUIElementMgr) -> bool {
+            let id = {
+                let tracker = lock_tracker(&self.tracker);
+                if !tracker.is_ink_active() {
+                    return false;
+                }
+                match tracker.active_ui_element() {
+                    Some(id) => id,
+                    None => return false,
+                }
+            };
+            let element = match unsafe { manager.GetUIElement(id) } {
+                Ok(element) => element,
+                Err(_) => return false,
+            };
+            let list: ITfCandidateListUIElement = match element.cast() {
+                Ok(list) => list,
+                Err(_) => return false,
+            };
+            self.sync_candidate_list(&list)
+        }
+    }
+
+    impl ITfUIElementSink_Impl for CandidateUiElementSink_Impl {
+        fn BeginUIElement(&self, dwuielementid: u32, pbshow: *mut BOOL) -> Result<()> {
+            // Suppress the OS candidate window on every Begin, tracked or not.
+            if !pbshow.is_null() {
+                unsafe { *pbshow = BOOL(0) };
+            }
+            let mut tracker = lock_tracker(&self.tracker);
+            let _ = tracker.begin_ui_element_boundary(dwuielementid);
+            Ok(())
+        }
+
+        fn UpdateUIElement(&self, dwuielementid: u32) -> Result<()> {
+            let mut tracker = lock_tracker(&self.tracker);
+            let _ = tracker.update_ui_element(dwuielementid);
+            Ok(())
+        }
+
+        fn EndUIElement(&self, dwuielementid: u32) -> Result<()> {
+            let mut tracker = lock_tracker(&self.tracker);
+            let _ = tracker.end_ui_element(dwuielementid);
+            Ok(())
+        }
+    }
+
+    /// Advise the sink on the thread manager's `ITfSource` (IID
+    /// `ITfUIElementSink`) and return the cookie for [`unadvise_ui_element_sink`].
+    pub unsafe fn advise_ui_element_sink(
+        thread_mgr: &ITfThreadMgr,
+        sink: &ITfUIElementSink,
+    ) -> Result<u32> {
+        let source: ITfSource = thread_mgr.cast()?;
+        unsafe { source.AdviseSink(&ITfUIElementSink::IID, sink) }
+    }
+
+    /// Remove a previously advised UI element sink.
+    pub unsafe fn unadvise_ui_element_sink(thread_mgr: &ITfThreadMgr, cookie: u32) -> Result<()> {
+        let source: ITfSource = thread_mgr.cast()?;
+        unsafe { source.UnadviseSink(cookie) }
     }
 }
 
@@ -1265,5 +1605,341 @@ mod tests {
         tracker.deactivate();
         assert_eq!(tracker.imm32_set_composition_window(), None, "inactive ink never positions");
         assert_eq!(ZERO_FOCUS_CONTRACT.activates_overlay_window, false);
+    }
+
+    #[test]
+    fn candidate_window_snapshot_is_a_serializable_read_only_copy() {
+        let mut tracker = active_tracker();
+        assert!(tracker.begin_ui_element_boundary(3).tracked);
+        assert!(tracker.set_page_size(3));
+        assert!(tracker.set_candidates(strings(&["你", "好", "你", "们", "尼"]), 3));
+
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.ui_element_id, Some(3));
+        assert_eq!(snapshot.candidates, strings(&["你", "好", "你", "们", "尼"]));
+        assert_eq!(snapshot.selected_index, 3);
+        assert_eq!((snapshot.page_index, snapshot.page_size, snapshot.page_count), (1, 3, 2));
+        assert_eq!(snapshot.page_starts, vec![0, 3]);
+        assert_eq!(snapshot.client_rect, Some(ImeRect::new(300, 200, 420, 264)));
+        assert_eq!(snapshot.client_point, Some(ImePoint { x: 300, y: 200 }));
+        assert_eq!(snapshot.entries.len(), 5);
+        assert!(snapshot.entries[3].selected);
+        assert!(snapshot.entries[3].on_current_page);
+        assert!(!snapshot.entries[0].selected);
+        assert!(!snapshot.entries[0].on_current_page);
+        assert_eq!(
+            snapshot.current_page_entries().map(|entry| entry.text.as_str()).collect::<Vec<_>>(),
+            vec!["们", "尼"],
+        );
+
+        // Round-trips through serde_json for the L1 WebView2 wire format.
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(json.contains("\"selected_index\":3"));
+        assert!(json.contains("\"page_size\":3"));
+        let decoded: CandidateWindowSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
+
+        // Owned copy: mutating the snapshot cannot change the tracker.
+        let mut copy = snapshot.clone();
+        copy.candidates.clear();
+        copy.entries.clear();
+        assert_eq!(tracker.candidates().len(), 5);
+
+        // No UI element: no placement, but the candidate page is still described.
+        let mut idle = CandidateWindowTracker::new(0x50, VIRTUAL, (0, 0));
+        assert_eq!(idle.snapshot().client_rect, None);
+        assert_eq!(idle.snapshot().page_size, DEFAULT_CANDIDATE_PAGE_SIZE);
+        idle.set_active_composition(ImeRect::new(300, 200, 420, 264));
+        assert!(idle.set_candidates(strings(&["甲", "乙"]), 0));
+        let no_element = idle.snapshot();
+        assert_eq!(no_element.ui_element_id, None);
+        assert_eq!(no_element.client_rect, None, "placement requires a begun UI element");
+        assert_eq!(no_element.entries.len(), 2);
+        assert!(no_element.entries[0].selected);
+        assert!(no_element.entries[0].on_current_page);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tsf_com_tests {
+    use super::tsf_com::*;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use windows::core::implement;
+    use windows::core::Interface;
+    use windows::core::{BOOL, BSTR};
+    use windows::Win32::Foundation::{SysFreeString, E_NOTIMPL, E_POINTER};
+    use windows::Win32::UI::TextServices::{
+        ITfCandidateListUIElement, ITfCandidateListUIElement_Impl, ITfDocumentMgr, ITfUIElement_Impl,
+        ITfUIElementMgr, ITfUIElementSink,
+    };
+
+    const VIRTUAL: ImeRect = ImeRect::new(0, 0, 1920, 1080);
+
+    fn active_tracker() -> CandidateWindowTracker {
+        let mut tracker = CandidateWindowTracker::new(0x1234, VIRTUAL, (0, 0));
+        tracker.set_active_composition(ImeRect::new(300, 200, 420, 264));
+        tracker
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    static BSTR_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn counting_sys_free_string(bstr: &BSTR) {
+        BSTR_RELEASES.fetch_add(1, Ordering::SeqCst);
+        unsafe { SysFreeString(bstr) };
+    }
+
+    #[test]
+    fn bstr_release_guard_frees_exactly_once_on_drop_lease_and_unwind() {
+        BSTR_RELEASES.store(0, Ordering::SeqCst);
+
+        let guard = BstrReleaseGuard::with_release(BSTR::from("候选"), counting_sys_free_string);
+        assert_eq!(guard.text(), "候选");
+        drop(guard);
+        assert_eq!(BSTR_RELEASES.load(Ordering::SeqCst), 1);
+
+        let lease = BstrReleaseGuard::with_release(BSTR::from("词"), counting_sys_free_string).into_lease();
+        assert_eq!(lease.text(), "词");
+        // free_string consumes the lease: its release hook runs the guard's Drop.
+        assert_eq!(free_string(lease), "词");
+        assert_eq!(BSTR_RELEASES.load(Ordering::SeqCst), 2);
+
+        let before = BSTR_RELEASES.load(Ordering::SeqCst);
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = BstrReleaseGuard::with_release(BSTR::from("panic"), counting_sys_free_string);
+            panic!("unwind must still run the BSTR release guard");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(BSTR_RELEASES.load(Ordering::SeqCst), before + 1);
+
+        // Production path: the default releaser is SysFreeString and is safe to run.
+        let lease = bstr_into_lease(BSTR::from("默认"));
+        assert_eq!(lease.text(), "默认");
+        assert_eq!(free_string(lease), "默认");
+    }
+
+    /// A mock TSF candidate-list element so the COM boundary adapter can be
+    /// exercised against real vtable calls instead of a Rust trait object.
+    #[implement(ITfCandidateListUIElement)]
+    struct MockCandidateList {
+        candidates: Vec<String>,
+        selection: u32,
+        page_indexes: Vec<u32>,
+        current_page: u32,
+    }
+
+    impl ITfUIElement_Impl for MockCandidateList_Impl {
+        fn GetDescription(&self) -> windows::core::Result<BSTR> {
+            Ok(BSTR::from("mock candidate list"))
+        }
+        fn GetGUID(&self) -> windows::core::Result<windows::core::GUID> {
+            Ok(windows::core::GUID::from_u128(0))
+        }
+        fn Show(&self, _bshow: BOOL) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn IsShown(&self) -> windows::core::Result<BOOL> {
+            Ok(BOOL(1))
+        }
+    }
+
+    impl ITfCandidateListUIElement_Impl for MockCandidateList_Impl {
+        fn GetUpdatedFlags(&self) -> windows::core::Result<u32> {
+            Ok(0)
+        }
+        fn GetDocumentMgr(&self) -> windows::core::Result<ITfDocumentMgr> {
+            Err(windows::core::Error::from(E_NOTIMPL))
+        }
+        fn GetCount(&self) -> windows::core::Result<u32> {
+            Ok(self.candidates.len() as u32)
+        }
+        fn GetSelection(&self) -> windows::core::Result<u32> {
+            Ok(self.selection)
+        }
+        fn GetString(&self, uindex: u32) -> windows::core::Result<BSTR> {
+            self.candidates
+                .get(uindex as usize)
+                .map(|text| BSTR::from(text.as_str()))
+                .ok_or_else(|| windows::core::Error::from(E_POINTER))
+        }
+        fn GetPageIndex(
+            &self,
+            pindex: *mut u32,
+            capacity: u32,
+            pupagecnt: *mut u32,
+        ) -> windows::core::Result<()> {
+            if pupagecnt.is_null() {
+                return Err(windows::core::Error::from(E_POINTER));
+            }
+            unsafe { pupagecnt.write(self.page_indexes.len() as u32) };
+            if pindex.is_null() || capacity == 0 {
+                return Ok(());
+            }
+            for (slot, page) in self.page_indexes.iter().take(capacity as usize).enumerate() {
+                unsafe { pindex.add(slot).write(*page) };
+            }
+            Ok(())
+        }
+        fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> windows::core::Result<()> {
+            Err(windows::core::Error::from(E_NOTIMPL))
+        }
+        fn GetCurrentPage(&self) -> windows::core::Result<u32> {
+            Ok(self.current_page)
+        }
+    }
+
+    fn mock_list() -> ITfCandidateListUIElement {
+        MockCandidateList {
+            candidates: ["你", "好", "你", "们", "尼"]
+                .iter()
+                .map(|text| text.to_string())
+                .collect(),
+            selection: 3,
+            page_indexes: vec![0, 3],
+            current_page: 1,
+        }
+        .into()
+    }
+
+    #[test]
+    fn candidate_list_com_adapter_wires_count_string_selection_and_pages() {
+        let list = mock_list();
+        let adapter = CandidateListElementAdapter::new(&list);
+        assert_eq!(adapter.get_count(), 5);
+        assert_eq!(adapter.get_selection(), 3);
+        assert_eq!(adapter.get_current_page(), 1);
+        assert_eq!(adapter.get_page_index(), vec![0, 3]);
+        assert_eq!(adapter.get_string(4).expect("candidate 4").text(), "尼");
+        assert!(adapter.get_string(5).is_none(), "out-of-range GetString is None");
+
+        let mut tracker = active_tracker();
+        assert!(tracker.begin_ui_element_boundary(12).tracked);
+        assert!(tracker.sync_candidate_list(&adapter));
+        assert_eq!(tracker.candidates(), strings(&["你", "好", "你", "们", "尼"]).as_slice());
+        assert_eq!(tracker.selected_index(), 3);
+        assert_eq!(tracker.page_range(), CandidatePageRange { page_size: 3, page_index: 1 });
+        assert_eq!(tracker.current_page(), strings(&["们", "尼"]).as_slice());
+    }
+
+    #[test]
+    fn candidate_list_com_adapter_handles_an_empty_list() {
+        let list: ITfCandidateListUIElement = MockCandidateList {
+            candidates: Vec::new(),
+            selection: 0,
+            page_indexes: Vec::new(),
+            current_page: 0,
+        }
+        .into();
+        let adapter = CandidateListElementAdapter::new(&list);
+        assert_eq!(adapter.get_count(), 0);
+        assert_eq!(adapter.get_page_index(), Vec::<usize>::new());
+        assert!(adapter.get_string(0).is_none());
+    }
+
+    #[test]
+    fn ui_element_sink_com_vtable_sets_pb_show_false_and_drives_tracker() {
+        let tracker = Arc::new(Mutex::new(active_tracker()));
+        let sink: ITfUIElementSink = CandidateUiElementSink::new(Arc::clone(&tracker)).into();
+
+        let mut show = BOOL(1);
+        unsafe { sink.BeginUIElement(7, &mut show) }.unwrap();
+        assert_eq!(show.0, 0, "*pbShow must be FALSE (BOOL(0))");
+        assert_eq!(tracker.lock().unwrap().active_ui_element(), Some(7));
+        unsafe { sink.UpdateUIElement(7) }.unwrap();
+        assert!(tracker.lock().unwrap().placement().is_some());
+        unsafe { sink.EndUIElement(7) }.unwrap();
+        assert_eq!(tracker.lock().unwrap().active_ui_element(), None);
+        assert!(tracker.lock().unwrap().candidates().is_empty());
+
+        // Inactive ink: Begin still suppresses the OS window, but nothing is tracked.
+        let idle = Arc::new(Mutex::new(CandidateWindowTracker::new(2, VIRTUAL, (0, 0))));
+        let idle_sink: ITfUIElementSink = CandidateUiElementSink::new(Arc::clone(&idle)).into();
+        let mut show = BOOL(1);
+        unsafe { idle_sink.BeginUIElement(8, &mut show) }.unwrap();
+        assert_eq!(show.0, 0);
+        assert_eq!(idle.lock().unwrap().active_ui_element(), None);
+
+        // A null pbShow pointer must not crash the sink.
+        unsafe { idle_sink.BeginUIElement(9, std::ptr::null_mut()) }.unwrap();
+    }
+
+    #[test]
+    fn ui_element_sink_reads_a_candidate_list_and_snapshots_it() {
+        let tracker = Arc::new(Mutex::new(active_tracker()));
+        let sink = CandidateUiElementSink::new(Arc::clone(&tracker));
+        assert!(tracker.lock().unwrap().begin_ui_element_boundary(5).tracked);
+        let list = mock_list();
+        assert!(sink.sync_candidate_list(&list));
+        let snapshot = sink.snapshot();
+        assert_eq!(snapshot.ui_element_id, Some(5));
+        assert_eq!(snapshot.candidates, strings(&["你", "好", "你", "们", "尼"]));
+        assert_eq!(snapshot.selected_index, 3);
+        assert_eq!(snapshot.page_index, 1);
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(
+            snapshot.current_page_entries().map(|entry| entry.text.as_str()).collect::<Vec<_>>(),
+            vec!["们", "尼"],
+        );
+
+        // The COM object conversion keeps the shared tracker alive too.
+        let sink: ITfUIElementSink = sink.into();
+        assert_eq!(tracker.lock().unwrap().active_ui_element(), Some(5));
+        drop(sink);
+        assert_eq!(tracker.lock().unwrap().active_ui_element(), Some(5));
+    }
+
+    #[test]
+    fn ui_element_sink_advises_on_a_real_tsf_thread_manager_when_available() {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::TextServices::{ITfThreadMgr, CLSID_TF_ThreadMgr};
+
+        unsafe {
+            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            if !initialized {
+                eprintln!("TSF smoke skipped: CoInitializeEx failed");
+                return;
+            }
+            let thread_mgr: ITfThreadMgr = match CoCreateInstance(
+                &CLSID_TF_ThreadMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                Ok(thread_mgr) => thread_mgr,
+                Err(error) => {
+                    eprintln!("TSF smoke skipped: CoCreateInstance failed: {error:?}");
+                    CoUninitialize();
+                    return;
+                }
+            };
+            let _ = thread_mgr.Activate();
+            let tracker = Arc::new(Mutex::new(active_tracker()));
+            let rust_sink = CandidateUiElementSink::new(Arc::clone(&tracker));
+            if let Ok(manager) = thread_mgr.cast::<ITfUIElementMgr>() {
+                // No element has begun, so the manager path returns false without
+                // calling GetUIElement.
+                assert!(!rust_sink.sync_active_candidate_list(&manager));
+            }
+            let sink: ITfUIElementSink = rust_sink.into();
+            match advise_ui_element_sink(&thread_mgr, &sink) {
+                Ok(cookie) => {
+                    unadvise_ui_element_sink(&thread_mgr, cookie).expect("UnadviseSink");
+                    eprintln!("TSF smoke: AdviseSink/UnadviseSink round-trip ok (cookie {cookie})");
+                }
+                Err(error) => eprintln!("TSF smoke: AdviseSink unavailable: {error:?}"),
+            }
+            let _ = thread_mgr.Deactivate();
+            drop(sink);
+            drop(thread_mgr);
+            CoUninitialize();
+        }
     }
 }

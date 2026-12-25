@@ -24,6 +24,11 @@ import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
 import {
+  BackgroundJobTracker,
+  InteractiveBudgetGuard,
+  type InteractiveBudgetOptions,
+} from './sla-budget.js';
+import {
   InMemorySpatialLayerFS,
   type SpatialHostRef,
   type SpatialWorkspaceStatus,
@@ -137,7 +142,7 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
     }
     return undefined;
   };
-  const priority = ['intent', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
+  const priority = ['intent', 'backgroundJobs', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
   for (const field of priority) {
     if (!(field in raw) || raw[field] === undefined) continue;
     const value = raw[field];
@@ -184,13 +189,14 @@ type ObserveFieldName =
   | 'speculativeContext'
   | 'spotlight'
   | 'untrustedScreenContent'
-  | 'externalWindowActivity';
+  | 'externalWindowActivity'
+  | 'backgroundJobs';
 
 const OBSERVE_FIELD_NAMES: readonly ObserveFieldName[] = [
   'focus', 'intent', 'activeOverlays', 'recentSignalsCount', 'inputNacks', 'voiceEvents',
   'latestUtterance', 'uiEvents', 'latencyTraces', 'spatialObjects', 'visualSamples',
   'spatialWorkspaces', 'gazePronouns', 'cognitiveBlockage', 'speculativeContext', 'spotlight',
-  'untrustedScreenContent', 'externalWindowActivity',
+  'untrustedScreenContent', 'externalWindowActivity', 'backgroundJobs',
 ];
 
 /** Deterministic canonical JSON for overlay state hashing (object keys sorted). */
@@ -351,6 +357,8 @@ export interface InframeRuntimeOptions {
   readonly maxSpatialSnapshots?: number;
   /** Optional runtime → L1 host control-message sink; can also be set via setHostMessageSender. */
   readonly hostMessageSender?: HostMessageSender;
+  /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
+  readonly slaBudget?: InteractiveBudgetOptions;
 }
 
 /**
@@ -372,6 +380,10 @@ export class InframeRuntime {
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
+  /** Round17 interactive SLA guard (soft degrade at 8s by default). */
+  readonly slaGuard: InteractiveBudgetGuard;
+  /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
+  readonly backgroundJobs: BackgroundJobTracker;
 
   /** CoW snapshot history for the overlay list (L1 spatial edit bridge, issue #156). */
   private spatialSnapshotValue: SpatialSnapshotStore | null = null;
@@ -426,6 +438,11 @@ export class InframeRuntime {
     this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
+    this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
+    this.backgroundJobs = new BackgroundJobTracker({
+      clock: this.slaGuard.clock,
+      hardSlaMs: this.slaGuard.hardSlaMs,
+    });
   }
 
   /** CoW snapshot history over the runtime overlay list (issue #156 spatial bridge). */
@@ -504,6 +521,8 @@ export class InframeRuntime {
     if (this.state === 'STOPPED' || this.state === 'STOPPING') return;
     this.state = 'STOPPING';
     try {
+      // Round17: cancel/drop background jobs and clear their hard-SLA timers.
+      this.backgroundJobs.cancelAll();
       this.overlay.clear();
       this.attention.reset();
       await this.executor.preemptAndRollbackAll();
@@ -1249,6 +1268,9 @@ export class InframeRuntime {
     const spotlightForObserve = spotlight;
     const untrustedScreenContent = buildUntrustedScreenContent(candidates);
     const externalWindowActivity = this.externalWindowActivity;
+    // Round17: only materialise the field when there are actually jobs, so an idle
+    // observe (no background work) keeps its exact pre-SLA shape and token cost.
+    const backgroundJobs = this.backgroundJobs.snapshot();
 
     // Field-level revision bookkeeping (issue #114 Phase 1). Digests deliberately
     // ignore volatile wall-clock stamps (focus.ts, expiresTs, spatial lastSeenTs) so
@@ -1272,6 +1294,7 @@ export class InframeRuntime {
       spotlight: spotlightForObserve,
       ...(untrustedScreenContent ? { untrustedScreenContent } : {}),
       ...(externalWindowActivity.length > 0 ? { externalWindowActivity } : {}),
+      ...(backgroundJobs.length > 0 ? { backgroundJobs } : {}),
     });
     const overlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
     this.refreshOverlayStateRevs(allActive, overlayFieldRev);
@@ -1338,6 +1361,9 @@ export class InframeRuntime {
       putFresh('cognitiveBlockage', cognitiveBlockage, cognitiveBlockage.detected);
       putFresh('externalWindowActivity', externalWindowActivity, externalWindowActivity.length > 0);
     }
+    // Always surface live background jobs regardless of sinceRev/viewMode: their
+    // progress/completion is the only automatic notification path (no new MCP tool).
+    if (backgroundJobs.length > 0) result.backgroundJobs = backgroundJobs;
     const runtimeDiff = req.showDiff === true && this.observeDiff === undefined
       ? this.computeUiaStructuralDiff(candidates, req.maxDiffNotifications ?? 50)
       : undefined;
@@ -1363,6 +1389,20 @@ export class InframeRuntime {
     const finalResult = req.tokenBudget === undefined
       ? result
       : clampObserveEnvelopeToBudget(result, req.tokenBudget);
+    // Acknowledge only terminal entries that actually survived shaping/clamping. A job
+    // that was still running at snapshot time is kept so its completion is never lost.
+    const delivered = (finalResult as Record<string, unknown>).backgroundJobs;
+    if (Array.isArray(delivered) && delivered.length > 0) {
+      const deliveredIds = new Set<string>();
+      for (const entry of delivered) {
+        const jobId = (entry as { jobId?: unknown } | null)?.jobId;
+        if (typeof jobId === 'string') deliveredIds.add(jobId);
+      }
+      const terminalIds = backgroundJobs
+        .filter((job) => job.status !== 'running' && deliveredIds.has(job.jobId))
+        .map((job) => job.jobId);
+      if (terminalIds.length > 0) this.backgroundJobs.acknowledge(terminalIds);
+    }
     return finalResult as unknown as ObserveResult;
   }
 
@@ -1384,6 +1424,10 @@ export class InframeRuntime {
       };
     } else if (name === 'spatialObjects' && Array.isArray(value)) {
       canonical = value.map((object) => ({ ...(object as Record<string, unknown>), lastSeenTs: 0 }));
+    } else if (name === 'backgroundJobs' && Array.isArray(value)) {
+      // Elapsed time is volatile wall-clock bookkeeping; progress/status/result are
+      // the signal that must bump rev (and be re-delivered).
+      canonical = value.map((job) => ({ ...(job as Record<string, unknown>), elapsedMs: 0 }));
     }
     return createHash('sha256').update(stableJson(canonical)).digest('hex').slice(0, 32);
   }
