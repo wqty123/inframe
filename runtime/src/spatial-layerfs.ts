@@ -22,6 +22,8 @@ export interface SpatialCommit {
   readonly hostKey: string;
   readonly branch: string;
   readonly parentCommitId?: string;
+  /** Merge commits only: the merged source head, so later merges see both ancestry lines. */
+  readonly mergedSourceCommitId?: string;
   readonly label: string;
   readonly entriesHash: string;
   readonly entries: readonly SpatialWorkspaceEntry[];
@@ -61,6 +63,8 @@ export type SpatialMergeResolution = 'source' | 'target';
 export interface SpatialMergeOptions {
   /** Per-entry Agent/user decisions for the conflicts reported by a previous merge attempt. */
   readonly resolutions?: Readonly<Record<string, SpatialMergeResolution>>;
+  /** Tie-breaker for every conflict without an explicit `resolutions[entryId]` choice. */
+  readonly defaultResolution?: SpatialMergeResolution;
   readonly label?: string;
   readonly nowTs?: TimestampMs;
 }
@@ -129,6 +133,8 @@ const DEFAULT_MAX_UNDO_DEPTH = 256;
 
 /** Fixed-capacity in-memory LRU for history blob payloads (#134 proposal 8). */
 export const DEFAULT_MAX_HISTORY_BLOB_CACHE = 64;
+/** Default byte budget for the in-memory history blob LRU (64 MiB). */
+export const DEFAULT_MAX_HISTORY_BLOB_BYTES = 64 * 1024 * 1024;
 
 export interface CachedHistoryBlob {
   readonly kind: string;
@@ -194,6 +200,8 @@ export class InMemorySpatialLayerFS {
   private readonly workspaces = new Map<string, WorkspaceState>();
   protected readonly states = new Map<string, VersionedSpatialState>();
   protected readonly historyBlobs = new Map<string, CachedHistoryBlob>();
+  /** Running sum of `sizeBytes` for entries currently in `historyBlobs`. */
+  protected historyBlobCacheBytes = 0;
   /** In-memory mirror of the content-addressed `spatial_objects` entry map. */
   protected readonly entryObjects = new Map<string, SpatialWorkspaceEntry>();
   private readonly entryDigests = new WeakMap<SpatialWorkspaceEntry, { entryHash: string; semanticJson: string; objectJson: string }>();
@@ -201,12 +209,16 @@ export class InMemorySpatialLayerFS {
   constructor(
     protected readonly maxUndoDepth = DEFAULT_MAX_UNDO_DEPTH,
     protected readonly maxHistoryBlobCache = DEFAULT_MAX_HISTORY_BLOB_CACHE,
+    protected readonly maxHistoryBlobBytes = DEFAULT_MAX_HISTORY_BLOB_BYTES,
   ) {
     if (!Number.isInteger(maxUndoDepth) || maxUndoDepth <= 0) {
       throw new Error(`maxUndoDepth must be a positive integer, got ${maxUndoDepth}`);
     }
     if (!Number.isInteger(maxHistoryBlobCache) || maxHistoryBlobCache <= 0) {
       throw new Error(`maxHistoryBlobCache must be a positive integer, got ${maxHistoryBlobCache}`);
+    }
+    if (!Number.isInteger(maxHistoryBlobBytes) || maxHistoryBlobBytes <= 0) {
+      throw new Error(`maxHistoryBlobBytes must be a positive integer, got ${maxHistoryBlobBytes}`);
     }
   }
 
@@ -489,12 +501,52 @@ export class InMemorySpatialLayerFS {
     return true;
   }
 
+  /** All commits reachable from `startId`, following both the target parent and merged source. */
+  private ancestorCommitIds(startId: string): Set<string> {
+    const ancestors = new Set<string>();
+    const stack: string[] = [startId];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (ancestors.has(id)) continue;
+      ancestors.add(id);
+      const commit = this.commits.get(id);
+      if (!commit) continue;
+      if (commit.parentCommitId) stack.push(commit.parentCommitId);
+      if (commit.mergedSourceCommitId) stack.push(commit.mergedSourceCommitId);
+    }
+    return ancestors;
+  }
+
+  /** Breadth-first nearest common ancestor; parent order makes ties deterministic. */
+  private commonAncestorId(sourceHead: string, targetAncestors: ReadonlySet<string>): string | undefined {
+    const visited = new Set<string>([sourceHead]);
+    let frontier: string[] = [sourceHead];
+    while (frontier.length > 0) {
+      const next: string[] = [];
+      for (const id of frontier) {
+        const commit = this.commits.get(id);
+        if (!commit) continue;
+        const parents: Array<string | undefined> = [commit.parentCommitId, commit.mergedSourceCommitId];
+        for (const parent of parents) {
+          if (!parent || visited.has(parent)) continue;
+          if (targetAncestors.has(parent)) return parent;
+          visited.add(parent);
+          next.push(parent);
+        }
+      }
+      frontier = next;
+    }
+    return undefined;
+  }
+
   /**
    * Entry-level 3-Way merge (#134 proposal 8): merge `sourceBranch` into `targetBranch`.
-   * The common ancestor is found by walking `parentCommitId`; entries are compared by
-   * their content hash (`entry_hash`). Non-overlapping changes are auto-merged into a
-   * new commit on the target branch. Overlapping changes never overwrite anything and
-   * are returned as a structured conflict list; pass `options.resolutions` to decide.
+   * The merge base is the nearest common ancestor over both the target-parent and
+   * merged-source ancestry. Entries are compared by semantic entry JSON (timestamps
+   * excluded), and non-overlapping changes are auto-merged into a new commit on the
+   * target branch. Overlapping changes never overwrite anything: a stable (entryId-
+   * sorted) conflict list is returned; pass `options.resolutions` or
+   * `options.defaultResolution` to decide.
    */
   merge(hostKey: string, sourceBranch: string, targetBranch: string, options: SpatialMergeOptions = {}): SpatialMergeResult {
     this.ensureHostLoaded(hostKey);
@@ -518,22 +570,13 @@ export class InMemorySpatialLayerFS {
       return { ...blocked, reason: 'target-has-uncommitted-changes' };
     }
 
-    const targetAncestors = new Set<string>();
-    for (let id: string | undefined = targetHead; id; id = this.commits.get(id)?.parentCommitId) {
-      if (targetAncestors.has(id)) break;
-      targetAncestors.add(id);
-    }
+    const targetAncestors = this.ancestorCommitIds(targetHead);
     if (targetAncestors.has(sourceHead)) {
       return { ...blocked, ok: true, alreadyUpToDate: true };
     }
-    let baseId: string | undefined;
-    for (let id: string | undefined = sourceHead; id; id = this.commits.get(id)?.parentCommitId) {
-      if (targetAncestors.has(id)) { baseId = id; break; }
-    }
-    if (!baseId) return { ...blocked, reason: 'no-common-ancestor' };
 
     const sourceCommit = this.commits.get(sourceHead)!;
-    if (baseId === targetHead) {
+    if (this.ancestorCommitIds(sourceHead).has(targetHead)) {
       // Fast-forward: the target has no changes the source lacks.
       this.heads.set(targetKey, sourceHead);
       this.persistBranchHead(hostKey, targetBranch, sourceHead);
@@ -546,13 +589,17 @@ export class InMemorySpatialLayerFS {
         ok: true,
         alreadyUpToDate: false,
         conflicts: [],
-        baseCommitId: baseId,
+        baseCommitId: targetHead,
         sourceCommitId: sourceHead,
         targetCommitId: targetHead,
         mergeCommit: sourceCommit,
         entries: sourceCommit.entries.map(cloneEntry),
       };
     }
+    // After a merge both ancestry lines matter: without the merged source link a later
+    // merge would fall back to an older base and report false conflicts.
+    const baseId = this.commonAncestorId(sourceHead, targetAncestors);
+    if (!baseId) return { ...blocked, reason: 'no-common-ancestor' };
 
     const baseCommit = this.commits.get(baseId)!;
     const targetCommit = this.commits.get(targetHead)!;
@@ -566,6 +613,8 @@ export class InMemorySpatialLayerFS {
     ]);
     const hashOf = (entry: SpatialWorkspaceEntry | undefined): string | undefined =>
       entry ? this.entryDigest(entry).entryHash : undefined;
+    const semanticOf = (entry: SpatialWorkspaceEntry | undefined): string | undefined =>
+      entry ? this.entryDigest(entry).semanticJson : undefined;
     const picked = new Map<string, SpatialWorkspaceEntry | undefined>();
     const conflicts: SpatialMergeConflict[] = [];
     const resolutions = options.resolutions ?? {};
@@ -576,21 +625,20 @@ export class InMemorySpatialLayerFS {
       const baseHash = hashOf(baseEntry);
       const sourceHash = hashOf(sourceEntry);
       const targetHash = hashOf(targetEntry);
-      if (sourceHash === targetHash) { picked.set(entryId, targetEntry); continue; }
-      if (sourceHash === baseHash) { picked.set(entryId, targetEntry); continue; }
-      if (targetHash === baseHash) { picked.set(entryId, sourceEntry); continue; }
-      // Both branches may have made the same semantic change at different timestamps:
-      // the entry hashes differ (timestamps are part of the object address) but the
-      // entry-level semantic JSON is identical, so there is nothing to conflict over.
-      if (
-        sourceEntry && targetEntry
-        && this.entryDigest(sourceEntry).semanticJson === this.entryDigest(targetEntry).semanticJson
-      ) {
-        picked.set(entryId, targetEntry);
-        continue;
-      }
+      const baseSemantic = semanticOf(baseEntry);
+      const sourceSemantic = semanticOf(sourceEntry);
+      const targetSemantic = semanticOf(targetEntry);
+      // Compare semantic entry JSON, not entry hashes: hashes include createdTs/updatedTs,
+      // so a branch that merely re-saved unchanged content must not look modified. This
+      // also converges the same semantic edit made independently on both branches.
+      if (sourceSemantic === targetSemantic) { picked.set(entryId, targetEntry); continue; }
+      if (sourceSemantic === baseSemantic) { picked.set(entryId, targetEntry); continue; }
+      if (targetSemantic === baseSemantic) { picked.set(entryId, sourceEntry); continue; }
       // Both sides changed the same entry differently (including add/add and delete/modify).
-      const resolution = resolutions[entryId];
+      const explicit = Object.prototype.hasOwnProperty.call(resolutions, entryId)
+        ? resolutions[entryId]
+        : undefined;
+      const resolution = explicit ?? options.defaultResolution;
       if (resolution === 'source') { picked.set(entryId, sourceEntry); continue; }
       if (resolution === 'target') { picked.set(entryId, targetEntry); continue; }
       const kind: SpatialMergeConflictKind = !baseEntry
@@ -611,6 +659,8 @@ export class InMemorySpatialLayerFS {
         ...(targetEntry ? { target: cloneEntry(targetEntry) } : {}),
       });
     }
+    // Stable, branch-argument-independent conflict ordering (code-unit entryId compare).
+    conflicts.sort((a, b) => (a.entryId < b.entryId ? -1 : a.entryId > b.entryId ? 1 : 0));
     if (conflicts.length > 0) {
       return {
         ok: false,
@@ -645,7 +695,9 @@ export class InMemorySpatialLayerFS {
       };
     }
 
-    const commitId = sha256(stableStringify({ hostKey, parentCommitId: targetHead, entriesHash }));
+    // The merged source head is part of the commit preimage so two merges of different
+    // source heads with the same resulting entries keep distinct ancestry records.
+    const commitId = sha256(stableStringify({ hostKey, parentCommitId: targetHead, entriesHash, mergedSourceCommitId: sourceHead }));
     let mergeCommit = this.commits.get(commitId);
     let created = false;
     if (!mergeCommit) {
@@ -654,6 +706,7 @@ export class InMemorySpatialLayerFS {
         hostKey,
         branch: targetBranch,
         parentCommitId: targetHead,
+        mergedSourceCommitId: sourceHead,
         label: options.label ?? `merge ${sourceBranch} into ${targetBranch}`,
         entriesHash,
         entries: mergedEntries,
@@ -787,14 +840,27 @@ export class InMemorySpatialLayerFS {
     return ref;
   }
 
-  /** Insert/refresh at the MRU end and evict the oldest blobs beyond the fixed capacity. */
+  /** Insert/refresh at the MRU end; evict the oldest blobs beyond the count OR byte budget. */
   private rememberHistoryBlob(blobHash: string, blob: CachedHistoryBlob): void {
-    if (this.historyBlobs.has(blobHash)) this.historyBlobs.delete(blobHash);
+    const previous = this.historyBlobs.get(blobHash);
+    if (previous) {
+      this.historyBlobs.delete(blobHash);
+      this.historyBlobCacheBytes -= previous.sizeBytes;
+    }
+    // A single object larger than the whole budget is never cached: evicting the whole
+    // working set still would not fit it. Durable stores reload it on each read instead.
+    if (blob.sizeBytes > this.maxHistoryBlobBytes) return;
     this.historyBlobs.set(blobHash, blob);
-    while (this.historyBlobs.size > this.maxHistoryBlobCache) {
+    this.historyBlobCacheBytes += blob.sizeBytes;
+    while (
+      this.historyBlobs.size > this.maxHistoryBlobCache
+      || this.historyBlobCacheBytes > this.maxHistoryBlobBytes
+    ) {
       const oldest = this.historyBlobs.keys().next().value;
       if (oldest === undefined) break;
+      const evicted = this.historyBlobs.get(oldest);
       this.historyBlobs.delete(oldest);
+      if (evicted) this.historyBlobCacheBytes -= evicted.sizeBytes;
     }
   }
 
@@ -820,6 +886,16 @@ export class InMemorySpatialLayerFS {
 
   /** Databases override this to reload an LRU-evicted blob from `history_blobs`. */
   protected loadHistoryBlob(_blobHash: string): CachedHistoryBlob | undefined { return undefined; }
+
+  /** Current in-memory history blob cache usage, including the byte budget counters. */
+  historyBlobCacheStats(): { readonly count: number; readonly bytes: number; readonly maxCount: number; readonly maxBytes: number } {
+    return {
+      count: this.historyBlobs.size,
+      bytes: this.historyBlobCacheBytes,
+      maxCount: this.maxHistoryBlobCache,
+      maxBytes: this.maxHistoryBlobBytes,
+    };
+  }
 
   listHistoryBlobs(kind?: string, offset = 0, limit = 50): HistoryBlobPage {
     const entries = [...this.historyBlobs.entries()]
@@ -850,7 +926,7 @@ export class InMemorySpatialLayerFS {
 /** Durable single-file SQLite Spatial LayerFS. Commits are loaded eagerly so remount is a memory lookup (~50ms). */
 export async function openSqliteSpatialLayerFS(
   dbPath: string,
-  options: { readonly maxUndoDepth?: number; readonly maxHistoryBlobCache?: number } = {},
+  options: { readonly maxUndoDepth?: number; readonly maxHistoryBlobCache?: number; readonly maxHistoryBlobBytes?: number } = {},
 ): Promise<InMemorySpatialLayerFS> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(dbPath);
@@ -899,6 +975,7 @@ export async function openSqliteSpatialLayerFS(
       host_key TEXT NOT NULL,
       branch TEXT NOT NULL,
       parent_commit_id TEXT,
+      merged_source_commit_id TEXT,
       label TEXT NOT NULL,
       entries_hash TEXT NOT NULL,
       entries_json TEXT NOT NULL,
@@ -929,6 +1006,12 @@ export async function openSqliteSpatialLayerFS(
     CREATE INDEX IF NOT EXISTS history_blobs_kind_created ON history_blobs(kind, created_ts DESC);
   `);
 
+  // Older databases predate merge ancestry: add the nullable column in place.
+  const commitColumns = db.prepare('PRAGMA table_info(spatial_commits)').all() as Array<{ name: string }>;
+  if (!commitColumns.some((column) => column.name === 'merged_source_commit_id')) {
+    db.exec('ALTER TABLE spatial_commits ADD COLUMN merged_source_commit_id TEXT');
+  }
+
   // Reuse prepared statements (issue #105): db.prepare() per commit/state/blob call
   // recompiled SQL on every hot-path write.
   const stmtCache = new Map<string, ReturnType<typeof db.prepare>>();
@@ -942,8 +1025,8 @@ export async function openSqliteSpatialLayerFS(
   };
   const SQL = {
     insertCommit: `INSERT OR IGNORE INTO spatial_commits
-      (commit_id, host_key, branch, parent_commit_id, label, entries_hash, entries_json, created_ts)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      (commit_id, host_key, branch, parent_commit_id, merged_source_commit_id, label, entries_hash, entries_json, created_ts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     insertObject: 'INSERT OR IGNORE INTO spatial_objects (entry_hash, op_json) VALUES (?, ?)',
     selectObject: 'SELECT op_json FROM spatial_objects WHERE entry_hash = ?',
     upsertHead: `INSERT INTO spatial_heads (host_key, branch, commit_id) VALUES (?, ?, ?)
@@ -974,6 +1057,7 @@ export async function openSqliteSpatialLayerFS(
     host_key: string;
     branch: string;
     parent_commit_id: string | null;
+    merged_source_commit_id: string | null;
     label: string;
     entries_hash: string;
     entries_json: string;
@@ -1006,6 +1090,7 @@ export async function openSqliteSpatialLayerFS(
         hostKey: row.host_key,
         branch: row.branch,
         ...(row.parent_commit_id ? { parentCommitId: row.parent_commit_id } : {}),
+        ...(row.merged_source_commit_id ? { mergedSourceCommitId: row.merged_source_commit_id } : {}),
         label: row.label,
         entriesHash: row.entries_hash,
         entries,
@@ -1068,6 +1153,7 @@ export async function openSqliteSpatialLayerFS(
           commit.hostKey,
           commit.branch,
           commit.parentCommitId ?? null,
+          commit.mergedSourceCommitId ?? null,
           commit.label,
           commit.entriesHash,
           manifestJson,
@@ -1220,5 +1306,5 @@ export async function openSqliteSpatialLayerFS(
   // Host-scoped lazy loading (issue #105): opening the DB no longer parses every
   // persisted commit JSON; rows load on the first access for their hostKey, and
   // full listings load all hosts once.
-  return new SqliteSpatialLayerFS(options.maxUndoDepth, options.maxHistoryBlobCache);
+  return new SqliteSpatialLayerFS(options.maxUndoDepth, options.maxHistoryBlobCache, options.maxHistoryBlobBytes);
 }

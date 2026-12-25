@@ -259,6 +259,9 @@ const observeOutputSchema = z.object({
   diffFallback: z.boolean().optional(),
   diffOccupation: z.number().optional(),
   externalWindowActivity: z.unknown().optional(),
+  // Issue #114 whole-envelope token clamp markers.
+  envelopeTruncated: z.boolean().optional(),
+  envelopeTokenBudget: z.number().int().positive().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);

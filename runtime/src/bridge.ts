@@ -5,7 +5,7 @@ import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextp
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
-import { AttentionEngine, buildAttentionSpotlight, diffUiaSnapshots } from './attention.js';
+import { AttentionEngine, buildAttentionSpotlight, diffUiaSnapshots, estimateTokens } from './attention.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import { applyLiveSurfaceDissolved, applyLiveSurfaceState, copyLiveSurfaceSpec, parseLiveSurfaceEvent, type LiveSurfaceEventUpdate, type LiveSurfaceSpec } from './live-surface-state.js';
 import { ReversibleExecutor } from './executor.js';
@@ -45,6 +45,100 @@ import type {
   UiaStructuralDiff,
 } from './types.js';
 
+/**
+ * Issue #114 whole-envelope closure: buildAttentionSpotlight already enforces its
+ * own budget, but the complete observe response also carries untrusted metadata
+ * and diff fields. When the caller supplies tokenBudget, clamp the ENTIRE JSON
+ * envelope to that budget; preserve ts/rev/viewMode and the focused spotlight
+ * first, then drop/shrink lower-priority fields. Idle (already under budget) is
+ * returned by identity with no marker or extra work.
+ */
+export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(raw: T, budget: number): T {
+  const limit = Math.max(0, Math.floor(budget));
+  if (estimateTokens(raw) <= limit) return raw;
+  const base: Record<string, unknown> = {};
+  for (const key of ['ts', 'rev', 'viewMode'] as const) if (key in raw) base[key] = raw[key];
+  const markerFits = estimateTokens({ ...base, envelopeTruncated: true, envelopeTokenBudget: limit }) <= limit;
+  const marker: Record<string, unknown> = markerFits ? { envelopeTruncated: true, envelopeTokenBudget: limit } : {};
+  const fits = (fields: Record<string, unknown>): boolean => estimateTokens({ ...fields, ...marker }) <= limit;
+  if (!fits(base)) return base as T;
+  const out: Record<string, unknown> = { ...base };
+  const fitArray = (field: string, value: readonly unknown[]): unknown[] | undefined => {
+    if (fits({ ...out, [field]: value })) return value as unknown[];
+    let lo = 0; let hi = value.length - 1; let best = -1;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (fits({ ...out, [field]: value.slice(0, mid + 1) })) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best >= 0 ? value.slice(0, best + 1) : undefined;
+  };
+  const fitUntrusted = (value: Record<string, unknown>): unknown | undefined => {
+    const items = value.items;
+    if (!Array.isArray(items)) return fits({ ...out, untrustedScreenContent: value }) ? value : undefined;
+    const wrapped = (prefix: unknown[], truncated: boolean) => ({ ...value, items: prefix, itemCount: prefix.length, ...(truncated ? { truncated: true as const } : {}) });
+    if (fits({ ...out, untrustedScreenContent: value })) return value;
+    const empty = wrapped([], true);
+    if (!fits({ ...out, untrustedScreenContent: empty })) return undefined;
+    let lo = 0; let hi = items.length - 1; let best = -1;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (fits({ ...out, untrustedScreenContent: wrapped(items.slice(0, mid + 1), true) })) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return wrapped(best >= 0 ? items.slice(0, best + 1) : [], true);
+  };
+  const fitSpotlight = (value: Record<string, unknown>): unknown | undefined => {
+    const spot = JSON.parse(JSON.stringify(value)) as Record<string, any>;
+    if (fits({ ...out, spotlight: spot })) return value;
+    spot.truncated = true;
+    const dropOne = (): boolean => {
+      if (spot.periphery?.windows?.length) { spot.periphery.windows.pop(); return true; }
+      if (spot.parafovea?.landmarks?.length) { spot.parafovea.landmarks.pop(); return true; }
+      if (spot.parafovea?.window?.freeMargins?.length) { spot.parafovea.window.freeMargins.pop(); return true; }
+      if (spot.fovea?.controls?.length) { spot.fovea.controls.pop(); return true; }
+      if (spot.fovea?.texts?.length) { spot.fovea.texts.pop(); return true; }
+      return false;
+    };
+    while (!fits({ ...out, spotlight: spot })) {
+      if (!dropOne()) break;
+      if (typeof spot.usedTokens === 'number') spot.usedTokens = estimateTokens(spot);
+    }
+    if (fits({ ...out, spotlight: spot })) {
+      if (typeof spot.usedTokens === 'number') spot.usedTokens = estimateTokens(spot);
+      if (fits({ ...out, spotlight: spot })) return spot;
+    }
+    // The tightest ring budgets (e.g. 80 total) need the spotlight skeleton itself
+    // to shrink. Preserve budget.total (existing contract) and empty rings first,
+    // then fall back to the smallest budget-bearing skeleton.
+    const budgetOnly = value.budget ?? spot.budget;
+    const skeletons: Record<string, unknown>[] = [
+      {
+        budget: budgetOnly,
+        fovea: { texts: [], controls: [] },
+        parafovea: { window: { freeMargins: [] }, landmarks: [] },
+        periphery: { windows: [] },
+        truncated: true,
+      },
+      { budget: budgetOnly, truncated: true },
+      { budget: budgetOnly },
+    ];
+    for (const skeleton of skeletons) {
+      if (fits({ ...out, spotlight: skeleton })) return skeleton;
+    }
+    return undefined;
+  };
+  const priority = ['intent', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
+  for (const field of priority) {
+    if (!(field in raw) || raw[field] === undefined) continue;
+    const value = raw[field];
+    let accepted: unknown;
+    if (field === 'spotlight' && value !== null && typeof value === 'object' && !Array.isArray(value)) accepted = fitSpotlight(value as Record<string, unknown>);
+    else if (field === 'untrustedScreenContent' && value !== null && typeof value === 'object' && !Array.isArray(value)) accepted = fitUntrusted(value as Record<string, unknown>);
+    else if (Array.isArray(value)) accepted = fitArray(field, value);
+    else accepted = fits({ ...out, [field]: value }) ? value : undefined;
+    if (accepted !== undefined) out[field] = accepted;
+  }
+  return (markerFits ? { ...out, ...marker } : out) as T;
+}
 export type RuntimeState = 'STOPPED' | 'STARTING' | 'ACTIVE' | 'PAUSED' | 'STOPPING';
 
 /**
@@ -941,7 +1035,10 @@ export class InframeRuntime {
     }
     // WindowInputMonitor activity is a one-shot reminder: included above, then cleared.
     this.externalWindowActivity = [];
-    return result as unknown as ObserveResult;
+    const finalResult = req.tokenBudget === undefined
+      ? result
+      : clampObserveEnvelopeToBudget(result, req.tokenBudget);
+    return finalResult as unknown as ObserveResult;
   }
 
   /** Field-specific digest; volatile wall-clock fields are normalized out. */

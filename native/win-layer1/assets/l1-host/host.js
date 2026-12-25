@@ -731,7 +731,7 @@
 
   function renderTable(component) {
     const spec = normalizeTable(component);
-    const wrap = el('div', 'l1-table-wrap l1-interactive');
+    const wrap = el('div', 'l1-table-wrap l1-interactive l1-surface');
     if (!spec.columns.length) {
       wrap.appendChild(el('div', 'l1-error', 'table payload contains no columns'));
       return wrap;
@@ -1024,7 +1024,7 @@
     // Figure payloads are size-capped (issue #97): a multi-MB data URL would stall
     // the compositor and is rejected rather than partially decoded.
     const content = rawContent.length > SANITIZE_LIMITS.imageChars ? '' : rawContent;
-    const wrap = el('div', 'l1-figure');
+    const wrap = el('div', 'l1-figure l1-surface');
     const img = document.createElement('img');
     img.alt = String(spec.alt ?? spec.caption ?? component.content ?? 'figure');
     let imageError = '';
@@ -1072,7 +1072,7 @@
   function renderMath(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const tex = String(component.math ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
-    const wrap = el('div', 'l1-math');
+    const wrap = el('div', 'l1-math l1-surface');
     if (!tex.trim()) {
       wrap.appendChild(el('div', 'l1-error', 'empty KaTeX payload'));
       return wrap;
@@ -1132,7 +1132,7 @@
   function renderMermaid(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const rawCode = String(component.mermaid ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
-    const wrap = el('div', 'l1-mermaid');
+    const wrap = el('div', 'l1-mermaid l1-surface');
     if (!rawCode.trim()) {
       wrap.appendChild(el('div', 'l1-error', 'empty Mermaid payload'));
       return wrap;
@@ -1164,7 +1164,7 @@
   }
 
   function renderText(component) {
-    const node = el('div', 'l1-body-text');
+    const node = el('div', 'l1-body-text l1-surface');
     appendRichText(node, String(component.content ?? '').slice(0, SANITIZE_LIMITS.textChars));
     return node;
   }
@@ -1338,7 +1338,7 @@
 
   function renderLiveSurface(component) {
     const spec = isPlainObject(component.liveSurface) ? component.liveSurface : isPlainObject(component.live_surface) ? component.live_surface : {};
-    const wrap = el('div', 'l1-live-surface l1-interactive');
+    const wrap = el('div', 'l1-live-surface l1-interactive l1-surface');
     const canvas = el('canvas', 'l1-live-canvas');
     // Unified geometry (issue #113): reuse rectFor()/cssRect() so the canvas CSS
     // box comes from the same DPR-corrected rect as every other component. The
@@ -1567,7 +1567,7 @@
       case 'mermaid':
         return renderMermaid(component);
       case 'html_fragment': {
-        const node = el('div', 'l1-html-fragment l1-interactive');
+        const node = el('div', 'l1-html-fragment l1-interactive l1-surface');
         node.innerHTML = sanitizeHtml(component.diagram?.content ?? component.figure?.content ?? component.content);
         return node;
       }
@@ -1583,7 +1583,7 @@
         if (component.diagram?.format === 'katex') return renderMath(component);
         if (component.diagram?.format === 'svg') return renderFigure(component);
         if (component.diagram?.format === 'html_fragment') {
-          const node = el('div', 'l1-html-fragment l1-interactive');
+          const node = el('div', 'l1-html-fragment l1-interactive l1-surface');
           node.innerHTML = sanitizeHtml(component.diagram.content ?? component.figure?.content ?? component.content);
           return node;
         }
@@ -1642,6 +1642,8 @@
     const section = el('section', `l1-component l1-type-${component.type}`);
     section.dataset.componentId = component.id;
     section.dataset.componentType = component.type;
+    // Issue #99 default: frameless ink for every component root (no card box).
+    section.classList.add('l1-frameless');
     section.__l1LayoutTransform = { x: 0, y: 0 };
     section.__l1DragDx = 0;
     section.__l1DragDy = 0;
@@ -1862,6 +1864,30 @@
   const COMPONENT_DRAG_SLOP = 2;
   let componentDrag = null;
 
+  // The WebView2 host spans the full virtual desktop with the virtual origin
+  // already subtracted (protocol.md §5), so the CSS viewport IS the multi-monitor
+  // bound in page space. clampDragToViewport keeps a dropped component wholly
+  // on-screen for every monitor arrangement (including monitors left/above the
+  // primary). Oversized components pin to the top-left instead of overflowing.
+  // <l1-drag-clamp-pure>
+  function clampDragToViewport(dx, dy, originLeft, originTop, width, height, bounds) {
+    const viewportW = bounds && Number(bounds.width) > 0 ? Number(bounds.width) : 0;
+    const viewportH = bounds && Number(bounds.height) > 0 ? Number(bounds.height) : 0;
+    if (!(viewportW > 0) || !(viewportH > 0)) return { dx, dy };
+    const maxLeft = Math.max(0, viewportW - Math.max(0, Number(width) || 0));
+    const maxTop = Math.max(0, viewportH - Math.max(0, Number(height) || 0));
+    const left = Math.min(maxLeft, Math.max(0, originLeft + dx));
+    const top = Math.min(maxTop, Math.max(0, originTop + dy));
+    return { dx: left - originLeft, dy: top - originTop };
+  }
+  // </l1-drag-clamp-pure>
+
+  function dragViewportBounds() {
+    const width = finiteNumber(window.innerWidth) || finiteNumber(document.documentElement?.clientWidth) || 0;
+    const height = finiteNumber(window.innerHeight) || finiteNumber(document.documentElement?.clientHeight) || 0;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+
   function applyComponentTransform(node) {
     const layout = node.__l1LayoutTransform && Number.isFinite(node.__l1LayoutTransform.x) && Number.isFinite(node.__l1LayoutTransform.y)
       ? node.__l1LayoutTransform
@@ -1961,8 +1987,17 @@
       return;
     }
     const dpr = drag.dpr || 1;
-    const dx = Math.round((drag.latestX - drag.startX) * dpr);
-    const dy = Math.round((drag.latestY - drag.startY) * dpr);
+    const clamped = clampDragToViewport(
+      drag.latestX - drag.startX,
+      drag.latestY - drag.startY,
+      drag.originLeft,
+      drag.originTop,
+      drag.boxWidth,
+      drag.boxHeight,
+      dragViewportBounds(),
+    );
+    const dx = Math.round(clamped.dx * dpr);
+    const dy = Math.round(clamped.dy * dpr);
     const node = drag.node;
     const component = drag.component;
     const before = componentPhysicalRect(component);
@@ -2032,6 +2067,9 @@
     if (!node || node.classList.contains('is-layout-hidden')) return;
     const component = state.components.get(node.dataset.componentId ?? '');
     if (!component) return;
+    // Origin of the drag in page CSS pixels. The full box (origin + size) is
+    // clamped against the viewport on every move and again at drop (issue #99).
+    const box = node.getBoundingClientRect();
     // A fresh drag supersedes any pending-drop stale-sync guard.
     clearPendingDrop(node, component);
     const dpr = layoutScale(component);
@@ -2044,6 +2082,10 @@
       startY: event.clientY,
       latestX: event.clientX,
       latestY: event.clientY,
+      originLeft: box.left,
+      originTop: box.top,
+      boxWidth: box.width,
+      boxHeight: box.height,
       moved: false,
       raf: 0,
       captured: false,
@@ -2051,6 +2093,10 @@
     node.__l1DragDx = 0;
     node.__l1DragDy = 0;
     node.classList.add('l1-dragging');
+    // Zero-focus: preventDefault suppresses the browser's default focus move and
+    // text selection before pointer capture starts. The drag path never moves
+    // focus, selects text or activates a window; focus stays where the host left it.
+    event.preventDefault();
     // Pointer capture keeps the drag alive when the pointer outruns the
     // component; the window listeners below are the fallback when capture is
     // unavailable (synthetic SendMouseInput pointers can reject it).
@@ -2060,9 +2106,6 @@
         componentDrag.captured = true;
       }
     } catch {}
-    // Zero-focus trick: preventDefault stops the browser from moving focus or
-    // selection; no focus()/window focus call is ever made during a drag.
-    event.preventDefault();
   }
 
   function onComponentDragPointerMove(event) {
@@ -2071,14 +2114,17 @@
     if (drag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
     drag.latestX = event.clientX;
     drag.latestY = event.clientY;
-    const dx = drag.latestX - drag.startX;
-    const dy = drag.latestY - drag.startY;
+    const rawDx = drag.latestX - drag.startX;
+    const rawDy = drag.latestY - drag.startY;
     if (!drag.moved) {
-      if (Math.hypot(dx, dy) < COMPONENT_DRAG_SLOP) return;
+      if (Math.hypot(rawDx, rawDy) < COMPONENT_DRAG_SLOP) return;
       drag.moved = true;
     }
-    drag.node.__l1DragDx = dx;
-    drag.node.__l1DragDy = dy;
+    const clamped = clampDragToViewport(
+      rawDx, rawDy, drag.originLeft, drag.originTop, drag.boxWidth, drag.boxHeight, dragViewportBounds(),
+    );
+    drag.node.__l1DragDx = clamped.dx;
+    drag.node.__l1DragDy = clamped.dy;
     if (!drag.raf) {
       drag.raf = requestAnimationFrame(() => {
         drag.raf = 0;
@@ -2113,6 +2159,11 @@
     window.addEventListener('pointermove', onComponentDragPointerMove, { passive: false });
     window.addEventListener('pointerup', onComponentDragPointerUp);
     window.addEventListener('pointercancel', onComponentDragPointerCancel);
+    // Native image/link drags would move a ghost cursor instead of the component;
+    // the pointer-capture drag above owns the whole gesture (issue #99).
+    root.addEventListener('dragstart', (event) => {
+      if (event.target instanceof Element && event.target.closest('.l1-component')) event.preventDefault();
+    });
     window.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !componentDrag) return;
       if (event.cancelable) event.preventDefault();
