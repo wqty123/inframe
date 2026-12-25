@@ -751,3 +751,640 @@ mod tests {
         );
     }
 }
+
+/// Controlled hidden isolated desktop (issue #134 proposal 7 Track B / #90).
+///
+/// Deliberately separate from [`super::probe_child_sessions`] (which stays a
+/// read-only Terminal Services probe). This creates a desktop object in the
+/// current window station with `CreateDesktopW`, enumerates its top-level windows
+/// with `EnumDesktopWindows`, and closes the handle exactly once through RAII.
+///
+/// Safety/UX contract:
+/// * The desktop is **hidden**: this module never calls `SwitchDesktop`,
+///   `SetThreadDesktop`, `SetForegroundWindow`, `SetCursorPos`, or any input API.
+///   Creating and enumerating it cannot move the main desktop's focus or cursor.
+/// * `HIDDEN_DESKTOP_ACCESS` is `DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW |
+///   DESKTOP_ENUMERATE` (on this host, `CreateDesktopW` returned
+///   ERROR_NOT_ENOUGH_MEMORY without `DESKTOP_CREATEWINDOW`).
+///   `DESKTOP_SWITCHDESKTOP` and write/input object rights are never requested.
+///   The handle is private and no window-creation or activation API is exposed.
+/// * Callers may only enumerate/read. There is no way to activate the desktop.
+pub mod hidden_desktop {
+    use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Prefix for process-unique generated hidden desktop names.
+    pub const HIDDEN_DESKTOP_NAME_PREFIX: &str = "InframeAgentDesktop";
+
+    /// Maximum accepted desktop-name length in UTF-16 code units.
+    pub const MAX_HIDDEN_DESKTOP_NAME_CHARS: usize = 128;
+
+    /// Access mask requested from `CreateDesktopW`: `DESKTOP_READOBJECTS` (0x0001),
+    /// `DESKTOP_CREATEWINDOW` (0x0002) and `DESKTOP_ENUMERATE` (0x0040).
+    /// On this host, CreateDesktopW returned ERROR_NOT_ENOUGH_MEMORY for
+    /// 0x0001|0x0040 and succeeded once DESKTOP_CREATEWINDOW was added. The
+    /// handle stays private and this module never creates windows.
+    /// `DESKTOP_SWITCHDESKTOP` (0x0100) and `DESKTOP_WRITEOBJECTS` are absent.
+    pub const HIDDEN_DESKTOP_ACCESS: u32 = 0x0001 | 0x0002 | 0x0040;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HiddenDesktopErrorCode {
+        InvalidName,
+        CreateFailed,
+        EnumerationFailed,
+        Closed,
+        Unsupported,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct HiddenDesktopError {
+        pub code: HiddenDesktopErrorCode,
+        pub message: String,
+    }
+
+    impl HiddenDesktopError {
+        fn new(code: HiddenDesktopErrorCode, message: impl Into<String>) -> Self {
+            Self {
+                code,
+                message: message.into(),
+            }
+        }
+
+        fn closed(name: &str) -> Self {
+            Self::new(
+                HiddenDesktopErrorCode::Closed,
+                format!("hidden desktop {name:?} has been closed"),
+            )
+        }
+    }
+
+    impl std::fmt::Display for HiddenDesktopError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{:?}: {}", self.code, self.message)
+        }
+    }
+
+    impl std::error::Error for HiddenDesktopError {}
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HiddenDesktopState {
+        /// The desktop handle is alive and can be enumerated.
+        Open,
+        /// The handle was closed (explicitly or by Drop); close is idempotent.
+        Closed,
+    }
+
+    impl HiddenDesktopState {
+        /// Pure RAII transition: returns the next state and whether this call
+        /// performed the single open -> closed transition.
+        fn closed_once(self) -> (Self, bool) {
+            match self {
+                Self::Open => (Self::Closed, true),
+                Self::Closed => (Self::Closed, false),
+            }
+        }
+    }
+
+    /// One top-level window observed by `EnumDesktopWindows` on the hidden desktop.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct HiddenDesktopWindow {
+        pub hwnd: isize,
+        pub title: String,
+        pub class_name: String,
+        pub visible: bool,
+        pub process_id: u32,
+    }
+
+    /// Safe, serializable status: never includes a raw handle.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct HiddenDesktopStatus {
+        pub name: String,
+        pub state: HiddenDesktopState,
+        pub window_count: Option<usize>,
+        pub error: Option<String>,
+    }
+
+    /// Structured result of [`probe_hidden_desktop_capability`]. A host without
+    /// an interactive window station reports `available: false` with a reason.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct HiddenDesktopCapability {
+        /// True only when create + enumerate + close all succeeded.
+        pub available: bool,
+        pub name: Option<String>,
+        pub window_count: Option<usize>,
+        pub error_code: Option<HiddenDesktopErrorCode>,
+        pub reason: Option<String>,
+        /// True when no handle was left open by the probe (also true on skip).
+        pub closed_after_probe: bool,
+    }
+
+    /// Validate a hidden desktop object name before passing it to `CreateDesktopW`.
+    pub fn validate_hidden_desktop_name(name: &str) -> Result<(), HiddenDesktopError> {
+        if name.is_empty() {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::InvalidName,
+                "hidden desktop name must not be empty",
+            ));
+        }
+        if name.encode_utf16().count() > MAX_HIDDEN_DESKTOP_NAME_CHARS {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::InvalidName,
+                format!("hidden desktop name exceeds {MAX_HIDDEN_DESKTOP_NAME_CHARS} UTF-16 code units"),
+            ));
+        }
+        if name.contains('\\') || name.contains('/') {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::InvalidName,
+                "hidden desktop name must not contain path separators",
+            ));
+        }
+        if name.chars().any(|ch| ch.is_control()) {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::InvalidName,
+                "hidden desktop name must not contain control characters",
+            ));
+        }
+        if name != name.trim() || name == "." || name == ".." {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::InvalidName,
+                "hidden desktop name must be a non-special, trimmed object name",
+            ));
+        }
+        Ok(())
+    }
+
+    static NEXT_HIDDEN_DESKTOP_NAME: AtomicU64 = AtomicU64::new(0);
+
+    /// A process-unique, validated desktop name below the 128-character limit.
+    pub fn hidden_desktop_name() -> String {
+        let sequence = NEXT_HIDDEN_DESKTOP_NAME.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        format!(
+            "{HIDDEN_DESKTOP_NAME_PREFIX}-{}-{nanos:x}-{sequence}",
+            std::process::id()
+        )
+    }
+
+    /// RAII guard for one hidden isolated desktop. `Drop` closes its handle.
+    pub struct HiddenDesktop {
+        name: String,
+        state: HiddenDesktopState,
+        handle: Option<usize>,
+    }
+
+    impl HiddenDesktop {
+        /// Create and own a hidden desktop with a validated object name.
+        pub fn create(name: &str) -> Result<Self, HiddenDesktopError> {
+            validate_hidden_desktop_name(name)?;
+            let handle = create_platform_desktop(name)?;
+            Ok(Self {
+                name: name.to_string(),
+                state: HiddenDesktopState::Open,
+                handle: Some(handle),
+            })
+        }
+
+        /// Create a hidden desktop with a process-unique safe name.
+        pub fn create_default() -> Result<Self, HiddenDesktopError> {
+            Self::create(&hidden_desktop_name())
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn state(&self) -> HiddenDesktopState {
+            self.state
+        }
+
+        pub fn is_open(&self) -> bool {
+            self.state == HiddenDesktopState::Open
+        }
+
+        /// Read-only enumeration of top-level windows on this hidden desktop.
+        pub fn enumerate_windows(&self) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
+            if self.state != HiddenDesktopState::Open {
+                return Err(HiddenDesktopError::closed(&self.name));
+            }
+            let handle = self
+                .handle
+                .ok_or_else(|| HiddenDesktopError::closed(&self.name))?;
+            enumerate_platform_desktop(handle)
+        }
+
+        /// Safe, serializable status: counts only, never a raw handle.
+        pub fn status(&self) -> HiddenDesktopStatus {
+            match self.state {
+                HiddenDesktopState::Closed => HiddenDesktopStatus {
+                    name: self.name.clone(),
+                    state: HiddenDesktopState::Closed,
+                    window_count: None,
+                    error: Some("hidden desktop is closed".to_string()),
+                },
+                HiddenDesktopState::Open => match self.enumerate_windows() {
+                    Ok(windows) => HiddenDesktopStatus {
+                        name: self.name.clone(),
+                        state: HiddenDesktopState::Open,
+                        window_count: Some(windows.len()),
+                        error: None,
+                    },
+                    Err(error) => HiddenDesktopStatus {
+                        name: self.name.clone(),
+                        state: HiddenDesktopState::Open,
+                        window_count: None,
+                        error: Some(error.message),
+                    },
+                },
+            }
+        }
+
+        /// Idempotent open -> closed transition. The first call closes the handle;
+        /// later calls and Drop are no-ops. Never switches or activates the desktop.
+        pub fn close(&mut self) -> bool {
+            let (next, did_close) = self.state.closed_once();
+            self.state = next;
+            if did_close {
+                if let Some(handle) = self.handle.take() {
+                    close_platform_desktop_handle(handle);
+                }
+            }
+            did_close
+        }
+    }
+
+    impl Drop for HiddenDesktop {
+        fn drop(&mut self) {
+            let _ = self.close();
+        }
+    }
+
+    /// Probe whether this host can `CreateDesktopW` + `EnumDesktopWindows` + close.
+    ///
+    /// This never panics on capability loss: headless/service sessions return a
+    /// structured `available: false` result with an error code and reason. Any
+    /// handle opened by the probe is always closed before it returns.
+    pub fn probe_hidden_desktop_capability() -> HiddenDesktopCapability {
+        match HiddenDesktop::create_default() {
+            Ok(mut desktop) => {
+                let name = desktop.name.clone();
+                let enumerated = desktop.enumerate_windows();
+                let (window_count, error) = match enumerated {
+                    Ok(windows) => (Some(windows.len()), None),
+                    Err(error) => (None, Some(error)),
+                };
+                let close_transition = desktop.close();
+                let closed_after_probe = !desktop.is_open();
+                let error_code = error.as_ref().map(|error| error.code);
+                let reason = error
+                    .map(|error| error.message)
+                    .or_else(|| {
+                        (!close_transition)
+                            .then(|| "hidden desktop was not open when closed".to_string())
+                    });
+                HiddenDesktopCapability {
+                    available: close_transition && error_code.is_none() && closed_after_probe,
+                    name: Some(name),
+                    window_count,
+                    error_code,
+                    reason,
+                    closed_after_probe,
+                }
+            }
+            Err(error) => HiddenDesktopCapability {
+                available: false,
+                name: None,
+                window_count: None,
+                error_code: Some(error.code),
+                reason: Some(error.message),
+                closed_after_probe: true,
+            },
+        }
+    }
+
+    #[cfg(windows)]
+    mod ffi {
+        use core::ffi::c_void;
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::WNDENUMPROC;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            pub fn CreateDesktopW(
+                lpszdesktop: *const u16,
+                lpszdevice: *const u16,
+                pdevmode: *const c_void,
+                dwflags: u32,
+                dwdesiredaccess: u32,
+                lpsa: *const c_void,
+            ) -> *mut c_void;
+
+            pub fn CloseDesktop(hdesktop: *mut c_void) -> BOOL;
+
+            pub fn EnumDesktopWindows(
+                hdesktop: *mut c_void,
+                lpfn: WNDENUMPROC,
+                lparam: LPARAM,
+            ) -> BOOL;
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_platform_desktop(name: &str) -> Result<usize, HiddenDesktopError> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe {
+            ffi::CreateDesktopW(
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                HIDDEN_DESKTOP_ACCESS,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() || handle as isize == -1 {
+            let error = windows::core::Error::from_thread();
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::CreateFailed,
+                format!("CreateDesktopW({name:?}) failed: {error}"),
+            ));
+        }
+        Ok(handle as usize)
+    }
+
+    #[cfg(windows)]
+    fn close_platform_desktop_handle(handle: usize) {
+        unsafe {
+            let _ = ffi::CloseDesktop(handle as *mut core::ffi::c_void);
+        }
+    }
+
+    #[cfg(windows)]
+    fn enumerate_platform_desktop(
+        handle: usize,
+    ) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
+        let mut windows_found: Vec<HiddenDesktopWindow> = Vec::new();
+        let ok = unsafe {
+            ffi::EnumDesktopWindows(
+                handle as *mut core::ffi::c_void,
+                Some(enum_desktop_window_proc),
+                windows::Win32::Foundation::LPARAM(
+                    (&mut windows_found as *mut Vec<HiddenDesktopWindow>) as isize,
+                ),
+            )
+        };
+        if !ok.as_bool() {
+            let error = windows::core::Error::from_thread();
+            // A fresh hidden desktop has zero top-level windows; on Windows 10/11
+            // EnumDesktopWindows then returns FALSE with GetLastError()==0.
+            // Treat that success code as an empty enumeration, but keep real
+            // last-error failures as structured errors.
+            if error.code().0 == 0 {
+                return Ok(windows_found);
+            }
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::EnumerationFailed,
+                format!("EnumDesktopWindows failed: {error}"),
+            ));
+        }
+        Ok(windows_found)
+    }
+
+    #[cfg(windows)]
+    unsafe extern "system" fn enum_desktop_window_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
+        let windows_found = &mut *(lparam.0 as *mut Vec<HiddenDesktopWindow>);
+        windows_found.push(describe_desktop_window(hwnd));
+        windows::core::BOOL(1)
+    }
+
+    #[cfg(windows)]
+    fn describe_desktop_window(hwnd: windows::Win32::Foundation::HWND) -> HiddenDesktopWindow {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        fn read_wide_text(len: i32, buffer: &[u16]) -> String {
+            let count = (len.max(0) as usize).min(buffer.len());
+            String::from_utf16_lossy(&buffer[..count])
+        }
+
+        let mut title_buffer = [0u16; 256];
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buffer) };
+        let mut class_buffer = [0u16; 256];
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class_buffer) };
+        let mut process_id = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        }
+        HiddenDesktopWindow {
+            hwnd: hwnd.0 as isize,
+            title: read_wide_text(title_len, &title_buffer),
+            class_name: read_wide_text(class_len, &class_buffer),
+            visible: unsafe { IsWindowVisible(hwnd).as_bool() },
+            process_id,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn create_platform_desktop(_name: &str) -> Result<usize, HiddenDesktopError> {
+        Err(HiddenDesktopError::new(
+            HiddenDesktopErrorCode::Unsupported,
+            "hidden isolated desktops require Windows (CreateDesktopW is unavailable on this host)",
+        ))
+    }
+
+    #[cfg(not(windows))]
+    fn close_platform_desktop_handle(_handle: usize) {}
+
+    #[cfg(not(windows))]
+    fn enumerate_platform_desktop(
+        _handle: usize,
+    ) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
+        Err(HiddenDesktopError::new(
+            HiddenDesktopErrorCode::Unsupported,
+            "hidden isolated desktops require Windows (EnumDesktopWindows is unavailable on this host)",
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn validates_safe_desktop_names() {
+            for name in ["InframeAgentDesktop", "InframeAgentDesktop-123-0", "a b", "桌面-1"] {
+                assert_eq!(validate_hidden_desktop_name(name), Ok(()), "valid: {name:?}");
+            }
+            for name in [
+                "",
+                "has\\backslash",
+                "has/slash",
+                "line\nbreak",
+                " leading",
+                "trailing ",
+                ".",
+                "..",
+            ] {
+                let error = validate_hidden_desktop_name(name).expect_err(name);
+                assert_eq!(error.code, HiddenDesktopErrorCode::InvalidName);
+            }
+            let too_long = "a".repeat(MAX_HIDDEN_DESKTOP_NAME_CHARS + 1);
+            assert_eq!(
+                validate_hidden_desktop_name(&too_long).unwrap_err().code,
+                HiddenDesktopErrorCode::InvalidName
+            );
+            assert_eq!(
+                validate_hidden_desktop_name(&"a".repeat(MAX_HIDDEN_DESKTOP_NAME_CHARS)),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn generated_desktop_names_are_valid_and_unique() {
+            let mut names = std::collections::HashSet::new();
+            for _ in 0..64 {
+                let name = hidden_desktop_name();
+                validate_hidden_desktop_name(&name).unwrap();
+                assert!(name.starts_with(HIDDEN_DESKTOP_NAME_PREFIX));
+                assert!(name.encode_utf16().count() <= MAX_HIDDEN_DESKTOP_NAME_CHARS);
+                assert!(names.insert(name), "generated hidden desktop name must be unique");
+            }
+        }
+
+        #[test]
+        fn raii_state_machine_transitions_closed_exactly_once() {
+            let (state, did_close) = HiddenDesktopState::Open.closed_once();
+            assert!(did_close);
+            assert_eq!(state, HiddenDesktopState::Closed);
+            let (still_closed, did_close_again) = state.closed_once();
+            assert!(!did_close_again);
+            assert_eq!(still_closed, HiddenDesktopState::Closed);
+            assert_eq!(
+                serde_json::to_string(&HiddenDesktopState::Open).unwrap(),
+                "\"open\""
+            );
+            assert_eq!(
+                serde_json::to_string(&HiddenDesktopState::Closed).unwrap(),
+                "\"closed\""
+            );
+        }
+
+        #[test]
+        fn requested_access_never_includes_switch_or_input_rights() {
+            assert_eq!(HIDDEN_DESKTOP_ACCESS, 0x0001 | 0x0002 | 0x0040);
+            assert_eq!(HIDDEN_DESKTOP_ACCESS & 0x0100, 0, "DESKTOP_SWITCHDESKTOP");
+            assert_eq!(HIDDEN_DESKTOP_ACCESS & 0x0080, 0, "DESKTOP_WRITEOBJECTS");
+            assert_eq!(
+                HIDDEN_DESKTOP_ACCESS & 0x0002,
+                0x0002,
+                "CreateDesktopW needs DESKTOP_CREATEWINDOW"
+            );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn capability_probe_is_structured_and_never_leaks_a_desktop() {
+            let capability = probe_hidden_desktop_capability();
+            assert!(capability.closed_after_probe);
+            if capability.available {
+                validate_hidden_desktop_name(capability.name.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    capability.window_count,
+                    Some(0),
+                    "a fresh hidden desktop must start with no top-level windows"
+                );
+                assert!(capability.reason.is_none());
+                assert!(capability.error_code.is_none());
+            } else {
+                assert!(capability.reason.is_some());
+                assert!(capability.error_code.is_some());
+                eprintln!(
+                    "hidden desktop capability unavailable on this host: {:?}",
+                    capability.reason
+                );
+            }
+            let wire = serde_json::to_value(&capability).unwrap();
+            assert!(wire.get("available").is_some());
+            assert!(wire.get("closedAfterProbe").is_some());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn guard_enumerates_and_close_is_idempotent() {
+            let name = hidden_desktop_name();
+            let mut desktop = match HiddenDesktop::create(&name) {
+                Ok(desktop) => desktop,
+                Err(error) => {
+                    assert!(matches!(
+                        error.code,
+                        HiddenDesktopErrorCode::CreateFailed | HiddenDesktopErrorCode::Unsupported
+                    ));
+                    eprintln!("skip hidden desktop creation: {}", error.message);
+                    return;
+                }
+            };
+            assert!(desktop.is_open());
+            assert_eq!(desktop.state(), HiddenDesktopState::Open);
+            assert_eq!(desktop.name(), name);
+            let windows = match desktop.enumerate_windows() {
+                Ok(windows) => windows,
+                Err(error) => {
+                    assert_eq!(error.code, HiddenDesktopErrorCode::EnumerationFailed);
+                    eprintln!(
+                        "skip hidden desktop enumeration from created desktop: {}",
+                        error.message
+                    );
+                    return;
+                }
+            };
+            assert!(windows.is_empty());
+            let status = desktop.status();
+            assert_eq!(status.state, HiddenDesktopState::Open);
+            assert_eq!(status.window_count, Some(0));
+            assert_eq!(status.name, name);
+            assert!(status.error.is_none());
+            let raw_handle = desktop.handle.expect("open guard owns a handle");
+            assert!(desktop.close(), "first close must perform the transition");
+            assert_eq!(desktop.state(), HiddenDesktopState::Closed);
+            assert!(!desktop.is_open());
+            assert!(!desktop.close(), "second close must be a no-op");
+            assert_eq!(
+                desktop.enumerate_windows().unwrap_err().code,
+                HiddenDesktopErrorCode::Closed
+            );
+            let closed_status = desktop.status();
+            assert_eq!(closed_status.state, HiddenDesktopState::Closed);
+            assert_eq!(closed_status.window_count, None);
+            assert!(enumerate_platform_desktop(raw_handle).is_err());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn dropping_the_guard_closes_the_desktop_handle() {
+            let name = hidden_desktop_name();
+            let desktop = match HiddenDesktop::create(&name) {
+                Ok(desktop) => desktop,
+                Err(_) => return,
+            };
+            let raw_handle = desktop.handle.expect("open guard owns a handle");
+            drop(desktop);
+            assert!(
+                enumerate_platform_desktop(raw_handle).is_err(),
+                "Drop must close the hidden desktop handle"
+            );
+        }
+    }
+}

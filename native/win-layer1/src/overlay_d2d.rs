@@ -7,9 +7,6 @@
 //! rects, nearest-neighbor image blits, GDI TextOutW scratch masks). If initialization
 //! fails, callers fall back to the CPU path so the overlay can never go dark.
 
-use std::collections::HashMap;
-use std::hash::Hash;
-
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
@@ -20,17 +17,15 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory, IDWriteTextFormat,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, IDWriteFactory,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{GetDeviceCaps, HDC, LOGPIXELSY};
-use windows::core::PCWSTR;
 use windows_numerics::Vector2;
 
 use crate::protocol::{ImagePayload, OverlayPatchKind};
+use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache};
 
 fn color(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -55,58 +50,6 @@ fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
 }
 
 const BITMAP_CACHE_CAPACITY: usize = 16;
-const TEXT_FORMAT_CACHE_CAPACITY: usize = 16;
-
-/// Small bounded LRU used for both the per-monitor-DPI text formats and the decoded
-/// patch bitmaps. Entries are keyed by content identity so repeated frames never
-/// re-upload pixels or re-create DWrite formats (issue #118).
-struct LruCache<K, V> {
-    capacity: usize,
-    clock: u64,
-    entries: HashMap<K, (u64, V)>,
-}
-
-impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            clock: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    fn get(&mut self, key: &K) -> Option<V> {
-        self.clock = self.clock.wrapping_add(1);
-        let clock = self.clock;
-        let entry = self.entries.get_mut(key)?;
-        entry.0 = clock;
-        Some(entry.1.clone())
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        self.clock = self.clock.wrapping_add(1);
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-        }
-        self.entries.insert(key, (self.clock, value));
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
 
 /// Bitmap identity (issue #118): the overlay render path keys decoded bitmaps by
 /// `(patch_id, hash/frame_seq)` when the caller supplies one, and by content hash for
@@ -150,16 +93,6 @@ fn checked_payload_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(4)
 }
 
-/// Monitor DPI (from the destination DC) quantized to the cache key. Failure or a
-/// bogus value falls back to 96 DPI instead of poisoning the cache with 0.
-fn normalize_dpi(dpi: i32) -> u32 {
-    if dpi <= 0 {
-        96
-    } else {
-        dpi.clamp(48, 480) as u32
-    }
-}
-
 /// The render target and its dependent brush are bundled so both can be rebuilt
 /// together after `D2DERR_RECREATE_TARGET` (issue #118).
 struct TargetState {
@@ -170,14 +103,13 @@ struct TargetState {
 pub struct D2dPainter {
     factory: ID2D1Factory,
     target: std::cell::RefCell<TargetState>,
-    /// Per-monitor-DPI `IDWriteTextFormat` cache (issue #118): mixed-DPI desktops
-    /// previously rebuilt the format on every paint or reused one monitor's scale.
-    text_formats: std::cell::RefCell<LruCache<u32, IDWriteTextFormat>>,
+    /// Shared per-monitor-DPI `IDWriteTextFormat` LRU (issue #118/#129): mixed-DPI
+    /// desktops reuse the right scaled format instead of rebuilding one per paint.
+    text_formats: TextFormatCache,
     /// DPI of the monitor currently being painted; `text()` looks its format up here.
     active_dpi: std::cell::Cell<u32>,
     /// `(patch_id, content_key)` -> decoded GPU bitmap, cleared with the target.
     bitmaps: std::cell::RefCell<LruCache<BitmapKey, ID2D1Bitmap>>,
-    dwrite: IDWriteFactory,
 }
 
 impl D2dPainter {
@@ -188,10 +120,8 @@ impl D2dPainter {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
             let (dc_target, brush) = Self::create_target(&factory)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_formats = std::cell::RefCell::new(LruCache::new(TEXT_FORMAT_CACHE_CAPACITY));
-            if let Some(initial) = Self::build_text_format(&dwrite, 96.0) {
-                text_formats.borrow_mut().insert(96, initial);
-            }
+            let text_formats = TextFormatCache::new(dwrite);
+            let _ = text_formats.format_for_key(96);
             tracing::info!("Direct2D/DirectWrite overlay backend initialized");
             Some(Self {
                 factory,
@@ -199,7 +129,6 @@ impl D2dPainter {
                 text_formats,
                 active_dpi: std::cell::Cell::new(96),
                 bitmaps: std::cell::RefCell::new(LruCache::new(BITMAP_CACHE_CAPACITY)),
-                dwrite,
             })
         }
     }
@@ -244,40 +173,6 @@ impl D2dPainter {
         }
     }
 
-    fn build_text_format(dwrite: &IDWriteFactory, dpi: f32) -> Option<IDWriteTextFormat> {
-        unsafe {
-            // Font size scales with the real display DPI (issue #86): a fixed 13px
-            // physical size read as half-size text on 200% screens.
-            let font_size = 13.0 * (dpi / 96.0).clamp(0.75, 4.0);
-            let format = dwrite
-                .CreateTextFormat(
-                    PCWSTR::from_raw(wide("Segoe UI").as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    font_size,
-                    PCWSTR::from_raw(wide("zh-cn").as_ptr()),
-                )
-                .ok()?;
-            // Leading/near alignment (issue #86): centering every multi-line margin
-            // note produced unreadable centered blocks, violating the ink-blend
-            // typography standard — annotations read like document text now.
-            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            Some(format)
-        }
-    }
-
-    fn text_format_for(&self, dpi_key: u32) -> Option<IDWriteTextFormat> {
-        if let Some(format) = self.text_formats.borrow_mut().get(&dpi_key) {
-            return Some(format);
-        }
-        let format = Self::build_text_format(&self.dwrite, dpi_key as f32)?;
-        self.text_formats.borrow_mut().insert(dpi_key, format.clone());
-        Some(format)
-    }
-
     /// Render all patches into the backbuffer DC. Returns false when the device is lost
     /// or binding fails, so the caller can fall back to the software rasterizer.
     ///
@@ -309,7 +204,7 @@ impl D2dPainter {
         // Select the text format for the monitor that owns this DC (issue #118).
         let dpi_key = normalize_dpi(GetDeviceCaps(Some(hdc), LOGPIXELSY));
         self.active_dpi.set(dpi_key);
-        let _ = self.text_format_for(dpi_key);
+        let _ = self.text_formats.format_for_key(dpi_key);
         {
             let target = self.target.borrow();
             target.dc_target.BeginDraw();
@@ -387,7 +282,7 @@ impl D2dPainter {
         }
         self.set_brush(rgb, alpha);
         let utf16 = wide(content);
-        let Some(text_format) = self.text_format_for(self.active_dpi.get()) else {
+        let Some(text_format) = self.text_formats.format_for_key(self.active_dpi.get()) else {
             return;
         };
         let target = self.target.borrow();
