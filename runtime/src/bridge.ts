@@ -550,9 +550,85 @@ export class InframeRuntime {
     return this.sceneCandidates;
   }
 
-  /** Native WindowInputMonitor reminder, shown once on the next observe. */
+  /**
+   * Native WindowInputMonitor reminder, shown once on the next observe.
+   * Round20: a `window_closed` activity is also the automatic lifecycle teardown
+   * signal for that hwnd's per-window spatial bucket, anchored overlays and host
+   * bookkeeping. It applies immediately on ingestion so the very next observe
+   * cannot resurface ghost nodes from the dead window; live hwnds are untouched.
+   */
   ingestExternalWindowActivity(events: readonly ExternalWindowActivity[]): void {
     this.externalWindowActivity = [...events].slice(0, 8);
+    for (const event of events) {
+      if (event.reason === 'window_closed') this.releaseClosedWindow(event.hwnd, event.tsMs);
+    }
+  }
+
+  /** Drops one closed hwnd's spatial bucket, its anchored overlays and its host state. */
+  private releaseClosedWindow(hwnd: number, nowTs = Date.now()): void {
+    if (!Number.isFinite(hwnd) || hwnd <= 0) return;
+    const target = Math.trunc(hwnd);
+    const hostKeys = new Set<string>([`hwnd:${target}`]);
+    for (const [hostKey, mappedHwnd] of this.spatialHwndByHostKey) {
+      if (mappedHwnd === target) hostKeys.add(hostKey);
+    }
+    for (const host of this.spatialHostByPaintId.values()) {
+      if (host.hwnd === target) hostKeys.add(host.hostKey);
+    }
+    const closedIds: string[] = [];
+    for (const layer of this.overlay.listActive(nowTs)) {
+      if (layer.anchor) {
+        // An anchored layer belongs to exactly its anchor hwnd; never use the
+        // hostKey here because one stable document host can be shown by more
+        // than one live window.
+        if (layer.anchor.hwnd === target) closedIds.push(layer.id);
+        continue;
+      }
+      const host = this.spatialHostByPaintId.get(layer.id);
+      const semanticKeys = [layer.semantics?.sourceHostKey, layer.semantics?.targetHostKey];
+      if (host?.hwnd === target
+        || (host?.hostKey !== undefined && hostKeys.has(host.hostKey))
+        || semanticKeys.some((key) => key !== undefined && hostKeys.has(key))) {
+        closedIds.push(layer.id);
+      }
+    }
+
+    // 1) O(bucket) rbush subgraph eviction; other live buckets keep their cached
+    // tree and relation-object reference identity (no dirty marking, no rebuild).
+    this.spatialObjects.evictHwnd(target);
+
+    // 2) Remove only overlays associated with the dead hwnd. evictHwnd has
+    // already dropped their spatial nodes, so updateFromPaint is a no-op for
+    // those buckets and must not re-dirty the closed hwnd.
+    for (const id of closedIds) {
+      const layer = this.overlay.get(id);
+      const host = this.spatialHostByPaintId.get(id) ?? (layer ? this.spatialHostForPaint(layer) : undefined);
+      const removeOp: PaintOp = { op: 'remove', id };
+      this.overlay.applyFast(removeOp, nowTs);
+      this.spatialObjects.updateFromPaint(removeOp, nowTs);
+      if (host?.hostKey) {
+        this.spatialLayerFS.applyFast(host, removeOp, this.spatialBranch(host.hostKey), nowTs);
+      }
+      this.spatialHostByPaintId.delete(id);
+      this.liveSurfaceBaselines.delete(id);
+      this.overlayStateRevs.delete(id);
+      this.queueSpatialOverlayOp(removeOp);
+    }
+
+    // 3) Host bookkeeping tied to the dead hwnd. Stable document host workspaces
+    // stay reusable (and re-register on the next noteSpatialHostHwnd); only the
+    // synthetic hwnd:<n> branch cache and stale hwnd mappings are dropped.
+    for (const [hostKey, mappedHwnd] of [...this.spatialHwndByHostKey]) {
+      if (mappedHwnd === target) this.spatialHwndByHostKey.delete(hostKey);
+    }
+    for (const [id, host] of [...this.spatialHostByPaintId]) {
+      if (host.hwnd === target) this.spatialHostByPaintId.delete(id);
+    }
+    this.activeSpatialBranches.delete(`hwnd:${target}`);
+    if (this.lastSceneHwnd === target) this.lastSceneHwnd = undefined;
+    // Keep an existing CoW overlay snapshot store in sync with the removals; do
+    // not instantiate it just for cleanup.
+    if (closedIds.length > 0 && this.spatialSnapshotValue) this.syncSpatialSnapshots(nowTs);
   }
 
   /** Forward native showDiff metadata/delta to the next observe result (issue #114 Phase 2). */
