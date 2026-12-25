@@ -331,10 +331,11 @@ synthetic VK 16 transitions. No focus change is involved.
 
 **IME boundary (honest):** v1 is ASCII + `ink_key` JSON only. It does **not** claim
 Chinese input-method (IME/TSF) support: composition and candidate windows still need
-`ICoreWebView2CompositionController3::SendKeyboardInput` plus a native IMM32/TSF
-composition-window bridge, tracked in issue #98. This milestone does not route
-`VK_PROCESSKEY` composition and never calls `SetForegroundWindow` or any other
-focus-stealing hack.
+a native TSF `ITfThreadMgr` / `ITfUIElementSink` bridge (`SetCompositionWindow`),
+tracked in issue #98. `ICoreWebView2CompositionController3` is pointer/mouse/drag-drop
+only — it has **no `SendKeyboardInput` API**, and webview2-com 0.39 exposes none.
+This milestone does not route `VK_PROCESSKEY` composition and never calls
+`SetForegroundWindow` or any other focus-stealing hack.
 
 ### 4.3 Frameless ink and free drag (issue #99)
 

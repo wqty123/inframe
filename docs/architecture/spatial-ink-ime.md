@@ -17,7 +17,7 @@
 ## 设计（v2 落地时）
 
 1. **按键路径**：墨迹激活时，钩子继续吞掉 `VK_PROCESSKEY` 并把原始虚拟键转发给 L1 WebView2；由 WebView2 自身的 TSF 处理组合与候选词，不在原生侧手写拼音状态机。
-2. **输入投递**：通过 `ICoreWebView2CompositionController3::SendKeyboardInput`（webview2-com 绑定尚未暴露，需升级/生成绑定）把键事件注入 composition controller；当前 `webview2_layer.rs` 已统一虚拟桌面坐标与修饰键，可直接复用。
+2. **输入投递**：`ICoreWebView2CompositionController3` 仅覆盖指针/鼠标/拖放输入，**不存在 `SendKeyboardInput` 键盘接口**（webview2-com 0.39 绑定亦无此方法）；中文 IME 不能靠升级该绑定解决，必须走原生 TSF `ITfThreadMgr` / `ITfUIElementSink` 路线（见第 3 条）。
 3. **候选窗跟随**：原生 COM vtable 包装 `ITfThreadMgr` / `ITfUIElementSink` 跟踪组合矩形，经 `SetCompositionWindow` 相对 overlay HWND 定位候选窗；位置来源于 `spatial_ink::ink_region_rect_for()` 的墨迹光标，坐标必须为物理像素（已减虚拟桌面原点）。
 4. **生命周期**：`ink_set_active(false)`、TTL 熔断、连接断开时必须结束组合并释放 TSF/COM 引用；Esc 撤销最后一个锚点时同步取消组合。
 5. **回退**：绑定不可用或 IME 激活失败时回退到 v1 ASCII/Unicode 路径，不阻塞其它 RPC；候选窗坐标始终裁剪到虚拟桌面范围。
