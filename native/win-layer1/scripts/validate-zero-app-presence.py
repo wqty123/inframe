@@ -38,9 +38,35 @@ WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
+WS_CHILD = 0x40000000
 
 SHELL_CHROME_BITS = WS_BORDER | WS_DLGFRAME | WS_CAPTION | WS_THICKFRAME
 REQUIRED_OVERLAY_EX = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+
+# Issue #67 zero-app-presence vs. the WebView2 visual-hosting architecture.
+#
+# The L1 surface is hosted with ICoreWebView2Environment3::CreateCoreWebView2CompositionController
+# and SetRootVisualTarget (webview2_layer.rs), i.e. it is composited into the overlay's
+# DirectComposition visual tree instead of being a normal app control. WebView2 still
+# creates ONE top-level composition proxy window in its own msedgewebview2.exe process:
+# class Chrome_WidgetWin_1, titled "Inframe L1 Host". The embedder cannot turn that
+# WebView2-owned window into a WS_CHILD or suppress it; the same Chrome_WidgetWin_1
+# composition proxy with ex-style 0x8280080 is reported by other composition-mode
+# hosts. (Microsoft's CreateCoreWebView2CompositionController docs only describe
+# parentWindow/RootVisualTarget; the proxy window itself is WebView2-owned.)
+#
+# It is therefore allowed ONLY in its exact non-activating, no-taskbar, no-Alt+Tab,
+# no-shell-chrome form. These are the live style properties observed for the proxy:
+# WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
+# with WS_EX_APPWINDOW absent. Any other top-level WebView2 window (wrong class or
+# process, different visible helper, missing style bit, appwindow/shell chrome, or
+# taskbar/Alt+Tab eligibility) still fails the gate. There is no skip path.
+WEBVIEW2_PROXY_PROCESS = 'msedgewebview2.exe'
+WEBVIEW2_PROXY_CLASS = 'Chrome_WidgetWin_1'
+WEBVIEW2_PROXY_TITLE = 'Inframe L1 Host'
+WEBVIEW2_PROXY_REQUIRED_EX = (
+    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED
+)
 # OpenCV/HighGUI windows are forbidden whenever they exist: calibration must never open
 # one. Console/terminal markers are only meaningful for windows newly created during the
 # probe — a developer machine may legitimately already have a terminal open.
@@ -108,6 +134,10 @@ def enum_visible_windows(processes: dict) -> list:
             exstyle = unsigned(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))
             title = win32gui.GetWindowText(hwnd)
             class_name = win32gui.GetClassName(hwnd)
+            # Owner/parent feed the same taskbar/Alt+Tab eligibility rule Explorer uses,
+            # so the WebView2 proxy exemption cannot hide an appwindow-eligible window.
+            owner = unsigned(win32gui.GetWindow(hwnd, win32con.GW_OWNER) or 0)
+            parent = unsigned(win32gui.GetParent(hwnd) or 0)
         except Exception:
             return True
         proc = processes.get(pid, {})
@@ -118,6 +148,8 @@ def enum_visible_windows(processes: dict) -> list:
             'className': class_name,
             'style': style,
             'exStyle': exstyle,
+            'owner': owner,
+            'parent': parent,
             'processName': proc.get('name', ''),
             'inframeOwned': is_inframe_process(proc),
         })
@@ -182,7 +214,51 @@ def window_public_shape(window: dict) -> dict:
         'processName': window['processName'],
         'style': hex(window['style']),
         'exStyle': hex(window['exStyle']),
+        'owner': window.get('owner', 0),
+        'parent': window.get('parent', 0),
+        'taskbarAltTabEligibleByStyle': taskbar_alt_tab_eligible_by_style(window),
     }
+
+
+def taskbar_alt_tab_eligible_by_style(window: dict) -> bool:
+    """Explorer's style-only taskbar/Alt+Tab rule (matches the presence probe)."""
+    exstyle = window['exStyle']
+    return (
+        (window['style'] & WS_CHILD) == 0
+        and window.get('parent', 0) == 0
+        and window.get('owner', 0) == 0
+        and (bool(exstyle & WS_EX_APPWINDOW) or not bool(exstyle & WS_EX_TOOLWINDOW))
+    )
+
+
+def is_webview2_composition_proxy(window: dict) -> bool:
+    """True only for the unavoidable msedgewebview2.exe Chrome_WidgetWin_1 proxy."""
+    return (
+        bool(window.get('inframeOwned'))
+        and window.get('processName', '').lower() == WEBVIEW2_PROXY_PROCESS
+        and window.get('className') == WEBVIEW2_PROXY_CLASS
+        and window.get('title') == WEBVIEW2_PROXY_TITLE
+    )
+
+
+def webview2_proxy_style_failures(window: dict) -> list:
+    """Return every violated requirement of the WebView2 proxy style contract."""
+    exstyle = window['exStyle']
+    failures = [
+        name for name, bit in (
+            ('WS_EX_NOACTIVATE', WS_EX_NOACTIVATE),
+            ('WS_EX_TOOLWINDOW', WS_EX_TOOLWINDOW),
+            ('WS_EX_NOREDIRECTIONBITMAP', WS_EX_NOREDIRECTIONBITMAP),
+            ('WS_EX_LAYERED', WS_EX_LAYERED),
+        ) if (exstyle & bit) != bit
+    ]
+    if exstyle & WS_EX_APPWINDOW:
+        failures.append('WS_EX_APPWINDOW')
+    if window['style'] & SHELL_CHROME_BITS:
+        failures.append('shell-chrome style bits')
+    if taskbar_alt_tab_eligible_by_style(window):
+        failures.append('taskbar/Alt+Tab eligible by style')
+    return failures
 
 
 def main() -> int:
@@ -242,6 +318,13 @@ def main() -> int:
                  or 'msedgewebview2' in w['processName'].lower()
                  or 'webview' in w['className'].lower())
         ]
+        webview2_proxy_helpers = [w for w in top_level_webview if is_webview2_composition_proxy(w)]
+        unexpected_top_level_webview = [
+            w for w in top_level_webview if not is_webview2_composition_proxy(w)]
+        webview2_proxy_style_violations = [
+            {'hwnd': w['hwnd'], 'failures': webview2_proxy_style_failures(w)}
+            for w in webview2_proxy_helpers if webview2_proxy_style_failures(w)
+        ]
         child_chrome = [c for c in overlay_children if (c['style'] & SHELL_CHROME_BITS) != 0 or (c['exStyle'] & WS_EX_APPWINDOW) != 0]
         l1_structural = l1_host_structural_probe()
         overlay_checks = {}
@@ -289,7 +372,21 @@ def main() -> int:
             'foreground_unchanged_after_expiry': foreground_before == foreground_after,
             'no_forbidden_console_or_opencv_windows': not violations,
             'no_new_inframe_shell_windows': not new_shell_windows,
-            'l1_no_top_level_webview_window': not top_level_webview,
+            # The WebView2-owned top-level composition proxy is architectural (see the
+            # WEBVIEW2_PROXY_* comment above). It is accepted only when it is exactly the
+            # Chrome_WidgetWin_1 composition proxy and satisfies the full non-activation /
+            # no-taskbar / no-Alt+Tab / no-shell-chrome style contract; any other top-level
+            # WebView2 window, or a proxy with any weaker style, still fails every check.
+            'l1_no_unexpected_top_level_webview_window': not unexpected_top_level_webview,
+            'l1_webview2_proxy_required_ex_style': all(
+                (w['exStyle'] & WEBVIEW2_PROXY_REQUIRED_EX) == WEBVIEW2_PROXY_REQUIRED_EX
+                for w in webview2_proxy_helpers),
+            'l1_webview2_proxy_no_appwindow': all(
+                (w['exStyle'] & WS_EX_APPWINDOW) == 0 for w in webview2_proxy_helpers),
+            'l1_webview2_proxy_no_shell_chrome': all(
+                (w['style'] & SHELL_CHROME_BITS) == 0 for w in webview2_proxy_helpers),
+            'l1_webview2_proxy_not_taskbar_alt_tab_eligible': all(
+                not taskbar_alt_tab_eligible_by_style(w) for w in webview2_proxy_helpers),
             'l1_child_windows_frameless': not child_chrome,
             'l1_host_frameless_css': bool(l1_structural.get('ok')),
         }
@@ -306,6 +403,9 @@ def main() -> int:
             'newShellWindows': new_shell_windows[:20],
             'l1Probe': {
                 'topLevelWebviewWindows': [window_public_shape(w) for w in top_level_webview][:10],
+                'unexpectedTopLevelWebviewWindows': [window_public_shape(w) for w in unexpected_top_level_webview][:10],
+                'webview2CompositionProxyHelpers': [window_public_shape(w) for w in webview2_proxy_helpers][:10],
+                'webview2ProxyStyleViolations': webview2_proxy_style_violations[:10],
                 'childWindows': [{
                     'hwnd': c['hwnd'], 'className': c['className'],
                     'style': hex(c['style']), 'exStyle': hex(c['exStyle']),
@@ -313,7 +413,16 @@ def main() -> int:
                 'framelessChildViolations': [c['hwnd'] for c in child_chrome],
                 'structural': l1_structural,
                 'paintError': l1_probe_error,
-                'note': 'L1 WebView2 is hosted in the overlay DComp tree (no top-level window); structural CSS probe included when the runtime is not ready.',
+                'architecture': (
+                    'ICoreWebView2Environment3.CreateCoreWebView2CompositionController + '
+                    'SetRootVisualTarget composites the L1 browser visual into the overlay DComp tree. '
+                    'WebView2 still owns ONE top-level msedgewebview2.exe Chrome_WidgetWin_1 composition '
+                    'proxy window (title "Inframe L1 Host") that the embedder cannot make a WS_CHILD. '
+                    'It is accepted only with WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP|'
+                    'WS_EX_LAYERED, without WS_EX_APPWINDOW or shell chrome, and not taskbar/Alt+Tab '
+                    'eligible. Every other visible top-level WebView2 window fails the gate.'
+                ),
+                'note': 'L1 WebView2 visuals live in the overlay DComp tree; its unavoidable top-level composition proxy window is validated for non-activating/no-taskbar/no-Alt+Tab style. Structural CSS probe included when the runtime is not ready.',
             },
         }
     finally:

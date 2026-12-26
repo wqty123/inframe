@@ -47,7 +47,10 @@ result={'pass':False}
 try:
     tool('inframe.paint',{'op':{'op':'clear_all'}})
     tool('inframe.paint',{'op':{'op':'upsert','id':'edit-target','kind':'callout','content':INITIAL_LABEL,'rect':{'x':300,'y':300,'width':150,'height':60},'ttlMs':20000,'style':{'backgroundRgb':[240,240,230],'textRgb':[20,20,20]}}})
-    obs=tool('inframe.observe',{})
+    # spatialObjects + full activeOverlays are full-view fields (issue #77): the
+    # default spotlight view omits them / returns handles only. Request the full
+    # contract explicitly for both the initial lookup and every edit round.
+    obs=tool('inframe.observe',{'viewMode':'full'})
     obj=object_for(obs)
     first_id=(obj or {}).get('objectId')
     actions=[
@@ -58,7 +61,7 @@ try:
     rounds=[]
     for index, (kind, payload, summary) in enumerate(actions):
         tool('inframe.act',{'action':{'id':f'edit-{index}','kind':kind,'summary':summary,'irreversible':False,'payload':payload}})
-        obs=tool('inframe.observe',{})
+        obs=tool('inframe.observe',{'viewMode':'full'})
         obj=object_for(obs, first_id)
         overlay=next((op for op in obs.get('activeOverlays',[]) if op.get('id')=='edit-target'),None)
         rounds.append({'round':index+1,'kind':kind,'objectId':(obj or {}).get('objectId'),'rect':(overlay or {}).get('rect'),'content':(overlay or {}).get('content'),'style':(overlay or {}).get('style'),'objectBox':(obj or {}).get('box'),'objectLabel':(obj or {}).get('label')})

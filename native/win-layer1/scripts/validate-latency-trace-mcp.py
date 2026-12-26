@@ -62,7 +62,10 @@ def main() -> int:
         deadline = time.time() + 2.5
         while time.time() < deadline:
             time.sleep(0.15)
-            observed = tool('inframe.observe', {})
+            # latencyTraces is a full-view field (issue #77): the default spotlight
+            # view intentionally omits the raw trace list. Ask for the contract
+            # explicitly instead of mistaking the omitted field for a missing trace.
+            observed = tool('inframe.observe', {'viewMode': 'full'})
             traces = observed.get('latencyTraces') or []
             candidates = [
                 trace for trace in traces
