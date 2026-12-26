@@ -76,6 +76,13 @@ mod platform {
     /// `{"kind":"host_ready"}` must stay queued — the first paint batch would otherwise
     /// post into a page whose message listener is not registered yet and be lost forever.
     static PAGE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Test-only override for `is_live()` (ADR-2b fail-open tests): `None`
+    // reads the real PAGE_READY gate. Thread-local so parallel tests cannot
+    // leak a simulated host state into each other.
+    #[cfg(test)]
+    thread_local! {
+        static TEST_LIVE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
     /// True once the host page advertises `shared_buffer` in its host_ready
     /// capabilities. Keeps an old host.js on the safe PostWebMessageAsJson path.
     static SHARED_BUFFER_CAPABLE: std::sync::atomic::AtomicBool =
@@ -207,6 +214,12 @@ mod platform {
 
     static MOUSE_FORWARD_QUEUE: std::sync::Mutex<Vec<MouseForwardItem>> =
         std::sync::Mutex::new(Vec::new());
+    /// ADR-2b: count of L1 mouse-forward events dropped because the hook could
+    /// not take the queue lock without blocking. Lock-free diagnostic: the hook
+    /// must never wait on the overlay thread (LowLevelHooksTimeout would unhook
+    /// the hook and stall the cursor).
+    static MOUSE_FORWARD_DROPS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     const MOUSE_FORWARD_QUEUE_CAPACITY: usize = 256;
     const OUTBOX_CAPACITY: usize = 256;
@@ -264,13 +277,25 @@ mod platform {
             // several events together much later.
             mk_flags: current_mk_flags(),
         };
-        let mut queued = false;
-        if let Ok(mut queue) = MOUSE_FORWARD_QUEUE.lock() {
-            queued = push_mouse_forward(&mut queue, item);
-        }
+        // ADR-2b: never block the WH_MOUSE_LL callback on a contested queue lock.
+        // Under contention the event is dropped and counted instead (the next
+        // event/repaint retries) so the hook cannot hit LowLevelHooksTimeout.
+        let queued = match MOUSE_FORWARD_QUEUE.try_lock() {
+            Ok(mut queue) => push_mouse_forward(&mut queue, item),
+            Err(_) => {
+                MOUSE_FORWARD_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        };
         if queued {
             crate::overlay::request_repaint();
         }
+    }
+
+    /// Number of L1 mouse-forward events dropped under queue-lock contention
+    /// (ADR-2b). Lock-free diagnostic read for real-machine validation.
+    pub fn mouse_forward_drop_count() -> u64 {
+        MOUSE_FORWARD_DROPS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Subtract the virtual-desktop origin from a physical screen coordinate.
@@ -711,7 +736,18 @@ mod platform {
     /// True once the host page has signalled readiness — L1-owned rendering is actually
     /// visible, so native fallback rendering of the same component may be suppressed.
     pub fn is_live() -> bool {
+        #[cfg(test)]
+        if let Some(forced) = TEST_LIVE_OVERRIDE.with(|cell| cell.get()) {
+            return forced;
+        }
         PAGE_READY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only seam used by the ADR-2b fail-open tests to simulate a crashed
+    /// or reloading host without a real WebView2. `None` restores PAGE_READY.
+    #[cfg(test)]
+    pub fn debug_set_live(live: Option<bool>) {
+        TEST_LIVE_OVERRIDE.with(|cell| cell.set(live));
     }
 
     /// Resize the L1 surface to match the virtual screen (display change / overlay resize).
@@ -1374,6 +1410,37 @@ mod platform {
         }
 
         #[test]
+        fn queue_mouse_forward_data_does_not_block_on_a_held_queue_lock() {
+            let before = mouse_forward_drop_count();
+            let held = MOUSE_FORWARD_QUEUE.lock().expect("queue lock");
+            let started = std::time::Instant::now();
+            queue_mouse_forward_data(512, 0, 100, 100);
+            let elapsed = started.elapsed();
+            drop(held);
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "hook path blocked {elapsed:?} on a contended queue lock"
+            );
+            assert_eq!(
+                mouse_forward_drop_count(),
+                before + 1,
+                "a contention drop must increment the atomic drop count"
+            );
+            assert!(
+                MOUSE_FORWARD_QUEUE.try_lock().expect("queue lock").is_empty(),
+                "the contended call must not mutate the queue"
+            );
+            // The ordinary unlocked path still enqueues (drain semantics unchanged).
+            queue_mouse_forward_data(512, 0, 100, 100);
+            assert_eq!(
+                MOUSE_FORWARD_QUEUE.lock().expect("queue lock").len(),
+                1,
+                "queueing must still work once the lock is free"
+            );
+            MOUSE_FORWARD_QUEUE.lock().expect("queue lock").clear();
+        }
+
+        #[test]
         fn critical_outbox_messages_are_recognized() {
             assert!(is_critical_outbox_message(r#"{"kind":"ink_deactivate"}"#));
             assert!(is_critical_outbox_message(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#));
@@ -1585,7 +1652,10 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, pump_outbox, queue_json, queue_static_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, pump_outbox, queue_json, queue_static_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+
+#[cfg(all(windows, test))]
+pub(crate) use platform::debug_set_live;
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -1605,6 +1675,11 @@ pub fn resize_bounds(_width: i32, _height: i32) {}
 #[cfg(not(windows))]
 pub fn is_live() -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn mouse_forward_drop_count() -> u64 {
+    0
 }
 
 #[cfg(not(windows))]
