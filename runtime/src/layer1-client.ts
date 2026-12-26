@@ -66,6 +66,13 @@ function sourceHwndParam(sourceHwnd: number | undefined): { sourceHwnd?: number 
   return hwnd === undefined ? {} : { sourceHwnd: hwnd };
 }
 
+/**
+ * ADR-7 portal failure visibility: portal refreshes retry every 100-500ms, so a transient
+ * capture failure (occluded source, focus change) must not flood stderr. Warn at most once
+ * per portal per window; stale throttle entries are pruned when a warning is emitted.
+ */
+export const PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS = 30_000;
+
 interface PendingRequest {
   resolve(value: unknown): void;
   reject(error: Error): void;
@@ -971,6 +978,8 @@ export class Layer1RuntimeConnector {
   private previousPointerLeftDown = false;
   private readonly portalRefreshInFlight = new Set<string>();
   private readonly portalLastRefreshTs = new Map<string, number>();
+  /** Last time a portal capture failure was warned about, keyed by portal id. */
+  private readonly portalCaptureFailureWarnTs = new Map<string, number>();
   private liveSurfaceCapture: {
     readonly id: string;
     readonly interaction: 'drag' | 'slider' | 'reorder';
@@ -1133,12 +1142,36 @@ export class Layer1RuntimeConnector {
         // Refreshing pixels must not create a new spatial commit/history entry.
         this.runtime.overlay.apply(refreshed, now);
         void this.client.paint(refreshed).catch(() => {});
-      }).catch(() => {
+      }).catch((error: unknown) => {
         // Portal refresh is best-effort; source content may be occluded or temporarily unavailable.
+        // ADR-7: surface the failure at a bounded rate instead of silently swallowing it.
+        this.warnPortalCaptureFailure(patch.id, error);
       }).finally(() => {
         this.portalRefreshInFlight.delete(patch.id);
       });
     }
+  }
+
+  /**
+   * ADR-7 per-portal failure throttle. A 100ms portal retry cadence would otherwise emit
+   * hundreds of identical warnings per minute; warn once per portal per window and prune
+   * entries that aged out so the bookkeeping stays bounded.
+   */
+  private warnPortalCaptureFailure(portalId: string, error: unknown): void {
+    const now = Date.now();
+    const lastWarnedTs = this.portalCaptureFailureWarnTs.get(portalId);
+    if (lastWarnedTs !== undefined && now - lastWarnedTs < PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS) return;
+    for (const [id, ts] of this.portalCaptureFailureWarnTs) {
+      if (now - ts >= PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS) this.portalCaptureFailureWarnTs.delete(id);
+    }
+    while (this.portalCaptureFailureWarnTs.size >= 128) {
+      const oldest = this.portalCaptureFailureWarnTs.keys().next().value;
+      if (oldest === undefined) break;
+      this.portalCaptureFailureWarnTs.delete(oldest);
+    }
+    this.portalCaptureFailureWarnTs.set(portalId, now);
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    console.warn(`[layer1-client] semantic portal capture failed (${portalId}): ${detail}`);
   }
 
   private ingestTextSelection(native: NativeObserveResult, candidates: readonly SceneCandidate[]): void {

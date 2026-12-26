@@ -19,7 +19,8 @@ import {
 } from '../src/shared-memory.js';
 
 // ---------------------------------------------------------------------------
-// Issue #129: 8-slot LRU mapping cache + 3x seqlock stability retry.
+// Issue #129 / round38 ADR-7: 14-slot LRU mapping cache (Frame 2 + Roi 2 + Mask8 2
+// + Default 8 native lane slots) + 3x seqlock stability retry.
 // These tests use a fake kernel32 binding (setSharedMemoryKernel32ApiForTests) so
 // handle-pair release and reopen counts are deterministic on any host.
 // ---------------------------------------------------------------------------
@@ -216,10 +217,10 @@ test('validated reads reuse one cached mapping per descriptor name without reope
   assert.equal(getSharedMemoryMappingCacheStats().size, 1);
 });
 
-test('repeated reads across all eight cache slots do not leak handles', async () => {
+test('repeated reads across all fourteen cache slots do not leak handles', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  assert.equal(SHARED_MEMORY_MAPPING_CACHE_LIMIT, 8);
+  assert.equal(SHARED_MEMORY_MAPPING_CACHE_LIMIT, 14);
   const slots = Array.from({ length: SHARED_MEMORY_MAPPING_CACHE_LIMIT }, (_, i) => {
     const slot = makeSharedMemory(`Local\\inframe-slot-${i}`, 100 + i);
     fake.setSection(slot.descriptor.name, slot.memory);
@@ -236,18 +237,18 @@ test('repeated reads across all eight cache slots do not leak handles', async ()
   }
 
   const after = getSharedMemoryMappingCacheStats();
-  assert.equal(after.size, 8);
+  assert.equal(after.size, 14);
   assert.equal(after.hits - baseline.hits, 80);
   assert.equal(after.misses - baseline.misses, 0);
-  assert.equal(fake.stats.openCalls, 8);
-  assert.equal(fake.stats.mapCalls, 8);
-  assert.equal(fake.stats.viewCalls, 8);
+  assert.equal(fake.stats.openCalls, 14);
+  assert.equal(fake.stats.mapCalls, 14);
+  assert.equal(fake.stats.viewCalls, 14);
   assert.equal(fake.stats.unmapCalls, 0);
   assert.equal(fake.stats.closeCalls, 0);
 
   clearSharedMemoryMappingCache();
-  assert.equal(fake.stats.unmapCalls, 8);
-  assert.equal(fake.stats.closeCalls, 8);
+  assert.equal(fake.stats.unmapCalls, 14);
+  assert.equal(fake.stats.closeCalls, 14);
   assert.equal(getSharedMemoryMappingCacheStats().size, 0);
   for (const record of fake.mapRecords) {
     assert.equal(fake.isAddressMapped(record.address), false);
@@ -255,7 +256,7 @@ test('repeated reads across all eight cache slots do not leak handles', async ()
   }
 });
 
-test('LRU eviction releases the least-recently-used mapping as a paired UnmapViewOfFile + CloseHandle', async () => {
+test('round38 ADR-7: 14 distinct mappings cache without eviction and the 15th LRU-evicts a paired UnmapViewOfFile + CloseHandle', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
   const slots = Array.from({ length: SHARED_MEMORY_MAPPING_CACHE_LIMIT }, (_, i) => {
@@ -264,14 +265,17 @@ test('LRU eviction releases the least-recently-used mapping as a paired UnmapVie
     return slot;
   });
   for (const slot of slots) await openValidatedWindowsSharedMemory(slot.descriptor, 'mask8');
+  assert.equal(getSharedMemoryMappingCacheStats().size, SHARED_MEMORY_MAPPING_CACHE_LIMIT);
+  assert.equal(getSharedMemoryMappingCacheStats().evictions, 0);
 
   // Touch slot 0 so slot 1 becomes the least-recently-used entry.
   await openValidatedWindowsSharedMemory(slots[0]!.descriptor, 'mask8');
   const evictedRecord = fake.mapRecords.find((record) => record.name === slots[1]!.descriptor.name);
   assert.ok(evictedRecord);
-  const ninth = makeSharedMemory('Local\\inframe-lru-8', 208);
-  fake.setSection(ninth.descriptor.name, ninth.memory);
-  await openValidatedWindowsSharedMemory(ninth.descriptor, 'mask8');
+  // The 15th distinct mapping must LRU-evict exactly one entry (slot 1).
+  const fifteenth = makeSharedMemory('Local\\inframe-lru-14', 214);
+  fake.setSection(fifteenth.descriptor.name, fifteenth.memory);
+  await openValidatedWindowsSharedMemory(fifteenth.descriptor, 'mask8');
 
   assert.equal(fake.stats.unmapCalls, 1);
   assert.equal(fake.stats.closeCalls, 1);
@@ -279,7 +283,7 @@ test('LRU eviction releases the least-recently-used mapping as a paired UnmapVie
   assert.equal(fake.closeRecords[0]!.handle, evictedRecord.handle);
   assert.equal(fake.isAddressMapped(evictedRecord.address), false);
   assert.equal(fake.isHandleOpen(evictedRecord.handle), false);
-  assert.equal(getSharedMemoryMappingCacheStats().size, 8);
+  assert.equal(getSharedMemoryMappingCacheStats().size, 14);
   assert.equal(getSharedMemoryMappingCacheStats().evictions, 1);
 
   // The recently used slot 0 is still cached: reopening it opens no new section.

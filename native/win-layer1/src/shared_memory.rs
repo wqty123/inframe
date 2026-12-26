@@ -381,18 +381,22 @@ mod platform {
 use platform::OwnedSharedMemory;
 
 /// Total byte budget replaces frame-count capping (issue #77): 64 frames of 4K BGRA
-/// pinned up to 2.1GB of page file. A 96MB aggregate budget bounds memory regardless of
+/// pinned up to 2.1GB of page file. A 120MB aggregate budget bounds memory regardless of
 /// frame size mix while comfortably holding several full-screen captures.
 /// Round 35 ADR-4a splits this aggregate budget into explicit channel lanes below.
-pub const SHARED_MEMORY_BYTE_BUDGET: usize = 96 * 1024 * 1024;
+/// Round 38 ADR-7 raises the aggregate to 120MiB so the roi lane can retain a full
+/// 4K BGRA region (33.18MB + 64B header) instead of rejecting it with -32030.
+pub const SHARED_MEMORY_BYTE_BUDGET: usize = 120 * 1024 * 1024;
 
 /// Per-channel lane byte budgets (round 35 ADR-4a). They sum to the aggregate
 /// SHARED_MEMORY_BYTE_BUDGET, so enforcing each lane's budget is what bounds the
-/// whole process to <=96MiB. The frame lane holds two 4K BGRA frames (2 x 33.18MB);
-/// the mask8 lane holds one full-screen 4K 8-bit mask (or two smaller ones); the
+/// whole process to <=120MiB (72 + 36 + 8 + 4 = 120). The frame lane holds two 4K
+/// BGRA frames (2 x 33.18MB); the roi lane holds a full 4K BGRA region
+/// (3840x2160x4 + 64B header = 33.18MB, or 1440p at 14.75MB) with headroom; the
+/// mask8 lane holds one full-screen 4K 8-bit mask (or two smaller ones); the
 /// default lane keeps the legacy eight tiny slots for arbitrary/test prefixes.
 pub const SHARED_MEMORY_FRAME_LANE_BYTES: usize = 72 * 1024 * 1024;
-pub const SHARED_MEMORY_ROI_LANE_BYTES: usize = 12 * 1024 * 1024;
+pub const SHARED_MEMORY_ROI_LANE_BYTES: usize = 36 * 1024 * 1024;
 pub const SHARED_MEMORY_MASK8_LANE_BYTES: usize = 8 * 1024 * 1024;
 pub const SHARED_MEMORY_DEFAULT_LANE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -575,7 +579,7 @@ impl SharedMemoryBroker {
             );
             // Strict byte budget (issue #103), now per lane (round 35 ADR-4a): a
             // single publication may not exceed its lane budget either — refusing is
-            // safer than letting the lane grow past its share of the 96MiB total.
+            // safer than letting the lane grow past its share of the 120MiB total.
             let lane = SharedMemoryLane::for_prefix(prefix);
             let lane_budget = lane.byte_budget();
             if size > lane_budget || size > SHARED_MEMORY_BYTE_BUDGET {
@@ -682,7 +686,7 @@ impl SharedMemoryBroker {
                         debug_assert!(
                             slots.iter().map(|slot| slot.capacity).sum::<usize>()
                                 <= SHARED_MEMORY_BYTE_BUDGET,
-                            "shared memory lanes must never exceed the aggregate 96MiB budget"
+                            "shared memory lanes must never exceed the aggregate 120MiB budget"
                         );
                         (
                             name,
@@ -931,15 +935,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_memory_lane_budgets_sum_to_global_96mib_budget() {
-        assert_eq!(SHARED_MEMORY_BYTE_BUDGET, 96 * 1024 * 1024);
+    fn shared_memory_lane_budgets_sum_to_global_120mib_budget() {
+        assert_eq!(SHARED_MEMORY_BYTE_BUDGET, 120 * 1024 * 1024);
         let total: usize = SharedMemoryLane::ALL
             .iter()
             .map(|lane| lane.byte_budget())
             .sum();
         assert_eq!(total, SHARED_MEMORY_BYTE_BUDGET);
         assert_eq!(SHARED_MEMORY_FRAME_LANE_BYTES, 72 * 1024 * 1024);
-        assert_eq!(SHARED_MEMORY_ROI_LANE_BYTES, 12 * 1024 * 1024);
+        assert_eq!(SHARED_MEMORY_ROI_LANE_BYTES, 36 * 1024 * 1024);
         assert_eq!(SHARED_MEMORY_MASK8_LANE_BYTES, 8 * 1024 * 1024);
         assert_eq!(SHARED_MEMORY_DEFAULT_LANE_BYTES, 4 * 1024 * 1024);
         assert_eq!(SharedMemoryLane::Frame.slot_limit(), 2);
@@ -957,12 +961,205 @@ mod tests {
         assert_eq!(SharedMemoryLane::for_prefix("test"), SharedMemoryLane::Default);
         assert_eq!(SharedMemoryLane::for_prefix("test-meta-race"), SharedMemoryLane::Default);
 
-        // Two 4K BGRA frame slots fit inside the frame lane, and a full-screen 4K
-        // 8-bit mask fits inside the mask8 lane.
+        // Two 4K BGRA frame slots fit inside the frame lane, a full-screen 4K 8-bit
+        // mask fits inside the mask8 lane, and a full 4K / 1440p BGRA region fits
+        // inside the roi lane (round 38 ADR-7: 12MiB rejected both).
         let frame_4k = 3840 * 2160 * 4 + SHARED_MEMORY_HEADER_BYTES;
         assert!(frame_4k * 2 <= SharedMemoryLane::Frame.byte_budget());
         let mask_4k = 3840 * 2160 + SHARED_MEMORY_HEADER_BYTES;
         assert!(mask_4k <= SharedMemoryLane::Mask8.byte_budget());
+        let roi_4k = 3840 * 2160 * 4 + SHARED_MEMORY_HEADER_BYTES;
+        assert!(roi_4k <= SharedMemoryLane::Roi.byte_budget());
+        assert!(roi_4k > 12 * 1024 * 1024, "the old 12MiB roi budget rejected 4K");
+        assert!(roi_4k * 2 > SharedMemoryLane::Roi.byte_budget());
+        let roi_1440p = 2560 * 1440 * 4 + SHARED_MEMORY_HEADER_BYTES;
+        assert!(roi_1440p <= SharedMemoryLane::Roi.byte_budget());
+        assert!(roi_1440p > 12 * 1024 * 1024, "the old 12MiB roi budget rejected 1440p");
+    }
+
+    /// Publishes a full BGRA ROI at the given resolution and verifies the snapshot
+    /// reads back byte-for-byte with intact geometry and an even seqlock.
+    #[cfg(windows)]
+    fn assert_roi_bgra_publish_readable(prefix: &str, width: u32, height: u32, fill: u8) {
+        let broker = SharedMemoryBroker::new();
+        let payload_len = width as usize * height as usize * 4;
+        let payload = vec![fill; payload_len];
+        let descriptor = broker
+            .publish(prefix, "bgra8", width, height, 10, 20, 7, &payload)
+            .unwrap_or_else(|err| {
+                panic!("{width}x{height} BGRA roi publication must succeed: {err}")
+            });
+        assert_eq!(descriptor.width, width);
+        assert_eq!(descriptor.height, height);
+        assert_eq!(
+            descriptor.size_bytes as usize,
+            SHARED_MEMORY_HEADER_BYTES + payload_len
+        );
+        assert!(descriptor.name.contains(prefix));
+
+        let bytes = broker
+            .read(&descriptor.name)
+            .expect("read must not fail")
+            .expect("roi mapping must be retained");
+        assert_eq!(bytes.len(), SHARED_MEMORY_HEADER_BYTES + payload_len);
+        assert_eq!(
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            SHARED_MEMORY_MAGIC
+        );
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), width);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), height);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), 10);
+        assert_eq!(i32::from_le_bytes(bytes[20..24].try_into().unwrap()), 20);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            payload_len as u32
+        );
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 7);
+        assert_eq!(
+            u32::from_le_bytes(bytes[SHARED_MEMORY_SEQLOCK_OFFSET..40].try_into().unwrap()) % 2,
+            0
+        );
+        assert_eq!(&bytes[SHARED_MEMORY_HEADER_BYTES..], payload.as_slice());
+
+        let stats = broker.lane_stats();
+        let roi = stats
+            .iter()
+            .find(|stat| stat.lane == SharedMemoryLane::Roi)
+            .expect("roi lane must be reported");
+        assert_eq!(roi.retained_slots, 1);
+        assert_eq!(roi.retained_bytes, SHARED_MEMORY_HEADER_BYTES + payload_len);
+        assert!(roi.retained_bytes <= roi.byte_budget);
+        assert_eq!(roi.byte_budget, SHARED_MEMORY_ROI_LANE_BYTES);
+        assert_eq!(
+            stats.iter().map(|stat| stat.retained_bytes).sum::<usize>(),
+            broker.retained_bytes()
+        );
+        assert!(broker.retained_bytes() <= SHARED_MEMORY_BYTE_BUDGET);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roi_1440p_bgra_publish_succeeds_and_is_readable() {
+        assert_roi_bgra_publish_readable("capture-roi", 2560, 1440, 0x3c);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn roi_4k_bgra_publish_succeeds_and_is_readable() {
+        assert_roi_bgra_publish_readable("roi", 3840, 2160, 0x5d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn four_k_frame_pressure_keeps_full_4k_roi_and_mask8_and_lane_stats_within_120mib() {
+        let broker = SharedMemoryBroker::new();
+        let mask_payload = vec![0xa5u8; 3840 * 2160];
+        let roi_payload = vec![0x4du8; 3840 * 2160 * 4];
+        assert!(SHARED_MEMORY_HEADER_BYTES + roi_payload.len() > 12 * 1024 * 1024);
+        let mask = broker
+            .publish("sam-mask", "mask8", 3840, 2160, 10, 20, 1, &mask_payload)
+            .expect("4K mask8 publication must succeed");
+        let roi = broker
+            .publish("capture-roi", "bgra8", 3840, 2160, 10, 20, 1, &roi_payload)
+            .expect("4K bgra8 roi publication must succeed");
+
+        let frame_payload = vec![0x5bu8; 3840 * 2160 * 4];
+        let mut frame_names: Vec<String> = Vec::new();
+        // Continuous 4K frame pressure: more publications than the two-slot lane
+        // holds, so the frame lane must recycle its own slots repeatedly.
+        for frame_seq in 0..8u64 {
+            let frame = broker
+                .publish(
+                    "window-capture",
+                    "bgra8",
+                    3840,
+                    2160,
+                    0,
+                    0,
+                    frame_seq,
+                    &frame_payload,
+                )
+                .expect("4K frame publication must succeed");
+            frame_names.push(frame.name);
+        }
+        assert_ne!(frame_names[0], frame_names[1]);
+        assert!(
+            frame_names[2..]
+                .iter()
+                .all(|name| frame_names[..2].contains(name)),
+            "frame lane must recycle only its two own slots: {frame_names:?}"
+        );
+
+        let stats = broker.lane_stats();
+        let lane_stat = |lane: SharedMemoryLane| {
+            *stats
+                .iter()
+                .find(|stat| stat.lane == lane)
+                .expect("all lanes reported")
+        };
+        assert_eq!(lane_stat(SharedMemoryLane::Frame).retained_slots, 2);
+        assert_eq!(lane_stat(SharedMemoryLane::Roi).retained_slots, 1);
+        assert_eq!(lane_stat(SharedMemoryLane::Mask8).retained_slots, 1);
+        assert_eq!(lane_stat(SharedMemoryLane::Default).retained_slots, 0);
+
+        let roi_stat = lane_stat(SharedMemoryLane::Roi);
+        assert_eq!(
+            roi_stat.retained_bytes,
+            SHARED_MEMORY_HEADER_BYTES + roi_payload.len()
+        );
+        assert_eq!(roi_stat.byte_budget, 36 * 1024 * 1024);
+        assert!(roi_stat.retained_bytes <= roi_stat.byte_budget);
+
+        // Every lane stays within its own slot and byte budget, the per-lane budgets
+        // sum to the 120MiB aggregate, and retained bytes never exceed that aggregate.
+        let mut budget_sum = 0usize;
+        let mut retained_sum = 0usize;
+        for stat in stats {
+            assert_eq!(stat.byte_budget, stat.lane.byte_budget());
+            assert_eq!(stat.slot_limit, stat.lane.slot_limit());
+            assert!(
+                stat.retained_slots <= stat.slot_limit,
+                "{:?} exceeded its slot limit: {stat:?}",
+                stat.lane
+            );
+            assert!(
+                stat.retained_bytes <= stat.byte_budget,
+                "{:?} exceeded its byte budget: {stat:?}",
+                stat.lane
+            );
+            budget_sum += stat.byte_budget;
+            retained_sum += stat.retained_bytes;
+        }
+        assert_eq!(budget_sum, SHARED_MEMORY_BYTE_BUDGET);
+        assert_eq!(budget_sum, 120 * 1024 * 1024);
+        assert_eq!(retained_sum, broker.retained_bytes());
+        assert!(broker.retained_bytes() <= SHARED_MEMORY_BYTE_BUDGET);
+        assert_eq!(broker.retained_count(), 4);
+
+        // Both 4K ROI and mask8 slots survive the frame churn and read back intact.
+        let mask_bytes = broker
+            .read(&mask.name)
+            .expect("read must not fail")
+            .expect("mask8 must survive 4K frame pressure");
+        assert_eq!(mask_bytes.len(), SHARED_MEMORY_HEADER_BYTES + mask_payload.len());
+        assert_eq!(&mask_bytes[SHARED_MEMORY_HEADER_BYTES..], mask_payload.as_slice());
+        let roi_bytes = broker
+            .read(&roi.name)
+            .expect("read must not fail")
+            .expect("4K roi must survive 4K frame pressure");
+        assert_eq!(roi_bytes.len(), SHARED_MEMORY_HEADER_BYTES + roi_payload.len());
+        assert_eq!(&roi_bytes[SHARED_MEMORY_HEADER_BYTES..], roi_payload.as_slice());
+        assert_eq!(u32::from_le_bytes(roi_bytes[8..12].try_into().unwrap()), 3840);
+        assert_eq!(u32::from_le_bytes(roi_bytes[12..16].try_into().unwrap()), 2160);
+        let frame_stat = lane_stat(SharedMemoryLane::Frame);
+        assert_eq!(
+            frame_stat.retained_bytes,
+            2 * (SHARED_MEMORY_HEADER_BYTES + frame_payload.len())
+        );
+        assert_eq!(
+            lane_stat(SharedMemoryLane::Mask8).retained_bytes,
+            SHARED_MEMORY_HEADER_BYTES + mask_payload.len()
+        );
     }
 
     #[cfg(windows)]
@@ -1172,7 +1369,7 @@ mod tests {
             peak_total = peak_total.max(total);
             assert!(
                 total <= SHARED_MEMORY_BYTE_BUDGET,
-                "concurrent mixed writes must never exceed the global 96MiB budget (saw {total})"
+                "concurrent mixed writes must never exceed the global 120MiB budget (saw {total})"
             );
             match done_rx.recv_timeout(Duration::from_millis(10)) {
                 Ok((lane, descriptor)) => {

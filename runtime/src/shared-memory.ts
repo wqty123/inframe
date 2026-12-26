@@ -86,10 +86,11 @@ export interface Kernel32MemoryApi {
 
 /**
  * Issue #129: read-only views are reused across reads. The capacity matches the native
- * shared-memory ring (SHARED_MEMORY_RING_SLOTS = 8 / 96 MB budget): one cached mapping
- * per distinct descriptor name, LRU-evicted beyond eight live names.
+ * shared-memory lane slot limits (Frame 2 + Roi 2 + Mask8 2 + Default 8 = 14): one cached
+ * mapping per distinct descriptor name, LRU-evicted beyond fourteen live names. Matching
+ * the summed lane slots avoids needless eviction/re-map churn when all lanes are live.
  */
-export const SHARED_MEMORY_MAPPING_CACHE_LIMIT = 8;
+export const SHARED_MEMORY_MAPPING_CACHE_LIMIT = 14;
 
 interface CachedSharedMemoryMapping {
   readonly name: string;
@@ -582,7 +583,7 @@ function sharedMemoryViewForCachedMapping(
 
 /**
  * Validate and open a shared mask/image descriptor, returning direct mapped bytes.
- * Issue #129: validated views are reused from an 8-entry LRU cache keyed by
+ * Issue #129: validated views are reused from a 14-entry LRU cache keyed by
  * descriptor.name, so steady-state mask reads do not reopen the named section or
  * re-map it. Eviction clears both the view and its kernel handle in a pair.
  */
