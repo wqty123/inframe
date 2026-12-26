@@ -25,7 +25,10 @@ use windows::Win32::Graphics::Gdi::{GetDeviceCaps, HDC, LOGPIXELSY};
 use windows_numerics::Vector2;
 
 use crate::protocol::{ImagePayload, OverlayPatchKind};
-use crate::text_format_cache::{normalize_dpi, LruCache, TextFormatCache, TextStyleOverride};
+use crate::text_format_cache::{normalize_dpi, TextFormatCache, TextStyleOverride};
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 fn color(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -50,6 +53,25 @@ fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
 }
 
 const BITMAP_CACHE_CAPACITY: usize = 16;
+
+/// Aggregate border-GPU byte budget for cached bitmaps. The item cap alone let 16
+/// full-screen 4K BGRA bitmaps (~530MB) accumulate; 64MB holds two 4K rasters, or
+/// many small image/diagram patches, while bounding worst-case device memory
+/// (proposal 53, mirroring the diagram raster cache budget / proposal 13).
+const BITMAP_CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Bounded memo of patch-id -> hash. `image_for_patch` is called for every image
+/// patch on every frame and its id string is immutable for the patch lifetime, so
+/// re-running FNV over it per frame is redundant work (proposal 52).
+const PATCH_ID_HASH_MEMO_CAPACITY: usize = 32;
+
+/// Bounded memo of `ImagePayload` buffer identity -> content hash. The content
+/// fallback (`image`) must not rescan a multi-megabyte BGRA buffer per frame; the
+/// shared `Arc<[u8]>` pointer is a fast identity as long as the memo holds the Arc
+/// (so the address cannot be recycled underneath it), bounded by entry count and
+/// pinned bytes (proposal 52).
+const CONTENT_HASH_MEMO_CAPACITY: usize = 8;
+const CONTENT_HASH_MEMO_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 
 /// Bitmap identity (issue #118): the overlay render path keys decoded bitmaps by
 /// `(patch_id, hash/frame_seq)` when the caller supplies one, and by content hash for
@@ -84,6 +106,290 @@ fn hash_payload(payload: &ImagePayload) -> u64 {
     hash_bytes(hash, &payload.bgra)
 }
 
+/// One cached GPU bitmap plus its accounting metadata.
+struct BitmapSlot<V> {
+    stamp: u64,
+    bytes: usize,
+    bitmap: V,
+}
+
+/// Tiny LRU for decoded bitmaps, bounded by BOTH an entry count and an aggregate
+/// pixel-byte budget (proposal 53). An oversized bitmap is never stored: the caller
+/// still draws the freshly created bitmap for the current frame and drops it, so a
+/// single huge payload cannot evict the hot working set or break the budget.
+struct BitmapCache<V> {
+    capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<BitmapKey, BitmapSlot<V>>,
+    #[cfg(test)]
+    stats: BitmapCacheStats,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BitmapCacheStats {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    oversize_skips: u64,
+}
+
+impl<V: Clone> BitmapCache<V> {
+    fn new(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+            #[cfg(test)]
+            stats: BitmapCacheStats::default(),
+        }
+    }
+
+    /// Look up a bitmap, refreshing its LRU stamp on a hit (one map lookup).
+    fn get(&mut self, key: &BitmapKey) -> Option<V> {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        let hit = self.entries.get_mut(key).map(|slot| {
+            slot.stamp = clock;
+            slot.bitmap.clone()
+        });
+        #[cfg(test)]
+        {
+            if hit.is_some() {
+                self.stats.hits += 1;
+            } else {
+                self.stats.misses += 1;
+            }
+        }
+        hit
+    }
+
+    /// Insert or replace an entry, evicting least-recently-used entries until both
+    /// the entry cap and the byte budget can admit it. `bytes` is the bitmap's
+    /// device pixel footprint (`width * height * 4`).
+    fn insert(&mut self, key: BitmapKey, bitmap: V, bytes: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        if bytes > self.max_bytes {
+            // Never evict the whole working set for one value that cannot fit.
+            #[cfg(test)]
+            {
+                self.stats.oversize_skips += 1;
+            }
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, slot)| slot.stamp)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                #[cfg(test)]
+                {
+                    self.stats.evictions += 1;
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, BitmapSlot { stamp: clock, bytes, bitmap });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &BitmapKey) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+/// Bounded round-robin memo for the immutable per-patch id hash (proposal 52).
+struct PatchIdHashMemo {
+    entries: Vec<(String, u64)>,
+    next_slot: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl PatchIdHashMemo {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_slot: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn hash(&mut self, id: &str) -> u64 {
+        if let Some((_, hash)) = self.entries.iter().find(|(cached, _)| cached == id) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return *hash;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let hash = hash_str(id);
+        if self.entries.len() < PATCH_ID_HASH_MEMO_CAPACITY {
+            self.entries.push((id.to_owned(), hash));
+        } else if !self.entries.is_empty() {
+            let slot = self.next_slot % self.entries.len();
+            self.entries[slot] = (id.to_owned(), hash);
+            self.next_slot = (self.next_slot + 1) % self.entries.len();
+        }
+        hash
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.next_slot = 0;
+    }
+}
+
+struct ContentHashMemoEntry {
+    bgra: Arc<[u8]>,
+    width: u32,
+    height: u32,
+    hash: u64,
+    stamp: u64,
+    bytes: usize,
+}
+
+/// Bounded memo for `hash_payload`: matches a shared `Arc<[u8]>` buffer by pointer
+/// identity (holding the Arc keeps its address from being recycled), so repeated
+/// frames over the same payload skip the full BGRA scan. It is a pure cache — the
+/// returned value is always the same content hash `hash_payload` would compute.
+struct ContentHashMemo {
+    entries: Vec<ContentHashMemoEntry>,
+    capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    oversize_skips: u64,
+}
+
+impl ContentHashMemo {
+    fn new() -> Self {
+        Self::with_limits(CONTENT_HASH_MEMO_CAPACITY, CONTENT_HASH_MEMO_BYTE_BUDGET)
+    }
+
+    fn with_limits(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            oversize_skips: 0,
+        }
+    }
+
+    fn hash(&mut self, payload: &ImagePayload) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.width == payload.width
+                && entry.height == payload.height
+                && Arc::ptr_eq(&entry.bgra, &payload.bgra)
+        }) {
+            entry.stamp = clock;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return entry.hash;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let hash = hash_payload(payload);
+        let bytes = payload.bgra.len();
+        if bytes > self.max_bytes {
+            #[cfg(test)]
+            {
+                self.oversize_skips += 1;
+            }
+            return hash;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some((index, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.stamp)
+            else {
+                break;
+            };
+            let old = self.entries.swap_remove(index);
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push(ContentHashMemoEntry {
+            bgra: payload.bgra.clone(),
+            width: payload.width,
+            height: payload.height,
+            hash,
+            stamp: clock,
+            bytes,
+        });
+        hash
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
 /// Byte size of a width x height BGRA buffer, overflow-checked (issue #118):
 /// `width * height * 4` on u32 can wrap for attacker-controlled dimensions and
 /// let an undersized buffer pass validation.
@@ -109,7 +415,12 @@ pub struct D2dPainter {
     /// DPI of the monitor currently being painted; `text()` looks its format up here.
     active_dpi: std::cell::Cell<u32>,
     /// `(patch_id, content_key)` -> decoded GPU bitmap, cleared with the target.
-    bitmaps: std::cell::RefCell<LruCache<BitmapKey, ID2D1Bitmap>>,
+    /// Bounded by both entry count and aggregate pixel bytes (proposal 53).
+    bitmaps: std::cell::RefCell<BitmapCache<ID2D1Bitmap>>,
+    /// Bounded memo of patch-id -> FNV hash (proposal 52).
+    patch_id_hashes: std::cell::RefCell<PatchIdHashMemo>,
+    /// Bounded memo of shared pixel buffer -> content hash (proposal 52).
+    content_hashes: std::cell::RefCell<ContentHashMemo>,
 }
 
 impl D2dPainter {
@@ -128,7 +439,12 @@ impl D2dPainter {
                 target: std::cell::RefCell::new(TargetState { dc_target, brush }),
                 text_formats,
                 active_dpi: std::cell::Cell::new(96),
-                bitmaps: std::cell::RefCell::new(LruCache::new(BITMAP_CACHE_CAPACITY)),
+                bitmaps: std::cell::RefCell::new(BitmapCache::new(
+                    BITMAP_CACHE_CAPACITY,
+                    BITMAP_CACHE_BYTE_BUDGET,
+                )),
+                patch_id_hashes: std::cell::RefCell::new(PatchIdHashMemo::new()),
+                content_hashes: std::cell::RefCell::new(ContentHashMemo::new()),
             })
         }
     }
@@ -167,6 +483,10 @@ impl D2dPainter {
             Some((dc_target, brush)) => {
                 *self.target.borrow_mut() = TargetState { dc_target, brush };
                 self.bitmaps.borrow_mut().clear();
+                // Device-dependent bitmaps were dropped above; the hash memos only
+                // pin buffer identities, so release those too on a target rebuild.
+                self.patch_id_hashes.borrow_mut().clear();
+                self.content_hashes.borrow_mut().clear();
                 tracing::warn!("Direct2D render target recreated after D2DERR_RECREATE_TARGET");
             }
             None => tracing::error!("Direct2D render target recreation failed; software fallback remains active"),
@@ -349,12 +669,14 @@ impl D2dPainter {
         dest: D2D_RECT_F,
         opacity: f32,
     ) -> bool {
-        self.image_with_key(BitmapKey::Patch(hash_str(patch_id), content_key), payload, dest, opacity)
+        let id_hash = self.patch_id_hashes.borrow_mut().hash(patch_id);
+        self.image_with_key(BitmapKey::Patch(id_hash, content_key), payload, dest, opacity)
     }
 
     /// Fallback entry point for callers without a patch identity: dedupes by content.
     pub fn image(&self, payload: &ImagePayload, dest: D2D_RECT_F, opacity: f32) -> bool {
-        self.image_with_key(BitmapKey::Content(hash_payload(payload)), payload, dest, opacity)
+        let hash = self.content_hashes.borrow_mut().hash(payload);
+        self.image_with_key(BitmapKey::Content(hash), payload, dest, opacity)
     }
 
     fn create_bitmap(&self, payload: &ImagePayload) -> Option<ID2D1Bitmap> {
@@ -411,7 +733,9 @@ impl D2dPainter {
                     Some(bitmap) => bitmap,
                     None => return false,
                 };
-                self.bitmaps.borrow_mut().insert(key, bitmap.clone());
+                // Account the device pixel footprint; a bitmap larger than the whole
+                // budget is still drawn this frame but never enters the cache.
+                self.bitmaps.borrow_mut().insert(key, bitmap.clone(), expected);
                 bitmap
             }
         };
@@ -426,6 +750,18 @@ impl D2dPainter {
             );
         }
         true
+    }
+}
+
+impl Drop for D2dPainter {
+    fn drop(&mut self) {
+        // Release every cached `ID2D1Bitmap` reference (and any pixel buffer pinned
+        // by the content-hash memo) before the render target and factory fields go
+        // away, so dropping/rebuilding the painter cannot retain device objects.
+        self.bitmaps.get_mut().clear();
+        self.patch_id_hashes.get_mut().clear();
+        self.content_hashes.get_mut().clear();
+        self.text_formats.clear();
     }
 }
 
@@ -492,19 +828,174 @@ mod tests {
         assert_ne!(hash_payload(&base), hash_payload(&resized));
     }
 
+    fn test_payload(width: u32, height: u32, fill: u8) -> ImagePayload {
+        ImagePayload {
+            width,
+            height,
+            bgra: vec![fill; (width as usize) * (height as usize) * 4].into(),
+        }
+    }
+
     #[test]
     fn bitmap_cache_lru_keeps_hot_patch_bitmap() {
-        let mut cache: LruCache<BitmapKey, u32> = LruCache::new(2);
+        let mut cache: BitmapCache<u32> = BitmapCache::new(2, BITMAP_CACHE_BYTE_BUDGET);
         let hot = BitmapKey::Patch(hash_str("hot"), 1);
         let cold = BitmapKey::Patch(hash_str("cold"), 1);
         let new = BitmapKey::Patch(hash_str("new"), 1);
-        cache.insert(hot, 1);
-        cache.insert(cold, 2);
+        cache.insert(hot, 1, 16);
+        cache.insert(cold, 2, 16);
         assert_eq!(cache.get(&hot), Some(1));
-        cache.insert(new, 3);
+        cache.insert(new, 3, 16);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.get(&hot), Some(1));
         assert_eq!(cache.get(&cold), None);
         assert_eq!(cache.get(&new), Some(3));
+        assert_eq!(cache.total_bytes(), 32);
+    }
+
+    #[test]
+    fn bitmap_cache_byte_budget_evicts_least_recently_used() {
+        // Item capacity is deliberately loose: only the aggregate byte budget binds.
+        let mut cache: BitmapCache<u32> = BitmapCache::new(16, 10);
+        let a = BitmapKey::Patch(hash_str("a"), 1);
+        let b = BitmapKey::Patch(hash_str("b"), 1);
+        let c = BitmapKey::Patch(hash_str("c"), 1);
+        cache.insert(a, 1, 4);
+        cache.insert(b, 2, 4);
+        assert_eq!(cache.get(&a), Some(1), "refresh a, making b the LRU");
+        cache.insert(c, 3, 4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 8);
+        assert!(cache.total_bytes() <= 10);
+        assert_eq!(cache.get(&b), None, "byte budget evicted the LRU entry");
+        assert_eq!(cache.get(&a), Some(1));
+        assert_eq!(cache.get(&c), Some(3));
+        assert_eq!(cache.stats.evictions, 1);
+        assert_eq!(cache.stats.hits, 3);
+        assert_eq!(cache.stats.misses, 1);
+    }
+
+    #[test]
+    fn bitmap_cache_skips_oversized_bitmap_without_evicting_working_set() {
+        let mut cache: BitmapCache<u32> = BitmapCache::new(16, 10);
+        let a = BitmapKey::Patch(hash_str("a"), 1);
+        let big = BitmapKey::Patch(hash_str("big"), 1);
+        let exact = BitmapKey::Patch(hash_str("exact"), 1);
+        cache.insert(a, 1, 4);
+        cache.insert(big, 9, 11); // larger than the whole budget: never cached
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 4);
+        assert!(!cache.contains(&big));
+        assert_eq!(cache.get(&a), Some(1), "oversized value must not evict the hot set");
+        assert_eq!(cache.stats.oversize_skips, 1);
+        assert_eq!(cache.stats.evictions, 0);
+        cache.insert(exact, 2, 6); // exactly fills the budget -> admitted
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 10);
+        assert_eq!(cache.get(&exact), Some(2));
+    }
+
+    #[test]
+    fn bitmap_cache_replacement_accounts_bytes_and_item_cap_stays_bounded() {
+        let mut cache: BitmapCache<u32> = BitmapCache::new(2, 100);
+        let a = BitmapKey::Patch(hash_str("a"), 1);
+        let b = BitmapKey::Patch(hash_str("b"), 1);
+        let c = BitmapKey::Patch(hash_str("c"), 1);
+        cache.insert(a, 1, 8);
+        cache.insert(b, 2, 8);
+        cache.insert(a, 10, 20); // replacement returns the old bytes, does not evict b
+        assert_eq!(cache.get(&b), Some(2));
+        assert_eq!(cache.get(&a), Some(10));
+        assert_eq!(cache.total_bytes(), 28);
+        assert_eq!(cache.len(), 2);
+        cache.insert(c, 3, 8); // item cap 2: LRU b is evicted
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.get(&a), Some(10));
+        assert_eq!(cache.get(&c), Some(3));
+        assert_eq!(cache.total_bytes(), 28);
+        assert_eq!(cache.stats.evictions, 1);
+    }
+
+    #[test]
+    fn patch_id_hash_memo_skips_repeated_hash_and_stays_bounded() {
+        let mut memo = PatchIdHashMemo::new();
+        let first = memo.hash("diagram-card-1");
+        assert_eq!(first, hash_str("diagram-card-1"));
+        for _ in 0..30 {
+            assert_eq!(memo.hash("diagram-card-1"), first);
+        }
+        assert_eq!(memo.misses, 1, "id hash computed once, then memoized");
+        assert_eq!(memo.hits, 30);
+        assert_eq!(memo.entries.len(), 1);
+        for i in 0..(PATCH_ID_HASH_MEMO_CAPACITY * 3) {
+            let id = format!("patch-{i}");
+            assert_eq!(memo.hash(&id), hash_str(&id));
+        }
+        assert!(memo.entries.len() <= PATCH_ID_HASH_MEMO_CAPACITY);
+        memo.clear();
+        assert!(memo.entries.is_empty());
+    }
+
+    #[test]
+    fn content_hash_memo_uses_arc_identity_and_preserves_content_hash() {
+        let base = test_payload(2, 2, 0);
+        let shared = base.clone(); // cheap Arc clone, same buffer
+        assert!(Arc::ptr_eq(&base.bgra, &shared.bgra));
+        let mut memo = ContentHashMemo::new();
+        let first = memo.hash(&base);
+        assert_eq!(first, hash_payload(&base), "memo returns the exact content hash");
+        assert_eq!(memo.hash(&shared), first, "same shared buffer skips the BGRA scan");
+        assert_eq!(memo.misses, 1);
+        assert_eq!(memo.hits, 1);
+
+        // Equal bytes in a fresh allocation is a different identity: recomputed (same hash).
+        let fresh = test_payload(2, 2, 0);
+        assert!(!Arc::ptr_eq(&base.bgra, &fresh.bgra));
+        assert_eq!(memo.hash(&fresh), first);
+        assert_eq!(memo.misses, 2);
+        // Changed pixels under a distinct buffer must produce a different content hash.
+        let changed = test_payload(2, 2, 1);
+        assert_ne!(memo.hash(&changed), first);
+    }
+
+    #[test]
+    fn content_hash_memo_is_byte_bounded_and_skips_oversized_payloads() {
+        let mut memo = ContentHashMemo::with_limits(8, 10);
+        let a = test_payload(1, 1, 1); // 4 bytes
+        let b = test_payload(1, 1, 2);
+        let c = test_payload(1, 1, 3);
+        memo.hash(&a);
+        memo.hash(&b);
+        assert_eq!(memo.total_bytes, 8);
+        assert_eq!(memo.hash(&a), hash_payload(&a)); // refresh a, b is now LRU
+        memo.hash(&c); // 8 + 4 > 10 -> evict b, then admit c
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo.total_bytes, 8);
+        assert!(memo.entries.iter().all(|entry| !Arc::ptr_eq(&entry.bgra, &b.bgra)));
+        assert!(memo.entries.iter().any(|entry| Arc::ptr_eq(&entry.bgra, &a.bgra)));
+
+        // Oversized payload: hash computed (uncached) without evicting the working set.
+        let big = test_payload(2, 2, 9); // 16 bytes > 10
+        assert_eq!(memo.hash(&big), hash_payload(&big));
+        assert_eq!(memo.oversize_skips, 1);
+        assert_eq!(memo.entries.len(), 2);
+        assert_eq!(memo.total_bytes, 8);
+        memo.clear();
+        assert_eq!(memo.total_bytes, 0);
+        assert!(memo.entries.is_empty());
+    }
+
+    #[test]
+    fn bitmap_cache_budget_constants_bound_worst_case_device_memory() {
+        assert_eq!(BITMAP_CACHE_CAPACITY, 16);
+        assert_eq!(BITMAP_CACHE_BYTE_BUDGET, 64 * 1024 * 1024);
+        // A 4K BGRA raster (33MB) fits; 16 of them no longer can.
+        let uhd = checked_payload_len(3840, 2160).unwrap();
+        assert!(uhd <= BITMAP_CACHE_BYTE_BUDGET);
+        assert!(BITMAP_CACHE_BYTE_BUDGET < 16 * uhd);
+        assert!(CONTENT_HASH_MEMO_CAPACITY <= BITMAP_CACHE_CAPACITY);
+        assert!(CONTENT_HASH_MEMO_BYTE_BUDGET <= BITMAP_CACHE_BYTE_BUDGET);
+        assert!(PATCH_ID_HASH_MEMO_CAPACITY >= 8);
     }
 }

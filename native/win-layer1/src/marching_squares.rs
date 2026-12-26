@@ -365,26 +365,40 @@ fn rdp_simplify(points: &[(f32, f32)], epsilon: f32) -> Vec<(f32, f32)> {
     if points.len() < 3 {
         return points.to_vec();
     }
-    let first = points[0];
-    let last = points[points.len() - 1];
-    let mut max_dist = 0f32;
-    let mut max_idx = 0usize;
-    for (i, p) in points.iter().enumerate().skip(1).take(points.len() - 2) {
-        let d = point_line_distance(*p, first, last);
-        if d > max_dist {
-            max_dist = d;
-            max_idx = i;
+    // Explicit work stack instead of recursion: adversarial sawtooth rings can split
+    // into a linear-depth recursion tree and previously risked stack overflow/scratch
+    // Vec churn. The keep mask preserves the exact strict `>` tie-break and output order.
+    let last = points.len() - 1;
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[last] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(0, last)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 2 {
+            continue;
+        }
+        let first = points[start];
+        let last_point = points[end];
+        let mut max_dist = 0f32;
+        let mut max_idx = 0usize;
+        for i in (start + 1)..end {
+            let d = point_line_distance(points[i], first, last_point);
+            if d > max_dist {
+                max_dist = d;
+                max_idx = i;
+            }
+        }
+        if max_dist > epsilon && max_idx > start && max_idx < end {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
         }
     }
-    if max_dist > epsilon {
-        let mut left = rdp_simplify(&points[..=max_idx], epsilon);
-        let right = rdp_simplify(&points[max_idx..], epsilon);
-        left.pop();
-        left.extend(right);
-        left
-    } else {
-        vec![first, last]
-    }
+    points
+        .iter()
+        .zip(keep)
+        .filter_map(|(point, keep)| keep.then_some(*point))
+        .collect()
 }
 
 fn point_line_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -655,5 +669,22 @@ mod tests {
         assert!(old.svg_path.is_none());
         let old_json = serde_json::to_value(&old).expect("legacy contour serializes");
         assert!(old_json.get("svgPath").is_none());
+    }
+
+    #[test]
+    fn rdp_simplify_handles_an_adversarial_sawtooth_with_bounded_stack() {
+        // Linear-depth recursive splits used to overflow on long sawtooth rings; the
+        // iterative keep-mask must still retain the deterministic endpoints/peaks.
+        let points: Vec<(f32, f32)> = (0..4096)
+            .map(|i| (i as f32, if i % 2 == 0 { 0.0 } else { 1.0 }))
+            .collect();
+        let simplified = rdp_simplify(&points, 0.25);
+        assert_eq!(simplified.first(), points.first());
+        assert_eq!(simplified.last(), points.last());
+        assert!(simplified.len() > 2);
+        assert!(simplified.windows(2).all(|w| w[0].0 < w[1].0));
+        // Every retained point is one of the input points and includes a peak.
+        assert!(simplified.iter().any(|p| p.1 == 1.0));
+        assert!(simplified.iter().all(|p| points.contains(p)));
     }
 }

@@ -78,7 +78,7 @@ pub fn ink_active() -> bool {
         crate::claims::set_ink(false);
         ink_clear_points();
         crate::overlay::request_repaint();
-        crate::webview2_layer::queue_static_json(INK_DEACTIVATE_JSON);
+        crate::webview2_layer::queue_static_json_classified(INK_DEACTIVATE_JSON, true);
     }
     false
 }
@@ -1068,7 +1068,7 @@ pub fn ink_activate_at(x: i32, y: i32) {
         crate::input_preemption::ink_trigger_mode_wire(),
         foreground_host_hwnd(),
     );
-    crate::webview2_layer::queue_json(message.to_string());
+    crate::webview2_layer::queue_json_classified(message.to_string(), false);
     // A modifier held before activation predates the page's key tracking: push
     // the real Shift state right after the activation message (FIFO outbox).
     force_report_shift();
@@ -1121,7 +1121,7 @@ fn shift_state_for(vk: u32, down: bool) -> bool {
 #[cfg(windows)]
 fn report_shift(state: bool) {
     if INK_SHIFT_REPORTED.swap(state, Ordering::Relaxed) != state {
-        crate::webview2_layer::queue_json(
+        crate::webview2_layer::queue_json_classified(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": 16u32,
@@ -1129,6 +1129,7 @@ fn report_shift(state: bool) {
                 "ctrl": ctrl_state_down(),
             })
             .to_string(),
+            false,
         );
     }
 }
@@ -1161,7 +1162,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
             return;
         }
         ink_track_line_width(vk, down, shift);
-        crate::webview2_layer::queue_json(
+        crate::webview2_layer::queue_json_classified(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": vk,
@@ -1170,12 +1171,13 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "ctrl": ctrl_state_down(),
             })
             .to_string(),
+            false,
         );
     }
     #[cfg(not(windows))]
     {
         ink_track_line_width(vk, down, false);
-        crate::webview2_layer::queue_json(
+        crate::webview2_layer::queue_json_classified(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": vk,
@@ -1183,13 +1185,14 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "ctrl": false,
             })
             .to_string(),
+            false,
         );
     }
 }
 
 pub fn ink_deactivate() {
     ink_set_active(false);
-    crate::webview2_layer::queue_static_json(INK_DEACTIVATE_JSON);
+    crate::webview2_layer::queue_static_json_classified(INK_DEACTIVATE_JSON, true);
 }
 
 #[cfg(test)]

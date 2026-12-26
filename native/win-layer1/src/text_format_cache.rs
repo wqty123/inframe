@@ -478,6 +478,14 @@ impl TextFormatCache {
         )
     }
 
+    /// Release cached DirectWrite format/layout/measurement references (e.g. when
+    /// the owning D2D/DComp painter drops so device objects are not retained).
+    pub(crate) fn clear(&mut self) {
+        self.formats.get_mut().clear();
+        self.layouts.get_mut().clear();
+        self.width_cache.get_mut().clear();
+    }
+
     fn with_capacities(
         factory: IDWriteFactory,
         format_capacity: usize,

@@ -1145,7 +1145,7 @@ unsafe fn hook_thread_main(generation: u64) {
                                 .map(|(x, y)| l1_hit_swallow_allowed(x, y))
                                 .unwrap_or(false);
                             if over_l1 {
-                                crate::webview2_layer::queue_static_json(ESC_FORWARD_JSON);
+                                crate::webview2_layer::queue_static_json_classified(ESC_FORWARD_JSON, false);
                                 SWALLOWED_KEYS.mark(vk);
                                 return LRESULT(1);
                             }
