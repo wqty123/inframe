@@ -1,4 +1,9 @@
-import type { InframeRuntimeOptions, InframeMcpHttpServerHandle, InframeMcpStdioServerHandle } from './bridge.js';
+import type {
+  InframeRuntimeOptions,
+  InframeMcpHttpServerHandle,
+  InframeMcpStdioServerHandle,
+  LocalSlaObservation,
+} from './bridge.js';
 import {
   InframeRuntime,
   startInframeMcpHttpServer,
@@ -179,6 +184,55 @@ export function createLayer1CaptureRoi(
   };
 }
 
+/** Round39 ADR-8: production local-SLA diagnostics stay bounded. */
+export const LOCAL_SLA_OBSERVATION_RING_CAPACITY = 32;
+
+/**
+ * Fixed-capacity chronological ring for local SLA observations. Pushing past the
+ * capacity overwrites the oldest item in O(1); `snapshot()` returns oldest->newest
+ * copies so diagnostics never retain an unbounded observation history.
+ */
+export class BoundedLocalSlaObservationRing<T = LocalSlaObservation> {
+  private readonly items: Array<T | undefined>;
+  private head = 0;
+  private count = 0;
+
+  constructor(readonly capacity: number = LOCAL_SLA_OBSERVATION_RING_CAPACITY) {
+    if (!Number.isInteger(capacity) || capacity <= 0) {
+      throw new Error(`BoundedLocalSlaObservationRing capacity must be a positive integer, got ${capacity}`);
+    }
+    this.items = new Array<T | undefined>(capacity);
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  push(item: T): void {
+    const index = (this.head + this.count) % this.capacity;
+    this.items[index] = item;
+    if (this.count < this.capacity) {
+      this.count += 1;
+    } else {
+      this.head = (this.head + 1) % this.capacity;
+    }
+  }
+
+  snapshot(): T[] {
+    const out: T[] = [];
+    for (let i = 0; i < this.count; i += 1) {
+      out.push(this.items[(this.head + i) % this.capacity] as T);
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.items.fill(undefined);
+    this.head = 0;
+    this.count = 0;
+  }
+}
+
 export interface Layer1McpRuntimeOptions {
   /** Automatic L0 glints/cognitive hints; validation harnesses disable for deterministic pixels. */
   readonly reflexInk?: boolean;
@@ -201,6 +255,8 @@ export interface Layer1McpRuntimeHandle {
   readonly connector: Layer1RuntimeConnector;
   readonly transport: 'http' | 'stdio';
   readonly url?: string;
+  /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
+  readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
   close(): Promise<void>;
 }
 
@@ -212,6 +268,10 @@ export interface Layer1McpRuntimeHandle {
 export async function startLayer1McpRuntime(
   options: Layer1McpRuntimeOptions = {},
 ): Promise<Layer1McpRuntimeHandle> {
+  const localSlaObservations = new BoundedLocalSlaObservationRing<LocalSlaObservation>(
+    LOCAL_SLA_OBSERVATION_RING_CAPACITY,
+  );
+  const callerLocalSlaObserver = options.server?.onLocalSlaObservation;
   const runtime = new InframeRuntime(options.runtime);
   await runtime.start();
   const client = new WindowsLayer1IpcClient(options.client);
@@ -332,6 +392,16 @@ export async function startLayer1McpRuntime(
       },
       // Issue #153: large ROI captures go over the background pipe, never the control pipe.
       captureRoi: createLayer1CaptureRoi(client, backgroundClient),
+      // Round39 ADR-8: every production local-SLA sample lands in the bounded ring;
+      // a caller-provided observer is still forwarded after it is recorded.
+      onLocalSlaObservation: (observation) => {
+        localSlaObservations.push(observation);
+        try {
+          callerLocalSlaObserver?.(observation);
+        } catch {
+          // A diagnostics observer must never break a tool response.
+        }
+      },
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {
@@ -383,6 +453,7 @@ export async function startLayer1McpRuntime(
     connector,
     transport,
     ...(transportHandle && 'url' in transportHandle ? { url: transportHandle.url } : {}),
+    localSlaObservations,
     close: async () => {
       if (closed) return;
       closed = true;

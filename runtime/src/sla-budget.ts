@@ -173,6 +173,72 @@ export class InteractiveBudgetGuard {
   }
 }
 
+/** Round39 ADR-8: discriminated outcome of racing an operation against a deadline. */
+export type WithDeadlineOutcome<T> =
+  | { readonly status: 'completed'; readonly value: T }
+  | { readonly status: 'timed_out' };
+
+export interface WithDeadlineOptions {
+  /** Timer seam; defaults to the real clock. Tests can inject a deterministic clock. */
+  readonly clock?: SlaClock;
+}
+
+/**
+ * Round39 ADR-8: bound an operation by a hard deadline without throwing on timeout.
+ * Returns `{ status: 'timed_out' }` once the budget expires (immediately when
+ * `budgetMs <= 0`, in which case a thunk operation is not even started), otherwise
+ * `{ status: 'completed', value }`. Early synchronous throws and rejections still
+ * propagate. The timer is always cleared, and an operation that resolves/rejects
+ * after the timeout is watched so its late rejection can never become unhandled.
+ */
+export function withDeadline<T>(
+  operation: Promise<T> | (() => Promise<T> | T),
+  budgetMs: number,
+  options: WithDeadlineOptions = {},
+): Promise<WithDeadlineOutcome<T>> {
+  const clock = options.clock ?? DEFAULT_SLA_CLOCK;
+  const budget = Number.isFinite(budgetMs) ? budgetMs : 0;
+  if (budget <= 0) {
+    // Never let an already-started operation's late rejection go unhandled.
+    if (typeof operation !== 'function') {
+      void Promise.resolve(operation).then(() => undefined, () => undefined);
+    }
+    return Promise.resolve({ status: 'timed_out' });
+  }
+  let pending: Promise<T>;
+  try {
+    pending = Promise.resolve(typeof operation === 'function' ? operation() : operation);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  return new Promise<WithDeadlineOutcome<T>>((resolve, reject) => {
+    let settled = false;
+    const timer = clock.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      clock.clearTimeout(timer);
+      // The abandoned operation keeps a rejection handler: failures arriving after
+      // the timeout are swallowed instead of becoming unhandled rejections.
+      void pending.then(() => undefined, () => undefined);
+      resolve({ status: 'timed_out' });
+    }, budget);
+    pending.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clock.clearTimeout(timer);
+        resolve({ status: 'completed', value });
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clock.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 export type BackgroundJobStatus = 'running' | 'completed' | 'failed' | 'timed_out';
 
 /** Structured, JSON-serializable progress attached to a background job. */
