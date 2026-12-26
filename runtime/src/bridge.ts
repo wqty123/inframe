@@ -358,8 +358,21 @@ export interface InframeRuntimeOptions {
   /** Optional runtime → L1 host control-message sink; can also be set via setHostMessageSender. */
   readonly hostMessageSender?: HostMessageSender;
   /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
-  readonly slaBudget?: InteractiveBudgetOptions;
+  readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
 }
+
+/** Round22: interactive SLA budget plus bounded terminal background-job retention. */
+export interface InframeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions {
+  /**
+   * Maximum terminal (completed/failed/timed_out) background jobs retained for a
+   * later observe acknowledgement (default 64). Oldest terminal jobs are evicted
+   * first; running jobs are never evicted.
+   */
+  readonly maxRetainedJobs?: number;
+}
+
+/** Default cap for terminal background jobs kept for one observe acknowledgement. */
+export const DEFAULT_MAX_RETAINED_BACKGROUND_JOBS = 64;
 
 /**
  * Unified Inframe v2 Runtime exposing the 4 universal primitives (`observe`, `paint`,
@@ -442,6 +455,9 @@ export class InframeRuntime {
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
+      // Round22: bound terminal job retention for long sessions (default 64);
+      // running jobs are never evicted by the tracker cap.
+      maxRetainedJobs: options.slaBudget?.maxRetainedJobs ?? DEFAULT_MAX_RETAINED_BACKGROUND_JOBS,
     });
   }
 

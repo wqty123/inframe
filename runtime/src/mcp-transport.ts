@@ -735,6 +735,12 @@ export interface ActionPipelineOptions {
   /** Round17: progress callback used to expose a backgrounded pipeline through observe. */
   readonly onProgress?: (progress: BackgroundJobProgress) => void;
   /**
+   * Round22: cooperative abort for the whole pipeline. When aborted (interactive
+   * hard-SLA SLA_TIMEOUT / cancel reason), awaiting steps stop immediately and
+   * the active lane is unwound through the executor's lane-scoped preemption.
+   */
+  readonly signal?: AbortSignal;
+  /**
    * Explicit rollback lane for the whole pipeline (a hwnd / child-session id, or a
    * caller-defined group such as 'flow-1'). Takes precedence over per-step targets.
    */
@@ -824,6 +830,18 @@ export function normalizeActError(error: unknown): unknown {
 
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Stable pipeline failure code derived from an aborted signal (SLA_TIMEOUT, SLA_CANCELLED, ...). */
+function abortSignalCode(signal: AbortSignal): string {
+  const reason: unknown = signal.reason;
+  if (typeof reason === 'string' && reason.trim().length > 0) return reason.trim();
+  return 'ACTION_ABORTED';
+}
+
+function abortSignalError(signal: AbortSignal): ActError {
+  const code = abortSignalCode(signal);
+  return new ActError(code, `${code}: act pipeline aborted`);
 }
 
 function failedPipeline(
@@ -950,6 +968,18 @@ export async function runActionPipeline(
   if (pipeline.length === 0 || pipeline.length > 16) {
     return failedPipeline(runtime, 'INVALID_PIPELINE', 'pipeline must contain 1..16 steps', 0, 0, undefined);
   }
+  const signal = options.signal;
+  let abortListener: (() => void) | undefined;
+  const abortPromise = signal === undefined ? undefined : new Promise<never>((_resolve, reject) => {
+    abortListener = () => reject(abortSignalError(signal));
+    if (signal.aborted) abortListener();
+    else signal.addEventListener('abort', abortListener, { once: true });
+  });
+  // Aborting between awaits must never surface as an unhandled rejection.
+  if (abortPromise !== undefined) void abortPromise.catch(() => undefined);
+  const raceAbort = <T>(pending: Promise<T>): Promise<T> =>
+    abortPromise === undefined ? pending : Promise.race([pending, abortPromise]);
+  try {
   const baselineSequence = await readInputSequence(options.inputSequence);
   const baseline = baselineSequence;
   let completedSteps = 0;
@@ -964,6 +994,27 @@ export async function runActionPipeline(
     });
   };
   reportProgress('running', 0);
+
+  let activeLaneId: LaneId | undefined;
+  const abortFailure = async (index: number, onFail?: PipelineOnFail): Promise<PipelineFailure> => {
+    const code = signal ? abortSignalCode(signal) : 'ACTION_ABORTED';
+    reportProgress('aborted', index);
+    let rollbackFailure: string | undefined;
+    if (activeLaneId !== undefined) {
+      try {
+        // Existing executor lane-scoped preemption: bump this lane's generation so an
+        // in-flight step cannot land after the abort, drop its queued work, and
+        // unwind only this lane's committed stack (other lanes stay untouched).
+        await runtime.executor.preemptLane(activeLaneId);
+      } catch (error) {
+        rollbackFailure = error instanceof Error ? error.message : String(error);
+      }
+    }
+    const message = rollbackFailure === undefined
+      ? `${code}: act pipeline aborted at step ${index}`
+      : `${code}: act pipeline aborted at step ${index}; rollback failed: ${rollbackFailure}`;
+    return failedPipeline(runtime, code, message, completedSteps, index, onFail);
+  };
 
   const makeYield = async (step: PipelineStep, index: number, reason: string): Promise<PipelineFailure['yieldRoi']> => {
     let extra: PipelineYieldRoiExtra = {};
@@ -988,9 +1039,16 @@ export async function runActionPipeline(
     const step = pipeline[index]!;
     const onFail = step.onFail;
     reportProgress('step', index);
+    if (signal?.aborted) return await abortFailure(index, onFail);
     // Pre-step physical-input check: any user activity aborts remaining work.
     if (baseline !== undefined) {
-      const nowSeq = await readInputSequence(options.inputSequence);
+      let nowSeq: number | undefined;
+      try {
+        nowSeq = await raceAbort(readInputSequence(options.inputSequence));
+      } catch (error) {
+        if (signal?.aborted) return await abortFailure(index, onFail);
+        throw error;
+      }
       if (nowSeq !== undefined && nowSeq !== baseline) {
         return failedPipeline(runtime, 'USER_ACTIVE', `input.preempted before step ${index}`, completedSteps, index, onFail);
       }
@@ -1000,6 +1058,7 @@ export async function runActionPipeline(
     // hwnd / child-session id, or the default lane). Never compare against, or unwind,
     // another lane's committed stack.
     const laneId = pipelineStepLaneId(step, index, options);
+    activeLaneId = laneId;
     const committedBefore = runtime.executor.committedCountFor(laneId);
     let stepState: unknown;
     const checkSequence = async (phase: string): Promise<void> => {
@@ -1011,19 +1070,27 @@ export async function runActionPipeline(
     };
     const guardedDriver: RuntimeActionDriver = {
       prepare: async (op) => {
+        if (signal?.aborted) throw abortSignalError(signal);
         const state = await actionDriver.prepare(op);
+        if (signal?.aborted) throw abortSignalError(signal);
         stepState = state;
         return state;
       },
       ...(actionDriver.preview
         ? { preview: async (op: ActionOp, state: unknown) => {
+            if (signal?.aborted) throw abortSignalError(signal);
             await checkSequence('before preview');
+            if (signal?.aborted) throw abortSignalError(signal);
             await actionDriver.preview!(op, state);
           } }
         : {}),
       commit: async (op, state) => {
+        if (signal?.aborted) throw abortSignalError(signal);
         await checkSequence('before commit');
+        if (signal?.aborted) throw abortSignalError(signal);
         await actionDriver.commit(op, state);
+        // Abort during commit: fail before the executor can push this step onto the lane.
+        if (signal?.aborted) throw abortSignalError(signal);
       },
       rollback: async (op, state) => {
         await actionDriver.rollback(op, state);
@@ -1031,14 +1098,16 @@ export async function runActionPipeline(
     };
 
     try {
-      await actInLane(
+      await raceAbort(actInLane(
         runtime,
         createDriverBackedAction(step.action, guardedDriver),
         options.withPreview ?? false,
         options.nowTs ?? Date.now(),
         laneId,
-      );
+      ));
+      if (signal?.aborted) throw abortSignalError(signal);
     } catch (error) {
+      if (signal?.aborted) return await abortFailure(index, onFail);
       const code = actErrorCodeFromError(error) ?? 'ACTION_FAILED';
       const message = error instanceof Error ? error.message : String(error);
       if (code === 'USER_ACTIVE' || onFail === undefined || onFail === 'abort') {
@@ -1051,6 +1120,7 @@ export async function runActionPipeline(
 
     if (step.expect) {
       reportProgress('waiting_expectation', index);
+      try {
       const expect = step.expect;
       const timeoutMs = expect.timeoutMs ?? 0;
       const deadline = Date.now() + timeoutMs;
@@ -1058,8 +1128,9 @@ export async function runActionPipeline(
       let reason = 'expectation failed';
       let preempted = false;
       for (;;) {
+        if (signal?.aborted) throw abortSignalError(signal);
         if (baseline !== undefined) {
-          const nowSeq = await readInputSequence(options.inputSequence);
+          const nowSeq = await raceAbort(readInputSequence(options.inputSequence));
           if (nowSeq !== undefined && nowSeq !== baseline) {
             preempted = true;
             break;
@@ -1070,9 +1141,10 @@ export async function runActionPipeline(
           let candidates: readonly SceneCandidate[] = [];
           try {
             candidates = options.getSceneCandidates
-              ? await options.getSceneCandidates()
+              ? await raceAbort(Promise.resolve(options.getSceneCandidates()))
               : runtime.latestSceneCandidates();
-          } catch {
+          } catch (error) {
+            if (signal?.aborted) throw abortSignalError(signal);
             candidates = [];
           }
           const needle = expect.uiaNameContains.toLowerCase();
@@ -1091,8 +1163,9 @@ export async function runActionPipeline(
           } else {
             let changed = false;
             try {
-              changed = (await options.roiChanged(step, index)) === true;
-            } catch {
+              changed = (await raceAbort(Promise.resolve(options.roiChanged(step, index)))) === true;
+            } catch (error) {
+              if (signal?.aborted) throw abortSignalError(signal);
               changed = false;
             }
             if (changed !== expect.roiChanged) {
@@ -1103,7 +1176,7 @@ export async function runActionPipeline(
         }
         if (matched) break;
         if (Date.now() >= deadline) break;
-        await delayMs(Math.max(1, Math.min(25, deadline - Date.now())));
+        await raceAbort(delayMs(Math.max(1, Math.min(25, deadline - Date.now()))));
       }
       if (preempted) {
         return failedPipeline(runtime, 'USER_ACTIVE', `USER_ACTIVE: input.preempted while waiting for step ${index}`, completedSteps, index, onFail);
@@ -1139,12 +1212,60 @@ export async function runActionPipeline(
           effectiveOnFail,
         );
       }
+      } catch (error) {
+        if (signal?.aborted) return await abortFailure(index, onFail);
+        throw error;
+      }
     }
     completedSteps += 1;
     reportProgress('step_completed', index);
   }
   reportProgress('completed', pipeline.length - 1);
   return { ok: true, completedSteps, finalRev: runtime.stateRevision };
+  } finally {
+    if (signal !== undefined && abortListener !== undefined) signal.removeEventListener('abort', abortListener);
+  }
+}
+
+/**
+ * Round22: single-action counterpart of the pipeline abort wiring. Awaiting a slow
+ * driver call is interrupted by the act AbortSignal; the active lane is preempted
+ * (generation bump + lane-scoped rollback) so a late commit cannot land.
+ */
+async function actInLaneAbortable(
+  runtime: InframeRuntime,
+  actionDriver: RuntimeActionDriver,
+  op: ActionOp,
+  withPreview: boolean,
+  nowTs: number | undefined,
+  laneId: LaneId | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortSignalError(signal));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  void aborted.catch(() => undefined);
+  try {
+    await Promise.race([
+      actInLane(runtime, createDriverBackedAction(op, actionDriver), withPreview, nowTs, laneId),
+      aborted,
+    ]);
+    if (signal.aborted) throw abortSignalError(signal);
+  } catch (error) {
+    if (signal.aborted) {
+      try {
+        await runtime.executor.preemptLane(laneId ?? DEFAULT_LANE_ID);
+      } catch {
+        // Preserve the abort failure; lane rollback diagnostics are best effort here.
+      }
+    }
+    throw normalizeActError(error);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /** Mounts the four universal Inframe primitives onto an official MCP server instance. */
@@ -1290,6 +1411,10 @@ export function registerInframeMcpTools(
       const reportProgress = (patch: BackgroundJobProgress): void => {
         Object.assign(progress, patch);
       };
+      // Round22: one controller per act. The background-job tracker aborts it with
+      // SLA_TIMEOUT at the hard deadline (or the cancel reason), and the pipeline /
+      // single-action execution boundary cooperatively stops and unwinds its lane.
+      const abortController = new AbortController();
       const execute = async (): Promise<Record<string, unknown>> => runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
@@ -1314,6 +1439,7 @@ export function registerInframeMcpTools(
           ...(options.getSceneCandidates ? { getSceneCandidates: options.getSceneCandidates } : {}),
           ...(options.roiChanged ? { roiChanged: options.roiChanged } : {}),
           ...(options.yieldRoi ? { yieldRoi: options.yieldRoi } : {}),
+          signal: abortController.signal,
           onProgress: reportProgress,
         });
         return result as unknown as Record<string, unknown>;
@@ -1565,12 +1691,14 @@ export function registerInframeMcpTools(
         });
       } else {
         try {
-          await actInLane(
+          await actInLaneAbortable(
             runtime,
-            createDriverBackedAction(op, actionDriver),
+            actionDriver,
+            op,
             withPreview ?? false,
             nowTs,
             requestLaneId ?? actionLaneId(op),
+            abortController.signal,
           );
         } catch (error) {
           throw normalizeActError(error);
@@ -1589,6 +1717,7 @@ export function registerInframeMcpTools(
         label: pipeline !== undefined ? 'act.pipeline' : 'act',
         startedAt,
         progress,
+        abortController,
       });
       const job = runtime.backgroundJobs.get(jobId);
       return jsonToolResult({
