@@ -175,12 +175,23 @@ pub fn classify_child_sessions(
     );
     let build_supported = build_number.map_or(true, |build| build >= MIN_CHILD_SESSION_BUILD);
 
-    let (capability, reason) = if child_sessions_enabled {
-        let reason = if child_session_supported && build_supported {
+    let (capability, reason) = if !build_supported {
+        // Hard floor: the documented minimum build is not a heuristic, so a live
+        // "enabled" reading cannot override a build that cannot host the API.
+        (
+            ChildSessionCapability::Unsupported,
+            format!(
+                "Windows build {} is below the minimum child-session build {} targeted by issue #90 (Windows 10+); child sessions are unsupported on this build. Fall back to main_session_uia",
+                build_number.unwrap_or(0),
+                MIN_CHILD_SESSION_BUILD
+            ),
+        )
+    } else if child_sessions_enabled {
+        let reason = if child_session_supported {
             "WTSIsChildSessionsEnabled reports child sessions enabled; capability only — no session has been launched by this probe".to_string()
         } else {
             format!(
-                "WTSIsChildSessionsEnabled reports child sessions enabled even though the SKU/build heuristic disagrees (editionFamily={family:?}, childSessionSupported={child_session_supported}, buildSupported={build_supported}); the live probe is authoritative for this machine and capability is ready (no session has been launched)"
+                "WTSIsChildSessionsEnabled reports child sessions enabled even though the SKU heuristic disagrees (editionFamily={family:?}, childSessionSupported={child_session_supported}); the live probe is authoritative for this machine and capability is ready (no session has been launched)"
             )
         };
         (ChildSessionCapability::Ready, reason)
@@ -196,15 +207,6 @@ pub fn classify_child_sessions(
             ),
         };
         (ChildSessionCapability::Unsupported, reason)
-    } else if !build_supported {
-        (
-            ChildSessionCapability::Unsupported,
-            format!(
-                "Windows build {} is below the minimum child-session build {} targeted by issue #90 (Windows 10+); child sessions are unsupported on this build. Fall back to main_session_uia",
-                build_number.unwrap_or(0),
-                MIN_CHILD_SESSION_BUILD
-            ),
-        )
     } else {
         (
             ChildSessionCapability::ProbeOnly,
@@ -313,7 +315,7 @@ pub fn probe_child_sessions() -> ChildSessionProbe {
     if active_sessions.is_none() {
         notes.push("WTSEnumerateSessionsW failed — active session count unavailable".into());
     }
-    let identity = read_windows_identity();
+    let identity = cached_windows_identity();
     if identity.is_win11 {
         notes.push(format!(
             "Windows 11 detected (CurrentBuildNumber {} >= 22000, EditionID {})",
@@ -338,8 +340,8 @@ pub fn probe_child_sessions() -> ChildSessionProbe {
     );
     ChildSessionProbe {
         child_sessions_enabled: enabled,
-        edition: identity.edition,
-        os_build: identity.os_build,
+        edition: identity.edition.clone(),
+        os_build: identity.os_build.clone(),
         active_sessions,
         // The probe never enables child sessions; false means "no enable call was made".
         enable_call_succeeded: false,
@@ -513,6 +515,30 @@ fn read_windows_identity() -> WindowsIdentity {
     }
 }
 
+/// Process-lifetime cache for the Windows edition/build identity (Proposal 54).
+///
+/// The read-only probe used to reopen `HKLM\...\CurrentVersion` and parse four
+/// registry values on every call. Edition/build identity is constant for the
+/// lifetime of this process, so the first read is stored in a `OnceLock` and
+/// reused. [`read_windows_identity`] stays the only registry accessor.
+#[cfg(windows)]
+static WINDOWS_IDENTITY_CACHE: std::sync::OnceLock<WindowsIdentity> = std::sync::OnceLock::new();
+
+/// Cached registry identity used by [`probe_child_sessions`].
+#[cfg(windows)]
+fn cached_windows_identity() -> &'static WindowsIdentity {
+    windows_identity_from_cache(&WINDOWS_IDENTITY_CACHE, read_windows_identity)
+}
+
+/// `OnceLock` seam: the loader runs exactly once even under racing callers.
+#[cfg(windows)]
+fn windows_identity_from_cache(
+    cache: &std::sync::OnceLock<WindowsIdentity>,
+    loader: impl FnOnce() -> WindowsIdentity,
+) -> &WindowsIdentity {
+    cache.get_or_init(loader)
+}
+
 #[cfg(not(windows))]
 pub fn probe_child_sessions() -> ChildSessionProbe {
     let reason = "Child sessions require Windows; this host does not provide the Terminal Services child-session API".to_string();
@@ -681,6 +707,16 @@ mod classification_tests {
         let unknown_build = classify_child_sessions(Some("Professional"), None, None, false);
         assert!(unknown_build.build_supported);
         assert_eq!(unknown_build.capability, ChildSessionCapability::ProbeOnly);
+
+        // A live "enabled" reading cannot override the hard build floor.
+        let enabled_old = classify_child_sessions(
+            Some("Professional"),
+            None,
+            Some(MIN_CHILD_SESSION_BUILD - 1),
+            true,
+        );
+        assert_eq!(enabled_old.capability, ChildSessionCapability::Unsupported);
+        assert_eq!(enabled_old.route.tier, ChildSessionRouteTier::MainSessionUia);
     }
 
     #[test]
@@ -749,6 +785,74 @@ mod tests {
             probe.classification.capability == ChildSessionCapability::Ready,
             probe.child_sessions_enabled
         );
+    }
+
+    #[test]
+    fn registry_identity_cache_loads_once_and_is_shared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::OnceLock;
+
+        let cache: OnceLock<WindowsIdentity> = OnceLock::new();
+        let loads = AtomicUsize::new(0);
+        let loader = || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            WindowsIdentity {
+                edition: Some("Windows 11 Pro".into()),
+                edition_id: Some("Professional".into()),
+                os_build: Some("22631".into()),
+                build_number: Some(22_631),
+                is_win11: true,
+                is_home: false,
+            }
+        };
+
+        let first = windows_identity_from_cache(&cache, loader);
+        let second = windows_identity_from_cache(&cache, loader);
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "registry loader must run once");
+        assert!(std::ptr::eq(first, second), "cache must return the same allocation");
+        assert_eq!(first.edition_id.as_deref(), Some("Professional"));
+
+        // The production singleton is initialized once and shared by every probe.
+        let cached_a = cached_windows_identity();
+        let cached_b = cached_windows_identity();
+        assert!(std::ptr::eq(cached_a, cached_b));
+        assert!(cached_a.os_build.is_some());
+    }
+
+    #[test]
+    fn registry_identity_cache_initializes_once_under_thread_races() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Barrier, OnceLock};
+
+        let cache: OnceLock<WindowsIdentity> = OnceLock::new();
+        let loads = AtomicUsize::new(0);
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        windows_identity_from_cache(&cache, || {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            WindowsIdentity {
+                                edition: Some("Windows 11 Pro".into()),
+                                edition_id: Some("Professional".into()),
+                                os_build: Some("22631".into()),
+                                build_number: Some(22_631),
+                                is_win11: true,
+                                is_home: false,
+                            }
+                        })
+                        .edition_id
+                        .clone()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap().as_deref(), Some("Professional"));
+            }
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -982,6 +1086,18 @@ pub mod hidden_desktop {
             enumerate_platform_desktop(handle)
         }
 
+        /// Count top-level windows on this hidden desktop without allocating a
+        /// descriptor per window (Proposal 54). [`Self::status`] uses this path.
+        pub fn window_count(&self) -> Result<usize, HiddenDesktopError> {
+            if self.state != HiddenDesktopState::Open {
+                return Err(HiddenDesktopError::closed(&self.name));
+            }
+            let handle = self
+                .handle
+                .ok_or_else(|| HiddenDesktopError::closed(&self.name))?;
+            count_platform_desktop(handle)
+        }
+
         /// Safe, serializable status: counts only, never a raw handle.
         pub fn status(&self) -> HiddenDesktopStatus {
             match self.state {
@@ -991,11 +1107,11 @@ pub mod hidden_desktop {
                     window_count: None,
                     error: Some("hidden desktop is closed".to_string()),
                 },
-                HiddenDesktopState::Open => match self.enumerate_windows() {
-                    Ok(windows) => HiddenDesktopStatus {
+                HiddenDesktopState::Open => match self.window_count() {
+                    Ok(window_count) => HiddenDesktopStatus {
                         name: self.name.clone(),
                         state: HiddenDesktopState::Open,
-                        window_count: Some(windows.len()),
+                        window_count: Some(window_count),
                         error: None,
                     },
                     Err(error) => HiddenDesktopStatus {
@@ -1133,16 +1249,38 @@ pub mod hidden_desktop {
     fn enumerate_platform_desktop(
         handle: usize,
     ) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
-        let mut windows_found: Vec<HiddenDesktopWindow> = Vec::new();
+        let mut state = DesktopEnumState {
+            windows: Vec::new(),
+            panicked: false,
+            #[cfg(test)]
+            panic_on_visit: false,
+        };
         let ok = unsafe {
             ffi::EnumDesktopWindows(
                 handle as *mut core::ffi::c_void,
                 Some(enum_desktop_window_proc),
                 windows::Win32::Foundation::LPARAM(
-                    (&mut windows_found as *mut Vec<HiddenDesktopWindow>) as isize,
+                    (&mut state as *mut DesktopEnumState) as isize,
                 ),
             )
         };
+        finish_desktop_enumeration(state, ok)
+    }
+
+    /// Map an enumeration result (and any contained callback panic) to the
+    /// structured result. Kept separate so the panic mapping is unit-testable
+    /// without provoking a real callback panic.
+    #[cfg(windows)]
+    fn finish_desktop_enumeration(
+        state: DesktopEnumState,
+        ok: windows::core::BOOL,
+    ) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
+        if state.panicked {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::EnumerationFailed,
+                "EnumDesktopWindows callback panicked; enumeration was stopped safely",
+            ));
+        }
         if !ok.as_bool() {
             let error = windows::core::Error::from_thread();
             // A fresh hidden desktop has zero top-level windows; on Windows 10/11
@@ -1150,14 +1288,88 @@ pub mod hidden_desktop {
             // Treat that success code as an empty enumeration, but keep real
             // last-error failures as structured errors.
             if error.code().0 == 0 {
-                return Ok(windows_found);
+                return Ok(state.windows);
             }
             return Err(HiddenDesktopError::new(
                 HiddenDesktopErrorCode::EnumerationFailed,
                 format!("EnumDesktopWindows failed: {error}"),
             ));
         }
-        Ok(windows_found)
+        Ok(state.windows)
+    }
+
+    /// Mutable state handed to `EnumDesktopWindows` through `lparam`.
+    #[cfg(windows)]
+    struct DesktopEnumState {
+        windows: Vec<HiddenDesktopWindow>,
+        panicked: bool,
+        #[cfg(test)]
+        panic_on_visit: bool,
+    }
+
+    /// Zero-allocation enumeration state: one counter on the stack.
+    #[cfg(windows)]
+    struct DesktopCountState {
+        count: usize,
+        panicked: bool,
+        #[cfg(test)]
+        panic_on_visit: bool,
+    }
+
+    /// Zero-allocation variant of [`enumerate_platform_desktop`] (Proposal 54).
+    /// Counts top-level windows with a `usize` sink instead of allocating a
+    /// `HiddenDesktopWindow` (and two `String`s) per window; same FFI guards.
+    #[cfg(windows)]
+    fn count_platform_desktop(handle: usize) -> Result<usize, HiddenDesktopError> {
+        let mut state = DesktopCountState {
+            count: 0,
+            panicked: false,
+            #[cfg(test)]
+            panic_on_visit: false,
+        };
+        let ok = unsafe {
+            ffi::EnumDesktopWindows(
+                handle as *mut core::ffi::c_void,
+                Some(count_desktop_window_proc),
+                windows::Win32::Foundation::LPARAM(
+                    (&mut state as *mut DesktopCountState) as isize,
+                ),
+            )
+        };
+        if state.panicked {
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::EnumerationFailed,
+                "EnumDesktopWindows count callback panicked; enumeration was stopped safely",
+            ));
+        }
+        if !ok.as_bool() {
+            let error = windows::core::Error::from_thread();
+            if error.code().0 == 0 {
+                return Ok(state.count);
+            }
+            return Err(HiddenDesktopError::new(
+                HiddenDesktopErrorCode::EnumerationFailed,
+                format!("EnumDesktopWindows count failed: {error}"),
+            ));
+        }
+        Ok(state.count)
+    }
+
+    /// Runs the callback body inside `catch_unwind`: a panic must never unwind
+    /// across the `extern "system"` FFI boundary (that would abort the process).
+    /// A contained panic records `panicked` and returns FALSE to stop enumeration.
+    #[cfg(windows)]
+    fn contain_enum_callback(
+        state: &mut DesktopEnumState,
+        visit: impl FnOnce(&mut DesktopEnumState),
+    ) -> windows::core::BOOL {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| visit(state))) {
+            Ok(()) => windows::core::BOOL(1),
+            Err(_) => {
+                state.panicked = true;
+                windows::core::BOOL(0)
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -1165,9 +1377,42 @@ pub mod hidden_desktop {
         hwnd: windows::Win32::Foundation::HWND,
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> windows::core::BOOL {
-        let windows_found = &mut *(lparam.0 as *mut Vec<HiddenDesktopWindow>);
-        windows_found.push(describe_desktop_window(hwnd));
-        windows::core::BOOL(1)
+        // Proposal 54: never dereference a null LPARAM supplied by a rogue caller.
+        if lparam.0 == 0 {
+            return windows::core::BOOL(0);
+        }
+        let state = &mut *(lparam.0 as *mut DesktopEnumState);
+        contain_enum_callback(state, |state| {
+            #[cfg(test)]
+            if state.panic_on_visit {
+                panic!("simulated enumeration callback panic");
+            }
+            state.windows.push(describe_desktop_window(hwnd));
+        })
+    }
+
+    #[cfg(windows)]
+    unsafe extern "system" fn count_desktop_window_proc(
+        _hwnd: windows::Win32::Foundation::HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
+        if lparam.0 == 0 {
+            return windows::core::BOOL(0);
+        }
+        let state = &mut *(lparam.0 as *mut DesktopCountState);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if state.panic_on_visit {
+                panic!("simulated count callback panic");
+            }
+            state.count = state.count.saturating_add(1);
+        })) {
+            Ok(()) => windows::core::BOOL(1),
+            Err(_) => {
+                state.panicked = true;
+                windows::core::BOOL(0)
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -1213,6 +1458,14 @@ pub mod hidden_desktop {
     fn enumerate_platform_desktop(
         _handle: usize,
     ) -> Result<Vec<HiddenDesktopWindow>, HiddenDesktopError> {
+        Err(HiddenDesktopError::new(
+            HiddenDesktopErrorCode::Unsupported,
+            "hidden isolated desktops require Windows (EnumDesktopWindows is unavailable on this host)",
+        ))
+    }
+
+    #[cfg(not(windows))]
+    fn count_platform_desktop(_handle: usize) -> Result<usize, HiddenDesktopError> {
         Err(HiddenDesktopError::new(
             HiddenDesktopErrorCode::Unsupported,
             "hidden isolated desktops require Windows (EnumDesktopWindows is unavailable on this host)",
@@ -1291,6 +1544,103 @@ pub mod hidden_desktop {
                 HIDDEN_DESKTOP_ACCESS & 0x0002,
                 0x0002,
                 "CreateDesktopW needs DESKTOP_CREATEWINDOW"
+            );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn count_callback_increments_stack_sink_and_rejects_null_lparam() {
+            use windows::Win32::Foundation::{HWND, LPARAM};
+            let mut state = DesktopCountState {
+                count: 0,
+                panicked: false,
+                panic_on_visit: false,
+            };
+            let pointer = LPARAM((&mut state as *mut DesktopCountState) as isize);
+            let hwnd = HWND(std::ptr::null_mut());
+            unsafe {
+                assert_eq!(count_desktop_window_proc(hwnd, LPARAM(0)).0, 0);
+                assert_eq!(count_desktop_window_proc(hwnd, pointer).0, 1);
+                assert_eq!(count_desktop_window_proc(hwnd, pointer).0, 1);
+            }
+            assert_eq!(state.count, 2);
+            assert!(!state.panicked);
+
+            // The count callback uses the same catch boundary: a panic stops
+            // enumeration and is recorded instead of unwinding across FFI.
+            let mut panicking = DesktopCountState {
+                count: 0,
+                panicked: false,
+                panic_on_visit: true,
+            };
+            let pointer = LPARAM((&mut panicking as *mut DesktopCountState) as isize);
+            assert_eq!(unsafe { count_desktop_window_proc(hwnd, pointer).0 }, 0);
+            assert!(panicking.panicked);
+            assert_eq!(panicking.count, 0);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn enum_callback_guards_null_lparam_and_contains_panics() {
+            use windows::Win32::Foundation::{HWND, LPARAM};
+            let null_result =
+                unsafe { enum_desktop_window_proc(HWND(std::ptr::null_mut()), LPARAM(0)) };
+            assert_eq!(null_result.0, 0);
+
+            let mut state = DesktopEnumState {
+                windows: Vec::new(),
+                panicked: false,
+                panic_on_visit: true,
+            };
+            let pointer = LPARAM((&mut state as *mut DesktopEnumState) as isize);
+            let result =
+                unsafe { enum_desktop_window_proc(HWND(std::ptr::null_mut()), pointer) };
+            assert_eq!(result.0, 0, "a panicking callback must stop enumeration");
+            assert!(state.panicked);
+            assert!(state.windows.is_empty());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn panicked_enumeration_state_maps_to_a_structured_failure() {
+            let state = DesktopEnumState {
+                windows: Vec::new(),
+                panicked: true,
+                panic_on_visit: false,
+            };
+            let error = finish_desktop_enumeration(state, windows::core::BOOL(0)).unwrap_err();
+            assert_eq!(error.code, HiddenDesktopErrorCode::EnumerationFailed);
+            assert!(error.message.contains("panicked"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn window_count_matches_enumeration_and_closed_guard() {
+            let mut desktop = match HiddenDesktop::create_default() {
+                Ok(desktop) => desktop,
+                Err(error) => {
+                    eprintln!("skip hidden desktop count: {}", error.message);
+                    return;
+                }
+            };
+            let enumerated = match desktop.enumerate_windows() {
+                Ok(windows) => windows,
+                Err(error) => {
+                    eprintln!("skip hidden desktop count: {}", error.message);
+                    return;
+                }
+            };
+            let counted = desktop
+                .window_count()
+                .expect("count must succeed when enumeration does");
+            assert_eq!(counted, enumerated.len());
+            assert_eq!(desktop.status().window_count, Some(counted));
+            let handle = desktop.handle.expect("open guard owns a handle");
+            assert_eq!(count_platform_desktop(handle).unwrap(), counted);
+            assert!(desktop.close());
+            assert_eq!(
+                desktop.window_count().unwrap_err().code,
+                HiddenDesktopErrorCode::Closed
             );
         }
 
