@@ -680,7 +680,35 @@ const recallOutputSchema = z.object({
   }).strict()),
 }).strict();
 
-function jsonToolResult(value: Record<string, unknown>) {
+/** Round40 ADR-9: MCP tool-result serialization modes. */
+export type McpResultFormat = 'dual' | 'structured';
+
+/**
+ * Resolve the MCP result format for a single tool call. The environment is read
+ * every time so tests (and restarts in the same process) can switch behavior
+ * without rebinding tools. Unset and unknown values fall back to backward-
+ * compatible dual serialization.
+ */
+export function resolveMcpResultFormat(): McpResultFormat {
+  return process.env.INFRAME_MCP_RESULT_FORMAT === 'structured' ? 'structured' : 'dual';
+}
+
+export interface JsonToolResult {
+  content: Array<{ type: 'text'; text: string }>;
+  structuredContent: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * Round40 ADR-9: dual (the default) preserves the legacy text block alongside
+ * structuredContent. structured emits only structuredContent plus an empty
+ * content array, so the same JSON value is neither serialized nor transmitted
+ * twice.
+ */
+export function jsonToolResult(value: Record<string, unknown>): JsonToolResult {
+  if (resolveMcpResultFormat() === 'structured') {
+    return { content: [], structuredContent: value };
+  }
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(value) }],
     structuredContent: value,

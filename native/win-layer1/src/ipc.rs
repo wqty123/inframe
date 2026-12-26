@@ -813,12 +813,10 @@ fn publish_roi_response_with(
             // publish stage: sampled just before the envelope is enqueued.
             let _ = qpc.advance();
             let ticks = qpc.finish();
-            let mut value =
-                serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null);
             let mut state = capture_stream
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match accept_roi_capture(
+            let capture_stream_frame = match accept_roi_capture(
                 &mut state,
                 source_hwnd as isize,
                 ticks,
@@ -828,24 +826,26 @@ fn publish_roi_response_with(
                 height,
                 bgra.len(),
             ) {
-                Ok(frame) => {
-                    if let Value::Object(map) = &mut value {
-                        map.insert(
-                            "captureStream".to_string(),
-                            serde_json::to_value(&frame).unwrap_or(Value::Null),
-                        );
-                    }
+                Ok(frame) => Some(frame),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "layer1.capture.roi metadata was rejected by the capture stream"
+                    );
+                    None
                 }
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    "layer1.capture.roi metadata was rejected by the capture stream"
-                ),
-            }
+            };
             drop(state);
             // An accepted ROI frame enqueues metadata events: wake any
             // observe long-poll waiting on `streamEvents`.
             notify_observe_event();
-            RpcResponse::ok(id, value)
+            RpcResponse::ok_serialized(
+                id,
+                &CaptureRoiResponseWire {
+                    legacy: CaptureRoiResult { shared },
+                    capture_stream: capture_stream_frame.as_ref(),
+                },
+            )
         }
         Err(err) => RpcResponse::err(id, -32030, err),
     }
@@ -875,9 +875,9 @@ fn publish_sam_mask_response(
         source_hwnd,
         SHM_KIND_SAM_MASK,
     ) {
-        Ok(shared) => RpcResponse::ok(
+        Ok(shared) => RpcResponse::ok_serialized(
             id,
-            serde_json::to_value(AiSegmentSharedResultWire {
+            &AiSegmentSharedResultWire {
                 tight_bbox,
                 legacy: AiSegmentSharedResult {
                     shared,
@@ -886,8 +886,7 @@ fn publish_sam_mask_response(
                     bounds: rle_mask_bounds(mask),
                     contours: crate::marching_squares::extract_contours(mask),
                 },
-            })
-            .unwrap_or(Value::Null),
+            },
         ),
         Err(err) => RpcResponse::err(id, -32030, err),
     }
@@ -1218,10 +1217,7 @@ impl Layer1Daemon {
                 match path {
                     Some(path) => {
                         match crate::document_text::pdf_text_result_cached(&path, &pages) {
-                            Ok(result) => RpcResponse::ok(
-                                id,
-                                serde_json::to_value(result).unwrap_or(Value::Null),
-                            ),
+                            Ok(result) => RpcResponse::ok_serialized(id, &result),
                             Err(err) => RpcResponse::err(id, -32050, err),
                         }
                     }
@@ -1256,7 +1252,7 @@ impl Layer1Daemon {
                 match serde_json::from_value::<WindowInfoRequest>(request.params.clone()) {
                     Ok(params) => match query_window_info(params.hwnd, true) {
                         Ok(info) => {
-                            RpcResponse::ok(id, serde_json::to_value(info).unwrap_or(Value::Null))
+                            RpcResponse::ok_serialized(id, &info)
                         }
                         Err(err) => RpcResponse::err(id, -32015, err),
                     },
@@ -1289,11 +1285,7 @@ impl Layer1Daemon {
                                 );
                             }
                             self.claim_interaction_owner(client_id);
-                            RpcResponse::ok(
-                                id,
-                                serde_json::to_value(ActPrepareResult { token })
-                                    .unwrap_or(Value::Null),
-                            )
+                            RpcResponse::ok_serialized(id, &ActPrepareResult { token })
                         }
                         Err(err) => RpcResponse::err(id, -32012, err),
                         }
@@ -1408,10 +1400,7 @@ impl Layer1Daemon {
                     }
                 }
             }
-            METHOD_AI_STATUS => RpcResponse::ok(
-                id,
-                serde_json::to_value(self.ai.status()).unwrap_or(Value::Null),
-            ),
+            METHOD_AI_STATUS => RpcResponse::ok_serialized(id, &self.ai.status()),
             METHOD_AI_DETECT_ELEMENTS => {
                 let params = if request.params.is_null() || request.params == serde_json::json!({})
                 {
@@ -1427,10 +1416,9 @@ impl Layer1Daemon {
                             frame.bgra.as_slice(),
                             params.roi,
                         ) {
-                            Ok(elements) => RpcResponse::ok(
+                            Ok(elements) => RpcResponse::ok_serialized(
                                 id,
-                                serde_json::to_value(AiDetectElementsResult { elements })
-                                    .unwrap_or(Value::Null),
+                                &AiDetectElementsResult { elements },
                             ),
                             Err(err) => RpcResponse::err(id, -32021, err),
                         },
@@ -1487,10 +1475,9 @@ impl Layer1Daemon {
                                     params.segment.threshold,
                                     params.segment.roi,
                                 ) {
-                                    Ok(mask) => RpcResponse::ok(
+                                    Ok(mask) => RpcResponse::ok_serialized(
                                         id,
-                                        serde_json::to_value(contours_only_segment_result(&mask))
-                                            .unwrap_or(Value::Null),
+                                        &contours_only_segment_result(&mask),
                                     ),
                                     Err(err) => RpcResponse::err(id, -32024, err),
                                 },
@@ -1514,13 +1501,12 @@ impl Layer1Daemon {
                             ) {
                                 Ok(mask) => {
                                     let contours = crate::marching_squares::extract_contours(&mask);
-                                    RpcResponse::ok(
+                                    RpcResponse::ok_serialized(
                                         id,
-                                        serde_json::to_value(AiSegmentResultWire {
+                                        &AiSegmentResultWire {
                                             tight_bbox: rle_mask_tight_bbox(&mask),
                                             legacy: AiSegmentResult { mask, contours },
-                                        })
-                                        .unwrap_or(Value::Null),
+                                        },
                                     )
                                 }
                                 Err(err) => RpcResponse::err(id, -32024, err),
@@ -1655,14 +1641,10 @@ impl Layer1Daemon {
                     .capture_stream
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                RpcResponse::ok(id, poll_capture_stream_value(&mut state, limit))
+                poll_capture_stream_response(&mut state, limit, id)
             }
             "layer1.monitors" => {
-                RpcResponse::ok(
-                    id,
-                    serde_json::to_value(crate::monitors::enumerate_monitors())
-                        .unwrap_or(Value::Null),
-                )
+                RpcResponse::ok_serialized(id, &crate::monitors::enumerate_monitors())
             }
             "layer1.inputSequence" => RpcResponse::ok(
                 id,
@@ -1710,18 +1692,16 @@ impl Layer1Daemon {
             }
             "layer1.childSession.enable" => {
                 // Issue #90: explicit opt-in only; the probe above stays read-only.
-                RpcResponse::ok(
+                RpcResponse::ok_serialized(
                     id,
-                    serde_json::to_value(crate::child_session::enable_child_sessions())
-                        .unwrap_or(Value::Null),
+                    &crate::child_session::enable_child_sessions(),
                 )
             }
             "layer1.childSession.probe" => {
                 // Child Session environment self-check (issue #90 PoC DoD-1).
-                RpcResponse::ok(
+                RpcResponse::ok_serialized(
                     id,
-                    serde_json::to_value(crate::child_session::probe_child_sessions())
-                        .unwrap_or(Value::Null),
+                    &crate::child_session::probe_child_sessions(),
                 )
             }
             "layer1.capture.window" => {
@@ -1792,10 +1772,9 @@ impl Layer1Daemon {
                                     params.segment.threshold,
                                     params.segment.roi,
                                 ) {
-                                    Ok(mask) => RpcResponse::ok(
+                                    Ok(mask) => RpcResponse::ok_serialized(
                                         id,
-                                        serde_json::to_value(contours_only_segment_result(&mask))
-                                            .unwrap_or(Value::Null),
+                                        &contours_only_segment_result(&mask),
                                     ),
                                     Err(err) => RpcResponse::err(id, -32024, err),
                                 },
@@ -2212,21 +2191,49 @@ struct CaptureStreamPollValue<'a> {
     last_frame: Option<&'a CaptureStreamFrame>,
 }
 
+/// `layer1.capture.roi` wire shape: the legacy `shared` descriptor plus additive
+/// capture-stream metadata when `accept_roi_capture` accepted the frame. Serialized
+/// once from typed fields instead of rebuilding a `Value` map for the result.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureRoiResponseWire<'a> {
+    #[serde(flatten)]
+    legacy: CaptureRoiResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_stream: Option<&'a CaptureStreamFrame>,
+}
+
 /// Drains at most `limit` pending metadata envelopes and wraps them in the
-/// `layer1.captureStream.poll` response value. Only Frame/Diff/Padding envelopes
+/// `layer1.captureStream.poll` response. Only Frame/Diff/Padding envelopes
 /// are moved; pixel bytes stay in the shared mapping referenced (without a copy)
 /// by each frame's `payload_ref`.
-fn poll_capture_stream_value(state: &mut CaptureStreamState, limit: usize) -> Value {
+fn poll_capture_stream_response(
+    state: &mut CaptureStreamState,
+    limit: usize,
+    id: u64,
+) -> RpcResponse {
     let events = take_capture_stream_events(state, limit);
-    serde_json::to_value(CaptureStreamPollValue {
-        events,
-        pending: state.pending_len(),
-        pending_limit: state.pending_limit(),
-        dropped_events: state.dropped_events(),
-        coalesced_events: state.coalesced_events(),
-        last_frame: state.last_frame(),
-    })
-    .unwrap_or(Value::Null)
+    RpcResponse::ok_serialized(
+        id,
+        &CaptureStreamPollValue {
+            events,
+            pending: state.pending_len(),
+            pending_limit: state.pending_limit(),
+            dropped_events: state.dropped_events(),
+            coalesced_events: state.coalesced_events(),
+            last_frame: state.last_frame(),
+        },
+    )
+}
+
+/// Test seam that decodes the poll response's `result` payload for field-level assertions.
+#[cfg(test)]
+fn poll_capture_stream_value(state: &mut CaptureStreamState, limit: usize) -> Value {
+    let response = poll_capture_stream_response(state, limit, 0);
+    let envelope: Value =
+        serde_json::from_str(&encode_response(&response).expect("poll response encodes"))
+            .expect("poll response is JSON");
+    envelope.get("result").cloned().unwrap_or(Value::Null)
 }
 
 pub fn encode_response(response: &RpcResponse) -> Result<String, serde_json::Error> {
@@ -2265,7 +2272,7 @@ async fn handle_document_text_async(request: &RpcRequest) -> RpcResponse {
         .unwrap_or_default();
     match path {
         Some(path) => match crate::document_text::pdf_text_result_cached_async(path, pages).await {
-            Ok(result) => RpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null)),
+            Ok(result) => RpcResponse::ok_serialized(id, &result),
             Err(err) => RpcResponse::err(id, -32050, err),
         },
         None => RpcResponse::err(
@@ -2280,6 +2287,20 @@ async fn handle_document_text_async(request: &RpcRequest) -> RpcResponse {
 mod tests {
     use super::*;
 
+    /// Decode a response through its actual wire envelope (including any raw
+    /// result fragment) so assertions check bytes-visible JSON, not internal fields.
+    fn response_wire_json(response: &RpcResponse) -> Value {
+        serde_json::from_str(&encode_response(response).expect("response encodes"))
+            .expect("response is JSON")
+    }
+
+    fn response_result_json(response: &RpcResponse) -> Value {
+        response_wire_json(response)
+            .get("result")
+            .cloned()
+            .expect("response has result")
+    }
+
     #[test]
     fn newline_delimited_json_rpc_roundtrip() {
         let request = RpcRequest::new(3, METHOD_PAINT, serde_json::json!({"op":"clear_all"}));
@@ -2288,6 +2309,268 @@ mod tests {
         assert_eq!(decoded.method, METHOD_PAINT);
         let response = RpcResponse::ok(3, serde_json::json!({"ok":true}));
         assert!(encode_response(&response).unwrap().contains("\"ok\":true"));
+    }
+
+    fn assert_ok_serialized_matches_legacy<T: Serialize + ?Sized>(
+        id: u64,
+        result: &T,
+    ) -> Value {
+        let legacy = RpcResponse::ok(id, serde_json::to_value(result).expect("legacy to_value"));
+        let converted = RpcResponse::ok_serialized(id, result);
+        assert!(converted.result.is_none(), "ok_serialized must not build a Value tree");
+        assert!(converted.raw_result.is_some(), "ok_serialized must store the raw JSON");
+        let legacy_json = response_wire_json(&legacy);
+        let converted_json = response_wire_json(&converted);
+        assert_eq!(converted_json, legacy_json);
+        assert_eq!(converted, legacy, "semantic PartialEq must match the legacy response");
+        assert_eq!(converted_json.as_object().expect("envelope object").len(), 3);
+        assert_eq!(converted_json["jsonrpc"], "2.0");
+        assert_eq!(converted_json["id"], id);
+        assert!(converted_json.get("error").is_none());
+        converted_json
+    }
+
+    #[test]
+    fn ok_serialized_large_results_match_legacy_to_value_json() {
+        let ai_status = crate::ai_service::AiStatus {
+            onnx_loaded: true,
+            asr_enabled: true,
+            asr_running: false,
+            vision_enabled: true,
+            buffered_asr_events: 3,
+            last_asr_ts_ms: Some(1234),
+            last_onnx_error: Some("onnx error".into()),
+            last_asr_error: None,
+            last_vision_error: Some("vision error".into()),
+        };
+        assert_ok_serialized_matches_legacy(41, &ai_status);
+
+        let document_text = crate::document_text::DocumentTextResult {
+            path: "C:/docs/round40.pdf".into(),
+            page_count: 3,
+            pages: vec![1, 3],
+            text: "hello\n世界".into(),
+            text_layer_empty: false,
+        };
+        assert_ok_serialized_matches_legacy(42, &document_text);
+
+        let window = crate::protocol::WindowInfo {
+            hwnd: 12345,
+            title: "Round40".into(),
+            class_name: "Notepad".into(),
+            process_id: 4321,
+            client_x: 10,
+            client_y: 20,
+            client_width: 800,
+            client_height: 600,
+            document_uri: Some("file:///C:/docs/round40.pdf".into()),
+            document_hash: Some("abc123".into()),
+            scroll_x_ratio: Some(0.25),
+            scroll_y_ratio: Some(0.5),
+            scroll_x_view_percent: Some(12.5),
+            scroll_y_view_percent: Some(25.0),
+        };
+        assert_ok_serialized_matches_legacy(43, &window);
+
+        assert_ok_serialized_matches_legacy(
+            44,
+            &ActPrepareResult {
+                token: "act-token".into(),
+            },
+        );
+
+        // f32 fixtures use exactly representable values: single-pass Serialize emits
+        // the shortest f32 roundtrip, whereas the legacy to_value path widened f32
+        // through f64 (for example 0.9f32 became 0.8999999761581421).
+        let detect = AiDetectElementsResult {
+            elements: vec![crate::ai::DesktopElement {
+                label: "button".into(),
+                score: 0.5,
+                x: 1.0,
+                y: 2.0,
+                width: 32.0,
+                height: 40.0,
+            }],
+        };
+        assert_ok_serialized_matches_legacy(45, &detect);
+
+        let mut low_res = low_res_contour_mask();
+        low_res.predicted_iou = 0.5;
+        low_res.tight_bbox = None;
+        low_res.contours.clear();
+        assert_ok_serialized_matches_legacy(46, &contours_only_segment_result(&low_res));
+
+        let mut full_mask = mask(8, 4, vec![3, 4, 20, 5]);
+        full_mask.predicted_iou = 0.5;
+        assert_ok_serialized_matches_legacy(
+            47,
+            &AiSegmentResultWire {
+                tight_bbox: rle_mask_tight_bbox(&full_mask),
+                legacy: AiSegmentResult {
+                    mask: full_mask.clone(),
+                    contours: vec![],
+                },
+            },
+        );
+
+        let shared = crate::shared_memory::SharedMemoryDescriptor {
+            name: "Local\\inframe-round40-test".into(),
+            size_bytes: 1234,
+            header_bytes: 64,
+            width: 8,
+            height: 4,
+            origin_x: 1,
+            origin_y: 2,
+            format: "bgra8".into(),
+            frame_seq: 9,
+        };
+        assert_ok_serialized_matches_legacy(
+            48,
+            &AiSegmentSharedResultWire {
+                tight_bbox: rle_mask_tight_bbox(&full_mask),
+                legacy: AiSegmentSharedResult {
+                    shared: shared.clone(),
+                    predicted_iou: full_mask.predicted_iou,
+                    foreground_pixels: full_mask.foreground_pixels,
+                    bounds: rle_mask_bounds(&full_mask),
+                    contours: vec![],
+                },
+            },
+        );
+
+        let monitors = crate::monitors::MonitorTopology {
+            virtual_origin_x: -1920,
+            virtual_origin_y: 0,
+            virtual_width: 3840,
+            virtual_height: 1080,
+            monitors: vec![crate::monitors::MonitorInfo {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                rc_work: crate::protocol::Rect {
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                primary: true,
+                dpi_x: 120,
+                dpi_y: 120,
+                scale: 1.25,
+            }],
+        };
+        assert_ok_serialized_matches_legacy(49, &monitors);
+
+        assert_ok_serialized_matches_legacy(
+            50,
+            &crate::child_session::ChildSessionEnableResult {
+                child_sessions_enabled: false,
+                call_succeeded: false,
+                notes: vec!["round40".into()],
+            },
+        );
+        assert_ok_serialized_matches_legacy(51, &crate::child_session::probe_child_sessions());
+
+        let roi_wire = CaptureRoiResponseWire {
+            legacy: CaptureRoiResult {
+                shared: shared.clone(),
+            },
+            capture_stream: None,
+        };
+        assert_ok_serialized_matches_legacy(52, &roi_wire);
+    }
+
+    #[test]
+    fn capture_roi_ok_serialized_matches_legacy_shared_plus_capture_stream_value() {
+        let shared = crate::shared_memory::SharedMemoryDescriptor {
+            name: "Local\\inframe-round40-capture".into(),
+            size_bytes: 64 + 64 * 48 * 4,
+            header_bytes: 64,
+            width: 64,
+            height: 48,
+            origin_x: 10,
+            origin_y: 20,
+            format: "bgra8".into(),
+            frame_seq: 7,
+        };
+        let mut state = CaptureStreamState::new(8);
+        let frame = accept_roi_capture(
+            &mut state,
+            0,
+            [1, 2, 3, 4, 5],
+            10,
+            20,
+            64,
+            48,
+            64 * 48 * 4,
+        )
+        .unwrap();
+        let wire = CaptureRoiResponseWire {
+            legacy: CaptureRoiResult {
+                shared: shared.clone(),
+            },
+            capture_stream: Some(&frame),
+        };
+        let converted = RpcResponse::ok_serialized(53, &wire);
+        assert!(converted.result.is_none());
+        assert!(converted.raw_result.is_some());
+
+        let mut legacy_value = serde_json::to_value(CaptureRoiResult { shared }).unwrap();
+        legacy_value["captureStream"] = serde_json::to_value(&frame).unwrap();
+        let legacy = RpcResponse::ok(53, legacy_value);
+        assert_eq!(response_wire_json(&converted), response_wire_json(&legacy));
+        assert_eq!(response_result_json(&converted)["captureStream"]["frameSeq"], 1);
+    }
+
+    #[test]
+    fn capture_stream_poll_ok_serialized_matches_legacy_to_value_json() {
+        let mut converted_state = interleaved_capture_stream();
+        let converted = poll_capture_stream_response(&mut converted_state, 8, 54);
+        assert!(converted.result.is_none());
+        assert!(converted.raw_result.is_some());
+
+        let mut legacy_state = interleaved_capture_stream();
+        let events = take_capture_stream_events(&mut legacy_state, 8);
+        let legacy_value = serde_json::to_value(CaptureStreamPollValue {
+            events,
+            pending: legacy_state.pending_len(),
+            pending_limit: legacy_state.pending_limit(),
+            dropped_events: legacy_state.dropped_events(),
+            coalesced_events: legacy_state.coalesced_events(),
+            last_frame: legacy_state.last_frame(),
+        })
+        .unwrap();
+        let legacy = RpcResponse::ok(54, legacy_value);
+        assert_eq!(response_wire_json(&converted), response_wire_json(&legacy));
+        assert_eq!(response_result_json(&converted)["events"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn document_text_async_error_branches_remain_unchanged() {
+        let missing = std::env::temp_dir().join(format!(
+            "inframe-round40-does-not-exist-{}.pdf",
+            std::process::id()
+        ));
+        let request = RpcRequest::new(
+            61,
+            "layer1.documentText",
+            serde_json::json!({"path": missing.to_string_lossy()}),
+        );
+        let response = handle_document_text_async(&request).await;
+        assert_eq!(response.id, 61);
+        assert!(response.result.is_none());
+        assert!(response.raw_result.is_none());
+        let err = response.error.expect("missing PDF error");
+        assert_eq!(err.code, -32050);
+        assert!(err.message.starts_with("pdf stat failed"), "message={}", err.message);
+
+        let missing_params = RpcRequest::new(62, "layer1.documentText", serde_json::json!({}));
+        let response = handle_document_text_async(&missing_params).await;
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"jsonrpc":"2.0","id":62,"error":{"code":-32602,"message":"layer1.documentText requires a local PDF path or resolvable document uri"}}"#
+        );
     }
 
     fn mask(width: u32, height: u32, counts: Vec<u32>) -> crate::ai_service::SegmentationMaskRle {
@@ -3290,7 +3573,7 @@ mod tests {
             0x1234,
         );
         assert!(response.error.is_none(), "capture roi publish must succeed");
-        let value = response.result.expect("capture roi result");
+        let value = response_result_json(&response);
         let name = value["shared"]["name"]
             .as_str()
             .expect("shared descriptor name");
@@ -3331,7 +3614,7 @@ mod tests {
             0,
         );
         assert!(response.error.is_none());
-        let value = response.result.expect("capture roi result");
+        let value = response_result_json(&response);
         let name = value["shared"]["name"]
             .as_str()
             .expect("shared descriptor name");
@@ -3349,7 +3632,7 @@ mod tests {
         let mask = mask(8, 4, vec![3, 4, 20, 5]);
         let response = publish_sam_mask_response(77, &broker, &mask, 0x4321);
         assert!(response.error.is_none(), "sam mask publish must succeed");
-        let value = response.result.expect("sam mask result");
+        let value = response_result_json(&response);
         let name = value["shared"]["name"]
             .as_str()
             .expect("shared descriptor name");
@@ -3373,7 +3656,7 @@ mod tests {
         // An absent sourceHwnd normalizes to unknown (0) in sam-mask metadata.
         let response = publish_sam_mask_response(78, &broker, &mask, None::<u64>.unwrap_or(0));
         assert!(response.error.is_none());
-        let value = response.result.expect("sam mask result");
+        let value = response_result_json(&response);
         let name = value["shared"]["name"]
             .as_str()
             .expect("shared descriptor name");
