@@ -1184,6 +1184,65 @@ pub fn accept_roi_capture(
     Ok(frame)
 }
 
+/// Record one recognised-text observe snapshot as a metadata-only capture
+/// frame. The OCR words themselves travel in the observe response; this
+/// envelope is a KEYFRAME for the global text source with `payload_ref: None`
+/// and `bytes: 0` — it never fakes a payload token or copies text bytes.
+///
+/// QPC ticks are clamped to this source's previous publish tick, and text has
+/// its own per-source cursor independent of ROI / geometry producers.
+pub fn accept_text_capture(
+    state: &mut CaptureStreamState,
+    source_hwnd: isize,
+    qpc_ticks: [u64; CAPTURE_STAGE_COUNT],
+    roi: Option<CaptureRect>,
+) -> Result<CaptureStreamFrame, CaptureStreamError> {
+    accept_metadata_capture(state, source_hwnd, CaptureKind::Text, qpc_ticks, roi)
+}
+
+/// Record one UIA geometry snapshot as a metadata-only capture frame. See
+/// [`accept_text_capture`] for the zero-copy / per-source-cursor contract:
+/// `payload_ref: None`, `bytes: 0`, a KEYFRAME and the optional observed `roi`.
+pub fn accept_geometry_capture(
+    state: &mut CaptureStreamState,
+    source_hwnd: isize,
+    qpc_ticks: [u64; CAPTURE_STAGE_COUNT],
+    roi: Option<CaptureRect>,
+) -> Result<CaptureStreamFrame, CaptureStreamError> {
+    accept_metadata_capture(state, source_hwnd, CaptureKind::Geometry, qpc_ticks, roi)
+}
+
+/// Shared metadata-only accept path for text / geometry snapshots: the
+/// envelope announces a KEYFRAME, owns no bytes and has no payload token.
+fn accept_metadata_capture(
+    state: &mut CaptureStreamState,
+    source_hwnd: isize,
+    kind: CaptureKind,
+    mut qpc_ticks: [u64; CAPTURE_STAGE_COUNT],
+    roi: Option<CaptureRect>,
+) -> Result<CaptureStreamFrame, CaptureStreamError> {
+    let source = CaptureSourceHandle::new(source_hwnd, kind);
+    if let Some(cursor) = state.source_cursor(source) {
+        let floor = cursor.last_publish_tick;
+        for tick in &mut qpc_ticks {
+            *tick = (*tick).max(floor);
+        }
+    }
+    let frame_seq = state.next_frame_seq();
+    let frame = CaptureStreamFrame {
+        frame_seq,
+        source,
+        qpc_ticks,
+        bytes: 0,
+        flags: CaptureFrameFlags::KEYFRAME,
+        diff_refs: Vec::new(),
+        roi,
+        payload_ref: None,
+    };
+    state.accept_frame(frame.clone())?;
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2080,5 +2139,124 @@ mod tests {
         let round_tripped: CaptureDiffEvent = serde_json::from_value(value).unwrap();
         assert_eq!(round_tripped, degraded);
         assert!(round_tripped.is_keyframe());
+    }
+
+    #[test]
+    fn accept_text_and_geometry_capture_emit_metadata_only_keyframes() {
+        let mut state = CaptureStreamState::new(16);
+        let text_ticks = [1_000u64, 1_001, 1_002, 1_003, 1_004];
+        let text = accept_text_capture(&mut state, 0, text_ticks, None).unwrap();
+        assert_eq!(text.frame_seq, 1);
+        assert_eq!(text.source, CaptureSourceHandle::new(0, CaptureKind::Text));
+        assert!(text.is_keyframe());
+        assert_eq!(text.flags, CaptureFrameFlags::KEYFRAME);
+        assert_eq!(text.bytes, 0);
+        assert_eq!(text.payload_ref, None, "never fake a payload token");
+        assert!(text.diff_refs.is_empty());
+        assert_eq!(text.roi, None);
+        assert_eq!(text.qpc_ticks, text_ticks);
+
+        let roi = rect(5, 6, 320, 200);
+        let geometry_ticks = [2_000u64, 2_001, 2_002, 2_003, 2_004];
+        let geometry =
+            accept_geometry_capture(&mut state, 0, geometry_ticks, Some(roi)).unwrap();
+        assert_eq!(geometry.frame_seq, 2);
+        assert_eq!(
+            geometry.source,
+            CaptureSourceHandle::new(0, CaptureKind::Geometry)
+        );
+        assert!(geometry.is_keyframe());
+        assert_eq!(geometry.flags, CaptureFrameFlags::KEYFRAME);
+        assert_eq!(geometry.bytes, 0);
+        assert_eq!(geometry.payload_ref, None, "never fake a payload token");
+        assert!(geometry.diff_refs.is_empty());
+        assert_eq!(geometry.roi, Some(roi));
+        assert_eq!(geometry.qpc_ticks, geometry_ticks);
+
+        let events = state.drain();
+        assert_eq!(events.len(), 2, "metadata-only frames emit no diff events");
+        assert_eq!(events[0], CaptureStreamEvent::Frame(text));
+        assert_eq!(events[1], CaptureStreamEvent::Frame(geometry));
+        // Metadata only: no payload token and no payload bytes on the wire.
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert!(json["frame"].get("payloadRef").is_none());
+        assert_eq!(json["frame"]["bytes"], 0);
+        assert_eq!(json["frame"]["flags"], 1);
+    }
+
+    #[test]
+    fn text_and_geometry_cursors_are_independent_of_interleaved_roi_frames() {
+        let mut state = CaptureStreamState::new(32);
+        // ROI publishes at a high tick.
+        let roi = accept_roi_capture(
+            &mut state,
+            0,
+            [5000, 5001, 5002, 5003, 5004],
+            0,
+            0,
+            8,
+            8,
+            256,
+        )
+        .unwrap();
+        assert_eq!(roi.frame_seq, 1);
+        // Text's first frame is far older than ROI's publish tick: its own cursor is empty.
+        let text = accept_text_capture(&mut state, 0, [100, 101, 102, 103, 104], None).unwrap();
+        assert_eq!(text.frame_seq, 2);
+        assert_eq!(text.qpc_ticks, [100, 101, 102, 103, 104]);
+        // Geometry likewise has its own fresh cursor.
+        let geometry = accept_geometry_capture(&mut state, 0, [50, 51, 52, 53, 54], None).unwrap();
+        assert_eq!(geometry.frame_seq, 3);
+        assert_eq!(geometry.qpc_ticks, [50, 51, 52, 53, 54]);
+        assert_eq!(state.source_cursor_count(), 3);
+        // ROI again: its own cursor still requires grab >= 5004 → clamped.
+        let roi2 = accept_roi_capture(
+            &mut state,
+            0,
+            [10, 11, 12, 13, 14],
+            0,
+            0,
+            8,
+            8,
+            256,
+        )
+        .unwrap();
+        assert_eq!(roi2.frame_seq, 4);
+        assert_eq!(roi2.qpc_ticks, [5004; CAPTURE_STAGE_COUNT]);
+        // Text's next frame is clamped to the text publish tick (104), not ROI's.
+        let text2 = accept_text_capture(&mut state, 0, [20, 21, 22, 23, 24], None).unwrap();
+        assert_eq!(text2.frame_seq, 5);
+        assert_eq!(text2.qpc_ticks, [104; CAPTURE_STAGE_COUNT]);
+        // Geometry's own floor (54) is used for its next frame.
+        let geometry2 = accept_geometry_capture(&mut state, 0, [1, 2, 3, 4, 5], None).unwrap();
+        assert_eq!(geometry2.qpc_ticks, [54; CAPTURE_STAGE_COUNT]);
+        assert!(validate_frame(&geometry2).is_ok());
+        assert_eq!(state.publish_seq(), Some(6));
+        assert_eq!(
+            state
+                .source_cursor(CaptureSourceHandle::new(0, CaptureKind::Text))
+                .unwrap()
+                .last_frame_seq,
+            5
+        );
+        assert_eq!(
+            state
+                .source_cursor(CaptureSourceHandle::new(0, CaptureKind::Geometry))
+                .unwrap()
+                .last_frame_seq,
+            6
+        );
+    }
+
+    #[test]
+    fn metadata_capture_rejects_an_empty_roi_without_advancing_state() {
+        let mut state = CaptureStreamState::new(8);
+        assert_eq!(
+            accept_text_capture(&mut state, 0, ticks(100), Some(rect(0, 0, 0, 10))),
+            Err(CaptureStreamError::EmptyRoi)
+        );
+        assert!(state.is_empty());
+        assert_eq!(state.publish_seq(), None);
+        assert_eq!(state.source_cursor_count(), 0);
     }
 }

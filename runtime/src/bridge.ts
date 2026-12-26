@@ -1032,17 +1032,24 @@ export class InframeRuntime {
       kind: op.kind,
       ...(op.zIndex !== undefined ? { zIndex: op.zIndex } : {}),
       ...(previous?.annotations !== undefined ? { annotations: previous.annotations } : {}),
+      // Rebuilding geometry must not wipe an opaque payload (for example a
+      // transform-interlayer snapshot payload) owned by the previous object.
+      ...(previous?.payload !== undefined ? { payload: previous.payload } : {}),
     };
   }
 
   /** Reconciles the CoW snapshot baseline with the current overlay layer list. */
   private syncSpatialSnapshots(nowTs: number): SpatialSnapshotStore {
     const store = this.spatialSnapshots;
-    const previous = new Map(store.objects.map((object) => [object.elementId, object]));
+    // Always reconcile the mainline branch, even when the shared store's active
+    // checkout is a transform:* branch. Branch-scoped reads/commits keep that
+    // active checkout (and the transform session's branch state) untouched.
+    const mainObjects = store.objectsAtBranch('main') ?? store.objects;
+    const previous = new Map(mainObjects.map((object) => [object.elementId, object]));
     const objects = this.overlay.listActive(nowTs).map((op) => this.overlayObjectSnapshot(op, previous.get(op.id)));
-    const unchanged = objects.length === store.objects.length
-      && objects.every((object, index) => object === store.objects[index]);
-    if (!unchanged) store.commit(objects);
+    const unchanged = objects.length === mainObjects.length
+      && objects.every((object, index) => object === mainObjects[index]);
+    if (!unchanged) store.commit(objects, 'main');
     return store;
   }
 
@@ -1127,10 +1134,11 @@ export class InframeRuntime {
     if (ids.length === 0) return;
     const store = this.syncSpatialSnapshots(nowTs);
     for (const id of ids) this.removeOverlayForSpatialEdit(id, nowTs);
-    const retained = ids.filter((id) => store.getObject(id) !== undefined);
+    const retained = ids.filter((id) => store.getObject(id, 'main') !== undefined);
     if (retained.length === 0) return;
     const feedback = typeof payload.feedback === 'string' ? payload.feedback : undefined;
-    store.applyDelete(compileDeletePatch(store.objects, retained, feedback === undefined ? {} : { feedback }));
+    const mainObjects = store.objectsAtBranch('main') ?? store.objects;
+    store.applyDelete(compileDeletePatch(mainObjects, retained, feedback === undefined ? {} : { feedback }), 'main');
   }
 
   private applySpatialPatchEvent(payload: Record<string, unknown>, nowTs: number): void {
@@ -1150,14 +1158,14 @@ export class InframeRuntime {
     const store = this.syncSpatialSnapshots(nowTs);
     let compiled = compileSpatialPatch(draft);
     try {
-      store.applyPatch(compiled);
+      store.applyPatch(compiled, 'main');
     } catch (error) {
       // Host baselines can lag one geometry step behind; re-anchor on the retained
       // snapshot only when the patch failed because originalBounds were stale.
-      const current = store.getObject(elementId);
+      const current = store.getObject(elementId, 'main');
       if (!current || !(error instanceof Error) || !error.message.startsWith('stale spatial patch')) throw error;
       compiled = compileSpatialPatch({ ...draft, originalBounds: current.bounds });
-      store.applyPatch(compiled);
+      store.applyPatch(compiled, 'main');
     }
     this.updateOverlayGeometryForSpatialEdit(elementId, compiled.targetBounds, nowTs);
   }
@@ -1176,7 +1184,7 @@ export class InframeRuntime {
       bounds: isPlainRecord(payload.bounds) ? payload.bounds as unknown as Rect : items[0]!.targetBounds,
     };
     const store = this.syncSpatialSnapshots(nowTs);
-    store.applyTransformPatch(patch);
+    store.applyTransformPatch(patch, 'main');
     for (const item of patch.items) this.updateOverlayGeometryForSpatialEdit(item.elementId, item.targetBounds, nowTs);
   }
 
@@ -1188,14 +1196,14 @@ export class InframeRuntime {
       : isPlainRecord(payload.targetBounds) ? payload.targetBounds : undefined;
     if (!bounds) return;
     const store = this.syncSpatialSnapshots(nowTs);
-    const current = store.getObject(elementId);
+    const current = store.getObject(elementId, 'main');
     if (!current) return;
     const compiled = compileSpatialPatch({
       elementId,
       originalBounds: current.bounds,
       targetBounds: bounds as unknown as Rect,
     });
-    store.applyPatch(compiled);
+    store.applyPatch(compiled, 'main');
     this.updateOverlayGeometryForSpatialEdit(elementId, compiled.targetBounds, nowTs);
   }
 

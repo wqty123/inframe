@@ -1,8 +1,8 @@
 use crate::ai::{SegmentationMaskLowRes, TightBbox};
 use crate::ai_service::AiService;
 use crate::capture_stream::{
-    accept_roi_capture, CaptureQpcSampler, CaptureStreamEvent, CaptureStreamFrame,
-    CaptureStreamState,
+    accept_geometry_capture, accept_roi_capture, accept_text_capture, CaptureQpcSampler,
+    CaptureStreamEvent, CaptureStreamFrame, CaptureStreamState, CAPTURE_STAGE_COUNT,
 };
 #[cfg(windows)]
 use crate::protocol::{
@@ -12,8 +12,9 @@ use crate::protocol::{
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
     AiSegmentSharedResult, CaptureRoiRequest,
-    CaptureRoiResult, ImagePayload, ObserveRequest, PaintOperation, PointerSample, RpcRequest,
-    RpcResponse, WindowInfo, WindowInfoRequest, METHOD_AI_DETECT_ELEMENTS,
+    CaptureRoiResult, ImagePayload, ObserveRequest, OcrWord, PaintOperation, PointerSample,
+    RpcRequest, RpcResponse, UiaChangeKind, UiaNode, WindowInfo, WindowInfoRequest,
+    ObserveResult, METHOD_AI_DETECT_ELEMENTS,
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
@@ -324,6 +325,10 @@ pub struct Layer1Daemon {
     /// Metadata-only ROI capture stream (#156): every `layer1.capture.roi` frame
     /// advances this state with five QPC stage ticks and a zero-copy payload ref.
     capture_stream: Mutex<CaptureStreamState>,
+    /// Digest of the OCR word list last announced as a Text capture-stream frame.
+    last_ocr_digest: Mutex<Option<u64>>,
+    /// Digest of the UIA geometry last announced as a Geometry capture-stream frame.
+    last_uia_digest: Mutex<Option<u64>>,
     pub input_preemption: crate::input_preemption::InputPreemptionMonitor,
     #[cfg(windows)]
     pub actions: crate::act::ActionExecutor,
@@ -744,6 +749,8 @@ impl Layer1Daemon {
             ai: std::sync::Arc::new(AiService::start_from_env()),
             shared_memory: crate::shared_memory::SharedMemoryBroker::new(),
             capture_stream: Mutex::new(CaptureStreamState::new(CAPTURE_STREAM_PENDING_LIMIT)),
+            last_ocr_digest: Mutex::new(None),
+            last_uia_digest: Mutex::new(None),
             input_preemption,
             #[cfg(windows)]
             actions: crate::act::ActionExecutor::new(),
@@ -847,6 +854,9 @@ impl Layer1Daemon {
                                 );
                             }
                         }
+                        // Grab is recorded before the observe work; the remaining four
+                        // stages are completed from the returned snapshot below.
+                        let capture_qpc = CaptureQpcSampler::start();
                         match self.sense.observe(&params) {
                             Ok(mut result) => {
                                 result.foreground_window = query_foreground_window_info();
@@ -858,6 +868,7 @@ impl Layer1Daemon {
                                 result.ui_events = prefetched_ui_events;
                                 result.ui_events.extend(crate::overlay::drain_ui_events());
                                 result.ai_status = Some(self.ai.status());
+                                let capture_qpc_ticks = capture_qpc.finish();
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
                                 // teardown signal for capture-stream source cursors.
@@ -875,6 +886,29 @@ impl Layer1Daemon {
                                         &mut state,
                                         &result.external_window_activity,
                                     );
+                                    // Announce changed OCR / UIA snapshots as
+                                    // metadata-only KEYFRAMEs before draining, so the
+                                    // frames ride this same observe response. Identical
+                                    // idle snapshots add no events (a 25 Hz observe must
+                                    // not fill the 256-event cap).
+                                    let mut last_ocr = self
+                                        .last_ocr_digest
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let mut last_uia = self
+                                        .last_uia_digest
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let _ = accept_observed_capture_frames(
+                                        &mut state,
+                                        &result,
+                                        &mut last_ocr,
+                                        &mut last_uia,
+                                        capture_qpc_ticks,
+                                        params.roi,
+                                    );
+                                    drop(last_ocr);
+                                    drop(last_uia);
                                     result.stream_events = take_capture_stream_events(
                                         &mut state,
                                         CAPTURE_STREAM_POLL_MAX_EVENTS,
@@ -1854,6 +1888,189 @@ fn clear_capture_stream_for_window_activity(
         .sum()
 }
 
+/// Lightweight content digest for one observe's OCR word list (text + rect of
+/// every word, in order). `None` means the snapshot is empty: nothing to
+/// announce as a Text capture-stream frame.
+fn ocr_words_digest(words: &[OcrWord]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if words.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "ocr-words".hash(&mut hasher);
+    words.len().hash(&mut hasher);
+    for word in words {
+        word.text.hash(&mut hasher);
+        word.rect.x.hash(&mut hasher);
+        word.rect.y.hash(&mut hasher);
+        word.rect.width.hash(&mut hasher);
+        word.rect.height.hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// Hash a `serde_json::Value` structurally so diff payloads can be digested
+/// without allocating a serialized string.
+fn hash_json_value<H: std::hash::Hasher>(value: &Value, hasher: &mut H) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(flag) => {
+            1u8.hash(hasher);
+            flag.hash(hasher);
+        }
+        Value::Number(number) => {
+            2u8.hash(hasher);
+            number.to_string().hash(hasher);
+        }
+        Value::String(text) => {
+            3u8.hash(hasher);
+            text.hash(hasher);
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (key, nested) in map {
+                key.hash(hasher);
+                hash_json_value(nested, hasher);
+            }
+        }
+    }
+}
+
+/// Hash the material fields of one UIA node (recursively) without serialising
+/// the tree to JSON.
+fn hash_uia_node<H: std::hash::Hasher>(node: &UiaNode, hasher: &mut H) {
+    use std::hash::Hash;
+    node.name.hash(hasher);
+    node.automation_id.hash(hasher);
+    node.class_name.hash(hasher);
+    node.control_type.hash(hasher);
+    node.process_id.hash(hasher);
+    node.native_window_handle.hash(hasher);
+    node.runtime_id.hash(hasher);
+    node.rect.x.hash(hasher);
+    node.rect.y.hash(hasher);
+    node.rect.width.hash(hasher);
+    node.rect.height.hash(hasher);
+    node.enabled.hash(hasher);
+    node.offscreen.hash(hasher);
+    node.hard_protected.hash(hasher);
+    node.children.len().hash(hasher);
+    for child in &node.children {
+        hash_uia_node(child, hasher);
+    }
+}
+
+/// Lightweight geometry digest for one observe result. `None` means the
+/// snapshot is empty, or a showDiff delta carries no node change.
+///
+/// `uiaDiff` is the preferred change signal: its node changes describe what
+/// moved, and an empty delta is silence. A `diffFallback` read returns the full
+/// tree in `uia`, whose material fields are hashed directly.
+fn uia_geometry_digest(result: &ObserveResult) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if let Some(diff) = result.uia_diff.as_ref() {
+        if diff.changes.is_empty() {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "uia-diff".hash(&mut hasher);
+        diff.changes.len().hash(&mut hasher);
+        for change in &diff.changes {
+            change.path.hash(&mut hasher);
+            match change.kind {
+                UiaChangeKind::Added => 0u8.hash(&mut hasher),
+                UiaChangeKind::Removed => 1u8.hash(&mut hasher),
+                UiaChangeKind::Changed => 2u8.hash(&mut hasher),
+            }
+            change.fields.len().hash(&mut hasher);
+            for field in &change.fields {
+                field.field.hash(&mut hasher);
+                hash_json_value(&field.before, &mut hasher);
+                hash_json_value(&field.after, &mut hasher);
+            }
+            match &change.node {
+                Some(node) => {
+                    1u8.hash(&mut hasher);
+                    hash_json_value(node, &mut hasher);
+                }
+                None => 0u8.hash(&mut hasher),
+            }
+        }
+        return Some(hasher.finish());
+    }
+    if result.uia.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "uia-tree".hash(&mut hasher);
+    result.uia.len().hash(&mut hasher);
+    for node in &result.uia {
+        hash_uia_node(node, &mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// Announce one successful observe's OCR and UIA snapshots as metadata-only
+/// Text / Geometry capture-stream frames.
+///
+/// Gating: a frame is queued only when the snapshot is non-empty and its digest
+/// differs from the last announced one, so a 25 Hz idle observe with identical
+/// OCR / UIA content adds zero events and cannot fill the 256-event cap. The
+/// frames are queued before the caller drains `stream_events`, so they ride this
+/// same observe response. Returns `(text_frame, geometry_frame)` accepted.
+fn accept_observed_capture_frames(
+    state: &mut CaptureStreamState,
+    result: &ObserveResult,
+    last_ocr_digest: &mut Option<u64>,
+    last_uia_digest: &mut Option<u64>,
+    qpc_ticks: [u64; CAPTURE_STAGE_COUNT],
+    roi: Option<crate::protocol::Rect>,
+) -> (bool, bool) {
+    // Zero-size ROIs are not valid frame regions; omit them rather than failing
+    // the whole metadata accept with EmptyRoi.
+    let roi = roi.filter(|rect| rect.width > 0 && rect.height > 0);
+    let mut emitted_text = false;
+    if let Some(digest) = ocr_words_digest(&result.ocr_words) {
+        if *last_ocr_digest != Some(digest) {
+            match accept_text_capture(state, 0, qpc_ticks, roi) {
+                Ok(_) => {
+                    *last_ocr_digest = Some(digest);
+                    emitted_text = true;
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "layer1.observe OCR capture metadata was rejected by the capture stream"
+                ),
+            }
+        }
+    }
+    let mut emitted_geometry = false;
+    if let Some(digest) = uia_geometry_digest(result) {
+        if *last_uia_digest != Some(digest) {
+            match accept_geometry_capture(state, 0, qpc_ticks, roi) {
+                Ok(_) => {
+                    *last_uia_digest = Some(digest);
+                    emitted_geometry = true;
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "layer1.observe UIA capture metadata was rejected by the capture stream"
+                ),
+            }
+        }
+    }
+    (emitted_text, emitted_geometry)
+}
+
 /// `layer1.captureStream.poll` wire shape, camelCase-aligned with the runtime
 /// `NativeCaptureStreamPoll` contract. `lastFrame` is omitted (never `null`)
 /// before the first frame so the optional TS field matches exactly.
@@ -2554,6 +2771,292 @@ mod tests {
         );
         assert!(state.source_cursor(open_geometry).is_none());
     }
+
+    fn ocr_gate_word(text: &str) -> crate::protocol::OcrWord {
+        crate::protocol::OcrWord {
+            text: text.to_string(),
+            rect: crate::protocol::Rect {
+                x: 4,
+                y: 5,
+                width: 60,
+                height: 18,
+            },
+        }
+    }
+
+    fn uia_gate_node(name: &str) -> crate::protocol::UiaNode {
+        crate::protocol::UiaNode {
+            name: name.to_string(),
+            automation_id: String::new(),
+            class_name: "Button".into(),
+            control_type: "Button".into(),
+            process_id: 7,
+            native_window_handle: 0x1234,
+            runtime_id: Vec::new(),
+            rect: crate::protocol::Rect {
+                x: 1,
+                y: 2,
+                width: 30,
+                height: 20,
+            },
+            enabled: true,
+            offscreen: false,
+            hard_protected: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn observed_capture_frames_are_gated_to_non_empty_material_changes() {
+        use crate::capture_stream::{CaptureFrameFlags, CaptureKind, CaptureSourceHandle};
+        let mut state = CaptureStreamState::new(CAPTURE_STREAM_PENDING_LIMIT);
+        let mut last_ocr: Option<u64> = None;
+        let mut last_uia: Option<u64> = None;
+        let mut snapshot = crate::sense::empty_observe(1);
+        snapshot.ocr_words = vec![ocr_gate_word("hello")];
+        snapshot.uia = vec![uia_gate_node("OK")];
+
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [100, 101, 102, 103, 104],
+            None,
+        );
+        assert!(
+            text && geometry,
+            "the first non-empty snapshot announces both kinds"
+        );
+        let events = state.drain();
+        assert_eq!(events.len(), 2);
+        let CaptureStreamEvent::Frame(text_frame) = &events[0] else {
+            panic!("expected a text frame first");
+        };
+        assert_eq!(
+            text_frame.source,
+            CaptureSourceHandle::new(0, CaptureKind::Text)
+        );
+        assert_eq!(text_frame.flags, CaptureFrameFlags::KEYFRAME);
+        assert_eq!(text_frame.bytes, 0);
+        assert_eq!(text_frame.payload_ref, None);
+        assert!(text_frame.diff_refs.is_empty());
+        let CaptureStreamEvent::Frame(geometry_frame) = &events[1] else {
+            panic!("expected a geometry frame second");
+        };
+        assert_eq!(
+            geometry_frame.source,
+            CaptureSourceHandle::new(0, CaptureKind::Geometry)
+        );
+        assert_eq!(geometry_frame.flags, CaptureFrameFlags::KEYFRAME);
+        assert_eq!(geometry_frame.bytes, 0);
+        assert_eq!(geometry_frame.payload_ref, None);
+
+        // 300 identical idle observes (12 s at 25 Hz) add zero events and zero drops.
+        for i in 0..300u64 {
+            let start = 1_000 + i * 10;
+            let (text, geometry) = accept_observed_capture_frames(
+                &mut state,
+                &snapshot,
+                &mut last_ocr,
+                &mut last_uia,
+                [start, start + 1, start + 2, start + 3, start + 4],
+                None,
+            );
+            assert!(!text && !geometry, "identical snapshot must stay silent");
+            assert!(state.is_empty());
+        }
+        assert_eq!(state.dropped_events(), 0);
+
+        // A material OCR change announces only the Text frame.
+        snapshot.ocr_words[0].text = "world".into();
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [10_000, 10_001, 10_002, 10_003, 10_004],
+            None,
+        );
+        assert!(text);
+        assert!(!geometry);
+        assert_eq!(state.drain().len(), 1);
+
+        // A material UIA change announces only the Geometry frame.
+        snapshot.uia[0].name = "Cancel".into();
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [11_000, 11_001, 11_002, 11_003, 11_004],
+            None,
+        );
+        assert!(!text);
+        assert!(geometry);
+        assert_eq!(state.drain().len(), 1);
+
+        // Empty snapshots never announce a frame, even after a non-empty one.
+        snapshot.ocr_words.clear();
+        snapshot.uia.clear();
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [12_000, 12_001, 12_002, 12_003, 12_004],
+            None,
+        );
+        assert!(!text && !geometry);
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn uia_geometry_gating_prefers_the_show_diff_signal() {
+        let mut state = CaptureStreamState::new(16);
+        let mut last_ocr: Option<u64> = None;
+        let mut last_uia: Option<u64> = None;
+        let before = vec![uia_gate_node("alpha")];
+        let after = vec![uia_gate_node("beta")];
+
+        // First showDiff read: full tree (no previous snapshot yet).
+        let mut full = crate::sense::empty_observe(2);
+        full.diff_supported = Some(true);
+        full.uia = before.clone();
+        let (_, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &full,
+            &mut last_ocr,
+            &mut last_uia,
+            [100, 101, 102, 103, 104],
+            None,
+        );
+        assert!(geometry, "the first full UIA tree announces Geometry");
+        assert_eq!(state.drain().len(), 1);
+
+        // showDiff delta with node changes announces Geometry.
+        let mut delta = crate::sense::empty_observe(3);
+        delta.diff_supported = Some(true);
+        delta.diff_fallback = Some(false);
+        delta.uia_diff = Some(crate::sense::diff_uia_snapshots(&before, &after, 50));
+        let (_, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &delta,
+            &mut last_ocr,
+            &mut last_uia,
+            [200, 201, 202, 203, 204],
+            None,
+        );
+        assert!(geometry, "a changed UIA delta announces Geometry");
+        assert_eq!(state.drain().len(), 1);
+
+        // The same delta repeated is not a new change.
+        let (_, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &delta,
+            &mut last_ocr,
+            &mut last_uia,
+            [300, 301, 302, 303, 304],
+            None,
+        );
+        assert!(!geometry);
+        assert!(state.is_empty());
+
+        // An empty showDiff delta (unchanged snapshot) is silence, repeatedly.
+        delta.uia_diff = Some(crate::sense::diff_uia_snapshots(&after, &after, 50));
+        for start in [400u64, 500] {
+            let (_, geometry) = accept_observed_capture_frames(
+                &mut state,
+                &delta,
+                &mut last_ocr,
+                &mut last_uia,
+                [start, start + 1, start + 2, start + 3, start + 4],
+                None,
+            );
+            assert!(!geometry, "an empty diff delta must not announce Geometry");
+            assert!(state.is_empty());
+        }
+
+        // A diff_fallback read returns the full tree, digested as tree content.
+        let mut fallback = crate::sense::empty_observe(4);
+        fallback.diff_supported = Some(true);
+        fallback.diff_fallback = Some(true);
+        fallback.uia = after.clone();
+        let (_, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &fallback,
+            &mut last_ocr,
+            &mut last_uia,
+            [600, 601, 602, 603, 604],
+            None,
+        );
+        assert!(geometry, "a fallback full tree announces Geometry");
+        assert_eq!(state.drain().len(), 1);
+        let (_, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &fallback,
+            &mut last_ocr,
+            &mut last_uia,
+            [700, 701, 702, 703, 704],
+            None,
+        );
+        assert!(!geometry, "the unchanged fallback tree stays silent");
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn observe_gated_frames_interleave_with_roi_frames_on_per_source_cursors() {
+        let mut state = CaptureStreamState::new(32);
+        accept_roi_capture(
+            &mut state,
+            0,
+            [5000, 5001, 5002, 5003, 5004],
+            0,
+            0,
+            16,
+            16,
+            1024,
+        )
+        .unwrap();
+        let mut snapshot = crate::sense::empty_observe(5);
+        snapshot.ocr_words = vec![ocr_gate_word("hi")];
+        snapshot.uia = vec![uia_gate_node("Panel")];
+        let mut last_ocr = None;
+        let mut last_uia = None;
+        // Text / Geometry cursors are empty: ticks far older than ROI's publish pass.
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [100, 101, 102, 103, 104],
+            None,
+        );
+        assert!(text && geometry);
+        // Their next frame is clamped to their own publish tick (104), not ROI's 5004.
+        snapshot.ocr_words[0].text = "bye".into();
+        let roi = crate::protocol::Rect {
+            x: 2,
+            y: 3,
+            width: 200,
+            height: 100,
+        };
+        let (text, geometry) = accept_observed_capture_frames(
+            &mut state,
+            &snapshot,
+            &mut last_ocr,
+            &mut last_uia,
+            [10, 11, 12, 13, 14],
+            Some(roi),
+        );
+        assert!(text);
+        assert!(!geometry);
+        let last = state.last_frame().unwrap();
+        assert_eq!(last.qpc_ticks, [104; CAPTURE_STAGE_COUNT]);
+        assert_eq!(last.roi, Some(roi));
+        assert_eq!(state.publish_seq(), Some(4));
+    }
+
 }
 
 #[cfg(windows)]
