@@ -6,6 +6,7 @@ import {
   SHARED_MEMORY_MAPPING_CACHE_LIMIT,
   SHARED_MEMORY_SEQLOCK_OFFSET,
   SHARED_MEMORY_VERSION,
+  SharedMemoryStaleFrameError,
   assertSharedMemoryFrameStable,
   clearSharedMemoryMappingCache,
   getSharedMemoryMappingCacheStats,
@@ -330,28 +331,33 @@ test('clear releases every cached handle pair once and a reconnect opens a fresh
   assert.equal(fake.stats.openCalls, 3);
 });
 
-test('a cached mapping that fails revalidation is released before the error surfaces', async () => {
+test('a stale cached descriptor raises STALE_FRAME while the healthy mapping stays cached', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
   const { memory, descriptor } = makeSharedMemory('Local\\inframe-revalidate', 500);
   fake.setSection(descriptor.name, memory);
-  await openValidatedWindowsSharedMemory(descriptor, 'mask8');
+  const initial = await openValidatedWindowsSharedMemory(descriptor, 'mask8');
 
   // Simulate the ring slot being republished with another frame.
   new DataView(memory).setBigUint64(28, 501n, true);
   await assert.rejects(
     () => openValidatedWindowsSharedMemory(descriptor, 'mask8'),
-    /does not match descriptor frameSeq 500/,
+    (err: unknown) =>
+      err instanceof SharedMemoryStaleFrameError &&
+      err.code === 'STALE_FRAME' &&
+      /does not match descriptor frameSeq 500/.test(err.message),
   );
-  assert.equal(fake.stats.unmapCalls, 1);
-  assert.equal(fake.stats.closeCalls, 1);
-  assert.equal(getSharedMemoryMappingCacheStats().size, 0);
+  assert.equal(getSharedMemoryMappingCacheStats().size, 1);
+  assert.equal(getSharedMemoryMappingCacheStats().releases, 0);
+  assert.equal(fake.stats.unmapCalls, 0);
+  assert.equal(fake.stats.closeCalls, 0);
 
-  // The stale mapping was dropped: a descriptor for the new frame opens a fresh mapping.
+  // The healthy mapping was preserved: the new descriptor reuses it without a remap.
   const fresher = { ...descriptor, frameSeq: 501 };
   const reopened = await openValidatedWindowsSharedMemory(fresher, 'mask8');
+  assert.equal(reopened.memory, initial.memory);
   assert.equal(reopened.header.frameSeq, 501n);
-  assert.equal(fake.stats.openCalls, 2);
+  assert.equal(fake.stats.openCalls, 1);
 });
 
 test('assertSharedMemoryFrameStable retries a transient in-flight seqlock and succeeds', () => {

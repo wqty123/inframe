@@ -120,6 +120,10 @@ export class GazeSidecar {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private buffer = '';
   private discardingOversizedLine = false;
+  /** Delayed-kill fallback armed by stop(); cleared when its child exits so no
+   * timer outlives the process it belongs to (and none can hit a later child). */
+  private killTimer: ReturnType<typeof setTimeout> | null = null;
+  private killTimerChild: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private screenWidth = 0;
   private screenHeight = 0;
 
@@ -158,7 +162,14 @@ export class GazeSidecar {
       errBuf = (errBuf + chunk).slice(-2000);
     });
     child.on('exit', (code) => {
-      this.child = null;
+      this.clearKillTimer(child);
+      // A stopped child can exit after start() has already spawned its
+      // replacement: only the current child may clear the slot and stream
+      // state, otherwise a stale exit would wipe the new child's partial line.
+      if (this.child === child) {
+        this.child = null;
+        this.resetStreamState();
+      }
       this.options.onError?.(`gaze sidecar exited with code ${code}${errBuf ? `: ${errBuf.trim().slice(-300)}` : ''}`);
     });
     child.on('error', (err) => {
@@ -167,10 +178,30 @@ export class GazeSidecar {
     });
   }
 
+  /** Drop buffered partial stdout and oversized-line discard state so a restarted
+   * sidecar cannot prepend half a line to its first legal NDJSON event. */
+  private resetStreamState(): void {
+    this.buffer = '';
+    this.discardingOversizedLine = false;
+  }
+
+  /** Clear the delayed-kill fallback (optionally only when it belongs to child). */
+  private clearKillTimer(child?: ChildProcessByStdio<Writable, Readable, Readable>): void {
+    if (this.killTimer === null) return;
+    if (child !== undefined && this.killTimerChild !== child) return;
+    clearTimeout(this.killTimer);
+    this.killTimer = null;
+    this.killTimerChild = null;
+  }
+
   stop(): void {
     const child = this.child;
     this.child = null;
+    this.resetStreamState();
     if (!child) return;
+    // Only one fallback timer is tracked; release any previous child's timer so
+    // a stop/start/stop cycle cannot leave an orphaned handle behind.
+    this.clearKillTimer();
     // Prefer the sidecar's own stdin-EOF watchdog so shutdown is graceful; the
     // daemon's connection-scoped Job Object is the kernel-level hard guarantee on
     // Windows, and the delayed kill only covers a noncompliant helper. No legacy
@@ -181,7 +212,15 @@ export class GazeSidecar {
     // masks the graceful exit code with a forced-termination null. The full test
     // suite (parallel Node workers) has shown 1.5s is still too tight; this fallback
     // is only for noncompliant helpers — the Job Object is the hard guarantee.
-    const killTimer = setTimeout(() => child.kill(), 5_000);
+    const killTimer = setTimeout(() => {
+      if (this.killTimer === killTimer) {
+        this.killTimer = null;
+        this.killTimerChild = null;
+      }
+      child.kill();
+    }, 5_000);
+    this.killTimer = killTimer;
+    this.killTimerChild = child;
     killTimer.unref();
   }
 
