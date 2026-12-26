@@ -374,6 +374,56 @@ fn no_scroll_backoff_ms(streak: u32) -> u64 {
     (33_u64.saturating_mul(1_u64 << shift)).min(2_000)
 }
 
+/// Upper bound for per-hwnd records kept by the scroll cache. The dead-window sweep
+/// already prunes closed hosts, but this hard cap also bounds a burst of distinct
+/// hwnds (including transient or invalid handles) arriving within one sweep interval.
+#[cfg(windows)]
+const SCROLL_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Enforce `SCROLL_CACHE_MAX_ENTRIES` on every per-hwnd scroll map, evicting the
+/// oldest cache entries first and keeping their companion records in lock-step.
+#[cfg(windows)]
+fn enforce_scroll_cache_bounds(cache: &mut ScrollCache) {
+    if cache.entries.len() > SCROLL_CACHE_MAX_ENTRIES {
+        let mut ages: Vec<(StdInstant, isize)> = cache
+            .entries
+            .iter()
+            .map(|(hwnd, (ts, _))| (*ts, *hwnd))
+            .collect();
+        ages.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let excess = cache.entries.len() - SCROLL_CACHE_MAX_ENTRIES;
+        for (_, hwnd) in ages.into_iter().take(excess) {
+            cache.entries.remove(&hwnd);
+            cache.no_scroll_streak.remove(&hwnd);
+            cache.pending.remove(&hwnd);
+            cache.pending_since.remove(&hwnd);
+        }
+    }
+    if cache.pending_since.len() > SCROLL_CACHE_MAX_ENTRIES {
+        let mut ages: Vec<(StdInstant, isize)> = cache
+            .pending_since
+            .iter()
+            .map(|(hwnd, ts)| (*ts, *hwnd))
+            .collect();
+        ages.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let excess = cache.pending_since.len() - SCROLL_CACHE_MAX_ENTRIES;
+        for (_, hwnd) in ages.into_iter().take(excess) {
+            cache.pending.remove(&hwnd);
+            cache.pending_since.remove(&hwnd);
+        }
+    }
+    if cache.pending.len() != cache.pending_since.len() {
+        let pending_since = &cache.pending_since;
+        cache.pending.retain(|hwnd| pending_since.contains_key(hwnd));
+    }
+    if cache.no_scroll_streak.len() > cache.entries.len() {
+        let entries = &cache.entries;
+        cache
+            .no_scroll_streak
+            .retain(|hwnd, _| entries.contains_key(hwnd));
+    }
+}
+
 #[cfg(windows)]
 pub(crate) static SCROLL_CACHE_STATIC: OnceLock<Mutex<ScrollCache>> = OnceLock::new();
 
@@ -396,17 +446,36 @@ fn subscribed_sweep_due(last_sweep: Option<StdInstant>, now: StdInstant) -> bool
     }
 }
 
-/// Drop hwnds whose window has gone away from the live-subscription set. Called
-/// before the scroll-cache lock and at most once per `SUBSCRIBED_SWEEP_INTERVAL`, so
-/// the hot path no longer runs `IsWindow` per call while holding the cache lock.
+/// True while `hwnd` still names a live window. IsWindow is a cheap read-only probe
+/// and does not send a message, so it is safe to call from the throttled sweep.
 #[cfg(windows)]
-fn sweep_dead_scroll_subscriptions() {
+fn scroll_hwnd_alive(hwnd_value: isize) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(Some(HWND(hwnd_value as *mut core::ffi::c_void))).as_bool() }
+}
 
-    let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() else {
+/// Drop every per-hwnd record belonging to a dead window. Pure bookkeeping so the
+/// cleanup rules are unit-testable without touching Win32 state.
+#[cfg(windows)]
+fn prune_dead_scroll_cache(cache: &mut ScrollCache, dead: &HashSet<isize>) {
+    if dead.is_empty() {
         return;
-    };
+    }
+    cache.entries.retain(|hwnd, _| !dead.contains(hwnd));
+    cache.pending.retain(|hwnd| !dead.contains(hwnd));
+    cache.pending_since.retain(|hwnd, _| !dead.contains(hwnd));
+    cache.no_scroll_streak.retain(|hwnd, _| !dead.contains(hwnd));
+}
+
+/// Drop hwnds whose window has gone away from every scroll bookkeeping map: cache
+/// entries, in-flight probes, no-scroll backoff streaks, the subscription dedupe map
+/// and the live-subscription set. Called at most once per `SUBSCRIBED_SWEEP_INTERVAL`
+/// before the scroll-cache lock, so the hot path never runs `IsWindow` per call while
+/// holding the cache lock. Previously only the active set was swept, leaving cache
+/// entries (and their pending/streak records) for closed windows forever.
+#[cfg(windows)]
+fn sweep_dead_scroll_subscriptions() {
     let last_sweep = SCROLL_SUBSCRIBED_SWEEP_LAST.get_or_init(|| Mutex::new(None));
     let now = StdInstant::now();
     match last_sweep.lock() {
@@ -418,10 +487,49 @@ fn sweep_dead_scroll_subscriptions() {
         }
         Err(_) => return,
     }
-    if let Ok(mut set) = active.lock() {
-        set.retain(|hwnd| unsafe {
-            IsWindow(Some(HWND(*hwnd as *mut core::ffi::c_void))).as_bool()
-        });
+    // Snapshot candidate hwnds without holding any lock across the Win32 calls.
+    let mut candidates: Vec<isize> = Vec::new();
+    if let Some(cache) = SCROLL_CACHE_STATIC.get() {
+        if let Ok(cache) = cache.lock() {
+            candidates.extend(cache.entries.keys().copied());
+            candidates.extend(cache.pending.iter().copied());
+            candidates.extend(cache.pending_since.keys().copied());
+            candidates.extend(cache.no_scroll_streak.keys().copied());
+        }
+    }
+    if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
+        if let Ok(active) = active.lock() {
+            candidates.extend(active.iter().copied());
+        }
+    }
+    if let Some(subscriptions) = SCROLL_SUBSCRIPTIONS.get() {
+        if let Ok(seen) = subscriptions.lock() {
+            candidates.extend(seen.keys().copied());
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let dead: HashSet<isize> = candidates
+        .into_iter()
+        .filter(|hwnd| !scroll_hwnd_alive(*hwnd))
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    if let Some(cache) = SCROLL_CACHE_STATIC.get() {
+        if let Ok(mut cache) = cache.lock() {
+            prune_dead_scroll_cache(&mut cache, &dead);
+        }
+    }
+    if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
+        if let Ok(mut active) = active.lock() {
+            active.retain(|hwnd| !dead.contains(hwnd));
+        }
+    }
+    if let Some(subscriptions) = SCROLL_SUBSCRIPTIONS.get() {
+        if let Ok(mut seen) = subscriptions.lock() {
+            seen.retain(|hwnd, _| !dead.contains(hwnd));
+        }
     }
 }
 
@@ -465,20 +573,28 @@ pub fn scroll_state_async(hwnd_value: isize) -> Option<ScrollState> {
             .unwrap_or(true);
         // Self-healing watchdog: declare probes older than 1s lost so fresh workers can
         // spawn instead of the hwnd starving forever behind a wedged remote process.
-        let wedged: Vec<isize> = cache
-            .pending_since
-            .iter()
-            .filter(|(_, since)| since.elapsed() >= Duration::from_millis(1_000))
-            .map(|(hwnd, _)| *hwnd)
-            .collect();
-        for hwnd in wedged {
-            cache.pending.remove(&hwnd);
-            cache.pending_since.remove(&hwnd);
+        // Allocation-free in-place retain: the old code built a Vec every 33ms call.
+        {
+            let now = Instant::now();
+            let ScrollCache {
+                pending,
+                pending_since,
+                ..
+            } = &mut *cache;
+            pending_since.retain(|hwnd, since| {
+                if now.saturating_duration_since(*since) >= Duration::from_millis(1_000) {
+                    pending.remove(hwnd);
+                    false
+                } else {
+                    true
+                }
+            });
         }
         if stale && cache.pending.insert(hwnd_value) {
             cache.pending_since.insert(hwnd_value, Instant::now());
             should_refresh = true;
         }
+        enforce_scroll_cache_bounds(&mut cache);
         cached.and_then(|(_, state)| state)
     } else {
         None
@@ -574,13 +690,15 @@ fn ensure_scroll_subscription(hwnd_value: isize) {
         // Dedupe subscription *attempts* for 30s (issue #83): a failed attempt no
         // longer blacklists the hwnd forever — the next probe after the window
         // retries. Live-subscribed hosts short-circuit cheaper further down.
-        if seen
-            .get(&hwnd_value)
-            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(30))
-        {
+        // Expired records are dropped so this dedupe map cannot grow without bound
+        // for hwnds that are never probed again.
+        let now = StdInstant::now();
+        let dedupe = std::time::Duration::from_secs(30);
+        seen.retain(|_, ts| now.saturating_duration_since(*ts) < dedupe);
+        if seen.contains_key(&hwnd_value) {
             return;
         }
-        seen.insert(hwnd_value, StdInstant::now());
+        seen.insert(hwnd_value, now);
     } else {
         return;
     }
@@ -632,10 +750,52 @@ fn scroll_event_writeback(hwnd_value: isize, axis_is_vertical: bool, percent: f6
                 .entries
                 .insert(hwnd_value, (StdInstant::now(), Some(state)));
             cache.no_scroll_streak.remove(&hwnd_value);
+            enforce_scroll_cache_bounds(&mut cache);
         }
     }
     if ratio_changed {
         crate::overlay::request_repaint();
+    }
+}
+
+/// Drop UIA subscriptions whose window is gone: unadvise the property-changed
+/// handler from the automation instance before releasing the element/handler (a
+/// plain drop does not remove the registration), then clear the subscription
+/// bookkeeping so a reused hwnd can subscribe again immediately.
+#[cfg(windows)]
+fn sweep_scroll_keepalive(
+    automation: &uiautomation::UIAutomation,
+    keepalive: &mut Vec<(
+        isize,
+        uiautomation::UIElement,
+        uiautomation::events::UIPropertyChangedEventHandler,
+    )>,
+) {
+    let mut dropped: Vec<isize> = Vec::new();
+    keepalive.retain(|(hwnd, element, handler)| {
+        if scroll_hwnd_alive(*hwnd) {
+            return true;
+        }
+        let _ = automation.remove_property_changed_event_handler(element, handler);
+        dropped.push(*hwnd);
+        false
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    if let Some(active) = SCROLL_SUBSCRIBED_ACTIVE.get() {
+        if let Ok(mut active) = active.lock() {
+            for hwnd in &dropped {
+                active.remove(hwnd);
+            }
+        }
+    }
+    if let Some(subscriptions) = SCROLL_SUBSCRIPTIONS.get() {
+        if let Ok(mut seen) = subscriptions.lock() {
+            for hwnd in &dropped {
+                seen.remove(hwnd);
+            }
+        }
     }
 }
 
@@ -656,19 +816,24 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
         Err(_) => return,
     };
 
-    // Keep subscribed elements + handlers alive for the daemon lifetime. Bounded
-    // by distinct host hwnd count; entries for dead hosts cost a dead COM stub.
+    // Keep subscribed elements + handlers alive while their host window exists. Bounded
+    // by distinct live host hwnd count; dead-host entries are swept below.
     let mut keepalive: Vec<(isize, UIElement, UIPropertyChangedEventHandler)> = Vec::new();
 
-    while let Ok(hwnd_value) = rx.recv() {
+    loop {
+        let hwnd_value = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(hwnd_value) => hwnd_value,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Sweep even when no new subscription requests arrive: otherwise a
+                // dead host's element/handler would stay registered forever.
+                sweep_scroll_keepalive(&automation, &mut keepalive);
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         // Sweep keepalive for dead hosts (issue #83): a closed window's COM stub
         // is useless, and a reused hwnd must be allowed to re-subscribe cleanly.
-        keepalive.retain(|(hwnd, _, _)| unsafe {
-            windows::Win32::UI::WindowsAndMessaging::IsWindow(
-                Some(windows::Win32::Foundation::HWND(*hwnd as *mut core::ffi::c_void)),
-            )
-            .as_bool()
-        });
+        sweep_scroll_keepalive(&automation, &mut keepalive);
         let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<(), String> {
                 let host = automation
@@ -773,6 +938,7 @@ fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
             cache.entries.insert(hwnd_value, (StdInstant::now(), state));
             cache.pending.remove(&hwnd_value);
             cache.pending_since.remove(&hwnd_value);
+            enforce_scroll_cache_bounds(&mut cache);
         }
     }
 }
@@ -858,5 +1024,75 @@ mod tests {
         assert!(!scroll_host_runtime_matches(100, &[], 100, &[]));
         assert!(!scroll_host_runtime_matches(100, &runtime, 100, &[42, 8]));
         assert!(!scroll_host_runtime_matches(100, &runtime, 100, &[]));
+    }
+
+    #[test]
+    fn dead_hwnd_prune_clears_every_per_hwnd_map() {
+        use super::{prune_dead_scroll_cache, ScrollCache};
+        use std::collections::HashSet;
+
+        let now = StdInstant::now();
+        let state = scroll_state_from_values(true, false, Some(0.0), Some(0.0), None, None);
+        let mut cache = ScrollCache::default();
+        for hwnd in [10_isize, 20] {
+            cache.entries.insert(hwnd, (now, state));
+            cache.pending.insert(hwnd);
+            cache.pending_since.insert(hwnd, now);
+            cache.no_scroll_streak.insert(hwnd, 3);
+        }
+        let dead: HashSet<isize> = [20_isize].into_iter().collect();
+        prune_dead_scroll_cache(&mut cache, &dead);
+        assert!(cache.entries.contains_key(&10));
+        assert!(cache.pending.contains(&10));
+        assert!(cache.pending_since.contains_key(&10));
+        assert_eq!(cache.no_scroll_streak.get(&10), Some(&3));
+        assert!(!cache.entries.contains_key(&20));
+        assert!(!cache.pending.contains(&20));
+        assert!(!cache.pending_since.contains_key(&20));
+        assert!(!cache.no_scroll_streak.contains_key(&20));
+        // Pruning with an empty dead set must not disturb live records.
+        prune_dead_scroll_cache(&mut cache, &HashSet::new());
+        assert!(cache.entries.contains_key(&10));
+        assert!(cache.pending_since.contains_key(&10));
+    }
+
+    #[test]
+    fn scroll_cache_bounds_evict_oldest_entries_and_companions() {
+        use super::{enforce_scroll_cache_bounds, ScrollCache, SCROLL_CACHE_MAX_ENTRIES};
+
+        let now = StdInstant::now();
+        let total = SCROLL_CACHE_MAX_ENTRIES + 20;
+        let mut cache = ScrollCache::default();
+        for i in 0..total {
+            let hwnd = 1000 + i as isize;
+            let ts = now - Duration::from_millis((total - i) as u64);
+            cache.entries.insert(hwnd, (ts, None));
+            cache.no_scroll_streak.insert(hwnd, i as u32);
+            cache.pending.insert(hwnd);
+            cache.pending_since.insert(hwnd, ts);
+        }
+        enforce_scroll_cache_bounds(&mut cache);
+        assert_eq!(cache.entries.len(), SCROLL_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.pending_since.len(), SCROLL_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.pending.len(), SCROLL_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.no_scroll_streak.len(), SCROLL_CACHE_MAX_ENTRIES);
+        for i in 0..20 {
+            let hwnd = 1000 + i as isize;
+            assert!(!cache.entries.contains_key(&hwnd));
+            assert!(!cache.no_scroll_streak.contains_key(&hwnd));
+            assert!(!cache.pending.contains(&hwnd));
+            assert!(!cache.pending_since.contains_key(&hwnd));
+        }
+        let newest = 1000 + (total - 1) as isize;
+        assert!(cache.entries.contains_key(&newest));
+        assert_eq!(cache.no_scroll_streak.get(&newest), Some(&(total as u32 - 1)));
+        // An orphan pending record (no watchdog timestamp) is also cleaned up.
+        cache.pending.insert(999_999);
+        enforce_scroll_cache_bounds(&mut cache);
+        assert!(!cache.pending.contains(&999_999));
+        assert_eq!(cache.pending.len(), SCROLL_CACHE_MAX_ENTRIES);
+        // Bounds already satisfied: a second call is a no-op.
+        enforce_scroll_cache_bounds(&mut cache);
+        assert_eq!(cache.entries.len(), SCROLL_CACHE_MAX_ENTRIES);
     }
 }

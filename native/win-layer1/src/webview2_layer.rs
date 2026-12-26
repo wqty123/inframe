@@ -435,10 +435,19 @@ mod platform {
         true
     }
 
+    // Test-only seam: counts how often the JSON classification parser runs, so a
+    // test can prove the preclassified hook path skips `serde_json::from_str`.
+    #[cfg(test)]
+    thread_local! {
+        static CRITICAL_CLASSIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     /// True for outbox messages that must survive a full queue (issue #110):
     /// lifecycle remove/clear and ink teardown are safety-critical — dropping them
     /// leaves ghost DOM or a stuck ink session in the host page.
     fn is_critical_outbox_message(json: &str) -> bool {
+        #[cfg(test)]
+        CRITICAL_CLASSIFY_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
         let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
             return false;
         };
@@ -541,9 +550,25 @@ mod platform {
     /// indirection exists.
     static WV2_OUTBOX: std::sync::Mutex<Vec<OutboxItem>> = std::sync::Mutex::new(Vec::new());
 
+    /// Number of outbox messages dropped because `WV2_OUTBOX` was contended on the
+    /// hook-safe (nonblocking) enqueue path (ADR-11). Lock-free diagnostic read,
+    /// mirroring `mouse_forward_drop_count`.
+    static OUTBOX_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
+    /// Non-hook callers keep the blocking lock and the serde_json classification.
     pub fn queue_json(json: String) {
         enqueue_outbox(Cow::Owned(json));
+    }
+
+    /// Hook-safe classified enqueue (ADR-11): the caller already knows whether the
+    /// payload is safety-critical, so the LL-keyboard-hook thread skips the
+    /// `serde_json::from_str` classification pass entirely and never blocks on
+    /// `WV2_OUTBOX` — lock contention drops the message (counted by
+    /// `outbox_drop_count`) instead of risking LowLevelHooksTimeout.
+    /// Returns true when the message was accepted into the queue.
+    pub fn queue_json_classified(json: String, critical: bool) -> bool {
+        enqueue_outbox_preclassified(Cow::Owned(json), critical, true)
     }
 
     /// Zero-allocation variant for static JSON (e.g. the Esc forward constant on the
@@ -553,12 +578,42 @@ mod platform {
         enqueue_outbox(Cow::Borrowed(json));
     }
 
+    /// Classified + zero-allocation hook-path variant of `queue_static_json`.
+    pub fn queue_static_json_classified(json: &'static str, critical: bool) -> bool {
+        enqueue_outbox_preclassified(Cow::Borrowed(json), critical, true)
+    }
+
+    /// Number of L1 outbox messages dropped by the hook-safe enqueue path when the
+    /// outbox lock was contended (ADR-11).
+    pub fn outbox_drop_count() -> u64 {
+        OUTBOX_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn enqueue_outbox(message: Cow<'static, str>) {
         // Classify BEFORE taking the queue lock (issue #141).
         let critical = is_critical_outbox_message(&message);
+        let _ = enqueue_outbox_preclassified(message, critical, false);
+    }
+
+    /// Shared enqueue after the criticality decision. `hook_safe` selects the
+    /// nonblocking `try_lock` path used by LL-hook origins (ADR-11); other callers
+    /// keep the original blocking lock.
+    fn enqueue_outbox_preclassified(
+        message: Cow<'static, str>,
+        critical: bool,
+        hook_safe: bool,
+    ) -> bool {
         let item = OutboxItem { json: message, critical };
         let mut queued = false;
-        if let Ok(mut outbox) = WV2_OUTBOX.lock() {
+        if hook_safe {
+            match WV2_OUTBOX.try_lock() {
+                Ok(mut outbox) => queued = push_outbox_message(&mut outbox, item),
+                Err(_) => {
+                    OUTBOX_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+            }
+        } else if let Ok(mut outbox) = WV2_OUTBOX.lock() {
             // Bound the queue but never drop critical teardown events (issue #110).
             queued = push_outbox_message(&mut outbox, item);
         }
@@ -568,6 +623,7 @@ mod platform {
             // overlay traffic happens by. The REGION message doubles as the pump tick.
             crate::overlay::request_repaint();
         }
+        queued
     }
 
     /// Drain the outbox into the live WebView2. Must be called on the overlay thread
@@ -1450,6 +1506,165 @@ mod platform {
             assert!(!is_critical_outbox_message("not json"));
         }
 
+        /// Serialize with the other crate-wide stateful tests (spatial_ink's TTL
+        /// test can enqueue an ink_deactivate through the global outbox) and start
+        /// and end each outbox test with an empty queue.
+        struct OutboxTestScope {
+            _serial: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl OutboxTestScope {
+            fn new() -> Self {
+                let serial = crate::claims::test_guard();
+                WV2_OUTBOX
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+                Self { _serial: serial }
+            }
+        }
+
+        impl Drop for OutboxTestScope {
+            fn drop(&mut self) {
+                WV2_OUTBOX
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+            }
+        }
+
+        fn classify_calls() -> u64 {
+            CRITICAL_CLASSIFY_CALLS.with(|calls| calls.get())
+        }
+
+        #[test]
+        fn preclassified_outbox_enqueue_skips_the_critical_parser() {
+            let _scope = OutboxTestScope::new();
+            let before = classify_calls();
+            assert!(queue_json_classified(
+                r#"{"kind":"ink_key","vk":65,"down":true}"#.to_string(),
+                false
+            ));
+            assert_eq!(
+                classify_calls(),
+                before,
+                "preclassified hook enqueue must not run is_critical_outbox_message"
+            );
+            assert!(queue_static_json_classified(
+                r#"{"kind":"key","key":"escape"}"#,
+                false
+            ));
+            assert_eq!(classify_calls(), before);
+
+            // Compatibility path: queue_json still classifies via the parser.
+            queue_json(r#"{"kind":"lifecycle","op":"remove","id":"a"}"#.to_string());
+            assert_eq!(classify_calls(), before + 1);
+            let outbox = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(outbox.len(), 3);
+            assert!(!outbox[0].critical);
+            assert!(!outbox[1].critical);
+            assert!(outbox[2].critical, "slow path classification stays intact");
+        }
+
+        #[test]
+        fn hook_safe_outbox_enqueue_try_lock_returns_immediately_and_counts_drop() {
+            let _scope = OutboxTestScope::new();
+            let before = outbox_drop_count();
+            let held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+            let started = std::time::Instant::now();
+            let queued = queue_json_classified(r#"{"kind":"ink_key"}"#.to_string(), false);
+            let elapsed = started.elapsed();
+            drop(held);
+            assert!(!queued, "contended hook enqueue must report the drop");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "hook-safe outbox enqueue blocked {elapsed:?} on a held lock"
+            );
+            assert_eq!(outbox_drop_count(), before + 1);
+            assert!(WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+
+            // The classified static path is nonblocking too, including critical payloads.
+            let held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(!queue_static_json_classified(r#"{"kind":"ink_deactivate"}"#, true));
+            drop(held);
+            assert_eq!(outbox_drop_count(), before + 2);
+
+            // Once the lock is free the same hook-path enqueue is accepted again.
+            assert!(queue_json_classified(r#"{"kind":"ink_key"}"#.to_string(), false));
+            assert_eq!(outbox_drop_count(), before + 2, "success must not count as a drop");
+        }
+
+        #[test]
+        fn classified_hook_enqueue_preserves_capacity_and_critical_policy() {
+            let _scope = OutboxTestScope::new();
+            for i in 0..OUTBOX_CAPACITY {
+                assert!(queue_json_classified(
+                    format!(r#"{{"kind":"ink_key","i":{i}}}"#),
+                    false
+                ));
+            }
+            assert_eq!(
+                WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                OUTBOX_CAPACITY
+            );
+            assert!(!queue_json_classified(r#"{"kind":"ink_key"}"#.to_string(), false));
+            assert_eq!(
+                WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).len(),
+                OUTBOX_CAPACITY
+            );
+
+            // A known-critical hook event evicts an older noncritical entry.
+            assert!(queue_json_classified(
+                r#"{"kind":"lifecycle","op":"remove","id":"a"}"#.to_string(),
+                true
+            ));
+            assert!(queue_static_json_classified(r#"{"kind":"ink_deactivate"}"#, true));
+            {
+                let outbox = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+                assert_eq!(outbox.len(), OUTBOX_CAPACITY);
+                assert!(outbox[OUTBOX_CAPACITY - 1].critical);
+                assert!(outbox.iter().any(|m| m.json.contains("\"remove\"")));
+                assert!(outbox.iter().any(|m| m.json.contains("ink_deactivate")));
+            }
+
+            // An all-critical queue never loses a critical entry to capacity.
+            for _ in 0..OUTBOX_CAPACITY + 8 {
+                assert!(queue_json_classified(
+                    r#"{"kind":"ink_deactivate"}"#.to_string(),
+                    true
+                ));
+            }
+            let outbox = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                outbox.len() > OUTBOX_CAPACITY,
+                "critical overflow must be kept, not silently dropped"
+            );
+            assert!(outbox.iter().all(|m| m.critical));
+        }
+
+        #[test]
+        fn static_escape_classified_enqueue_borrows_the_literal() {
+            let _scope = OutboxTestScope::new();
+            let esc = crate::input_preemption::ESC_FORWARD_JSON;
+            let before = classify_calls();
+            assert!(queue_static_json_classified(esc, false));
+            assert_eq!(classify_calls(), before);
+            let outbox = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(outbox.len(), 1);
+            assert!(!outbox[0].critical);
+            match &outbox[0].json {
+                Cow::Borrowed(literal) => {
+                    assert_eq!(
+                        literal.as_ptr(),
+                        esc.as_ptr(),
+                        "static Esc payload must borrow the literal (zero allocation)"
+                    );
+                    assert_eq!(*literal, esc);
+                }
+                Cow::Owned(_) => panic!("static Esc payload must not allocate a String"),
+            }
+        }
+
         #[test]
         fn full_outbox_never_drops_remove_clear_or_ink_deactivate() {
             let mut outbox: Vec<OutboxItem> = Vec::new();
@@ -1652,7 +1867,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, pump_outbox, queue_json, queue_static_json, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(all(windows, test))]
 pub(crate) use platform::debug_set_live;
@@ -1667,7 +1882,22 @@ pub fn pump_outbox() {}
 pub fn queue_json(_json: String) {}
 
 #[cfg(not(windows))]
+pub fn queue_json_classified(_json: String, _critical: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn queue_static_json(_json: &'static str) {}
+
+#[cfg(not(windows))]
+pub fn queue_static_json_classified(_json: &'static str, _critical: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn outbox_drop_count() -> u64 {
+    0
+}
 
 #[cfg(not(windows))]
 pub fn resize_bounds(_width: i32, _height: i32) {}

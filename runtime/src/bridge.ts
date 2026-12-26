@@ -625,6 +625,7 @@ export class InframeRuntime {
     // to preserve executor rollback / owned-ledger semantics.
     if (this.state === 'STOPPED') {
       this.teardownRuntimeOwners();
+      this.resetTransientState();
       return;
     }
     this.state = 'STOPPING';
@@ -641,6 +642,9 @@ export class InframeRuntime {
         this.spatialLayerFS.close();
       }
     } finally {
+      // Round42 ADR-12: drop per-session observation state so the next start()
+      // cannot see stale events, spatial objects, revisions or diff baselines.
+      this.resetTransientState();
       this.sessionToken = null;
       this.state = 'STOPPED';
     }
@@ -652,6 +656,39 @@ export class InframeRuntime {
    */
   private teardownRuntimeOwners(): void {
     this.backgroundJobs.cancelAll();
+  }
+
+  /**
+   * Round42 ADR-12: clear per-session transient observation state after the
+   * existing overlay/attention/executor teardown so stop() -> start() begins
+   * from a clean baseline. Persistent stores (ledger, spatialLayerFS) and
+   * configuration/wiring (hostMessageSender, listeners, ownership flags) are
+   * intentionally preserved. Idempotent; the caller owns state transitions.
+   */
+  resetTransientState(): void {
+    this.sceneCandidates = [];
+    this.visualSamples = [];
+    this.speculativeContext = undefined;
+    this.lastSceneHwnd = undefined;
+    this.uiEvents.length = 0;
+    this.voiceEvents.length = 0;
+    this.inputNacks.length = 0;
+    this.fieldRevs.clear();
+    this.fieldDigests.clear();
+    this.stateRev = 0;
+    this.overlayStateRevs.clear();
+    this.liveSurfaceBaselines.clear();
+    this.activeSpatialBranches.clear();
+    this.spatialHostByPaintId.clear();
+    this.spatialHwndByHostKey.clear();
+    this.observeDiff = undefined;
+    this.uiaDiffSnapshot = undefined;
+    this.externalWindowActivity = [];
+    this.spatialObjects.clear();
+    this.spatialSnapshotValue = null;
+    // InteractionTraceRecorder has no clear API; replace the bounded recorder so
+    // latency traces from the finished session are not replayed in the next one.
+    (this as unknown as { traces: InteractionTraceRecorder }).traces = new InteractionTraceRecorder();
   }
 
   /** Replace the current native scene candidate snapshot used when callers do not pass explicit candidates. */
@@ -1414,7 +1451,14 @@ export class InframeRuntime {
     const since = <T>(items: readonly T[], tsOf: (item: T) => number): T[] =>
       sinceTs === undefined ? [...items] : items.filter((item) => tsOf(item) >= sinceTs);
     const viewMode: ObserveViewMode = req.viewMode === 'full' || req.viewMode === 'delta' ? req.viewMode : 'spotlight';
-    const sinceRev = req.sinceRev;
+    const requestedSinceRev = req.sinceRev;
+    // Round42 ADR-12: state revisions restart at 0 after stop()/start(). A
+    // watermark from the previous session is numerically ahead of the fresh
+    // revision; treat it as a request for a full baseline instead of filtering
+    // every field out. Within a session valid watermarks are always <= stateRev.
+    const sinceRev = requestedSinceRev !== undefined && requestedSinceRev <= this.stateRev
+      ? requestedSinceRev
+      : undefined;
 
     const allActive = this.overlay.listActive(nowTs);
     const overlays = req.includeOverlays === false

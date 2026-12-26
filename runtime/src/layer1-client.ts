@@ -73,6 +73,9 @@ function sourceHwndParam(sourceHwnd: number | undefined): { sourceHwnd?: number 
  */
 export const PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS = 30_000;
 
+/** ADR-12: hard cap for the per-portal refresh timestamp table (currently active ids only). */
+export const PORTAL_REFRESH_STATE_MAX = 128;
+
 interface PendingRequest {
   resolve(value: unknown): void;
   reject(error: Error): void;
@@ -1101,8 +1104,10 @@ export class Layer1RuntimeConnector {
    */
   private maybeRefreshSemanticPortals(): void {
     const now = Date.now();
+    const activePortalIds = new Set<string>();
     for (const patch of this.runtime.overlay.listActive(now)) {
       if (patch.semantics?.role !== 'portal') continue;
+      activePortalIds.add(patch.id);
       const refreshMs = typeof patch.semantics.parameters?.refreshMs === 'number'
         ? Math.max(100, patch.semantics.parameters.refreshMs)
         : 500;
@@ -1116,6 +1121,8 @@ export class Layer1RuntimeConnector {
       // ADR-4b: attribute the ROI refresh to the real source window when known;
       // otherwise omit sourceHwnd rather than guessing a host.
       const sourceHwnd = validSourceHwnd(sourceObject?.hwnd) ?? validSourceHwnd(patch.anchor?.hwnd);
+      // Re-insert so Map insertion order is refresh recency (LRU eviction order).
+      this.portalLastRefreshTs.delete(patch.id);
       this.portalLastRefreshTs.set(patch.id, now);
       this.portalRefreshInFlight.add(patch.id);
       const capture = sourceHwnd === undefined
@@ -1149,6 +1156,17 @@ export class Layer1RuntimeConnector {
       }).finally(() => {
         this.portalRefreshInFlight.delete(patch.id);
       });
+    }
+    // ADR-12: refresh timestamps are a bounded cache of the currently active
+    // portals (removed portal ids used to accumulate forever). Prune ids that
+    // disappeared, then enforce the hard cap by dropping the oldest entries.
+    for (const id of [...this.portalLastRefreshTs.keys()]) {
+      if (!activePortalIds.has(id)) this.portalLastRefreshTs.delete(id);
+    }
+    while (this.portalLastRefreshTs.size > PORTAL_REFRESH_STATE_MAX) {
+      const oldest = this.portalLastRefreshTs.keys().next().value;
+      if (oldest === undefined) break;
+      this.portalLastRefreshTs.delete(oldest);
     }
   }
 
@@ -2270,6 +2288,10 @@ export class Layer1RuntimeConnector {
     this.spatialInkWarmGeneration += 1;
     this.spatialInkWarmTokens.clear();
     this.spatialInkRoiCache.clear();
+    // ADR-12: per-portal throttle bookkeeping is scoped to this connector lifetime.
+    this.portalRefreshInFlight.clear();
+    this.portalLastRefreshTs.clear();
+    this.portalCaptureFailureWarnTs.clear();
     this.client.close();
     if (this.ownsBackgroundClient) this.bg.close();
     // Release cached shared-memory views on daemon close/reconnect (issue #129).

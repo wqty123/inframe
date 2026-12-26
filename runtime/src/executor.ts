@@ -145,6 +145,57 @@ export class ReversibleExecutor {
     return this.lanes.size;
   }
 
+  /**
+   * True only when this lane exists and owns no live rollback state: no queued or
+   * running execute() (so no prepared-token lifecycle is in flight on the lane) and
+   * an empty committed stack. A missing lane is not idle. The preemption generation
+   * is not rollback state, so a lane that was only bumped and has no committed
+   * actions counts as idle and may be pruned.
+   */
+  isLaneIdle(laneId: LaneId = DEFAULT_LANE_ID): boolean {
+    const lane = this.lanes.get(normalizeLaneId(laneId));
+    return lane !== undefined
+      && lane.queue.length === 0
+      && !lane.running
+      && lane.committed.length === 0;
+  }
+
+  /**
+   * Reap one idle lane's entry from the lane table. Never rolls anything back,
+   * never bumps a generation and never touches another lane. Returns true when the
+   * idle lane was removed, false when it is missing or still active.
+   */
+  pruneLaneIfIdle(laneId: LaneId = DEFAULT_LANE_ID): boolean {
+    const key = normalizeLaneId(laneId);
+    if (!this.isLaneIdle(key)) return false;
+    return this.lanes.delete(key);
+  }
+
+  /**
+   * Unconditionally remove one lane from the executor, regardless of whether it is
+   * idle, while preserving rollback and generation safety:
+   * - bump the lane generation first so an in-flight prepare/preview/confirm/commit
+   *   fails closed with PREEMPTED and unwinds its own prepared token;
+   * - reject every still-queued execution on this lane with PREEMPTED;
+   * - detach the committed stack and delete the lane entry before awaiting any
+   *   rollback so a new execute() starts on a fresh lane and cannot be swallowed by
+   *   this eviction (other lanes are never touched);
+   * - roll the detached committed actions back LIFO and await them.
+   * Returns true when the lane existed. A rollback failure rejects with
+   * ROLLBACK_PARTIAL after the lane has already been removed.
+   */
+  async evictLane(laneId: LaneId = DEFAULT_LANE_ID): Promise<boolean> {
+    const key = normalizeLaneId(laneId);
+    const lane = this.lanes.get(key);
+    if (!lane) return false;
+    lane.preemptGeneration += 1;
+    this.cancelQueuedLaneExecutions(lane);
+    const committed = lane.committed.splice(0).reverse();
+    this.lanes.delete(key);
+    await this.rollbackEntries(committed);
+    return true;
+  }
+
   async execute(
     action: ReversibleAction,
     withPreviewOrOptions: boolean | ExecuteActionOptions = false,

@@ -13,6 +13,7 @@
 //! off breaker, so a provider that never returns cannot make the daemon spawn a new
 //! MTA thread every watchdog tick.
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +24,13 @@ pub struct TextSelectionState {
     /// directly instead of fuzzy-matching selected text against OCR word boxes.
     pub rects: Vec<(i32, i32, i32, i32)>,
     pub ts_ms: u64,
+}
+
+/// Shared empty snapshot returned before the first worker result exists. Reusing
+/// it keeps the hot read path allocation-free until there is a real result.
+fn empty_selection_snapshot() -> Arc<TextSelectionState> {
+    static EMPTY: OnceLock<Arc<TextSelectionState>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(TextSelectionState::default())))
 }
 
 /// Hard cap on worker threads that have been abandoned (their `Sender` dropped)
@@ -102,10 +110,10 @@ impl SelectionWorkerGate {
 
 #[cfg(windows)]
 mod win {
-    use super::{SelectionWorkerGate, TextSelectionState};
+    use super::{empty_selection_snapshot, SelectionWorkerGate, TextSelectionState};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, Sender};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -119,7 +127,10 @@ mod win {
 
     #[derive(Default)]
     struct SelectionCache {
-        state: Option<(Instant, TextSelectionState)>,
+        /// Immutable snapshot shared by hot-path readers. Publishing a result
+        /// allocates the `Arc` once; reads clone only the pointer (no text/rect
+        /// deep copy while the cache mutex is held).
+        state: Option<(Instant, Arc<TextSelectionState>)>,
         pending: bool,
         /// Watchdog for hung cross-process UIA calls (issue #75): a wedged PDF reader or
         /// busy Electron main thread can suspend `get_selection()` indefinitely, and
@@ -130,6 +141,31 @@ mod win {
         /// the watchdog fired must never overwrite fresher state nor clear the pending
         /// flag of its replacement query.
         pending_gen: u64,
+    }
+
+    impl SelectionCache {
+        /// Cheap reader handle to the last completed selection snapshot.
+        fn snapshot(&self) -> Option<Arc<TextSelectionState>> {
+            self.state.as_ref().map(|(_, state)| Arc::clone(state))
+        }
+
+        /// Publish a worker result when it is still the newest generation.
+        /// Returns false for a stale generation so it can neither overwrite
+        /// fresher state nor clear the pending flag of its replacement query.
+        fn accept_result(
+            &mut self,
+            generation: u64,
+            state: TextSelectionState,
+            completed_at: Instant,
+        ) -> bool {
+            if self.pending_gen != generation {
+                return false;
+            }
+            self.state = Some((completed_at, Arc::new(state)));
+            self.pending = false;
+            self.pending_since = None;
+            true
+        }
     }
 
     static CACHE: OnceLock<Mutex<SelectionCache>> = OnceLock::new();
@@ -169,18 +205,10 @@ mod win {
             rects,
             ts_ms: crate::input_preemption::now_ms(),
         };
-        let accepted = if let Ok(mut cache) = cache().lock() {
+        let accepted = match cache().lock() {
             // Generation guard (issue #79): only the latest query may write back.
-            if cache.pending_gen == generation {
-                cache.state = Some((Instant::now(), state));
-                cache.pending = false;
-                cache.pending_since = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+            Ok(mut cache) => cache.accept_result(generation, state, Instant::now()),
+            Err(_) => false,
         };
         if accepted {
             lock_gate().on_success();
@@ -249,7 +277,7 @@ mod win {
         }
     }
 
-    pub fn text_selection_async() -> TextSelectionState {
+    pub fn text_selection_async_shared() -> Arc<TextSelectionState> {
         let mut should_refresh = false;
         let mut should_refresh_gen = 0_u64;
         let mut abandon_worker = false;
@@ -281,7 +309,7 @@ mod win {
                 should_refresh = true;
                 should_refresh_gen = cache.pending_gen;
             }
-            cache.state.as_ref().map(|(_, state)| state.clone())
+            cache.snapshot()
         } else {
             None
         };
@@ -306,7 +334,95 @@ mod win {
                 }
             }
         }
-        cached.unwrap_or_default()
+        cached.unwrap_or_else(empty_selection_snapshot)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample(text: &str) -> TextSelectionState {
+            TextSelectionState {
+                text: Some(text.to_string()),
+                rects: vec![(10, 20, 30, 40), (50, 60, 70, 80)],
+                ts_ms: 1_234,
+            }
+        }
+
+        #[test]
+        fn published_snapshots_are_shared_and_generation_guarded() {
+            let t0 = Instant::now();
+            let mut cache = SelectionCache::default();
+            cache.pending = true;
+            cache.pending_since = Some(t0);
+            cache.pending_gen = 7;
+            assert!(cache.snapshot().is_none());
+
+            assert!(cache.accept_result(7, sample("hello"), t0));
+            assert!(!cache.pending);
+            assert!(cache.pending_since.is_none());
+
+            // Repeated reads share one immutable Arc: no allocation, no text or
+            // rectangle-vector deep copy, even before the cache mutex is released.
+            let a = cache.snapshot().expect("snapshot after publish");
+            let b = cache.snapshot().expect("second snapshot");
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(Arc::strong_count(&a), 3);
+            assert_eq!(a.text.as_deref(), Some("hello"));
+            assert_eq!(a.rects.len(), 2);
+            assert_eq!(a.ts_ms, 1_234);
+
+            // A late worker from an older generation must not replace fresher
+            // state nor clear the pending flag of the replacement query.
+            cache.pending = true;
+            cache.pending_since = Some(t0);
+            cache.pending_gen = 8;
+            assert!(!cache.accept_result(7, sample("stale"), t0));
+            assert!(cache.pending);
+            assert!(cache.pending_since.is_some());
+            assert!(Arc::ptr_eq(&cache.snapshot().unwrap(), &a));
+            assert_eq!(cache.snapshot().unwrap().text.as_deref(), Some("hello"));
+
+            assert!(cache.accept_result(8, sample("fresh"), t0));
+            let fresh = cache.snapshot().unwrap();
+            assert!(!Arc::ptr_eq(&a, &fresh));
+            assert_eq!(fresh.text.as_deref(), Some("fresh"));
+            assert_eq!(Arc::strong_count(&fresh), 2);
+        }
+
+        #[test]
+        fn shared_snapshot_clone_is_pointer_cheap_and_owned_reader_keeps_contract() {
+            let shared = Arc::new(sample("shared text"));
+            let pointer_clone = Arc::clone(&shared);
+            assert_eq!(Arc::strong_count(&shared), 2);
+            assert!(Arc::ptr_eq(&shared, &pointer_clone));
+
+            // This is what the compatibility `text_selection_async` boundary
+            // does after the cache lock is released.
+            let owned = pointer_clone.as_ref().clone();
+            assert_eq!(owned.text.as_deref(), Some("shared text"));
+            assert_eq!(owned.rects, shared.rects);
+            assert_eq!(owned.ts_ms, shared.ts_ms);
+            assert_eq!(Arc::strong_count(&shared), 2);
+            drop(owned);
+            assert_eq!(Arc::strong_count(&shared), 2);
+        }
+    }
+}
+
+/// Joins non-empty range texts with a single space and caps the result at 1024
+/// Unicode scalar values. When the joined text already fits, reuse its buffer
+/// instead of allocating a second copy through `chars().take().collect()`.
+#[cfg(windows)]
+fn join_selection_text(parts: &[String]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" ");
+    if joined.len() <= 1_024 {
+        Some(joined)
+    } else {
+        Some(joined.chars().take(1_024).collect())
     }
 }
 
@@ -393,11 +509,7 @@ fn query_text_selection_now(
                     // guard drops here → SafeArrayDestroy
                 }
             }
-            let text = if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(" ").chars().take(1_024).collect())
-            };
+            let text = join_selection_text(&parts);
             Some((text, rects))
         })();
         result.unwrap_or((None, Vec::new()))
@@ -405,13 +517,25 @@ fn query_text_selection_now(
 }
 
 #[cfg(windows)]
-pub fn text_selection_async() -> TextSelectionState {
-    win::text_selection_async()
+pub fn text_selection_async_shared() -> Arc<TextSelectionState> {
+    win::text_selection_async_shared()
 }
 
 #[cfg(not(windows))]
+pub fn text_selection_async_shared() -> Arc<TextSelectionState> {
+    empty_selection_snapshot()
+}
+
+/// Realtime-observe read path. Returns the cached selection snapshot and, once
+/// every 300ms, hands a fresh generation to the resident COM worker.
+///
+/// The worker's last result is stored behind an `Arc`; this compatibility API
+/// clones the immutable payload **after** releasing the cache lock, so a slow
+/// allocation can no longer block the worker's write-back. Callers that only
+/// need to read the snapshot can use [`text_selection_async_shared`] to clone
+/// the pointer instead of the selected text and rectangle vector.
 pub fn text_selection_async() -> TextSelectionState {
-    TextSelectionState::default()
+    text_selection_async_shared().as_ref().clone()
 }
 
 #[cfg(test)]
@@ -517,5 +641,40 @@ mod tests {
         assert_eq!(gate.abandoned_count(), 1);
         gate.on_exit(7);
         assert_eq!(gate.abandoned_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_selection_text_preserves_the_1024_char_cap() {
+        use super::join_selection_text;
+
+        assert_eq!(join_selection_text(&[]), None);
+        assert_eq!(
+            join_selection_text(&["a".to_string(), "b".to_string()]).as_deref(),
+            Some("a b")
+        );
+
+        let exact = "x".repeat(1_024);
+        assert_eq!(join_selection_text(std::slice::from_ref(&exact)), Some(exact.clone()));
+        let too_long = "y".repeat(1_025);
+        assert_eq!(
+            join_selection_text(std::slice::from_ref(&too_long))
+                .unwrap()
+                .chars()
+                .count(),
+            1_024
+        );
+        // Multi-byte text whose byte length exceeds 1024 but char count does not
+        // must be kept whole, exactly like the previous chars().take(1024) path.
+        let cjk = "选".repeat(700);
+        assert_eq!(join_selection_text(std::slice::from_ref(&cjk)), Some(cjk.clone()));
+
+        for sample in [
+            vec!["ab".to_string(), "cd".to_string()],
+            vec!["z".repeat(600), "q".repeat(600)],
+        ] {
+            let expected: String = sample.join(" ").chars().take(1_024).collect();
+            assert_eq!(join_selection_text(&sample), Some(expected));
+        }
     }
 }
