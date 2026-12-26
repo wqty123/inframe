@@ -840,12 +840,26 @@ export class SpatialSnapshotStore {
     return branch ? { ...branch } : undefined;
   }
 
-  getObject(elementId: string): OverlayObjectSnapshot | undefined {
-    return this.snapshot.objects.find((object) => object.elementId === elementId);
+  /** Looks up an object on the active checkout, or on `branchId` without switching to it. */
+  getObject(elementId: string, branchId?: string): OverlayObjectSnapshot | undefined {
+    const objects = branchId === undefined ? this.snapshot.objects : this.objectsAtBranch(branchId);
+    return objects?.find((object) => object.elementId === elementId);
   }
 
   snapshotAt(version: number): SpatialSnapshot | undefined {
     return this.nodes.get(version);
+  }
+
+  /** Snapshot at a branch head without moving the active checkout. */
+  snapshotAtBranch(branchId: string): SpatialSnapshot | undefined {
+    const branch = this.branchMap.get(branchId);
+    if (branch === undefined) return undefined;
+    return this.nodes.get(branch.headVersion);
+  }
+
+  /** Objects at a branch head without moving the active checkout. */
+  objectsAtBranch(branchId: string): readonly OverlayObjectSnapshot[] | undefined {
+    return this.snapshotAtBranch(branchId)?.objects;
   }
 
   hasVersion(version: number): boolean {
@@ -1054,14 +1068,46 @@ export class SpatialSnapshotStore {
     return this.collectGarbage();
   }
 
-  /** Commits a caller-supplied object list as the next CoW version. */
-  commit(objects: readonly OverlayObjectSnapshot[]): SpatialSnapshot {
+  /**
+   * Runs a branch-scoped operation against the branch head while preserving
+   * the caller-visible checkout, active branch and redo stack. Used by shared
+   * stores so a mainline sync cannot land on (or disturb) a transform branch.
+   */
+  private withBranch<T>(branchId: string, run: () => T): T {
+    const branch = this.branchMap.get(branchId);
+    if (branch === undefined || !this.nodes.has(branch.headVersion)) {
+      throw new Error('unknown spatial branch: ' + branchId);
+    }
+    if (this.currentBranchId === branchId && this.currentVersionId === branch.headVersion) return run();
+    const previousBranchId = this.currentBranchId;
+    const previousVersionId = this.currentVersionId;
+    const previousRedoStack = this.redoStack;
+    this.currentBranchId = branchId;
+    this.currentVersionId = branch.headVersion;
+    try {
+      return run();
+    } finally {
+      this.currentBranchId = previousBranchId;
+      this.currentVersionId = previousVersionId;
+      this.redoStack = previousRedoStack;
+      this.collectGarbage();
+    }
+  }
+
+  /**
+   * Commits a caller-supplied object list as the next CoW version. With
+   * `branchId` the commit lands on that branch head and leaves the active
+   * checkout untouched (default: the active branch, as before).
+   */
+  commit(objects: readonly OverlayObjectSnapshot[], branchId?: string): SpatialSnapshot {
     validateObjectList(objects);
-    return this.push([...objects]);
+    if (branchId === undefined) return this.push([...objects]);
+    return this.withBranch(branchId, () => this.push([...objects]));
   }
 
   /** Applies one compiled transform + annotation patch atomically. */
-  applyPatch(patch: CompiledSpatialPatch): SpatialSnapshot {
+  applyPatch(patch: CompiledSpatialPatch, branchId?: string): SpatialSnapshot {
+    if (branchId !== undefined) return this.withBranch(branchId, () => this.applyPatch(patch));
     const before = this.snapshot;
     const index = before.objects.findIndex((object) => object.elementId === patch.elementId);
     if (index < 0) throw new Error('unknown spatial element: ' + patch.elementId);
@@ -1088,7 +1134,8 @@ export class SpatialSnapshotStore {
    * in a single CoW snapshot. Each item's originalBounds must still match the current
    * snapshot; existing annotations stay attached to the transformed element.
    */
-  applyTransformPatch(patch: SpatialTransformPatch): SpatialSnapshot {
+  applyTransformPatch(patch: SpatialTransformPatch, branchId?: string): SpatialSnapshot {
+    if (branchId !== undefined) return this.withBranch(branchId, () => this.applyTransformPatch(patch));
     const before = this.snapshot;
     const indexById = new Map<string, number>();
     before.objects.forEach((object, index) => indexById.set(object.elementId, index));
@@ -1110,7 +1157,8 @@ export class SpatialSnapshotStore {
   }
 
   /** Applies a compiled delete, preserving references for surviving objects. */
-  applyDelete(patch: SpatialDeletePatch): SpatialSnapshot {
+  applyDelete(patch: SpatialDeletePatch, branchId?: string): SpatialSnapshot {
+    if (branchId !== undefined) return this.withBranch(branchId, () => this.applyDelete(patch));
     const before = this.snapshot;
     const present = new Set(before.objects.map((object) => object.elementId));
     for (const elementId of patch.elementIds) {
@@ -1121,8 +1169,8 @@ export class SpatialSnapshotStore {
   }
 
   /** Dispatch for either patch shape. */
-  apply(patch: CompiledSpatialPatch | SpatialDeletePatch): SpatialSnapshot {
-    return 'elementIds' in patch ? this.applyDelete(patch) : this.applyPatch(patch);
+  apply(patch: CompiledSpatialPatch | SpatialDeletePatch, branchId?: string): SpatialSnapshot {
+    return 'elementIds' in patch ? this.applyDelete(patch, branchId) : this.applyPatch(patch, branchId);
   }
 
   undo(): SpatialSnapshot | undefined {

@@ -497,7 +497,12 @@ export class TransformInterlayerSession {
 
   /** Commits one CoW snapshot: only the bound object changes, everything else is shared. */
   private commitState(): void {
-    const objects = this.store.objects;
+    // Always read and commit the branch head of this session; the shared store's
+    // active checkout may belong to the mainline or to another transform session.
+    const objects = this.store.objectsAtBranch(this.branchId);
+    if (objects === undefined) {
+      throw new Error('transform interlayer branch is no longer retained: ' + this.branchId);
+    }
     const index = objects.findIndex((object) => object.elementId === this.elementId);
     const previous = index < 0 ? undefined : objects[index];
     if (previous === undefined) {
@@ -506,7 +511,7 @@ export class TransformInterlayerSession {
     const next: OverlayObjectSnapshot = { ...previous, payload: this.payloadFor() };
     const nextObjects = [...objects];
     nextObjects[index] = next;
-    this.store.commit(nextObjects);
+    this.store.commit(nextObjects, this.branchId);
   }
 
   private readBufferedContent(): string {
