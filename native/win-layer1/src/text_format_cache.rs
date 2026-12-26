@@ -12,6 +12,10 @@
 //!   overlay text, keyed by `(format, text, box extents)`; the paint origin is
 //!   deliberately not part of the key so moving or scrolling a text block
 //!   reuses its shaped glyph run;
+//! * an independent bounded candidate-width LRU (128 entries, text up to 256
+//!   UTF-16 code units) for [`TextFormatCache::measure_text_width_px`], so
+//!   60/120Hz candidate strips avoid rebuilding a measuring layout per frame
+//!   without touching the static layout LRU; longer text is measured uncached;
 //! * an uncached fast path for fast-growing streaming draft text and for text
 //!   longer than [`TEXT_LAYOUT_MAX_TEXT_LEN`] UTF-16 code units, so one huge or
 //!   churning entry cannot evict the hot static working set.
@@ -46,6 +50,17 @@ pub(crate) const TEXT_LAYOUT_CACHE_CAPACITY: usize = 64;
 /// Static text up to this many UTF-16 code units may enter the layout LRU.
 /// Longer text is shaped uncached; streaming draft text always bypasses.
 pub(crate) const TEXT_LAYOUT_MAX_TEXT_LEN: usize = 512;
+
+/// Bounded number of candidate-width measurements kept alive. Candidate text
+/// can churn on every keystroke, so this LRU is independent of the static
+/// `IDWriteTextLayout` cache and capped separately; 128 covers a full visible
+/// candidate strip working set at 60/120Hz without unbounded growth.
+pub(crate) const TEXT_WIDTH_CACHE_CAPACITY: usize = 128;
+
+/// Candidate text up to this many UTF-16 code units may enter the width LRU.
+/// Longer text is measured uncached so one huge label cannot evict the hot
+/// candidate working set (or the static layout LRU).
+pub(crate) const TEXT_WIDTH_MAX_TEXT_LEN: usize = 256;
 
 const DEFAULT_DPI: u32 = 96;
 const MIN_DPI: i32 = 48;
@@ -254,8 +269,11 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
         Some(entry.1.clone())
     }
 
-    pub(crate) fn insert(&mut self, key: K, value: V) {
+    /// Insert or refresh an entry, returning `true` when the least-recently-
+    /// used entry was evicted to stay within capacity.
+    pub(crate) fn insert(&mut self, key: K, value: V) -> bool {
         self.clock = self.clock.wrapping_add(1);
+        let mut evicted = false;
         if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
             if let Some(oldest) = self
                 .entries
@@ -264,9 +282,11 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&oldest);
+                evicted = true;
             }
         }
         self.entries.insert(key, (self.clock, value));
+        evicted
     }
 
     pub(crate) fn clear(&mut self) {
@@ -347,6 +367,55 @@ pub(crate) fn should_cache_layout(text: &str, streaming: bool) -> bool {
             <= TEXT_LAYOUT_MAX_TEXT_LEN
 }
 
+/// Whether `text` may enter the candidate-width LRU: non-empty and at most
+/// [`TEXT_WIDTH_MAX_TEXT_LEN`] UTF-16 code units. Overlong text takes the
+/// uncached measuring fast path so it cannot evict the hot candidate set.
+pub(crate) fn should_cache_width(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .encode_utf16()
+            .take(TEXT_WIDTH_MAX_TEXT_LEN + 1)
+            .count()
+            <= TEXT_WIDTH_MAX_TEXT_LEN
+}
+
+/// Identity of a cached candidate-width measurement: the normalized measuring
+/// format (`dpi`, size, weight, style, family) plus the exact candidate text.
+/// The box extents are constant for every candidate measurement, so they are
+/// not part of this key (unlike the static [`TextLayoutKey`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WidthMeasureKey {
+    pub(crate) format: TextFormatKey,
+    pub(crate) text: String,
+}
+
+impl WidthMeasureKey {
+    /// Build a width identity, or `None` when the text is empty or above the
+    /// UTF-16 code unit cap (caller then measures uncached).
+    pub(crate) fn new(format: TextFormatKey, text: &str) -> Option<Self> {
+        if should_cache_width(text) {
+            Some(Self {
+                format,
+                text: text.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Deterministic candidate-width cache diagnostics (test-only accessor).
+/// A hit means `CreateTextLayout` was skipped for an identical
+/// `(format, text)`; a bypass is overlong text measured uncached.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct WidthCacheStats {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+    pub(crate) bypasses: u64,
+}
+
 fn build_text_format_with_family(
     factory: &IDWriteFactory,
     key: &TextFormatKey,
@@ -393,6 +462,10 @@ pub(crate) struct TextFormatCache {
     factory: IDWriteFactory,
     formats: RefCell<LruCache<TextFormatKey, IDWriteTextFormat>>,
     layouts: RefCell<LruCache<TextLayoutKey, IDWriteTextLayout>>,
+    /// Candidate-width measurements, isolated from the static `layouts` LRU
+    /// so churning candidate labels never evict committed shaped layouts.
+    width_cache: RefCell<LruCache<WidthMeasureKey, i32>>,
+    width_stats: RefCell<WidthCacheStats>,
     families: RefCell<FontFamilyRegistry>,
 }
 
@@ -410,10 +483,26 @@ impl TextFormatCache {
         format_capacity: usize,
         layout_capacity: usize,
     ) -> Self {
+        Self::with_width_capacity(
+            factory,
+            format_capacity,
+            layout_capacity,
+            TEXT_WIDTH_CACHE_CAPACITY,
+        )
+    }
+
+    fn with_width_capacity(
+        factory: IDWriteFactory,
+        format_capacity: usize,
+        layout_capacity: usize,
+        width_capacity: usize,
+    ) -> Self {
         Self {
             factory,
             formats: RefCell::new(LruCache::new(format_capacity)),
             layouts: RefCell::new(LruCache::new(layout_capacity)),
+            width_cache: RefCell::new(LruCache::new(width_capacity)),
+            width_stats: RefCell::new(WidthCacheStats::default()),
             families: RefCell::new(FontFamilyRegistry::new()),
         }
     }
@@ -524,11 +613,16 @@ impl TextFormatCache {
     /// entry is sized from its actual glyph advances instead of the `.58em`
     /// heuristic.
     ///
-    /// The measuring layout is created uncached in a wide box (candidate text
-    /// changes on every keystroke, so it must not thrash the static layout
-    /// LRU). Every failure path — invalid size, missing format, layout creation
-    /// error, non-finite/zero metric — returns `None` so callers keep their
-    /// deterministic fallback; this never panics.
+    /// Successful measurements are cached in the independent 128-entry
+    /// `width_cache` keyed by the normalized format plus exact text, so a
+    /// repeated candidate on every 60/120Hz frame does not rebuild a measuring
+    /// `IDWriteTextLayout`. Text above [`TEXT_WIDTH_MAX_TEXT_LEN`] UTF-16 code
+    /// units (and empty/invalid input) bypasses the cache, and the measuring
+    /// layout is always created uncached in a wide box so it never thrashes the
+    /// static layout LRU. Every failure path — invalid size, missing format,
+    /// layout creation error, non-finite/zero metric — returns `None` without
+    /// inserting anything, so callers keep their deterministic fallback; this
+    /// never panics.
     pub(crate) fn measure_text_width_px(
         &self,
         dpi: u32,
@@ -547,6 +641,30 @@ impl TextFormatCache {
             DEFAULT_FONT_STYLE,
             DEFAULT_FAMILY_ID,
         );
+        let width_key = WidthMeasureKey::new(key, text);
+        if let Some(width_key) = width_key.as_ref() {
+            let cached = self.width_cache.borrow_mut().get(width_key);
+            if let Some(width) = cached {
+                self.width_stats.borrow_mut().hits += 1;
+                return Some(width);
+            }
+            self.width_stats.borrow_mut().misses += 1;
+        } else {
+            self.width_stats.borrow_mut().bypasses += 1;
+        }
+        let width = self.measure_text_width_px_uncached(key, text)?;
+        if let Some(width_key) = width_key {
+            let evicted = self.width_cache.borrow_mut().insert(width_key, width);
+            if evicted {
+                self.width_stats.borrow_mut().evictions += 1;
+            }
+        }
+        Some(width)
+    }
+
+    /// Uncached measuring layout path shared by width-cache misses and the
+    /// overlong-text bypass. Never touches the static layout LRU.
+    fn measure_text_width_px_uncached(&self, key: TextFormatKey, text: &str) -> Option<i32> {
         let format = self.format(key)?;
         // Wide enough that a short candidate never wraps; the caller clamps the
         // resulting strip to its 420 DIP cap, which is far below this box.
@@ -567,6 +685,20 @@ impl TextFormatCache {
     #[cfg(test)]
     pub(crate) fn format_len(&self) -> usize {
         self.formats.borrow().len()
+    }
+
+    /// Test-only diagnostics: number of entries currently held by the
+    /// width cache (always `<= TEXT_WIDTH_CACHE_CAPACITY`).
+    #[cfg(test)]
+    pub(crate) fn width_cache_len(&self) -> usize {
+        self.width_cache.borrow().len()
+    }
+
+    /// Deterministic hit / miss / eviction / bypass counters for the
+    /// candidate-width cache; see [`WidthCacheStats`].
+    #[cfg(test)]
+    pub(crate) fn width_cache_stats(&self) -> WidthCacheStats {
+        *self.width_stats.borrow()
     }
 }
 
@@ -650,6 +782,8 @@ mod tests {
         assert!(TEXT_LAYOUT_CACHE_CAPACITY <= 256);
         assert!(TEXT_LAYOUT_MAX_TEXT_LEN >= 64);
         assert!(TEXT_LAYOUT_MAX_TEXT_LEN <= 4096);
+        assert_eq!(TEXT_WIDTH_CACHE_CAPACITY, 128);
+        assert_eq!(TEXT_WIDTH_MAX_TEXT_LEN, 256);
     }
 
     #[test]
@@ -982,5 +1116,207 @@ mod tests {
         assert_ne!(b, b_again, "evicted bold layout must be re-shaped, not stale");
         assert_eq!(cache.layout_len(), 2);
         assert_ne!(c, b_again);
+    }
+
+    #[test]
+    fn width_measure_key_is_format_plus_text_and_requires_cacheable_text() {
+        let format = TextFormatKey::for_dpi(96);
+        assert!(WidthMeasureKey::new(format, "").is_none());
+        let at_limit = "a".repeat(TEXT_WIDTH_MAX_TEXT_LEN);
+        let key = WidthMeasureKey::new(format, &at_limit).unwrap();
+        assert_eq!(key.format, format);
+        assert_eq!(key.text, at_limit);
+        assert_eq!(WidthMeasureKey::new(format, &at_limit).unwrap(), key);
+        let bold = WidthMeasureKey::new(
+            TextFormatKey::new(96, 130, 700, 0, 0),
+            &at_limit,
+        )
+        .unwrap();
+        assert_ne!(bold, key, "weight is part of the width key");
+        assert_ne!(
+            WidthMeasureKey::new(TextFormatKey::for_dpi(144), &at_limit).unwrap(),
+            key,
+            "DPI is part of the width key"
+        );
+        let over_limit = "a".repeat(TEXT_WIDTH_MAX_TEXT_LEN + 1);
+        assert!(WidthMeasureKey::new(format, &over_limit).is_none());
+    }
+
+    #[test]
+    fn width_cache_reuses_repeated_measurements_without_touching_the_layout_lru() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let static_layout = cache
+            .layout(TextFormatKey::for_dpi(96), "static", 200.0, 40.0, false)
+            .unwrap();
+        assert_eq!(cache.layout_len(), 1);
+
+        let first = cache.measure_text_width_px(96, 15.0, 400, "candidate").unwrap();
+        assert!(first > 0);
+        assert_eq!(cache.width_cache_len(), 1);
+        let stats = cache.width_cache_stats();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.evictions, stats.bypasses),
+            (0, 1, 0, 0)
+        );
+
+        for _ in 0..120 {
+            assert_eq!(
+                cache.measure_text_width_px(96, 15.0, 400, "candidate"),
+                Some(first)
+            );
+        }
+        let stats = cache.width_cache_stats();
+        assert_eq!(stats.hits, 120, "repeated frames hit the width cache");
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(cache.width_cache_len(), 1);
+        assert_eq!(
+            cache.layout_len(),
+            1,
+            "width measurements must not add to the static layout LRU"
+        );
+        assert_eq!(
+            static_layout,
+            cache
+                .layout(TextFormatKey::for_dpi(96), "static", 200.0, 40.0, false)
+                .unwrap(),
+            "the static layout entry still hits after candidate measurements"
+        );
+        assert_eq!(cache.layout_len(), 1);
+    }
+
+    #[test]
+    fn width_cache_separates_weight_and_dpi_keys_without_cross_talk() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let regular_96 = cache.measure_text_width_px(96, 15.0, 400, "WWWW").unwrap();
+        let bold_96 = cache.measure_text_width_px(96, 15.0, 700, "WWWW").unwrap();
+        let regular_144 = cache.measure_text_width_px(144, 15.0, 400, "WWWW").unwrap();
+        assert_ne!(bold_96, regular_96, "weight must not alias the regular width");
+        assert!(regular_144 > regular_96, "measurement scales with DPI");
+        assert_eq!(cache.width_cache_len(), 3);
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (0, 3));
+
+        // Each distinct format key must return its own cached value.
+        assert_eq!(
+            cache.measure_text_width_px(96, 15.0, 400, "WWWW"),
+            Some(regular_96)
+        );
+        assert_eq!(
+            cache.measure_text_width_px(96, 15.0, 700, "WWWW"),
+            Some(bold_96)
+        );
+        assert_eq!(
+            cache.measure_text_width_px(144, 15.0, 400, "WWWW"),
+            Some(regular_144)
+        );
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (3, 3));
+        assert_eq!(cache.width_cache_len(), 3);
+        assert_eq!(cache.layout_len(), 0);
+    }
+
+    #[test]
+    fn width_cache_is_bounded_and_evicts_the_least_recently_used_entry() {
+        let cache = TextFormatCache::with_width_capacity(dwrite_factory(), 4, 2, 2);
+        let a = cache.measure_text_width_px(96, 15.0, 400, "alpha").unwrap();
+        let b = cache.measure_text_width_px(96, 15.0, 400, "bravo").unwrap();
+        assert_eq!(cache.width_cache_len(), 2);
+        // Refresh alpha; bravo becomes the least recently used entry.
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, "alpha"), Some(a));
+        let c = cache.measure_text_width_px(96, 15.0, 400, "charlie").unwrap();
+        assert_eq!(cache.width_cache_len(), 2, "width cache stays bounded");
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.evictions), (1, 3, 1));
+
+        // The refreshed alpha survived; evicted bravo is re-measured.
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, "alpha"), Some(a));
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, "bravo"), Some(b));
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.evictions), (2, 4, 2));
+        assert_eq!(cache.width_cache_len(), 2);
+        // charlie was evicted by bravo's re-insertion and is measured again.
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, "charlie"), Some(c));
+        assert_eq!(cache.width_cache_stats().misses, 5);
+        assert_eq!(cache.width_cache_len(), 2);
+        assert_eq!(cache.layout_len(), 0, "width cache is isolated from layout LRU");
+        assert_eq!(cache.format_len(), 1, "widths share one measuring format");
+    }
+
+    #[test]
+    fn width_cache_default_capacity_holds_128_entries_then_evicts() {
+        assert_eq!(TEXT_WIDTH_CACHE_CAPACITY, 128);
+        let cache = TextFormatCache::new(dwrite_factory());
+        for i in 0..TEXT_WIDTH_CACHE_CAPACITY {
+            let text = format!("candidate {i}");
+            assert!(cache.measure_text_width_px(96, 15.0, 400, &text).is_some());
+        }
+        assert_eq!(cache.width_cache_len(), 128);
+        assert_eq!(cache.width_cache_stats().evictions, 0);
+
+        // Refresh candidate 0 so candidate 1 becomes the LRU entry.
+        assert!(cache.measure_text_width_px(96, 15.0, 400, "candidate 0").is_some());
+        assert!(cache.measure_text_width_px(96, 15.0, 400, "candidate 128").is_some());
+        assert_eq!(cache.width_cache_len(), 128);
+        assert_eq!(cache.width_cache_stats().evictions, 1);
+        let before = cache.width_cache_stats();
+        assert!(cache.measure_text_width_px(96, 15.0, 400, "candidate 0").is_some());
+        assert_eq!(cache.width_cache_stats().hits, before.hits + 1);
+        assert!(cache.measure_text_width_px(96, 15.0, 400, "candidate 1").is_some());
+        assert_eq!(cache.width_cache_stats().misses, before.misses + 1);
+        assert_eq!(cache.width_cache_len(), 128);
+        assert_eq!(cache.layout_len(), 0, "128 width entries never enter the layout LRU");
+    }
+
+    #[test]
+    fn width_cache_bypasses_overlong_text_by_utf16_code_unit_budget() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let at_limit = "a".repeat(TEXT_WIDTH_MAX_TEXT_LEN);
+        assert!(should_cache_width(&at_limit));
+        let w1 = cache.measure_text_width_px(96, 15.0, 400, &at_limit).unwrap();
+        let w2 = cache.measure_text_width_px(96, 15.0, 400, &at_limit).unwrap();
+        assert_eq!(w1, w2);
+        assert_eq!(cache.width_cache_len(), 1);
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+
+        let over = "a".repeat(TEXT_WIDTH_MAX_TEXT_LEN + 1);
+        assert!(!should_cache_width(&over));
+        let o1 = cache.measure_text_width_px(96, 15.0, 400, &over).unwrap();
+        let o2 = cache.measure_text_width_px(96, 15.0, 400, &over).unwrap();
+        assert_eq!(o1, o2, "overlong text still measures correctly uncached");
+        assert_eq!(cache.width_cache_len(), 1, "overlong text is never inserted");
+        let stats = cache.width_cache_stats();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.evictions, stats.bypasses),
+            (1, 1, 0, 2)
+        );
+        assert_eq!(cache.layout_len(), 0);
+
+        // The budget counts UTF-16 code units: emoji count 2, CJK counts 1.
+        let emoji_at_limit = "😀".repeat(TEXT_WIDTH_MAX_TEXT_LEN / 2);
+        assert_eq!(
+            emoji_at_limit.encode_utf16().count(),
+            TEXT_WIDTH_MAX_TEXT_LEN
+        );
+        assert!(should_cache_width(&emoji_at_limit));
+        assert!(!should_cache_width(&format!("{emoji_at_limit}😀")));
+        assert!(should_cache_width(&"字".repeat(TEXT_WIDTH_MAX_TEXT_LEN)));
+        assert!(!should_cache_width(&"字".repeat(TEXT_WIDTH_MAX_TEXT_LEN + 1)));
+        assert!(!should_cache_width(""));
+    }
+
+    #[test]
+    fn width_cache_does_not_record_failed_measurements() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, ""), None);
+        assert_eq!(cache.measure_text_width_px(96, f32::NAN, 400, "x"), None);
+        assert_eq!(cache.measure_text_width_px(96, f32::INFINITY, 400, "x"), None);
+        assert_eq!(cache.measure_text_width_px(96, 0.0, 400, "x"), None);
+        assert_eq!(cache.measure_text_width_px(96, -1.0, 400, "x"), None);
+        assert_eq!(cache.width_cache_len(), 0);
+        let stats = cache.width_cache_stats();
+        assert_eq!((stats.hits, stats.misses, stats.bypasses), (0, 0, 0));
+        assert_eq!(cache.layout_len(), 0);
     }
 }
