@@ -198,8 +198,8 @@ export function normalizeConsistencyText(text: string): string {
     .normalize('NFKC')
     .trim()
     .toLowerCase()
-    .replace(/\\s+/gu, ' ')
-    .replace(/[\\s.。!！?？;；]+$/u, '')
+    .replace(/\s+/gu, ' ')
+    .replace(/[\s.。!！?？;；]+$/u, '')
     .trim();
 }
 
@@ -207,7 +207,7 @@ export function normalizeConsistencyText(text: string): string {
 export function normalizeConsistencyUnit(unit: string | undefined): string | undefined {
   if (unit === undefined) return undefined;
   if (typeof unit !== 'string') throw new TypeError('consistency unit must be a string');
-  const canonical = unit.normalize('NFKC').trim().toLowerCase().replace(/\\s+/gu, ' ');
+  const canonical = unit.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
   return canonical.length === 0 ? undefined : canonical;
 }
 
@@ -356,11 +356,22 @@ function buildDiscrepancy(seed: DiscrepancySeed, tolerance: ConsistencyTolerance
  * Local, deterministic consistency engine over ClaimRecord values.
  * All reads/validation are synchronous and allocation-light; no I/O or LLM.
  */
+interface CanonicalClaim {
+  readonly canonicalText: string;
+  readonly canonicalUnit: string | undefined;
+}
+
 export class ConsistencyLens {
   private readonly claimsById = new Map<string, ClaimRecord>();
   private readonly idsBySubject = new Map<string, Set<string>>();
   private readonly idsByHwnd = new Map<number, Set<string>>();
   private readonly toleranceValue: ConsistencyToleranceWindow;
+  /** NFKC/whitespace/case-folded projection computed once per stored claim. */
+  private readonly canonicalById = new Map<string, CanonicalClaim>();
+  /** Subject buckets mutated since the last default validate() pass. */
+  private readonly dirtySubjects = new Set<string>();
+  /** Cached default-tolerance discrepancy buckets, keyed by subjectKey. */
+  private readonly discrepanciesBySubject = new Map<string, ConsistencyDiscrepancy[]>();
 
   constructor(options: ConsistencyLensOptions = {}) {
     if (options === null || typeof options !== 'object') {
@@ -396,10 +407,18 @@ export class ConsistencyLens {
   /** Inserts or replaces a claim and keeps both secondary indexes coherent. */
   addClaim(claim: ClaimRecord): ClaimRecord {
     const stored = snapshotClaim(claim);
+    const canonical: CanonicalClaim = {
+      canonicalText: normalizeConsistencyText(stored.normalizedText),
+      canonicalUnit: normalizeConsistencyUnit(stored.unit),
+    };
     const previous = this.claimsById.get(stored.claimId);
     if (previous !== undefined) this.unindex(previous);
     this.claimsById.set(stored.claimId, stored);
+    this.canonicalById.set(stored.claimId, canonical);
     this.index(stored);
+    // A claim moving to another subject dirties both old and new buckets.
+    this.dirtySubjects.add(stored.subjectKey);
+    if (previous !== undefined) this.dirtySubjects.add(previous.subjectKey);
     return stored;
   }
 
@@ -464,6 +483,8 @@ export class ConsistencyLens {
     if (claim === undefined) return false;
     this.unindex(claim);
     this.claimsById.delete(claimId);
+    this.canonicalById.delete(claimId);
+    this.dirtySubjects.add(claim.subjectKey);
     return true;
   }
 
@@ -476,6 +497,9 @@ export class ConsistencyLens {
     this.claimsById.clear();
     this.idsBySubject.clear();
     this.idsByHwnd.clear();
+    this.canonicalById.clear();
+    this.dirtySubjects.clear();
+    this.discrepanciesBySubject.clear();
     return removed;
   }
 
@@ -492,11 +516,13 @@ export class ConsistencyLens {
       const claim = this.claimsById.get(id);
       if (claim === undefined || claim.hwnd !== handle) continue;
       this.claimsById.delete(id);
+      this.canonicalById.delete(id);
       const subjectIds = this.idsBySubject.get(claim.subjectKey);
       if (subjectIds !== undefined) {
         subjectIds.delete(id);
         if (subjectIds.size === 0) this.idsBySubject.delete(claim.subjectKey);
       }
+      this.dirtySubjects.add(claim.subjectKey);
       removed += 1;
     }
     this.idsByHwnd.delete(handle);
@@ -509,22 +535,67 @@ export class ConsistencyLens {
    * then numeric-deviation, unit-conflict, value-conflict.
    */
   validate(overrides?: ConsistencyTolerance): readonly ConsistencyDiscrepancy[] {
-    const tolerance = readToleranceWindow(overrides, this.toleranceValue);
+    if (overrides !== undefined) {
+      // Temporary tolerances bypass the cache entirely: recompute everything
+      // without mutating the default-tolerance cache or dirty bookkeeping.
+      return this.computeAllDiscrepancies(readToleranceWindow(overrides, this.toleranceValue));
+    }
+    if (this.dirtySubjects.size > 0) {
+      const dirty = [...this.dirtySubjects];
+      this.dirtySubjects.clear();
+      for (const subjectKey of dirty) {
+        const claims = this.sortedClaimsForSubject(subjectKey);
+        if (claims.length < 2) {
+          this.discrepanciesBySubject.delete(subjectKey);
+          continue;
+        }
+        const bucket: ConsistencyDiscrepancy[] = [];
+        this.collectSubjectDiscrepancies(subjectKey, claims, this.toleranceValue, bucket);
+        if (bucket.length === 0) this.discrepanciesBySubject.delete(subjectKey);
+        else this.discrepanciesBySubject.set(subjectKey, bucket);
+      }
+    }
+    const discrepancies: ConsistencyDiscrepancy[] = [];
+    const subjectKeys = [...this.discrepanciesBySubject.keys()].sort();
+    for (const subjectKey of subjectKeys) {
+      const bucket = this.discrepanciesBySubject.get(subjectKey);
+      if (bucket !== undefined) {
+        for (const discrepancy of bucket) discrepancies.push(discrepancy);
+      }
+    }
+    return discrepancies;
+  }
+
+  private computeAllDiscrepancies(tolerance: ConsistencyToleranceWindow): ConsistencyDiscrepancy[] {
     const discrepancies: ConsistencyDiscrepancy[] = [];
     const subjectKeys = [...this.idsBySubject.keys()].sort();
     for (const subjectKey of subjectKeys) {
-      const ids = this.idsBySubject.get(subjectKey);
-      if (ids === undefined || ids.size < 2) continue;
-      const claims: ClaimRecord[] = [];
-      for (const id of ids) {
-        const claim = this.claimsById.get(id);
-        if (claim !== undefined) claims.push(claim);
-      }
+      const claims = this.sortedClaimsForSubject(subjectKey);
       if (claims.length < 2) continue;
-      claims.sort(claimIdCompare);
       this.collectSubjectDiscrepancies(subjectKey, claims, tolerance, discrepancies);
     }
     return discrepancies;
+  }
+
+  private sortedClaimsForSubject(subjectKey: string): ClaimRecord[] {
+    const ids = this.idsBySubject.get(subjectKey);
+    if (ids === undefined || ids.size < 2) return [];
+    const claims: ClaimRecord[] = [];
+    for (const id of ids) {
+      const claim = this.claimsById.get(id);
+      if (claim !== undefined) claims.push(claim);
+    }
+    if (claims.length < 2) return [];
+    claims.sort(claimIdCompare);
+    return claims;
+  }
+
+  private canonicalFor(claim: ClaimRecord): CanonicalClaim {
+    const canonical = this.canonicalById.get(claim.claimId);
+    if (canonical === undefined) {
+      throw new Error('consistency canonical cache is missing claim ' + claim.claimId);
+    }
+    return canonical;
   }
 
   detect(overrides?: ConsistencyTolerance): readonly ConsistencyDiscrepancy[] {
@@ -599,7 +670,7 @@ export class ConsistencyLens {
     if (numericClaims.length >= 2) {
       const groups = new Map<string | undefined, ClaimRecord[]>();
       for (const claim of numericClaims) {
-        const unitKey = normalizeConsistencyUnit(claim.unit);
+        const unitKey = this.canonicalFor(claim).canonicalUnit;
         const group = groups.get(unitKey);
         if (group === undefined) groups.set(unitKey, [claim]);
         else group.push(claim);
@@ -636,7 +707,7 @@ export class ConsistencyLens {
           kind: 'numeric-deviation',
           subjectKey,
           claims: participants,
-          normalizedTexts: uniqueSorted(participants.map((claim) => normalizeConsistencyText(claim.normalizedText))),
+          normalizedTexts: uniqueSorted(participants.map((claim) => this.canonicalFor(claim).canonicalText)),
           numericValues,
           units: unitKey === undefined ? [] : [unitKey],
           baselineClaimId: baseline.claimId,
@@ -652,7 +723,7 @@ export class ConsistencyLens {
 
     const unitGroups = new Map<string, ClaimRecord[]>();
     for (const claim of claims) {
-      const unitKey = normalizeConsistencyUnit(claim.unit);
+      const unitKey = this.canonicalFor(claim).canonicalUnit;
       if (unitKey === undefined) continue;
       const group = unitGroups.get(unitKey);
       if (group === undefined) unitGroups.set(unitKey, [claim]);
@@ -660,13 +731,13 @@ export class ConsistencyLens {
     }
     if (unitGroups.size > 1) {
       const units = [...unitGroups.keys()].sort();
-      const unitClaims = claims.filter((claim) => normalizeConsistencyUnit(claim.unit) !== undefined);
+      const unitClaims = claims.filter((claim) => this.canonicalFor(claim).canonicalUnit !== undefined);
       output.push(buildDiscrepancy({
         id: 'unit-conflict:' + subjectKey,
         kind: 'unit-conflict',
         subjectKey,
         claims: unitClaims,
-        normalizedTexts: uniqueSorted(unitClaims.map((claim) => normalizeConsistencyText(claim.normalizedText))),
+        normalizedTexts: uniqueSorted(unitClaims.map((claim) => this.canonicalFor(claim).canonicalText)),
         numericValues: unitClaims
           .filter((claim) => claim.numericValue !== undefined)
           .map((claim) => claim.numericValue as number)
@@ -677,11 +748,11 @@ export class ConsistencyLens {
     }
 
     const textualClaims = claims.filter((claim) => claim.numericValue === undefined
-      && normalizeConsistencyText(claim.normalizedText).length > 0);
+      && this.canonicalFor(claim).canonicalText.length > 0);
     if (textualClaims.length >= 2) {
       const textGroups = new Map<string, ClaimRecord[]>();
       for (const claim of textualClaims) {
-        const textKey = normalizeConsistencyText(claim.normalizedText);
+        const textKey = this.canonicalFor(claim).canonicalText;
         const group = textGroups.get(textKey);
         if (group === undefined) textGroups.set(textKey, [claim]);
         else group.push(claim);
@@ -697,7 +768,7 @@ export class ConsistencyLens {
           normalizedTexts,
           numericValues: [],
           units: uniqueSorted(textualClaims
-            .map((claim) => normalizeConsistencyUnit(claim.unit))
+            .map((claim) => this.canonicalFor(claim).canonicalUnit)
             .filter((unit): unit is string => unit !== undefined)),
           message: 'Explicit value conflict for "' + subjectKey + '": ' + summarizeLabels(labels, 4),
         }, tolerance));
@@ -807,6 +878,7 @@ export function consistencyUnderlinePaintOps(
   options: ConsistencyPaintOptions = {},
 ): readonly PaintUpsertOp[] {
   const resolved = resolvePaintOptions(options);
+  const hoverEvidenceJson = JSON.stringify(discrepancy.hoverEvidence);
   const ops: PaintUpsertOp[] = [];
   for (const claim of discrepancy.claims) {
     const height = Math.min(resolved.thickness, Math.max(1, claim.bounds.height));
@@ -834,7 +906,7 @@ export function consistencyUnderlinePaintOps(
         discrepancyKind: discrepancy.kind,
         subjectKey: discrepancy.subjectKey,
         hoverOnly: true,
-        hoverEvidence: JSON.stringify(discrepancy.hoverEvidence),
+        hoverEvidence: hoverEvidenceJson,
       }, claim.bounds),
     });
   }
