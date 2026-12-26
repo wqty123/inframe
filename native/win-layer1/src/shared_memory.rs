@@ -383,8 +383,88 @@ use platform::OwnedSharedMemory;
 /// Total byte budget replaces frame-count capping (issue #77): 64 frames of 4K BGRA
 /// pinned up to 2.1GB of page file. A 96MB aggregate budget bounds memory regardless of
 /// frame size mix while comfortably holding several full-screen captures.
-#[cfg(windows)]
-const SHARED_MEMORY_BYTE_BUDGET: usize = 96 * 1024 * 1024;
+/// Round 35 ADR-4a splits this aggregate budget into explicit channel lanes below.
+pub const SHARED_MEMORY_BYTE_BUDGET: usize = 96 * 1024 * 1024;
+
+/// Per-channel lane byte budgets (round 35 ADR-4a). They sum to the aggregate
+/// SHARED_MEMORY_BYTE_BUDGET, so enforcing each lane's budget is what bounds the
+/// whole process to <=96MiB. The frame lane holds two 4K BGRA frames (2 x 33.18MB);
+/// the mask8 lane holds one full-screen 4K 8-bit mask (or two smaller ones); the
+/// default lane keeps the legacy eight tiny slots for arbitrary/test prefixes.
+pub const SHARED_MEMORY_FRAME_LANE_BYTES: usize = 72 * 1024 * 1024;
+pub const SHARED_MEMORY_ROI_LANE_BYTES: usize = 12 * 1024 * 1024;
+pub const SHARED_MEMORY_MASK8_LANE_BYTES: usize = 8 * 1024 * 1024;
+pub const SHARED_MEMORY_DEFAULT_LANE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Per-channel shared-memory lanes (round 35 ADR-4a). Each lane has its own slot
+/// count and byte budget; eviction, budget enforcement and slot reuse never cross
+/// lanes, so a burst of 4K frames cannot drop a retained mask8/roi publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SharedMemoryLane {
+    /// Window/screen BGRA frames published under "frame" / "window-capture".
+    Frame,
+    /// Region-of-interest BGRA frames published under "roi" / "capture-roi".
+    Roi,
+    /// 8-bit masks published under "mask8" / "sam-mask".
+    Mask8,
+    /// Any other prefix (legacy callers, tests). Shares one 8-slot lane.
+    Default,
+}
+
+impl SharedMemoryLane {
+    pub const ALL: [Self; 4] = [Self::Frame, Self::Roi, Self::Mask8, Self::Default];
+
+    /// Canonical channel prefixes plus their documented aliases select a lane;
+    /// every other prefix stays in the shared default/other lane, preserving the
+    /// legacy 8-slot behavior for arbitrary callers.
+    pub fn for_prefix(prefix: &str) -> Self {
+        match prefix {
+            "frame" | "window-capture" => Self::Frame,
+            "roi" | "capture-roi" => Self::Roi,
+            "mask8" | "sam-mask" => Self::Mask8,
+            _ => Self::Default,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::Roi => "roi",
+            Self::Mask8 => "mask8",
+            Self::Default => "default",
+        }
+    }
+
+    /// Explicit per-lane slot cap.
+    pub const fn slot_limit(self) -> usize {
+        match self {
+            Self::Frame => 2,
+            Self::Roi => 2,
+            Self::Mask8 => 2,
+            Self::Default => 8,
+        }
+    }
+
+    /// Explicit per-lane byte budget.
+    pub const fn byte_budget(self) -> usize {
+        match self {
+            Self::Frame => SHARED_MEMORY_FRAME_LANE_BYTES,
+            Self::Roi => SHARED_MEMORY_ROI_LANE_BYTES,
+            Self::Mask8 => SHARED_MEMORY_MASK8_LANE_BYTES,
+            Self::Default => SHARED_MEMORY_DEFAULT_LANE_BYTES,
+        }
+    }
+}
+
+/// Per-lane diagnostics snapshot: retained mappings versus the lane's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedMemoryLaneStats {
+    pub lane: SharedMemoryLane,
+    pub retained_slots: usize,
+    pub retained_bytes: usize,
+    pub slot_limit: usize,
+    pub byte_budget: usize,
+}
 
 /// Pre-allocated ring pool slot (issue #77 upgrade): a stable-named mapping reused
 /// across publications so steady-state publishing costs zero CreateFileMappingW/
@@ -400,10 +480,13 @@ struct RingSlot {
     /// released the broker mutex before copying payload bytes, so two concurrent
     /// publishers could write the same mapping at once (torn frames / data race).
     write_lock: std::sync::Arc<Mutex<()>>,
+    /// Channel lane that owns this slot; eviction is restricted to the same lane.
+    lane: SharedMemoryLane,
+    /// Exact publication prefix that created this mapping. Reuse is restricted to
+    /// the same prefix so the prefix embedded in name never drifts.
+    prefix: String,
 }
 
-#[cfg(windows)]
-const SHARED_MEMORY_RING_SLOTS: usize = 8;
 static NEXT_RING_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub struct SharedMemoryBroker {
@@ -490,11 +573,15 @@ impl SharedMemoryBroker {
                 frame_seq,
                 metadata,
             );
-            // Strict byte budget (issue #103): a single publication may not exceed it
-            // either — refusing is safer than letting the ring grow past 96MB.
-            if size > SHARED_MEMORY_BYTE_BUDGET {
+            // Strict byte budget (issue #103), now per lane (round 35 ADR-4a): a
+            // single publication may not exceed its lane budget either — refusing is
+            // safer than letting the lane grow past its share of the 96MiB total.
+            let lane = SharedMemoryLane::for_prefix(prefix);
+            let lane_budget = lane.byte_budget();
+            if size > lane_budget || size > SHARED_MEMORY_BYTE_BUDGET {
                 return Err(format!(
-                    "shared memory publication {size} bytes exceeds the {SHARED_MEMORY_BYTE_BUDGET} byte budget"
+                    "shared memory publication {size} bytes exceeds the {} lane's {lane_budget} byte budget",
+                    lane.label()
                 ));
             }
             let (name, memory, write_lock) = {
@@ -504,23 +591,36 @@ impl SharedMemoryBroker {
                     .map_err(|_| "shared memory broker mutex poisoned".to_string())?;
                 // TTL retire first: stale slots free capacity for reuse below.
                 slots.retain(|slot| slot.last_published.elapsed() < self.ttl);
-                // Pick the least-recently-published slot big enough to reuse — zero
-                // kernel-object churn on the steady-state publish path.
-                // Nothing fits: create a fresh slot while under both the slot-count
-                // and byte budgets, else recycle the oldest slot's name generation.
-                // Ring discipline: prefer creating a fresh slot until the pool is
+                // Lane-local accounting: both the slot cap and the byte budget apply
+                // only to slots in this channel lane, so a burst of 4K frames can
+                // never evict a retained mask8/roi slot. A slot is reusable only if
+                // it belongs to the same lane AND was created by the exact same
+                // prefix: the mapping name embeds the prefix and must never drift.
+                let lane_usage = |slots: &[RingSlot]| -> (usize, usize) {
+                    slots.iter().filter(|slot| slot.lane == lane).fold(
+                        (0usize, 0usize),
+                        |(count, bytes), slot| {
+                            (count + 1, bytes.saturating_add(slot.capacity))
+                        },
+                    )
+                };
+                let (lane_slots, live_bytes) = lane_usage(&slots);
+                let lane_full = lane_slots >= lane.slot_limit()
+                    || live_bytes.saturating_add(size) > lane_budget;
+                // Lane discipline: prefer creating a fresh slot until the lane is
                 // full — clients need the TTL window to open+read a publication
                 // before its slot is recycled. Only once at slot-capacity or
-                // byte-budget do we reuse the least-recently-published slot that
-                // fits, giving ~RING_SLOTS intervening frames of read slack.
-                let mut live_bytes: usize = slots.iter().map(|slot| slot.capacity).sum();
-                let pool_full = slots.len() >= SHARED_MEMORY_RING_SLOTS
-                    || live_bytes.saturating_add(size) > SHARED_MEMORY_BYTE_BUDGET;
-                let pick = if pool_full {
+                // byte-budget do we reuse the least-recently-published same-prefix
+                // slot that fits, giving zero kernel-object churn on steady state.
+                let pick = if lane_full {
                     slots
                         .iter()
                         .enumerate()
-                        .filter(|(_, slot)| slot.capacity >= size)
+                        .filter(|(_, slot)| {
+                            slot.lane == lane
+                                && slot.prefix == prefix
+                                && slot.capacity >= size
+                        })
                         .min_by_key(|(_, slot)| slot.last_published)
                         .map(|(idx, _)| idx)
                 } else {
@@ -537,21 +637,25 @@ impl SharedMemoryBroker {
                         )
                     }
                     None => {
-                        // Enforce both budgets with a while loop (issue #103): evict the
-                        // oldest slots until a fresh mapping fits. The old single-shot
-                        // recycle ignored the new payload's larger capacity and could
-                        // leave the total above the 96MB budget.
-                        while !slots.is_empty()
-                            && (slots.len() >= SHARED_MEMORY_RING_SLOTS
-                                || live_bytes.saturating_add(size) > SHARED_MEMORY_BYTE_BUDGET)
-                        {
+                        // Enforce the lane's budgets with a loop (issue #103): evict
+                        // only the oldest slots of THIS lane until a fresh mapping
+                        // fits. Other lanes are never touched.
+                        loop {
+                            let (lane_slots, live_bytes) = lane_usage(&slots);
+                            if lane_slots == 0
+                                || (lane_slots < lane.slot_limit()
+                                    && live_bytes.saturating_add(size) <= lane_budget)
+                            {
+                                break;
+                            }
                             let oldest = slots
                                 .iter()
                                 .enumerate()
+                                .filter(|(_, slot)| slot.lane == lane)
                                 .min_by_key(|(_, slot)| slot.last_published)
                                 .map(|(idx, _)| idx)
-                                .unwrap_or(0);
-                            live_bytes = live_bytes.saturating_sub(slots.remove(oldest).capacity);
+                                .expect("lane is non-empty");
+                            slots.remove(oldest);
                         }
                         let generation =
                             NEXT_RING_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -571,8 +675,15 @@ impl SharedMemoryBroker {
                             memory: std::sync::Arc::new(memory),
                             last_published: Instant::now(),
                             write_lock: std::sync::Arc::clone(&write_lock),
+                            lane,
+                            prefix: prefix.to_string(),
                         };
                         slots.push(slot);
+                        debug_assert!(
+                            slots.iter().map(|slot| slot.capacity).sum::<usize>()
+                                <= SHARED_MEMORY_BYTE_BUDGET,
+                            "shared memory lanes must never exceed the aggregate 96MiB budget"
+                        );
                         (
                             name,
                             std::sync::Arc::clone(
@@ -694,6 +805,58 @@ impl SharedMemoryBroker {
         }
     }
 
+    /// Total bytes of all retained mappings across every lane. Never exceeds
+    /// SHARED_MEMORY_BYTE_BUDGET.
+    pub fn retained_bytes(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.retire_expired();
+            self.slots
+                .lock()
+                .map(|slots| slots.iter().map(|slot| slot.capacity).sum())
+                .unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    /// Per-lane diagnostics: retained slot count/bytes next to each lane's explicit
+    /// limits. Useful for asserting cross-lane isolation and aggregate budgets.
+    pub fn lane_stats(&self) -> [SharedMemoryLaneStats; 4] {
+        #[cfg(windows)]
+        {
+            self.retire_expired();
+            let mut stats = SharedMemoryLane::ALL.map(|lane| SharedMemoryLaneStats {
+                lane,
+                retained_slots: 0,
+                retained_bytes: 0,
+                slot_limit: lane.slot_limit(),
+                byte_budget: lane.byte_budget(),
+            });
+            if let Ok(slots) = self.slots.lock() {
+                for slot in slots.iter() {
+                    if let Some(stat) = stats.iter_mut().find(|stat| stat.lane == slot.lane) {
+                        stat.retained_slots += 1;
+                        stat.retained_bytes += slot.capacity;
+                    }
+                }
+            }
+            stats
+        }
+        #[cfg(not(windows))]
+        {
+            SharedMemoryLane::ALL.map(|lane| SharedMemoryLaneStats {
+                lane,
+                retained_slots: 0,
+                retained_bytes: 0,
+                slot_limit: lane.slot_limit(),
+                byte_budget: lane.byte_budget(),
+            })
+        }
+    }
+
     /// Drops mappings whose retention window elapsed (issue #103 cleanup). Callers
     /// that already hold an `Arc` keep their mapping alive until they finish reading.
     #[cfg(windows)]
@@ -765,6 +928,314 @@ mod tests {
             legacy[SHARED_MEMORY_METADATA_OFFSET..],
             [0u8; SHARED_MEMORY_METADATA_BYTES]
         );
+    }
+
+    #[test]
+    fn shared_memory_lane_budgets_sum_to_global_96mib_budget() {
+        assert_eq!(SHARED_MEMORY_BYTE_BUDGET, 96 * 1024 * 1024);
+        let total: usize = SharedMemoryLane::ALL
+            .iter()
+            .map(|lane| lane.byte_budget())
+            .sum();
+        assert_eq!(total, SHARED_MEMORY_BYTE_BUDGET);
+        assert_eq!(SHARED_MEMORY_FRAME_LANE_BYTES, 72 * 1024 * 1024);
+        assert_eq!(SHARED_MEMORY_ROI_LANE_BYTES, 12 * 1024 * 1024);
+        assert_eq!(SHARED_MEMORY_MASK8_LANE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(SHARED_MEMORY_DEFAULT_LANE_BYTES, 4 * 1024 * 1024);
+        assert_eq!(SharedMemoryLane::Frame.slot_limit(), 2);
+        assert_eq!(SharedMemoryLane::Roi.slot_limit(), 2);
+        assert_eq!(SharedMemoryLane::Mask8.slot_limit(), 2);
+        assert_eq!(SharedMemoryLane::Default.slot_limit(), 8);
+
+        // Canonical production prefixes and their documented aliases.
+        assert_eq!(SharedMemoryLane::for_prefix("window-capture"), SharedMemoryLane::Frame);
+        assert_eq!(SharedMemoryLane::for_prefix("frame"), SharedMemoryLane::Frame);
+        assert_eq!(SharedMemoryLane::for_prefix("capture-roi"), SharedMemoryLane::Roi);
+        assert_eq!(SharedMemoryLane::for_prefix("roi"), SharedMemoryLane::Roi);
+        assert_eq!(SharedMemoryLane::for_prefix("sam-mask"), SharedMemoryLane::Mask8);
+        assert_eq!(SharedMemoryLane::for_prefix("mask8"), SharedMemoryLane::Mask8);
+        assert_eq!(SharedMemoryLane::for_prefix("test"), SharedMemoryLane::Default);
+        assert_eq!(SharedMemoryLane::for_prefix("test-meta-race"), SharedMemoryLane::Default);
+
+        // Two 4K BGRA frame slots fit inside the frame lane, and a full-screen 4K
+        // 8-bit mask fits inside the mask8 lane.
+        let frame_4k = 3840 * 2160 * 4 + SHARED_MEMORY_HEADER_BYTES;
+        assert!(frame_4k * 2 <= SharedMemoryLane::Frame.byte_budget());
+        let mask_4k = 3840 * 2160 + SHARED_MEMORY_HEADER_BYTES;
+        assert!(mask_4k <= SharedMemoryLane::Mask8.byte_budget());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn four_k_frame_pressure_evicts_only_frame_lane_and_keeps_mask8_roi_readable() {
+        let broker = SharedMemoryBroker::new();
+        let mask_payload = vec![0xa5u8; 256 * 1024];
+        let roi_payload = vec![0x3cu8; 512 * 1024];
+        let mask = broker
+            .publish("sam-mask", "mask8", 512, 512, 10, 20, 1, &mask_payload)
+            .expect("mask8 publication must succeed");
+        let roi = broker
+            .publish("capture-roi", "bgra8", 256, 512, 10, 20, 1, &roi_payload)
+            .expect("roi publication must succeed");
+        assert!(mask.name.starts_with("Local\\inframe-sam-mask-"));
+        assert!(roi.name.starts_with("Local\\inframe-capture-roi-"));
+        assert_ne!(mask.name, roi.name);
+
+        let frame_payload = vec![0x5bu8; 3840 * 2160 * 4];
+        let mut frame_names: Vec<String> = Vec::new();
+        for frame_seq in 0..6u64 {
+            let frame = broker
+                .publish(
+                    "window-capture",
+                    "bgra8",
+                    3840,
+                    2160,
+                    0,
+                    0,
+                    frame_seq,
+                    &frame_payload,
+                )
+                .expect("4K frame publication must succeed");
+            assert!(frame.name.starts_with("Local\\inframe-window-capture-"));
+            frame_names.push(frame.name);
+        }
+        assert_ne!(frame_names[0], frame_names[1]);
+        assert!(
+            frame_names[2..]
+                .iter()
+                .all(|name| frame_names[..2].contains(name)),
+            "frame lane must keep reusing its two same-prefix names: {frame_names:?}"
+        );
+
+        let stats = broker.lane_stats();
+        let lane_stat = |lane: SharedMemoryLane| {
+            *stats
+                .iter()
+                .find(|stat| stat.lane == lane)
+                .expect("all lanes reported")
+        };
+        let frame_stat = lane_stat(SharedMemoryLane::Frame);
+        assert_eq!(frame_stat.retained_slots, 2);
+        assert_eq!(
+            frame_stat.retained_bytes,
+            2 * (SHARED_MEMORY_HEADER_BYTES + frame_payload.len())
+        );
+        assert!(frame_stat.retained_bytes <= frame_stat.byte_budget);
+        assert_eq!(lane_stat(SharedMemoryLane::Mask8).retained_slots, 1);
+        assert_eq!(lane_stat(SharedMemoryLane::Roi).retained_slots, 1);
+        assert_eq!(lane_stat(SharedMemoryLane::Default).retained_slots, 0);
+        assert_eq!(broker.retained_count(), 4);
+        assert!(broker.retained_bytes() <= SHARED_MEMORY_BYTE_BUDGET);
+
+        // Valid mask8 and roi slots survive 4K frame pressure and read back intact.
+        let mask_bytes = broker
+            .read(&mask.name)
+            .expect("read must not fail")
+            .expect("mask8 slot must survive 4K frame pressure");
+        assert_eq!(&mask_bytes[SHARED_MEMORY_HEADER_BYTES..], mask_payload.as_slice());
+        assert_eq!(
+            decode_shared_memory_frame_metadata(&mask_bytes),
+            Some(SharedMemoryFrameMetadata::default())
+        );
+        let roi_bytes = broker
+            .read(&roi.name)
+            .expect("read must not fail")
+            .expect("roi slot must survive 4K frame pressure");
+        assert_eq!(&roi_bytes[SHARED_MEMORY_HEADER_BYTES..], roi_payload.as_slice());
+
+        // A single publication over its lane's byte budget is refused outright and
+        // must not evict the valid slots that are already retained.
+        let oversize = vec![0u8; SHARED_MEMORY_MASK8_LANE_BYTES];
+        let err = broker
+            .publish("sam-mask", "mask8", 1, 1, 0, 0, 99, &oversize)
+            .expect_err("publication above the mask8 lane budget must fail");
+        assert!(err.contains("mask8 lane"), "unexpected error: {err}");
+        assert!(broker.read(&mask.name).unwrap().is_some());
+        assert!(broker.read(&roi.name).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_lane_slot_reuse_requires_same_prefix_and_names_never_drift() {
+        let broker = SharedMemoryBroker::new();
+        let payload = vec![0x77u8; 4096];
+        let wc1 = broker
+            .publish("window-capture", "bgra8", 64, 16, 0, 0, 1, &payload)
+            .unwrap();
+        let wc2 = broker
+            .publish("window-capture", "bgra8", 64, 16, 0, 0, 2, &payload)
+            .unwrap();
+        assert_ne!(wc1.name, wc2.name);
+        // The frame lane is full (2 slots). Its alias shares the lane, but it must
+        // not adopt a window-capture-named slot: the new name keeps its own prefix.
+        let frame = broker
+            .publish("frame", "bgra8", 64, 16, 0, 0, 3, &payload)
+            .unwrap();
+        assert!(frame.name.starts_with("Local\\inframe-frame-"));
+        assert_ne!(frame.name, wc1.name);
+        assert_ne!(frame.name, wc2.name);
+        // A window-capture publication reuses a window-capture slot if one survived,
+        // never the frame-prefixed slot.
+        let wc3 = broker
+            .publish("window-capture", "bgra8", 64, 16, 0, 0, 4, &payload)
+            .unwrap();
+        assert!(wc3.name.starts_with("Local\\inframe-window-capture-"));
+        assert!(wc3.name == wc1.name || wc3.name == wc2.name);
+
+        // mask8 has its own lane: it never reuses a frame-prefixed mapping name.
+        let mask1 = broker
+            .publish("mask8", "mask8", 64, 64, 0, 0, 5, &payload)
+            .unwrap();
+        assert!(mask1.name.starts_with("Local\\inframe-mask8-"));
+        assert_ne!(mask1.name, wc3.name);
+        assert_ne!(mask1.name, frame.name);
+        let mask2 = broker
+            .publish("mask8", "mask8", 64, 64, 0, 0, 6, &payload)
+            .unwrap();
+        assert_ne!(mask1.name, mask2.name);
+        let mask3 = broker
+            .publish("mask8", "mask8", 64, 64, 0, 0, 7, &payload)
+            .unwrap();
+        assert!(mask3.name == mask1.name || mask3.name == mask2.name);
+        assert!(mask3.name.starts_with("Local\\inframe-mask8-"));
+        assert!(broker.read(&frame.name).unwrap().is_some());
+        assert!(broker.read(&wc3.name).unwrap().is_some());
+        assert!(broker.read(&mask3.name).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_mixed_lane_writes_stay_within_lane_and_global_byte_budgets() {
+        use std::collections::HashMap;
+        use std::sync::mpsc;
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let broker = Arc::new(SharedMemoryBroker::new());
+        let frame_payload = Arc::new(vec![0x11u8; 3840 * 2160 * 4]);
+        let roi_payload = Arc::new(vec![0x22u8; 6 * 1024 * 1024 - SHARED_MEMORY_HEADER_BYTES]);
+        let mask_payload = Arc::new(vec![0x33u8; 4 * 1024 * 1024 - SHARED_MEMORY_HEADER_BYTES]);
+        let default_payload = Arc::new(vec![0x44u8; 512 * 1024 - SHARED_MEMORY_HEADER_BYTES]);
+
+        let barrier = Arc::new(Barrier::new(5));
+        let (done_tx, done_rx) = mpsc::channel::<(SharedMemoryLane, SharedMemoryDescriptor)>();
+        let specs: [(&'static str, &'static str, u32, u32, Arc<Vec<u8>>, u64); 4] = [
+            ("window-capture", "bgra8", 3840, 2160, Arc::clone(&frame_payload), 12),
+            ("capture-roi", "bgra8", 1024, 1536, Arc::clone(&roi_payload), 24),
+            ("sam-mask", "mask8", 2048, 2048, Arc::clone(&mask_payload), 24),
+            (
+                "test-lane-concurrent",
+                "bgra8",
+                8,
+                8,
+                Arc::clone(&default_payload),
+                64,
+            ),
+        ];
+
+        let mut writers = Vec::new();
+        for (prefix, format, width, height, payload, rounds) in specs {
+            let broker = Arc::clone(&broker);
+            let barrier = Arc::clone(&barrier);
+            let done_tx = done_tx.clone();
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut last = None;
+                for frame_seq in 0..rounds {
+                    last = Some(
+                        broker
+                            .publish(
+                                prefix,
+                                format,
+                                width,
+                                height,
+                                0,
+                                0,
+                                frame_seq,
+                                payload.as_slice(),
+                            )
+                            .expect("mixed lane publication must succeed"),
+                    );
+                }
+                done_tx
+                    .send((SharedMemoryLane::for_prefix(prefix), last.expect("rounds > 0")))
+                    .expect("completion channel must stay open");
+            }));
+        }
+        drop(done_tx);
+        barrier.wait();
+
+        let mut last_by_lane: HashMap<SharedMemoryLane, SharedMemoryDescriptor> = HashMap::new();
+        let mut peak_total = 0usize;
+        while last_by_lane.len() < 4 {
+            let total = broker.retained_bytes();
+            peak_total = peak_total.max(total);
+            assert!(
+                total <= SHARED_MEMORY_BYTE_BUDGET,
+                "concurrent mixed writes must never exceed the global 96MiB budget (saw {total})"
+            );
+            match done_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok((lane, descriptor)) => {
+                    last_by_lane.insert(lane, descriptor);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => std::thread::yield_now(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        for writer in writers {
+            writer.join().expect("mixed lane writer must not panic");
+        }
+        assert_eq!(last_by_lane.len(), 4, "all four lane writers must finish");
+
+        let stats = broker.lane_stats();
+        for stat in stats {
+            assert!(
+                stat.retained_slots <= stat.slot_limit,
+                "{:?} exceeded its slot limit: {stat:?}",
+                stat.lane
+            );
+            assert!(
+                stat.retained_bytes <= stat.byte_budget,
+                "{:?} exceeded its byte budget: {stat:?}",
+                stat.lane
+            );
+        }
+        let lane_stat = |lane: SharedMemoryLane| {
+            *stats
+                .iter()
+                .find(|stat| stat.lane == lane)
+                .expect("all lanes reported")
+        };
+        assert_eq!(lane_stat(SharedMemoryLane::Frame).retained_slots, 2);
+        assert_eq!(lane_stat(SharedMemoryLane::Roi).retained_slots, 2);
+        assert_eq!(lane_stat(SharedMemoryLane::Mask8).retained_slots, 2);
+        assert_eq!(lane_stat(SharedMemoryLane::Default).retained_slots, 8);
+        let total = broker.retained_bytes();
+        assert_eq!(
+            stats.iter().map(|stat| stat.retained_bytes).sum::<usize>(),
+            total
+        );
+        peak_total = peak_total.max(total);
+        assert!(total <= SHARED_MEMORY_BYTE_BUDGET);
+        assert!(peak_total <= SHARED_MEMORY_BYTE_BUDGET);
+
+        let payload_for = |lane: SharedMemoryLane| match lane {
+            SharedMemoryLane::Frame => &frame_payload,
+            SharedMemoryLane::Roi => &roi_payload,
+            SharedMemoryLane::Mask8 => &mask_payload,
+            SharedMemoryLane::Default => &default_payload,
+        };
+        for (lane, descriptor) in &last_by_lane {
+            let bytes = broker
+                .read(&descriptor.name)
+                .expect("read must not fail")
+                .expect("last descriptor of every lane must remain retained");
+            assert_eq!(
+                &bytes[SHARED_MEMORY_HEADER_BYTES..],
+                payload_for(*lane).as_slice(),
+                "{lane:?} payload must read back intact"
+            );
+        }
     }
 
     #[cfg(windows)]
