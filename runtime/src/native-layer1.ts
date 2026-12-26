@@ -15,6 +15,14 @@ export interface NativeCaptureFrameMeta {
   readonly width: number;
   readonly height: number;
   readonly dirtyRects: readonly Rect[];
+  /**
+   * Optional native five-stage QPC ticks (grab -> copy -> encode -> diff ->
+   * publish, non-decreasing). Absent on older daemons; when present with
+   * `qpcFreqHz` it feeds `qpcTicksToStageSpansMs` for LatencyTrace attribution.
+   */
+  readonly qpcTicks?: readonly number[];
+  /** Optional QueryPerformanceFrequency (Hz) paired with `qpcTicks`. */
+  readonly qpcFreqHz?: number;
 }
 
 export interface NativeOcrWord {
@@ -356,6 +364,21 @@ export function qpcTicksToStageSpansMs(
   };
 }
 
+/**
+ * Reads the optional QPC stage attribution carried by a native observe result:
+ * top-level `qpcTicks`/`qpcFreqHz` first, then the capture-frame mirror. Returns
+ * `undefined` for older daemons or any invalid tick/frequency pair so
+ * LatencyTrace simply omits `qpcStageSpansMs`.
+ */
+export function qpcStageSpansFromObserveResult(
+  native: Pick<NativeObserveResult, 'capture' | 'qpcTicks' | 'qpcFreqHz'>,
+): QpcStageSpansMs | undefined {
+  return qpcTicksToStageSpansMs(
+    native.qpcTicks ?? native.capture?.qpcTicks,
+    native.qpcFreqHz ?? native.capture?.qpcFreqHz,
+  );
+}
+
 /** Mirrors `CaptureQpcSampler`: start records grab, advance records the next stage. */
 export class CaptureQpcSampler {
   private readonly ticks: number[] = [];
@@ -589,6 +612,13 @@ export interface NativeTextSelectionInfo {
 export interface NativeObserveResult {
   readonly tsMs: number;
   readonly capture?: NativeCaptureFrameMeta;
+  /**
+   * Optional five-stage QPC ticks for the observed frame (mirrors
+   * `capture.qpcTicks`; kept top-level so it is available without capture).
+   */
+  readonly qpcTicks?: readonly number[];
+  /** Optional QueryPerformanceFrequency (Hz) paired with `qpcTicks`. */
+  readonly qpcFreqHz?: number;
   readonly ocrWords: readonly NativeOcrWord[];
   readonly uia: readonly NativeUiaNode[];
   readonly hotkeyEvents: readonly NativeHotkeyEvent[];

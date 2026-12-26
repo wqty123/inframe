@@ -6,7 +6,11 @@ import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAc
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
-import { LAYER1_PIPE_NAME, orderCaptureStreamEventsByPriority } from './native-layer1.js';
+import {
+  LAYER1_PIPE_NAME,
+  orderCaptureStreamEventsByPriority,
+  qpcStageSpansFromObserveResult,
+} from './native-layer1.js';
 import type {
   NativeAiStatus,
   NativeAsrWordEvent,
@@ -1509,6 +1513,7 @@ export class Layer1RuntimeConnector {
         native.capture.timestampQpcUs / 1_000,
         captureMs,
         native.tsMs,
+        qpcStageSpansFromObserveResult(native),
       );
       this.lastTraceFrameSeq = native.capture.frameSeq;
     }

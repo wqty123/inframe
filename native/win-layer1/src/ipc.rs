@@ -18,6 +18,7 @@ use crate::protocol::{
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
 };
+use crate::shared_memory::SharedMemoryFrameMetadata;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(windows)]
@@ -40,6 +41,63 @@ const CAPTURE_STREAM_POLL_MAX_EVENTS: usize = 256;
 /// Promptness bound for the `observe` long-poll wait when a producer does not signal the
 /// wakeup bus. Producers that call [`notify_observe_event`] wake the waiter immediately.
 const OBSERVE_EVENT_FALLBACK_WAIT: Duration = Duration::from_millis(10);
+
+/// Low bits of the shared-memory header tail `kindAndFlags` field for the three
+/// production IPC publish paths. Each path owns one bit; higher bits stay 0.
+const SHM_KIND_WINDOW_CAPTURE: u32 = 1 << 0;
+const SHM_KIND_SAM_MASK: u32 = 1 << 1;
+const SHM_KIND_CAPTURE_ROI: u32 = 1 << 2;
+
+/// Production shared-memory publish for IPC capture payloads: a live QPC tick
+/// sampled at publication, the source window handle when known (0 otherwise),
+/// and the path's kind bit go into the header tail `[40..60)`. The reserved
+/// `[60..64)` word is always zero (written by the broker's metadata encoder).
+#[allow(clippy::too_many_arguments)]
+fn publish_shared_frame(
+    broker: &crate::shared_memory::SharedMemoryBroker,
+    prefix: &str,
+    format: &str,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    frame_seq: u64,
+    payload: &[u8],
+    source_hwnd: u64,
+    kind_and_flags: u32,
+) -> Result<crate::shared_memory::SharedMemoryDescriptor, String> {
+    let metadata = SharedMemoryFrameMetadata {
+        qpc_tick: crate::capture_stream::query_performance_counter_tick(),
+        source_hwnd,
+        kind_and_flags,
+    };
+    broker.publish_with_metadata(
+        prefix,
+        format,
+        width,
+        height,
+        origin_x,
+        origin_y,
+        frame_seq,
+        payload,
+        metadata,
+    )
+}
+
+/// Fill the optional QPC observation fields after the five-stage sampler has
+/// finished: always the tick tuple on the result, plus the cached frequency (and
+/// the same pair on `capture` metadata when present) only when it is usable.
+/// Absent/zero values stay omitted on the wire.
+fn attach_observe_qpc_metadata(result: &mut ObserveResult, ticks: [u64; CAPTURE_STAGE_COUNT]) {
+    result.qpc_ticks = Some(ticks);
+    let freq = crate::protocol::qpc_freq_hz();
+    let freq = (freq > 0).then_some(freq);
+    result.qpc_freq_hz = freq;
+    if let Some(capture) = result.capture.as_mut() {
+        capture.qpc_ticks = Some(ticks);
+        capture.qpc_freq_hz = freq;
+    }
+}
 
 /// Event-driven wakeup for long-polling `layer1.observe` calls (issues #98/#112).
 ///
@@ -869,6 +927,7 @@ impl Layer1Daemon {
                                 result.ui_events.extend(crate::overlay::drain_ui_events());
                                 result.ai_status = Some(self.ai.status());
                                 let capture_qpc_ticks = capture_qpc.finish();
+                                attach_observe_qpc_metadata(&mut result, capture_qpc_ticks);
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
                                 // teardown signal for capture-stream source cursors.
@@ -1551,7 +1610,8 @@ impl Layer1Daemon {
                         {
                             match crate::window_capture::latest_window_frame(hwnd) {
                                 Ok(Some(frame)) => {
-                                    match self.shared_memory.publish(
+                                    match publish_shared_frame(
+                                        &self.shared_memory,
                                         "window-capture",
                                         "bgra8",
                                         frame.width,
@@ -1560,6 +1620,8 @@ impl Layer1Daemon {
                                         0,
                                         frame.frame_seq,
                                         frame.bgra.as_slice(),
+                                        hwnd as usize as u64,
+                                        SHM_KIND_WINDOW_CAPTURE,
                                     ) {
                                         Ok(shared) => RpcResponse::ok(
                                             id,
@@ -1629,7 +1691,8 @@ impl Layer1Daemon {
                                 Ok(mask) => {
                                     let payload = decode_rle_mask8(&mask);
                                     let tight_bbox = rle_mask_tight_bbox(&mask);
-                                    match self.shared_memory.publish(
+                                    match publish_shared_frame(
+                                        &self.shared_memory,
                                         "sam-mask",
                                         "mask8",
                                         mask.width,
@@ -1638,6 +1701,8 @@ impl Layer1Daemon {
                                         mask.origin_y,
                                         0,
                                         &payload,
+                                        0,
+                                        SHM_KIND_SAM_MASK,
                                     ) {
                                         Ok(shared) => RpcResponse::ok(
                                             id,
@@ -1724,7 +1789,8 @@ impl Layer1Daemon {
         bgra: &[u8],
         mut qpc: CaptureQpcSampler,
     ) -> RpcResponse {
-        match self.shared_memory.publish(
+        match publish_shared_frame(
+            &self.shared_memory,
             "capture-roi",
             "bgra8",
             width,
@@ -1733,6 +1799,8 @@ impl Layer1Daemon {
             origin_y,
             frame_seq,
             bgra,
+            0,
+            SHM_KIND_CAPTURE_ROI,
         ) {
             Ok(shared) => {
                 // encode stage: shared_memory.publish has written the payload and
@@ -3055,6 +3123,119 @@ mod tests {
         assert_eq!(last.qpc_ticks, [104; CAPTURE_STAGE_COUNT]);
         assert_eq!(last.roi, Some(roi));
         assert_eq!(state.publish_seq(), Some(4));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_shared_memory_publish_paths_write_real_metadata_tail() {
+        use crate::shared_memory::{
+            decode_shared_memory_frame_metadata, SharedMemoryBroker,
+            SHARED_MEMORY_HEADER_BYTES,
+        };
+        let broker = SharedMemoryBroker::new();
+        let payload = vec![9u8; 32];
+        let cases: [(&str, &str, u64, u32); 3] = [
+            ("window-capture", "bgra8", 0x1234_5678, SHM_KIND_WINDOW_CAPTURE),
+            ("sam-mask", "mask8", 0, SHM_KIND_SAM_MASK),
+            ("capture-roi", "bgra8", 0, SHM_KIND_CAPTURE_ROI),
+        ];
+        let mut kinds = std::collections::HashSet::new();
+        for (prefix, format, hwnd, kind) in cases {
+            let descriptor = publish_shared_frame(
+                &broker, prefix, format, 2, 2, 0, 0, 7, &payload, hwnd, kind,
+            )
+            .expect("production shared-memory publish must succeed");
+            let bytes = broker
+                .read(&descriptor.name)
+                .expect("read must not fail")
+                .expect("mapping must remain retained");
+            assert_eq!(bytes.len(), SHARED_MEMORY_HEADER_BYTES + payload.len());
+            assert_eq!(&bytes[SHARED_MEMORY_HEADER_BYTES..], &payload[..]);
+
+            let qpc_tick = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+            let source_hwnd = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+            let kind_and_flags = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
+            assert!(qpc_tick > 0, "{prefix}: qpcTick must be a real QPC sample");
+            assert_eq!(source_hwnd, hwnd, "{prefix}: source hwnd");
+            assert_eq!(kind_and_flags, kind, "{prefix}: kind bit");
+            assert_ne!(kind_and_flags, 0, "{prefix}: nonzero kind");
+            assert_eq!(
+                bytes[60..64],
+                [0u8; 4],
+                "{prefix}: reserved tail word must be zero"
+            );
+            let decoded = decode_shared_memory_frame_metadata(&bytes).unwrap();
+            assert_eq!(decoded.qpc_tick, qpc_tick);
+            assert_eq!(decoded.source_hwnd, source_hwnd);
+            assert_eq!(decoded.kind_and_flags, kind_and_flags);
+            assert!(
+                kinds.insert(kind_and_flags),
+                "paths must carry distinct kind bits"
+            );
+            // Metadata is written inside an even seqlock window.
+            let seq = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+            assert_eq!(seq % 2, 0);
+        }
+        assert_eq!(kinds.len(), 3);
+    }
+
+    #[test]
+    fn observe_qpc_metadata_attaches_to_result_and_capture_meta() {
+        let mut result = crate::sense::empty_observe(7);
+        result.capture = Some(crate::protocol::CaptureFrameMeta {
+            frame_seq: 3,
+            timestamp_qpc_us: 99,
+            width: 4,
+            height: 5,
+            dirty_rects: Vec::new(),
+            qpc_ticks: None,
+            qpc_freq_hz: None,
+        });
+        let ticks = [10, 11, 12, 13, 14];
+        attach_observe_qpc_metadata(&mut result, ticks);
+        assert_eq!(result.qpc_ticks, Some(ticks));
+        let capture = result.capture.as_ref().unwrap();
+        assert_eq!(capture.qpc_ticks, Some(ticks));
+        let freq = crate::protocol::qpc_freq_hz();
+        #[cfg(windows)]
+        assert!(freq > 0, "the cached QueryPerformanceFrequency must be usable");
+        if freq > 0 {
+            assert_eq!(result.qpc_freq_hz, Some(freq));
+            assert_eq!(capture.qpc_freq_hz, Some(freq));
+        } else {
+            assert_eq!(result.qpc_freq_hz, None);
+            assert_eq!(capture.qpc_freq_hz, None);
+        }
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["qpcTicks"], serde_json::json!([10, 11, 12, 13, 14]));
+        assert_eq!(
+            json["capture"]["qpcTicks"],
+            serde_json::json!([10, 11, 12, 13, 14])
+        );
+        if freq > 0 {
+            assert_eq!(json["qpcFreqHz"], freq);
+            assert_eq!(json["capture"]["qpcFreqHz"], freq);
+        } else {
+            assert!(json.get("qpcFreqHz").is_none());
+            assert!(json["capture"].get("qpcFreqHz").is_none());
+        }
+        // The legacy observe shape stays absent when the sampler never attached.
+        let legacy = serde_json::to_value(crate::sense::empty_observe(7)).unwrap();
+        assert!(legacy.get("qpcTicks").is_none());
+        assert!(legacy.get("qpcFreqHz").is_none());
+        // Same start/finish sequence as the observe handler, via the test seam.
+        let mut sampled = crate::sense::empty_observe(8);
+        let mut sampler = CaptureQpcSampler::start_with(scripted_capture_tick);
+        let _ = sampler.advance();
+        let sampled_ticks = sampler.finish();
+        attach_observe_qpc_metadata(&mut sampled, sampled_ticks);
+        assert!(sampled_ticks.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(sampled.qpc_ticks, Some(sampled_ticks));
+        assert_eq!(sampled.qpc_freq_hz, (freq > 0).then_some(freq));
+    }
+
+    fn scripted_capture_tick() -> u64 {
+        42
     }
 
 }
