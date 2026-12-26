@@ -226,7 +226,7 @@ function buildIndexedSpatialObjects(objects: readonly MutableSpatialObject[]): I
 interface HwndBucket {
   /** Object ids in this bucket (kept in sync with materialized bucket membership for O(bucket size) close cleanup). */
   readonly ids: Set<string>;
-  /** Insertion-ordered objects mirrored by the R-tree indices; re-gathered from the global map order on recompute. */
+  /** Objects mirrored by the R-tree indices, in global insertion-ordinal order; re-gathered from `ids` on recompute. */
   ordered: MutableSpatialObject[];
   /** Lazily rebuilt rbush index for this hwnd only; null until the bucket's relations are recomputed. */
   tree: RBush<IndexedSpatialObject> | null;
@@ -456,6 +456,15 @@ export class SpatialObjectGraph {
   /** Per-hwnd spatial subgraphs: each owns its membership set and rbush R-tree. */
   private readonly hwndBuckets = new Map<number, HwndBucket>();
   /**
+   * Global insertion ordinal per live object. It mirrors the insertion order
+   * of `objects` (the order the old all-objects tie-break scan observed): an
+   * in-place update and an hwnd migration keep the ordinal, while a delete
+   * followed by a re-insert gets a fresh one. Ordinals stay out of the object
+   * payload so listActive()/get() snapshots keep the public SpatialObject shape.
+   */
+  private readonly insertionOrdinals = new Map<string, number>();
+  private nextInsertionOrdinal = 0;
+  /**
    * Window handles whose relation cache is stale (0 is the bucket for objects
    * without an hwnd). A single-window update only adds its own handle, so
    * reading afterwards recomputes just that window's relations.
@@ -487,6 +496,7 @@ export class SpatialObjectGraph {
           if (object && object.source !== 'overlay' && object.hwnd === hwnd && !incoming.has(id)) {
             this.objects.delete(id);
             bucket.ids.delete(id);
+            this.insertionOrdinals.delete(id);
             this.dirtyHwnds.add(hwnd);
           }
         }
@@ -552,6 +562,7 @@ export class SpatialObjectGraph {
     const key = bucketKey(object.hwnd);
     const bucket = this.hwndBuckets.get(key);
     if (bucket) bucket.ids.delete(object.objectId);
+    this.insertionOrdinals.delete(object.objectId);
     this.dirtyHwnds.add(key);
   }
 
@@ -583,8 +594,15 @@ export class SpatialObjectGraph {
     let removed = false;
     for (const id of [...bucket.ids]) {
       const object = this.objects.get(id);
-      if (!object || object.hwnd !== hwnd) continue;
+      if (!object) {
+        // Defensive cleanup: never leave an id with no matching live object behind.
+        bucket.ids.delete(id);
+        removed = true;
+        continue;
+      }
+      if (object.hwnd !== hwnd) continue;
       this.objects.delete(id);
+      this.insertionOrdinals.delete(id);
       bucket.ids.delete(id);
       removed = true;
     }
@@ -620,12 +638,25 @@ export class SpatialObjectGraph {
         this.hwndBuckets.delete(hwnd);
         continue;
       }
-      // Gather in global insertion order so tie-breaking matches the historical
-      // brute-force scan even when an existing object was updated in place.
+      // Gather only this dirty window's bucket membership (never all objects),
+      // then restore the global insertion order the old full Map scan used for
+      // tie-breaking. An hwnd migration keeps the object's ordinal, so its
+      // position among the destination bucket's candidates stays unchanged.
       const bucketObjects: MutableSpatialObject[] = [];
-      for (const object of this.objects.values()) {
-        if (bucketKey(object.hwnd) === hwnd) bucketObjects.push(object);
+      for (const id of [...bucket.ids]) {
+        const object = this.objects.get(id);
+        if (!object || bucketKey(object.hwnd) !== hwnd || !this.insertionOrdinals.has(id)) {
+          bucket.ids.delete(id);
+          continue;
+        }
+        bucketObjects.push(object);
       }
+      if (bucketObjects.length === 0) {
+        this.hwndBuckets.delete(hwnd);
+        continue;
+      }
+      bucketObjects.sort((a, b) =>
+        this.insertionOrdinals.get(a.objectId)! - this.insertionOrdinals.get(b.objectId)!);
       const centers = new Array<Center>(bucketObjects.length);
       const areas = new Array<number>(bucketObjects.length);
       for (let i = 0; i < bucketObjects.length; i++) {
@@ -779,6 +810,8 @@ export class SpatialObjectGraph {
     this.objects.clear();
     this.hwndBuckets.clear();
     this.dirtyHwnds.clear();
+    this.insertionOrdinals.clear();
+    this.nextInsertionOrdinal = 0;
     this.lastRelationPairChecks = 0;
   }
 
@@ -796,6 +829,10 @@ export class SpatialObjectGraph {
       const oldKey = bucketKey(existing.hwnd);
       this.dirtyHwnds.add(oldKey);
       if (oldKey !== nextKey) this.hwndBuckets.get(oldKey)?.ids.delete(next.objectId);
+    } else {
+      // A brand-new Map entry is appended to the global insertion order; an
+      // existing entry (even one that changed hwnd) keeps its original ordinal.
+      this.insertionOrdinals.set(next.objectId, this.nextInsertionOrdinal++);
     }
     let bucket = this.hwndBuckets.get(nextKey);
     if (!bucket) {

@@ -1096,10 +1096,10 @@ impl Layer1Daemon {
                                         CAPTURE_STREAM_POLL_MAX_EVENTS,
                                     );
                                 }
-                                RpcResponse::ok(
-                                    id,
-                                    serde_json::to_value(result).unwrap_or(Value::Null),
-                                )
+                                // ADR-6a: serialize ObserveResult once, straight
+                                // to the raw `result` fragment, instead of building
+                                // an intermediate serde_json::Value tree.
+                                RpcResponse::ok_serialized(id, &result)
                             }
                             Err(err) => RpcResponse::err(id, -32010, err),
                         }
@@ -1335,6 +1335,7 @@ impl Layer1Daemon {
                         jsonrpc: "2.0".into(),
                         id,
                         result: None,
+                        raw_result: None,
                         error: Some(crate::protocol::RpcError {
                             code: -32014,
                             message: "input.nack".into(),
@@ -1370,6 +1371,7 @@ impl Layer1Daemon {
                             jsonrpc: "2.0".into(),
                             id,
                             result: None,
+                            raw_result: None,
                             error: Some(crate::protocol::RpcError {
                                 code: -32016,
                                 message: "WINDOW_CHANGED".into(),
@@ -1384,6 +1386,7 @@ impl Layer1Daemon {
                         jsonrpc: "2.0".into(),
                         id,
                         result: None,
+                        raw_result: None,
                         error: Some(crate::protocol::RpcError {
                             code: -32014,
                             message: "input.nack".into(),

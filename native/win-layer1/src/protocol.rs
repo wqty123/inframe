@@ -1,6 +1,7 @@
 use crate::ai::AsrWordEvent;
 use crate::ai_service::{AiStatus, SegmentationMaskRle};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 pub const METHOD_OBSERVE: &str = "layer1.observe";
@@ -76,7 +77,7 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RpcResponse {
     pub jsonrpc: String,
     pub id: u64,
@@ -84,15 +85,92 @@ pub struct RpcResponse {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    /// Pre-serialized JSON for `result` (see [`RpcResponse::ok_raw`]). It is
+    /// emitted on the wire as `result` in place of the `Value`-backed field. The
+    /// attribute keeps derived `Deserialize` from expecting a `raw_result` key.
+    #[serde(skip)]
+    pub raw_result: Option<Box<RawValue>>,
+}
+
+/// Hand-written so a raw `result` fragment is written straight into the JSON-RPC
+/// envelope instead of round-tripping through a `serde_json::Value` tree. Field
+/// order and the omission of absent `result`/`error` fields match the old derived
+/// serialization exactly (`jsonrpc`, `id`, `result`, `error`).
+impl Serialize for RpcResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("RpcResponse", 4)?;
+        state.serialize_field("jsonrpc", &self.jsonrpc)?;
+        state.serialize_field("id", &self.id)?;
+        match (&self.raw_result, &self.result) {
+            (Some(raw), _) => state.serialize_field("result", raw)?,
+            (None, Some(result)) => state.serialize_field("result", result)?,
+            (None, None) => {}
+        }
+        if let Some(error) = &self.error {
+            state.serialize_field("error", error)?;
+        }
+        state.end()
+    }
+}
+
+/// Wire-level equality: a raw `result` compares by its parsed JSON value with a
+/// `Value`-backed `result`, so `ok_raw` and the equivalent `ok` response match.
+impl PartialEq for RpcResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.jsonrpc == other.jsonrpc
+            && self.id == other.id
+            && self.error == other.error
+            && self.result_payload() == other.result_payload()
+    }
 }
 
 impl RpcResponse {
+    /// JSON payload of `result`: the raw fragment when present, else the `Value`.
+    fn result_payload(&self) -> Option<Value> {
+        match (&self.raw_result, &self.result) {
+            (Some(raw), _) => serde_json::from_str(raw.get()).ok(),
+            (None, Some(result)) => Some(result.clone()),
+            (None, None) => None,
+        }
+    }
+
     pub fn ok(id: u64, result: Value) -> Self {
         Self {
             jsonrpc: "2.0".into(),
             id,
             result: Some(result),
             error: None,
+            raw_result: None,
+        }
+    }
+
+    /// Successful response with a pre-serialized `result` JSON fragment. The
+    /// fragment is written verbatim into the envelope by `encode_response`; no
+    /// `Value` tree is built and the result is not serialized a second time.
+    pub fn ok_raw(id: u64, raw: Box<RawValue>) -> Self {
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: None,
+            raw_result: Some(raw),
+        }
+    }
+
+    /// Serialize `result` exactly once, directly to JSON text, and keep that
+    /// text as the raw `result` fragment for the response envelope. This is the
+    /// single-pass path used by `layer1.observe`.
+    ///
+    /// Serialization failure falls back to the legacy `ok(id, Value::Null)`
+    /// shape, matching the old `to_value(result).unwrap_or(Value::Null)`.
+    pub fn ok_serialized<T: Serialize + ?Sized>(id: u64, result: &T) -> Self {
+        match serde_json::to_string(result).and_then(RawValue::from_string) {
+            Ok(raw) => Self::ok_raw(id, raw),
+            Err(_) => Self::ok(id, Value::Null),
         }
     }
 
@@ -106,6 +184,7 @@ impl RpcResponse {
                 message: message.into(),
                 data: None,
             }),
+            raw_result: None,
         }
     }
 }
@@ -1352,6 +1431,147 @@ mod tests {
         let text = serde_json::to_string(&response).unwrap();
         assert!(!text.contains("error"));
         assert!(text.contains("\"id\":7"));
+    }
+
+    #[test]
+    fn rpc_ok_raw_envelope_matches_legacy_observe_value() {
+        let mut result = crate::sense::empty_observe(5);
+        result.qpc_ticks = Some([100, 101, 102, 103, 104]);
+        result.qpc_freq_hz = Some(10_000_000);
+        let result_text = serde_json::to_string(&result).unwrap();
+
+        // Legacy two-pass path: ObserveResult -> Value -> envelope text.
+        let legacy = RpcResponse::ok(7, serde_json::to_value(&result).unwrap());
+        let legacy_text = serde_json::to_string(&legacy).unwrap();
+        // New path: ObserveResult -> raw JSON text -> envelope text.
+        let raw = RawValue::from_string(result_text.clone()).unwrap();
+        let raw_response = RpcResponse::ok_raw(7, raw);
+        let raw_text = serde_json::to_string(&raw_response).unwrap();
+
+        let legacy_json: Value = serde_json::from_str(&legacy_text).unwrap();
+        let raw_json: Value = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(raw_json, legacy_json);
+        assert_eq!(raw_json.as_object().unwrap().len(), 3);
+        assert_eq!(raw_json["jsonrpc"], "2.0");
+        assert_eq!(raw_json["id"], 7);
+        assert!(raw_json.get("error").is_none());
+        // The ObserveResult fragment is embedded byte-for-byte (same key order as
+        // Serialize), proving the result was not rebuilt from a sorted Value map.
+        assert!(raw_text.contains(&format!(r#""result":{result_text}"#)));
+        assert!(raw_response.result.is_none(), "ok_raw must not build a Value");
+        assert!(raw_response.raw_result.is_some());
+        assert_eq!(raw_response, legacy, "PartialEq compares result payloads");
+        assert_eq!(raw_response.clone(), raw_response);
+
+        // The helper used by layer1.observe lands on the same wire bytes.
+        let helper = RpcResponse::ok_serialized(7, &result);
+        assert_eq!(helper, raw_response);
+        assert_eq!(serde_json::to_string(&helper).unwrap(), raw_text);
+
+        // Deserializing the raw envelope yields the same result Value as before;
+        // re-encoding it goes through the legacy Value field.
+        let parsed: RpcResponse = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(parsed.result, legacy.result);
+        assert!(parsed.raw_result.is_none());
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), legacy_text);
+    }
+
+    #[test]
+    fn rpc_error_and_value_response_envelopes_are_unchanged() {
+        let err = RpcResponse::err(5, -32010, "boom");
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32010,"message":"boom"}}"#
+        );
+        let with_data = RpcResponse {
+            jsonrpc: "2.0".into(),
+            id: 6,
+            result: None,
+            error: Some(RpcError {
+                code: -32014,
+                message: "input.nack".into(),
+                data: Some(serde_json::json!({"kind":"target_invalid"})),
+            }),
+            raw_result: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&with_data).unwrap(),
+            r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32014,"message":"input.nack","data":{"kind":"target_invalid"}}}"#
+        );
+        let parsed: RpcResponse =
+            serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+        assert!(parsed.result.is_none());
+        assert!(parsed.raw_result.is_none());
+        assert_eq!(parsed.error.unwrap().code, -32010);
+    }
+
+    #[test]
+    fn rpc_ok_serialized_falls_back_to_null_result_on_error() {
+        struct AlwaysFails;
+        impl Serialize for AlwaysFails {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom("intentional r37 fallback test"))
+            }
+        }
+        let response = RpcResponse::ok_serialized(9, &AlwaysFails);
+        assert!(response.raw_result.is_none());
+        assert_eq!(response.result, Some(Value::Null));
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"jsonrpc":"2.0","id":9,"result":null}"#
+        );
+        assert_eq!(response, RpcResponse::ok(9, Value::Null));
+    }
+
+    #[test]
+    fn rpc_ok_serialized_writes_the_result_once_without_a_value_tree() {
+        use std::cell::Cell;
+        thread_local! {
+            static SERIALIZE_CALLS: Cell<usize> = Cell::new(0);
+        }
+        struct OrderedResult;
+        impl Serialize for OrderedResult {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                SERIALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+                use serde::ser::SerializeStruct;
+                let mut state = serializer.serialize_struct("OrderedResult", 2)?;
+                state.serialize_field("zeta", &1u8)?;
+                state.serialize_field("alpha", &2u8)?;
+                state.end()
+            }
+        }
+
+        // Going through Value sorts the map keys alphabetically...
+        SERIALIZE_CALLS.with(|calls| calls.set(0));
+        let via_value =
+            serde_json::to_string(&serde_json::to_value(&OrderedResult).unwrap()).unwrap();
+        assert_eq!(via_value, r#"{"alpha":2,"zeta":1}"#);
+
+        // ...while ok_serialized keeps Serialize's own order and calls Serialize once.
+        SERIALIZE_CALLS.with(|calls| calls.set(0));
+        let response = RpcResponse::ok_serialized(11, &OrderedResult);
+        assert_eq!(SERIALIZE_CALLS.with(|calls| calls.get()), 1);
+        assert!(response.result.is_none(), "raw path stores no Value tree");
+        let encoded = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"jsonrpc":"2.0","id":11,"result":{"zeta":1,"alpha":2}}"#
+        );
+        assert_eq!(
+            SERIALIZE_CALLS.with(|calls| calls.get()),
+            1,
+            "encode_response must not serialize the result again"
+        );
+        // Clone plus a second encode still never re-runs the result's Serialize.
+        let clone = response.clone();
+        assert_eq!(serde_json::to_string(&clone).unwrap(), encoded);
+        assert_eq!(SERIALIZE_CALLS.with(|calls| calls.get()), 1);
     }
 
     fn capture_meta(ticks: Option<[u64; 5]>, freq: Option<u64>) -> CaptureFrameMeta {
