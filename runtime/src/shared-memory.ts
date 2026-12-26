@@ -4,6 +4,18 @@ export const SHARED_MEMORY_MAGIC = 0x494e_4652; // "INFR"
 export const SHARED_MEMORY_VERSION = 1;
 /** Byte offset of the native publish seqlock counter (issue #103, shared_memory.rs). */
 export const SHARED_MEMORY_SEQLOCK_OFFSET = 36;
+/** Fixed native header size. `[0..40)` is the legacy header, `[40..64)` the metadata tail. */
+export const SHARED_MEMORY_HEADER_BYTES = 64;
+/** Byte offset of the optional generic frame metadata tail (round 30 / round 33). */
+export const SHARED_MEMORY_METADATA_OFFSET = 40;
+/** `qpc_tick: u64` at `[40..48)` — producer QPC sample, 0 = unknown. */
+export const SHARED_MEMORY_QPC_TICK_OFFSET = 40;
+/** `source_hwnd: u64` at `[48..56)` — source window handle bit pattern, 0 = none. */
+export const SHARED_MEMORY_SOURCE_HWND_OFFSET = 48;
+/** `kind_and_flags: u32` at `[56..60)` — producer capture kind/flags bitfield. */
+export const SHARED_MEMORY_KIND_AND_FLAGS_OFFSET = 56;
+/** Reserved tail word at `[60..64)` — always published as zero; ignored by the parser. */
+export const SHARED_MEMORY_METADATA_RESERVED_OFFSET = 60;
 
 /** Machine-readable code carried by a stale shared-memory frame error. */
 export const SHARED_MEMORY_STALE_FRAME_CODE = 'STALE_FRAME' as const;
@@ -30,11 +42,31 @@ export interface SharedMemoryHeader {
   readonly originY: number;
   readonly payloadBytes: number;
   readonly frameSeq: bigint;
+  /**
+   * Optional `[40..64)` metadata tail fields, present only when at least one
+   * tail field is non-zero (legacy zero-tail headers omit them, so their
+   * previous header shape is byte-for-byte compatible).
+   */
+  readonly qpcTick?: bigint;
+  readonly sourceHwnd?: bigint;
+  readonly kindAndFlags?: number;
+}
+
+/** Optional generic frame metadata mirrored from the native `[40..64)` tail. */
+export interface SharedMemoryFrameMetadata {
+  /** Producer performance-counter tick at publication (0n = unknown). */
+  readonly qpcTick: bigint;
+  /** Originating top-level window handle bit pattern (0n = none). */
+  readonly sourceHwnd: bigint;
+  /** Producer-defined capture kind/flags bitfield (0 = unspecified). */
+  readonly kindAndFlags: number;
 }
 
 export interface SharedMemoryView {
   readonly descriptor: NativeSharedMemoryDescriptor;
   readonly header: SharedMemoryHeader;
+  /** Metadata tail sampled together with the header inside its seqlock-stable window. */
+  readonly metadata?: SharedMemoryFrameMetadata;
   /** Zero-copy view over the full mapped memory, including the 64-byte header. */
   readonly memory: ArrayBuffer;
   /** Zero-copy payload view after the fixed header. */
@@ -206,6 +238,28 @@ export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
   return new DataView(memory).getUint32(SHARED_MEMORY_SEQLOCK_OFFSET, true);
 }
 
+/**
+ * Parses the optional frame metadata tail from a 64-byte header snapshot:
+ * qpcTick `[40..48)` and sourceHwnd `[48..56)` are little-endian u64, and
+ * kindAndFlags `[56..60)` is a little-endian u32. The reserved word at
+ * `[60..64)` is ignored. Legacy zero-tail headers yield 0n / 0n / 0.
+ *
+ * This is a pure snapshot parser: callers that read memory shared with a live
+ * publisher should use `readSharedMemoryFrameMetadata(view)` so the tail is
+ * sampled inside the seqlock-stable window.
+ */
+export function parseSharedMemoryFrameMetadata(memory: ArrayBuffer): SharedMemoryFrameMetadata {
+  if (memory.byteLength < SHARED_MEMORY_HEADER_BYTES) {
+    throw new Error(`shared memory view is too small: ${memory.byteLength}`);
+  }
+  const view = new DataView(memory);
+  return {
+    qpcTick: view.getBigUint64(SHARED_MEMORY_QPC_TICK_OFFSET, true),
+    sourceHwnd: view.getBigUint64(SHARED_MEMORY_SOURCE_HWND_OFFSET, true),
+    kindAndFlags: view.getUint32(SHARED_MEMORY_KIND_AND_FLAGS_OFFSET, true),
+  };
+}
+
 function descriptorFrameSeq(descriptor: NativeSharedMemoryDescriptor): bigint {
   const value = descriptor.frameSeq;
   if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
@@ -282,6 +336,18 @@ export function assertSharedMemoryFrameStable(
   scanSharedMemoryWithRetry(view, () => undefined, options);
 }
 
+/**
+ * Reads the `[40..64)` frame metadata tail inside the issue #103 seqlock retry
+ * loop: the parse is re-run when a publish changes the sequence underneath it,
+ * so a torn tail is never returned. Works for legacy zero-tail mappings.
+ */
+export function readSharedMemoryFrameMetadata(
+  view: SharedMemoryView,
+  options?: SharedMemoryStabilityOptions,
+): SharedMemoryFrameMetadata {
+  return scanSharedMemoryWithRetry(view, () => parseSharedMemoryFrameMetadata(view.memory), options);
+}
+
 /** Number of seqlock validation attempts (issue #129) before a torn read is reported. */
 export const SHARED_MEMORY_STABILITY_ATTEMPTS = 3;
 
@@ -317,12 +383,17 @@ function assertSharedMemoryHeaderMatches(
 }
 
 export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader {
-  if (memory.byteLength < 64) throw new Error(`shared memory view is too small: ${memory.byteLength}`);
+  if (memory.byteLength < SHARED_MEMORY_HEADER_BYTES) {
+    throw new Error(`shared memory view is too small: ${memory.byteLength}`);
+  }
   const view = new DataView(memory);
   const magic = view.getUint32(0, true);
   const version = view.getUint32(4, true);
   if (magic !== SHARED_MEMORY_MAGIC) throw new Error(`invalid shared memory magic 0x${magic.toString(16)}`);
   if (version !== SHARED_MEMORY_VERSION) throw new Error(`unsupported shared memory version ${version}`);
+  const metadata = parseSharedMemoryFrameMetadata(memory);
+  const hasMetadata =
+    metadata.qpcTick !== 0n || metadata.sourceHwnd !== 0n || metadata.kindAndFlags !== 0;
   return {
     width: view.getUint32(8, true),
     height: view.getUint32(12, true),
@@ -330,6 +401,7 @@ export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader
     originY: view.getInt32(20, true),
     payloadBytes: view.getUint32(24, true),
     frameSeq: view.getBigUint64(28, true),
+    ...(hasMetadata ? metadata : {}),
   };
 }
 
@@ -348,8 +420,9 @@ export async function openWindowsSharedMemory(
   const kernel32 = await loadKernel32MemoryApi();
   const section = mapSharedMemorySection(kernel32, descriptor);
   let header: SharedMemoryHeader;
+  let metadata: SharedMemoryFrameMetadata;
   try {
-    header = parseSharedMemoryHeader(section.memory);
+    ({ header, metadata } = readStableSharedMemoryHeader(section.memory));
     if (header.payloadBytes + descriptor.headerBytes > section.memory.byteLength) {
       throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${section.memory.byteLength}`);
     }
@@ -363,6 +436,7 @@ export async function openWindowsSharedMemory(
   return {
     descriptor,
     header,
+    metadata,
     memory: section.memory,
     payload: new Uint8Array(section.memory, descriptor.headerBytes, header.payloadBytes),
     close: () => {
@@ -378,6 +452,29 @@ interface MappedSharedMemorySection {
   readonly handle: unknown;
   readonly address: unknown;
   readonly memory: ArrayBuffer;
+}
+
+/**
+ * Reads the legacy header and the `[40..64)` metadata tail as one snapshot only
+ * when the seqlock is even before and after the parse (bounded retries).
+ */
+function readStableSharedMemoryHeader(memory: ArrayBuffer): {
+  readonly header: SharedMemoryHeader;
+  readonly metadata: SharedMemoryFrameMetadata;
+} {
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= SHARED_MEMORY_STABILITY_ATTEMPTS; attempt += 1) {
+    const before = readSharedMemorySeqlock(memory);
+    if ((before & 1) !== 0) {
+      lastError = new Error('shared memory publish in flight while opening (torn read)');
+      continue;
+    }
+    const header = parseSharedMemoryHeader(memory);
+    const metadata = parseSharedMemoryFrameMetadata(memory);
+    if (readSharedMemorySeqlock(memory) === before) return { header, metadata };
+    lastError = new Error('shared memory frame was republished while opening (torn read)');
+  }
+  throw lastError ?? new Error('shared memory frame stability check failed');
 }
 
 function mapSharedMemorySection(
@@ -413,13 +510,20 @@ function validateSharedMemorySection(
   memory: ArrayBuffer,
   descriptor: NativeSharedMemoryDescriptor,
   expectedSeq: bigint,
-): { readonly header: SharedMemoryHeader; readonly seqlock: number } {
+): {
+  readonly header: SharedMemoryHeader;
+  readonly seqlock: number;
+  readonly metadata: SharedMemoryFrameMetadata;
+} {
   const seqlock = readSharedMemorySeqlock(memory);
   if ((seqlock & 1) !== 0) {
     throw new SharedMemoryInFlightError('shared memory publish in flight while opening (torn read)');
   }
   try {
     const header = parseSharedMemoryHeader(memory);
+    // The optional [40..64) metadata tail is sampled inside this same
+    // seqlock-even window; the final sequence compare below covers both regions.
+    const metadata = parseSharedMemoryFrameMetadata(memory);
     // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
     // a newer (or older) frame. That is a stale descriptor, not a corrupt mapping.
     if (header.frameSeq !== expectedSeq) {
@@ -443,7 +547,7 @@ function validateSharedMemorySection(
     if (readSharedMemorySeqlock(memory) !== seqlock) {
       throw new SharedMemoryInFlightError('shared memory frame was republished while opening (torn read)');
     }
-    return { header, seqlock };
+    return { header, seqlock, metadata };
   } catch (err) {
     // A concurrent publish can poison magic/geometry mid-validation; only a failure seen
     // under a stable seqlock is structural corruption of the mapping itself.
@@ -459,10 +563,12 @@ function sharedMemoryViewForCachedMapping(
   descriptor: NativeSharedMemoryDescriptor,
   header: SharedMemoryHeader,
   seqlock: number,
+  metadata: SharedMemoryFrameMetadata,
 ): SharedMemoryView {
   return {
     descriptor,
     header,
+    metadata,
     memory: entry.memory,
     payload: new Uint8Array(entry.memory, descriptor.headerBytes, header.payloadBytes),
     seqlock,
@@ -497,12 +603,12 @@ export async function openValidatedWindowsSharedMemory(
   // remap. (Issue #103 slot reuse.)
   if (cached && cached.memory.byteLength >= descriptor.sizeBytes) {
     try {
-      const { header, seqlock } = validateSharedMemorySection(cached.memory, descriptor, expectedSeq);
+      const { header, seqlock, metadata } = validateSharedMemorySection(cached.memory, descriptor, expectedSeq);
       // LRU touch: deleting and re-inserting moves the entry to the most-recently-used end.
       sharedMemoryMappingCache.delete(descriptor.name);
       sharedMemoryMappingCache.set(descriptor.name, cached);
       sharedMemoryCacheHits += 1;
-      return sharedMemoryViewForCachedMapping(cached, descriptor, header, seqlock);
+      return sharedMemoryViewForCachedMapping(cached, descriptor, header, seqlock, metadata);
     } catch (err) {
       if (err instanceof SharedMemoryStaleFrameError || err instanceof SharedMemoryInFlightError) {
         // A stale descriptor (frameSeq moved on) or a publish racing validation says
@@ -534,7 +640,7 @@ export async function openValidatedWindowsSharedMemory(
   sharedMemoryCacheMisses += 1;
   const section = mapSharedMemorySection(kernel32, descriptor);
   try {
-    const { header, seqlock } = validateSharedMemorySection(section.memory, descriptor, expectedSeq);
+    const { header, seqlock, metadata } = validateSharedMemorySection(section.memory, descriptor, expectedSeq);
     const entry: CachedSharedMemoryMapping = {
       name: descriptor.name,
       api: kernel32,
@@ -548,7 +654,7 @@ export async function openValidatedWindowsSharedMemory(
     }
     sharedMemoryMappingCache.set(descriptor.name, entry);
     registerSharedMemoryExitHook();
-    return sharedMemoryViewForCachedMapping(entry, descriptor, header, seqlock);
+    return sharedMemoryViewForCachedMapping(entry, descriptor, header, seqlock, metadata);
   } catch (err) {
     unmapSharedMemorySection(section);
     throw err;

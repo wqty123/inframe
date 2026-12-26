@@ -19,6 +19,34 @@ pub const METHOD_WINDOW_INFO: &str = "layer1.windowInfo";
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
+/// Cached Windows `QueryPerformanceFrequency` (ticks per second).
+///
+/// The frequency is a process-wide invariant, so a single `OnceLock` caches the
+/// one OS read; the observe/publish hot paths never call the OS again. A failed
+/// or non-positive reading is cached as `0` (callers treat that as unavailable).
+pub fn qpc_freq_hz() -> u64 {
+    static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(read_qpc_freq_hz)
+}
+
+#[cfg(windows)]
+fn read_qpc_freq_hz() -> u64 {
+    let mut frequency: i64 = 0;
+    let ok = unsafe {
+        windows::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency).is_ok()
+    };
+    if ok && frequency > 0 {
+        frequency as u64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn read_qpc_freq_hz() -> u64 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RpcRequest {
     pub jsonrpc: String,
@@ -619,6 +647,13 @@ pub struct CaptureFrameMeta {
     pub width: u32,
     pub height: u32,
     pub dirty_rects: Vec<DirtyRect>,
+    /// Optional five-stage QPC ticks (grab -> copy -> encode -> diff -> publish)
+    /// captured alongside this frame. Legacy producers omit both QPC fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qpc_ticks: Option<[u64; 5]>,
+    /// `QueryPerformanceFrequency` in Hz for converting `qpc_ticks` to spans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qpc_freq_hz: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -862,6 +897,13 @@ pub struct ObserveResult {
     /// carries bitmap bytes: a frame only names its opaque numeric `payloadRef`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_events: Vec<crate::capture_stream::CaptureStreamEvent>,
+    /// Optional five-stage QPC ticks (grab -> copy -> encode -> diff -> publish)
+    /// for this observe round; TS converts them with `qpc_freq_hz`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qpc_ticks: Option<[u64; 5]>,
+    /// `QueryPerformanceFrequency` in Hz; omitted when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qpc_freq_hz: Option<u64>,
 }
 
 /// A single node-level change in a `showDiff` UIA delta. `path` is the
@@ -1274,5 +1316,77 @@ mod tests {
         let text = serde_json::to_string(&response).unwrap();
         assert!(!text.contains("error"));
         assert!(text.contains("\"id\":7"));
+    }
+
+    fn capture_meta(ticks: Option<[u64; 5]>, freq: Option<u64>) -> CaptureFrameMeta {
+        CaptureFrameMeta {
+            frame_seq: 3,
+            timestamp_qpc_us: 44,
+            width: 8,
+            height: 6,
+            dirty_rects: vec![],
+            qpc_ticks: ticks,
+            qpc_freq_hz: freq,
+        }
+    }
+
+    #[test]
+    fn capture_frame_meta_qpc_fields_roundtrip_and_omit_when_absent() {
+        let legacy = capture_meta(None, None);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("qpcTicks").is_none());
+        assert!(legacy_json.get("qpcFreqHz").is_none());
+        let legacy_wire = serde_json::json!({
+            "frameSeq": 3, "timestampQpcUs": 44, "width": 8, "height": 6, "dirtyRects": []
+        });
+        let parsed: CaptureFrameMeta = serde_json::from_value(legacy_wire).unwrap();
+        assert_eq!(parsed, legacy);
+
+        let with_qpc = capture_meta(Some([10, 11, 12, 13, 14]), Some(10_000_000));
+        let json = serde_json::to_value(&with_qpc).unwrap();
+        assert_eq!(json["qpcTicks"], serde_json::json!([10, 11, 12, 13, 14]));
+        assert_eq!(json["qpcFreqHz"], 10_000_000u64);
+        assert!(json.get("qpc_ticks").is_none());
+        assert_eq!(
+            serde_json::from_value::<CaptureFrameMeta>(json).unwrap(),
+            with_qpc
+        );
+        // The optional fields are independent: one present, one absent.
+        let ticks_only =
+            serde_json::to_value(capture_meta(Some([1, 1, 2, 3, 5]), None)).unwrap();
+        assert!(ticks_only.get("qpcTicks").is_some());
+        assert!(ticks_only.get("qpcFreqHz").is_none());
+    }
+
+    #[test]
+    fn observe_result_qpc_fields_are_camel_case_and_legacy_compatible() {
+        let mut result = crate::sense::empty_observe(5);
+        let legacy_json = serde_json::to_value(&result).unwrap();
+        assert!(legacy_json.get("qpcTicks").is_none());
+        assert!(legacy_json.get("qpcFreqHz").is_none());
+        let parsed: ObserveResult = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed, result);
+
+        result.qpc_ticks = Some([100, 101, 102, 103, 104]);
+        result.qpc_freq_hz = Some(10_000_000);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            json["qpcTicks"],
+            serde_json::json!([100, 101, 102, 103, 104])
+        );
+        assert_eq!(json["qpcFreqHz"], 10_000_000u64);
+        assert!(json.get("qpc_ticks").is_none());
+        assert_eq!(serde_json::from_value::<ObserveResult>(json).unwrap(), result);
+    }
+
+    #[test]
+    fn qpc_freq_hz_is_cached_and_positive_on_windows() {
+        let first = qpc_freq_hz();
+        let second = qpc_freq_hz();
+        assert_eq!(first, second, "the frequency must be cached");
+        #[cfg(windows)]
+        assert!(first > 0, "QueryPerformanceFrequency must work on Windows");
+        #[cfg(not(windows))]
+        assert_eq!(first, 0);
     }
 }
