@@ -769,6 +769,7 @@ export class SpatialSnapshotStore {
   private redoStack: number[] = [];
   private nextVersionId = 1;
   private branchSerial = 0;
+  private readonly pinnedVersionSet = new Set<number>();
 
   constructor(objects: readonly OverlayObjectSnapshot[] = [], options: SpatialSnapshotStoreOptions | number = {}) {
     validateObjectList(objects);
@@ -849,6 +850,31 @@ export class SpatialSnapshotStore {
 
   hasVersion(version: number): boolean {
     return this.nodes.has(version);
+  }
+
+  /** Versions explicitly protected from bounded GC, ascending. */
+  get pinnedVersions(): readonly number[] {
+    return [...this.pinnedVersionSet].sort((a, b) => a - b);
+  }
+
+  /**
+   * Pins a retained version so bounded GC keeps it even when it falls outside
+   * the recent window (a pinned delta node is promoted to a checkpoint when
+   * its base would be collected). Returns false when the version is unknown.
+   */
+  pin(version: number): boolean {
+    if (!this.nodes.has(version)) return false;
+    this.pinnedVersionSet.add(version);
+    return true;
+  }
+
+  /** Releases a pin; the version is collected by the next GC pass. */
+  unpin(version: number): boolean {
+    return this.pinnedVersionSet.delete(version);
+  }
+
+  isPinned(version: number): boolean {
+    return this.pinnedVersionSet.has(version);
   }
 
   /** True when an ancestor version can still be reached by walking parent links. */
@@ -987,6 +1013,9 @@ export class SpatialSnapshotStore {
       if (branch.baseVersion !== null && this.nodes.has(branch.baseVersion)) keep.add(branch.baseVersion);
     }
     this.addPathWindow(this.currentVersionId, keep);
+    for (const version of this.pinnedVersionSet) {
+      if (this.nodes.has(version)) keep.add(version);
+    }
 
     for (const [version, node] of this.nodes) {
       if (!keep.has(version)) continue;

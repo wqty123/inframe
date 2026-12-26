@@ -137,6 +137,61 @@ function validateBounds(value: unknown, label: string): Rect {
 
 const PAYLOAD_KEYS = new Set(['pipeId', 'sourceHwnd', 'sourceBounds', 'schemaKind', 'data', 'provenance', 'qpcTick']);
 
+/** Deterministic, cumulative instrumentation for tests and diagnostics. */
+export interface SemanticPipeDiagnostics {
+  /** canonicalJson results served from the frozen-payload WeakMap cache. */
+  readonly canonicalJsonCacheHits: number;
+  /** canonicalJson results computed and then cached for a frozen object. */
+  readonly canonicalJsonCacheMisses: number;
+  /** Calls into lazy expiry cleanup. */
+  readonly expiryPruneCalls: number;
+  /** Expiry cleanups that actually walked retained entries. */
+  readonly expiryPruneScans: number;
+  /** Expiry cleanups short-circuited by nextExpiryMs without walking entries. */
+  readonly expiryPruneShortCircuits: number;
+}
+
+let canonicalJsonCacheHits = 0;
+let canonicalJsonCacheMisses = 0;
+let expiryPruneCalls = 0;
+let expiryPruneScans = 0;
+let expiryPruneShortCircuits = 0;
+
+export function getSemanticPipeDiagnostics(): SemanticPipeDiagnostics {
+  return {
+    canonicalJsonCacheHits,
+    canonicalJsonCacheMisses,
+    expiryPruneCalls,
+    expiryPruneScans,
+    expiryPruneShortCircuits,
+  };
+}
+
+/** Test seam: zeroes the cumulative module-level diagnostics counters. */
+export function resetSemanticPipeDiagnostics(): void {
+  canonicalJsonCacheHits = 0;
+  canonicalJsonCacheMisses = 0;
+  expiryPruneCalls = 0;
+  expiryPruneScans = 0;
+  expiryPruneShortCircuits = 0;
+}
+
+/**
+ * Objects created by cloneFrozenJson / cloneSemanticPipePayload are deeply
+ * frozen and can never change, so canonicalJson is a pure function of their
+ * identity. Only those trusted objects enter this WeakMap cache: a shallow-
+ * frozen caller object may still hide mutable nested data and is serialised
+ * fresh every time. Weak keys let the cache die with the payload.
+ */
+const trustedImmutableJson = new WeakSet<object>();
+const canonicalJsonCache = new WeakMap<object, string>();
+
+function freezeTrustedImmutable<T extends object>(value: T): T {
+  const frozen = Object.freeze(value) as T;
+  trustedImmutableJson.add(frozen);
+  return frozen;
+}
+
 function assertSemanticPipePayload(payload: unknown): asserts payload is SemanticPipePayload {
   if (!isPlainRecord(payload)) throw new TypeError('semantic pipe payload must be an object');
   for (const key of Object.keys(payload)) {
@@ -185,7 +240,7 @@ function cloneFrozenJson<T>(value: T, label: string, ancestors: Set<object> = ne
         if (value[index] === undefined) throw new TypeError(label + ' must not contain undefined array entries');
         copy.push(cloneFrozenJson(value[index], label + '[' + index + ']', ancestors));
       }
-      return Object.freeze(copy) as T;
+      return freezeTrustedImmutable(copy) as T;
     }
     if (!isPlainRecord(value)) throw new TypeError(label + ' must contain only plain JSON objects and arrays');
     const copy: Record<string, unknown> = {};
@@ -193,7 +248,7 @@ function cloneFrozenJson<T>(value: T, label: string, ancestors: Set<object> = ne
       if (value[key] === undefined) throw new TypeError(label + '.' + key + ' must not be undefined');
       copy[key] = cloneFrozenJson(value[key], label + '.' + key, ancestors);
     }
-    return Object.freeze(copy) as T;
+    return freezeTrustedImmutable(copy) as T;
   } finally {
     ancestors.delete(object);
   }
@@ -205,7 +260,7 @@ function cloneSemanticPipePayload(payload: unknown): SemanticPipePayload {
   const sourceBounds = cloneFrozenJson(validateBounds(payload.sourceBounds, 'semantic pipe sourceBounds'), 'semantic pipe sourceBounds');
   const data = cloneFrozenJson(payload.data, 'semantic pipe data');
   const provenance = cloneFrozenJson(payload.provenance, 'semantic pipe provenance');
-  return Object.freeze({
+  return freezeTrustedImmutable({
     pipeId: payload.pipeId,
     sourceHwnd: payload.sourceHwnd,
     sourceBounds,
@@ -226,6 +281,14 @@ function canonicalJson(value: unknown, ancestors: Set<object> = new Set()): stri
   }
   if (typeof value !== 'object') throw new TypeError('semantic pipe value is not JSON-serialisable');
   const object = value as object;
+  const cacheable = trustedImmutableJson.has(object);
+  if (cacheable) {
+    const cached = canonicalJsonCache.get(object);
+    if (cached !== undefined) {
+      canonicalJsonCacheHits += 1;
+      return cached;
+    }
+  }
   if (ancestors.has(object)) throw new TypeError('semantic pipe value contains a cycle');
   ancestors.add(object);
   try {
@@ -237,7 +300,12 @@ function canonicalJson(value: unknown, ancestors: Set<object> = new Set()): stri
         }
         parts.push(canonicalJson(value[index], ancestors));
       }
-      return '[' + parts.join(',') + ']';
+      const result = '[' + parts.join(',') + ']';
+      if (cacheable) {
+        canonicalJsonCache.set(object, result);
+        canonicalJsonCacheMisses += 1;
+      }
+      return result;
     }
     if (!isPlainRecord(value)) throw new TypeError('semantic pipe value must contain only plain JSON objects');
     const keys = Object.keys(value).sort();
@@ -247,7 +315,12 @@ function canonicalJson(value: unknown, ancestors: Set<object> = new Set()): stri
       if (item === undefined) throw new TypeError('semantic pipe value contains undefined');
       parts.push(JSON.stringify(key) + ':' + canonicalJson(item, ancestors));
     }
-    return '{' + parts.join(',') + '}';
+    const result = '{' + parts.join(',') + '}';
+    if (cacheable) {
+      canonicalJsonCache.set(object, result);
+      canonicalJsonCacheMisses += 1;
+    }
+    return result;
   } finally {
     ancestors.delete(object);
   }
@@ -633,10 +706,19 @@ export class SemanticPipeBuffer {
   readonly capacity: number;
   readonly ttlMs: number;
 
-  private entries: StoredPipeEntry[] = [];
-  private bindings: SemanticPipeDropBinding[] = [];
+  /**
+   * pipeId -> entry. Map insertion order is the oldest-write-first eviction
+   * order (a rewrite deletes then re-inserts to refresh recency).
+   */
+  private entries = new Map<string, StoredPipeEntry>();
+  /** sourceHwnd -> retained pipeIds, for O(1) closed-window eviction. */
+  private entryIdsByHwnd = new Map<number, Set<string>>();
+  /** targetHwnd -> active drop binding (one target per payload at most). */
+  private bindings = new Map<number, SemanticPipeDropBinding>();
   private versionSeq = 0;
   private snapshotCache: SemanticPipeSnapshot | null = null;
+  /** Earliest expiresAtMs of any retained entry/binding; Infinity when none can expire. */
+  private nextExpiryMs = Number.POSITIVE_INFINITY;
   private lastNowMs: number | undefined;
   private readonly clock: (() => number) | undefined;
 
@@ -668,10 +750,54 @@ export class SemanticPipeBuffer {
     this.snapshotCache = null;
   }
 
+  /** Deterministic counters plus the live lazy-expiry deadline, for tests. */
+  get diagnostics(): SemanticPipeDiagnostics & { readonly nextExpiryMs: number } {
+    return { ...getSemanticPipeDiagnostics(), nextExpiryMs: this.nextExpiryMs };
+  }
+
+  private recomputeNextExpiry(): void {
+    let next = Number.POSITIVE_INFINITY;
+    for (const entry of this.entries.values()) if (entry.expiresAtMs < next) next = entry.expiresAtMs;
+    for (const binding of this.bindings.values()) if (binding.expiresAtMs < next) next = binding.expiresAtMs;
+    this.nextExpiryMs = next;
+  }
+
+  private indexEntry(entry: StoredPipeEntry): void {
+    let ids = this.entryIdsByHwnd.get(entry.payload.sourceHwnd);
+    if (ids === undefined) {
+      ids = new Set<string>();
+      this.entryIdsByHwnd.set(entry.payload.sourceHwnd, ids);
+    }
+    ids.add(entry.payload.pipeId);
+  }
+
+  private deleteEntry(pipeId: string): StoredPipeEntry | undefined {
+    const entry = this.entries.get(pipeId);
+    if (entry === undefined) return undefined;
+    this.entries.delete(pipeId);
+    const ids = this.entryIdsByHwnd.get(entry.payload.sourceHwnd);
+    if (ids !== undefined) {
+      ids.delete(pipeId);
+      if (ids.size === 0) this.entryIdsByHwnd.delete(entry.payload.sourceHwnd);
+    }
+    return entry;
+  }
+
+  private deleteBindingsForPipe(pipeId: string): boolean {
+    let removed = false;
+    for (const [targetHwnd, binding] of this.bindings) {
+      if (binding.pipeId === pipeId) {
+        this.bindings.delete(targetHwnd);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
   /** Number of retained payload entries (expired entries are pruned first). */
   get size(): number {
     this.pruneExpired(this.resolveNow());
-    return this.entries.length;
+    return this.entries.size;
   }
 
   get version(): number {
@@ -683,44 +809,71 @@ export class SemanticPipeBuffer {
     if (this.snapshotCache === null) {
       this.snapshotCache = Object.freeze({
         version: this.versionSeq,
-        entries: Object.freeze(this.entries.map((entry) => entry.payload)),
-        dropBindings: Object.freeze([...this.bindings]),
+        entries: Object.freeze([...this.entries.values()].map((entry) => entry.payload)),
+        dropBindings: Object.freeze([...this.bindings.values()]),
       });
     }
     return this.snapshotCache;
   }
 
   private pruneExpired(now: number): number {
-    const liveEntries = this.entries.filter((entry) => now < entry.expiresAtMs);
-    const liveIds = new Set(liveEntries.map((entry) => entry.payload.pipeId));
-    const liveBindings = this.bindings.filter((binding) => now < binding.expiresAtMs && liveIds.has(binding.pipeId));
-    const removed = this.entries.length - liveEntries.length;
-    if (removed > 0 || liveBindings.length !== this.bindings.length) {
-      this.entries = liveEntries;
-      this.bindings = liveBindings;
-      this.commit();
+    const result = this.pruneExpiredState(now);
+    if (result.changed) this.commit();
+    return result.removed;
+  }
+
+  /**
+   * Lazy expiry cleanup. While `now < nextExpiryMs` no retained entry or
+   * binding can have expired yet, so the common hot-path call is O(1) and
+   * walks no entries or bindings at all.
+   */
+  private pruneExpiredState(now: number): { removed: number; changed: boolean } {
+    expiryPruneCalls += 1;
+    if (now < this.nextExpiryMs) {
+      expiryPruneShortCircuits += 1;
+      return { removed: 0, changed: false };
     }
-    return removed;
+    expiryPruneScans += 1;
+    let removed = 0;
+    for (const [pipeId, entry] of this.entries) {
+      if (now >= entry.expiresAtMs) {
+        this.deleteEntry(pipeId);
+        removed += 1;
+      }
+    }
+    let bindingsChanged = false;
+    for (const [targetHwnd, binding] of this.bindings) {
+      if (now >= binding.expiresAtMs || !this.entries.has(binding.pipeId)) {
+        this.bindings.delete(targetHwnd);
+        bindingsChanged = true;
+      }
+    }
+    this.recomputeNextExpiry();
+    return { removed, changed: removed > 0 || bindingsChanged };
   }
 
   /** Writes an immutable copy of a payload and refreshes its TTL/recency. */
   write(payload: SemanticPipePayload, nowMs?: number): SemanticPipePayload {
     const storedPayload = cloneSemanticPipePayload(payload);
     const now = this.resolveNow(nowMs);
-    let entries = this.entries.filter((entry) => now < entry.expiresAtMs && entry.payload.pipeId !== storedPayload.pipeId);
-    let liveIds = new Set(entries.map((entry) => entry.payload.pipeId));
-    let bindings = this.bindings.filter((binding) =>
-      now < binding.expiresAtMs && binding.pipeId !== storedPayload.pipeId && liveIds.has(binding.pipeId));
-    entries = [...entries, { payload: storedPayload, storedAtMs: now, expiresAtMs: now + this.ttlMs }];
-    while (entries.length > this.capacity) {
-      const evicted = entries[0];
-      if (!evicted) break;
-      entries = entries.slice(1);
-      bindings = bindings.filter((binding) => binding.pipeId !== evicted.payload.pipeId);
+    // Drop any expired state (O(1) short-circuit when nothing is due yet).
+    this.pruneExpiredState(now);
+    // A rewrite replaces its old entry and bindings; deleting then inserting
+    // at the end of the Map refreshes recency like the previous filter+append.
+    if (this.entries.has(storedPayload.pipeId)) {
+      this.deleteEntry(storedPayload.pipeId);
+      this.deleteBindingsForPipe(storedPayload.pipeId);
     }
-    liveIds = new Set(entries.map((entry) => entry.payload.pipeId));
-    this.entries = entries;
-    this.bindings = bindings.filter((binding) => liveIds.has(binding.pipeId));
+    const entry: StoredPipeEntry = { payload: storedPayload, storedAtMs: now, expiresAtMs: now + this.ttlMs };
+    this.entries.set(storedPayload.pipeId, entry);
+    this.indexEntry(entry);
+    while (this.entries.size > this.capacity) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done === true) break;
+      this.deleteEntry(oldest.value);
+      this.deleteBindingsForPipe(oldest.value);
+    }
+    this.recomputeNextExpiry();
     this.commit();
     return storedPayload;
   }
@@ -729,7 +882,7 @@ export class SemanticPipeBuffer {
   read(pipeId: string, nowMs?: number): SemanticPipePayload | undefined {
     if (typeof pipeId !== 'string' || pipeId.length === 0) return undefined;
     const now = this.resolveNow(nowMs);
-    const entry = this.entries.find((candidate) => candidate.payload.pipeId === pipeId);
+    const entry = this.entries.get(pipeId);
     if (!entry) return undefined;
     if (now >= entry.expiresAtMs) {
       this.pruneExpired(now);
@@ -750,7 +903,7 @@ export class SemanticPipeBuffer {
   /** Frozen payload list in oldest-write-first order (expired entries pruned first). */
   list(nowMs?: number): readonly SemanticPipePayload[] {
     this.pruneExpired(this.resolveNow(nowMs));
-    return this.entries.map((entry) => entry.payload);
+    return [...this.entries.values()].map((entry) => entry.payload);
   }
 
   pipeIds(nowMs?: number): string[] {
@@ -764,21 +917,21 @@ export class SemanticPipeBuffer {
 
   /** Removes one payload by id plus its drop bindings; returns whether anything changed. */
   evict(pipeId: string): boolean {
-    const before = this.entries.length;
-    const entries = this.entries.filter((entry) => entry.payload.pipeId !== pipeId);
-    if (entries.length === before) return false;
-    this.entries = entries;
-    this.bindings = this.bindings.filter((binding) => binding.pipeId !== pipeId);
+    if (this.deleteEntry(pipeId) === undefined) return false;
+    this.deleteBindingsForPipe(pipeId);
+    this.recomputeNextExpiry();
     this.commit();
     return true;
   }
 
   /** Removes every payload and binding; returns the payload count removed. */
   clear(): number {
-    const removed = this.entries.length;
-    if (removed === 0 && this.bindings.length === 0) return 0;
-    this.entries = [];
-    this.bindings = [];
+    const removed = this.entries.size;
+    if (removed === 0 && this.bindings.size === 0) return 0;
+    this.entries.clear();
+    this.entryIdsByHwnd.clear();
+    this.bindings.clear();
+    this.recomputeNextExpiry();
     this.commit();
     return removed;
   }
@@ -790,16 +943,21 @@ export class SemanticPipeBuffer {
    */
   evictHwnd(hwnd: number): number {
     const handle = validateHwnd(hwnd, 'semantic pipe evictHwnd');
-    const entries = this.entries.filter((entry) => entry.payload.sourceHwnd !== handle);
-    const removedIds = new Set(this.entries
-      .filter((entry) => entry.payload.sourceHwnd === handle)
-      .map((entry) => entry.payload.pipeId));
-    const removed = this.entries.length - entries.length;
-    const bindings = this.bindings.filter((binding) =>
-      binding.targetHwnd !== handle && binding.sourceHwnd !== handle && !removedIds.has(binding.pipeId));
-    if (removed === 0 && bindings.length === this.bindings.length) return 0;
-    this.entries = entries;
-    this.bindings = bindings;
+    let removed = 0;
+    const ids = this.entryIdsByHwnd.get(handle);
+    if (ids !== undefined) {
+      for (const pipeId of [...ids]) if (this.deleteEntry(pipeId) !== undefined) removed += 1;
+      this.entryIdsByHwnd.delete(handle);
+    }
+    let bindingsChanged = false;
+    for (const [targetHwnd, binding] of this.bindings) {
+      if (binding.targetHwnd === handle || binding.sourceHwnd === handle || !this.entries.has(binding.pipeId)) {
+        this.bindings.delete(targetHwnd);
+        bindingsChanged = true;
+      }
+    }
+    if (removed === 0 && !bindingsChanged) return 0;
+    this.recomputeNextExpiry();
     this.commit();
     return removed;
   }
@@ -812,7 +970,7 @@ export class SemanticPipeBuffer {
       ? undefined
       : cloneFrozenJson(validateBounds(options.targetBounds, 'semantic pipe drop targetBounds'), 'semantic pipe drop targetBounds');
     this.pruneExpired(now);
-    const entry = this.entries.find((candidate) => candidate.payload.pipeId === pipeId);
+    const entry = this.entries.get(pipeId);
     if (!entry) throw new Error('unknown or expired semantic pipe payload: ' + String(pipeId));
     const binding: SemanticPipeDropBinding = Object.freeze({
       pipeId: entry.payload.pipeId,
@@ -823,9 +981,11 @@ export class SemanticPipeBuffer {
       expiresAtMs: Math.min(now + this.ttlMs, entry.expiresAtMs),
     });
     // One active drop binding per target window and one target per payload.
-    this.bindings = this.bindings.filter((candidate) =>
-      candidate.targetHwnd !== handle && candidate.pipeId !== pipeId);
-    this.bindings = [...this.bindings, binding];
+    for (const [candidateTarget, candidate] of this.bindings) {
+      if (candidateTarget === handle || candidate.pipeId === pipeId) this.bindings.delete(candidateTarget);
+    }
+    this.bindings.set(handle, binding);
+    this.recomputeNextExpiry();
     this.commit();
     return binding;
   }
@@ -840,11 +1000,12 @@ export class SemanticPipeBuffer {
     const handle = validateHwnd(targetHwnd, 'semantic pipe drop targetHwnd');
     const now = this.resolveNow(nowMs);
     this.pruneExpired(now);
-    const binding = this.bindings.find((candidate) => candidate.targetHwnd === handle);
+    const binding = this.bindings.get(handle);
     if (!binding) return undefined;
-    const entry = this.entries.find((candidate) => candidate.payload.pipeId === binding.pipeId);
+    const entry = this.entries.get(binding.pipeId);
     if (!entry) {
-      this.bindings = this.bindings.filter((candidate) => candidate !== binding);
+      this.bindings.delete(handle);
+      this.recomputeNextExpiry();
       this.commit();
       return undefined;
     }
@@ -859,9 +1020,8 @@ export class SemanticPipeBuffer {
   /** Removes the drop binding for a target window; returns whether one existed. */
   unbindDropTarget(targetHwnd: number): boolean {
     const handle = validateHwnd(targetHwnd, 'semantic pipe drop targetHwnd');
-    const bindings = this.bindings.filter((binding) => binding.targetHwnd !== handle);
-    if (bindings.length === this.bindings.length) return false;
-    this.bindings = bindings;
+    if (!this.bindings.delete(handle)) return false;
+    this.recomputeNextExpiry();
     this.commit();
     return true;
   }
