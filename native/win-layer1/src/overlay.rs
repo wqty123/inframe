@@ -1671,12 +1671,13 @@ mod platform {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EndPaint,
-        SetWindowRgn, HRGN, PAINTSTRUCT, RGN_OR,
+        GetDeviceCaps, SetWindowRgn, HRGN, LOGPIXELSY, PAINTSTRUCT, RGN_OR,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetDpiForWindow, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -2063,6 +2064,18 @@ mod platform {
         text_color: [u8; 3],
         opacity: f32,
     ) {
+        composite_text_mask_text(surface, &patch.content, rect, text_color, opacity);
+    }
+
+    /// Text-mask rasterizer for callers without an OverlayPatch (TSF candidate
+    /// rows): same antialiased GDI mask path as normal patch text.
+    fn composite_text_mask_text(
+        surface: &mut FrameSurface,
+        text: &str,
+        rect: &RECT,
+        text_color: [u8; 3],
+        opacity: f32,
+    ) {
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
             DeleteObject, FillRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH,
@@ -2094,7 +2107,7 @@ mod platform {
             let _ = DeleteObject(black.into());
             SetBkMode(memdc, TRANSPARENT);
             SetTextColor(memdc, COLORREF(0x00ff_ffff));
-            let text: Vec<u16> = patch.content.encode_utf16().collect();
+            let text: Vec<u16> = text.encode_utf16().collect();
             let inset_x = (w / 12).clamp(6, 14);
             let inset_y = (h / 8).clamp(4, 10);
             let _ = TextOutW(memdc, inset_x, inset_y, &text);
@@ -2167,6 +2180,141 @@ mod platform {
                 let intensity = buf[idx].max(buf[idx + 1]).max(buf[idx + 2]);
                 if intensity > 0 {
                     emit(x, y, intensity as f32 / 255.0);
+                }
+            }
+        }
+    }
+
+    /// TSF candidate typography routes through the shared per-DPI
+    /// `TextFormatCache::style_key` -> a distinct `TextFormatKey` per (size, weight),
+    /// so a selected row never reuses the normal-weight DirectWrite format.
+    fn candidate_draw_text_style(
+        size_dips: f32,
+        weight: u32,
+    ) -> crate::text_format_cache::TextStyleOverride<'static> {
+        crate::text_format_cache::TextStyleOverride {
+            size_dips: Some(size_dips),
+            weight: Some(weight),
+            italic: None,
+            family: None,
+        }
+    }
+
+    /// Union dirty rect (swapchain/client pixels) for a candidate plan: the DComp
+    /// main surface re-presents only this area; no plan means no main surface work.
+    fn candidate_ink_dirty_rect(plan: &crate::spatial_ink::CandidateInkPlan) -> RECT {
+        let mut left = i32::MAX;
+        let mut top = i32::MAX;
+        let mut right = i32::MIN;
+        let mut bottom = i32::MIN;
+        for draw in &plan.draws {
+            let rect = draw.rect();
+            left = left.min(rect.left);
+            top = top.min(rect.top);
+            right = right.max(rect.right);
+            bottom = bottom.max(rect.bottom);
+        }
+        if left >= right || top >= bottom {
+            return RECT::default();
+        }
+        RECT {
+            left: left.saturating_sub(2),
+            top: top.saturating_sub(2),
+            right: right.saturating_add(2),
+            bottom: bottom.saturating_add(2),
+        }
+    }
+
+    /// L0 hardware (layered Direct2D fallback) candidate draw path. Frameless by
+    /// construction: a soft selected-row wash plus text; no card background, no
+    /// border/stroke, no focus or cursor call.
+    fn draw_candidate_ink_d2d(
+        painter: &crate::overlay_d2d::D2dPainter,
+        plan: &crate::spatial_ink::CandidateInkPlan,
+    ) {
+        use crate::overlay_d2d::rectf_pub;
+        use crate::spatial_ink::CandidateInkDraw;
+        for draw in &plan.draws {
+            match draw {
+                CandidateInkDraw::Highlight { rect, rgb, alpha, radius } => {
+                    painter.rounded_fill(
+                        rectf_pub(rect.left, rect.top, rect.right, rect.bottom),
+                        *radius,
+                        *rgb,
+                        *alpha,
+                    );
+                }
+                CandidateInkDraw::Text { rect, text, rgb, alpha, size_dips, weight } => {
+                    painter.text_with_streaming_style(
+                        text,
+                        rectf_pub(rect.left, rect.top, rect.right, rect.bottom),
+                        *rgb,
+                        *alpha,
+                        false,
+                        candidate_draw_text_style(*size_dips, *weight),
+                    );
+                }
+            }
+        }
+    }
+
+    /// L0 primary DirectComposition main-surface candidate draw path.
+    fn draw_candidate_ink_dcomp(
+        pipeline: &crate::overlay_dcomp::DcompPipeline,
+        plan: &crate::spatial_ink::CandidateInkPlan,
+    ) {
+        use crate::overlay_dcomp::rectf;
+        use crate::spatial_ink::CandidateInkDraw;
+        for draw in &plan.draws {
+            match draw {
+                CandidateInkDraw::Highlight { rect, rgb, alpha, radius } => {
+                    pipeline.rounded_fill(
+                        rectf(rect.left, rect.top, rect.right, rect.bottom),
+                        *radius,
+                        *rgb,
+                        *alpha,
+                    );
+                }
+                CandidateInkDraw::Text { rect, text, rgb, alpha, size_dips, weight } => {
+                    pipeline.text_with_streaming_style(
+                        text,
+                        rectf(rect.left, rect.top, rect.right, rect.bottom),
+                        *rgb,
+                        *alpha,
+                        false,
+                        candidate_draw_text_style(*size_dips, *weight),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Software-fallback candidate draw path (mirrors composite_patch's CPU
+    /// text mask + rounded wash so the layered fallback never loses candidates).
+    fn draw_candidate_ink_cpu(
+        surface: &mut FrameSurface,
+        plan: &crate::spatial_ink::CandidateInkPlan,
+    ) {
+        use crate::spatial_ink::CandidateInkDraw;
+        for draw in &plan.draws {
+            match draw {
+                CandidateInkDraw::Highlight { rect, rgb, alpha, radius } => {
+                    let r = RECT {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    };
+                    surface.rounded_rect(&r, (*radius).round().max(1.0) as i32, *rgb, *alpha);
+                }
+                CandidateInkDraw::Text { rect, text, rgb, alpha, .. } => {
+                    let r = RECT {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    };
+                    composite_text_mask_text(surface, text, &r, *rgb, *alpha);
                 }
             }
         }
@@ -2488,6 +2636,9 @@ mod platform {
             const { std::cell::RefCell::new(None) };
         static DCOMP_INIT_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static DCOMP_LAST_DROP_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// True when the last DComp frame left candidate ink on the L0 main
+        /// surface; the next frame must clear it even with no candidate plan.
+        static CANDIDATE_MAIN_SURFACE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
@@ -2714,16 +2865,42 @@ mod platform {
                         }
                     }
                 }
+                let candidate_plan = crate::spatial_ink::candidate_ink_plan_current(
+                    GetDpiForWindow(hwnd) as u32,
+                    crate::ime_candidate::ImeRect::new(0, 0, width, height),
+                );
                 let mut first_glint_skipped = false;
                 // Per-anchor visual tree (issue #68 upgrade 1): every patch owns a
                 // dedicated visual + small swapchain. Content-identical moves are
                 // SetOffset-only compositor slides; only changed content redraws.
                 let mut all_ok = true;
-                if !pipeline.main_surface_cleared() {
-                    // Blank the legacy full-surface ink frame exactly once — after
-                    // that it presents nothing and all ink lives on patch visuals.
-                    if pipeline.begin_frame() && pipeline.end_frame(&[]) {
-                        pipeline.set_main_surface_cleared();
+                let candidate_was_on_surface =
+                    CANDIDATE_MAIN_SURFACE_ACTIVE.with(|active| active.get());
+                if !pipeline.main_surface_cleared()
+                    || candidate_plan.is_some()
+                    || candidate_was_on_surface
+                {
+                    // The main swapchain is blanked once for legacy ink and then stays
+                    // silent; TSF candidates reuse it when active (cleared + redrawn
+                    // per frame) and it is cleared again once the plan disappears.
+                    let main_ok = if pipeline.begin_frame() {
+                        if let Some(plan) = candidate_plan.as_ref() {
+                            draw_candidate_ink_dcomp(pipeline, plan);
+                        }
+                        let dirty: Vec<RECT> = candidate_plan
+                            .as_ref()
+                            .map(|plan| vec![candidate_ink_dirty_rect(plan)])
+                            .unwrap_or_default();
+                        pipeline.end_frame(&dirty)
+                    } else {
+                        false
+                    };
+                    if main_ok {
+                        if candidate_plan.is_none() && !pipeline.main_surface_cleared() {
+                            pipeline.set_main_surface_cleared();
+                        }
+                        CANDIDATE_MAIN_SURFACE_ACTIVE
+                            .with(|active| active.set(candidate_plan.is_some()));
                     } else {
                         all_ok = false;
                     }
@@ -2785,12 +2962,15 @@ mod platform {
                     drop(borrow);
                     *slot.borrow_mut() = None;
                     DCOMP_LAST_DROP_MS.with(|c| c.set(now_ms()));
+                    CANDIDATE_MAIN_SURFACE_ACTIVE.with(|active| active.set(false));
                     false
                 }
             });
             if dcomp_ok {
                 return;
             }
+            // The DComp main surface is gone: the layered fallback owns the frame.
+            CANDIDATE_MAIN_SURFACE_ACTIVE.with(|active| active.set(false));
             restore_layered_style(hwnd);
 
             // The full-virtual-screen 32bpp DIB (~66MB at 4K) is only needed for the
@@ -2814,6 +2994,13 @@ mod platform {
             // antialiased into the same premultiplied DIB. The painter is confined to
             // the overlay thread and lazily created once; device loss or init failure
             // drops to the software rasterizer so the overlay can never go dark.
+            // TSF candidate plan for this frame (None unless ink is active and the
+            // published snapshot has entries): consumed by both the D2D and CPU
+            // paths below in the same overlay-client coordinate space.
+            let candidate_plan = crate::spatial_ink::candidate_ink_plan_current(
+                GetDeviceCaps(Some(backbuffer.memdc), LOGPIXELSY) as u32,
+                crate::ime_candidate::ImeRect::new(0, 0, width, height),
+            );
             let painted_d2d = D2D_PAINTER.with(|slot| {
                 let ready = D2D_INIT_ATTEMPTED.with(|attempted| {
                     if attempted.get() {
@@ -2837,6 +3024,9 @@ mod platform {
                         let key = patch_content_key(patch, version);
                         composite_patch_d2d(painter, patch, origin_x, origin_y, key);
                     }
+                    if let Some(plan) = candidate_plan.as_ref() {
+                        draw_candidate_ink_d2d(painter, plan);
+                    }
                 })
             });
             if !painted_d2d {
@@ -2849,6 +3039,9 @@ mod platform {
                 };
                 for patch in patches.iter() {
                     composite_patch(&mut surface, patch, origin_x, origin_y);
+                }
+                if let Some(plan) = candidate_plan.as_ref() {
+                    draw_candidate_ink_cpu(&mut surface, plan);
                 }
             }
             let dst_point = POINT { x: origin_x, y: origin_y };

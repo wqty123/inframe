@@ -44,6 +44,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::ime_candidate::{CandidateEntrySnapshot, CandidateWindowSnapshot, ImeRect};
+
 /// Idle fuse shared with the claim snapshot (`claims::INK_IDLE_TTL_MS`).
 pub use crate::claims::INK_IDLE_TTL_MS;
 
@@ -251,9 +253,273 @@ fn ink_clear_points() -> bool {
     if let Ok(mut pts) = INK_POINTS.lock() {
         let had = !pts.is_empty();
         pts.clear();
+        // Ink is no longer open: stale candidates must never leak into a later
+        // activation (the draw path also gates on `ink_active()`).
+        clear_candidate_snapshot();
         return had;
     }
     false
+}
+
+
+// ---------------------------------------------------------------------------
+// Frameless L0 TSF candidate rendering contract (issue #132/#96)
+// ---------------------------------------------------------------------------
+// The tracker in `ime_candidate` publishes an owned, read-only
+// `CandidateWindowSnapshot`; the host pushes it here with
+// `set_candidate_snapshot(CandidateUiElementSink::snapshot())` after each
+// Begin/Update/sync and clears it with `None` on End. `spatial_ink` turns the
+// snapshot into *draw instructions only* — overlay.rs consumes them in the real
+// L0 draw path (DirectComposition main surface, Direct2D fallback and the
+// software fallback). Frameless by construction: there are no card/background
+// or border instructions, only a soft selected-row wash plus text runs — and
+// nothing in this path focuses a window, moves the caret or the mouse cursor.
+//
+// Nothing is produced unless ink is active AND the snapshot has candidate
+// entries on the current page; inactive/empty is `None` (zero draw
+// instructions, zero allocations on the overlay draw path).
+
+static CANDIDATE_SNAPSHOT: std::sync::Mutex<Option<CandidateWindowSnapshot>> =
+    std::sync::Mutex::new(None);
+
+/// Publish the latest read-only TSF candidate snapshot for the L0 draw path.
+/// Pass `None` when the candidate UI element ends. Never focuses anything.
+pub fn set_candidate_snapshot(snapshot: Option<CandidateWindowSnapshot>) {
+    match CANDIDATE_SNAPSHOT.lock() {
+        Ok(mut slot) => *slot = snapshot,
+        Err(poisoned) => *poisoned.into_inner() = snapshot,
+    }
+    crate::overlay::request_repaint();
+}
+
+fn clear_candidate_snapshot() {
+    if let Ok(mut slot) = CANDIDATE_SNAPSHOT.lock() {
+        *slot = None;
+    }
+}
+
+/// One frameless L0 draw instruction. Rects are overlay-client physical pixels,
+/// the same coordinate space as `CandidateWindowSnapshot::client_rect`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CandidateInkDraw {
+    /// Soft wash behind the selected row (never a card background or border).
+    Highlight { rect: ImeRect, rgb: [u8; 3], alpha: f32, radius: f32 },
+    /// One candidate text run. `weight`/`size_dips` route through
+    /// `TextFormatCache::style_key` -> a per-style `TextFormatKey` (selected rows
+    /// use a distinct weight, so they never share the normal format).
+    Text {
+        rect: ImeRect,
+        text: String,
+        rgb: [u8; 3],
+        alpha: f32,
+        size_dips: f32,
+        weight: u32,
+    },
+}
+
+impl CandidateInkDraw {
+    pub(crate) fn rect(&self) -> ImeRect {
+        match self {
+            CandidateInkDraw::Highlight { rect, .. } => *rect,
+            CandidateInkDraw::Text { rect, .. } => *rect,
+        }
+    }
+}
+
+/// Client-relative layout produced for the L0 draw path this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CandidateInkPlan {
+    pub dpi: u32,
+    pub draws: Vec<CandidateInkDraw>,
+}
+
+const CANDIDATE_FONT_SIZE_DIPS: f32 = 15.0;
+const CANDIDATE_ROW_HEIGHT_DIPS: f32 = 30.0;
+const CANDIDATE_ROW_GAP_DIPS: f32 = 2.0;
+const CANDIDATE_PAD_X_DIPS: f32 = 10.0;
+const CANDIDATE_ANCHOR_GAP_DIPS: f32 = 4.0;
+const CANDIDATE_MIN_WIDTH_DIPS: f32 = 96.0;
+const CANDIDATE_MAX_WIDTH_DIPS: f32 = 420.0;
+const CANDIDATE_HIGHLIGHT_RADIUS_DIPS: f32 = 6.0;
+const CANDIDATE_TEXT_WEIGHT: u32 = 400;
+const CANDIDATE_SELECTED_WEIGHT: u32 = 700;
+const CANDIDATE_HIGHLIGHT_RGB: [u8; 3] = [255, 255, 255];
+const CANDIDATE_HIGHLIGHT_ALPHA: f32 = 0.18;
+const CANDIDATE_TEXT_RGB: [u8; 3] = [250, 250, 250];
+const CANDIDATE_TEXT_ALPHA: f32 = 0.92;
+const CANDIDATE_SELECTED_TEXT_RGB: [u8; 3] = [255, 255, 255];
+const CANDIDATE_SELECTED_TEXT_ALPHA: f32 = 1.0;
+
+/// Same normalization as `text_format_cache::normalize_dpi` (that module is
+/// Windows-only, while this planning code must build everywhere).
+fn candidate_dpi(dpi: u32) -> u32 {
+    if dpi == 0 {
+        96
+    } else {
+        dpi.clamp(48, 480)
+    }
+}
+
+fn candidate_px(dips: f32, dpi: u32) -> i32 {
+    ((dips * dpi as f32) / 96.0).round().max(1.0) as i32
+}
+
+/// Cheap deterministic advance estimate for the 15 DIP candidate font: full
+/// width for CJK ideographs, narrow for whitespace, otherwise Latin-ish.
+fn candidate_text_width_px(text: &str, dpi: u32) -> i32 {
+    let ems: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            ' ' | '\t' => 0.30,
+            ch if (ch as u32) >= 0x2E80 => 1.0,
+            _ => 0.58,
+        })
+        .sum();
+    ((ems * CANDIDATE_FONT_SIZE_DIPS * dpi as f32) / 96.0).ceil() as i32
+}
+
+/// Pure, deterministic candidate layout for one frame. Returns `None` (zero draw
+/// instructions) unless ink is active, the snapshot carries a placement rect,
+/// and at least one non-empty candidate is on the visible page. Geometry is
+/// placed just below `client_rect` (flipping above when that fits better) and
+/// every instruction rect is clamped to `bounds` (the overlay client).
+pub(crate) fn candidate_ink_plan(
+    snapshot: &CandidateWindowSnapshot,
+    ink_is_active: bool,
+    dpi: u32,
+    bounds: ImeRect,
+) -> Option<CandidateInkPlan> {
+    if !ink_is_active {
+        return None;
+    }
+    let bounds = bounds.normalized();
+    if bounds.is_empty() {
+        return None;
+    }
+    let anchor = snapshot.client_rect?.normalized().clamp_to(bounds);
+    let entries: Vec<&CandidateEntrySnapshot> = snapshot
+        .current_page_entries()
+        .filter(|entry| !entry.text.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let dpi = candidate_dpi(dpi);
+    let row_height = candidate_px(CANDIDATE_ROW_HEIGHT_DIPS, dpi);
+    let row_gap = candidate_px(CANDIDATE_ROW_GAP_DIPS, dpi);
+    let anchor_gap = candidate_px(CANDIDATE_ANCHOR_GAP_DIPS, dpi);
+    let pad_x = candidate_px(CANDIDATE_PAD_X_DIPS, dpi);
+    let min_width = candidate_px(CANDIDATE_MIN_WIDTH_DIPS, dpi);
+    let max_width = candidate_px(CANDIDATE_MAX_WIDTH_DIPS, dpi);
+    let widest = entries
+        .iter()
+        .map(|entry| candidate_text_width_px(&entry.text, dpi))
+        .max()
+        .unwrap_or(0);
+    let width = widest
+        .saturating_add(pad_x.saturating_mul(2))
+        .max(min_width)
+        .min(max_width)
+        .min(bounds.width());
+    if width <= 0 {
+        return None;
+    }
+    let step = row_height.saturating_add(row_gap);
+    let total_height = (entries.len() as i32)
+        .saturating_mul(step)
+        .saturating_sub(row_gap);
+    let below_top = anchor.bottom.saturating_add(anchor_gap);
+    let below_room = bounds.bottom.saturating_sub(below_top).max(0);
+    let above_bottom = anchor.top.saturating_sub(anchor_gap);
+    let above_room = above_bottom.saturating_sub(bounds.top).max(0);
+    let top = if below_room >= total_height {
+        below_top
+    } else if above_room >= total_height {
+        above_bottom.saturating_sub(total_height)
+    } else if below_room >= above_room {
+        below_top
+    } else {
+        above_bottom.saturating_sub(total_height).max(bounds.top)
+    };
+    let left = anchor.left.clamp(
+        bounds.left,
+        bounds.right.saturating_sub(width).max(bounds.left),
+    );
+    let pad_y = (row_height / 6).max(1);
+    let radius = (CANDIDATE_HIGHLIGHT_RADIUS_DIPS * dpi as f32 / 96.0)
+        .round()
+        .max(1.0);
+    let mut draws = Vec::with_capacity(entries.len() * 2);
+    for (index, entry) in entries.iter().enumerate() {
+        let y = top.saturating_add((index as i32).saturating_mul(step));
+        let row = ImeRect::new(
+            left,
+            y,
+            left.saturating_add(width),
+            y.saturating_add(row_height),
+        )
+        .clamp_to(bounds);
+        // Skip rows the screen edge clips below half a line (partial glyphs).
+        if row.height() < row_height / 2 || row.is_empty() {
+            continue;
+        }
+        let selected = entry.selected || entry.index == snapshot.selected_index;
+        if selected {
+            draws.push(CandidateInkDraw::Highlight {
+                rect: row,
+                rgb: CANDIDATE_HIGHLIGHT_RGB,
+                alpha: CANDIDATE_HIGHLIGHT_ALPHA,
+                radius,
+            });
+        }
+        let text_left = row.left.saturating_add(pad_x).min(row.right);
+        let text_right = row.right.saturating_sub(pad_x).max(text_left);
+        let text_top = row.top.saturating_add(pad_y).min(row.bottom);
+        let text_bottom = row.bottom.saturating_sub(pad_y).max(text_top);
+        let text_rect = ImeRect::new(text_left, text_top, text_right, text_bottom);
+        if text_rect.is_empty() {
+            continue;
+        }
+        draws.push(CandidateInkDraw::Text {
+            rect: text_rect,
+            text: entry.text.clone(),
+            rgb: if selected {
+                CANDIDATE_SELECTED_TEXT_RGB
+            } else {
+                CANDIDATE_TEXT_RGB
+            },
+            alpha: if selected {
+                CANDIDATE_SELECTED_TEXT_ALPHA
+            } else {
+                CANDIDATE_TEXT_ALPHA
+            },
+            size_dips: CANDIDATE_FONT_SIZE_DIPS,
+            weight: if selected {
+                CANDIDATE_SELECTED_WEIGHT
+            } else {
+                CANDIDATE_TEXT_WEIGHT
+            },
+        });
+    }
+    if draws.is_empty() {
+        None
+    } else {
+        Some(CandidateInkPlan { dpi, draws })
+    }
+}
+
+/// Draw path entry point: read the published snapshot only when ink is active.
+/// Inactive ink or an empty/unpublished snapshot is `None` — the overlay does no
+/// candidate work and emits zero draw instructions for the frame.
+pub(crate) fn candidate_ink_plan_current(dpi: u32, bounds: ImeRect) -> Option<CandidateInkPlan> {
+    if !ink_active() {
+        return None;
+    }
+    let snapshot = match CANDIDATE_SNAPSHOT.lock() {
+        Ok(slot) => slot.clone()?,
+        Err(poisoned) => poisoned.into_inner().clone()?,
+    };
+    candidate_ink_plan(&snapshot, true, dpi, bounds)
 }
 
 fn anchor_distance_exceeded(last: (i32, i32), current: (i32, i32), threshold: i32) -> bool {
@@ -1060,5 +1326,239 @@ mod tests {
         assert_eq!(ink_composition_screen_rect(), rects.last().copied(), "line width is reflected");
         let _ = ink_clear_points();
         assert!(ink_composition_screen_rect().is_none());
+    }
+
+    fn candidate_snapshot(
+        composition: (i32, i32, i32, i32),
+        candidates: &[&str],
+        selected_index: usize,
+    ) -> CandidateWindowSnapshot {
+        let mut tracker = crate::ime_candidate::CandidateWindowTracker::new(
+            0x1234,
+            ImeRect::new(0, 0, 1920, 1080),
+            (0, 0),
+        );
+        tracker.set_active_composition(ImeRect::new(
+            composition.0,
+            composition.1,
+            composition.2,
+            composition.3,
+        ));
+        tracker.begin_ui_element(7);
+        tracker.set_candidates(
+            candidates.iter().map(|text| text.to_string()).collect(),
+            selected_index,
+        );
+        tracker.snapshot()
+    }
+
+    fn candidate_rect_within(inner: ImeRect, outer: ImeRect) -> bool {
+        inner.left >= outer.left
+            && inner.top >= outer.top
+            && inner.right <= outer.right
+            && inner.bottom <= outer.bottom
+    }
+
+    fn candidate_texts(plan: &CandidateInkPlan) -> Vec<&str> {
+        plan.draws
+            .iter()
+            .filter_map(|draw| match draw {
+                CandidateInkDraw::Text { text, .. } => Some(text.as_str()),
+                CandidateInkDraw::Highlight { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn candidate_ink_plan_is_frameless_and_highlights_the_selected_entry() {
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["你好", "世界", "再见"], 1);
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let plan = candidate_ink_plan(&snapshot, true, 96, bounds).expect("active candidates lay out");
+        assert_eq!(plan.dpi, 96);
+        assert_eq!(candidate_texts(&plan), vec!["你好", "世界", "再见"]);
+        assert!(
+            plan.draws.iter().all(|draw| candidate_rect_within(draw.rect(), bounds)),
+            "every instruction must stay inside the overlay client"
+        );
+        assert!(
+            plan.draws.iter().all(|draw| draw.rect().top >= 264),
+            "the list is placed next to client_rect (below its bottom edge)"
+        );
+        // Frameless ink style: the only filled shape is the selected-row wash;
+        // there is no list-wide card background and no border/stroke instruction.
+        let highlights: Vec<(ImeRect, f32)> = plan
+            .draws
+            .iter()
+            .filter_map(|draw| match draw {
+                CandidateInkDraw::Highlight { rect, alpha, .. } => Some((*rect, *alpha)),
+                CandidateInkDraw::Text { .. } => None,
+            })
+            .collect();
+        assert_eq!(highlights.len(), 1, "only the selected row is washed");
+        assert!(highlights[0].1 > 0.0 && highlights[0].1 < 1.0, "soft translucent wash");
+        let mut selected_rect = None;
+        let mut normal_rect = None;
+        for draw in &plan.draws {
+            if let CandidateInkDraw::Text { text, rect, weight, size_dips, .. } = draw {
+                assert_eq!(*size_dips, CANDIDATE_FONT_SIZE_DIPS);
+                if text == "世界" {
+                    assert_eq!(*weight, CANDIDATE_SELECTED_WEIGHT);
+                    selected_rect = Some(*rect);
+                } else {
+                    assert_eq!(*weight, CANDIDATE_TEXT_WEIGHT);
+                    normal_rect.get_or_insert(*rect);
+                }
+            }
+        }
+        let selected_rect = selected_rect.expect("selected text draw");
+        let normal_rect = normal_rect.expect("normal text draw");
+        assert!(
+            selected_rect.top > normal_rect.top,
+            "selected entry is the second row"
+        );
+        let wash = highlights[0].0;
+        assert!(wash.left <= selected_rect.left && wash.top <= selected_rect.top);
+        assert!(wash.right >= selected_rect.right && wash.bottom >= selected_rect.bottom);
+        assert_ne!(wash.top, normal_rect.top, "only the selected row is highlighted");
+    }
+
+    #[test]
+    fn inactive_or_empty_candidates_emit_zero_draw_instructions() {
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["a", "b"], 0);
+        assert!(
+            candidate_ink_plan(&snapshot, false, 96, bounds).is_none(),
+            "inactive ink must emit zero draw instructions even with entries"
+        );
+
+        let mut idle = crate::ime_candidate::CandidateWindowTracker::new(
+            0x1234,
+            ImeRect::new(0, 0, 1920, 1080),
+            (0, 0),
+        );
+        idle.set_active_composition(ImeRect::new(300, 200, 420, 264));
+        idle.begin_ui_element(1);
+        assert!(idle.snapshot().entries.is_empty());
+        assert!(candidate_ink_plan(&idle.snapshot(), true, 96, bounds).is_none());
+
+        // Candidates without a begun UI element have no placement.client_rect.
+        let mut no_placement = crate::ime_candidate::CandidateWindowTracker::new(
+            0x1234,
+            ImeRect::new(0, 0, 1920, 1080),
+            (0, 0),
+        );
+        no_placement.set_active_composition(ImeRect::new(300, 200, 420, 264));
+        no_placement.set_candidates(vec!["a".to_string()], 0);
+        let snapshot = no_placement.snapshot();
+        assert!(snapshot.client_rect.is_none());
+        assert!(candidate_ink_plan(&snapshot, true, 96, bounds).is_none());
+        assert!(candidate_ink_plan(&snapshot, true, 96, ImeRect::default()).is_none());
+    }
+
+    #[test]
+    fn candidate_draw_path_requires_active_ink_and_a_published_snapshot() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        let _ = ink_clear_points();
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["甲", "乙"], 0);
+        set_candidate_snapshot(Some(snapshot));
+        assert!(
+            candidate_ink_plan_current(96, bounds).is_none(),
+            "inactive ink: the draw path produces no candidate work"
+        );
+        ink_set_active(true);
+        assert!(candidate_ink_plan_current(96, bounds).is_some());
+        ink_set_active(false);
+        assert!(candidate_ink_plan_current(96, bounds).is_none());
+        set_candidate_snapshot(None);
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn candidate_ink_plan_scales_with_dpi_and_clamps_to_screen_bounds() {
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["候选一", "候选二"], 0);
+        let height_at = |dpi: u32| {
+            let plan = candidate_ink_plan(&snapshot, true, dpi, bounds).unwrap();
+            assert_eq!(plan.dpi, dpi);
+            plan.draws
+                .iter()
+                .find_map(|draw| match draw {
+                    CandidateInkDraw::Highlight { rect, .. } => Some(rect.height()),
+                    CandidateInkDraw::Text { .. } => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(height_at(96), 30);
+        assert_eq!(height_at(144), 45);
+        assert_eq!(height_at(192), 60);
+        // Bogus DPI falls back like the text format cache, never a zero-size layout.
+        assert_eq!(candidate_ink_plan(&snapshot, true, 0, bounds).unwrap().dpi, 96);
+
+        // Near the bottom-right screen corner the block flips above the anchor
+        // and is shifted left so nothing escapes the overlay client.
+        let edge = candidate_snapshot((1850, 1040, 1900, 1070), &["一", "二", "三"], 1);
+        for dpi in [96, 144, 192] {
+            let plan = candidate_ink_plan(&edge, true, dpi, bounds).unwrap();
+            assert!(
+                plan.draws.iter().all(|draw| candidate_rect_within(draw.rect(), bounds)),
+                "dpi {dpi}: clipped instructions escape the screen"
+            );
+            assert!(plan.draws.iter().all(|draw| !draw.rect().is_empty()));
+            assert!(plan.draws.iter().any(|draw| matches!(draw, CandidateInkDraw::Highlight { .. })));
+        }
+
+        // A short, narrow client (e.g. a scaled remote session) clips whole rows
+        // instead of drawing partially off-screen glyphs.
+        let small = ImeRect::new(0, 0, 240, 120);
+        let cramped = candidate_snapshot((200, 40, 230, 70), &["一", "二", "三", "四", "五"], 0);
+        let plan = candidate_ink_plan(&cramped, true, 96, small).unwrap();
+        assert!(plan.draws.iter().all(|draw| candidate_rect_within(draw.rect(), small)));
+        assert!(plan.draws.iter().all(|draw| !draw.rect().is_empty()));
+
+        // Negative-origin secondary monitor client bounds still clamp.
+        let negative = ImeRect::new(-1920, 0, 0, 1080);
+        let plan = candidate_ink_plan(&snapshot, true, 96, negative).unwrap();
+        assert!(plan.draws.iter().all(|draw| candidate_rect_within(draw.rect(), negative)));
+    }
+
+    #[test]
+    fn candidate_ink_plan_only_lays_out_the_current_page_entries() {
+        let mut tracker = crate::ime_candidate::CandidateWindowTracker::new(
+            0x1234,
+            ImeRect::new(0, 0, 1920, 1080),
+            (0, 0),
+        );
+        tracker.set_active_composition(ImeRect::new(300, 200, 420, 264));
+        tracker.begin_ui_element(7);
+        assert!(tracker.set_page_size(2));
+        tracker.set_candidates(
+            vec!["甲".into(), "乙".into(), "丙".into(), "丁".into(), "戊".into()],
+            3,
+        );
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.current_page_entries().count(), 2);
+        let plan = candidate_ink_plan(&snapshot, true, 96, ImeRect::new(0, 0, 1920, 1080)).unwrap();
+        assert_eq!(candidate_texts(&plan), vec!["丙", "丁"]);
+        assert_eq!(
+            plan.draws
+                .iter()
+                .filter(|draw| matches!(draw, CandidateInkDraw::Highlight { .. }))
+                .count(),
+            1,
+            "selected_index 3 is on this page and is highlighted"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_selected_style_uses_a_distinct_text_format_key() {
+        use crate::text_format_cache::TextFormatKey;
+        let normal = TextFormatKey::new(96, 150, CANDIDATE_TEXT_WEIGHT, 0, 0);
+        let selected = TextFormatKey::new(96, 150, CANDIDATE_SELECTED_WEIGHT, 0, 0);
+        assert_eq!(selected.size_dips(), CANDIDATE_FONT_SIZE_DIPS);
+        assert_ne!(normal, selected, "selected and normal rows must not share a TextFormatKey");
+        assert_ne!(selected, TextFormatKey::new(144, 150, CANDIDATE_SELECTED_WEIGHT, 0, 0));
     }
 }
