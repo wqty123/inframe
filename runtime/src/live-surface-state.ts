@@ -135,28 +135,37 @@ type DependencyAst =
 
 interface DependencyToken { readonly kind: 'number' | 'ident' | 'op' | 'end'; readonly text: string; readonly value?: number }
 
+// Round25 proposal 40: sticky tokenizer regexes avoid the per-token substring
+// slice (plus anchored exec) that used to allocate on every parse.
+const DEPENDENCY_NUMBER_TOKEN = /(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y;
+const DEPENDENCY_IDENT_TOKEN = /[A-Za-z_][A-Za-z0-9_]*/y;
+function isDependencyDigit(code: number): boolean { return code >= 48 && code <= 57; }
+function isDependencyIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
 function tokenizeDependency(expression: string): DependencyToken[] {
   const tokens: DependencyToken[] = [];
   let i = 0;
   while (i < expression.length) {
     const ch = expression[i]!;
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i += 1; continue; }
-    const isDigit = ch >= '0' && ch <= '9';
-    const next = expression[i + 1];
-    if (isDigit || (ch === '.' && next !== undefined && next >= '0' && next <= '9')) {
-      const match = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(expression.slice(i));
+    const code = expression.charCodeAt(i);
+    if (isDependencyDigit(code) || (ch === '.' && i + 1 < expression.length && isDependencyDigit(expression.charCodeAt(i + 1)))) {
+      DEPENDENCY_NUMBER_TOKEN.lastIndex = i;
+      const match = DEPENDENCY_NUMBER_TOKEN.exec(expression);
       if (!match) throw new Error('invalid number at offset ' + i);
       const value = Number(match[0]);
       if (!Number.isFinite(value)) throw new Error('non-finite numeric literal');
       tokens.push({ kind: 'number', text: match[0], value });
-      i += match[0].length;
+      i = DEPENDENCY_NUMBER_TOKEN.lastIndex;
       continue;
     }
-    if (/[A-Za-z_]/.test(ch)) {
-      const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(expression.slice(i));
+    if (isDependencyIdentStart(code)) {
+      DEPENDENCY_IDENT_TOKEN.lastIndex = i;
+      const match = DEPENDENCY_IDENT_TOKEN.exec(expression);
       if (!match) throw new Error('invalid identifier at offset ' + i);
       tokens.push({ kind: 'ident', text: match[0] });
-      i += match[0].length;
+      i = DEPENDENCY_IDENT_TOKEN.lastIndex;
       continue;
     }
     if ('+-*/(),.'.includes(ch)) { tokens.push({ kind: 'op', text: ch }); i += 1; continue; }
@@ -274,6 +283,308 @@ function parseDependency(expression: string): DependencyAst {
   return ast;
 }
 
+type DependencyInstruction =
+  | { readonly kind: 'number'; readonly value: number }
+  | { readonly kind: 'ref'; readonly name: string; readonly dependency: number }
+  | { readonly kind: 'unary'; readonly op: '+' | '-' }
+  | { readonly kind: 'binary'; readonly op: '+' | '-' | '*' | '/' }
+  | { readonly kind: 'call'; readonly name: 'min' | 'max' | 'clamp'; readonly args: number };
+
+interface CompiledDependencyProgram { readonly code: readonly DependencyInstruction[] }
+
+/** Round25 proposal 40: one compiled, immutable-by-convention dependency graph per
+ * dependencies object identity. Compilation keeps the ASTs, a deterministic
+ * topological name order and flat postfix programs, so a 60/120Hz state update never
+ * tokenises, parses or recurses through the DAG again. The raw name/expression
+ * snapshot is validated on every lookup (cheap reference comparisons) because a
+ * caller can still mutate an unfrozen dependencies object in place. */
+interface CompiledDependencyGraph {
+  readonly names: readonly string[];
+  readonly expressions: readonly unknown[];
+  readonly asts: readonly DependencyAst[];
+  readonly order: readonly string[];
+  readonly programs: readonly CompiledDependencyProgram[];
+  readonly topoPosition: readonly number[];
+  readonly maxStack: number;
+  readonly error?: string;
+}
+
+const dependencyGraphCache = new WeakMap<object, CompiledDependencyGraph>();
+let dependencyGraphCompilations = 0;
+let dependencyGraphCacheHits = 0;
+let dependencyGraphCacheMisses = 0;
+
+export interface LiveSurfaceDependencyDiagnostics {
+  readonly compilations: number;
+  readonly cacheHits: number;
+  readonly cacheMisses: number;
+}
+
+/** Compilation counters for the dependency WeakMap cache (tests/diagnostics only). */
+export function getLiveSurfaceDependencyDiagnostics(): LiveSurfaceDependencyDiagnostics {
+  return {
+    compilations: dependencyGraphCompilations,
+    cacheHits: dependencyGraphCacheHits,
+    cacheMisses: dependencyGraphCacheMisses,
+  };
+}
+
+export function resetLiveSurfaceDependencyDiagnostics(): void {
+  dependencyGraphCompilations = 0;
+  dependencyGraphCacheHits = 0;
+  dependencyGraphCacheMisses = 0;
+}
+
+function collectDependencyRefs(ast: DependencyAst, into: Set<string>): void {
+  switch (ast.kind) {
+    case 'number': return;
+    case 'ref': into.add(ast.name); return;
+    case 'unary': collectDependencyRefs(ast.arg, into); return;
+    case 'binary':
+      collectDependencyRefs(ast.left, into);
+      collectDependencyRefs(ast.right, into);
+      return;
+    case 'call': for (const arg of ast.args) collectDependencyRefs(arg, into); return;
+  }
+}
+
+function failedDependencyGraph(names: readonly string[], expressions: readonly unknown[], error: string): CompiledDependencyGraph {
+  return { names, expressions, asts: [], order: [], programs: [], topoPosition: [], maxStack: 0, error };
+}
+
+function compileDependencyGraph(dependencies: LiveSurfaceDependencyMap): CompiledDependencyGraph {
+  const raw: unknown = dependencies;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return failedDependencyGraph([], [], 'dependencies must be an object');
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  const names = entries.map(([name]) => name);
+  const expressions = entries.map(([, expression]) => expression);
+  try {
+    if (entries.length > MAX_DEPENDENCIES) throw new Error('at most ' + MAX_DEPENDENCIES + ' dependencies are allowed');
+    const asts: DependencyAst[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const expression = entries[i]![1];
+      if (typeof expression !== 'string') {
+        throw new Error('dependency ' + JSON.stringify(entries[i]![0]) + ' must be a string expression');
+      }
+      asts.push(parseDependency(expression));
+    }
+    const declarationIndex = new Map<string, number>();
+    for (let i = 0; i < names.length; i += 1) declarationIndex.set(names[i]!, i);
+    const dependents: number[][] = names.map(() => []);
+    const indegree = new Array<number>(names.length).fill(0);
+    for (let i = 0; i < names.length; i += 1) {
+      const refs = new Set<string>();
+      collectDependencyRefs(asts[i]!, refs);
+      for (const ref of refs) {
+        const source = declarationIndex.get(ref);
+        if (source === undefined) continue;
+        dependents[source]!.push(i);
+        indegree[i] = indegree[i]! + 1;
+      }
+    }
+    const queue: number[] = [];
+    for (let i = 0; i < names.length; i += 1) if (indegree[i] === 0) queue.push(i);
+    const orderIndices: number[] = [];
+    for (let head = 0; head < queue.length; head += 1) {
+      const index = queue[head]!;
+      orderIndices.push(index);
+      for (const dependent of dependents[index]!) {
+        indegree[dependent] = indegree[dependent]! - 1;
+        if (indegree[dependent] === 0) queue.push(dependent);
+      }
+    }
+    if (orderIndices.length !== names.length) {
+      let cyclic = 0;
+      while (cyclic < names.length && indegree[cyclic] === 0) cyclic += 1;
+      throw new Error('dependency cycle at ' + JSON.stringify(names[cyclic] ?? names[0] ?? ''));
+    }
+    const order = orderIndices.map((index) => names[index]!);
+    const topoPosition = new Array<number>(names.length).fill(-1);
+    for (let position = 0; position < orderIndices.length; position += 1) {
+      topoPosition[orderIndices[position]!] = position;
+    }
+    const programs: CompiledDependencyProgram[] = [];
+    let maxStack = 1;
+    for (const index of orderIndices) {
+      const code: DependencyInstruction[] = [];
+      let depth = 0;
+      let peak = 0;
+      const emit = (ast: DependencyAst): void => {
+        switch (ast.kind) {
+          case 'number':
+            code.push({ kind: 'number', value: ast.value });
+            depth += 1;
+            if (depth > peak) peak = depth;
+            return;
+          case 'ref': {
+            const declaration = declarationIndex.get(ast.name);
+            code.push({
+              kind: 'ref',
+              name: ast.name,
+              dependency: declaration === undefined ? -1 : topoPosition[declaration]!,
+            });
+            depth += 1;
+            if (depth > peak) peak = depth;
+            return;
+          }
+          case 'unary':
+            emit(ast.arg);
+            code.push({ kind: 'unary', op: ast.op });
+            depth -= 1;
+            return;
+          case 'binary':
+            emit(ast.left);
+            emit(ast.right);
+            code.push({ kind: 'binary', op: ast.op });
+            depth -= 1;
+            return;
+          case 'call':
+            for (const arg of ast.args) emit(arg);
+            code.push({ kind: 'call', name: ast.name, args: ast.args.length });
+            depth -= ast.args.length - 1;
+            return;
+        }
+      };
+      emit(asts[index]!);
+      programs.push({ code });
+      if (peak > maxStack) maxStack = peak;
+    }
+    return { names, expressions, asts, order, programs, topoPosition, maxStack };
+  } catch (error) {
+    return failedDependencyGraph(names, expressions, error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** True when the unfrozen dependencies object still has exactly the own keys and
+ * expression values that were compiled. No snapshot copy is allocated here. */
+function dependencyGraphSnapshotMatches(graph: CompiledDependencyGraph, dependencies: unknown): boolean {
+  if (dependencies === null || typeof dependencies !== 'object' || Array.isArray(dependencies)) return false;
+  let index = 0;
+  for (const key in dependencies as Record<string, unknown>) {
+    if (!Object.prototype.hasOwnProperty.call(dependencies, key)) continue;
+    if (index >= graph.names.length || graph.names[index] !== key) return false;
+    if (graph.expressions[index] !== (dependencies as Record<string, unknown>)[key]) return false;
+    index += 1;
+  }
+  return index === graph.names.length;
+}
+
+function getCompiledDependencyGraph(dependencies: LiveSurfaceDependencyMap): CompiledDependencyGraph {
+  const key = dependencies as unknown as object;
+  const cached = dependencyGraphCache.get(key);
+  if (cached !== undefined && dependencyGraphSnapshotMatches(cached, dependencies)) {
+    dependencyGraphCacheHits += 1;
+    return cached;
+  }
+  dependencyGraphCacheMisses += 1;
+  dependencyGraphCompilations += 1;
+  const compiled = compileDependencyGraph(dependencies);
+  dependencyGraphCache.set(key, compiled);
+  return compiled;
+}
+
+function dependencyStepLimit(requested: number | undefined): number {
+  return requested !== undefined && Number.isInteger(requested) && requested > 0
+    ? Math.min(requested, MAX_DEPENDENCY_STEPS)
+    : DEFAULT_DEPENDENCY_STEPS;
+}
+
+/** Evaluate a compiled graph linearly: one pass in topological order over flat
+ * postfix instruction lists with a reusable numeric stack (no recursion, no regex,
+ * no parsing and no dynamic code execution). */
+function evaluateCompiledDependencyGraph(
+  graph: CompiledDependencyGraph,
+  inputs: Readonly<Record<string, number>>,
+  limit: number,
+  normalize?: (name: string, value: number) => number,
+): LiveSurfaceDependencyResolution {
+  let steps = 0;
+  try {
+    const derived = new Array<number>(graph.order.length);
+    const stack = new Array<number>(graph.maxStack);
+    for (let position = 0; position < graph.programs.length; position += 1) {
+      const program = graph.programs[position]!;
+      let top = 0;
+      for (let pc = 0; pc < program.code.length; pc += 1) {
+        steps += 1;
+        if (steps > limit) throw new Error('dependency step limit ' + limit + ' exceeded');
+        const instruction = program.code[pc]!;
+        switch (instruction.kind) {
+          case 'number':
+            stack[top++] = instruction.value;
+            break;
+          case 'ref': {
+            if (instruction.dependency >= 0) {
+              stack[top++] = derived[instruction.dependency]!;
+            } else {
+              const input = inputs[instruction.name];
+              if (typeof input === 'number' && Number.isFinite(input)) stack[top++] = input;
+              else throw new Error('unknown parameter ' + JSON.stringify(instruction.name));
+            }
+            break;
+          }
+          case 'unary': {
+            const value = stack[top - 1]!;
+            stack[top - 1] = instruction.op === '-' ? -value : value;
+            break;
+          }
+          case 'binary': {
+            const right = stack[--top]!;
+            const left = stack[--top]!;
+            let value: number;
+            if (instruction.op === '+') value = left + right;
+            else if (instruction.op === '-') value = left - right;
+            else if (instruction.op === '*') value = left * right;
+            else {
+              if (right === 0) throw new Error('division by zero');
+              value = left / right;
+            }
+            if (!Number.isFinite(value)) throw new Error('non-finite arithmetic result');
+            stack[top++] = value;
+            break;
+          }
+          case 'call': {
+            const start = top - instruction.args;
+            let value: number;
+            if (instruction.name === 'min') {
+              value = stack[start]!;
+              for (let k = start + 1; k < top; k += 1) value = Math.min(value, stack[k]!);
+            } else if (instruction.name === 'max') {
+              value = stack[start]!;
+              for (let k = start + 1; k < top; k += 1) value = Math.max(value, stack[k]!);
+            } else {
+              value = Math.min(Math.max(stack[start]!, stack[start + 1]!), stack[start + 2]!);
+            }
+            if (!Number.isFinite(value)) throw new Error('non-finite arithmetic result');
+            top = start;
+            stack[top++] = value;
+            break;
+          }
+        }
+      }
+      let value = stack[0]!;
+      if (normalize !== undefined) value = normalize(graph.order[position]!, value);
+      if (!Number.isFinite(value)) throw new Error('non-finite arithmetic result');
+      derived[position] = value;
+    }
+    const values: Record<string, number> = {};
+    for (let i = 0; i < graph.names.length; i += 1) {
+      const name = graph.names[i]!;
+      const value = derived[graph.topoPosition[i]!]!;
+      if (name === '__proto__') {
+        Object.defineProperty(values, name, { value, enumerable: true, writable: true, configurable: true });
+      } else {
+        values[name] = value;
+      }
+    }
+    return { ok: true, values, steps };
+  } catch (error) {
+    return { ok: false, values: {}, error: error instanceof Error ? error.message : String(error), steps };
+  }
+}
+
 /** Resolve a safe arithmetic dependency DAG. Pure and total: invalid syntax,
  * unsupported functions, unknown parameters, division by zero, non-finite
  * intermediates, cycles and the step cap are all reported as ok:false instead of
@@ -285,98 +596,68 @@ export function resolveLiveSurfaceDependencies(
   options: number | LiveSurfaceDependencyOptions = {},
 ): LiveSurfaceDependencyResolution {
   const settings: LiveSurfaceDependencyOptions = typeof options === 'number' ? { maxSteps: options } : options;
-  const requested = settings.maxSteps;
-  const limit = requested !== undefined && Number.isInteger(requested) && requested > 0
-    ? Math.min(requested, MAX_DEPENDENCY_STEPS)
-    : DEFAULT_DEPENDENCY_STEPS;
-  let steps = 0;
+  const limit = dependencyStepLimit(settings.maxSteps);
   try {
-    const entries = Object.entries(dependencies);
-    if (entries.length > MAX_DEPENDENCIES) throw new Error('at most ' + MAX_DEPENDENCIES + ' dependencies are allowed');
-    const asts = new Map<string, DependencyAst>();
-    for (const [name, expression] of entries) asts.set(name, parseDependency(expression as string));
-    const memo = new Map<string, number>();
-    const visiting = new Set<string>();
-    const checked = (value: number): number => {
-      if (!Number.isFinite(value)) throw new Error('non-finite arithmetic result');
-      return value;
-    };
-    function resolve(name: string): number {
-      const cached = memo.get(name);
-      if (cached !== undefined) return cached;
-      const ast = asts.get(name);
-      if (ast === undefined) {
-        const input = inputs[name];
-        if (typeof input === 'number' && Number.isFinite(input)) return input;
-        throw new Error('unknown parameter ' + JSON.stringify(name));
-      }
-      if (visiting.has(name)) throw new Error('dependency cycle at ' + JSON.stringify(name));
-      visiting.add(name);
-      try {
-        const value = evaluate(ast);
-        const normalized = settings.normalize ? checked(settings.normalize(name, value)) : value;
-        memo.set(name, normalized);
-        return normalized;
-      } finally {
-        visiting.delete(name);
-      }
-    }
-    function evaluate(ast: DependencyAst): number {
-      steps += 1;
-      if (steps > limit) throw new Error('dependency step limit ' + limit + ' exceeded');
-      switch (ast.kind) {
-        case 'number': return ast.value;
-        case 'ref': return resolve(ast.name);
-        case 'unary': return ast.op === '-' ? -evaluate(ast.arg) : evaluate(ast.arg);
-        case 'binary': {
-          const left = evaluate(ast.left);
-          const right = evaluate(ast.right);
-          if (ast.op === '+') return checked(left + right);
-          if (ast.op === '-') return checked(left - right);
-          if (ast.op === '*') return checked(left * right);
-          if (right === 0) throw new Error('division by zero');
-          return checked(left / right);
-        }
-        case 'call': {
-          const args = ast.args.map((arg) => evaluate(arg));
-          if (ast.name === 'min') return checked(Math.min(...args));
-          if (ast.name === 'max') return checked(Math.max(...args));
-          const value = args[0]!;
-          const low = args[1]!;
-          const high = args[2]!;
-          return checked(Math.min(Math.max(value, low), high));
-        }
-        default: throw new Error('unsupported dependency expression');
-      }
-    }
-    for (const [name] of entries) resolve(name);
-    return { ok: true, values: Object.fromEntries(memo), steps };
+    if (!record(dependencies)) throw new Error('dependencies must be an object');
+    const graph = getCompiledDependencyGraph(dependencies);
+    if (graph.error !== undefined) throw new Error(graph.error);
+    return evaluateCompiledDependencyGraph(graph, inputs, limit, settings.normalize);
   } catch (error) {
-    return { ok: false, values: {}, error: error instanceof Error ? error.message : String(error), steps };
+    return { ok: false, values: {}, error: error instanceof Error ? error.message : String(error), steps: 0 };
   }
 }
 
-function readLiveSurfaceDependencies(value: unknown): { readonly dependencies?: LiveSurfaceDependencyMap; readonly error?: string } {
-  if (value === undefined) return {};
-  const raw = record(value);
-  if (!raw) return { error: 'dependencies must be an object' };
-  const dependencies: Record<string, string> = {};
-  for (const [name, expression] of Object.entries(raw)) {
-    if (typeof expression !== 'string') return { error: 'dependency ' + JSON.stringify(name) + ' must be a string expression' };
-    dependencies[name] = expression;
-  }
-  return { dependencies };
+interface LiveSurfaceLinkSnapshot {
+  readonly source: unknown;
+  readonly sliderId: unknown;
+  readonly nodeId: unknown;
+  readonly axis: unknown;
+  readonly invert: unknown;
 }
 
+interface LiveSurfaceLinkTable {
+  readonly snapshot: readonly LiveSurfaceLinkSnapshot[];
+  readonly links: readonly LiveSurfaceNodeLink[];
+}
+
+const liveSurfaceLinkTableCache = new WeakMap<object, LiveSurfaceLinkTable>();
+
+function liveSurfaceLinkTableMatches(table: LiveSurfaceLinkTable, value: readonly unknown[]): boolean {
+  if (table.snapshot.length !== value.length) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    const prior = table.snapshot[i]!;
+    if (raw !== prior.source) return false;
+    if (raw === null || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    if (item.sliderId !== prior.sliderId || item.nodeId !== prior.nodeId
+      || item.axis !== prior.axis || item.invert !== prior.invert) return false;
+  }
+  return true;
+}
+
+/** Sanitise the declared links once per links-array identity (the same array stays
+ * attached to every CoW nextOp). A snapshot check keeps an unfrozen, mutated links
+ * array from reusing a stale sanitised projection. */
 function readLiveSurfaceLinks(value: unknown): readonly LiveSurfaceNodeLink[] {
   if (!Array.isArray(value)) return [];
+  const cached = liveSurfaceLinkTableCache.get(value);
+  if (cached !== undefined && liveSurfaceLinkTableMatches(cached, value)) return cached.links;
   const links: LiveSurfaceNodeLink[] = [];
+  const snapshot: LiveSurfaceLinkSnapshot[] = [];
   for (const raw of value) {
     const item = record(raw);
+    const sliderId = item ? item.sliderId : undefined;
+    const nodeId = item ? item.nodeId : undefined;
+    snapshot.push({
+      source: raw,
+      sliderId,
+      nodeId,
+      axis: item ? item.axis : undefined,
+      invert: item ? item.invert : undefined,
+    });
     if (!item) continue;
-    const sliderId = typeof item.sliderId === 'string' ? item.sliderId : undefined;
-    const nodeId = typeof item.nodeId === 'string' ? item.nodeId : undefined;
-    if (!sliderId || !nodeId) continue;
+    if (typeof sliderId !== 'string' || !sliderId || typeof nodeId !== 'string' || !nodeId) continue;
     links.push({
       sliderId,
       nodeId,
@@ -384,6 +665,8 @@ function readLiveSurfaceLinks(value: unknown): readonly LiveSurfaceNodeLink[] {
       ...(item.invert === true ? { invert: true } : {}),
     });
   }
+  const table: LiveSurfaceLinkTable = { snapshot, links };
+  liveSurfaceLinkTableCache.set(value, table);
   return links;
 }
 
@@ -406,10 +689,17 @@ function nodeCoordinateToSlider(slider: { readonly min?: number; readonly max?: 
   return value;
 }
 
-function clampDependencyToSliders(name: string, value: number, sliders: readonly LiveSurfaceSlider[] | undefined): number {
+function clampDependencyToSliders(
+  name: string,
+  value: number,
+  sliders: readonly LiveSurfaceSlider[] | undefined,
+  indexByKey: ReadonlyMap<string, readonly number[]>,
+): number {
   let result = value;
-  for (const slider of sliders ?? []) {
-    if (liveSliderKey(slider) !== name) continue;
+  const indices = indexByKey.get(name);
+  if (indices === undefined || sliders === undefined) return result;
+  for (const index of indices) {
+    const slider = sliders[index]!;
     if (slider.min !== undefined) result = Math.max(slider.min, result);
     if (slider.max !== undefined) result = Math.min(slider.max, result);
   }
@@ -474,20 +764,94 @@ export function applyLiveSurfaceState(
 ): PaintUpsertOp {
   const spec = liveSurfaceSpec(op);
   if (!spec) return op;
-  const dependencies = readLiveSurfaceDependencies((spec as AnyRecord).dependencies);
-  if (dependencies.error) return op;
+  const rawDependencies = (spec as AnyRecord).dependencies;
+  let dependencyGraph: CompiledDependencyGraph | undefined;
+  if (rawDependencies !== undefined) {
+    if (!record(rawDependencies)) return op;
+    dependencyGraph = getCompiledDependencyGraph(rawDependencies as LiveSurfaceDependencyMap);
+    if (dependencyGraph.error !== undefined) return op;
+    if (dependencyGraph.names.length === 0) dependencyGraph = undefined;
+  }
   const links = readLiveSurfaceLinks((spec as AnyRecord).links);
   const allowDynamicNodes = options.allowDynamicNodes ?? (spec.allowDynamicNodes === true);
 
   const params = update.params ?? {};
   const originalSliders = spec.sliders;
   const originalNodes = spec.nodes;
-  const sliders = originalSliders?.map((slider) => ({ ...slider }));
-  let nodes = originalNodes?.map((node) => ({ ...node }));
-  const changedSliderKeys = new Set<string>();
+
+  // Round25 proposal 41: copy-on-write. These locals alias the input slices until a
+  // real value change forces a shallow copy; a no-op never clones sliders/nodes or
+  // semantics.parameters and returns the identical op reference.
+  let sliders: readonly LiveSurfaceSlider[] | undefined = originalSliders;
+  let nodes: readonly LiveSurfaceNode[] | undefined = originalNodes;
+  let sliderCopy: LiveSurfaceSlider[] | undefined;
+  let nodeCopy: LiveSurfaceNode[] | undefined;
+  const writableSliders = (): LiveSurfaceSlider[] => {
+    if (sliderCopy === undefined) {
+      sliderCopy = sliders === undefined ? [] : sliders.slice();
+      sliders = sliderCopy;
+    }
+    return sliderCopy;
+  };
+  const writableNodes = (): LiveSurfaceNode[] => {
+    if (nodeCopy === undefined) {
+      nodeCopy = nodes === undefined ? [] : nodes.slice();
+      nodes = nodeCopy;
+    }
+    return nodeCopy;
+  };
+
+  let changedSliderKeys: Set<string> | undefined;
+  const markSliderChanged = (key: string): void => {
+    (changedSliderKeys ??= new Set<string>()).add(key);
+  };
+  let changedNodeAxes: Map<string, { x: boolean; y: boolean }> | undefined;
+
+  // O(1) node lookup, built only when a node / link actually has to be inspected.
+  let nodeIndexById: Map<string, number> | undefined;
+  const nodeIndex = (): Map<string, number> => {
+    if (nodeIndexById === undefined) {
+      nodeIndexById = new Map<string, number>();
+      if (nodes !== undefined) {
+        for (let i = 0; i < nodes.length; i += 1) {
+          const id = nodes[i]!.id;
+          if (!nodeIndexById.has(id)) nodeIndexById.set(id, i);
+        }
+      }
+    }
+    return nodeIndexById;
+  };
+  // Link-driven lookups usually need one node per update; scan linearly in that
+  // case and only build the full map when an incoming update.nodes list (or many
+  // links) needs repeated lookups.
+  const findNodeIndex = (id: string): number | undefined => {
+    if (nodeIndexById !== undefined) return nodeIndexById.get(id);
+    if (nodes === undefined) return undefined;
+    for (let i = 0; i < nodes.length; i += 1) if (nodes[i]!.id === id) return i;
+    return undefined;
+  };
+
+  // Round25 proposal 41: one pass over the sliders builds key -> indices. Every
+  // bidirectional link lookup is then O(1) instead of scanning all sliders
+  // (was O(links x sliders)); duplicate keys still update every matching slider.
+  let sliderIndexByKey: Map<string, number[]> | undefined;
+  const sliderIndex = (): Map<string, number[]> => {
+    if (sliderIndexByKey === undefined) {
+      sliderIndexByKey = new Map<string, number[]>();
+      if (sliders !== undefined) {
+        for (let i = 0; i < sliders.length; i += 1) {
+          const key = liveSliderKey(sliders[i]!);
+          const bucket = sliderIndexByKey.get(key);
+          if (bucket === undefined) sliderIndexByKey.set(key, [i]);
+          else bucket.push(i);
+        }
+      }
+    }
+    return sliderIndexByKey;
+  };
 
   // 1. Explicit slider values (missing param values are not treated as changes).
-  if (sliders) {
+  if (sliders !== undefined) {
     for (let i = 0; i < sliders.length; i += 1) {
       const slider = sliders[i]!;
       const key = liveSliderKey(slider);
@@ -496,131 +860,171 @@ export function applyLiveSurfaceState(
       if (slider.min !== undefined) value = Math.max(slider.min, value);
       if (slider.max !== undefined) value = Math.min(slider.max, value);
       if (value === slider.value) continue;
-      sliders[i] = { ...slider, value };
-      changedSliderKeys.add(key);
+      writableSliders()[i] = { ...slider, value };
+      markSliderChanged(key);
     }
   }
 
   // 2. Explicit node positions. Unknown ids are ignored unless allowDynamicNodes.
-  const nodeIndexById = new Map<string, number>();
-  if (nodes) {
-    for (let i = 0; i < nodes.length; i += 1) {
-      const id = nodes[i]!.id;
-      if (!nodeIndexById.has(id)) nodeIndexById.set(id, i);
-    }
-  }
-  const changedNodeAxes = new Map<string, { x: boolean; y: boolean }>();
   for (const incoming of update.nodes ?? []) {
     if (!Number.isFinite(incoming.x) || !Number.isFinite(incoming.y)) continue;
-    const existingIndex = nodeIndexById.get(incoming.id);
+    const existingIndex = nodeIndex().get(incoming.id);
     if (existingIndex === undefined) {
       if (!allowDynamicNodes) continue;
-      nodes = nodes ?? [];
-      nodeIndexById.set(incoming.id, nodes.length);
-      nodes.push({ id: incoming.id, x: clamp01(incoming.x), y: clamp01(incoming.y) });
-      changedNodeAxes.set(incoming.id, { x: true, y: true });
+      const target = writableNodes();
+      nodeIndex().set(incoming.id, target.length);
+      target.push({ id: incoming.id, x: clamp01(incoming.x), y: clamp01(incoming.y) });
+      (changedNodeAxes ??= new Map<string, { x: boolean; y: boolean }>()).set(incoming.id, { x: true, y: true });
       continue;
     }
     const current = nodes![existingIndex]!;
     if (current.x === incoming.x && current.y === incoming.y) continue;
-    nodes![existingIndex] = { ...current, x: incoming.x, y: incoming.y };
-    const flags = changedNodeAxes.get(incoming.id) ?? { x: false, y: false };
+    writableNodes()[existingIndex] = { ...current, x: incoming.x, y: incoming.y };
+    const flags = changedNodeAxes?.get(incoming.id) ?? { x: false, y: false };
     flags.x = flags.x || current.x !== incoming.x;
     flags.y = flags.y || current.y !== incoming.y;
-    changedNodeAxes.set(incoming.id, flags);
+    (changedNodeAxes ??= new Map<string, { x: boolean; y: boolean }>()).set(incoming.id, flags);
   }
 
   // 3. Node -> slider. A changed node axis wins over a simultaneous (stale) slider
   // param because the L1 host reports both params and nodes on every release.
-  if (sliders) {
+  if (sliders !== undefined && changedNodeAxes !== undefined) {
     for (const link of links) {
       const flags = changedNodeAxes.get(link.nodeId);
-      const index = nodeIndexById.get(link.nodeId);
+      const index = nodeIndexById?.get(link.nodeId);
       if (!flags || index === undefined) continue;
       const axis = link.axis === 'y' ? 'y' : 'x';
       if (!flags[axis]) continue;
       const coordinate = clamp01(nodes![index]![axis]);
-      for (let i = 0; i < sliders.length; i += 1) {
-        const slider = sliders[i]!;
-        if (liveSliderKey(slider) !== link.sliderId) continue;
+      const bucket = sliderIndex().get(link.sliderId);
+      if (bucket === undefined) continue;
+      for (const position of bucket) {
+        const slider = sliders[position]!;
         const value = nodeCoordinateToSlider(slider, coordinate, link.invert === true);
         if (value === slider.value) continue;
-        sliders[i] = { ...slider, value };
-        changedSliderKeys.add(link.sliderId);
+        writableSliders()[position] = { ...slider, value };
+        markSliderChanged(link.sliderId);
       }
     }
   }
 
   // 4. Safe parameter dependency DAG. An invalid graph (cycle, unsupported syntax,
-  // unknown identifier, division by zero, step cap) rejects the whole update.
-  const dependencyMap = dependencies.dependencies;
+  // unknown identifier, division by zero, step cap) rejects the whole update. The
+  // precompiled WeakMap graph is evaluated linearly in topological order.
   let dependencyValues: Readonly<Record<string, number>> | undefined;
-  if (dependencyMap && Object.keys(dependencyMap).length > 0) {
+  if (dependencyGraph !== undefined) {
     const inputs: Record<string, number> = {};
-    for (const [key, value] of Object.entries(op.semantics?.parameters ?? {})) {
-      if (typeof value === 'number' && Number.isFinite(value)) inputs[key] = value;
+    const existingParameterValues = op.semantics?.parameters;
+    if (existingParameterValues !== undefined) {
+      for (const key in existingParameterValues) {
+        if (!Object.prototype.hasOwnProperty.call(existingParameterValues, key)) continue;
+        const value = existingParameterValues[key];
+        if (typeof value === 'number' && Number.isFinite(value)) inputs[key] = value;
+      }
     }
-    for (const [key, value] of Object.entries(params)) inputs[key] = value;
+    for (const key in params) {
+      if (Object.prototype.hasOwnProperty.call(params, key)) inputs[key] = params[key]!;
+    }
     for (const slider of sliders ?? []) inputs[liveSliderKey(slider)] = finite(slider.value) ?? finite(slider.min) ?? 0;
-    const resolved = resolveLiveSurfaceDependencies(inputs, dependencyMap, {
-      ...(options.maxDependencySteps !== undefined ? { maxSteps: options.maxDependencySteps } : {}),
-      normalize: (name, value) => clampDependencyToSliders(name, value, sliders),
-    });
+    const resolved = evaluateCompiledDependencyGraph(
+      dependencyGraph,
+      inputs,
+      dependencyStepLimit(options.maxDependencySteps),
+      (name, value) => clampDependencyToSliders(name, value, sliders, sliderIndex()),
+    );
     if (!resolved.ok) return op;
     dependencyValues = resolved.values;
   }
-  if (dependencyValues) {
-    for (const [key, value] of Object.entries(dependencyValues)) {
-      if (!sliders) continue;
-      for (let i = 0; i < sliders.length; i += 1) {
-        const slider = sliders[i]!;
-        if (liveSliderKey(slider) !== key || slider.value === value) continue;
-        sliders[i] = { ...slider, value };
-        changedSliderKeys.add(key);
+  if (dependencyValues !== undefined && sliders !== undefined) {
+    const indexByKey = sliderIndex();
+    for (const key in dependencyValues) {
+      const value = dependencyValues[key]!;
+      const bucket = indexByKey.get(key);
+      if (bucket === undefined) continue;
+      for (const position of bucket) {
+        const slider = sliders[position]!;
+        if (slider.value === value) continue;
+        writableSliders()[position] = { ...slider, value };
+        markSliderChanged(key);
       }
     }
   }
 
   // 5. Slider -> node. An explicitly changed node axis is never overwritten;
   // every other linked axis follows its (possibly dependency-derived) slider.
-  if (links.length > 0 && nodes) {
+  if (links.length > 0 && nodes !== undefined && changedSliderKeys !== undefined) {
     for (const link of links) {
       if (!changedSliderKeys.has(link.sliderId)) continue;
-      const index = nodeIndexById.get(link.nodeId);
+      const index = findNodeIndex(link.nodeId);
       if (index === undefined) continue;
       const axis = link.axis === 'y' ? 'y' : 'x';
-      if (changedNodeAxes.get(link.nodeId)?.[axis]) continue;
-      const slider = sliders?.find((candidate) => liveSliderKey(candidate) === link.sliderId);
-      if (!slider) continue;
+      if (changedNodeAxes?.get(link.nodeId)?.[axis]) continue;
+      const bucket = sliders === undefined ? undefined : sliderIndex().get(link.sliderId);
+      if (bucket === undefined || bucket.length === 0) continue;
+      const slider = sliders![bucket[0]!]!;
       const value = finite(slider.value);
       if (value === undefined) continue;
       const coordinate = sliderToNodeCoordinate(slider, value, link.invert === true);
       const current = nodes[index]!;
       if (current[axis] === coordinate) continue;
-      nodes[index] = { ...current, [axis]: coordinate };
+      writableNodes()[index] = { ...current, [axis]: coordinate };
     }
   }
 
   // Persist the effective (clamped / linked / derived) params, never the raw input
   // number: semantics.parameters is the compact mirror consumers read on remount.
-  const effectiveParams: Record<string, number> = { ...params };
-  for (const slider of sliders ?? []) {
-    const key = liveSliderKey(slider);
-    if ((key in effectiveParams || changedSliderKeys.has(key)) && slider.value !== undefined) {
-      effectiveParams[key] = slider.value;
-    }
-  }
-  if (dependencyValues) {
-    for (const [key, value] of Object.entries(dependencyValues)) effectiveParams[key] = value;
-  }
-  const paramKeys = Object.keys(effectiveParams);
-  const nextParams: Record<string, number | string | boolean> = { ...(op.semantics?.parameters ?? {}) };
+  // The parameter object is copied only after the first effective value differs.
+  const existingParameters = op.semantics?.parameters;
+  let nextParams: Record<string, number | string | boolean> | undefined;
   let paramsChanged = false;
-  for (const key of paramKeys) {
-    if (nextParams[key] !== effectiveParams[key]) {
-      nextParams[key] = effectiveParams[key]!;
-      paramsChanged = true;
+  const writeParameter = (key: string, value: number | string | boolean): void => {
+    if (nextParams === undefined) {
+      if (existingParameters !== undefined && existingParameters[key] === value) return;
+      nextParams = { ...(existingParameters ?? {}) };
+    } else if (nextParams[key] === value) {
+      return;
     }
+    nextParams[key] = value;
+    paramsChanged = true;
+  };
+  const dependencyValueFor = (key: string): number | undefined => {
+    if (dependencyValues === undefined || !Object.prototype.hasOwnProperty.call(dependencyValues, key)) return undefined;
+    return dependencyValues[key];
+  };
+  for (const key in params) {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+    let value: number = params[key]!;
+    if (sliders !== undefined) {
+      const bucket = sliderIndex().get(key);
+      if (bucket !== undefined) {
+        for (const position of bucket) {
+          const slider = sliders[position]!;
+          if (slider.value !== undefined) value = slider.value;
+        }
+      }
+    }
+    const derived = dependencyValueFor(key);
+    writeParameter(key, derived !== undefined ? derived : value);
+  }
+  if (changedSliderKeys !== undefined) {
+    for (const key of changedSliderKeys) {
+      let value: number | undefined;
+      if (sliders !== undefined) {
+        const bucket = sliderIndex().get(key);
+        if (bucket !== undefined) {
+          for (const position of bucket) {
+            const sliderValue = sliders[position]!.value;
+            if (sliderValue !== undefined) value = sliderValue;
+          }
+        }
+      }
+      if (value === undefined) continue;
+      const derived = dependencyValueFor(key);
+      writeParameter(key, derived !== undefined ? derived : value);
+    }
+  }
+  if (dependencyValues !== undefined) {
+    for (const key in dependencyValues) writeParameter(key, dependencyValues[key]!);
   }
 
   const slidersChanged = originalSliders !== undefined && sliders !== undefined
@@ -647,7 +1051,7 @@ export function applyLiveSurfaceState(
   return {
     ...op,
     liveSurface: nextSpec as NonNullable<PaintUpsertOp['liveSurface']>,
-    ...(paramsChanged ? { semantics: { ...(op.semantics ?? { role: 'live_surface' }), parameters: nextParams } } : {}),
+    ...(paramsChanged ? { semantics: { ...(op.semantics ?? { role: 'live_surface' }), parameters: nextParams! } } : {}),
   };
 }
 
