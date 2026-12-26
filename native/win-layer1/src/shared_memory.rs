@@ -15,14 +15,30 @@ pub const SHARED_MEMORY_VERSION: u32 = 1;
 pub const SHARED_MEMORY_HEADER_BYTES: usize = 64;
 /// Offset of the 32-bit little-endian seqlock counter inside the 64-byte header
 /// (issue #103). Bytes 0..36 are the documented header fields (`frameSeq` stays at
-/// 28..36 so existing runtime parsers keep working); bytes 36..64 were reserved and
-/// now carry the odd/even publish sequence. A reader samples it before and after
+/// 28..36 so existing runtime parsers keep working); bytes 36..40 carry the odd/even
+/// publish sequence and bytes 40..64 are the optional generic frame metadata tail
+/// (round 30 proposal 44). A reader samples the sequence before and after
 /// copying: odd means a publish is in flight, a changed even value means the copy
 /// raced a publish and must be retried.
 pub const SHARED_MEMORY_SEQLOCK_OFFSET: usize = 36;
 /// Bytes of the header covered by the frame fields (magic..frameSeq). The seqlock
 /// counter at [36..40] is written separately so publishing the header never resets it.
 pub const SHARED_MEMORY_FIELDS_BYTES: usize = SHARED_MEMORY_SEQLOCK_OFFSET;
+/// Byte offset of the optional generic frame metadata tail. The legacy `[0..40)`
+/// header layout stays byte-for-byte unchanged (`[36..40)` is the seqlock, never
+/// metadata); the tail occupies the formerly zero `[40..64)` region.
+pub const SHARED_MEMORY_METADATA_OFFSET: usize = 40;
+/// `qpc_tick: u64` at `[40..48)`: producer performance-counter sample (0 = unknown).
+pub const SHARED_MEMORY_QPC_TICK_OFFSET: usize = 40;
+/// `source_hwnd: u64` at `[48..56)`: source window handle bit pattern (0 = none).
+pub const SHARED_MEMORY_SOURCE_HWND_OFFSET: usize = 48;
+/// `kind_and_flags: u32` at `[56..60)`: capture kind/flags bitfield (0 = unspecified).
+pub const SHARED_MEMORY_KIND_AND_FLAGS_OFFSET: usize = 56;
+/// Reserved tail word at `[60..64)`: always published as zero.
+pub const SHARED_MEMORY_METADATA_RESERVED_OFFSET: usize = 60;
+/// Total bytes of the metadata tail (`[40..64)`), including the reserved zero word.
+pub const SHARED_MEMORY_METADATA_BYTES: usize =
+    SHARED_MEMORY_HEADER_BYTES - SHARED_MEMORY_METADATA_OFFSET;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +52,20 @@ pub struct SharedMemoryDescriptor {
     pub origin_y: i32,
     pub format: String,
     pub frame_seq: u64,
+}
+
+/// Generic, producer-optional frame metadata stored in the header tail `[40..64)`.
+/// Every field defaults to zero, so legacy publishers that call [`encode_shared_memory_header`]
+/// or [`SharedMemoryBroker::publish`] keep emitting the exact previous header bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryFrameMetadata {
+    /// Producer performance-counter tick at publication (0 = unknown).
+    pub qpc_tick: u64,
+    /// Originating top-level window handle as a u64 bit pattern (0 = none).
+    pub source_hwnd: u64,
+    /// Producer-defined capture kind/flags bitfield (0 = unspecified).
+    pub kind_and_flags: u32,
 }
 
 pub fn encode_shared_memory_header(
@@ -55,6 +85,59 @@ pub fn encode_shared_memory_header(
     header[20..24].copy_from_slice(&origin_y.to_le_bytes());
     header[24..28].copy_from_slice(&payload_bytes.to_le_bytes());
     header[28..36].copy_from_slice(&frame_seq.to_le_bytes());
+    header
+}
+
+/// Encodes the 24-byte metadata tail exactly as it is published at `[40..64)`.
+/// Bytes `[60..64)` are reserved and always zero, independent of the caller.
+pub fn encode_shared_memory_frame_metadata(
+    metadata: &SharedMemoryFrameMetadata,
+) -> [u8; SHARED_MEMORY_METADATA_BYTES] {
+    let mut tail = [0u8; SHARED_MEMORY_METADATA_BYTES];
+    tail[0..8].copy_from_slice(&metadata.qpc_tick.to_le_bytes());
+    tail[8..16].copy_from_slice(&metadata.source_hwnd.to_le_bytes());
+    tail[16..20].copy_from_slice(&metadata.kind_and_flags.to_le_bytes());
+    tail
+}
+
+/// Decodes the metadata tail from a complete 64-byte header snapshot. Returns
+/// `None` when the slice is too short to contain the documented tail.
+pub fn decode_shared_memory_frame_metadata(
+    header: &[u8],
+) -> Option<SharedMemoryFrameMetadata> {
+    if header.len() < SHARED_MEMORY_HEADER_BYTES {
+        return None;
+    }
+    let tail = &header[SHARED_MEMORY_METADATA_OFFSET..SHARED_MEMORY_HEADER_BYTES];
+    Some(SharedMemoryFrameMetadata {
+        qpc_tick: u64::from_le_bytes(tail[0..8].try_into().ok()?),
+        source_hwnd: u64::from_le_bytes(tail[8..16].try_into().ok()?),
+        kind_and_flags: u32::from_le_bytes(tail[16..20].try_into().ok()?),
+    })
+}
+
+/// Encodes a full header with generic frame metadata in the `[40..64)` tail.
+/// The legacy `[0..40)` bytes are identical to [`encode_shared_memory_header`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_shared_memory_header_with_metadata(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    payload_bytes: u32,
+    frame_seq: u64,
+    metadata: SharedMemoryFrameMetadata,
+) -> [u8; SHARED_MEMORY_HEADER_BYTES] {
+    let mut header = encode_shared_memory_header(
+        width,
+        height,
+        origin_x,
+        origin_y,
+        payload_bytes,
+        frame_seq,
+    );
+    header[SHARED_MEMORY_METADATA_OFFSET..]
+        .copy_from_slice(&encode_shared_memory_frame_metadata(&metadata));
     header
 }
 
@@ -348,6 +431,7 @@ impl SharedMemoryBroker {
 
     /// Publishes a payload in a fresh named mapping. Mappings are retained briefly so
     /// clients have time to open the name after receiving the NDJSON control response.
+    /// Backward-compatible entry point: the optional header-tail metadata is all zero.
     #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &self,
@@ -360,6 +444,36 @@ impl SharedMemoryBroker {
         frame_seq: u64,
         payload: &[u8],
     ) -> Result<SharedMemoryDescriptor, String> {
+        self.publish_with_metadata(
+            prefix,
+            format,
+            width,
+            height,
+            origin_x,
+            origin_y,
+            frame_seq,
+            payload,
+            SharedMemoryFrameMetadata::default(),
+        )
+    }
+
+    /// Same publication path as [`Self::publish`], plus generic frame metadata written
+    /// into the header tail (`[40..64)`). The tail is published inside the same
+    /// odd/even seqlock window as the legacy `[0..36)` fields, so a reader that accepts
+    /// a stable sequence sees one coherent snapshot of both header regions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with_metadata(
+        &self,
+        prefix: &str,
+        format: &str,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        frame_seq: u64,
+        payload: &[u8],
+        metadata: SharedMemoryFrameMetadata,
+    ) -> Result<SharedMemoryDescriptor, String> {
         if payload.len() > u32::MAX as usize - SHARED_MEMORY_HEADER_BYTES {
             return Err("shared memory payload is too large".into());
         }
@@ -367,13 +481,14 @@ impl SharedMemoryBroker {
 
         #[cfg(windows)]
         {
-            let header = encode_shared_memory_header(
+            let header = encode_shared_memory_header_with_metadata(
                 width,
                 height,
                 origin_x,
                 origin_y,
                 payload.len() as u32,
                 frame_seq,
+                metadata,
             );
             // Strict byte budget (issue #103): a single publication may not exceed it
             // either — refusing is safer than letting the ring grow past 96MB.
@@ -478,7 +593,8 @@ impl SharedMemoryBroker {
             // Seqlock publication (issue #103):
             // 1. store an odd sequence so seqlock readers know a publish is in flight,
             // 2. poison the header magic so non-seqlock readers also reject the frame,
-            // 3. copy payload, 4. write the header fields (0..36) last,
+            // 3. copy payload, 4. write the header tail metadata (40..64) and the legacy
+            // header fields (0..36, magic last) while the sequence is odd,
             // 5. store the next even sequence with Release ordering.
             // `frameSeq` keeps its documented offset (28..36); the sequence lives in
             // the previously reserved 36..40 bytes so runtime parsers stay compatible.
@@ -488,6 +604,14 @@ impl SharedMemoryBroker {
                 memory.write_at(0, &[0u8; 4])?;
                 std::sync::atomic::fence(Ordering::Release);
                 memory.write_at(SHARED_MEMORY_HEADER_BYTES, payload)?;
+                std::sync::atomic::fence(Ordering::Release);
+                // Tail metadata is part of the same seqlock publish window. Write it
+                // before the legacy fields (magic last) so even a reader that only
+                // checks magic cannot observe a half-populated metadata tail.
+                memory.write_at(
+                    SHARED_MEMORY_METADATA_OFFSET,
+                    &header[SHARED_MEMORY_METADATA_OFFSET..],
+                )?;
                 std::sync::atomic::fence(Ordering::Release);
                 memory.write_at(0, &header[..SHARED_MEMORY_FIELDS_BYTES])?;
                 std::sync::atomic::fence(Ordering::Release);
@@ -512,7 +636,17 @@ impl SharedMemoryBroker {
         }
         #[cfg(not(windows))]
         {
-            let _ = (payload, prefix, format, width, height, origin_x, origin_y, frame_seq);
+            let _ = (
+                payload,
+                prefix,
+                format,
+                width,
+                height,
+                origin_x,
+                origin_y,
+                frame_seq,
+                metadata,
+            );
             Err("Windows CreateFileMapping shared memory is only available on Windows".into())
         }
     }
@@ -594,6 +728,43 @@ mod tests {
         // The seqlock counter occupies 36..40 and is not part of the frame fields.
         assert_eq!(SHARED_MEMORY_SEQLOCK_OFFSET, 36);
         assert_eq!(header[SHARED_MEMORY_SEQLOCK_OFFSET..40], [0, 0, 0, 0]);
+        // Legacy callers (no metadata argument) leave the entire tail zero.
+        assert_eq!(header[40..64], [0u8; SHARED_MEMORY_METADATA_BYTES]);
+    }
+
+    #[test]
+    fn shared_memory_tail_metadata_roundtrips_at_documented_offsets() {
+        assert_eq!(SHARED_MEMORY_QPC_TICK_OFFSET, 40);
+        assert_eq!(SHARED_MEMORY_SOURCE_HWND_OFFSET, 48);
+        assert_eq!(SHARED_MEMORY_KIND_AND_FLAGS_OFFSET, 56);
+        assert_eq!(SHARED_MEMORY_METADATA_RESERVED_OFFSET, 60);
+        assert_eq!(SHARED_MEMORY_METADATA_BYTES, 24);
+
+        let metadata = SharedMemoryFrameMetadata {
+            qpc_tick: 0x1122_3344_5566_7788,
+            source_hwnd: 0x99aa_bbcc_ddee_ff00,
+            kind_and_flags: 0xa1b2_c3d4,
+        };
+        let legacy = encode_shared_memory_header(512, 256, -10, 20, 1024, 77);
+        let header =
+            encode_shared_memory_header_with_metadata(512, 256, -10, 20, 1024, 77, metadata);
+        // The legacy [0..40) layout stays byte-for-byte identical (including seqlock space).
+        assert_eq!(
+            header[..SHARED_MEMORY_SEQLOCK_OFFSET],
+            legacy[..SHARED_MEMORY_SEQLOCK_OFFSET]
+        );
+        assert_eq!(header[SHARED_MEMORY_SEQLOCK_OFFSET..40], [0u8; 4]);
+        assert_eq!(header[40..48], metadata.qpc_tick.to_le_bytes());
+        assert_eq!(header[48..56], metadata.source_hwnd.to_le_bytes());
+        assert_eq!(header[56..60], metadata.kind_and_flags.to_le_bytes());
+        assert_eq!(header[60..64], [0u8; 4]);
+        assert_eq!(decode_shared_memory_frame_metadata(&header), Some(metadata));
+        assert_eq!(decode_shared_memory_frame_metadata(&header[..63]), None);
+        // Old callers without metadata leave the entire tail zero.
+        assert_eq!(
+            legacy[SHARED_MEMORY_METADATA_OFFSET..],
+            [0u8; SHARED_MEMORY_METADATA_BYTES]
+        );
     }
 
     #[cfg(windows)]
@@ -617,6 +788,7 @@ mod tests {
             bytes[SHARED_MEMORY_SEQLOCK_OFFSET..40].try_into().unwrap(),
         );
         assert_eq!(seq % 2, 0, "seqlock must rest on an even sequence after publish");
+        assert_eq!(bytes[40..64], [0u8; SHARED_MEMORY_METADATA_BYTES]);
 
         // Fill the 8-slot ring and publish beyond it so a slot is reused: the seqlock
         // sequence must keep advancing on that mapping (never reset by the header write).
@@ -641,5 +813,183 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 52);
         // The ring never exceeds its slot cap.
         assert!(broker.retained_count() <= 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_with_metadata_writes_tail_fields_inside_even_seqlock() {
+        let broker = SharedMemoryBroker::new();
+        let payload = vec![3u8; 48];
+        let metadata = SharedMemoryFrameMetadata {
+            qpc_tick: 0x0102_0304_0506_0708,
+            source_hwnd: 0x1122_3344_5566_7788,
+            kind_and_flags: 0xaabb_ccdd,
+        };
+        let descriptor = broker
+            .publish_with_metadata(
+                "test-meta",
+                "bgra8",
+                8,
+                8,
+                -4,
+                6,
+                43,
+                &payload,
+                metadata,
+            )
+            .expect("metadata publication must succeed");
+        let bytes = broker
+            .read(&descriptor.name)
+            .expect("read must not fail")
+            .expect("mapping must be retained");
+        assert_eq!(bytes.len(), SHARED_MEMORY_HEADER_BYTES + payload.len());
+        // Legacy [0..40) fields stay at their documented offsets.
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHARED_MEMORY_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            SHARED_MEMORY_VERSION
+        );
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 8);
+        assert_eq!(i32::from_le_bytes(bytes[16..20].try_into().unwrap()), -4);
+        assert_eq!(i32::from_le_bytes(bytes[20..24].try_into().unwrap()), 6);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            payload.len() as u32
+        );
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 43);
+        // Tail metadata at the documented offsets, reserved word always zero.
+        assert_eq!(bytes[40..48], metadata.qpc_tick.to_le_bytes());
+        assert_eq!(bytes[48..56], metadata.source_hwnd.to_le_bytes());
+        assert_eq!(bytes[56..60], metadata.kind_and_flags.to_le_bytes());
+        assert_eq!(bytes[60..64], [0u8; 4]);
+        assert_eq!(decode_shared_memory_frame_metadata(&bytes), Some(metadata));
+        let seq = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        assert_eq!(seq % 2, 0, "stable snapshot must observe the even seqlock");
+        assert_eq!(&bytes[SHARED_MEMORY_HEADER_BYTES..], &payload[..]);
+
+        // The old publish entry point keeps emitting a zero tail.
+        let legacy = broker
+            .publish("test-meta-old", "mask8", 8, 8, 0, 0, 44, &payload)
+            .expect("legacy publication must succeed");
+        let bytes = broker
+            .read(&legacy.name)
+            .unwrap()
+            .expect("mapping must be retained");
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 44);
+        assert_eq!(bytes[40..64], [0u8; SHARED_MEMORY_METADATA_BYTES]);
+        assert_eq!(
+            decode_shared_memory_frame_metadata(&bytes),
+            Some(SharedMemoryFrameMetadata::default())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_publish_keeps_legacy_and_tail_metadata_consistent() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let broker = Arc::new(SharedMemoryBroker::new());
+        let payload = vec![0x5au8; 32];
+        let metadata_for = |n: u64| SharedMemoryFrameMetadata {
+            qpc_tick: n,
+            source_hwnd: n.wrapping_add(0x1000),
+            kind_and_flags: (n as u32) & 0xff,
+        };
+        let mut names = Vec::new();
+        for n in 0..8u64 {
+            let descriptor = broker
+                .publish_with_metadata(
+                    "test-meta-race",
+                    "bgra8",
+                    8,
+                    8,
+                    0,
+                    0,
+                    n,
+                    &payload,
+                    metadata_for(n),
+                )
+                .expect("initial publication must succeed");
+            names.push(descriptor.name);
+        }
+        assert_eq!(broker.retained_count(), 8);
+
+        let start = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let broker = Arc::clone(&broker);
+            let names = names.clone();
+            let start = Arc::clone(&start);
+            let ready = Arc::clone(&ready);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !start.load(AtomicOrdering::Acquire) {
+                    std::thread::yield_now();
+                }
+                ready.store(true, AtomicOrdering::Release);
+                let mut samples = 0usize;
+                loop {
+                    for name in &names {
+                        let Some(bytes) = broker.read(name).expect("read must not fail") else {
+                            continue;
+                        };
+                        if bytes.len() < SHARED_MEMORY_HEADER_BYTES {
+                            continue;
+                        }
+                        let frame_seq = u64::from_le_bytes(bytes[28..36].try_into().unwrap());
+                        let metadata = decode_shared_memory_frame_metadata(&bytes).unwrap();
+                        assert_eq!(
+                            metadata.qpc_tick, frame_seq,
+                            "tail qpc_tick must match legacy frameSeq after a stable seqlock"
+                        );
+                        assert_eq!(metadata.source_hwnd, frame_seq.wrapping_add(0x1000));
+                        assert_eq!(metadata.kind_and_flags, (frame_seq as u32) & 0xff);
+                        assert_eq!(bytes[60..64], [0u8; 4], "reserved tail must stay zero");
+                        assert_eq!(
+                            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                            SHARED_MEMORY_MAGIC
+                        );
+                        samples += 1;
+                    }
+                    if stop.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                samples
+            })
+        };
+
+        start.store(true, AtomicOrdering::Release);
+        while !ready.load(AtomicOrdering::Acquire) {
+            std::thread::yield_now();
+        }
+        for n in 8..2100u64 {
+            broker
+                .publish_with_metadata(
+                    "test-meta-race",
+                    "bgra8",
+                    8,
+                    8,
+                    0,
+                    0,
+                    n,
+                    &payload,
+                    metadata_for(n),
+                )
+                .expect("publication must succeed");
+            if n % 16 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        stop.store(true, AtomicOrdering::Release);
+        let samples = reader.join().expect("reader thread must not panic");
+        assert!(
+            samples >= names.len(),
+            "reader must observe at least one stable snapshot per slot (got {samples})"
+        );
     }
 }

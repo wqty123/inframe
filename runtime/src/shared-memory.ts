@@ -5,6 +5,24 @@ export const SHARED_MEMORY_VERSION = 1;
 /** Byte offset of the native publish seqlock counter (issue #103, shared_memory.rs). */
 export const SHARED_MEMORY_SEQLOCK_OFFSET = 36;
 
+/** Machine-readable code carried by a stale shared-memory frame error. */
+export const SHARED_MEMORY_STALE_FRAME_CODE = 'STALE_FRAME' as const;
+
+/**
+ * The control-plane descriptor no longer matches the mapped frame (its frameSeq moved on).
+ * The mapping itself is healthy and stays cached; the caller should refresh its descriptor.
+ */
+export class SharedMemoryStaleFrameError extends Error {
+  readonly code = SHARED_MEMORY_STALE_FRAME_CODE;
+  constructor(message: string) {
+    super(message);
+    this.name = 'SharedMemoryStaleFrameError';
+  }
+}
+
+/** A publish was in flight or raced validation: healthy mapping, simply not stable yet. */
+class SharedMemoryInFlightError extends Error {}
+
 export interface SharedMemoryHeader {
   readonly width: number;
   readonly height: number;
@@ -197,28 +215,71 @@ function descriptorFrameSeq(descriptor: NativeSharedMemoryDescriptor): bigint {
 }
 
 /**
- * Re-verifies the header after a payload scan (issue #103/#116 torn-read guard): the
- * native publisher may overwrite the ring slot while Node is reading it. A stable read
- * requires an even seqlock before and after, plus frameSeq/geometry matching the
- * control-plane descriptor.
+ * Runs a payload scan against a validated mapping with the issue #103/#116 torn-read
+ * guard, RE-RUNNING the scan when the publisher's seqlock changes underneath it. The
+ * previous draft retried only the stability check after a single scan, which could still
+ * return bytes from a torn read. `attempts` bounds the retries so a busy publisher never
+ * spins the reader forever.
+ *
+ * A view whose generation was already superseded before the scan is rejected; only a
+ * change actually observed mid-scan lets the next attempt anchor on the new even
+ * generation (the header must still match this view and its descriptor).
  */
-export function assertSharedMemoryFrameStable(
+export function scanSharedMemoryWithRetry<T>(
   view: SharedMemoryView,
-  options?: SharedMemoryStabilityOptions,
-): void {
-  const expectedSeq = descriptorFrameSeq(view.descriptor);
+  scanFn: () => T,
+  attemptsOrOptions?: number | SharedMemoryStabilityOptions,
+  onRetry?: (failedAttempt: number, error: Error) => void,
+): T {
+  const options: SharedMemoryStabilityOptions | undefined =
+    typeof attemptsOrOptions === 'number'
+      ? { attempts: attemptsOrOptions, onRetry }
+      : attemptsOrOptions ?? (onRetry ? { onRetry } : undefined);
   const attempts = Math.max(1, Math.floor(options?.attempts ?? SHARED_MEMORY_STABILITY_ATTEMPTS));
+  const expectedSeq = descriptorFrameSeq(view.descriptor);
+  let anchor = view.seqlock;
+  let mayReanchor = false;
   let lastError: Error | undefined;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      assertSharedMemoryFrameStableOnce(view, expectedSeq);
-      return;
+      const before = readSharedMemorySeqlock(view.memory);
+      const current = parseSharedMemoryHeader(view.memory);
+      assertSharedMemoryHeaderMatches(view, expectedSeq, current);
+      if ((before & 1) !== 0) {
+        throw new Error('shared memory publish in flight while reading (torn read)');
+      }
+      if (anchor !== undefined && before !== anchor) {
+        if (!mayReanchor) {
+          throw new Error('shared memory frame overwritten while reading (torn read)');
+        }
+        anchor = before;
+      }
+      const result = scanFn();
+      const after = readSharedMemorySeqlock(view.memory);
+      const settled = parseSharedMemoryHeader(view.memory);
+      assertSharedMemoryHeaderMatches(view, expectedSeq, settled);
+      if (after !== before) mayReanchor = true;
+      if ((after & 1) !== 0) {
+        throw new Error('shared memory publish in flight while reading (torn read)');
+      }
+      if (after !== before) {
+        throw new Error('shared memory frame overwritten while reading (torn read)');
+      }
+      return result;
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       if (attempt < attempts) options?.onRetry?.(attempt, lastError);
     }
   }
   throw lastError ?? new Error('shared memory frame stability check failed');
+}
+
+/** Backward-compatible stability check: runs the guarded retry loop with a no-op scan. */
+export function assertSharedMemoryFrameStable(
+  view: SharedMemoryView,
+  options?: SharedMemoryStabilityOptions,
+): void {
+  scanSharedMemoryWithRetry(view, () => undefined, options);
 }
 
 /** Number of seqlock validation attempts (issue #129) before a torn read is reported. */
@@ -231,13 +292,14 @@ export interface SharedMemoryStabilityOptions {
   readonly onRetry?: (failedAttempt: number, error: Error) => void;
 }
 
-function assertSharedMemoryFrameStableOnce(view: SharedMemoryView, expectedSeq: bigint): void {
+function assertSharedMemoryHeaderMatches(
+  view: SharedMemoryView,
+  expectedSeq: bigint,
+  current: SharedMemoryHeader,
+): void {
   // Seqlock read: the sequence sampled before/after the header read must be even and
-  // unchanged. `view.seqlock` is the generation sampled before the payload scan, so it
-  // must match too — a changed even value means the frame was republished underneath us.
-  const before = readSharedMemorySeqlock(view.memory);
-  const current = parseSharedMemoryHeader(view.memory);
-  const after = readSharedMemorySeqlock(view.memory);
+  // unchanged. `view.seqlock` is the generation sampled before the payload scan; a
+  // changed even value means the frame was republished underneath us.
   if (current.frameSeq !== view.header.frameSeq || current.frameSeq !== expectedSeq) {
     throw new Error(
       `shared memory frame changed while reading (descriptor=${expectedSeq}, header=${current.frameSeq})`,
@@ -251,12 +313,6 @@ function assertSharedMemoryFrameStableOnce(view: SharedMemoryView, expectedSeq: 
     current.payloadBytes !== view.header.payloadBytes
   ) {
     throw new Error('shared memory header changed while reading (torn read)');
-  }
-  if ((before & 1) !== 0 || (after & 1) !== 0) {
-    throw new Error('shared memory publish in flight while reading (torn read)');
-  }
-  if (before !== after || (view.seqlock !== undefined && before !== view.seqlock)) {
-    throw new Error('shared memory frame overwritten while reading (torn read)');
   }
 }
 
@@ -359,31 +415,43 @@ function validateSharedMemorySection(
   expectedSeq: bigint,
 ): { readonly header: SharedMemoryHeader; readonly seqlock: number } {
   const seqlock = readSharedMemorySeqlock(memory);
-  const header = parseSharedMemoryHeader(memory);
-  // Bind the payload length to the size the caller would have mapped explicitly (a
-  // cached view may be larger when a ring slot was reused for a smaller publication).
-  if (header.payloadBytes + descriptor.headerBytes > descriptor.sizeBytes) {
-    throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${descriptor.sizeBytes}`);
+  if ((seqlock & 1) !== 0) {
+    throw new SharedMemoryInFlightError('shared memory publish in flight while opening (torn read)');
   }
-  // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
-  // a newer (or older) frame with different geometry, which must be rejected, not read.
-  if ((seqlock & 1) !== 0 || header.frameSeq !== expectedSeq) {
-    throw new Error(
-      `shared memory header frameSeq ${header.frameSeq} does not match descriptor frameSeq ${expectedSeq}`,
-    );
+  try {
+    const header = parseSharedMemoryHeader(memory);
+    // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
+    // a newer (or older) frame. That is a stale descriptor, not a corrupt mapping.
+    if (header.frameSeq !== expectedSeq) {
+      throw new SharedMemoryStaleFrameError(
+        `shared memory header frameSeq ${header.frameSeq} does not match descriptor frameSeq ${expectedSeq} (STALE_FRAME)`,
+      );
+    }
+    // Bind the payload length to the size the caller would have mapped explicitly (a
+    // cached view may be larger when a ring slot was reused for a smaller publication).
+    if (header.payloadBytes + descriptor.headerBytes > descriptor.sizeBytes) {
+      throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${descriptor.sizeBytes}`);
+    }
+    if (
+      header.width !== descriptor.width ||
+      header.height !== descriptor.height ||
+      header.originX !== descriptor.originX ||
+      header.originY !== descriptor.originY
+    ) {
+      throw new Error('shared memory header does not match its control-plane descriptor');
+    }
+    if (readSharedMemorySeqlock(memory) !== seqlock) {
+      throw new SharedMemoryInFlightError('shared memory frame was republished while opening (torn read)');
+    }
+    return { header, seqlock };
+  } catch (err) {
+    // A concurrent publish can poison magic/geometry mid-validation; only a failure seen
+    // under a stable seqlock is structural corruption of the mapping itself.
+    if (!(err instanceof SharedMemoryStaleFrameError) && readSharedMemorySeqlock(memory) !== seqlock) {
+      throw new SharedMemoryInFlightError('shared memory frame was republished while opening (torn read)');
+    }
+    throw err;
   }
-  if (
-    header.width !== descriptor.width ||
-    header.height !== descriptor.height ||
-    header.originX !== descriptor.originX ||
-    header.originY !== descriptor.originY
-  ) {
-    throw new Error('shared memory header does not match its control-plane descriptor');
-  }
-  if (readSharedMemorySeqlock(memory) !== seqlock) {
-    throw new Error('shared memory frame was republished while opening (torn read)');
-  }
-  return { header, seqlock };
 }
 
 function sharedMemoryViewForCachedMapping(
@@ -436,8 +504,14 @@ export async function openValidatedWindowsSharedMemory(
       sharedMemoryCacheHits += 1;
       return sharedMemoryViewForCachedMapping(cached, descriptor, header, seqlock);
     } catch (err) {
-      // A cached view that no longer validates must not linger: release it like the old
-      // open-failure path did, then surface the same error to the caller.
+      if (err instanceof SharedMemoryStaleFrameError || err instanceof SharedMemoryInFlightError) {
+        // A stale descriptor (frameSeq moved on) or a publish racing validation says
+        // nothing about the mapped view's health: keep the cached handle pair so the
+        // next descriptor can reuse it without unmap/close/remap.
+        throw err;
+      }
+      // Real structural corruption (magic/version/bounds): release the cached pair and
+      // drop it before surfacing the error, as on the fresh-map path.
       sharedMemoryMappingCache.delete(descriptor.name);
       try {
         releaseCachedSharedMemoryMapping(cached);
@@ -491,46 +565,48 @@ export function mask8BoundsFromSharedPayload(view: SharedMemoryView): {
   const { width, height, originX, originY } = view.header;
   // width === 0 would make index % width / index / width produce NaN forever.
   if (width <= 0 || height <= 0) return undefined;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  const payload = view.payload;
-  const length = payload.length;
-  const consider = (index: number): void => {
-    const x = index % width;
-    const y = Math.floor(index / width);
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  };
-  let index = 0;
-  // BigUint64Array scan (issue #103/#116): all-zero 8-byte words are skipped in one
-  // comparison instead of eight byte loads, which matters for full-screen masks.
-  if (payload.byteOffset % 8 === 0 && length >= 8) {
-    const words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
-    for (let wordIndex = 0; wordIndex < words.length; wordIndex += 1) {
-      if (words[wordIndex] === 0n) continue;
-      const base = wordIndex * 8;
-      for (let byte = 0; byte < 8; byte += 1) {
-        if (payload[base + byte] !== 0) consider(base + byte);
+  return scanSharedMemoryWithRetry(view, () => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const payload = view.payload;
+    const length = payload.length;
+    const consider = (index: number): void => {
+      const x = index % width;
+      const y = Math.floor(index / width);
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    };
+    let index = 0;
+    // BigUint64Array scan (issue #103/#116): all-zero 8-byte words are skipped in one
+    // comparison instead of eight byte loads, which matters for full-screen masks.
+    if (payload.byteOffset % 8 === 0 && length >= 8) {
+      const words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
+      for (let wordIndex = 0; wordIndex < words.length; wordIndex += 1) {
+        if (words[wordIndex] === 0n) continue;
+        const base = wordIndex * 8;
+        for (let byte = 0; byte < 8; byte += 1) {
+          if (payload[base + byte] !== 0) consider(base + byte);
+        }
       }
+      index = words.length * 8;
     }
-    index = words.length * 8;
-  }
-  for (; index < length; index += 1) {
-    if (payload[index] !== 0) consider(index);
-  }
-  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return undefined;
-  assertSharedMemoryFrameStable(view);
-  return {
-    x: minX + originX,
-    y: minY + originY,
-    width: maxX - minX + 1,
-    height: maxY - minY + 1,
-  };
+    for (; index < length; index += 1) {
+      if (payload[index] !== 0) consider(index);
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return undefined;
+    return {
+      x: minX + originX,
+      y: minY + originY,
+      width: maxX - minX + 1,
+      height: maxY - minY + 1,
+    };
+  });
 }
+
 /** Compress a mapped binary mask into the same alternating background/foreground RLE
  * shape used by the native control-plane fallback. Only the compact counts are copied;
  * the source payload scan reads the shared mapping in place.
@@ -543,52 +619,53 @@ export function mask8RleFromSharedPayload(view: SharedMemoryView): {
   readonly counts: readonly number[];
   readonly foregroundPixels: number;
 } {
-  const counts: number[] = [];
-  let current = false;
-  let run = 0;
-  let foregroundPixels = 0;
-  const payload = view.payload;
-  const length = payload.length;
-  const ALL_ONES_8 = 0x0101_0101_0101_0101n;
-  let words: BigUint64Array | null = null;
-  if (payload.byteOffset % 8 === 0 && length >= 8) {
-    words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
-  }
-  for (let index = 0; index < length; index += 1) {
-    if (words && index % 8 === 0 && index + 8 <= length) {
-      const word = words[index / 8]!;
-      if (word === 0n || word === ALL_ONES_8) {
-        const bit = word === ALL_ONES_8;
-        if (bit !== current) {
-          counts.push(run);
-          run = 0;
-          current = bit;
+  return scanSharedMemoryWithRetry(view, () => {
+    const counts: number[] = [];
+    let current = false;
+    let run = 0;
+    let foregroundPixels = 0;
+    const payload = view.payload;
+    const length = payload.length;
+    const ALL_ONES_8 = 0x0101_0101_0101_0101n;
+    let words: BigUint64Array | null = null;
+    if (payload.byteOffset % 8 === 0 && length >= 8) {
+      words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
+    }
+    for (let index = 0; index < length; index += 1) {
+      if (words && index % 8 === 0 && index + 8 <= length) {
+        const word = words[index / 8]!;
+        if (word === 0n || word === ALL_ONES_8) {
+          const bit = word === ALL_ONES_8;
+          if (bit !== current) {
+            counts.push(run);
+            run = 0;
+            current = bit;
+          }
+          run += 8;
+          if (bit) foregroundPixels += 8;
+          index += 7;
+          continue;
         }
-        run += 8;
-        if (bit) foregroundPixels += 8;
-        index += 7;
-        continue;
+      }
+      const value = payload[index]!;
+      const bit = value !== 0;
+      if (bit) foregroundPixels += 1;
+      if (bit === current) {
+        run += 1;
+      } else {
+        counts.push(run);
+        run = 1;
+        current = bit;
       }
     }
-    const value = payload[index]!;
-    const bit = value !== 0;
-    if (bit) foregroundPixels += 1;
-    if (bit === current) {
-      run += 1;
-    } else {
-      counts.push(run);
-      run = 1;
-      current = bit;
-    }
-  }
-  counts.push(run);
-  assertSharedMemoryFrameStable(view);
-  return {
-    width: view.header.width,
-    height: view.header.height,
-    originX: view.header.originX,
-    originY: view.header.originY,
-    counts,
-    foregroundPixels,
-  };
+    counts.push(run);
+    return {
+      width: view.header.width,
+      height: view.header.height,
+      originX: view.header.originX,
+      originY: view.header.originY,
+      counts,
+      foregroundPixels,
+    };
+  });
 }
