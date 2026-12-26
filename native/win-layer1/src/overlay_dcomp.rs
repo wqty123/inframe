@@ -6,7 +6,7 @@
 #![cfg(windows)]
 
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
-    IDCompositionDevice3, IDCompositionGaussianBlurEffect, IDCompositionTarget,
-    IDCompositionVisual,
+    IDCompositionDevice2, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
+    IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -121,6 +121,714 @@ fn dcomp_blur_tier(device3_available: bool) -> DcompBlurTier {
     } else {
         DcompBlurTier::Device2Fallback
     }
+}
+
+// ---------------------------------------------------------------------------
+// IDCompositionDevice2 virtual-surface tile tier (issue #129)
+// ---------------------------------------------------------------------------
+
+/// Edge length (px) of the logical tiles used to split a virtual surface.
+/// DirectComposition allocates its own fixed-size tiles internally; modeling
+/// the same grid lets us submit only the rectangles that changed and reason
+/// about which pixels survive a `Trim`.
+const VIRTUAL_SURFACE_TILE_EDGE: u32 = 512;
+/// Largest edge accepted for one virtual surface. The virtual surface can
+/// allocate a backing texture of this size, so bounding it caps offscreen VRAM.
+const VIRTUAL_SURFACE_MAX_EDGE: u32 = 4096;
+/// Upper bound on live tiles handled by one backend (VRAM + bookkeeping).
+const VIRTUAL_SURFACE_MAX_TILES: usize = 64;
+
+/// Pure tile bookkeeping for one virtual surface: which grid tiles exist,
+/// which of them are dirty, and whether `Trim` invalidated their pixels.
+/// Kept free of COM so it can be unit-tested on every machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VirtualTileGrid {
+    width: u32,
+    height: u32,
+    tile_edge: u32,
+    columns: u32,
+    rows: u32,
+    dirty: Vec<bool>,
+    trimmed: bool,
+}
+
+impl VirtualTileGrid {
+    /// Builds the grid for a virtual surface of `width` x `height` pixels.
+    /// Returns `None` for zero/oversized dimensions or a tile count over the
+    /// hard budget (the caller must then keep the swapchain path).
+    fn new(width: u32, height: u32) -> Option<Self> {
+        Self::with_tile_edge(width, height, VIRTUAL_SURFACE_TILE_EDGE)
+    }
+
+    fn with_tile_edge(width: u32, height: u32, tile_edge: u32) -> Option<Self> {
+        if width == 0 || height == 0 || tile_edge == 0 {
+            return None;
+        }
+        if width > VIRTUAL_SURFACE_MAX_EDGE || height > VIRTUAL_SURFACE_MAX_EDGE {
+            return None;
+        }
+        let columns = width.div_ceil(tile_edge);
+        let rows = height.div_ceil(tile_edge);
+        let count = columns as usize * rows as usize;
+        if count == 0 || count > VIRTUAL_SURFACE_MAX_TILES {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            tile_edge,
+            columns,
+            rows,
+            dirty: vec![true; count],
+            trimmed: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn tile_count(&self) -> usize {
+        self.dirty.len()
+    }
+
+    #[cfg(test)]
+    fn dirty_count(&self) -> usize {
+        self.dirty.iter().filter(|dirty| **dirty).count()
+    }
+
+    fn tile_rect(&self, index: usize) -> Option<RECT> {
+        if index >= self.dirty.len() {
+            return None;
+        }
+        let column = index as u32 % self.columns;
+        let row = index as u32 / self.columns;
+        let left = column * self.tile_edge;
+        let top = row * self.tile_edge;
+        Some(RECT {
+            left: left as i32,
+            top: top as i32,
+            right: (left + self.tile_edge).min(self.width) as i32,
+            bottom: (top + self.tile_edge).min(self.height) as i32,
+        })
+    }
+
+    /// Clamps `rect` to the surface bounds; empty rectangles return `None`.
+    fn clamp_rect(&self, rect: RECT) -> Option<RECT> {
+        let width = self.width as i32;
+        let height = self.height as i32;
+        let left = rect.left.clamp(0, width);
+        let top = rect.top.clamp(0, height);
+        let right = rect.right.clamp(0, width);
+        let bottom = rect.bottom.clamp(0, height);
+        (left < right && top < bottom).then_some(RECT { left, top, right, bottom })
+    }
+
+    /// Marks every tile intersecting `rect` dirty and returns how many tiles
+    /// the rectangle touches (including tiles that were already dirty).
+    fn mark_dirty(&mut self, rect: RECT) -> usize {
+        let Some(rect) = self.clamp_rect(rect) else {
+            return 0;
+        };
+        let first_column = rect.left as u32 / self.tile_edge;
+        let last_column = (rect.right as u32 - 1) / self.tile_edge;
+        let first_row = rect.top as u32 / self.tile_edge;
+        let last_row = (rect.bottom as u32 - 1) / self.tile_edge;
+        let mut touched = 0;
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                if let Some(dirty) = self.dirty.get_mut((row * self.columns + column) as usize) {
+                    *dirty = true;
+                }
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    fn mark_all_dirty(&mut self) {
+        self.dirty.fill(true);
+    }
+
+    /// Pops the dirty tile rectangles in row-major order and clears their flags.
+    fn take_dirty_rects(&mut self) -> Vec<RECT> {
+        let mut rects = Vec::new();
+        for index in 0..self.dirty.len() {
+            if self.dirty[index] {
+                self.dirty[index] = false;
+                if let Some(rect) = self.tile_rect(index) {
+                    rects.push(rect);
+                }
+            }
+        }
+        rects
+    }
+
+    /// `IDCompositionVirtualSurface::Trim` releases the underlying tile
+    /// allocations: the pixel contents are gone, so every tile is dirty again
+    /// until it has been fully repainted.
+    fn mark_trimmed(&mut self) {
+        self.trimmed = true;
+        self.mark_all_dirty();
+    }
+
+    fn clear_trimmed(&mut self) {
+        self.trimmed = false;
+    }
+
+    #[cfg(test)]
+    fn is_trimmed(&self) -> bool {
+        self.trimmed
+    }
+}
+
+/// Visibility/retention state of one virtual-surface tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualTileState {
+    /// Surface is resident and may be painted (dirty flags say which tiles need it).
+    Ready,
+    /// Visual is hidden, but its surface pixels (VRAM) are still retained.
+    Hidden,
+    /// `Trim` released the offscreen pixels; every tile must be repainted
+    /// before the surface is shown again.
+    Trimmed,
+}
+
+#[derive(Debug, Clone)]
+struct VirtualTileRecord {
+    grid: VirtualTileGrid,
+    state: VirtualTileState,
+    generation: u64,
+    last_used: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualTileEnsure {
+    Created,
+    Resized,
+    Unchanged,
+    Rejected,
+}
+
+/// Pure lifecycle registry behind the COM backend. It owns the per-tile grid,
+/// visibility state, LRU clock and generation; the backend mirrors each record
+/// with its `IDCompositionVirtualSurface` + visual pair.
+#[derive(Debug, Clone, Default)]
+struct VirtualTileRegistry {
+    tiles: std::collections::HashMap<String, VirtualTileRecord>,
+    clock: u64,
+    next_generation: u64,
+}
+
+impl VirtualTileRegistry {
+    fn bump_clock(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn ensure(&mut self, id: &str, width: u32, height: u32) -> VirtualTileEnsure {
+        let Some(grid) = VirtualTileGrid::new(width, height) else {
+            return VirtualTileEnsure::Rejected;
+        };
+        let now = self.bump_clock();
+        if let Some(record) = self.tiles.get_mut(id) {
+            let same_size = record.grid.width == width && record.grid.height == height;
+            record.last_used = now;
+            if same_size {
+                return VirtualTileEnsure::Unchanged;
+            }
+            self.next_generation = self.next_generation.wrapping_add(1);
+            record.generation = self.next_generation;
+            record.grid = grid;
+            record.state = VirtualTileState::Ready;
+            return VirtualTileEnsure::Resized;
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.tiles.insert(
+            id.to_owned(),
+            VirtualTileRecord {
+                grid,
+                state: VirtualTileState::Ready,
+                generation,
+                last_used: now,
+            },
+        );
+        VirtualTileEnsure::Created
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.tiles.contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    #[cfg(test)]
+    fn state(&self, id: &str) -> Option<VirtualTileState> {
+        self.tiles.get(id).map(|record| record.state)
+    }
+
+    #[cfg(test)]
+    fn generation(&self, id: &str) -> Option<u64> {
+        self.tiles.get(id).map(|record| record.generation)
+    }
+
+    fn size(&self, id: &str) -> Option<(u32, u32)> {
+        self.tiles
+            .get(id)
+            .map(|record| (record.grid.width, record.grid.height))
+    }
+
+    fn touch(&mut self, id: &str) {
+        let now = self.bump_clock();
+        if let Some(record) = self.tiles.get_mut(id) {
+            record.last_used = now;
+        }
+    }
+
+    fn set_visible(&mut self, id: &str, visible: bool) -> bool {
+        if !self.tiles.contains_key(id) {
+            return false;
+        }
+        let now = self.bump_clock();
+        if let Some(record) = self.tiles.get_mut(id) {
+            if visible {
+                // Re-showing a trimmed surface leaves its all-dirty grid in
+                // place so the first frame repaints every tile; a hidden
+                // surface still has intact pixels.
+                record.state = VirtualTileState::Ready;
+            } else if record.state == VirtualTileState::Ready {
+                record.state = VirtualTileState::Hidden;
+            }
+            record.last_used = now;
+        }
+        true
+    }
+
+    /// Marks every currently hidden tile as trimmed (all tiles become dirty).
+    /// Returns the ids in sorted order so callers/tests are deterministic.
+    fn trim_hidden(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .tiles
+            .iter()
+            .filter(|(_, record)| record.state == VirtualTileState::Hidden)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        for id in &ids {
+            if let Some(record) = self.tiles.get_mut(id) {
+                record.state = VirtualTileState::Trimmed;
+                record.grid.mark_trimmed();
+            }
+        }
+        ids
+    }
+
+    /// Undoes a failed COM `Trim`: the pixels were not released, so the tile
+    /// stays hidden and can be retried later.
+    fn restore_hidden(&mut self, id: &str) {
+        if let Some(record) = self.tiles.get_mut(id) {
+            if record.state == VirtualTileState::Trimmed {
+                record.state = VirtualTileState::Hidden;
+            }
+        }
+    }
+
+    fn pending_dirty_rects(&self, id: &str) -> Vec<RECT> {
+        match self.tiles.get(id) {
+            Some(record) => record.grid.clone().take_dirty_rects(),
+            None => Vec::new(),
+        }
+    }
+
+    fn mark_dirty(&mut self, id: &str, rect: RECT) -> usize {
+        match self.tiles.get_mut(id) {
+            Some(record) => record.grid.mark_dirty(rect),
+            None => 0,
+        }
+    }
+
+    /// Called after every pending tile rect was drawn successfully.
+    fn mark_painted(&mut self, id: &str) -> bool {
+        let now = self.bump_clock();
+        let Some(record) = self.tiles.get_mut(id) else {
+            return false;
+        };
+        let _ = record.grid.take_dirty_rects();
+        record.grid.clear_trimmed();
+        record.state = VirtualTileState::Ready;
+        record.last_used = now;
+        true
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        self.tiles.remove(id).is_some()
+    }
+
+    /// Drops every record not present in `keep`, returning the removed ids in
+    /// sorted order (stale patches become reclaimable VRAM).
+    fn remove_stale(&mut self, keep: &std::collections::HashSet<String>) -> Vec<String> {
+        let mut stale: Vec<String> = self
+            .tiles
+            .keys()
+            .filter(|id| !keep.contains(*id))
+            .cloned()
+            .collect();
+        stale.sort();
+        for id in &stale {
+            self.tiles.remove(id);
+        }
+        stale
+    }
+
+    /// Evicts the least-recently-used non-ready tile (trimmed beats hidden;
+    /// an actively painted Ready tile is never evicted). Returns its id.
+    fn evict_one(&mut self) -> Option<String> {
+        let victim = self
+            .tiles
+            .iter()
+            .filter(|(_, record)| record.state != VirtualTileState::Ready)
+            .min_by_key(|(_, record)| {
+                (
+                    match record.state {
+                        VirtualTileState::Trimmed => 0u8,
+                        VirtualTileState::Hidden => 1,
+                        VirtualTileState::Ready => 2,
+                    },
+                    record.last_used,
+                )
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(id) = &victim {
+            self.tiles.remove(id);
+        }
+        victim
+    }
+}
+
+/// One live virtual-surface tile: the DComp surface, its visual and the
+/// registry mirror. Dropping the pair releases the COM references; removing
+/// from the host tree is done explicitly by the backend.
+struct VirtualSurfaceHandles {
+    surface: IDCompositionVirtualSurface,
+    visual: IDCompositionVisual,
+    width: u32,
+    height: u32,
+}
+
+/// Minimal concrete backend for `IDCompositionDevice2::CreateVirtualSurface`
+/// (issue #129).
+///
+/// A low-frequency (static) overlay tile is represented by one virtual
+/// surface plus one child visual of `host`. Pending tile rects are updated
+/// with `IDCompositionSurface::BeginDraw` (requesting an `IDXGISurface` and
+/// building a D2D context from it, so no D2D-association of the composition
+/// device is required), and hidden tiles release their offscreen pixels with
+/// `IDCompositionVirtualSurface::Trim`, forcing a full repaint on re-show.
+/// High-frequency dynamic patches stay on the existing flip-model swapchains;
+/// nothing here changes those, the main HDR swapchain, or waitable latency.
+///
+/// The backend only records `commit_pending`; the owning pipeline's deferred
+/// end-of-frame `Commit()` flushes the shared device once (issue #102/#105).
+pub struct VirtualSurfaceBackend {
+    device2: IDCompositionDevice2,
+    host: IDCompositionVisual,
+    registry: VirtualTileRegistry,
+    handles: std::collections::HashMap<String, VirtualSurfaceHandles>,
+    commit_pending: bool,
+}
+
+impl VirtualSurfaceBackend {
+    fn new(device2: IDCompositionDevice2, host: IDCompositionVisual) -> Self {
+        Self {
+            device2,
+            host,
+            registry: VirtualTileRegistry::default(),
+            handles: std::collections::HashMap::new(),
+            commit_pending: false,
+        }
+    }
+
+    /// Number of virtual-surface tiles currently alive (resident + trimmed).
+    pub fn tile_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// (width, height) of a live tile, or None when the id is unknown.
+    pub fn tile_size(&self, id: &str) -> Option<(u32, u32)> {
+        self.registry.size(id)
+    }
+
+    /// True when a visual/surface mutation awaits the deferred device commit.
+    pub fn has_pending_commit(&self) -> bool {
+        self.commit_pending
+    }
+
+    pub fn clear_pending_commit(&mut self) {
+        self.commit_pending = false;
+    }
+
+    fn remove_handles(&mut self, id: &str) -> bool {
+        match self.handles.remove(id) {
+            Some(handle) => {
+                unsafe {
+                    let _ = self.host.RemoveVisual(&handle.visual);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Creates (or resizes in place) the virtual surface + visual for `id`.
+    /// Returns false for invalid/oversized dimensions, a failed COM call, or a
+    /// full pool with no evictable (hidden/trimmed) tile.
+    pub fn ensure_tile(&mut self, id: &str, width: u32, height: u32) -> bool {
+        if VirtualTileGrid::new(width, height).is_none() {
+            return false;
+        }
+        if let Some(handle) = self.handles.get(id) {
+            if handle.width == width && handle.height == height {
+                self.registry.ensure(id, width, height);
+                return true;
+            }
+        }
+        if self.handles.contains_key(id) {
+            let Some(handle) = self.handles.get(id) else {
+                return false;
+            };
+            if unsafe { handle.surface.Resize(width, height) }.is_err() {
+                tracing::warn!("virtual surface: Resize failed for tile {id}");
+                return false;
+            }
+            if let Some(handle) = self.handles.get_mut(id) {
+                handle.width = width;
+                handle.height = height;
+            }
+            self.registry.ensure(id, width, height);
+            self.commit_pending = true;
+            return true;
+        }
+        if self.handles.len() >= VIRTUAL_SURFACE_MAX_TILES {
+            let Some(victim) = self.registry.evict_one() else {
+                return false;
+            };
+            self.remove_handles(&victim);
+        }
+        let surface = match unsafe {
+            self.device2.CreateVirtualSurface(
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+        } {
+            Ok(surface) => surface,
+            Err(err) => {
+                tracing::warn!("virtual surface: CreateVirtualSurface failed: {err}");
+                return false;
+            }
+        };
+        let visual: IDCompositionVisual = match unsafe { self.device2.CreateVisual() } {
+            Ok(visual) => match visual.cast::<IDCompositionVisual>() {
+                Ok(visual) => visual,
+                Err(err) => {
+                    tracing::warn!("virtual surface: CreateVisual cast failed: {err}");
+                    return false;
+                }
+            },
+            Err(err) => {
+                tracing::warn!("virtual surface: CreateVisual failed: {err}");
+                return false;
+            }
+        };
+        let content: windows::core::IUnknown = match surface.cast() {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!("virtual surface: surface content cast failed: {err}");
+                return false;
+            }
+        };
+        if let Err(err) = unsafe { visual.SetContent(&content) } {
+            tracing::warn!("virtual surface: SetContent failed: {err}");
+            return false;
+        }
+        if let Err(err) = unsafe { self.host.AddVisual(&visual, true, None) } {
+            tracing::warn!("virtual surface: host AddVisual failed: {err}");
+            return false;
+        }
+        self.handles.insert(
+            id.to_owned(),
+            VirtualSurfaceHandles { surface, visual, width, height },
+        );
+        self.registry.ensure(id, width, height);
+        self.commit_pending = true;
+        true
+    }
+
+    /// Shows/hides the tile visual. Hiding keeps the surface (and its pixels)
+    /// alive; call `trim_hidden_tiles` to release VRAM afterwards.
+    pub fn set_tile_visible(&mut self, id: &str, visible: bool) -> bool {
+        let Some(handle) = self.handles.get(id) else {
+            return false;
+        };
+        let result = if visible {
+            match handle.surface.cast::<windows::core::IUnknown>() {
+                Ok(content) => unsafe { handle.visual.SetContent(&content) },
+                Err(err) => {
+                    tracing::warn!("virtual surface: show SetContent cast failed: {err}");
+                    return false;
+                }
+            }
+        } else {
+            unsafe { handle.visual.SetContent(None::<&windows::core::IUnknown>) }
+        };
+        if let Err(err) = result {
+            tracing::warn!("virtual surface: SetContent visibility failed: {err}");
+            return false;
+        }
+        self.registry.set_visible(id, visible);
+        self.commit_pending = true;
+        true
+    }
+
+    /// Compositor-side move (SetOffset only; no repaint, no present).
+    pub fn set_tile_offset(&mut self, id: &str, x: f32, y: f32) -> bool {
+        let Some(handle) = self.handles.get(id) else {
+            return false;
+        };
+        unsafe {
+            if handle.visual.SetOffsetX2(x).is_err() || handle.visual.SetOffsetY2(y).is_err() {
+                return false;
+            }
+        }
+        self.registry.touch(id);
+        self.commit_pending = true;
+        true
+    }
+
+    /// Marks the tile rectangles intersecting `rect` dirty for the next
+    /// `update_tile` call. Returns the number of tiles touched.
+    pub fn mark_tile_dirty(&mut self, id: &str, rect: RECT) -> usize {
+        self.registry.mark_dirty(id, rect)
+    }
+
+    /// Redraws every dirty tile rect then records the surface update (the
+    /// device Commit stays deferred to the pipeline's end-of-frame flush).
+    ///
+    /// `draw` is called once per dirty tile rectangle with a D2D device
+    /// context whose transform maps tile-local pixels to the update surface;
+    /// it must paint the full tile (the previous contents are undefined).
+    pub fn update_tile<F>(&mut self, id: &str, mut draw: F) -> bool
+    where
+        F: FnMut(&ID2D1DeviceContext),
+    {
+        let Some(surface) = self.handles.get(id).map(|handle| handle.surface.clone()) else {
+            return false;
+        };
+        let pending = self.registry.pending_dirty_rects(id);
+        if pending.is_empty() {
+            return true;
+        }
+        for rect in pending {
+            if let Err(err) = unsafe { draw_virtual_surface_rect(&surface, &rect, &mut draw) } {
+                tracing::warn!("virtual surface: tile {id} update failed: {err}");
+                return false;
+            }
+        }
+        self.registry.mark_painted(id);
+        self.commit_pending = true;
+        true
+    }
+
+    /// Releases offscreen pixels for every hidden tile via
+    /// `IDCompositionVirtualSurface::Trim` (null rectangle list = keep no
+    /// pixels). A trimmed tile becomes fully dirty so its next `update_tile`
+    /// repaints every rect. Returns the number of tiles trimmed successfully.
+    pub fn trim_hidden_tiles(&mut self) -> usize {
+        let ids = self.registry.trim_hidden();
+        let mut trimmed = 0;
+        for id in ids {
+            let Some(handle) = self.handles.get(&id) else {
+                self.registry.restore_hidden(&id);
+                continue;
+            };
+            match unsafe { handle.surface.Trim(None) } {
+                Ok(()) => trimmed += 1,
+                Err(err) => {
+                    tracing::warn!("virtual surface: Trim failed for tile {id}: {err}");
+                    self.registry.restore_hidden(&id);
+                }
+            }
+        }
+        if trimmed > 0 {
+            self.commit_pending = true;
+        }
+        trimmed
+    }
+
+    /// Removes the tile and its visual from the composition tree.
+    pub fn retire_tile(&mut self, id: &str) -> bool {
+        let Some(handle) = self.handles.remove(id) else {
+            return false;
+        };
+        unsafe {
+            let _ = self.host.RemoveVisual(&handle.visual);
+        }
+        self.registry.remove(id);
+        self.commit_pending = true;
+        true
+    }
+
+    /// Drops tiles not in `keep` (stale patch ids), returning how many were
+    /// retired. Mirrors `prune_patch_visuals` for the virtual-surface pool.
+    pub fn retain_tiles(&mut self, keep: &std::collections::HashSet<String>) -> usize {
+        let stale = self.registry.remove_stale(keep);
+        for id in &stale {
+            if let Some(handle) = self.handles.remove(id) {
+                unsafe {
+                    let _ = self.host.RemoveVisual(&handle.visual);
+                }
+            }
+        }
+        if !stale.is_empty() {
+            self.commit_pending = true;
+        }
+        stale.len()
+    }
+}
+
+/// Draws one dirty tile rect: `BeginDraw` hands back a DXGI surface for the
+/// update region, we build a D2D context around it, translate tile-local
+/// coordinates to the returned update offset, fully clear the region, invoke
+/// `draw`, and always close the DComp update with `EndDraw`.
+unsafe fn draw_virtual_surface_rect<F>(
+    surface: &IDCompositionVirtualSurface,
+    update: &RECT,
+    draw: &mut F,
+) -> windows::core::Result<()>
+where
+    F: FnMut(&ID2D1DeviceContext),
+{
+    let mut offset = POINT::default();
+    let dxgi_surface: IDXGISurface =
+        surface.BeginDraw(Some(update as *const RECT), &mut offset)?;
+    let drawn = (|| -> windows::core::Result<()> {
+        let context = D2D1CreateDeviceContext(&dxgi_surface, None)?;
+        context.SetDpi(96.0, 96.0);
+        context.SetTransform(&windows_numerics::Matrix3x2::translation(
+            -(offset.x as f32),
+            -(offset.y as f32),
+        ));
+        context.BeginDraw();
+        context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        draw(&context);
+        context.EndDraw(None, None)?;
+        Ok(())
+    })();
+    let ended = surface.EndDraw();
+    drawn.and(ended)
 }
 
 /// Owns the waitable handle from `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
@@ -282,6 +990,10 @@ pub struct DcompPipeline {
     /// frame only sets this flag; a single atomic device.Commit() flushes at frame end
     /// instead of tearing the compositor tree with several mid-frame commits.
     commit_pending: bool,
+    /// Issue #129: IDCompositionDevice2 virtual-surface tier for low-frequency
+    /// static tiles. `None` when the runtime lacks Device2; swapchains, waitable
+    /// latency and the HDR main surface remain the default path.
+    virtual_surfaces: Option<VirtualSurfaceBackend>,
 }
 
 impl DcompPipeline {
@@ -350,6 +1062,13 @@ impl DcompPipeline {
                 Ok(v) => v,
                 Err(e) => { tracing::warn!("dcomp init: CreateVisual failed: {e}"); return None; }
             };
+            // Issue #129: optional Device2 virtual-surface tier. It shares the
+            // root visual as host and the same deferred commit; the tier is
+            // simply absent on runtimes without IDCompositionDevice2.
+            let virtual_surfaces = device.cast::<IDCompositionDevice2>().ok().map(|device2| {
+                tracing::debug!("dcomp init: virtual-surface tile tier available (Device2)");
+                VirtualSurfaceBackend::new(device2, visual.clone())
+            });
 
             let adapter = match dxgi_device.GetAdapter() {
                 Ok(a) => a,
@@ -584,6 +1303,7 @@ impl DcompPipeline {
             glint_frame_key: None,
             glint_seen_this_frame: false,
             commit_pending: false,
+            virtual_surfaces,
             })
         }
     }
@@ -596,10 +1316,17 @@ impl DcompPipeline {
     /// Flush the one deferred DirectComposition commit for this frame. Returns false
     /// when the commit failed (device lost).
     fn flush_commit(&mut self) -> bool {
-        if !self.commit_pending {
+        let virtual_pending = self
+            .virtual_surfaces
+            .as_ref()
+            .is_some_and(|backend| backend.has_pending_commit());
+        if !self.commit_pending && !virtual_pending {
             return true;
         }
         self.commit_pending = false;
+        if let Some(backend) = self.virtual_surfaces.as_mut() {
+            backend.clear_pending_commit();
+        }
         match unsafe { self.device.Commit() } {
             Ok(()) => true,
             Err(e) => {
@@ -611,6 +1338,20 @@ impl DcompPipeline {
 
     pub fn width(&self) -> u32 {
         self.width
+    }
+
+    /// Whether this pipeline exposes the IDCompositionDevice2 virtual-surface
+    /// tier (issue #129). The existing swapchain path always remains available.
+    pub fn virtual_surface_supported(&self) -> bool {
+        self.virtual_surfaces.is_some()
+    }
+
+    /// The optional virtual-surface tile backend for static/low-frequency
+    /// patches (issue #129). Mutations are committed by the next frame-end
+    /// deferred `flush_commit()`, together with every other visual mutation.
+    /// High-frequency dynamic patches keep using the flip-model swapchains.
+    pub fn virtual_surface_backend_mut(&mut self) -> Option<&mut VirtualSurfaceBackend> {
+        self.virtual_surfaces.as_mut()
     }
 
     /// Raw COM pointer of the L1 container visual, for the one deliberate cross-crate
@@ -1810,5 +2551,151 @@ mod tests {
     fn device3_blur_tier_falls_back_to_device2() {
         assert_eq!(dcomp_blur_tier(true), DcompBlurTier::Device3Effect);
         assert_eq!(dcomp_blur_tier(false), DcompBlurTier::Device2Fallback);
+    }
+
+    #[test]
+    fn virtual_tile_grid_splits_and_clips_tiles() {
+        let mut grid = VirtualTileGrid::with_tile_edge(10, 6, 4).unwrap();
+        assert_eq!(grid.tile_count(), 6);
+        assert_eq!(grid.dirty_count(), 6, "a fresh surface needs a full first paint");
+        assert_eq!(grid.tile_rect(0), Some(RECT { left: 0, top: 0, right: 4, bottom: 4 }));
+        assert_eq!(grid.tile_rect(2), Some(RECT { left: 8, top: 0, right: 10, bottom: 4 }));
+        assert_eq!(grid.tile_rect(5), Some(RECT { left: 8, top: 4, right: 10, bottom: 6 }));
+        assert_eq!(grid.tile_rect(6), None);
+        assert_eq!(grid.take_dirty_rects().len(), 6);
+        assert_eq!(grid.dirty_count(), 0);
+        assert!(grid.take_dirty_rects().is_empty());
+        assert!(!grid.is_trimmed());
+    }
+
+    #[test]
+    fn virtual_tile_grid_marks_only_intersecting_tiles() {
+        let mut grid = VirtualTileGrid::with_tile_edge(10, 6, 4).unwrap();
+        let _ = grid.take_dirty_rects();
+        assert_eq!(grid.dirty_count(), 0);
+        assert_eq!(grid.mark_dirty(RECT { left: 2, top: 0, right: 6, bottom: 1 }), 2);
+        assert_eq!(grid.dirty_count(), 2);
+        assert_eq!(
+            grid.take_dirty_rects(),
+            vec![
+                RECT { left: 0, top: 0, right: 4, bottom: 4 },
+                RECT { left: 4, top: 0, right: 8, bottom: 4 },
+            ]
+        );
+        assert_eq!(grid.mark_dirty(RECT { left: -10, top: -10, right: 0, bottom: 0 }), 0);
+        assert_eq!(grid.mark_dirty(RECT { left: 10, top: 6, right: 20, bottom: 20 }), 0);
+        assert_eq!(grid.mark_dirty(RECT { left: 8, top: 4, right: 30, bottom: 30 }), 1,
+            "out-of-bounds edges clamp to the surface instead of panicking");
+        assert_eq!(grid.dirty_count(), 1);
+        let _ = grid.take_dirty_rects();
+        assert_eq!(grid.mark_dirty(RECT { left: 3, top: 3, right: 4, bottom: 4 }), 1);
+    }
+
+    #[test]
+    fn virtual_tile_grid_rejects_zero_and_oversized_surfaces() {
+        assert!(VirtualTileGrid::new(0, 10).is_none());
+        assert!(VirtualTileGrid::new(10, 0).is_none());
+        assert!(VirtualTileGrid::with_tile_edge(10, 10, 0).is_none());
+        assert!(VirtualTileGrid::new(VIRTUAL_SURFACE_MAX_EDGE + 1, 10).is_none());
+        assert!(VirtualTileGrid::new(10, VIRTUAL_SURFACE_MAX_EDGE + 1).is_none());
+        assert!(VirtualTileGrid::with_tile_edge(1024, 512, 1).is_none(),
+            "a tile count above the budget must be rejected, not allocated");
+        let max = VirtualTileGrid::new(VIRTUAL_SURFACE_MAX_EDGE, VIRTUAL_SURFACE_MAX_EDGE).unwrap();
+        assert_eq!(max.tile_count(), VIRTUAL_SURFACE_MAX_TILES);
+    }
+
+    #[test]
+    fn virtual_tile_trim_invalidates_every_tile() {
+        let mut grid = VirtualTileGrid::with_tile_edge(8, 8, 4).unwrap();
+        assert_eq!(grid.take_dirty_rects().len(), 4);
+        assert!(!grid.is_trimmed());
+        grid.mark_trimmed();
+        assert!(grid.is_trimmed());
+        assert_eq!(grid.dirty_count(), 4, "Trim discards pixels, so all tiles are dirty");
+        assert_eq!(grid.take_dirty_rects().len(), 4);
+        grid.clear_trimmed();
+        assert!(!grid.is_trimmed());
+    }
+
+    #[test]
+    fn virtual_tile_registry_tracks_create_resize_hide_trim_lifecycle() {
+        let mut registry = VirtualTileRegistry::default();
+        assert_eq!(registry.ensure("tile", 600, 300), VirtualTileEnsure::Created);
+        let first_generation = registry.generation("tile").unwrap();
+        assert_eq!(registry.ensure("tile", 600, 300), VirtualTileEnsure::Unchanged);
+        assert_eq!(registry.generation("tile"), Some(first_generation));
+        assert_eq!(registry.state("tile"), Some(VirtualTileState::Ready));
+        assert_eq!(registry.size("tile"), Some((600, 300)));
+
+        assert_eq!(registry.ensure("tile", 1024, 600), VirtualTileEnsure::Resized);
+        let resized_generation = registry.generation("tile").unwrap();
+        assert!(resized_generation > first_generation);
+        assert_eq!(registry.pending_dirty_rects("tile").len(), 4,
+            "a resize invalidates every tile of the new grid");
+
+        assert!(registry.set_visible("tile", false));
+        assert_eq!(registry.state("tile"), Some(VirtualTileState::Hidden));
+        assert_eq!(registry.trim_hidden(), vec!["tile".to_string()]);
+        assert_eq!(registry.state("tile"), Some(VirtualTileState::Trimmed));
+        assert_eq!(registry.pending_dirty_rects("tile").len(), 4);
+
+        assert!(registry.set_visible("tile", true));
+        assert_eq!(registry.state("tile"), Some(VirtualTileState::Ready));
+        assert!(registry.mark_painted("tile"));
+        assert!(registry.pending_dirty_rects("tile").is_empty());
+        assert!(!registry.tiles["tile"].grid.is_trimmed());
+        assert!(registry.remove("tile"));
+        assert!(!registry.contains("tile"));
+        assert_eq!(registry.ensure("bad", VIRTUAL_SURFACE_MAX_EDGE + 1, 10), VirtualTileEnsure::Rejected);
+        assert!(!registry.contains("bad"));
+    }
+
+    #[test]
+    fn virtual_tile_registry_trims_hidden_tiles_and_can_restore_failed_trim() {
+        let mut registry = VirtualTileRegistry::default();
+        registry.ensure("shown", 64, 64);
+        registry.ensure("hidden", 64, 64);
+        assert!(registry.set_visible("hidden", false));
+        let trimmed = registry.trim_hidden();
+        assert_eq!(trimmed, vec!["hidden".to_string()]);
+        assert_eq!(registry.state("shown"), Some(VirtualTileState::Ready));
+        assert_eq!(registry.state("hidden"), Some(VirtualTileState::Trimmed));
+        registry.restore_hidden("hidden");
+        assert_eq!(registry.state("hidden"), Some(VirtualTileState::Hidden),
+            "a failed COM Trim must leave the tile retryable");
+        assert_eq!(registry.trim_hidden(), vec!["hidden".to_string()]);
+    }
+
+    #[test]
+    fn virtual_tile_registry_evicts_lru_non_ready_tiles_only() {
+        let mut registry = VirtualTileRegistry::default();
+        for id in ["ready", "hidden", "trimmed"] {
+            registry.ensure(id, 64, 64);
+        }
+        registry.set_visible("hidden", false);
+        registry.set_visible("trimmed", false);
+        registry.tiles.get_mut("trimmed").unwrap().state = VirtualTileState::Trimmed;
+        // Trimmed tiles are cheaper to evict than hidden ones even if the
+        // hidden tile is older, and a Ready tile is never a candidate.
+        registry.tiles.get_mut("hidden").unwrap().last_used = 0;
+        assert_eq!(registry.evict_one(), Some("trimmed".to_string()));
+        assert_eq!(registry.evict_one(), Some("hidden".to_string()));
+        assert_eq!(registry.evict_one(), None);
+        assert!(registry.contains("ready"));
+    }
+
+    #[test]
+    fn virtual_tile_registry_removes_stale_ids() {
+        let mut registry = VirtualTileRegistry::default();
+        for id in ["a", "b", "c"] {
+            registry.ensure(id, 64, 64);
+        }
+        let keep: std::collections::HashSet<String> =
+            ["a", "c"].iter().map(|id| id.to_string()).collect();
+        assert_eq!(registry.remove_stale(&keep), vec!["b".to_string()]);
+        assert!(!registry.contains("b"));
+        assert!(registry.contains("a"));
+        assert!(registry.contains("c"));
+        assert_eq!(registry.len(), 2);
     }
 }

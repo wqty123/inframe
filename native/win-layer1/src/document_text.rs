@@ -3,6 +3,22 @@
 //! Reading the embedded text/vector layer of a PDF beats OCR on every axis:
 //! exact characters, CJK-correct, zero inference latency. `lopdf` is the mature
 //! pure-Rust parser (issue #63 policy: no homegrown PDF parsing).
+//!
+//! Issue #132 evaluation — open-source engine upgrade:
+//!   * `pdfium-render` (MIT OR Apache-2.0; wraps PDFium, BSD-3-Clause plus its
+//!     bundled font/parser licenses): excellent CMap/malformed-PDF coverage and
+//!     simple dynamic loading of `pdfium.dll`, so the feature needs no native
+//!     SDK at build time. Costs a native runtime DLL (tens of MB) and takes a
+//!     process-wide mutex under its `thread_safe` feature, which is fine for
+//!     document text extraction on the blocking pool.
+//!   * MuPDF (AGPL-3.0, allowed by the #63 policy): strong layout fidelity too,
+//!     but its Rust bindings need a native C build/link step and add a much
+//!     heavier build-matrix dependency; it is the natural next backend behind
+//!     the same trait if pdfium's text quality proves insufficient.
+//!   * Chosen first: `pdfium-render` behind the optional `pdfium` cargo
+//!     feature; `lopdf` stays the default/fallback so default and CI builds
+//!     never need the native library. `INFRAME_PDF_ENGINE=auto|pdfium|lopdf`
+//!     selects at runtime and `INFRAME_PDFIUM_LIBRARY` overrides the DLL path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,29 +38,288 @@ pub struct DocumentTextResult {
     pub text_layer_empty: bool,
 }
 
+/// One open PDF document behind the text-extraction boundary. Implementations
+/// are kept behind the cache's `Arc` so visited versions reuse the parsed
+/// handle (issue #139) instead of reopening the file per page.
+trait PdfDocumentHandle: Send + Sync {
+    fn page_count(&self) -> u32;
+    /// Extracts one 1-based page as plain text.
+    fn extract_page_text(&self, page: u32) -> Result<String, String>;
+}
+
+/// Pluggable PDF text engine boundary (issue #132). The default backend is
+/// lopdf; the optional `pdfium` feature adds a pdfium-render backend that
+/// falls back to lopdf through `FallbackBackend` whenever it cannot open a
+/// file. Both engines sit behind this small trait so the cache and public
+/// result types do not depend on either engine.
+trait PdfBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn open(&self, path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String>;
+}
+
+/// Default pure-Rust engine: the pre-#132 lopdf text path, unchanged.
+struct LopdfBackend;
+
+struct LopdfDocument {
+    document: lopdf::Document,
+}
+
+impl PdfDocumentHandle for LopdfDocument {
+    fn page_count(&self) -> u32 {
+        self.document.get_pages().len() as u32
+    }
+
+    fn extract_page_text(&self, page: u32) -> Result<String, String> {
+        self.document
+            .extract_text(&[page])
+            .map_err(|err| format!("pdf text extraction failed: {err}"))
+    }
+}
+
+impl PdfBackend for LopdfBackend {
+    fn name(&self) -> &'static str {
+        "lopdf"
+    }
+
+    fn open(&self, path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+        let document =
+            lopdf::Document::load(path).map_err(|err| format!("pdf load failed: {err}"))?;
+        Ok(Arc::new(LopdfDocument { document }))
+    }
+}
+
+/// Tries `primary` (pdfium) and falls back to `fallback` (lopdf) when the
+/// primary engine cannot open a document — e.g. a missing `pdfium.dll` on a
+/// feature-enabled build, or a PDF the primary parser rejects. A feature
+/// build never fails just because the optional native library is absent.
+#[cfg(any(feature = "pdfium", test))]
+struct FallbackBackend {
+    primary: Arc<dyn PdfBackend>,
+    fallback: Arc<dyn PdfBackend>,
+}
+
+#[cfg(any(feature = "pdfium", test))]
+impl FallbackBackend {
+    fn new(primary: Arc<dyn PdfBackend>, fallback: Arc<dyn PdfBackend>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+#[cfg(any(feature = "pdfium", test))]
+impl PdfBackend for FallbackBackend {
+    fn name(&self) -> &'static str {
+        "auto"
+    }
+
+    fn open(&self, path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+        match self.primary.open(path) {
+            Ok(document) => Ok(document),
+            Err(primary_error) => {
+                tracing::warn!(
+                    backend = self.primary.name(),
+                    error = %primary_error,
+                    "pdf backend unavailable for this document; falling back to {}",
+                    self.fallback.name()
+                );
+                self.fallback.open(path).map_err(|fallback_error| {
+                    format!(
+                        "{} failed: {primary_error}; {} fallback failed: {fallback_error}",
+                        self.primary.name(),
+                        self.fallback.name()
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// `INFRAME_PDF_ENGINE` override for the PDF text backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfEngineChoice {
+    /// pdfium when this build has it and it loads, otherwise lopdf.
+    Auto,
+    Lopdf,
+    Pdfium,
+}
+
+/// Parses `INFRAME_PDF_ENGINE`: "lopdf" / "pdfium" / "auto" (case-insensitive,
+/// surrounding whitespace ignored). Absent or unknown values mean auto so a
+/// typo never breaks text extraction.
+fn pdf_engine_choice(raw: Option<&str>) -> PdfEngineChoice {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("lopdf") => PdfEngineChoice::Lopdf,
+        Some(value) if value.eq_ignore_ascii_case("pdfium") => PdfEngineChoice::Pdfium,
+        _ => PdfEngineChoice::Auto,
+    }
+}
+
+/// Process-wide backend selection for builds without the pdfium feature.
+#[cfg(not(feature = "pdfium"))]
+fn select_pdf_backend() -> Box<dyn PdfBackend> {
+    if pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref())
+        == PdfEngineChoice::Pdfium
+    {
+        tracing::warn!(
+            "INFRAME_PDF_ENGINE=pdfium requested, but this build has no `pdfium` feature; using lopdf"
+        );
+    }
+    Box::new(LopdfBackend)
+}
+
+/// Process-wide backend selection for feature-enabled builds. pdfium is
+/// probed first (and the library is loaded once); if it is missing the plain
+/// lopdf backend is used. A successfully loaded pdfium still falls back per
+/// document through `FallbackBackend`.
+#[cfg(feature = "pdfium")]
+fn select_pdf_backend() -> Box<dyn PdfBackend> {
+    let choice = pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref());
+    if choice == PdfEngineChoice::Lopdf {
+        return Box::new(LopdfBackend);
+    }
+    match pdfium_backend::PdfiumBackend::new() {
+        Some(pdfium) => Box::new(FallbackBackend::new(
+            Arc::new(pdfium),
+            Arc::new(LopdfBackend),
+        )),
+        None => Box::new(LopdfBackend),
+    }
+}
+
+/// Process-wide selected PDF backend. The `INFRAME_PDF_ENGINE` override is
+/// read once; restart the daemon to switch engines.
+fn default_pdf_backend() -> &'static dyn PdfBackend {
+    static BACKEND: OnceLock<Box<dyn PdfBackend>> = OnceLock::new();
+    BACKEND.get_or_init(select_pdf_backend).as_ref()
+}
+
+/// pdfium-render backend (issue #132), compiled only with `--features pdfium`.
+/// The crate dynamically loads PDFium, so enabling the feature needs no native
+/// SDK at build time; if `pdfium.dll` is absent the backend is never selected.
+#[cfg(feature = "pdfium")]
+mod pdfium_backend {
+    use super::{PdfBackend, PdfDocumentHandle};
+    use pdfium_render::prelude::{PdfDocument, Pdfium};
+    use std::sync::{Arc, OnceLock};
+
+    /// pdfium-render's `thread_safe` feature (mandatory in Cargo.toml)
+    /// serializes every PDFium call behind one global mutex. Its handles own
+    /// raw pointers and do not auto-implement Send/Sync, so these wrappers
+    /// assert those traits under that lock.
+    struct PdfiumHandle(Pdfium);
+
+    // SAFETY: Cargo.toml enables pdfium-render's `thread_safe` feature, which
+    // serializes all PDFium access; no raw handle escapes this module.
+    unsafe impl Send for PdfiumHandle {}
+    unsafe impl Sync for PdfiumHandle {}
+
+    fn shared_pdfium() -> Result<&'static Pdfium, String> {
+        static PDFIUM: OnceLock<Result<PdfiumHandle, String>> = OnceLock::new();
+        match PDFIUM.get_or_init(|| {
+            let configured = std::env::var("INFRAME_PDFIUM_LIBRARY")
+                .ok()
+                .filter(|path| !path.trim().is_empty());
+            let bindings = match configured {
+                Some(path) => Pdfium::bind_to_library(path.trim())
+                    .map_err(|err| format!("pdfium library load failed ({path}): {err}")),
+                None => Pdfium::bind_to_system_library()
+                    .map_err(|err| format!("pdfium library load failed: {err}")),
+            }?;
+            Ok(PdfiumHandle(Pdfium::new(bindings)))
+        }) {
+            Ok(handle) => Ok(&handle.0),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    /// pdfium-render backed engine. Construction probes (and memoizes) the
+    /// native library so `select_pdf_backend` can choose pure lopdf cleanly
+    /// when `pdfium.dll` is absent.
+    pub(super) struct PdfiumBackend;
+
+    impl PdfiumBackend {
+        pub(super) fn new() -> Option<Self> {
+            match shared_pdfium() {
+                Ok(_) => Some(Self),
+                Err(err) => {
+                    tracing::warn!("pdfium backend unavailable ({err}); using lopdf");
+                    None
+                }
+            }
+        }
+    }
+
+    struct PdfiumDocument {
+        document: PdfDocument<'static>,
+    }
+
+    // SAFETY: see PdfiumHandle — all calls into the raw PDFium handles are
+    // serialized by pdfium-render's thread_safe global lock.
+    unsafe impl Send for PdfiumDocument {}
+    unsafe impl Sync for PdfiumDocument {}
+
+    impl PdfDocumentHandle for PdfiumDocument {
+        fn page_count(&self) -> u32 {
+            self.document.pages().len().max(0) as u32
+        }
+
+        fn extract_page_text(&self, page: u32) -> Result<String, String> {
+            let index = page.saturating_sub(1) as i32;
+            let page = self
+                .document
+                .pages()
+                .get(index)
+                .map_err(|err| format!("pdfium page load failed: {err}"))?;
+            let text = page
+                .text()
+                .map_err(|err| format!("pdfium text extraction failed: {err}"))?;
+            Ok(text.all())
+        }
+    }
+
+    impl PdfBackend for PdfiumBackend {
+        fn name(&self) -> &'static str {
+            "pdfium"
+        }
+
+        fn open(&self, path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+            let pdfium = shared_pdfium()?;
+            let document = pdfium
+                .load_pdf_from_file(path, None)
+                .map_err(|err| format!("pdfium load failed: {err}"))?;
+            Ok(Arc::new(PdfiumDocument { document }))
+        }
+    }
+}
+
 /// Extracts the text layer of a local PDF. `pages` are 1-based; an empty list
 /// extracts the whole document (capped at 200 pages to bound memory).
 pub fn extract_pdf_text(path: &str, pages: &[u32]) -> Result<String, String> {
-    let doc = lopdf::Document::load(path).map_err(|err| format!("pdf load failed: {err}"))?;
-    let page_count = doc.get_pages().len() as u32;
-    let selected = selected_pages(page_count, pages);
-    if selected.is_empty() {
-        return Err(format!("no valid pages in selection (document has {page_count} pages)"));
-    }
-    doc.extract_text(&selected)
-        .map_err(|err| format!("pdf text extraction failed: {err}"))
+    pdf_text_result(path, pages).map(|result| result.text)
 }
 
 pub fn pdf_text_result(path: &str, pages: &[u32]) -> Result<DocumentTextResult, String> {
-    let doc = lopdf::Document::load(path).map_err(|err| format!("pdf load failed: {err}"))?;
-    let page_count = doc.get_pages().len() as u32;
+    pdf_text_result_with_backend(default_pdf_backend(), path, pages)
+}
+
+/// Uncached extraction through a specific backend (also the seam mocked by
+/// the backend-boundary tests).
+fn pdf_text_result_with_backend(
+    backend: &dyn PdfBackend,
+    path: &str,
+    pages: &[u32],
+) -> Result<DocumentTextResult, String> {
+    let document = backend.open(path)?;
+    let page_count = document.page_count();
     let selected = selected_pages(page_count, pages);
     if selected.is_empty() {
-        return Err(format!("no valid pages in selection (document has {page_count} pages)"));
+        return Err(format!(
+            "no valid pages in selection (document has {page_count} pages)"
+        ));
     }
-    let text = doc
-        .extract_text(&selected)
-        .map_err(|err| format!("pdf text extraction failed: {err}"))?;
+    let mut text = String::new();
+    for page in &selected {
+        text.push_str(&document.extract_page_text(*page)?);
+    }
     Ok(DocumentTextResult {
         path: path.to_string(),
         page_count,
@@ -188,9 +463,17 @@ struct FileVersion {
     mtime_ns: u128,
 }
 
-/// Identity of one cached single page: (file version, 1-based page number).
+/// Cache identity of one parsed document: backend name + file version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocumentCacheKey {
+    backend: &'static str,
+    file_version: FileVersion,
+}
+
+/// Identity of one cached single page: backend + file version + 1-based page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PageCacheKey {
+    backend: &'static str,
     file_version: FileVersion,
     page: u32,
 }
@@ -199,10 +482,12 @@ struct PageCacheKey {
 ///
 /// Previously one whole result was keyed by (file, page selection), so turning
 /// from page 1 to page 2 re-parsed the PDF and a [1, 2] request missed a [1]
-/// hit. Now one parsed `lopdf::Document` is kept per file version (LRU, 4-8
-/// books) and each page's text is cached on its own (bounded LRU).
+/// hit. Now one parsed document handle (behind `PdfBackend`) is kept per
+/// backend + file version (LRU, 4-8 books) and each page's text is cached on
+/// its own (bounded LRU). Keying by backend keeps a pdfium result from being
+/// served for a lopdf request (and vice versa).
 struct PdfTextCache {
-    documents: Mutex<LruCache<FileVersion, Arc<lopdf::Document>>>,
+    documents: Mutex<LruCache<DocumentCacheKey, Arc<dyn PdfDocumentHandle>>>,
     pages: Mutex<LruCache<PageCacheKey, Arc<str>>>,
     /// Cache-miss observability for tests: parsing/extraction only happen here.
     document_loads: AtomicU64,
@@ -223,47 +508,49 @@ impl PdfTextCache {
         Self::new(DOCUMENT_CACHE_CAPACITY, PAGE_CACHE_CAPACITY)
     }
 
-    /// Returns the cached handle for the file's current version, parsing it only
-    /// on a miss. Cache locks are never held across `Document::load`.
-    fn document_for(&self, path: &str) -> Result<(FileVersion, Arc<lopdf::Document>), String> {
+    /// Returns the cached handle for the file's current version, opening it
+    /// through `backend` only on a miss. Cache locks are never held across
+    /// `PdfBackend::open`.
+    fn document_for(
+        &self,
+        backend: &dyn PdfBackend,
+        path: &str,
+    ) -> Result<(FileVersion, Arc<dyn PdfDocumentHandle>), String> {
         let version = file_version_of(path)?;
+        let key = DocumentCacheKey { backend: backend.name(), file_version: version.clone() };
         if let Ok(mut guard) = self.documents.lock() {
-            if let Some(document) = guard.get(&version) {
+            if let Some(document) = guard.get(&key) {
                 return Ok((version, document));
             }
         }
-        let document = Arc::new(
-            lopdf::Document::load(path).map_err(|err| format!("pdf load failed: {err}"))?,
-        );
+        let document = backend.open(path)?;
         self.document_loads.fetch_add(1, Ordering::Relaxed);
         // Only memoize if the file did not change while it was being parsed;
         // otherwise the next call reloads under the new version.
         if file_version_of(path).ok().as_ref() == Some(&version) {
             if let Ok(mut guard) = self.documents.lock() {
-                guard.insert(version.clone(), document.clone());
+                guard.insert(key, document.clone());
             }
         }
         Ok((version, document))
     }
 
     /// Extracts one page's text, hitting the per-version page cache when
-    /// possible. The cache lock is never held across `Document::extract_text`.
+    /// possible. The cache lock is never held across the backend call.
     fn page_text(
         &self,
+        backend: &'static str,
         file_version: &FileVersion,
-        document: &lopdf::Document,
+        document: &Arc<dyn PdfDocumentHandle>,
         page: u32,
     ) -> Result<Arc<str>, String> {
-        let key = PageCacheKey { file_version: file_version.clone(), page };
+        let key = PageCacheKey { backend, file_version: file_version.clone(), page };
         if let Ok(mut guard) = self.pages.lock() {
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit);
             }
         }
-        let text: Arc<str> = document
-            .extract_text(&[page])
-            .map_err(|err| format!("pdf text extraction failed: {err}"))?
-            .into();
+        let text: Arc<str> = document.extract_page_text(page)?.into();
         self.page_extractions.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.pages.lock() {
             guard.insert(key, text.clone());
@@ -297,13 +584,14 @@ fn file_version_of(path: &str) -> Result<FileVersion, String> {
     Ok(FileVersion { path: canonical, size: metadata.len(), mtime_ns })
 }
 
-fn pdf_text_result_cached_in(
+fn pdf_text_result_with_backend_in(
     cache: &PdfTextCache,
+    backend: &dyn PdfBackend,
     path: &str,
     pages: &[u32],
 ) -> Result<DocumentTextResult, String> {
-    let (file_version, document) = cache.document_for(path)?;
-    let page_count = document.get_pages().len() as u32;
+    let (file_version, document) = cache.document_for(backend, path)?;
+    let page_count = document.page_count();
     // Preserve the pre-#139 cached semantics: [3, 1, 3] is the same request as
     // [1, 3] (ascending, deduplicated), independent of the per-page cache keys.
     let mut selected = selected_pages(page_count, pages);
@@ -319,7 +607,7 @@ fn pdf_text_result_cached_in(
     // `[1, 2]`) extracts only the page that is not cached yet.
     let mut text = String::new();
     for page in &selected {
-        text.push_str(&cache.page_text(&file_version, &document, *page)?);
+        text.push_str(&cache.page_text(backend.name(), &file_version, &document, *page)?);
     }
     Ok(DocumentTextResult {
         path: path.to_string(),
@@ -328,6 +616,14 @@ fn pdf_text_result_cached_in(
         text_layer_empty: text.trim().is_empty(),
         text,
     })
+}
+
+fn pdf_text_result_cached_in(
+    cache: &PdfTextCache,
+    path: &str,
+    pages: &[u32],
+) -> Result<DocumentTextResult, String> {
+    pdf_text_result_with_backend_in(cache, default_pdf_backend(), path, pages)
 }
 
 /// Memoized PDF extraction (issue #94/#139): parse each file version at most
@@ -622,6 +918,215 @@ mod tests {
         assert_eq!(whole.pages, vec![1, 2]);
         assert_eq!(whole.text, "alpha\nbeta\n");
         assert!(!whole.text_layer_empty);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pdf_engine_choice_is_case_insensitive_and_defaults_to_auto() {
+        assert_eq!(pdf_engine_choice(None), PdfEngineChoice::Auto);
+        assert_eq!(pdf_engine_choice(Some("")), PdfEngineChoice::Auto);
+        assert_eq!(pdf_engine_choice(Some("   ")), PdfEngineChoice::Auto);
+        assert_eq!(pdf_engine_choice(Some("lopdf")), PdfEngineChoice::Lopdf);
+        assert_eq!(pdf_engine_choice(Some("  LOPDF ")), PdfEngineChoice::Lopdf);
+        assert_eq!(pdf_engine_choice(Some("pdfium")), PdfEngineChoice::Pdfium);
+        assert_eq!(pdf_engine_choice(Some("Pdfium")), PdfEngineChoice::Pdfium);
+        assert_eq!(
+            pdf_engine_choice(Some("mupdf")),
+            PdfEngineChoice::Auto,
+            "unknown names must not break extraction"
+        );
+    }
+
+    struct StubDocument {
+        pages: Vec<&'static str>,
+        extractions: Arc<AtomicU64>,
+    }
+
+    impl PdfDocumentHandle for StubDocument {
+        fn page_count(&self) -> u32 {
+            self.pages.len() as u32
+        }
+
+        fn extract_page_text(&self, page: u32) -> Result<String, String> {
+            self.extractions.fetch_add(1, Ordering::Relaxed);
+            self.pages
+                .get(page.saturating_sub(1) as usize)
+                .map(|text| (*text).to_string())
+                .ok_or_else(|| format!("stub page {page} missing"))
+        }
+    }
+
+    struct StubBackend {
+        name: &'static str,
+        pages: Vec<&'static str>,
+        opens: AtomicU64,
+        extractions: Arc<AtomicU64>,
+    }
+
+    impl StubBackend {
+        fn new(name: &'static str, pages: &[&'static str]) -> Self {
+            Self {
+                name,
+                pages: pages.to_vec(),
+                opens: AtomicU64::new(0),
+                extractions: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl PdfBackend for StubBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn open(&self, _path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(StubDocument {
+                pages: self.pages.clone(),
+                extractions: self.extractions.clone(),
+            }))
+        }
+    }
+
+    struct FailingBackend {
+        name: &'static str,
+        opens: AtomicU64,
+    }
+
+    impl FailingBackend {
+        fn new(name: &'static str) -> Self {
+            Self { name, opens: AtomicU64::new(0) }
+        }
+    }
+
+    impl PdfBackend for FailingBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn open(&self, _path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Err(format!("{} is unavailable (stub)", self.name))
+        }
+    }
+
+    #[test]
+    fn cache_drives_the_pdf_backend_trait_and_keys_pages_by_backend() {
+        let path = temp_pdf_path("backend-boundary");
+        std::fs::write(&path, b"stub backend ignores the file bytes").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let cache = PdfTextCache::new(2, 8);
+        let first_backend = StubBackend::new("stub-a", &["one", "two"]);
+
+        let first = pdf_text_result_with_backend_in(&cache, &first_backend, &path_str, &[1]).unwrap();
+        assert_eq!(first.page_count, 2);
+        assert_eq!(first.pages, vec![1]);
+        assert_eq!(first.text, "one");
+        assert_eq!(first_backend.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(first_backend.extractions.load(Ordering::Relaxed), 1);
+
+        // Page turn: same trait-provided handle, only the new page is extracted.
+        let second = pdf_text_result_with_backend_in(&cache, &first_backend, &path_str, &[2]).unwrap();
+        assert_eq!(second.text, "two");
+        assert_eq!(first_backend.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(first_backend.extractions.load(Ordering::Relaxed), 2);
+
+        let repeated = pdf_text_result_with_backend_in(&cache, &first_backend, &path_str, &[1]).unwrap();
+        assert_eq!(repeated.text, "one");
+        assert_eq!(first_backend.extractions.load(Ordering::Relaxed), 2);
+
+        // Another backend over the same file version must not reuse stub-a's
+        // cached handle or page text: the backend name is part of both keys.
+        let other_backend = StubBackend::new("stub-b", &["three"]);
+        let other = pdf_text_result_with_backend_in(&cache, &other_backend, &path_str, &[1]).unwrap();
+        assert_eq!(other.text, "three");
+        assert_eq!(other_backend.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(other_backend.extractions.load(Ordering::Relaxed), 1);
+        assert_eq!(first_backend.extractions.load(Ordering::Relaxed), 2);
+        assert_eq!(first_backend.opens.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn uncached_extraction_uses_the_backend_trait() {
+        let stub = StubBackend::new("stub", &["only"]);
+        let result = pdf_text_result_with_backend(&stub, "ignored-because-stub.pdf", &[]).unwrap();
+        assert_eq!(result.page_count, 1);
+        assert_eq!(result.pages, vec![1]);
+        assert_eq!(result.text, "only");
+        assert!(!result.text_layer_empty);
+        assert_eq!(stub.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(stub.extractions.load(Ordering::Relaxed), 1);
+        assert!(pdf_text_result_with_backend(&stub, "ignored-because-stub.pdf", &[9]).is_err());
+    }
+
+    #[test]
+    fn fallback_backend_uses_the_fallback_when_primary_open_fails() {
+        let path = temp_pdf_path("fallback");
+        std::fs::write(&path, build_test_pdf(&["alpha", "beta"])).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let primary = Arc::new(FailingBackend::new("pdfium"));
+        let backend = FallbackBackend::new(primary.clone(), Arc::new(LopdfBackend));
+
+        let result = pdf_text_result_with_backend(&backend, &path_str, &[2]).unwrap();
+        assert_eq!(result.page_count, 2);
+        assert_eq!(result.text.trim(), "beta");
+        assert_eq!(primary.opens.load(Ordering::Relaxed), 1, "the primary is tried first");
+        assert_eq!(backend.name(), "auto");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fallback_backend_prefers_the_primary_when_open_succeeds() {
+        let primary = Arc::new(StubBackend::new("primary", &["from-primary"]));
+        let fallback = Arc::new(FailingBackend::new("fallback"));
+        let backend = FallbackBackend::new(primary.clone(), fallback.clone());
+
+        let result = pdf_text_result_with_backend(&backend, "ignored.pdf", &[1]).unwrap();
+        assert_eq!(result.text, "from-primary");
+        assert_eq!(primary.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback.opens.load(Ordering::Relaxed), 0, "fallback must not be touched");
+    }
+
+    #[test]
+    fn fallback_backend_reports_both_errors_when_both_fail() {
+        let primary = Arc::new(FailingBackend::new("pdfium"));
+        let fallback = Arc::new(FailingBackend::new("lopdf"));
+        let backend = FallbackBackend::new(primary, fallback);
+
+        let error = pdf_text_result_with_backend(&backend, "missing.pdf", &[1]).unwrap_err();
+        assert!(error.contains("pdfium failed"), "{error}");
+        assert!(error.contains("lopdf fallback failed"), "{error}");
+    }
+
+    #[test]
+    fn default_backend_matches_the_pdfium_feature_gate() {
+        let name = default_pdf_backend().name();
+        if cfg!(feature = "pdfium") {
+            assert!(
+                matches!(name, "lopdf" | "auto"),
+                "feature build must be lopdf or the pdfium+lopdf fallback, got {name}"
+            );
+        } else {
+            assert_eq!(name, "lopdf");
+        }
+    }
+
+    #[test]
+    fn uncached_public_result_keeps_the_legacy_selection_contract() {
+        let path = temp_pdf_path("uncached-public");
+        std::fs::write(&path, build_test_pdf(&["alpha", "beta"])).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let result = pdf_text_result(&path_str, &[2, 1]).unwrap();
+        assert_eq!(result.page_count, 2);
+        assert_eq!(result.pages, vec![2, 1], "uncached keeps caller page order");
+        assert_eq!(result.text, "beta\nalpha\n");
+        assert_eq!(extract_pdf_text(&path_str, &[1]).unwrap().trim(), "alpha");
+        assert!(pdf_text_result(&path_str, &[0]).is_err());
 
         let _ = std::fs::remove_file(&path);
     }

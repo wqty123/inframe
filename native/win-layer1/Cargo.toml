@@ -7,6 +7,13 @@ edition = "2021"
 publish = false
 description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
 
+[features]
+default = []
+# Issue #132: opt-in pdfium-render text backend. It dynamic-loads PDFium at
+# runtime (pdfium.dll / INFRAME_PDFIUM_LIBRARY) and falls back to lopdf when
+# the library is absent, so enabling this feature needs no native SDK to build.
+pdfium = ["dep:pdfium-render"]
+
 [dependencies]
 arc-swap = "1"
 libloading = "0.8"
@@ -23,6 +30,12 @@ resvg = "0.44"
 # SVG cubic Bézier contour paths (issue #136 proposal 11); already a resvg transitive dep.
 kurbo = "0.11"
 lopdf = "0.34"
+# Optional pdfium-render backend (issue #132): MIT OR Apache-2.0 wrapper around
+# the open-source PDFium engine. `thread_safe` is required for the Send/Sync
+# assertions in document_text.rs; no image/rendering feature is needed for
+# text extraction, so default features stay off. Evaluated against MuPDF in
+# the document_text.rs module docs.
+pdfium-render = { version = "0.9.8", optional = true, default-features = false, features = ["pdfium_latest", "thread_safe"] }
 rubato = "0.16"
 tokio = { version = "1.54", features = ["io-util", "net", "rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
