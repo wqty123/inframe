@@ -378,16 +378,59 @@ fn candidate_text_width_px(text: &str, dpi: u32) -> i32 {
     ((ems * CANDIDATE_FONT_SIZE_DIPS * dpi as f32) / 96.0).ceil() as i32
 }
 
+/// Optional width oracle for candidate-strip text: `(text, dpi, size_dips,
+/// weight)` -> measured advance in physical pixels. `None` means DirectWrite
+/// could not measure (or no oracle was supplied) and the deterministic
+/// [`candidate_text_width_px`] heuristic is used instead. Layout never panics
+/// on a bogus measurement: non-positive values also fall back.
+pub(crate) type CandidateWidthMeasure<'a> =
+    &'a mut dyn FnMut(&str, u32, f32, u32) -> Option<i32>;
+
+/// Width of one entry: the optional measured value when it is usable, else the
+/// cheap deterministic heuristic. `measure` is only invoked when a caller
+/// supplied an oracle (the D2D/DComp draw paths pass a DirectWrite-backed one).
+fn candidate_entry_width_px(
+    text: &str,
+    dpi: u32,
+    weight: u32,
+    measure: &mut Option<CandidateWidthMeasure<'_>>,
+) -> i32 {
+    if let Some(measure) = measure.as_mut() {
+        if let Some(measured) = measure(text, dpi, CANDIDATE_FONT_SIZE_DIPS, weight) {
+            if measured > 0 {
+                return measured;
+            }
+        }
+    }
+    candidate_text_width_px(text, dpi)
+}
+
 /// Pure, deterministic candidate layout for one frame. Returns `None` (zero draw
 /// instructions) unless ink is active, the snapshot carries a placement rect,
 /// and at least one non-empty candidate is on the visible page. Geometry is
 /// placed just below `client_rect` (flipping above when that fits better) and
 /// every instruction rect is clamped to `bounds` (the overlay client).
+#[cfg(test)]
 pub(crate) fn candidate_ink_plan(
     snapshot: &CandidateWindowSnapshot,
     ink_is_active: bool,
     dpi: u32,
     bounds: ImeRect,
+) -> Option<CandidateInkPlan> {
+    candidate_ink_plan_measured(snapshot, ink_is_active, dpi, bounds, None)
+}
+
+/// As [`candidate_ink_plan`], with an optional real text-width measurer (e.g.
+/// the DirectWrite `TextFormatCache` in the D2D/DComp draw paths). Candidate
+/// strips are sized from the widest measured entry; measurement failure or a
+/// missing oracle falls back to the deterministic heuristic. An inactive or
+/// empty snapshot returns before the oracle is ever invoked.
+pub(crate) fn candidate_ink_plan_measured(
+    snapshot: &CandidateWindowSnapshot,
+    ink_is_active: bool,
+    dpi: u32,
+    bounds: ImeRect,
+    mut measure: Option<CandidateWidthMeasure<'_>>,
 ) -> Option<CandidateInkPlan> {
     if !ink_is_active {
         return None;
@@ -413,7 +456,15 @@ pub(crate) fn candidate_ink_plan(
     let max_width = candidate_px(CANDIDATE_MAX_WIDTH_DIPS, dpi);
     let widest = entries
         .iter()
-        .map(|entry| candidate_text_width_px(&entry.text, dpi))
+        .map(|entry| {
+            let selected = entry.selected || entry.index == snapshot.selected_index;
+            let weight = if selected {
+                CANDIDATE_SELECTED_WEIGHT
+            } else {
+                CANDIDATE_TEXT_WEIGHT
+            };
+            candidate_entry_width_px(&entry.text, dpi, weight, &mut measure)
+        })
         .max()
         .unwrap_or(0);
     let width = widest
@@ -511,7 +562,19 @@ pub(crate) fn candidate_ink_plan(
 /// Draw path entry point: read the published snapshot only when ink is active.
 /// Inactive ink or an empty/unpublished snapshot is `None` — the overlay does no
 /// candidate work and emits zero draw instructions for the frame.
+#[cfg(test)]
 pub(crate) fn candidate_ink_plan_current(dpi: u32, bounds: ImeRect) -> Option<CandidateInkPlan> {
+    candidate_ink_plan_current_measured(dpi, bounds, None)
+}
+
+/// Draw-path entry point with an optional real text-width oracle. Only an
+/// active ink session with a published snapshot touches the snapshot or the
+/// oracle; inactive/empty candidates do zero candidate work.
+pub(crate) fn candidate_ink_plan_current_measured(
+    dpi: u32,
+    bounds: ImeRect,
+    measure: Option<CandidateWidthMeasure<'_>>,
+) -> Option<CandidateInkPlan> {
     if !ink_active() {
         return None;
     }
@@ -519,7 +582,7 @@ pub(crate) fn candidate_ink_plan_current(dpi: u32, bounds: ImeRect) -> Option<Ca
         Ok(slot) => slot.clone()?,
         Err(poisoned) => poisoned.into_inner().clone()?,
     };
-    candidate_ink_plan(&snapshot, true, dpi, bounds)
+    candidate_ink_plan_measured(&snapshot, true, dpi, bounds, measure)
 }
 
 fn anchor_distance_exceeded(last: (i32, i32), current: (i32, i32), threshold: i32) -> bool {
@@ -1560,5 +1623,145 @@ mod tests {
         assert_eq!(selected.size_dips(), CANDIDATE_FONT_SIZE_DIPS);
         assert_ne!(normal, selected, "selected and normal rows must not share a TextFormatKey");
         assert_ne!(selected, TextFormatKey::new(144, 150, CANDIDATE_SELECTED_WEIGHT, 0, 0));
+    }
+
+    #[test]
+    fn candidate_ink_plan_uses_measured_width_and_still_clamps_to_bounds() {
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["ii", "WWWW"], 0);
+        let mut seen: Vec<(String, u32, f32, u32)> = Vec::new();
+        let plan = {
+            let mut measure = |text: &str, dpi: u32, size: f32, weight: u32| {
+                seen.push((text.to_owned(), dpi, size, weight));
+                Some(200)
+            };
+            candidate_ink_plan_measured(&snapshot, true, 96, bounds, Some(&mut measure)).unwrap()
+        };
+        // Selected (index 0) rows measure at weight 700, the rest at 400, and the
+        // oracle receives the real candidate geometry (dpi / 15 DIP size).
+        assert_eq!(
+            seen,
+            vec![
+                ("ii".to_string(), 96, CANDIDATE_FONT_SIZE_DIPS, CANDIDATE_SELECTED_WEIGHT),
+                ("WWWW".to_string(), 96, CANDIDATE_FONT_SIZE_DIPS, CANDIDATE_TEXT_WEIGHT),
+            ]
+        );
+        // Both rows use exactly the widest measured advance (200 px) + 2 * pad.
+        for draw in &plan.draws {
+            match draw {
+                CandidateInkDraw::Highlight { rect, .. } => assert_eq!(rect.width(), 220),
+                CandidateInkDraw::Text { rect, .. } => assert_eq!(rect.width(), 200),
+            }
+        }
+        // A huge measurement is clamped to the 420 DIP cap...
+        let mut huge = |_: &str, _: u32, _: f32, _: u32| Some(10_000);
+        let capped =
+            candidate_ink_plan_measured(&snapshot, true, 96, bounds, Some(&mut huge)).unwrap();
+        assert_eq!(
+            capped.draws.iter().filter_map(|d| match d {
+                CandidateInkDraw::Highlight { rect, .. } => Some(rect.width()),
+                _ => None,
+            }).next(),
+            Some(candidate_px(CANDIDATE_MAX_WIDTH_DIPS, 96))
+        );
+        // ...and to the overlay client width, with every rect still in bounds.
+        let narrow_bounds = ImeRect::new(0, 0, 300, 1080);
+        let mut huge = |_: &str, _: u32, _: f32, _: u32| Some(10_000);
+        let narrow = candidate_ink_plan_measured(
+            &snapshot, true, 96, narrow_bounds, Some(&mut huge),
+        ).unwrap();
+        assert!(narrow.draws.iter().all(|d| candidate_rect_within(d.rect(), narrow_bounds)));
+        assert!(narrow.draws.iter().all(|d| d.rect().width() <= 300));
+    }
+
+    #[test]
+    fn candidate_ink_plan_falls_back_to_the_heuristic_when_measurement_fails() {
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["你好", "WWWW", "ii"], 1);
+        let heuristic = candidate_ink_plan(&snapshot, true, 96, bounds).unwrap();
+        assert_eq!(
+            candidate_ink_plan_measured(&snapshot, true, 96, bounds, None).unwrap(),
+            heuristic,
+            "no oracle must keep the deterministic heuristic"
+        );
+        let mut unavailable = |_: &str, _: u32, _: f32, _: u32| None;
+        assert_eq!(
+            candidate_ink_plan_measured(&snapshot, true, 96, bounds, Some(&mut unavailable)).unwrap(),
+            heuristic,
+            "DirectWrite unavailable must keep the deterministic heuristic"
+        );
+        for bogus in [0, -7, i32::MIN] {
+            let mut invalid = |_: &str, _: u32, _: f32, _: u32| Some(bogus);
+            assert_eq!(
+                candidate_ink_plan_measured(&snapshot, true, 96, bounds, Some(&mut invalid)).unwrap(),
+                heuristic,
+                "a non-positive measurement must not collapse the strip"
+            );
+        }
+        // CJK mixed runs keep the 1em/.58em fallback sizing: heuristic width for
+        // the widest entry ("WWWW" = 35 px) + padding, floored by the 96 DIP min.
+        let widest = candidate_ink_plan(&snapshot, true, 96, bounds).unwrap()
+            .draws.iter().find_map(|d| match d {
+                CandidateInkDraw::Highlight { rect, .. } => Some(rect.width()),
+                _ => None,
+            }).unwrap();
+        assert_eq!(widest, candidate_px(CANDIDATE_MIN_WIDTH_DIPS, 96).max(35 + 20));
+    }
+
+    #[test]
+    fn candidate_width_measure_is_not_called_when_inactive_or_empty() {
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["a"], 0);
+        let calls = std::cell::Cell::new(0);
+        {
+            let mut measure = |_: &str, _: u32, _: f32, _: u32| {
+                calls.set(calls.get() + 1);
+                Some(10)
+            };
+            assert!(candidate_ink_plan_measured(&snapshot, false, 96, bounds, Some(&mut measure)).is_none());
+        }
+        assert_eq!(calls.get(), 0, "inactive ink must not invoke the measurer");
+        let empty = candidate_snapshot((300, 200, 420, 264), &[], 0);
+        {
+            let mut measure = |_: &str, _: u32, _: f32, _: u32| {
+                calls.set(calls.get() + 1);
+                Some(10)
+            };
+            assert!(candidate_ink_plan_measured(&empty, true, 96, bounds, Some(&mut measure)).is_none());
+        }
+        assert_eq!(calls.get(), 0, "empty candidates must not invoke the measurer");
+    }
+
+    #[test]
+    fn candidate_measured_draw_path_only_measures_when_ink_is_active() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        let _ = ink_clear_points();
+        let bounds = ImeRect::new(0, 0, 1920, 1080);
+        let snapshot = candidate_snapshot((300, 200, 420, 264), &["甲", "乙"], 0);
+        set_candidate_snapshot(Some(snapshot));
+        let calls = std::cell::Cell::new(0);
+        let mut measure = |_: &str, _: u32, _: f32, _: u32| {
+            calls.set(calls.get() + 1);
+            Some(120)
+        };
+        assert!(candidate_ink_plan_current_measured(96, bounds, Some(&mut measure)).is_none());
+        assert_eq!(calls.get(), 0, "inactive draw path is zero candidate work");
+        ink_set_active(true);
+        let plan = candidate_ink_plan_current_measured(96, bounds, Some(&mut measure)).unwrap();
+        assert!(calls.get() > 0);
+        let text_widths: Vec<i32> = plan
+            .draws
+            .iter()
+            .filter_map(|d| match d {
+                CandidateInkDraw::Text { rect, .. } => Some(rect.width()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text_widths.is_empty());
+        assert!(text_widths.iter().all(|w| *w == 120));
+        ink_set_active(false);
+        set_candidate_snapshot(None);
+        crate::claims::debug_reset();
     }
 }

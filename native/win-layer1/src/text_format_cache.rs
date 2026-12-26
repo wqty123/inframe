@@ -30,7 +30,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_TEXT_METRICS, IDWriteTextFormat, IDWriteTextLayout,
 };
 
 /// Number of styled text formats kept alive; a desktop rarely has more than a
@@ -518,6 +518,52 @@ impl TextFormatCache {
         self.layouts.borrow().len()
     }
 
+    /// Measure the single-line advance width of `text` in physical pixels from
+    /// a real DirectWrite layout in the cached `(dpi, size_dips, weight) /
+    /// Segoe UI` format. Used by the ink candidate strip so a mixed CJK/Latin
+    /// entry is sized from its actual glyph advances instead of the `.58em`
+    /// heuristic.
+    ///
+    /// The measuring layout is created uncached in a wide box (candidate text
+    /// changes on every keystroke, so it must not thrash the static layout
+    /// LRU). Every failure path — invalid size, missing format, layout creation
+    /// error, non-finite/zero metric — returns `None` so callers keep their
+    /// deterministic fallback; this never panics.
+    pub(crate) fn measure_text_width_px(
+        &self,
+        dpi: u32,
+        size_dips: f32,
+        weight: u32,
+        text: &str,
+    ) -> Option<i32> {
+        if text.is_empty() || !size_dips.is_finite() || size_dips <= 0.0 {
+            return None;
+        }
+        let size_tenths = (size_dips * 10.0).round().clamp(1.0, u32::MAX as f32) as u32;
+        let key = TextFormatKey::new(
+            dpi,
+            size_tenths,
+            weight,
+            DEFAULT_FONT_STYLE,
+            DEFAULT_FAMILY_ID,
+        );
+        let format = self.format(key)?;
+        // Wide enough that a short candidate never wraps; the caller clamps the
+        // resulting strip to its 420 DIP cap, which is far below this box.
+        let layout = create_text_layout(&self.factory, &format, text, 16_384.0, 16_384.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics).ok()? };
+        // Include trailing whitespace: a candidate label padded with spaces must
+        // still fit on one line in the draw layout's text rect.
+        let width = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        // Round up with one physical pixel of slack so the shaped draw layout
+        // (box extents == strip text rect) never re-wraps on metric rounding.
+        Some((width.ceil() as i64).saturating_add(1).min(i32::MAX as i64) as i32)
+    }
+
     #[cfg(test)]
     pub(crate) fn format_len(&self) -> usize {
         self.formats.borrow().len()
@@ -819,6 +865,29 @@ mod tests {
         assert_eq!(quantize_layout_extent(0.01), 1, "tiny extents clamp to half a pixel");
         assert_eq!(quantize_layout_extent(f32::MAX), u32::MAX);
         assert_eq!(quantize_layout_extent(100.1) as f32 * LAYOUT_EXTENT_STEP_PX, 100.0);
+    }
+
+    #[test]
+    fn measure_text_width_px_uses_real_dwrite_advances_without_touching_the_layout_lru() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        assert_eq!(cache.measure_text_width_px(96, 15.0, 400, ""), None);
+        assert_eq!(cache.measure_text_width_px(96, f32::NAN, 400, "x"), None);
+        assert_eq!(cache.measure_text_width_px(96, 0.0, 400, "x"), None);
+        let narrow = cache.measure_text_width_px(96, 15.0, 400, "iiii").unwrap();
+        let wide = cache.measure_text_width_px(96, 15.0, 400, "WWWW").unwrap();
+        assert!(wide > narrow, "real advances must separate wide and narrow Latin");
+        // The old .58em heuristic under-sized W-heavy runs (clipping them):
+        // 4 * 0.58 * 15 = 35 px while real Segoe UI W runs are much wider.
+        assert!(wide > 35, "measured W run must exceed the .58em heuristic ({wide}px)");
+        let cjk = cache.measure_text_width_px(96, 15.0, 400, "你好").unwrap();
+        assert!(cjk >= 20, "CJK glyphs must measure near a full em ({cjk}px)");
+        let mixed = cache.measure_text_width_px(96, 15.0, 400, "你好abcd").unwrap();
+        assert!(mixed > cjk && mixed > wide);
+        let bold = cache.measure_text_width_px(96, 15.0, 700, "WWWW").unwrap();
+        assert!(bold > 0);
+        let at_144 = cache.measure_text_width_px(144, 15.0, 400, "WWWW").unwrap();
+        assert!(at_144 > wide, "measurement scales with DPI");
+        assert_eq!(cache.layout_len(), 0, "measuring must not thrash the static layout LRU");
     }
 
     #[test]
