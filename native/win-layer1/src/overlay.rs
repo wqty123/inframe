@@ -2639,6 +2639,34 @@ mod platform {
         /// True when the last DComp frame left candidate ink on the L0 main
         /// surface; the next frame must clear it even with no candidate plan.
         static CANDIDATE_MAIN_SURFACE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Lazily created overlay-thread DirectWrite measure cache for the
+        /// candidate strip. Initialized only on the first active candidate
+        /// measurement; the idle / empty-candidate path never allocates it.
+        static CANDIDATE_TEXT_FORMATS: std::cell::RefCell<Option<crate::text_format_cache::TextFormatCache>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Real DirectWrite width measurement for candidate-strip text (physical
+    /// pixels) through a lazily created `TextFormatCache` on the overlay thread.
+    /// `None` on any factory/format/layout failure so `spatial_ink` falls back
+    /// to its deterministic CJK 1em / Latin .58em heuristic.
+    fn measure_candidate_text_width(
+        text: &str,
+        dpi: u32,
+        size_dips: f32,
+        weight: u32,
+    ) -> Option<i32> {
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED,
+        };
+        CANDIDATE_TEXT_FORMATS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+                *slot = Some(crate::text_format_cache::TextFormatCache::new(factory));
+            }
+            slot.as_ref()?.measure_text_width_px(dpi, size_dips, weight, text)
+        })
     }
 
     /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
@@ -2865,9 +2893,14 @@ mod platform {
                         }
                     }
                 }
-                let candidate_plan = crate::spatial_ink::candidate_ink_plan_current(
+                let mut candidate_measure =
+                    |text: &str, dpi: u32, size_dips: f32, weight: u32| {
+                        measure_candidate_text_width(text, dpi, size_dips, weight)
+                    };
+                let candidate_plan = crate::spatial_ink::candidate_ink_plan_current_measured(
                     GetDpiForWindow(hwnd) as u32,
                     crate::ime_candidate::ImeRect::new(0, 0, width, height),
+                    Some(&mut candidate_measure),
                 );
                 let mut first_glint_skipped = false;
                 // Per-anchor visual tree (issue #68 upgrade 1): every patch owns a
@@ -2997,9 +3030,13 @@ mod platform {
             // TSF candidate plan for this frame (None unless ink is active and the
             // published snapshot has entries): consumed by both the D2D and CPU
             // paths below in the same overlay-client coordinate space.
-            let candidate_plan = crate::spatial_ink::candidate_ink_plan_current(
+            let mut candidate_measure = |text: &str, dpi: u32, size_dips: f32, weight: u32| {
+                measure_candidate_text_width(text, dpi, size_dips, weight)
+            };
+            let candidate_plan = crate::spatial_ink::candidate_ink_plan_current_measured(
                 GetDeviceCaps(Some(backbuffer.memdc), LOGPIXELSY) as u32,
                 crate::ime_candidate::ImeRect::new(0, 0, width, height),
+                Some(&mut candidate_measure),
             );
             let painted_d2d = D2D_PAINTER.with(|slot| {
                 let ready = D2D_INIT_ATTEMPTED.with(|attempted| {

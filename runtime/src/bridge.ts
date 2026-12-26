@@ -60,6 +60,8 @@ import type {
   ExternalWindowActivity,
   UiaStructuralDiff,
 } from './types.js';
+import type { TransformSessionRegistry } from './transform-interlayer.js';
+import type { ConsistencyLens } from './consistency-lens.js';
 
 /**
  * Issue #114 whole-envelope closure: buildAttentionSpotlight already enforces its
@@ -359,6 +361,17 @@ export interface InframeRuntimeOptions {
   readonly hostMessageSender?: HostMessageSender;
   /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
   readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
+  /**
+   * Round26 lifecycle wire: optional pass-in owner for per-hwnd transform
+   * interlayer sessions. `window_closed` disposes only that hwnd's sessions.
+   * Omitted by default — the runtime never instantiates a registry itself.
+   */
+  readonly transformSessions?: TransformSessionRegistry;
+  /**
+   * Round26 lifecycle wire: optional pass-in consistency lens whose claims for
+   * a closed hwnd are evicted. Omitted by default — never instantiated here.
+   */
+  readonly consistencyLens?: ConsistencyLens;
 }
 
 /** Round22: interactive SLA budget plus bounded terminal background-job retention. */
@@ -390,6 +403,10 @@ export class InframeRuntime {
   })();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
+  /** Optional pass-in transform session registry (undefined unless supplied). */
+  readonly transformSessions: TransformSessionRegistry | undefined;
+  /** Optional pass-in consistency lens (undefined unless supplied). */
+  readonly consistencyLens: ConsistencyLens | undefined;
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
@@ -451,6 +468,9 @@ export class InframeRuntime {
     this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
+    // Round26: pass-in only; an omitted owner stays undefined (no idle allocation).
+    this.transformSessions = options.transformSessions;
+    this.consistencyLens = options.consistencyLens;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
@@ -612,6 +632,14 @@ export class InframeRuntime {
     // 1) O(bucket) rbush subgraph eviction; other live buckets keep their cached
     // tree and relation-object reference identity (no dirty marking, no rebuild).
     this.spatialObjects.evictHwnd(target);
+
+    // 1b) Round26: optional pass-in lifecycle owners also drop only this hwnd's
+    // transform sessions (last dispose releases the reference-counted pin) and
+    // consistency claims. When absent, neither owner is instantiated or touched.
+    if (target > 0) {
+      this.transformSessions?.evictHwnd(target);
+      this.consistencyLens?.evictHwnd(target);
+    }
 
     // 2) Remove only overlays associated with the dead hwnd. evictHwnd has
     // already dropped their spatial nodes, so updateFromPaint is a no-op for
