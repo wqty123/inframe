@@ -686,11 +686,11 @@ export interface Layer1Rpc {
   inputSequence?(): Promise<{ readonly sequence: number }>;
   inputGap?(params?: { quietForMs?: number; maxWaitMs?: number }): Promise<NativeInputGapResult>;
   aiStatus(): Promise<NativeAiStatus>;
-  segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult>;
-  segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult>;
-  segmentPointLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
-  segmentPointSharedLowRes?(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult>;
-  captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor>;
+  segmentPoint(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeSegmentPointResult>;
+  segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeSegmentPointSharedResult>;
+  segmentPointLowRes?(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeLowResSegmentResult>;
+  segmentPointSharedLowRes?(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeLowResSegmentResult>;
+  captureRoi(roi: Rect, sourceHwnd?: number): Promise<NativeSharedMemoryDescriptor>;
   /** Optional metadata-only capture stream drain (mirrors `layer1.captureStream.poll`). */
   captureStreamPoll?(maxEvents?: number): Promise<NativeCaptureStreamPoll>;
   detectElements(roi?: Rect): Promise<readonly NativeDesktopElement[]>;
