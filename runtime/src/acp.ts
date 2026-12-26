@@ -10,6 +10,9 @@ import { isStrictLoopbackHost } from './bridge.js';
 /** ACP protocol version implemented by this client (Agent Client Protocol v1). */
 export const ACP_PROTOCOL_VERSION = 1;
 
+/** Hard cap for the per-session filesystem-root authorization table. Old sessions fail closed once evicted. */
+export const MAX_ACP_SESSION_ROOTS = 128;
+
 export const ACP_ERROR_CODES = {
   authRequired: -32000,
   sessionNotFound: -32002,
@@ -393,6 +396,10 @@ export class AcpStreamTransport implements AcpTransport {
   private closed = false;
   private closeNotified = false;
   private closeCallbackRan = false;
+  private closeCallbacksPromise: Promise<void> | null = null;
+  private outputEnded = false;
+  /** Detachers for every listener installed on caller-owned streams (closed on exit/close). */
+  private readonly detachListeners: Array<() => void> = [];
 
   constructor(options: AcpStreamTransportOptions) {
     this.input = options.input;
@@ -402,13 +409,25 @@ export class AcpStreamTransport implements AcpTransport {
     this.framer = new LineFramer((line) => this.handleLine(line));
 
     this.input.setEncoding('utf8');
-    this.input.on('data', (chunk: string) => {
+    const onData = (chunk: string): void => {
       this.framer.push(chunk);
-    });
-    this.input.on('end', () => this.handleUnderlyingClose());
-    this.input.on('close', () => this.handleUnderlyingClose());
-    this.input.on('error', (err: Error) => this.handleUnderlyingClose(err));
-    this.output.on('error', (err: Error) => this.handleUnderlyingClose(err));
+    };
+    const onEnd = (): void => this.handleUnderlyingClose();
+    const onClose = (): void => this.handleUnderlyingClose();
+    const onInputError = (err: Error): void => this.handleUnderlyingClose(err);
+    const onOutputError = (err: Error): void => this.handleUnderlyingClose(err);
+    this.input.on('data', onData);
+    this.input.on('end', onEnd);
+    this.input.on('close', onClose);
+    this.input.on('error', onInputError);
+    this.output.on('error', onOutputError);
+    this.detachListeners.push(
+      () => this.input.off('data', onData),
+      () => this.input.off('end', onEnd),
+      () => this.input.off('close', onClose),
+      () => this.input.off('error', onInputError),
+      () => this.output.off('error', onOutputError),
+    );
   }
 
   private emitDiagnostic(line: string): void {
@@ -434,9 +453,20 @@ export class AcpStreamTransport implements AcpTransport {
 
   handleUnderlyingClose(error?: Error): void {
     this.closed = true;
-    if (this.closeNotified) return;
-    this.closeNotified = true;
-    this.closeHandler?.(error);
+    if (!this.closeNotified) {
+      this.closeNotified = true;
+      this.closeHandler?.(error);
+    }
+    // A closed transport must not keep the caller's Readable/Writable alive via
+    // closures. Also release the client callbacks/diagnostic handlers after the
+    // final close notification has been delivered (Round43 hygiene).
+    for (const detach of this.detachListeners.splice(0)) detach();
+    this.messageHandler = undefined;
+    this.closeHandler = undefined;
+    this.diagnosticHandlers.length = 0;
+    // A transport may die without an explicit close(); still run its cleanup
+    // callback exactly once so caller-owned resources are not stranded.
+    if (!this.closeCallbackRan) void this.runCloseCallbacksOnce();
   }
 
   send(message: AcpJsonRpcMessage): void {
@@ -464,22 +494,32 @@ export class AcpStreamTransport implements AcpTransport {
 
   async close(): Promise<void> {
     this.closed = true;
-    if (!this.closeCallbackRan) {
-      this.closeCallbackRan = true;
+    if (!this.outputEnded) {
+      this.outputEnded = true;
       try {
         this.output.end();
       } catch {
         // ignore
       }
-      for (const callback of this.closeCallbacks) {
+    }
+    await this.runCloseCallbacksOnce();
+    this.handleUnderlyingClose();
+  }
+
+  private runCloseCallbacksOnce(): Promise<void> {
+    if (this.closeCallbacksPromise) return this.closeCallbacksPromise;
+    this.closeCallbackRan = true;
+    this.closeCallbacksPromise = (async () => {
+      await Promise.resolve();
+      for (const callback of this.closeCallbacks.splice(0)) {
         try {
           await callback();
         } catch {
           // ignore
         }
       }
-    }
-    this.handleUnderlyingClose();
+    })();
+    return this.closeCallbacksPromise;
   }
 }
 
@@ -502,6 +542,8 @@ export class AcpProcessTransport implements AcpTransport {
   private closeNotified = false;
   private closePromise: Promise<void> | null = null;
   private stderrBuffer = '';
+  /** Detachers for child/stdout/stderr/stdin listeners installed by this transport. */
+  private readonly detachListeners: Array<() => void> = [];
 
   constructor(options: AcpStdioTransportOptions) {
     if (options.onDiagnostic) this.diagnosticHandlers.push(options.onDiagnostic);
@@ -514,12 +556,22 @@ export class AcpProcessTransport implements AcpTransport {
     }) as ChildProcessWithoutNullStreams;
 
     this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk: string) => this.framer.push(chunk));
-    this.child.stdout.on('end', () => (this.closed = true));
-    this.child.stdin.on('error', (err: Error) => this.emitDiagnostic(`[acp] stdin error: ${err.message}`));
+    const onStdoutData = (chunk: string): void => this.framer.push(chunk);
+    const onStdoutEnd = (): void => {
+      this.closed = true;
+    };
+    const onStdinError = (err: Error): void => this.emitDiagnostic(`[acp] stdin error: ${err.message}`);
+    this.child.stdout.on('data', onStdoutData);
+    this.child.stdout.on('end', onStdoutEnd);
+    this.child.stdin.on('error', onStdinError);
+    this.detachListeners.push(
+      () => this.child.stdout.off('data', onStdoutData),
+      () => this.child.stdout.off('end', onStdoutEnd),
+      () => this.child.stdin.off('error', onStdinError),
+    );
     if (options.stderr !== 'ignore') {
       this.child.stderr.setEncoding('utf8');
-      this.child.stderr.on('data', (chunk: string) => {
+      const onStderrData = (chunk: string): void => {
         this.stderrBuffer += chunk;
         // Rolling 64KB cap (issue #86): stderr spam must not OOM the bridge.
         if (this.stderrBuffer.length > 64 * 1024) {
@@ -533,17 +585,25 @@ export class AcpProcessTransport implements AcpTransport {
           if (line.endsWith('\r')) line = line.slice(0, -1);
           if (line.length > 0) this.emitDiagnostic(line);
         }
-      });
+      };
+      this.child.stderr.on('data', onStderrData);
+      this.detachListeners.push(() => this.child.stderr.off('data', onStderrData));
     }
-    this.child.once('error', (err: Error) => {
+    const onChildError = (err: Error): void => {
       this.handleUnderlyingClose(new AcpError('ACP_TRANSPORT_CLOSED', `Failed to launch ACP agent "${options.command}": ${err.message}`));
-    });
-    this.child.once('close', (code, signal) => {
+    };
+    const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
       const suffix = signal ? ` signal ${signal}` : '';
       this.handleUnderlyingClose(
         code === 0 && !signal ? undefined : new AcpError('ACP_TRANSPORT_CLOSED', `ACP agent exited with code ${String(code)}${suffix}`),
       );
-    });
+    };
+    this.child.once('error', onChildError);
+    this.child.once('close', onChildClose);
+    this.detachListeners.push(
+      () => this.child.off('error', onChildError),
+      () => this.child.off('close', onChildClose),
+    );
   }
 
   private emitDiagnostic(line: string): void {
@@ -569,9 +629,17 @@ export class AcpProcessTransport implements AcpTransport {
 
   private handleUnderlyingClose(error?: Error): void {
     this.closed = true;
-    if (this.closeNotified) return;
-    this.closeNotified = true;
-    this.closeHandler?.(error);
+    if (!this.closeNotified) {
+      this.closeNotified = true;
+      this.closeHandler?.(error);
+    }
+    // Drop every listener/reference this transport installed on the child process. The
+    // child itself is already gone or being torn down by close(); no callbacks or
+    // diagnostic closures may outlive the transport (Round43 hygiene).
+    for (const detach of this.detachListeners.splice(0)) detach();
+    this.messageHandler = undefined;
+    this.closeHandler = undefined;
+    this.diagnosticHandlers.length = 0;
   }
 
   get pid(): number | undefined {
@@ -617,18 +685,24 @@ export class AcpProcessTransport implements AcpTransport {
           // ignore
         }
         await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            this.child.off('exit', onExit);
+            resolve();
+          };
+          const onExit = (): void => finish();
           const timer = setTimeout(() => {
             try {
               this.child.kill('SIGKILL');
             } catch {
               // ignore
             }
-            resolve();
+            finish();
           }, 2000);
-          this.child.once('exit', () => {
-            clearTimeout(timer);
-            resolve();
-          });
+          this.child.once('exit', onExit);
         });
       }
       this.handleUnderlyingClose();
@@ -1132,6 +1206,11 @@ export class AcpClient {
       for (const waiter of [...waiters]) waiter();
       this.cancelWaiters.delete(sessionId);
     }
+    // Transport loss invalidates every session-scoped root and cancellation flag.
+    // Without this a long-lived closed client retained both Maps forever.
+    this.cancelWaiters.clear();
+    this.cancelling.clear();
+    this.sessionRoots.clear();
   }
 
   async initialize(): Promise<AcpInitializeResult> {
@@ -1243,7 +1322,16 @@ export class AcpClient {
     if (!isRecord(result) || typeof result.sessionId !== 'string' || result.sessionId.length === 0) {
       throw new AcpError('ACP_PROTOCOL_ERROR', 'Agent returned a malformed session/new response (missing sessionId)');
     }
+    // Bound the session-root authorization table (least-recently-created evicted).
+    // An evicted old session fails closed in assertSessionPathAllowed rather than
+    // letting an unbounded Map grow for the lifetime of a long-running agent.
+    this.sessionRoots.delete(result.sessionId);
     this.sessionRoots.set(result.sessionId, [request.cwd, ...(request.additionalDirectories ?? [])]);
+    while (this.sessionRoots.size > MAX_ACP_SESSION_ROOTS) {
+      const oldest = this.sessionRoots.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionRoots.delete(oldest);
+    }
     return result as unknown as AcpNewSessionResult;
   }
 
@@ -1277,7 +1365,13 @@ export class AcpClient {
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw new AcpError('ACP_INVALID_PARAMS', 'session/cancel requires a sessionId');
     }
-    this.cancelling.add(sessionId);
+    // Only an actually in-flight prompt needs a cancellation marker. Previously a
+    // cancel for an unknown/idle session inserted into `cancelling` forever (prompt's
+    // finally and transport close didn't remove every such ghost id).
+    const promptInFlight = [...this.pending.values()].some(
+      (entry) => entry.method === 'session/prompt' && entry.sessionId === sessionId,
+    );
+    if (promptInFlight) this.cancelling.add(sessionId);
     this.notify('session/cancel', { sessionId });
     const waiters = this.cancelWaiters.get(sessionId);
     if (waiters) {
