@@ -9,7 +9,7 @@ import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
-import type { BackgroundJobProgress } from './sla-budget.js';
+import { LOCAL_OP_SLA_MS, type BackgroundJobProgress } from './sla-budget.js';
 import {
   InframeRuntime,
   isStrictIPv4LoopbackHost,
@@ -163,8 +163,12 @@ const observeInputSchema = z.object({
   spokenTs: z.number().nonnegative().optional(),
   candidates: z.array(sceneCandidateSchema).max(512).optional(),
   includeRecentMs: z.number().positive().optional(),
-  waitForVoiceMs: z.number().positive().max(30_000).optional(),
-  waitForUiEventMs: z.number().positive().max(30_000).optional(),
+  waitForVoiceMs: z.number().positive().max(30_000).optional().describe(
+    'Explicit long-poll wait (ms) for a new local voice trigger or transcript before observe replies. Opt-in wait, not local latency: recommended default < 10_000 ms (the interactive SLA); the existing 30_000 ms maximum is unchanged.',
+  ),
+  waitForUiEventMs: z.number().positive().max(30_000).optional().describe(
+    'Explicit long-poll wait (ms) for a new UI event before observe replies. Opt-in wait, not local latency: recommended default < 10_000 ms (the interactive SLA); the existing 30_000 ms maximum is unchanged.',
+  ),
   sinceTs: z.number().nonnegative().optional(),
   includeOverlays: z.boolean().optional(),
   includeWorkspaces: z.boolean().optional(),
@@ -680,6 +684,26 @@ function jsonToolResult(value: Record<string, unknown>) {
   };
 }
 
+/** Local MCP tool paths covered by the non-blocking SLA observation. */
+export type LocalSlaToolName = 'inframe.observe' | 'inframe.paint' | 'inframe.recall';
+
+/**
+ * One diagnostic timing sample from a local (non-long-poll) MCP tool path,
+ * measured with the runtime InteractiveBudgetGuard clock. Observation only: it
+ * never races, cancels, or alters the tool response.
+ */
+export interface LocalSlaObservation {
+  readonly tool: LocalSlaToolName;
+  readonly startedAt: number;
+  readonly elapsedMs: number;
+  /** LOCAL_OP_SLA_MS (50ms): the local in-memory fast-path budget. */
+  readonly localSlaMs: number;
+  readonly withinLocalSla: boolean;
+  /** Runtime hard interactive SLA (10_000ms by default). */
+  readonly hardSlaMs: number;
+  readonly withinHardSla: boolean;
+}
+
 export interface InframeMcpServerOptions {
   readonly serverName?: string;
   readonly serverVersion?: string;
@@ -709,6 +733,37 @@ export interface InframeMcpServerOptions {
   /** Optional quiet-window probe before a caller opts into controlled foreground input. */
   readonly inputGap?: (params: { quietForMs?: number; maxWaitMs?: number }) =>
     { readonly status: string; readonly ready?: boolean } | Promise<{ readonly status: string; readonly ready?: boolean }>;
+  /**
+   * Optional non-blocking SLA diagnostics observer for the local (non-long-poll)
+   * observe/paint/recall paths. Timing comes from runtime.slaGuard's clock only;
+   * this never races or blocks an operation and never changes a tool response.
+   * Observer exceptions are swallowed so diagnostics cannot break a tool call.
+   */
+  readonly onLocalSlaObservation?: (observation: LocalSlaObservation) => void;
+}
+
+function observeLocalSla(
+  runtime: InframeRuntime,
+  tool: LocalSlaToolName,
+  startedAt: number,
+  observer: ((observation: LocalSlaObservation) => void) | undefined,
+): void {
+  if (!observer) return;
+  const guard = runtime.slaGuard;
+  const elapsedMs = guard.elapsedSince(startedAt);
+  try {
+    observer({
+      tool,
+      startedAt,
+      elapsedMs,
+      localSlaMs: LOCAL_OP_SLA_MS,
+      withinLocalSla: guard.withinLocalSla(elapsedMs),
+      hardSlaMs: guard.hardSlaMs,
+      withinHardSla: !guard.exceedsHardSla(elapsedMs),
+    });
+  } catch {
+    // Diagnostics must never change a tool response or mask the real failure.
+  }
 }
 
 export type InputSequenceValue = number | { readonly sequence: number } | null | undefined;
@@ -1300,7 +1355,7 @@ export function registerInframeMcpTools(
     'inframe.observe',
     {
       title: 'Observe desktop focus and attention context',
-      description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; showDiff returns only changed UIA nodes with stable handles; viewMode full returns complete PaintOps.',
+      description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; showDiff returns only changed UIA nodes with stable handles; viewMode full returns complete PaintOps. waitForVoiceMs/waitForUiEventMs are explicit opt-in long-polls (recommended default under 10_000 ms); only the local, non-long-poll path is sampled against the interactive SLA.',
       inputSchema: observeInputSchema,
       outputSchema: observeOutputSchema,
       annotations: { readOnlyHint: true },
@@ -1347,7 +1402,13 @@ export function registerInframeMcpTools(
         await runtime.waitForUiEvent(uiBaseline, uiWaitMs);
       }
       const { waitForVoiceMs: _waitForVoiceMs, waitForUiEventMs: _waitForUiEventMs, ...request } = args;
+      const startedAt = runtime.slaGuard.now();
       const result = runtime.observe(request);
+      // Long-poll waits are explicit opt-ins: only the local, non-long-poll path
+      // is sampled so deliberate waiting is never mistaken for SLA drift.
+      if (waitMs === 0 && uiWaitMs === 0) {
+        observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation);
+      }
       return jsonToolResult(result as unknown as Record<string, unknown>);
     },
   );
@@ -1366,6 +1427,7 @@ export function registerInframeMcpTools(
       // the async continuation (including the fire-and-forget native sink) so concurrent
       // paints cannot attribute dispatch timing to each other's trace.
       const interactionId = `paint:${randomUUID()}`;
+      const startedAt = runtime.slaGuard.now();
       return runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
@@ -1375,6 +1437,7 @@ export function registerInframeMcpTools(
         const ack = runtime.paintFast(prepared, nowTs);
         // Native dispatch is ordered but does not block the model's ack.
         void dispatchPaintToSink(prepared).catch(() => {});
+        observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation);
         return jsonToolResult(ack as unknown as Record<string, unknown>);
       }
       // Legacy combined sink (adapt + dispatch): await it so the runtime receives the
@@ -1382,6 +1445,7 @@ export function registerInframeMcpTools(
       const sunk = await dispatchPaintToSink(paintOp);
       const effectiveOp = (sunk ?? paintOp) as PaintOp;
       const ack = runtime.paintFast(effectiveOp, nowTs);
+      observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation);
       return jsonToolResult(ack as unknown as Record<string, unknown>);
       });
     },
@@ -1739,7 +1803,10 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: true },
     },
     async (query) => {
-      return jsonToolResult({ entries: [...runtime.recall(query)] });
+      const startedAt = runtime.slaGuard.now();
+      const entries = [...runtime.recall(query)];
+      observeLocalSla(runtime, 'inframe.recall', startedAt, options.onLocalSlaObservation);
+      return jsonToolResult({ entries });
     },
   );
 }

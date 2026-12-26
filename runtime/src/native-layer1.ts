@@ -5,6 +5,7 @@ import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAc
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 import { FIRST_VISUAL_FEEDBACK_SLA_MS } from './sla-budget.js';
+import type { QpcStageSpansMs } from './trace.js';
 
 export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
@@ -316,6 +317,43 @@ export function sampleCaptureQpcStagesWith(readTick: CaptureTickReader): Capture
 /** Mirrors `sample_qpc_stages` using the real high-resolution clock. */
 export function sampleCaptureQpcStages(): CaptureQpcTicks {
   return sampleCaptureQpcStagesWith(readCaptureQpcTick);
+}
+
+/**
+ * Pure capture-stage attribution: convert five non-decreasing QPC ticks
+ * (grab -> copy -> encode -> diff -> publish) into millisecond spans.
+ *
+ * Invalid input is deterministic and never throws: when the frequency is
+ * missing/non-finite/non-positive, fewer than five ticks are supplied, any tick
+ * is not a finite non-negative number, or the ticks go backwards the whole
+ * result is `undefined` (no partial/negative/NaN spans are emitted).
+ */
+export function qpcTicksToStageSpansMs(
+  ticks?: readonly number[] | null,
+  qpcFreqHz?: number | null,
+): QpcStageSpansMs | undefined {
+  if (typeof qpcFreqHz !== 'number' || !Number.isFinite(qpcFreqHz) || qpcFreqHz <= 0) return undefined;
+  if (!Array.isArray(ticks) || ticks.length < CAPTURE_STAGE_COUNT) return undefined;
+  const values: number[] = [];
+  for (let stage = 0; stage < CAPTURE_STAGE_COUNT; stage += 1) {
+    const tick = ticks[stage];
+    if (typeof tick !== 'number' || !Number.isFinite(tick) || tick < 0) return undefined;
+    values.push(tick);
+  }
+  const grab = values[0]!;
+  const copy = values[1]!;
+  const encode = values[2]!;
+  const diff = values[3]!;
+  const publish = values[4]!;
+  if (copy < grab || encode < copy || diff < encode || publish < diff) return undefined;
+  const toMs = (ticksDelta: number): number => (ticksDelta / qpcFreqHz) * 1000;
+  return {
+    grabCopy: toMs(copy - grab),
+    copyEncode: toMs(encode - copy),
+    encodeDiff: toMs(diff - encode),
+    diffPublish: toMs(publish - diff),
+    total: toMs(publish - grab),
+  };
 }
 
 /** Mirrors `CaptureQpcSampler`: start records grab, advance records the next stage. */

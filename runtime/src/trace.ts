@@ -1,9 +1,29 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+/**
+ * Optional per-stage QPC spans for one capture frame, in milliseconds
+ * (grab -> copy -> encode -> diff -> publish). Every field is optional so a
+ * partial or unavailable observation never has to fabricate a number; callers
+ * should omit the whole object when the ticks/frequency cannot be trusted.
+ */
+export interface QpcStageSpansMs {
+  readonly grabCopy?: number;
+  readonly copyEncode?: number;
+  readonly encodeDiff?: number;
+  readonly diffPublish?: number;
+  readonly total?: number;
+}
+
 export interface LatencyTrace {
   readonly traceId: string;
   readonly frameSeq: number;
   readonly capture_qpc_ms: number;
+  /**
+   * Optional capture-stage attribution derived from the native five-stage QPC
+   * ticks. Omitted unless a caller supplies trustworthy tick/frequency data;
+   * `capture_qpc_ms` keeps its original timestamp semantics unchanged.
+   */
+  qpcStageSpansMs?: QpcStageSpansMs;
   t_capture: number;
   t_prefill: number;
   t_decode: number;
@@ -85,12 +105,19 @@ export class InteractionTraceRecorder {
     return interactionId ?? this.currentInteractionId();
   }
 
-  beginCapture(frameSeq: number, capture_qpc_ms: number, captureMs: number, nowTs = monotonicNowMs()): LatencyTrace {
+  beginCapture(
+    frameSeq: number,
+    capture_qpc_ms: number,
+    captureMs: number,
+    nowTs = monotonicNowMs(),
+    qpcStageSpansMs?: QpcStageSpansMs,
+  ): LatencyTrace {
     if (frameSeq === this.currentFrameSeq) {
       const existingId = this.traceIdByFrame.get(frameSeq);
       const existing = existingId ? this.tracesById.get(existingId) : undefined;
       if (existing) {
         existing.t_capture = captureMs;
+        if (qpcStageSpansMs !== undefined) existing.qpcStageSpansMs = qpcStageSpansMs;
         existing.updatedTs = nowTs;
         return existing;
       }
@@ -100,6 +127,7 @@ export class InteractionTraceRecorder {
       traceId: `trace:${this.nextId++}`,
       frameSeq,
       capture_qpc_ms,
+      ...(qpcStageSpansMs !== undefined ? { qpcStageSpansMs } : {}),
       t_capture: captureMs,
       t_prefill: 0,
       t_decode: 0,
