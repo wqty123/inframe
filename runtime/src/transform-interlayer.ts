@@ -21,9 +21,12 @@ import type { OverlayObjectSnapshot, SpatialSnapshotStoreOptions } from './spati
  *   PaintOp; pushChunk() returns in-place `delta` ops on the same streamId;
  *   ready() closes the stream with a `ready` op. No network or model round
  *   trip is involved at any point.
- * - Every state change is a copy-on-write snapshot in a dedicated
- *   SpatialSnapshotStore branch. rollback() is a local pointer move back to
- *   the original snapshot version plus a `remove` of the transient ink.
+ * - Lifecycle and semantic changes commit a copy-on-write snapshot in a
+ *   dedicated SpatialSnapshotStore branch; streaming chunks accumulate in
+ *   memory (optional `snapshotEveryNChunks` cadence) instead of committing
+ *   per token. The original version is pinned against bounded eviction.
+ *   rollback() is a local pointer move back to the original snapshot version
+ *   plus a `remove` of the transient ink.
  */
 
 /** Wire-format revision for this interlayer contract. */
@@ -80,6 +83,13 @@ export interface TransformInterlayerSessionOptions {
   readonly store?: SpatialSnapshotStore;
   /** Options for the private store created when no shared store is supplied. */
   readonly storeOptions?: SpatialSnapshotStoreOptions;
+  /**
+   * Optional CoW commit cadence for streaming chunks. When omitted (default),
+   * chunks accumulate in memory only and the store receives a snapshot only
+   * at lifecycle/semantic boundaries (enter, ready, semantic adjustment).
+   * Set to N to also commit every N accepted chunks while streaming.
+   */
+  readonly snapshotEveryNChunks?: number;
   /** Original object snapshot when the session owns its store. */
   readonly originalObject?: OverlayObjectSnapshot;
   /** Explicit CoW branch id; defaults to transform:<sourceHwnd>:<elementId>. */
@@ -139,7 +149,8 @@ export function projectTransformContent(content: string, complexity: number): st
   if (content.length === 0 || scalar <= 0) return '';
   if (scalar >= 1) return content;
   const codePoints = Array.from(content);
-  const budget = Math.max(1, Math.ceil(codePoints.length * scalar));
+  const budget = Math.round(codePoints.length * scalar);
+  if (budget <= 0) return '';
   return codePoints.slice(0, budget).join('');
 }
 
@@ -185,6 +196,8 @@ export class TransformInterlayerSession {
   readonly store: SpatialSnapshotStore;
   readonly originalObject: OverlayObjectSnapshot;
   readonly originalVersion: number;
+  /** Configured intermediate commit cadence (undefined = lifecycle boundaries only). */
+  readonly snapshotEveryNChunks: number | undefined;
 
   private readonly bounds: Rect;
   private readonly kind: PaintUpsertOp['kind'];
@@ -194,7 +207,11 @@ export class TransformInterlayerSession {
   private complexityValue: number;
   private localeValue: string | undefined;
   private phaseValue: TransformPhase = 'idle';
-  private rawContent = '';
+  private chunkParts: string[] = [];
+  private contentCache: string | null = '';
+  private codePointEnds: number[] = [];
+  private contentUtf16Length = 0;
+  private pendingHighSurrogate = false;
   private chunkCountValue = 0;
   private lastEnterMsValue = 0;
   private lastRollbackMsValue = 0;
@@ -234,6 +251,15 @@ export class TransformInterlayerSession {
       throw new RangeError('transform interlayer zIndex must be finite');
     }
     this.zIndex = options.zIndex;
+    if (options.snapshotEveryNChunks !== undefined) {
+      const cadence = options.snapshotEveryNChunks;
+      if (typeof cadence !== 'number' || !Number.isInteger(cadence) || cadence < 1) {
+        throw new RangeError('transform interlayer snapshotEveryNChunks must be a positive integer');
+      }
+      this.snapshotEveryNChunks = cadence;
+    } else {
+      this.snapshotEveryNChunks = undefined;
+    }
 
     if (options.store !== undefined) {
       this.store = options.store;
@@ -275,6 +301,8 @@ export class TransformInterlayerSession {
     }
     this.store.createBranch(branchId, this.originalVersion);
     this.branchId = branchId;
+    // Protect the rollback target from the bounded snapshot window.
+    this.store.pin(this.originalVersion);
   }
 
   /** Current continuous complexity scalar (0.0..=1.0). */
@@ -293,7 +321,7 @@ export class TransformInterlayerSession {
 
   /** Raw semantic buffer accumulated from chunks. */
   get content(): string {
-    return this.rawContent;
+    return this.readBufferedContent();
   }
 
   get chunkCount(): number {
@@ -303,9 +331,14 @@ export class TransformInterlayerSession {
   /** What the current complexity projects for display. */
   get projectedContent(): string {
     if (this.phaseValue === 'idle' || this.phaseValue === 'rolled_back') return '';
-    if (this.rawContent.length === 0) return transformSkeletonLabel(this.localeValue);
-    const damped = projectTransformContent(this.rawContent, this.complexityValue);
-    return damped.length > 0 ? damped : transformSkeletonLabel(this.localeValue);
+    const count = this.codePointEnds.length;
+    if (count === 0) return transformSkeletonLabel(this.localeValue);
+    const scalar = this.complexityValue;
+    if (scalar >= 1) return this.readBufferedContent();
+    const budget = Math.round(count * scalar);
+    if (budget <= 0) return transformSkeletonLabel(this.localeValue);
+    // codePointEnds was built incrementally, so slicing is O(1) boundary math.
+    return this.readBufferedContent().slice(0, this.codePointEnds[budget - 1]);
   }
 
   get lastEnterMs(): number {
@@ -364,7 +397,7 @@ export class TransformInterlayerSession {
       phase: this.phaseValue,
       complexity: this.complexityValue,
       ...(this.localeValue === undefined ? {} : { remapLocale: this.localeValue }),
-      content: this.rawContent,
+      content: this.readBufferedContent(),
       projectedContent: this.projectedContent,
       chunkCount: this.chunkCountValue,
       updatedAtMs: this.clock(),
@@ -385,6 +418,50 @@ export class TransformInterlayerSession {
     this.store.commit(nextObjects);
   }
 
+  private readBufferedContent(): string {
+    if (this.contentCache === null) this.contentCache = this.chunkParts.join('');
+    return this.contentCache;
+  }
+
+  /**
+   * Appends a chunk to the in-memory buffer and incrementally records each
+   * code point's UTF-16 end offset. A surrogate pair split across chunks is
+   * merged when its low half arrives, keeping the index identical to
+   * Array.from(content) boundaries.
+   */
+  private appendBufferedContent(deltaText: string): void {
+    this.chunkParts.push(deltaText);
+    this.contentCache = null;
+    let index = 0;
+    if (this.pendingHighSurrogate && deltaText.length > 0) {
+      const first = deltaText.charCodeAt(0);
+      if (first >= 0xdc00 && first <= 0xdfff) {
+        this.contentUtf16Length += 1;
+        this.codePointEnds[this.codePointEnds.length - 1] = this.contentUtf16Length;
+        index = 1;
+      }
+    }
+    this.pendingHighSurrogate = false;
+    while (index < deltaText.length) {
+      const unit = deltaText.charCodeAt(index);
+      if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < deltaText.length) {
+        const next = deltaText.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          this.contentUtf16Length += 2;
+          this.codePointEnds.push(this.contentUtf16Length);
+          index += 2;
+          continue;
+        }
+      }
+      this.contentUtf16Length += 1;
+      this.codePointEnds.push(this.contentUtf16Length);
+      if (unit >= 0xd800 && unit <= 0xdbff && index === deltaText.length - 1) {
+        this.pendingHighSurrogate = true;
+      }
+      index += 1;
+    }
+  }
+
   /**
    * Enters the transform: synchronously emits the frameless skeleton as a
    * `begin` PaintOp on the transient stream id and commits the skeleton state.
@@ -398,7 +475,11 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer branch is no longer retained: ' + this.branchId);
     }
     this.phaseValue = 'skeleton';
-    this.rawContent = '';
+    this.chunkParts = [];
+    this.contentCache = '';
+    this.codePointEnds = [];
+    this.contentUtf16Length = 0;
+    this.pendingHighSurrogate = false;
     this.chunkCountValue = 0;
     this.commitState();
     const op: PaintOp = {
@@ -438,10 +519,16 @@ export class TransformInterlayerSession {
     if (localeChanged) this.localeValue = normalizeTransformRemapLocale(normalized.remapLocale);
     if (deltaText.length === 0) return this.emitProjectionUpdate();
     const wasSkeleton = this.phaseValue === 'skeleton';
-    this.rawContent += deltaText;
+    this.appendBufferedContent(deltaText);
     this.chunkCountValue += 1;
     this.phaseValue = 'streaming';
-    this.commitState();
+    const semanticChange = scalarChanged || localeChanged;
+    if (
+      semanticChange ||
+      (this.snapshotEveryNChunks !== undefined && this.chunkCountValue % this.snapshotEveryNChunks === 0)
+    ) {
+      this.commitState();
+    }
     const semantics = this.semanticsFor('streaming');
     if (this.complexityValue >= 1) {
       if (wasSkeleton) {
