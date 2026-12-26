@@ -9,7 +9,7 @@ import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
-import { LOCAL_OP_SLA_MS, type BackgroundJobProgress } from './sla-budget.js';
+import { LOCAL_OP_SLA_MS, withDeadline, type BackgroundJobProgress } from './sla-budget.js';
 import {
   InframeRuntime,
   isStrictIPv4LoopbackHost,
@@ -168,6 +168,9 @@ const observeInputSchema = z.object({
   ),
   waitForUiEventMs: z.number().positive().max(30_000).optional().describe(
     'Explicit long-poll wait (ms) for a new UI event before observe replies. Opt-in wait, not local latency: recommended default < 10_000 ms (the interactive SLA); the existing 30_000 ms maximum is unchanged.',
+  ),
+  longPoll: z.boolean().optional().describe(
+    'Explicit long-poll escape hatch: when true, waitForVoiceMs/waitForUiEventMs use the requested wait up to the existing 30_000 ms maximum instead of being clamped to the remaining hard interactive SLA. Equivalent to INFRAME_ALLOW_LONG_POLL=1.',
   ),
   sinceTs: z.number().nonnegative().optional(),
   includeOverlays: z.boolean().optional(),
@@ -702,6 +705,11 @@ export interface LocalSlaObservation {
   /** Runtime hard interactive SLA (10_000ms by default). */
   readonly hardSlaMs: number;
   readonly withinHardSla: boolean;
+  /**
+   * Paint only: preparePaint did not complete within the remaining hard SLA, so
+   * the original unadapted operation was applied and dispatched instead.
+   */
+  readonly preparePaintTimedOut?: boolean;
 }
 
 export interface InframeMcpServerOptions {
@@ -747,6 +755,7 @@ function observeLocalSla(
   tool: LocalSlaToolName,
   startedAt: number,
   observer: ((observation: LocalSlaObservation) => void) | undefined,
+  diagnostics?: { readonly preparePaintTimedOut?: boolean },
 ): void {
   if (!observer) return;
   const guard = runtime.slaGuard;
@@ -760,6 +769,7 @@ function observeLocalSla(
       withinLocalSla: guard.withinLocalSla(elapsedMs),
       hardSlaMs: guard.hardSlaMs,
       withinHardSla: !guard.exceedsHardSla(elapsedMs),
+      ...(diagnostics?.preparePaintTimedOut ? { preparePaintTimedOut: true } : {}),
     });
   } catch {
     // Diagnostics must never change a tool response or mask the real failure.
@@ -1361,11 +1371,24 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: true },
     },
     async (args) => {
+      // Round39 ADR-8: sample the local-SLA start before any explicit wait. Without the
+      // explicit long-poll escape, each requested wait is clamped to the remaining hard
+      // SLA; longPoll:true or INFRAME_ALLOW_LONG_POLL=1 keeps the requested wait up to
+      // the existing 30_000 ms schema maximum.
+      const startedAt = runtime.slaGuard.now();
+      const requestedWaitMs = args.waitForVoiceMs ?? 0;
+      const requestedUiWaitMs = args.waitForUiEventMs ?? 0;
+      const allowLongPoll = args.longPoll === true || process.env.INFRAME_ALLOW_LONG_POLL === '1';
+      let waitMs = requestedWaitMs;
+      let uiWaitMs = requestedUiWaitMs;
+      if (!allowLongPoll && (waitMs > 0 || uiWaitMs > 0)) {
+        const remainingMs = Math.max(0, runtime.slaGuard.hardSlaMs - runtime.slaGuard.elapsedSince(startedAt));
+        waitMs = Math.min(waitMs, remainingMs);
+        uiWaitMs = Math.min(uiWaitMs, remainingMs);
+      }
       // MCP is request/response, so the voice trigger itself is exposed as an explicit
       // local long-poll. The native connector has already long-polled Layer 1; this wait
       // only bridges the final runtime→agent handoff without any cloud/API cost.
-      const waitMs = args.waitForVoiceMs ?? 0;
-      const uiWaitMs = args.waitForUiEventMs ?? 0;
       const baseline = runtime.latestVoiceEventStamp();
       const uiBaseline = runtime.latestUiEventSeq();
       // Multiplexed wakeup (issue #77): waiting for voice THEN ui events serially meant
@@ -1401,11 +1424,16 @@ export function registerInframeMcpTools(
       } else if (uiWaitMs > 0) {
         await runtime.waitForUiEvent(uiBaseline, uiWaitMs);
       }
-      const { waitForVoiceMs: _waitForVoiceMs, waitForUiEventMs: _waitForUiEventMs, ...request } = args;
-      const startedAt = runtime.slaGuard.now();
+      const {
+        waitForVoiceMs: _waitForVoiceMs,
+        waitForUiEventMs: _waitForUiEventMs,
+        longPoll: _longPoll,
+        ...request
+      } = args;
       const result = runtime.observe(request);
       // Long-poll waits are explicit opt-ins: only the local, non-long-poll path
-      // is sampled so deliberate waiting is never mistaken for SLA drift.
+      // (including a wait clamped down to zero by the hard SLA) is sampled so
+      // deliberate waiting is never mistaken for SLA drift.
       if (waitMs === 0 && uiWaitMs === 0) {
         observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation);
       }
@@ -1432,12 +1460,30 @@ export function registerInframeMcpTools(
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       const paintOp = op as PaintOp;
-      if (options.preparePaint) {
-        const prepared = (await options.preparePaint(paintOp)) ?? paintOp;
+      const preparePaint = options.preparePaint;
+      if (preparePaint) {
+        // Round39 ADR-8: preparePaint is the only unbounded async step before the
+        // paint ack. Bound it by the remaining hard SLA; a timeout visibly degrades
+        // to the original unadapted operation (same fast-path apply + sink dispatch).
+        const remainingMs = runtime.slaGuard.remainingHardMs(startedAt);
+        const preparedOutcome = await withDeadline(
+          () => preparePaint(paintOp),
+          remainingMs,
+          { clock: runtime.slaGuard.clock },
+        );
+        const preparePaintTimedOut = preparedOutcome.status === 'timed_out';
+        if (preparePaintTimedOut) {
+          console.warn(`[inframe.mcp] preparePaint exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
+        }
+        const prepared = preparedOutcome.status === 'completed'
+          ? (preparedOutcome.value ?? paintOp)
+          : paintOp;
         const ack = runtime.paintFast(prepared, nowTs);
         // Native dispatch is ordered but does not block the model's ack.
         void dispatchPaintToSink(prepared).catch(() => {});
-        observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation);
+        observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation, {
+          ...(preparePaintTimedOut ? { preparePaintTimedOut: true } : {}),
+        });
         return jsonToolResult(ack as unknown as Record<string, unknown>);
       }
       // Legacy combined sink (adapt + dispatch): await it so the runtime receives the
