@@ -60,9 +60,6 @@ import type {
   ExternalWindowActivity,
   UiaStructuralDiff,
 } from './types.js';
-import type { TransformSessionRegistry } from './transform-interlayer.js';
-import type { ConsistencyLens } from './consistency-lens.js';
-import type { SemanticPipeBuffer } from './semantic-pipe.js';
 
 /**
  * Issue #114 whole-envelope closure: buildAttentionSpotlight already enforces its
@@ -362,24 +359,6 @@ export interface InframeRuntimeOptions {
   readonly hostMessageSender?: HostMessageSender;
   /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
   readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
-  /**
-   * Round26 lifecycle wire: optional pass-in owner for per-hwnd transform
-   * interlayer sessions. `window_closed` disposes only that hwnd's sessions.
-   * Omitted by default — the runtime never instantiates a registry itself.
-   */
-  readonly transformSessions?: TransformSessionRegistry;
-  /**
-   * Round26 lifecycle wire: optional pass-in consistency lens whose claims for
-   * a closed hwnd are evicted. Omitted by default — never instantiated here.
-   */
-  readonly consistencyLens?: ConsistencyLens;
-  /**
-   * Round27 lifecycle closure: optional pass-in semantic pipe buffer. A
-   * `window_closed` activity evicts only that hwnd's payloads and bindings and
-   * `stop()` clears residual payloads. Omitted by default — never instantiated
-   * here (zero idle memory/latency).
-   */
-  readonly semanticPipe?: SemanticPipeBuffer;
 }
 
 /** Round22: interactive SLA budget plus bounded terminal background-job retention. */
@@ -411,12 +390,6 @@ export class InframeRuntime {
   })();
   readonly executor: ReversibleExecutor;
   readonly ledger: RecallLedger;
-  /** Optional pass-in transform session registry (undefined unless supplied). */
-  readonly transformSessions: TransformSessionRegistry | undefined;
-  /** Optional pass-in consistency lens (undefined unless supplied). */
-  readonly consistencyLens: ConsistencyLens | undefined;
-  /** Optional pass-in semantic pipe buffer (undefined unless supplied). */
-  readonly semanticPipe: SemanticPipeBuffer | undefined;
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
@@ -478,10 +451,6 @@ export class InframeRuntime {
     this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
-    // Round26: pass-in only; an omitted owner stays undefined (no idle allocation).
-    this.transformSessions = options.transformSessions;
-    this.consistencyLens = options.consistencyLens;
-    this.semanticPipe = options.semanticPipe;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
@@ -567,9 +536,9 @@ export class InframeRuntime {
   async stop(): Promise<void> {
     if (this.state === 'STOPPING') return;
     // Round27: stop() is whole-runtime teardown, so a repeat call on an
-    // already-stopped runtime still releases residual pass-in owner state
-    // (all clearing operations are idempotent). The heavier path below stays
-    // once-only to preserve executor rollback / owned-ledger semantics.
+    // already-stopped runtime still cancels residual background jobs
+    // (cancellation is idempotent). The heavier path below stays once-only
+    // to preserve executor rollback / owned-ledger semantics.
     if (this.state === 'STOPPED') {
       this.teardownRuntimeOwners();
       return;
@@ -594,15 +563,11 @@ export class InframeRuntime {
   }
 
   /**
-   * Round27: overall teardown of the runtime-owned background job tracker and
-   * every pass-in lifecycle holder. Omitted holders stay undefined and cost
-   * nothing; all three clear/dispose operations are idempotent.
+   * Round27: whole-runtime teardown of the runtime-owned background job
+   * tracker; cancellation is idempotent.
    */
   private teardownRuntimeOwners(): void {
     this.backgroundJobs.cancelAll();
-    this.transformSessions?.disposeAll();
-    this.consistencyLens?.clear();
-    this.semanticPipe?.clear();
   }
 
   /** Replace the current native scene candidate snapshot used when callers do not pass explicit candidates. */
@@ -663,15 +628,6 @@ export class InframeRuntime {
     // 1) O(bucket) rbush subgraph eviction; other live buckets keep their cached
     // tree and relation-object reference identity (no dirty marking, no rebuild).
     this.spatialObjects.evictHwnd(target);
-
-    // 1b) Round26: optional pass-in lifecycle owners also drop only this hwnd's
-    // transform sessions (last dispose releases the reference-counted pin) and
-    // consistency claims. When absent, neither owner is instantiated or touched.
-    if (target > 0) {
-      this.transformSessions?.evictHwnd(target);
-      this.consistencyLens?.evictHwnd(target);
-      this.semanticPipe?.evictHwnd(target);
-    }
 
     // 2) Remove only overlays associated with the dead hwnd. evictHwnd has
     // already dropped their spatial nodes, so updateFromPaint is a no-op for
