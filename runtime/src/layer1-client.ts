@@ -51,6 +51,21 @@ export class Layer1RpcError extends Error {
   }
 }
 
+/**
+ * ADR-4b source-window attribution: only a finite positive integer is a real HWND.
+ * Unknown/invalid values are omitted from the wire so Rust keeps treating them as 0.
+ */
+function validSourceHwnd(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function sourceHwndParam(sourceHwnd: number | undefined): { sourceHwnd?: number } {
+  const hwnd = validSourceHwnd(sourceHwnd);
+  return hwnd === undefined ? {} : { sourceHwnd: hwnd };
+}
+
 interface PendingRequest {
   resolve(value: unknown): void;
   reject(error: Error): void;
@@ -215,12 +230,13 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   }
 
 
-  async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointResult> {
+  async segmentPoint(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeSegmentPointResult> {
     const result = (await this.call('layer1.ai.segment', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
+      ...sourceHwndParam(sourceHwnd),
     })) as { mask?: NativeSegmentationMaskRle; contours?: unknown };
     if (!result.mask) throw new Layer1RpcError(-32000, 'layer1.ai.segment returned no mask');
     // Issue #89 P2.3: attach only validated contours; malformed entries are dropped
@@ -228,42 +244,45 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return { ...result.mask, contours: parseMaskContours(result.contours) };
   }
 
-  async segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeSegmentPointSharedResult> {
+  async segmentPointShared(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeSegmentPointSharedResult> {
     const result = (await this.call('layer1.ai.segmentShared', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
+      ...sourceHwndParam(sourceHwnd),
     })) as Omit<NativeSegmentPointSharedResult, 'contours'> & { contours?: unknown };
     return { ...result, contours: parseMaskContours(result.contours) };
   }
 
   /** Issue #149 fast path: low-res contours/tight bbox without a 4K mask. */
-  async segmentPointLowRes(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult> {
+  async segmentPointLowRes(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeLowResSegmentResult> {
     const result = (await this.call('layer1.ai.segment', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
       contoursOnly: true,
+      ...sourceHwndParam(sourceHwnd),
     })) as Omit<NativeLowResSegmentResult, 'contours'> & { contours?: unknown };
     return { ...result, contours: parseMaskContours(result.contours) };
   }
 
   /** Issue #149 shared-channel fast path; returns contours only (no shared mask blob). */
-  async segmentPointSharedLowRes(x: number, y: number, threshold?: number, roi?: Rect): Promise<NativeLowResSegmentResult> {
+  async segmentPointSharedLowRes(x: number, y: number, threshold?: number, roi?: Rect, sourceHwnd?: number): Promise<NativeLowResSegmentResult> {
     const result = (await this.call('layer1.ai.segmentShared', {
       x,
       y,
       ...(threshold !== undefined ? { threshold } : {}),
       ...(roi ? { roi } : {}),
       contoursOnly: true,
+      ...sourceHwndParam(sourceHwnd),
     })) as Omit<NativeLowResSegmentResult, 'contours'> & { contours?: unknown };
     return { ...result, contours: parseMaskContours(result.contours) };
   }
 
-  async captureRoi(roi: Rect): Promise<NativeSharedMemoryDescriptor> {
-    const result = (await this.call('layer1.capture.roi', { roi })) as {
+  async captureRoi(roi: Rect, sourceHwnd?: number): Promise<NativeSharedMemoryDescriptor> {
+    const result = (await this.call('layer1.capture.roi', { roi, ...sourceHwndParam(sourceHwnd) })) as {
       shared?: NativeSharedMemoryDescriptor;
     };
     if (!result.shared) throw new Layer1RpcError(-32000, 'layer1.capture.roi returned no shared-memory descriptor');
@@ -1085,9 +1104,15 @@ export class Layer1RuntimeConnector {
         : undefined;
       const sourceRect = sourceObject?.box ?? patch.semantics.sourceRect;
       if (!sourceRect || sourceRect.width <= 0 || sourceRect.height <= 0) continue;
+      // ADR-4b: attribute the ROI refresh to the real source window when known;
+      // otherwise omit sourceHwnd rather than guessing a host.
+      const sourceHwnd = validSourceHwnd(sourceObject?.hwnd) ?? validSourceHwnd(patch.anchor?.hwnd);
       this.portalLastRefreshTs.set(patch.id, now);
       this.portalRefreshInFlight.add(patch.id);
-      void this.bg.captureRoi(sourceRect).then((shared) => {
+      const capture = sourceHwnd === undefined
+        ? this.bg.captureRoi(sourceRect)
+        : this.bg.captureRoi(sourceRect, sourceHwnd);
+      void capture.then((shared) => {
         if (shared.format !== 'bgra8') return;
         const current = this.runtime.overlay.get(patch.id);
         if (!current || current.semantics?.role !== 'portal') return;
@@ -1680,6 +1705,7 @@ export class Layer1RuntimeConnector {
     // so a 100-500ms encoder/decoder pass never head-of-line blocks paint/act.
     const runLegacy = async (): Promise<void> => {
       try {
+        // Deictic SAM has no certain source window here, so sourceHwnd stays omitted.
         const result = await this.bg.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
         const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
         try {

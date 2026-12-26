@@ -996,6 +996,10 @@ pub struct CaptureRoiRequest {
     /// Optional capture backend override; currently only "gdi" is recognized.
     #[serde(default)]
     pub renderer: Option<String>,
+    /// Optional source window handle for this ROI (absent = unknown / 0). It is
+    /// passed through to the shared-memory metadata tail and capture stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hwnd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1071,6 +1075,38 @@ mod tests {
         let cloned = payload.clone();
         assert!(std::sync::Arc::ptr_eq(&payload.bgra, &cloned.bgra));
         assert_eq!(cloned.bgra.len(), 16);
+    }
+
+    #[test]
+    fn capture_roi_request_source_hwnd_is_optional_camel_case() {
+        let with_hwnd: CaptureRoiRequest = serde_json::from_value(serde_json::json!({
+            "roi": {"x": 1, "y": 2, "width": 3, "height": 4},
+            "sourceHwnd": 12345
+        }))
+        .unwrap();
+        assert_eq!(with_hwnd.source_hwnd, Some(12345));
+        let out = serde_json::to_value(&with_hwnd).unwrap();
+        assert_eq!(out["sourceHwnd"], 12345);
+        assert!(out.get("source_hwnd").is_none(), "wire key is camelCase sourceHwnd");
+
+        // Old requests without the additive field still deserialize (None) and
+        // the absent value stays omitted when re-serialized.
+        let legacy: CaptureRoiRequest = serde_json::from_value(serde_json::json!({
+            "roi": {"x": 1, "y": 2, "width": 3, "height": 4}
+        }))
+        .unwrap();
+        assert_eq!(legacy.source_hwnd, None);
+        let legacy_out = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_out.get("sourceHwnd").is_none());
+        assert_eq!(legacy, serde_json::from_value(legacy_out).unwrap());
+
+        // A snake_case key is not the wire spelling: it is ignored as unknown.
+        let snake: CaptureRoiRequest = serde_json::from_value(serde_json::json!({
+            "roi": {"x": 1, "y": 2, "width": 3, "height": 4},
+            "source_hwnd": 12345
+        }))
+        .unwrap();
+        assert_eq!(snake.source_hwnd, None);
     }
 
     #[test]

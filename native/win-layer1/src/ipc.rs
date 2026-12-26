@@ -254,6 +254,9 @@ struct SegmentRequestWire {
     contours_only: Option<bool>,
     #[serde(default)]
     include_full_mask: Option<bool>,
+    /// Optional source window handle for the captured mask (absent = unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_hwnd: Option<u64>,
 }
 
 impl SegmentRequestWire {
@@ -768,6 +771,126 @@ fn query_window_info(
     _include_scroll_state: bool,
 ) -> Result<WindowInfo, String> {
     Err("layer1.windowInfo is only available on Windows".into())
+}
+
+/// Shared-memory publish + capture-stream metadata acceptance for one ROI
+/// capture, split from [`Layer1Daemon::publish_roi_response`] so the metadata
+/// tail and capture-stream source handle can be unit-tested without a live daemon.
+#[allow(clippy::too_many_arguments)]
+fn publish_roi_response_with(
+    shared_memory: &crate::shared_memory::SharedMemoryBroker,
+    capture_stream: &Mutex<CaptureStreamState>,
+    id: u64,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    frame_seq: u64,
+    bgra: &[u8],
+    mut qpc: CaptureQpcSampler,
+    source_hwnd: u64,
+) -> RpcResponse {
+    match publish_shared_frame(
+        shared_memory,
+        "capture-roi",
+        "bgra8",
+        width,
+        height,
+        origin_x,
+        origin_y,
+        frame_seq,
+        bgra,
+        source_hwnd,
+        SHM_KIND_CAPTURE_ROI,
+    ) {
+        Ok(shared) => {
+            // encode stage: shared_memory.publish has written the payload and
+            // seqlock header into the mapping the descriptor names.
+            let _ = qpc.advance();
+            // diff stage: the ROI payload is complete for `roi` (no incremental
+            // changed rectangles), so this stage only records its QPC tick.
+            let _ = qpc.advance();
+            // publish stage: sampled just before the envelope is enqueued.
+            let _ = qpc.advance();
+            let ticks = qpc.finish();
+            let mut value =
+                serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null);
+            let mut state = capture_stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match accept_roi_capture(
+                &mut state,
+                source_hwnd as isize,
+                ticks,
+                origin_x,
+                origin_y,
+                width,
+                height,
+                bgra.len(),
+            ) {
+                Ok(frame) => {
+                    if let Value::Object(map) = &mut value {
+                        map.insert(
+                            "captureStream".to_string(),
+                            serde_json::to_value(&frame).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "layer1.capture.roi metadata was rejected by the capture stream"
+                ),
+            }
+            drop(state);
+            // An accepted ROI frame enqueues metadata events: wake any
+            // observe long-poll waiting on `streamEvents`.
+            notify_observe_event();
+            RpcResponse::ok(id, value)
+        }
+        Err(err) => RpcResponse::err(id, -32030, err),
+    }
+}
+
+/// Publishes the legacy full-resolution SAM mask for `layer1.ai.segmentShared`.
+/// A positive `source_hwnd` lands in the shared-memory metadata tail; `0`
+/// (absent/invalid) is the unknown global source.
+fn publish_sam_mask_response(
+    id: u64,
+    shared_memory: &crate::shared_memory::SharedMemoryBroker,
+    mask: &crate::ai_service::SegmentationMaskRle,
+    source_hwnd: u64,
+) -> RpcResponse {
+    let payload = decode_rle_mask8(mask);
+    let tight_bbox = rle_mask_tight_bbox(mask);
+    match publish_shared_frame(
+        shared_memory,
+        "sam-mask",
+        "mask8",
+        mask.width,
+        mask.height,
+        mask.origin_x,
+        mask.origin_y,
+        0,
+        &payload,
+        source_hwnd,
+        SHM_KIND_SAM_MASK,
+    ) {
+        Ok(shared) => RpcResponse::ok(
+            id,
+            serde_json::to_value(AiSegmentSharedResultWire {
+                tight_bbox,
+                legacy: AiSegmentSharedResult {
+                    shared,
+                    predicted_iou: mask.predicted_iou,
+                    foreground_pixels: mask.foreground_pixels,
+                    bounds: rle_mask_bounds(mask),
+                    contours: crate::marching_squares::extract_contours(mask),
+                },
+            })
+            .unwrap_or(Value::Null),
+        ),
+        Err(err) => RpcResponse::err(id, -32030, err),
+    }
 }
 
 impl Layer1Daemon {
@@ -1422,6 +1545,7 @@ impl Layer1Daemon {
             METHOD_CAPTURE_ROI => {
                 match serde_json::from_value::<CaptureRoiRequest>(request.params.clone()) {
                     Ok(params) => {
+                        let source_hwnd = params.source_hwnd.unwrap_or(0);
                         // Clip to the virtual desktop first (issue #112): an ROI that
                         // touches or passes the desktop edge used to yield a smaller WGC
                         // frame, which was misread as a cross-monitor ROI and forced a
@@ -1458,6 +1582,7 @@ impl Layer1Daemon {
                                     0,
                                     &frame.bgra,
                                     qpc,
+                                    source_hwnd,
                                 ),
                                 Err(err) => RpcResponse::err(id, -32023, err),
                             }
@@ -1501,6 +1626,7 @@ impl Layer1Daemon {
                                     frame_seq,
                                     &frame.bgra,
                                     qpc,
+                                    source_hwnd,
                                 )
                             }
                         }
@@ -1688,39 +1814,12 @@ impl Layer1Daemon {
                                 params.segment.threshold,
                                 params.segment.roi,
                             ) {
-                                Ok(mask) => {
-                                    let payload = decode_rle_mask8(&mask);
-                                    let tight_bbox = rle_mask_tight_bbox(&mask);
-                                    match publish_shared_frame(
-                                        &self.shared_memory,
-                                        "sam-mask",
-                                        "mask8",
-                                        mask.width,
-                                        mask.height,
-                                        mask.origin_x,
-                                        mask.origin_y,
-                                        0,
-                                        &payload,
-                                        0,
-                                        SHM_KIND_SAM_MASK,
-                                    ) {
-                                        Ok(shared) => RpcResponse::ok(
-                                            id,
-                                            serde_json::to_value(AiSegmentSharedResultWire {
-                                                tight_bbox,
-                                                legacy: AiSegmentSharedResult {
-                                                    shared,
-                                                    predicted_iou: mask.predicted_iou,
-                                                    foreground_pixels: mask.foreground_pixels,
-                                                    bounds: rle_mask_bounds(&mask),
-                                                    contours: crate::marching_squares::extract_contours(&mask),
-                                                },
-                                            })
-                                            .unwrap_or(Value::Null),
-                                        ),
-                                        Err(err) => RpcResponse::err(id, -32030, err),
-                                    }
-                                }
+                                Ok(mask) => publish_sam_mask_response(
+                                    id,
+                                    &self.shared_memory,
+                                    &mask,
+                                    params.source_hwnd.unwrap_or(0),
+                                ),
                                 Err(err) => RpcResponse::err(id, -32024, err),
                             },
                             Ok(None) => RpcResponse::err(
@@ -1777,6 +1876,8 @@ impl Layer1Daemon {
     ///
     /// `qpc` has already recorded `grab` and `copy`; the remaining `encode` (after
     /// the shared-memory publication), `diff` and `publish` stages are sampled here.
+    /// A positive `source_hwnd` is recorded in the shared-memory tail and the
+    /// capture-stream source handle; `0` means the source is unknown.
     #[allow(clippy::too_many_arguments)]
     fn publish_roi_response(
         &self,
@@ -1787,68 +1888,22 @@ impl Layer1Daemon {
         origin_y: i32,
         frame_seq: u64,
         bgra: &[u8],
-        mut qpc: CaptureQpcSampler,
+        qpc: CaptureQpcSampler,
+        source_hwnd: u64,
     ) -> RpcResponse {
-        match publish_shared_frame(
+        publish_roi_response_with(
             &self.shared_memory,
-            "capture-roi",
-            "bgra8",
+            &self.capture_stream,
+            id,
             width,
             height,
             origin_x,
             origin_y,
             frame_seq,
             bgra,
-            0,
-            SHM_KIND_CAPTURE_ROI,
-        ) {
-            Ok(shared) => {
-                // encode stage: shared_memory.publish has written the payload and
-                // seqlock header into the mapping the descriptor names.
-                let _ = qpc.advance();
-                // diff stage: the ROI payload is complete for `roi` (no incremental
-                // changed rectangles), so this stage only records its QPC tick.
-                let _ = qpc.advance();
-                // publish stage: sampled just before the envelope is enqueued.
-                let _ = qpc.advance();
-                let ticks = qpc.finish();
-                let mut value =
-                    serde_json::to_value(CaptureRoiResult { shared }).unwrap_or(Value::Null);
-                let mut state = self
-                    .capture_stream
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match accept_roi_capture(
-                    &mut state,
-                    0,
-                    ticks,
-                    origin_x,
-                    origin_y,
-                    width,
-                    height,
-                    bgra.len(),
-                ) {
-                    Ok(frame) => {
-                        if let Value::Object(map) = &mut value {
-                            map.insert(
-                                "captureStream".to_string(),
-                                serde_json::to_value(&frame).unwrap_or(Value::Null),
-                            );
-                        }
-                    }
-                    Err(err) => tracing::warn!(
-                        error = %err,
-                        "layer1.capture.roi metadata was rejected by the capture stream"
-                    ),
-                }
-                drop(state);
-                // An accepted ROI frame enqueues metadata events: wake any
-                // observe long-poll waiting on `streamEvents`.
-                notify_observe_event();
-                RpcResponse::ok(id, value)
-            }
-            Err(err) => RpcResponse::err(id, -32030, err),
-        }
+            qpc,
+            source_hwnd,
+        )
     }
 
     /// Records `client_id` as the owner of drag/ink interaction state. Connectionless
@@ -2324,6 +2379,36 @@ mod tests {
         }))
         .expect("old request parser accepts additive flags");
         assert_eq!((old.x, old.y), (12.5, 34.5));
+    }
+
+    #[test]
+    fn segment_request_wire_source_hwnd_is_optional_camel_case_and_normalized() {
+        let with_hwnd: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 1.0, "y": 2.0, "threshold": 0.5, "sourceHwnd": 0x1234
+        }))
+        .unwrap();
+        assert_eq!(with_hwnd.source_hwnd, Some(0x1234));
+        assert_eq!(with_hwnd.mode(), Ok(SegmentResponseMode::FullMask));
+        assert_eq!(with_hwnd.source_hwnd.unwrap_or(0), 0x1234);
+
+        // Old requests without sourceHwnd still deserialize, defaulting to None.
+        let legacy: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 1.0, "y": 2.0
+        }))
+        .unwrap();
+        assert_eq!(legacy.source_hwnd, None);
+        assert_eq!(legacy.source_hwnd.unwrap_or(0), 0);
+
+        // A snake_case key is not the wire spelling: it is ignored as unknown.
+        let snake: SegmentRequestWire = serde_json::from_value(serde_json::json!({
+            "x": 1.0, "y": 2.0, "source_hwnd": 0x1234
+        }))
+        .unwrap();
+        assert_eq!(snake.source_hwnd, None);
+
+        // 0/None keep the backward-compatible unknown-source fallback 0.
+        assert_eq!(Some(0u64).unwrap_or(0), 0);
+        assert_eq!(None::<u64>.unwrap_or(0), 0);
     }
 
     #[test]
@@ -3177,6 +3262,124 @@ mod tests {
             assert_eq!(seq % 2, 0);
         }
         assert_eq!(kinds.len(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_roi_publish_path_writes_source_hwnd_to_metadata_and_stream_source() {
+        use crate::shared_memory::{decode_shared_memory_frame_metadata, SharedMemoryBroker};
+
+        let broker = SharedMemoryBroker::new();
+        let state = Mutex::new(CaptureStreamState::new(8));
+        let bgra = vec![7u8; 8 * 4 * 4];
+
+        let response = publish_roi_response_with(
+            &broker,
+            &state,
+            42,
+            8,
+            4,
+            10,
+            20,
+            17,
+            &bgra,
+            CaptureQpcSampler::start(),
+            0x1234,
+        );
+        assert!(response.error.is_none(), "capture roi publish must succeed");
+        let value = response.result.expect("capture roi result");
+        let name = value["shared"]["name"]
+            .as_str()
+            .expect("shared descriptor name");
+        let bytes = broker.read(name).unwrap().expect("mapping retained");
+        assert_eq!(
+            u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            0x1234,
+            "source_hwnd must land in shared-memory tail [48..56)"
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+            SHM_KIND_CAPTURE_ROI
+        );
+        assert_eq!(
+            decode_shared_memory_frame_metadata(&bytes)
+                .unwrap()
+                .source_hwnd,
+            0x1234
+        );
+        assert_eq!(
+            value["captureStream"]["source"]["hwnd"], 0x1234,
+            "accept_roi_capture must get the real source handle"
+        );
+        assert_eq!(value["captureStream"]["source"]["kind"], "roi");
+
+        // Default unknown (0) stays 0 in both the metadata tail and the cursor.
+        let response = publish_roi_response_with(
+            &broker,
+            &state,
+            43,
+            8,
+            4,
+            10,
+            20,
+            18,
+            &bgra,
+            CaptureQpcSampler::start(),
+            0,
+        );
+        assert!(response.error.is_none());
+        let value = response.result.expect("capture roi result");
+        let name = value["shared"]["name"]
+            .as_str()
+            .expect("shared descriptor name");
+        let bytes = broker.read(name).unwrap().expect("mapping retained");
+        assert_eq!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 0);
+        assert_eq!(value["captureStream"]["source"]["hwnd"], 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sam_mask_publish_path_writes_source_hwnd_metadata_and_defaults_unknown_to_zero() {
+        use crate::shared_memory::{decode_shared_memory_frame_metadata, SharedMemoryBroker};
+
+        let broker = SharedMemoryBroker::new();
+        let mask = mask(8, 4, vec![3, 4, 20, 5]);
+        let response = publish_sam_mask_response(77, &broker, &mask, 0x4321);
+        assert!(response.error.is_none(), "sam mask publish must succeed");
+        let value = response.result.expect("sam mask result");
+        let name = value["shared"]["name"]
+            .as_str()
+            .expect("shared descriptor name");
+        let bytes = broker.read(name).unwrap().expect("mapping retained");
+        assert_eq!(
+            u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            0x4321,
+            "source_hwnd must land in shared-memory tail [48..56)"
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+            SHM_KIND_SAM_MASK
+        );
+        assert_eq!(
+            decode_shared_memory_frame_metadata(&bytes)
+                .unwrap()
+                .source_hwnd,
+            0x4321
+        );
+
+        // An absent sourceHwnd normalizes to unknown (0) in sam-mask metadata.
+        let response = publish_sam_mask_response(78, &broker, &mask, None::<u64>.unwrap_or(0));
+        assert!(response.error.is_none());
+        let value = response.result.expect("sam mask result");
+        let name = value["shared"]["name"]
+            .as_str()
+            .expect("shared descriptor name");
+        let bytes = broker.read(name).unwrap().expect("mapping retained");
+        assert_eq!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+            SHM_KIND_SAM_MASK
+        );
     }
 
     #[test]
