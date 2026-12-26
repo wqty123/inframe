@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createServer, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
@@ -199,12 +199,96 @@ const OBSERVE_FIELD_NAMES: readonly ObserveFieldName[] = [
   'untrustedScreenContent', 'externalWindowActivity', 'backgroundJobs',
 ];
 
-/** Deterministic canonical JSON for overlay state hashing (object keys sorted). */
-function stableJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
-  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+/**
+ * Canonical JSON (object keys sorted) streamed straight into a SHA-256 hash so hot
+ * observe calls never materialize a large intermediate string. `updateCanonicalHash`
+ * is byte-for-byte equivalent to hashing the former recursive `stableJson` output,
+ * including JSON.stringify's handling of undefined/NaN/Infinity and string escapes,
+ * plus sparse-array holes (Array.prototype.map skips them; join emits nothing).
+ */
+class CanonicalJsonHasher {
+  private readonly hash: Hash = createHash('sha256');
+  private pending = '';
+  push(text: string): void {
+    this.pending += text;
+    if (this.pending.length >= 16_384) {
+      this.hash.update(this.pending);
+      this.pending = '';
+    }
+  }
+  digestHex(): string {
+    this.hash.update(this.pending);
+    return this.hash.digest('hex');
+  }
+}
+
+/** Strings needing JSON escapes (quote, backslash, control, lone/paired surrogates). */
+const NEEDS_JSON_ESCAPE = /["\\\u0000-\u001f\ud800-\udfff]/;
+
+/** JSON string literal fast path; exact match for JSON.stringify's quoting. */
+function quoteJsonString(value: string): string {
+  return NEEDS_JSON_ESCAPE.test(value) ? JSON.stringify(value) : '"' + value + '"';
+}
+
+/** Canonical key order (UTF-16 code units, same as Array#sort default). */
+function sortCanonicalKeys(keys: string[]): string[] {
+  // Insertion sort avoids generic sort overhead for the tiny objects on the hot
+  // path; large objects keep the native sort to stay clear of quadratic cost.
+  if (keys.length > 16) return keys.sort();
+  for (let i = 1; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    let j = i - 1;
+    while (j >= 0 && keys[j]! > key) {
+      keys[j + 1] = keys[j]!;
+      j -= 1;
+    }
+    keys[j + 1] = key;
+  }
+  return keys;
+}
+
+/** JSON primitive token: identical to JSON.stringify(value) ?? 'null'. */
+function canonicalPrimitive(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  switch (typeof value) {
+    case 'string': return quoteJsonString(value);
+    case 'number': return Number.isFinite(value) ? String(value) : 'null';
+    case 'boolean': return value ? 'true' : 'false';
+    default: return JSON.stringify(value) ?? 'null';
+  }
+}
+
+function updateCanonicalHash(hasher: CanonicalJsonHasher, value: unknown): void {
+  if (value === null || typeof value !== 'object') {
+    hasher.push(canonicalPrimitive(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    hasher.push('[');
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hasher.push(',');
+      if (i in value) updateCanonicalHash(hasher, value[i]);
+    }
+    hasher.push(']');
+    return;
+  }
   const record = value as Record<string, unknown>;
-  return '{' + Object.keys(record).sort().map((key) => JSON.stringify(key) + ':' + stableJson(record[key])).join(',') + '}';
+  const keys = sortCanonicalKeys(Object.keys(record));
+  hasher.push('{');
+  let first = true;
+  for (const key of keys) {
+    hasher.push((first ? '' : ',') + quoteJsonString(key) + ':');
+    updateCanonicalHash(hasher, record[key]);
+    first = false;
+  }
+  hasher.push('}');
+}
+
+/** Canonical SHA-256 (64 lowercase hex chars) used by overlay/observe field digests. */
+export function digestCanonicalValue(value: unknown): string {
+  const hasher = new CanonicalJsonHasher();
+  updateCanonicalHash(hasher, value);
+  return hasher.digestHex();
 }
 
 /**
@@ -214,7 +298,7 @@ function stableJson(value: unknown): string {
  */
 export function overlayStateHash(op: PaintUpsertOp): string {
   const { createdAt: _createdAt, ...rest } = op;
-  return createHash('sha256').update(stableJson(rest)).digest('hex').slice(0, 16);
+  return digestCanonicalValue(rest).slice(0, 16);
 }
 
 /**
@@ -1545,7 +1629,7 @@ export class InframeRuntime {
       // the signal that must bump rev (and be re-delivered).
       canonical = value.map((job) => ({ ...(job as Record<string, unknown>), elapsedMs: 0 }));
     }
-    return createHash('sha256').update(stableJson(canonical)).digest('hex').slice(0, 32);
+    return digestCanonicalValue(canonical).slice(0, 32);
   }
 
   /** Bump the monotonic revision once when any observable field digest changed. */
