@@ -17,3 +17,4 @@ export * from './sla-budget.js';
 
 export * from './semantic-pipe.js';
 export * from './transform-interlayer.js';
+export * from './consistency-lens.js';
