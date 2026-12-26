@@ -42,6 +42,64 @@ export const UNIVERSAL_MCP_TOOL_NAMES = [
  * McpServer per request, so the queue must outlive one registerInframeMcpTools call. */
 const paintDispatchChains = new WeakMap<InframeRuntime, Promise<void>>();
 
+/**
+ * Round44: stateless Streamable HTTP constructs a fresh McpServer for every request
+ * (see createMcpHandler below), so the SDK re-derives zod -> JSON Schema for the
+ * same module-level schemas on every tools/list and on every tools/call result
+ * projection. That derivation is pure for a given schema, direction and target;
+ * memoise it on the shared schema instance. Validation (`~standard.validate`) is
+ * left untouched, so the accepted wire shape and error behavior are unchanged.
+ */
+type JsonSchemaDirection = 'input' | 'output';
+interface StandardJsonSchemaSurface {
+  readonly validate?: (value: unknown) => unknown;
+  readonly jsonSchema?: {
+    readonly input?: (params?: any) => unknown;
+    readonly output?: (params?: any) => unknown;
+  };
+}
+const memoizedStandardJsonSchemas = new WeakSet<object>();
+
+function memoizeStandardJsonSchema<T extends object>(schema: T): T {
+  if (memoizedStandardJsonSchemas.has(schema)) return schema;
+  const standard = (schema as { readonly '~standard'?: StandardJsonSchemaSurface })['~standard'];
+  const jsonSchema = standard?.jsonSchema;
+  if (!standard || typeof standard.validate !== 'function' || jsonSchema === undefined
+    || typeof jsonSchema.input !== 'function' || typeof jsonSchema.output !== 'function') {
+    return schema;
+  }
+  const caches: Record<JsonSchemaDirection, Map<string, unknown>> = { input: new Map(), output: new Map() };
+  const cached = (direction: JsonSchemaDirection, params: unknown, derive: () => unknown): unknown => {
+    let key: string;
+    try {
+      key = JSON.stringify(params ?? null) ?? 'null';
+    } catch {
+      return derive(); // uncacheable parameters: derive exactly as before
+    }
+    const cache = caches[direction];
+    if (cache.has(key)) return cache.get(key);
+    const value = derive();
+    cache.set(key, value);
+    return value;
+  };
+  const deriveInput = jsonSchema.input;
+  const deriveOutput = jsonSchema.output;
+  Object.defineProperty(schema, '~standard', {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: {
+      ...standard,
+      jsonSchema: {
+        input: (params?: unknown) => cached('input', params, () => deriveInput(params)),
+        output: (params?: unknown) => cached('output', params, () => deriveOutput(params)),
+      },
+    },
+  });
+  memoizedStandardJsonSchemas.add(schema);
+  return schema;
+}
+
 /** Validates a dotted-quad IPv4 loopback `host[:port]` authority without DNS or userinfo parsing. */
 export function isStrictIPv4LoopbackAuthority(authority: string): boolean {
   const value = authority.trim();
@@ -1361,6 +1419,25 @@ async function actInLaneAbortable(
   }
 }
 
+/**
+ * Round44: buildActInputSchema() is rebuilt for every stateless HTTP request and
+ * costs ~1ms; only the two resolved capability flags change its shape. Cache
+ * the schema (and its memoized JSON Schema) per resolved flag pair; the map is
+ * bounded at four entries and resolveActPolicy still runs per call so env
+ * changes are observed exactly like before.
+ */
+const actInputSchemaCache = new Map<string, ReturnType<typeof buildActInputSchema>>();
+function cachedActInputSchema(policy: ActPolicy | undefined): ReturnType<typeof buildActInputSchema> {
+  const resolved = resolveActPolicy(policy ?? {});
+  const key = `${resolved.allowForeground ? 1 : 0}:${resolved.allowSystemInput ? 1 : 0}`;
+  let schema = actInputSchemaCache.get(key);
+  if (schema === undefined) {
+    schema = memoizeStandardJsonSchema(buildActInputSchema(policy));
+    actInputSchemaCache.set(key, schema);
+  }
+  return schema;
+}
+
 /** Mounts the four universal Inframe primitives onto an official MCP server instance. */
 export function registerInframeMcpTools(
   server: McpServer,
@@ -1369,7 +1446,7 @@ export function registerInframeMcpTools(
 ): void {
   const actionDriver = options.actionDriver ?? new UnsupportedRuntimeActionDriver();
   // Issue #114 Phase 2: capability policy shapes the model-visible act JSON Schema.
-  const actInputSchema = buildActInputSchema(options.actPolicy);
+  const actInputSchema = cachedActInputSchema(options.actPolicy);
   // Serialized native paint dispatch queue (issue #115): concurrent inframe.paint calls
   // may be answered out of order by the MCP transport, but the daemon must observe them
   // in arrival order. Every sink invocation chains onto the previous one; failures are
@@ -1394,8 +1471,8 @@ export function registerInframeMcpTools(
     {
       title: 'Observe desktop focus and attention context',
       description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; showDiff returns only changed UIA nodes with stable handles; viewMode full returns complete PaintOps. waitForVoiceMs/waitForUiEventMs are explicit opt-in long-polls (recommended default under 10_000 ms); only the local, non-long-poll path is sampled against the interactive SLA.',
-      inputSchema: observeInputSchema,
-      outputSchema: observeOutputSchema,
+      inputSchema: memoizeStandardJsonSchema(observeInputSchema),
+      outputSchema: memoizeStandardJsonSchema(observeOutputSchema),
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -1474,8 +1551,8 @@ export function registerInframeMcpTools(
     {
       title: 'Paint a transparent click-through desktop overlay',
       description: 'Apply an upsert/remove/clear_all overlay operation and return a slim ack: { ok, id, rev, activeCount } (id omitted for clear_all).',
-      inputSchema: paintInputSchema,
-      outputSchema: paintOutputSchema,
+      inputSchema: memoizeStandardJsonSchema(paintInputSchema),
+      outputSchema: memoizeStandardJsonSchema(paintOutputSchema),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ op, nowTs, trace }) => {
@@ -1531,7 +1608,7 @@ export function registerInframeMcpTools(
       title: 'Execute a reversible desktop action',
       description: 'Execute a JSON-described action through the confirm_writes fail-closed reversible executor.',
       inputSchema: actInputSchema,
-      outputSchema: actOutputSchema,
+      outputSchema: memoizeStandardJsonSchema(actOutputSchema),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async (args) => {
@@ -1872,8 +1949,8 @@ export function registerInframeMcpTools(
     {
       title: 'Recall temporal and spatial interaction history',
       description: 'Query the local recall ledger by text, kind, time range, and limit.',
-      inputSchema: recallInputSchema,
-      outputSchema: recallOutputSchema,
+      inputSchema: memoizeStandardJsonSchema(recallInputSchema),
+      outputSchema: memoizeStandardJsonSchema(recallOutputSchema),
       annotations: { readOnlyHint: true },
     },
     async (query) => {

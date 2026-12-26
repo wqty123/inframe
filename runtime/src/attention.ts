@@ -957,33 +957,32 @@ export interface SpatialInkAnchor {
   readonly tsMs?: number;
 }
 
+const NON_ASCII_TEXT = /[^\x00-\x7f]/;
+const NON_ASCII_CODE_POINT = /[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7f]/g;
+
+/**
+ * Weighted token volume of already-serialized text: ASCII UTF-16 code units cost
+ * 1 unit, non-ASCII code points cost 4 units (a surrogate pair is one code point),
+ * and 4 units = 1 estimated token (ceil). Regex matching keeps the common all-ASCII
+ * path out of per-character JavaScript loops.
+ */
+function estimateTextTokens(text: string): number {
+  if (!NON_ASCII_TEXT.test(text)) return Math.ceil(text.length / 4);
+  let weighted = text.length;
+  NON_ASCII_CODE_POINT.lastIndex = 0;
+  for (let match = NON_ASCII_CODE_POINT.exec(text); match !== null; match = NON_ASCII_CODE_POINT.exec(text)) {
+    weighted += 4 - match[0].length;
+  }
+  return Math.ceil(weighted / 4);
+}
+
 /**
  * Deterministic token volume estimator used for spotlight trimming. Counts UTF-16
  * code units of JSON text (strings pass through unchanged): ASCII costs 1 unit, any
  * non-ASCII (e.g. CJK) costs 4 units, and 4 units = 1 estimated token (ceil).
  */
 export function estimateTokens(value: unknown): number {
-  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  // Fast ASCII path (the common case for tool payloads): one unit per code unit.
-  let ascii = 0;
-  while (ascii < text.length && text.charCodeAt(ascii) <= 0x7f) ascii += 1;
-  if (ascii === text.length) return Math.ceil(text.length / 4);
-  let weighted = 0;
-  for (let i = 0; i < ascii; i += 1) weighted += 1;
-  for (let i = ascii; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x7f) {
-      weighted += 1;
-    } else {
-      weighted += 4;
-      // A surrogate pair is one code point, matching for..of iteration.
-      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) i += 1;
-      }
-    }
-  }
-  return Math.ceil(weighted / 4);
+  return estimateTextTokens(typeof value === 'string' ? value : JSON.stringify(value) ?? '');
 }
 
 export function normalizeSpotlightBudget(total: number | undefined): number {
@@ -1550,22 +1549,37 @@ export function buildUiaDiffSnapshot(candidates: readonly SceneCandidate[]): Uia
 const UI_DIFF_TEXT_ENCODER = new TextEncoder();
 
 function jsonByteLength(value: unknown): number {
-  return UI_DIFF_TEXT_ENCODER.encode(JSON.stringify(value) ?? '').length;
+  const text = JSON.stringify(value) ?? '';
+  return NON_ASCII_TEXT.test(text) ? UI_DIFF_TEXT_ENCODER.encode(text).length : text.length;
 }
 
-function uiaNodeFieldChanges(before: UiaDiffNode, after: UiaDiffNode): UiaDiffFieldChange[] {
-  const fields: UiaDiffFieldChange[] = [];
-  if (before.kind !== after.kind) fields.push({ field: 'kind', before: before.kind, after: after.kind });
-  if (before.label !== after.label) fields.push({ field: 'label', before: before.label, after: after.label });
+function uiaNodeFieldChanges(before: UiaDiffNode, after: UiaDiffNode): UiaDiffFieldChange[] | undefined {
+  let fields: UiaDiffFieldChange[] | undefined;
+  if (before.kind !== after.kind) (fields ??= []).push({ field: 'kind', before: before.kind, after: after.kind });
+  if (before.label !== after.label) (fields ??= []).push({ field: 'label', before: before.label, after: after.label });
   const boxFields: ReadonlyArray<'x' | 'y' | 'width' | 'height'> = ['x', 'y', 'width', 'height'];
   for (const key of boxFields) {
     if (before.box[key] !== after.box[key]) {
-      fields.push({ field: 'box.' + key, before: before.box[key], after: after.box[key] });
+      (fields ??= []).push({ field: 'box.' + key, before: before.box[key], after: after.box[key] });
     }
   }
-  if (before.text !== after.text) fields.push({ field: 'text', before: before.text, after: after.text });
-  if (before.prior !== after.prior) fields.push({ field: 'prior', before: before.prior, after: after.prior });
+  if (before.text !== after.text) (fields ??= []).push({ field: 'text', before: before.text, after: after.text });
+  if (before.prior !== after.prior) (fields ??= []).push({ field: 'prior', before: before.prior, after: after.prior });
   return fields;
+}
+
+/** Map.set kept the last node for a duplicate handle; snapshots are sorted by
+ * handle, so that is the last node of the run with the same handle. */
+function lastNodePerHandle(nodes: readonly UiaDiffNode[]): UiaDiffNode[] {
+  const unique: UiaDiffNode[] = [];
+  for (const node of nodes) {
+    if (unique.length > 0 && unique[unique.length - 1]!.handle === node.handle) {
+      unique[unique.length - 1] = node;
+    } else {
+      unique.push(node);
+    }
+  }
+  return unique;
 }
 
 /**
@@ -1579,46 +1593,59 @@ export function diffUiaSnapshots(
   previous: readonly SceneCandidate[] | undefined,
   current: readonly SceneCandidate[],
 ): UiaStructuralDiff {
-  const before = new Map<string, UiaDiffNode>();
-  const after = new Map<string, UiaDiffNode>();
-  for (const node of buildUiaDiffSnapshot(previous ?? [])) before.set(node.handle, node);
+  // buildUiaDiffSnapshot sorts by handle, so walk the two snapshots with cursors
+  // instead of materialising Maps, a Set union and another sort for every call.
+  const before = lastNodePerHandle(buildUiaDiffSnapshot(previous ?? []));
   const currentNodes = buildUiaDiffSnapshot(current);
-  for (const node of currentNodes) after.set(node.handle, node);
+  const after = lastNodePerHandle(currentNodes);
 
-  const handles = [...new Set([...before.keys(), ...after.keys()])].sort();
   const changes: UiaDiffNodeChange[] = [];
   let unchangedCount = 0;
-  for (const handle of handles) {
-    const oldNode = before.get(handle);
-    const newNode = after.get(handle);
-    if (!oldNode) {
-      changes.push({ handle, kind: 'added', node: newNode as UiaDiffNode });
-      continue;
+  let beforeIndex = 0;
+  let afterIndex = 0;
+  while (beforeIndex < before.length && afterIndex < after.length) {
+    const oldNode = before[beforeIndex]!;
+    const newNode = after[afterIndex]!;
+    if (oldNode.handle < newNode.handle) {
+      changes.push({ handle: oldNode.handle, kind: 'removed', node: oldNode });
+      beforeIndex += 1;
+    } else if (newNode.handle < oldNode.handle) {
+      changes.push({ handle: newNode.handle, kind: 'added', node: newNode });
+      afterIndex += 1;
+    } else {
+      const fields = uiaNodeFieldChanges(oldNode, newNode);
+      if (fields === undefined) unchangedCount += 1;
+      else changes.push({ handle: oldNode.handle, kind: 'changed', fields });
+      beforeIndex += 1;
+      afterIndex += 1;
     }
-    if (!newNode) {
-      changes.push({ handle, kind: 'removed', node: oldNode });
-      continue;
-    }
-    const fields = uiaNodeFieldChanges(oldNode, newNode);
-    if (fields.length === 0) {
-      unchangedCount += 1;
-      continue;
-    }
-    changes.push({ handle, kind: 'changed', fields });
+  }
+  for (; beforeIndex < before.length; beforeIndex += 1) {
+    const node = before[beforeIndex]!;
+    changes.push({ handle: node.handle, kind: 'removed', node });
+  }
+  for (; afterIndex < after.length; afterIndex += 1) {
+    const node = after[afterIndex]!;
+    changes.push({ handle: node.handle, kind: 'added', node });
   }
 
-  const fullBytes = jsonByteLength(currentNodes);
-  const fullTokens = estimateTokens(currentNodes);
+  // Serialize the current snapshot once for both byte and token accounting; an
+  // all-ASCII snapshot also needs no TextEncoder allocation.
+  const fullJson = JSON.stringify(currentNodes);
+  const fullAscii = !NON_ASCII_TEXT.test(fullJson);
+  const fullBytes = fullAscii ? fullJson.length : UI_DIFF_TEXT_ENCODER.encode(fullJson).length;
+  const fullTokens = fullAscii ? Math.ceil(fullJson.length / 4) : estimateTokens(fullJson);
   const changeCount = changes.length;
   const nodeCount = currentNodes.length;
   const baseline = previous === undefined;
+  const diffTokens = estimateTokens(changes);
   const build = (diffBytes: number): UiaStructuralDiff => ({
     changes,
     changeCount,
     fullBytes,
     diffBytes,
     fullTokens,
-    diffTokens: estimateTokens(changes),
+    diffTokens,
     compressionRatio: fullBytes === 0 ? (diffBytes === 0 ? 0 : 1) : diffBytes / fullBytes,
     nodeCount,
     unchangedCount,

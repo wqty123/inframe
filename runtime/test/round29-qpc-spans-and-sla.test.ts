@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
@@ -31,6 +31,24 @@ class ManualClock implements SlaClock {
   }
   advance(ms: number): void {
     this.time += ms;
+  }
+}
+
+/**
+ * Resolve the checkout root from this test file (never from process.cwd() or a
+ * hardcoded absolute path): source runs live in runtime/test while compiled runs
+ * live in runtime/dist/test, so walk upward to the shared protocol schema.
+ */
+function repoRootFromTestFile(): string {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  let dir = testDir;
+  for (;;) {
+    if (existsSync(resolve(dir, 'native', 'protocol', 'ipc-v1.schema.json'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) {
+      throw new Error(`ipc-v1.schema.json not found above ${testDir}`);
+    }
+    dir = parent;
   }
 }
 
@@ -250,7 +268,7 @@ test('round29 a throwing local SLA observer never breaks the tool response', asy
 });
 
 test('round29 ipc-v1.schema.json parses and describes the production NDJSON pipe', () => {
-  const schemaPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../../native/protocol/ipc-v1.schema.json');
+  const schemaPath = resolve(repoRootFromTestFile(), 'native', 'protocol', 'ipc-v1.schema.json');
   const raw = readFileSync(schemaPath, 'utf8');
   const schema = JSON.parse(raw) as {
     $schema: string;
