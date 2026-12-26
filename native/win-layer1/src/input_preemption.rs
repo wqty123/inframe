@@ -121,6 +121,9 @@ pub fn reset_interaction_capture_state() {
     crate::claims::clear_drag();
     crate::claims::clear_swallow();
     crate::claims::clear_pointer_capture();
+    // ADR-2b: a vanished client's stale hit regions must not keep eating
+    // physical clicks — disconnect/reset clears them with the other claims.
+    crate::claims::clear_hit_regions();
     // A vanished control client owns neither the keyboard grab nor its reservations.
     if crate::spatial_ink::ink_active() {
         crate::spatial_ink::ink_deactivate();
@@ -249,6 +252,53 @@ fn ink_trigger_mode() -> InkTriggerMode {
 /// `alt_space` or `off`.
 pub fn ink_trigger_mode_wire() -> &'static str {
     ink_trigger_mode().wire()
+}
+
+/// ADR-2b emergency kill-switch: `INFRAME_DISABLE_LL_HOOK_SWALLOW=1` makes
+/// every low-level-hook swallow decision fail open (all physical input passes
+/// through untouched) for real-machine debugging. Resolved once and warmed in
+/// `InputPreemptionMonitor::start`, so the hook path never reads the env.
+static LL_HOOK_SWALLOW_KILL: OnceLock<bool> = OnceLock::new();
+
+// Test-only override for the kill-switch (thread-local so parallel tests do
+// not leak forced state into one another).
+#[cfg(test)]
+thread_local! {
+    static LL_HOOK_SWALLOW_KILL_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn ll_hook_swallow_disabled() -> bool {
+    #[cfg(test)]
+    if LL_HOOK_SWALLOW_KILL_TEST.with(|cell| cell.get()) {
+        return true;
+    }
+    *LL_HOOK_SWALLOW_KILL.get_or_init(|| {
+        std::env::var("INFRAME_DISABLE_LL_HOOK_SWALLOW")
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+fn debug_set_ll_hook_swallow_disabled(disabled: bool) {
+    LL_HOOK_SWALLOW_KILL_TEST.with(|cell| cell.set(disabled));
+}
+
+/// ADR-2b fail-open gate for L1 hit-region swallowing: a physical event may be
+/// consumed only while the WebView2 host is live and the point is inside a
+/// currently reported hit region. Residual regions cannot eat physical input
+/// after the host goes away.
+fn l1_hit_swallow_allowed(x: i32, y: i32) -> bool {
+    decide_l1_hit_swallow(
+        crate::webview2_layer::is_live(),
+        crate::webview2_layer::hit_test(x, y),
+        ll_hook_swallow_disabled(),
+    )
+}
+
+/// Pure ADR-2b decision: live host AND valid hit AND kill-switch off.
+fn decide_l1_hit_swallow(live: bool, hit: bool, kill_switch: bool) -> bool {
+    live && hit && !kill_switch
 }
 
 /// Submit-key policy (issue #96): Enter submits by default; `ctrl_enter` makes
@@ -645,6 +695,9 @@ impl InputPreemptionMonitor {
         // BEFORE any hook can fire (issue #98/#125): the env trigger lookup and the
         // first UIA probe must never happen inside the global low-level hook.
         let _ = ink_trigger_mode();
+        // ADR-2b: resolve the emergency LL-hook kill-switch once at start so no
+        // hook callback ever touches the environment.
+        let _ = ll_hook_swallow_disabled();
         crate::spatial_ink::start_focus_watcher();
         // Hooks are process-global; spawn_hook_thread keeps exactly one live thread
         // and respawns if a previous one already exited.
@@ -832,6 +885,10 @@ unsafe fn hook_thread_main(generation: u64) {
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // ADR-2b kill-switch: force every physical event through untouched.
+        if code >= 0 && ll_hook_swallow_disabled() {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if code >= 0 {
             let hook = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let message = wparam.0 as u32;
@@ -860,14 +917,22 @@ unsafe fn hook_thread_main(generation: u64) {
                             left_button_down(),
                         ) {
                             L1MouseMove::Capture => {
-                                // Sliding renewal (issue #125): a long drag never
-                                // hits the TTL while it is moving. Capture requires
-                                // the physical button to still be down.
-                                crate::claims::renew_drag();
-                                crate::webview2_layer::queue_mouse_forward(
-                                    512, hook.pt.x, hook.pt.y,
-                                );
-                                return LRESULT(1);
+                                // ADR-2b fail-open: a claim may consume physical
+                                // moves only while the WebView2 host is live. If the
+                                // host went away, fall through to the normal
+                                // pass-through path instead of swallowing. (Pointer
+                                // capture/drag deliberately span beyond the origin
+                                // hit region — issue #91 semantics preserved.)
+                                if crate::webview2_layer::is_live() {
+                                    // Sliding renewal (issue #125): a long drag never
+                                    // hits the TTL while it is moving. Capture requires
+                                    // the physical button to still be down.
+                                    crate::claims::renew_drag();
+                                    crate::webview2_layer::queue_mouse_forward(
+                                        512, hook.pt.x, hook.pt.y,
+                                    );
+                                    return LRESULT(1);
+                                }
                             }
                             L1MouseMove::SelfHeal => {
                                 // L1 still owns a claim but the physical button is
@@ -898,7 +963,7 @@ unsafe fn hook_thread_main(generation: u64) {
                         // forward + swallow, same contract as clicks — zero focus
                         // change and the app beneath does not double-scroll. Outside
                         // regions it is genuine physical input and preempts as before.
-                        if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
+                        if l1_hit_swallow_allowed(hook.pt.x, hook.pt.y) {
                             let delta = (hook.mouseData >> 16) as i16 as i32;
                             crate::webview2_layer::queue_mouse_forward_wheel(
                                 522, delta, hook.pt.x, hook.pt.y,
@@ -914,7 +979,7 @@ unsafe fn hook_thread_main(generation: u64) {
                         // zero cursor motion, and the underlying app never sees them.
                         // The swallow target records that this DOWN belongs to L1 so
                         // only its paired UP is replayed as 514 (issue #111).
-                        if crate::webview2_layer::hit_test(hook.pt.x, hook.pt.y) {
+                        if l1_hit_swallow_allowed(hook.pt.x, hook.pt.y) {
                             crate::webview2_layer::queue_mouse_forward(513, hook.pt.x, hook.pt.y);
                             crate::claims::note_swallow_target(SwallowTarget::L1WebView);
                             crate::claims::note_pointer_capture(SwallowTarget::L1WebView);
@@ -962,14 +1027,17 @@ unsafe fn hook_thread_main(generation: u64) {
                             SwallowTarget::None
                         };
                         match target {
-                            SwallowTarget::L1WebView => {
+                            // ADR-2b fail-open: the paired UP is swallowed only
+                            // while the host is still live; a dead host must not hold
+                            // the physical button state hostage.
+                            SwallowTarget::L1WebView if crate::webview2_layer::is_live() => {
                                 crate::webview2_layer::queue_mouse_forward(
                                     514, hook.pt.x, hook.pt.y,
                                 );
                                 return LRESULT(1);
                             }
                             SwallowTarget::L0Quiz => return LRESULT(1),
-                            SwallowTarget::None => {}
+                            SwallowTarget::None | SwallowTarget::L1WebView => {}
                         }
                         note_physical_input("mouse", "physical_mouse_button_or_wheel");
                     }
@@ -984,6 +1052,10 @@ unsafe fn hook_thread_main(generation: u64) {
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // ADR-2b kill-switch: force every physical event through untouched.
+        if code >= 0 && ll_hook_swallow_disabled() {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if code >= 0 {
             let hook = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let message = wparam.0 as u32;
@@ -1070,7 +1142,7 @@ unsafe fn hook_thread_main(generation: u64) {
                             // zero-allocation channel and swallow the key so the host
                             // underneath never sees it.
                             let over_l1 = cursor_position()
-                                .map(|(x, y)| crate::webview2_layer::hit_test(x, y))
+                                .map(|(x, y)| l1_hit_swallow_allowed(x, y))
                                 .unwrap_or(false);
                             if over_l1 {
                                 crate::webview2_layer::queue_static_json(ESC_FORWARD_JSON);
@@ -2051,6 +2123,66 @@ mod tests {
             classify_l1_mouse_move(false, crate::claims::drag_active(), true),
             L1MouseMove::Normal
         );
+        crate::claims::clear_hit_regions();
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn reset_interaction_capture_state_clears_hit_regions() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        crate::claims::replace_hit_regions(vec![component_frame_region()]);
+        assert!(crate::claims::hit_test(150, 150));
+        reset_interaction_capture_state();
+        assert!(
+            !crate::claims::hit_test(150, 150),
+            "disconnect reset must drop stale hit regions (ADR-2b)"
+        );
+        assert!(crate::claims::load().hit_regions.is_empty());
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn l1_hit_swallow_requires_live_host_and_valid_region() {
+        assert!(!decide_l1_hit_swallow(false, true, false), "not live: fail open");
+        assert!(!decide_l1_hit_swallow(true, false, false), "outside every region: pass through");
+        assert!(!decide_l1_hit_swallow(true, true, true), "kill-switch: fail open");
+        assert!(decide_l1_hit_swallow(true, true, false), "live + valid hit may swallow");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn l1_hit_swallow_fails_open_when_webview2_is_not_live_or_killed() {
+        let _guard = crate::claims::test_guard();
+        struct SeamReset;
+        impl Drop for SeamReset {
+            fn drop(&mut self) {
+                crate::webview2_layer::debug_set_live(None);
+                debug_set_ll_hook_swallow_disabled(false);
+            }
+        }
+        let _seam = SeamReset;
+        crate::claims::debug_reset();
+        crate::claims::replace_hit_regions(vec![component_frame_region()]);
+
+        // Residual region covers the point, but the host is not live: fail open.
+        crate::webview2_layer::debug_set_live(Some(false));
+        assert!(crate::claims::hit_test(150, 150));
+        assert!(!l1_hit_swallow_allowed(150, 150), "not live: pass through");
+
+        // Live host + valid region: the ordinary swallow path stays intact.
+        crate::webview2_layer::debug_set_live(Some(true));
+        assert!(l1_hit_swallow_allowed(150, 150), "live + valid region may swallow");
+        assert!(
+            !l1_hit_swallow_allowed(2_000, 2_000),
+            "outside every region must pass through"
+        );
+
+        // Kill-switch forces fail-open even when live and inside a region.
+        debug_set_ll_hook_swallow_disabled(true);
+        assert!(ll_hook_swallow_disabled());
+        assert!(!l1_hit_swallow_allowed(150, 150), "kill-switch forces pass-through");
+
         crate::claims::clear_hit_regions();
         crate::claims::debug_reset();
     }
