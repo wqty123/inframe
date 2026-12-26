@@ -3,6 +3,48 @@ import { SpatialSnapshotStore, normalizeRect, rectsEqual } from './spatial-patch
 import type { OverlayObjectSnapshot, SpatialSnapshotStoreOptions } from './spatial-patch.js';
 
 /**
+ * Per-store reference counts for an original-version pin shared by transform
+ * sessions. Weak so the bookkeeping dies with the store itself. `owned` records
+ * whether the first session actually acquired the pin, so disposal never
+ * removes a pin another owner placed beforehand.
+ */
+interface TransformPinReference {
+  count: number;
+  owned: boolean;
+}
+
+const transformPinReferences = new WeakMap<SpatialSnapshotStore, Map<number, TransformPinReference>>();
+
+function acquireTransformPin(store: SpatialSnapshotStore, version: number): void {
+  let references = transformPinReferences.get(store);
+  if (references === undefined) {
+    references = new Map<number, TransformPinReference>();
+    transformPinReferences.set(store, references);
+  }
+  const existing = references.get(version);
+  if (existing !== undefined) {
+    existing.count += 1;
+    return;
+  }
+  const wasPinned = store.isPinned(version);
+  const acquired = store.pin(version);
+  references.set(version, { count: 1, owned: acquired && !wasPinned });
+}
+
+function releaseTransformPin(store: SpatialSnapshotStore, version: number): void {
+  const references = transformPinReferences.get(store);
+  const reference = references?.get(version);
+  if (references === undefined || reference === undefined) return;
+  if (reference.count > 1) {
+    reference.count -= 1;
+    return;
+  }
+  references.delete(version);
+  if (references.size === 0) transformPinReferences.delete(store);
+  if (reference.owned) store.unpin(version);
+}
+
+/**
  * Universal streaming transform interlayer (issue #156 capabilities 1 and 2).
  *
  * It knows nothing about what an element represents: callers bind any
@@ -96,6 +138,8 @@ export interface TransformInterlayerSessionOptions {
   readonly branchId?: string;
   /** Injectable monotonic clock (ms) used only for local latency evidence. */
   readonly now?: () => number;
+  /** Optional registry that owns this session for hwnd-scoped disposal. */
+  readonly registry?: TransformSessionRegistry;
 }
 
 /** The transform state committed into the CoW snapshot payload. */
@@ -215,6 +259,8 @@ export class TransformInterlayerSession {
   private chunkCountValue = 0;
   private lastEnterMsValue = 0;
   private lastRollbackMsValue = 0;
+  private disposedValue = false;
+  private readonly attachedRegistries = new Set<TransformSessionRegistry>();
 
   constructor(options: TransformInterlayerSessionOptions) {
     const target = options.target;
@@ -302,7 +348,9 @@ export class TransformInterlayerSession {
     this.store.createBranch(branchId, this.originalVersion);
     this.branchId = branchId;
     // Protect the rollback target from the bounded snapshot window.
-    this.store.pin(this.originalVersion);
+    // Concurrent sessions on the same version share this pin by reference count.
+    acquireTransformPin(this.store, this.originalVersion);
+    if (options.registry !== undefined) options.registry.register(this);
   }
 
   /** Current continuous complexity scalar (0.0..=1.0). */
@@ -317,6 +365,16 @@ export class TransformInterlayerSession {
 
   get phase(): TransformPhase {
     return this.phaseValue;
+  }
+
+  /** True once dispose() released this session's shared snapshot pin. */
+  get isDisposed(): boolean {
+    return this.disposedValue;
+  }
+
+  /** Alias for isDisposed. */
+  get disposed(): boolean {
+    return this.disposedValue;
   }
 
   /** Raw semantic buffer accumulated from chunks. */
@@ -360,6 +418,39 @@ export class TransformInterlayerSession {
       lastEnterMs: this.lastEnterMsValue,
       lastRollbackMs: this.lastRollbackMsValue,
     };
+  }
+
+  /** @internal Registry hook: called for every register() of this instance. */
+  attachTransformSessionRegistry(registry: TransformSessionRegistry): void {
+    this.attachedRegistries.add(registry);
+  }
+
+  /** @internal Registry hook: called when a registry drops this instance. */
+  detachTransformSessionRegistry(registry: TransformSessionRegistry): void {
+    this.attachedRegistries.delete(registry);
+  }
+
+  /**
+   * Idempotently tears down the session. Releases this session's share of the
+   * original-version pin (the store is unpinned only by the last session that
+   * shares it), drops the session's CoW branch so bounded GC can reclaim the
+   * original version, and detaches the session from every registry. Repeated
+   * calls are no-ops returning false; lifecycle calls after dispose throw.
+   */
+  dispose(): boolean {
+    if (this.disposedValue) return false;
+    this.disposedValue = true;
+    for (const registry of [...this.attachedRegistries]) registry.unregister(this);
+    this.attachedRegistries.clear();
+    releaseTransformPin(this.store, this.originalVersion);
+    this.store.releaseBranch(this.branchId);
+    return true;
+  }
+
+  private assertUsable(operation: string): void {
+    if (this.disposedValue) {
+      throw new Error('transform interlayer session is disposed (' + operation + '): ' + this.elementId);
+    }
   }
 
   /** Transform payload committed for the bound object, when the pointer is on our branch. */
@@ -467,6 +558,7 @@ export class TransformInterlayerSession {
    * `begin` PaintOp on the transient stream id and commits the skeleton state.
    */
   enter(): readonly PaintOp[] {
+    this.assertUsable('enter');
     if (this.phaseValue !== 'idle' && this.phaseValue !== 'rolled_back') {
       throw new Error('transform interlayer already entered: ' + this.elementId + ' is ' + this.phaseValue);
     }
@@ -502,6 +594,7 @@ export class TransformInterlayerSession {
    * damping (complexity < 1) the projected prefix is emitted as full content.
    */
   pushChunk(chunk: string | TransformInterlayerChunk): readonly PaintOp[] {
+    this.assertUsable('pushChunk');
     if (this.phaseValue !== 'skeleton' && this.phaseValue !== 'streaming') {
       throw new Error('transform interlayer is not streaming: ' + this.elementId + ' is ' + this.phaseValue);
     }
@@ -578,6 +671,7 @@ export class TransformInterlayerSession {
 
   /** Continuous complexity adjustment (0.0 -> 0.5 -> 1.0, any value in [0, 1]). */
   adjustComplexity(complexity: number): readonly PaintOp[] {
+    this.assertUsable('adjustComplexity');
     const next = normalizeTransformComplexity(complexity);
     if (next === this.complexityValue) return [];
     this.complexityValue = next;
@@ -591,6 +685,7 @@ export class TransformInterlayerSession {
 
   /** Changes the local locale remap tag (undefined clears it). */
   setRemapLocale(locale: string | undefined): readonly PaintOp[] {
+    this.assertUsable('setRemapLocale');
     const next = normalizeTransformRemapLocale(locale);
     if (next === this.localeValue) return [];
     this.localeValue = next;
@@ -599,6 +694,7 @@ export class TransformInterlayerSession {
 
   /** Adjusts both semantic controls with a single coalesced projection update. */
   adjustSemantics(semantics: TransformInterlayerSemantics): readonly PaintOp[] {
+    this.assertUsable('adjustSemantics');
     const complexity = normalizeTransformComplexity(semantics.complexity);
     const locale = normalizeTransformRemapLocale(semantics.remapLocale);
     if (complexity === this.complexityValue && locale === this.localeValue) return [];
@@ -609,6 +705,7 @@ export class TransformInterlayerSession {
 
   /** Closes the stream with a `ready` PaintOp and commits the final CoW state. */
   ready(): readonly PaintOp[] {
+    this.assertUsable('ready');
     if (this.phaseValue !== 'skeleton' && this.phaseValue !== 'streaming') {
       throw new Error('transform interlayer cannot be readied from ' + this.phaseValue);
     }
@@ -630,6 +727,7 @@ export class TransformInterlayerSession {
    * a `remove` of the transient transform ink. No await, no network.
    */
   rollback(): readonly PaintOp[] {
+    this.assertUsable('rollback');
     if (this.phaseValue === 'idle' || this.phaseValue === 'rolled_back') return [];
     const startedAt = this.clock();
     if (!this.store.rollbackTo(this.originalVersion)) {
@@ -638,6 +736,129 @@ export class TransformInterlayerSession {
     this.phaseValue = 'rolled_back';
     this.lastRollbackMsValue = Math.max(0, this.clock() - startedAt);
     return [{ op: 'remove', id: this.streamId }];
+  }
+}
+
+function assertTransformRegistryHwnd(hwnd: number): void {
+  if (!Number.isInteger(hwnd) || hwnd <= 0) {
+    throw new RangeError('transform session registry hwnd must be a positive integer');
+  }
+}
+
+/**
+ * Lightweight hwnd-grouped owner for active transform sessions. The upper
+ * layer registers sessions and calls evictHwnd(hwnd) from its window-close
+ * path so every session bound to that source window disposes together.
+ */
+export class TransformSessionRegistry {
+  private readonly sessionsByHwnd = new Map<number, Set<TransformInterlayerSession>>();
+
+  /** Number of active sessions across all windows. */
+  get size(): number {
+    let size = 0;
+    for (const bucket of this.sessionsByHwnd.values()) size += bucket.size;
+    return size;
+  }
+
+  /** Source hwnds that currently own at least one active session, ascending. */
+  get hwnds(): readonly number[] {
+    return [...this.sessionsByHwnd.keys()].sort((a, b) => a - b);
+  }
+
+  /** Number of active sessions for one hwnd, or all hwnds when omitted. */
+  activeCount(hwnd?: number): number {
+    if (hwnd === undefined) return this.size;
+    return this.sessionsByHwnd.get(hwnd)?.size ?? 0;
+  }
+
+  has(session: TransformInterlayerSession): boolean {
+    return this.sessionsByHwnd.get(session.sourceHwnd)?.has(session) === true;
+  }
+
+  /** Active sessions for one hwnd, in registration order. */
+  sessionsFor(hwnd: number): readonly TransformInterlayerSession[] {
+    return [...(this.sessionsByHwnd.get(hwnd) ?? [])];
+  }
+
+  /** Every active session: hwnd-ascending, then registration order. */
+  list(): readonly TransformInterlayerSession[] {
+    const all: TransformInterlayerSession[] = [];
+    for (const hwnd of this.hwnds) all.push(...(this.sessionsByHwnd.get(hwnd) ?? []));
+    return all;
+  }
+
+  /**
+   * Registers a live session for hwnd-scoped disposal. Registering the same
+   * instance again is idempotent; a disposed session cannot be registered.
+   */
+  register(session: TransformInterlayerSession): TransformInterlayerSession {
+    if (!(session instanceof TransformInterlayerSession)) {
+      throw new TypeError('transform session registry requires a TransformInterlayerSession');
+    }
+    if (session.isDisposed) {
+      throw new Error('cannot register a disposed transform interlayer session: ' + session.elementId);
+    }
+    let bucket = this.sessionsByHwnd.get(session.sourceHwnd);
+    if (bucket === undefined) {
+      bucket = new Set<TransformInterlayerSession>();
+      this.sessionsByHwnd.set(session.sourceHwnd, bucket);
+    }
+    if (!bucket.has(session)) {
+      bucket.add(session);
+      session.attachTransformSessionRegistry(this);
+    }
+    return session;
+  }
+
+  /** Alias for register. */
+  add(session: TransformInterlayerSession): TransformInterlayerSession {
+    return this.register(session);
+  }
+
+  /** Creates a session and registers it in one step. */
+  create(options: TransformInterlayerSessionOptions): TransformInterlayerSession {
+    return this.register(new TransformInterlayerSession(options));
+  }
+
+  /** Removes a session from this registry without disposing it. */
+  unregister(session: TransformInterlayerSession): boolean {
+    const bucket = this.sessionsByHwnd.get(session.sourceHwnd);
+    let removed = false;
+    if (bucket !== undefined && bucket.delete(session)) {
+      removed = true;
+      if (bucket.size === 0) this.sessionsByHwnd.delete(session.sourceHwnd);
+    }
+    session.detachTransformSessionRegistry(this);
+    return removed;
+  }
+
+  /**
+   * Disposes every session whose source hwnd is the closed window, leaving all
+   * other hwnd buckets untouched. Returns the number of sessions disposed.
+   */
+  evictHwnd(hwnd: number): number {
+    assertTransformRegistryHwnd(hwnd);
+    const bucket = this.sessionsByHwnd.get(hwnd);
+    if (bucket === undefined) return 0;
+    const sessions = [...bucket];
+    this.sessionsByHwnd.delete(hwnd);
+    let disposed = 0;
+    for (const session of sessions) {
+      if (session.dispose()) disposed += 1;
+    }
+    return disposed;
+  }
+
+  /** Disposes every session in the registry; returns the disposed count. */
+  disposeAll(): number {
+    let disposed = 0;
+    for (const hwnd of [...this.sessionsByHwnd.keys()]) disposed += this.evictHwnd(hwnd);
+    return disposed;
+  }
+
+  /** Alias for disposeAll. */
+  dispose(): number {
+    return this.disposeAll();
   }
 }
 

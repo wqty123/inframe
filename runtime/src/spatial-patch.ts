@@ -1196,6 +1196,30 @@ export class SpatialSnapshotStore {
     return true;
   }
 
+  /**
+   * Releases a non-main branch record and its fork-base retention. If the
+   * branch was current, the checkout returns to main. Returns whether a branch
+   * record was removed. Branch-scoped owners (for example a disposed transform
+   * session for a closed window) call this so bounded GC can reclaim the fork
+   * base that was only kept alive by the branch record.
+   */
+  releaseBranch(branchId: string): boolean {
+    if (branchId === 'main') return false;
+    const branch = this.branchMap.get(branchId);
+    if (branch === undefined) return false;
+    this.branchMap.delete(branchId);
+    if (this.currentBranchId === branchId) {
+      const main = this.branchMap.get('main');
+      if (main !== undefined && this.nodes.has(main.headVersion)) {
+        this.currentBranchId = 'main';
+        this.currentVersionId = main.headVersion;
+        this.redoStack = [];
+      }
+    }
+    this.collectGarbage();
+    return true;
+  }
+
   private resolveVersionRef(ref: string | number): number | undefined {
     if (typeof ref === 'number') return this.nodes.has(ref) ? ref : undefined;
     const branch = this.branchMap.get(ref);
