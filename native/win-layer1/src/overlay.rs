@@ -1711,9 +1711,9 @@ mod platform {
         /// JSON-serialize the whole patch (or hash multi-megabyte image buffers) per frame.
         content_versions: Mutex<std::collections::HashMap<String, u64>>,
         next_content_version: AtomicU64,
-        /// Round47 ADR-14 shadow-only virtual-tile observability. Never drives
-        /// the backend or changes flip-swapchain drawing.
-        virtual_tile_shadow: Mutex<crate::overlay_dcomp::VirtualTileShadowTracker>,
+        /// Round53 (#129) Shadow-only aggregation of the Round51 route plan.
+        /// Never drives the backend or changes flip-swapchain drawing.
+        virtual_tile_route_totals: Mutex<VirtualTileRoutePlanTotals>,
     }
 
     struct OverlayBackbuffer {
@@ -2716,6 +2716,54 @@ mod platform {
         h.finish()
     }
 
+
+    /// Round53 (#129): build one content-key map per Shadow frame using the
+    /// exact same per-patch version+geometry key as the DComp draw loop. Only
+    /// called from the DComp main branch when shadow mode is explicitly on.
+    fn overlay_patch_content_keys(
+        patches: &[OverlayPatch],
+        content_versions: &std::collections::HashMap<String, u64>,
+    ) -> std::collections::HashMap<String, u64> {
+        let mut keys = std::collections::HashMap::with_capacity(patches.len());
+        for patch in patches {
+            let version = content_versions.get(&patch.id).copied().unwrap_or(0);
+            keys.insert(patch.id.clone(), patch_content_key(patch, version));
+        }
+        keys
+    }
+
+    /// Round53 (#129) Shadow-only diagnostic totals for the Round51 pure route
+    /// plan. Nothing here touches COM, swaps drawing paths or stores the plan.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct VirtualTileRoutePlanTotals {
+        frames: u64,
+        ensure: u64,
+        update: u64,
+        restore: u64,
+        hide: u64,
+        retire: u64,
+        passthrough: u64,
+        trim_hidden: u64,
+    }
+
+    impl VirtualTileRoutePlanTotals {
+        /// Strict fail-closed aggregation: an Off plan (the default) does not
+        /// mutate any counter; Shadow plans add their route counts only.
+        fn record(&mut self, plan: &crate::overlay_dcomp::VirtualTileRoutePlan) {
+            if !plan.mode.is_shadow() {
+                return;
+            }
+            self.frames = self.frames.saturating_add(1);
+            self.ensure = self.ensure.saturating_add(plan.ensure.len() as u64);
+            self.update = self.update.saturating_add(plan.update.len() as u64);
+            self.restore = self.restore.saturating_add(plan.restore.len() as u64);
+            self.hide = self.hide.saturating_add(plan.hide.len() as u64);
+            self.retire = self.retire.saturating_add(plan.retire.len() as u64);
+            self.passthrough = self.passthrough.saturating_add(plan.passthrough.len() as u64);
+            self.trim_hidden = self.trim_hidden.saturating_add(u64::from(plan.trim_hidden));
+        }
+    }
+
     fn present_frame(hwnd: HWND, state: &OverlayWindowState, patches: &[OverlayPatch]) {
         // Refresh interactive quiz hit regions before any render-path divergence —
         // the LL mouse hook hit-tests against this snapshot regardless of whether
@@ -2991,23 +3039,18 @@ mod platform {
                     }
                     if all_ok {
                         pipeline.prune_patch_visuals(&keep);
-                        // Round47 ADR-14: optional shadow accounting only. Off (the
-                        // default) reads no map/increments no counters; this block never
-                        // mutates the pipeline and never calls VirtualSurfaceBackend, so the
-                        // flip-swapchain draw sequence above stays byte-for-byte identical.
+                        // Round53 (#129) minimal overlay glue: Shadow-only observation of
+                        // the Round51 route planner. The default Off branch returns before
+                        // building content_keys, calling the planner or locking totals: zero
+                        // state change, zero COM and zero extra latency work. Shadow aggregates plan counts only and
+                        // never applies them, so the flip-swapchain draw sequence above stays
+                        // byte-for-byte identical (no double draw, no HDR/waitable/glint change).
                         let shadow_mode = crate::overlay_dcomp::virtual_tile_shadow_mode();
                         if shadow_mode.is_shadow() {
-                            if let Ok(mut shadow) = state.virtual_tile_shadow.lock() {
-                                shadow.begin_frame(shadow_mode);
-                                for patch in patches.iter() {
-                                    let version = content_versions
-                                        .get(&patch.id)
-                                        .copied()
-                                        .unwrap_or(0);
-                                    let key = patch_content_key(patch, version);
-                                    let _ = shadow.observe_patch(patch, key, shadow_mode);
-                                }
-                                shadow.end_frame(patches);
+                            let content_keys = overlay_patch_content_keys(patches, &content_versions);
+                            let plan = pipeline.prepare_virtual_tile_route_frame(patches, &content_keys);
+                            if let Ok(mut totals) = state.virtual_tile_route_totals.lock() {
+                                totals.record(&plan);
                             }
                         }
                     }
@@ -3288,9 +3331,7 @@ mod platform {
             patches: Mutex::new(Vec::new()),
             content_versions: Mutex::new(std::collections::HashMap::new()),
             next_content_version: AtomicU64::new(0),
-            virtual_tile_shadow: Mutex::new(
-                crate::overlay_dcomp::VirtualTileShadowTracker::default(),
-            ),
+            virtual_tile_route_totals: Mutex::new(VirtualTileRoutePlanTotals::default()),
         });
         let state_ptr = Box::into_raw(state);
         let hwnd = match create_overlay_window(state_ptr) {
@@ -4192,6 +4233,126 @@ mod platform {
         }
     }
 
+
+    #[cfg(test)]
+    mod round53_shadow_route_tests {
+        use super::*;
+        use crate::overlay_dcomp::{VirtualTileRoutePlanner, VirtualTileShadowMode};
+
+        fn round53_patch(id: &str) -> OverlayPatch {
+            patch_from_upsert(
+                id.to_string(),
+                crate::protocol::Rect { x: 0, y: 0, width: 256, height: 128 },
+                OverlayPatchKind::Text,
+                "stable text".to_string(),
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+
+        #[test]
+        fn round53_off_route_plan_is_strict_noop_for_state_and_totals() {
+            let patch = round53_patch("round53-off");
+            let versions = std::collections::HashMap::from([(patch.id.clone(), 4u64)]);
+            let keys = overlay_patch_content_keys(&[patch.clone()], &versions);
+            let mut planner = VirtualTileRoutePlanner::default();
+            let mut totals = VirtualTileRoutePlanTotals::default();
+            for _ in 0..3 {
+                let plan = planner.prepare_frame(VirtualTileShadowMode::Off, &[patch.clone()], &keys);
+                assert_eq!(plan, crate::overlay_dcomp::VirtualTileRoutePlan::default());
+                totals.record(&plan);
+                assert_eq!(planner, VirtualTileRoutePlanner::default(),
+                    "Off must not mutate route planner or shadow counters");
+                assert_eq!(totals, VirtualTileRoutePlanTotals::default(),
+                    "Off must not mutate diagnostic totals");
+            }
+        }
+
+        #[test]
+        fn round53_overlay_content_keys_match_patch_content_key_semantics() {
+            let a = round53_patch("round53-keys-a");
+            let mut b = round53_patch("round53-keys-b");
+            let versions = std::collections::HashMap::from([
+                (a.id.clone(), 42u64),
+                ("round53-stale-version".to_string(), 99u64),
+            ]);
+            let keys = overlay_patch_content_keys(&[a.clone(), b.clone()], &versions);
+            assert_eq!(keys.len(), 2, "only live patches, no stale content_versions entry");
+            assert_eq!(keys.get(&a.id), Some(&patch_content_key(&a, 42)));
+            assert_eq!(keys.get(&b.id), Some(&patch_content_key(&b, 0)),
+                "missing content_version uses the existing default 0");
+            assert_ne!(keys.get(&a.id), keys.get(&b.id));
+            // Geometry participates exactly as it does in the draw loop's key.
+            b.rect.width += 1;
+            let changed = overlay_patch_content_keys(&[a.clone(), b.clone()], &versions);
+            assert_ne!(changed.get(&b.id), keys.get(&b.id));
+            assert_eq!(changed.get(&b.id), Some(&patch_content_key(&b, 0)));
+        }
+
+        #[test]
+        fn round53_shadow_route_plan_diagnostics_accumulate_all_plan_counts() {
+            let id = "round53-shadow-plan";
+            let mut patch = round53_patch(id);
+            let mut planner = VirtualTileRoutePlanner::default();
+            let mut totals = VirtualTileRoutePlanTotals::default();
+            let mut versions = std::collections::HashMap::from([(id.to_string(), 1u64)]);
+            let record = |planner: &mut VirtualTileRoutePlanner,
+                              totals: &mut VirtualTileRoutePlanTotals,
+                              patches: &[OverlayPatch],
+                              versions: &std::collections::HashMap<String, u64>| {
+                let keys = overlay_patch_content_keys(patches, versions);
+                let plan = planner.prepare_frame(VirtualTileShadowMode::Shadow, patches, &keys);
+                totals.record(&plan);
+                plan
+            };
+            // Frame 1: unstable passthrough. Frame 2: stable => ensure.
+            let one = [patch.clone()];
+            let p1 = record(&mut planner, &mut totals, &one, &versions);
+            assert_eq!(p1.passthrough, vec![id.to_string()]);
+            let p2 = record(&mut planner, &mut totals, &one, &versions);
+            assert_eq!(p2.ensure.len(), 1);
+            // Content change => update; same content => no repeated work.
+            versions.insert(id.to_string(), 2);
+            let p3 = record(&mut planner, &mut totals, &one, &versions);
+            assert_eq!(p3.update.len(), 1);
+            let p4 = record(&mut planner, &mut totals, &one, &versions);
+            assert!(p4.update.is_empty());
+            // Ephemeral => hide once, trim signal; stays hidden => trim retry only.
+            patch.ephemeral = true;
+            let p5 = record(&mut planner, &mut totals, &[patch.clone()], &versions);
+            assert_eq!(p5.hide, vec![id.to_string()]);
+            assert!(p5.trim_hidden);
+            let p6 = record(&mut planner, &mut totals, &[patch.clone()], &versions);
+            assert!(p6.hide.is_empty());
+            assert!(p6.trim_hidden);
+            // Re-eligible => restore plus update.
+            patch.ephemeral = false;
+            let p7 = record(&mut planner, &mut totals, &[patch.clone()], &versions);
+            assert_eq!(p7.restore, vec![id.to_string()]);
+            assert_eq!(p7.update.len(), 1);
+            // Gone => retire once; a second empty frame adds only a frame total.
+            let p8 = record(&mut planner, &mut totals, &[], &versions);
+            assert_eq!(p8.retire, vec![id.to_string()]);
+            let p9 = record(&mut planner, &mut totals, &[], &versions);
+            assert!(p9.retire.is_empty());
+            assert_eq!(planner.routed_len(), 0);
+            assert!(!planner.is_hidden(id));
+            assert_eq!(totals.frames, 9);
+            assert_eq!(totals.ensure, 1);
+            assert_eq!(totals.update, 2);
+            assert_eq!(totals.restore, 1);
+            assert_eq!(totals.hide, 1);
+            assert_eq!(totals.retire, 1);
+            assert_eq!(totals.passthrough, 3);
+            assert_eq!(totals.trim_hidden, 2);
+        }
+    }
 
 }
 
