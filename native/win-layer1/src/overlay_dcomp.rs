@@ -677,6 +677,158 @@ impl VirtualTileRegistry {
     }
 }
 
+
+/// One stable patch selected for the future virtual-surface production route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualTileRouteEntry {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub content_key: u64,
+}
+
+/// Pure frame operations prepared for overlay.rs glue. Nothing here mutates
+/// the compositor; the caller executes these against VirtualSurfaceBackend and
+/// keeps the existing swapchain path as fallback. Shadow mode stays
+/// observational: do not apply this plan until a separate active gate exists.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VirtualTileRoutePlan {
+    pub mode: VirtualTileShadowMode,
+    pub ensure: Vec<VirtualTileRouteEntry>,
+    pub update: Vec<VirtualTileRouteEntry>,
+    pub restore: Vec<String>,
+    pub hide: Vec<String>,
+    pub retire: Vec<String>,
+    pub passthrough: Vec<String>,
+    pub trim_hidden: bool,
+}
+
+/// Stateful, COM-free route preparation helper. It consumes the existing
+/// ADR-14 shadow eligibility (default off), never changes draw calls, and
+/// prepares the minimal ensure/update/restore/hide/retire work for the
+/// virtual-surface backend. off is a strict no-op. reject_tile lets the owner
+/// fall back to a swapchain when a prepared COM ensure/update fails and retry
+/// the candidate on a later shadow-stable frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualTileRoutePlanner {
+    shadow: VirtualTileShadowTracker,
+    admitted: std::collections::BTreeMap<String, VirtualTileRouteEntry>,
+    hidden: std::collections::BTreeSet<String>,
+}
+
+impl VirtualTileRoutePlanner {
+    pub fn routed_len(&self) -> usize {
+        self.admitted.len()
+    }
+
+    pub fn is_routed(&self, id: &str) -> bool {
+        self.admitted.contains_key(id)
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.contains(id)
+    }
+
+    pub fn shadow_counters(&self) -> &VirtualTileShadowCounters {
+        self.shadow.counters()
+    }
+
+    /// The caller reports a failed backend ensure/update for id. The route is
+    /// dropped so the caller may keep drawing it on the swapchain this frame;
+    /// the next shadow-stable frame prepares ensure again. Returns true when id
+    /// was admitted. Hidden bookkeeping is cleared too (no leaked side state).
+    pub fn reject_tile(&mut self, id: &str) -> bool {
+        self.hidden.remove(id);
+        self.admitted.remove(id).is_some()
+    }
+
+    /// Prepare one frame. With virtual_tile_shadow_mode() default Off this is
+    /// a pure no-op (default plan, zero state mutation). Only stable candidates
+    /// through the existing ADR-14 gates may be ensured. If an admitted patch
+    /// turns ineligible, its tile is hidden+eligible for Trim; when it becomes
+    /// eligible again it is restored (and marked for an update). Missing ids
+    /// are retired immediately so admitted state and backend handles never leak.
+    pub fn prepare_frame(
+        &mut self,
+        mode: VirtualTileShadowMode,
+        patches: &[OverlayPatch],
+        content_keys: &std::collections::HashMap<String, u64>,
+    ) -> VirtualTileRoutePlan {
+        let mut plan = VirtualTileRoutePlan { mode, ..Default::default() };
+        if !mode.is_shadow() {
+            return plan;
+        }
+        self.shadow.begin_frame(mode);
+        let live: std::collections::HashSet<&str> =
+            patches.iter().map(|patch| patch.id.as_str()).collect();
+        for patch in patches {
+            let key = content_keys.get(&patch.id).copied().unwrap_or(0);
+            let eligible = self.shadow.observe_patch(patch, key, mode);
+            let width = u32::try_from(patch.rect.width).ok();
+            let height = u32::try_from(patch.rect.height).ok();
+            if let Some(previous) = self.admitted.get(&patch.id).cloned() {
+                let same_size = width == Some(previous.width) && height == Some(previous.height);
+                let structurally_allowed = virtual_tile_candidate(patch, u32::MAX);
+                if structurally_allowed && same_size {
+                    if self.hidden.remove(&patch.id) {
+                        plan.restore.push(patch.id.clone());
+                        // A restored Trimmed tile is fully dirty; refresh it even
+                        // when the content key itself did not change.
+                        plan.update.push(previous.clone());
+                    }
+                    if previous.content_key != key {
+                        let entry = VirtualTileRouteEntry {
+                            content_key: key,
+                            ..previous.clone()
+                        };
+                        self.admitted.insert(patch.id.clone(), entry.clone());
+                        plan.update.push(entry);
+                    }
+                } else {
+                    // The patch is still live, but no longer qualifies. Keep the
+                    // tile reserved-but-hidden so Trim can release its pixels and
+                    // a later eligible frame can restore it without a leak.
+                    if self.hidden.insert(patch.id.clone()) {
+                        plan.hide.push(patch.id.clone());
+                    }
+                    plan.passthrough.push(patch.id.clone());
+                }
+            } else if eligible {
+                let Some((width, height)) = width.zip(height) else {
+                    plan.passthrough.push(patch.id.clone());
+                    continue;
+                };
+                let entry = VirtualTileRouteEntry {
+                    id: patch.id.clone(),
+                    width,
+                    height,
+                    content_key: key,
+                };
+                self.admitted.insert(patch.id.clone(), entry.clone());
+                plan.ensure.push(entry);
+            } else {
+                plan.passthrough.push(patch.id.clone());
+            }
+        }
+        // Missing ids are retired, not hidden forever: their COM handles and
+        // admitted bookkeeping both go away in the same frame (zero leak).
+        let stale: Vec<String> = self
+            .admitted
+            .keys()
+            .filter(|id| !live.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.admitted.remove(&id);
+            self.hidden.remove(&id);
+            plan.retire.push(id);
+        }
+        plan.trim_hidden = !self.hidden.is_empty();
+        self.shadow.end_frame(patches);
+        plan
+    }
+}
+
 /// One live virtual-surface tile: the DComp surface, its visual and the
 /// registry mirror. Dropping the pair releases the COM references; removing
 /// from the host tree is done explicitly by the backend.
@@ -1164,6 +1316,9 @@ pub struct DcompPipeline {
     /// static tiles. `None` when the runtime lacks Device2; swapchains, waitable
     /// latency and the HDR main surface remain the default path.
     virtual_surfaces: Option<VirtualSurfaceBackend>,
+    /// COM-free route preparation for the optional virtual-surface tier. It is
+    /// inert under the default `virtual_tile_shadow_mode() == Off`.
+    virtual_tile_route: VirtualTileRoutePlanner,
 }
 
 impl DcompPipeline {
@@ -1475,6 +1630,7 @@ impl DcompPipeline {
             glint_seen_this_frame: false,
             commit_pending: false,
             virtual_surfaces,
+            virtual_tile_route: VirtualTileRoutePlanner::default(),
             })
         }
     }
@@ -1523,6 +1679,25 @@ impl DcompPipeline {
     /// High-frequency dynamic patches keep using the flip-model swapchains.
     pub fn virtual_surface_backend_mut(&mut self) -> Option<&mut VirtualSurfaceBackend> {
         self.virtual_surfaces.as_mut()
+    }
+
+    /// Round51 production-route preparation for overlay.rs glue after PR #196.
+    /// Reads the existing opt-in switch on demand (default Off: exact no-op).
+    /// It only plans ensure/update/restore/hide/retire work; it does not mutate
+    /// the compositor and never changes the default swapchain draw path. Under
+    /// the current Shadow mode the plan is preparation only (not applied).
+    pub fn prepare_virtual_tile_route_frame(
+        &mut self,
+        patches: &[OverlayPatch],
+        content_keys: &std::collections::HashMap<String, u64>,
+    ) -> VirtualTileRoutePlan {
+        let mode = virtual_tile_shadow_mode();
+        self.virtual_tile_route.prepare_frame(mode, patches, content_keys)
+    }
+
+    /// Read-only inspector for the glue/e2e diagnostics; no COM.
+    pub fn virtual_tile_route_planner(&self) -> &VirtualTileRoutePlanner {
+        &self.virtual_tile_route
     }
 
     /// Raw COM pointer of the L1 container visual, for the one deliberate cross-crate
@@ -3013,5 +3188,139 @@ mod tests {
         assert!(registry.contains("a"));
         assert!(registry.contains("c"));
         assert_eq!(registry.len(), 2);
+    }
+
+
+    fn virtual_tile_route_keys(id: &str, key: u64) -> std::collections::HashMap<String, u64> {
+        std::collections::HashMap::from([(id.to_string(), key)])
+    }
+
+    #[test]
+    fn virtual_tile_route_planner_off_is_a_strict_noop() {
+        let patch = virtual_tile_test_patch("round51-off");
+        let keys = virtual_tile_route_keys(&patch.id, 1);
+        let mut planner = VirtualTileRoutePlanner::default();
+        for _ in 0..4 {
+            let plan = planner.prepare_frame(VirtualTileShadowMode::Off, &[patch.clone()], &keys);
+            assert_eq!(plan, VirtualTileRoutePlan::default(), "off must produce no work");
+            assert_eq!(planner, VirtualTileRoutePlanner::default(), "off must not mutate state");
+        }
+        assert_eq!(planner.routed_len(), 0);
+        assert_eq!(planner.shadow_counters(), &VirtualTileShadowCounters::default());
+    }
+
+    #[test]
+    fn virtual_tile_route_planner_prepares_ensure_update_hide_restore_retire() {
+        let id = "round51-route-lifecycle";
+        let mut patch = virtual_tile_test_patch(id);
+        let mut planner = VirtualTileRoutePlanner::default();
+        let mut keys = virtual_tile_route_keys(id, 1);
+        // Frame 1: stability gate not met -> immutable passthrough, no ensure.
+        let first = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(first.ensure.is_empty());
+        assert_eq!(first.passthrough, vec![id.to_string()]);
+        assert!(!planner.is_routed(id));
+        // Frame 2: stable -> ensure the tile once.
+        let second = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert_eq!(second.ensure.len(), 1);
+        assert_eq!(second.ensure[0].id, id);
+        assert_eq!((second.ensure[0].width, second.ensure[0].height), (256, 128));
+        assert_eq!(second.ensure[0].content_key, 1);
+        assert!(planner.is_routed(id));
+        // Unchanged frame -> no duplicate ensure/update.
+        let third = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(third.ensure.is_empty() && third.update.is_empty() && third.hide.is_empty());
+        // A content-key change updates in place without re-ensuring or hiding.
+        keys = virtual_tile_route_keys(id, 2);
+        let changed = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(changed.ensure.is_empty());
+        assert_eq!(changed.update.len(), 1);
+        assert_eq!(changed.update[0].content_key, 2);
+        // Ineligible but live -> hide once and signal Trim of hidden pixels.
+        patch.ephemeral = true;
+        let hidden = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert_eq!(hidden.hide, vec![id.to_string()]);
+        assert!(hidden.trim_hidden);
+        assert_eq!(hidden.passthrough, vec![id.to_string()]);
+        assert!(planner.is_hidden(id));
+        let still_hidden = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(still_hidden.hide.is_empty(), "hide transition must not repeat");
+        assert!(still_hidden.trim_hidden, "hidden tiles keep Trim retry pressure");
+        // Eligible again -> restore visibility; repaint is explicitly requested.
+        patch.ephemeral = false;
+        let restored = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert_eq!(restored.restore, vec![id.to_string()]);
+        assert_eq!(restored.update.len(), 1);
+        assert!(!planner.is_hidden(id));
+        // Missing id -> retire immediately, no admitted bookkeeping or hidden state left.
+        let gone = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[], &keys);
+        assert_eq!(gone.retire, vec![id.to_string()]);
+        assert_eq!(planner.routed_len(), 0);
+        assert!(!planner.is_hidden(id));
+        let empty = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[], &keys);
+        assert!(empty.retire.is_empty(), "retire must happen exactly once");
+    }
+
+    #[test]
+    fn virtual_tile_route_planner_failed_ensure_falls_back_without_leaking_and_retries() {
+        let id = "round51-route-failure";
+        let patch = virtual_tile_test_patch(id);
+        let keys = virtual_tile_route_keys(id, 7);
+        let mut planner = VirtualTileRoutePlanner::default();
+        let warmup = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(warmup.ensure.is_empty());
+        let first = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert_eq!(first.ensure.len(), 1);
+        assert!(planner.is_routed(id), "prepare tentatively admits for this frame's COM attempt");
+        // Owner's ensure/update failed: drop the route so the swapchain path draws it now.
+        assert!(planner.reject_tile(id));
+        assert_eq!(planner.routed_len(), 0);
+        assert!(!planner.reject_tile(id), "reject must be idempotent and not leak state");
+        // Next stable frame prepares ensure again; after success it is admitted.
+        let retry = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert_eq!(retry.ensure.len(), 1);
+        assert!(planner.is_routed(id));
+        let steady = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        assert!(steady.ensure.is_empty());
+        // A patch turning structurally ineligible hides and repaints via fallback.
+        let mut invalid = patch.clone();
+        invalid.rect.width = 0;
+        let fallback = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[invalid], &keys);
+        assert_eq!(fallback.hide, vec![id.to_string()]);
+        assert_eq!(fallback.passthrough, vec![id.to_string()]);
+        assert!(fallback.trim_hidden);
+        // Removing it retires the hidden tile and leaves no admitted/id state behind.
+        let retired = planner.prepare_frame(VirtualTileShadowMode::Shadow, &[], &keys);
+        assert_eq!(retired.retire, vec![id.to_string()]);
+        assert_eq!(planner.routed_len(), 0);
+        assert!(!planner.is_hidden(id));
+    }
+
+    #[test]
+    fn virtual_tile_registry_failed_trim_restores_and_retire_leaves_zero_state() {
+        let mut registry = VirtualTileRegistry::default();
+        assert_eq!(registry.ensure("round51-tile", 1024, 600), VirtualTileEnsure::Created);
+        assert_eq!(registry.pending_dirty_rects("round51-tile").len(), 4);
+        assert!(registry.mark_painted("round51-tile"));
+        assert!(registry.pending_dirty_rects("round51-tile").is_empty());
+        assert!(registry.set_visible("round51-tile", false));
+        assert_eq!(registry.trim_hidden(), vec!["round51-tile".to_string()]);
+        assert_eq!(registry.state("round51-tile"), Some(VirtualTileState::Trimmed));
+        assert_eq!(registry.pending_dirty_rects("round51-tile").len(), 4,
+            "Trim invalidates all four tiles so restoration repaints them");
+        // COM Trim failed: the tile stays hidden (retryable), never stuck trimmed.
+        registry.restore_hidden("round51-tile");
+        assert_eq!(registry.state("round51-tile"), Some(VirtualTileState::Hidden));
+        assert_eq!(registry.trim_hidden(), vec!["round51-tile".to_string()]);
+        assert!(registry.set_visible("round51-tile", true));
+        assert_eq!(registry.state("round51-tile"), Some(VirtualTileState::Ready));
+        assert!(registry.mark_painted("round51-tile"));
+        assert!(registry.tiles["round51-tile"].grid.is_trimmed() == false);
+        // Missing from the next frame -> stale cleanup plus invalid ids leave 0 state.
+        let stale = registry.remove_stale(&std::collections::HashSet::new());
+        assert_eq!(stale, vec!["round51-tile".to_string()]);
+        assert_eq!(registry.len(), 0);
+        assert_eq!(registry.ensure("round51-bad", VIRTUAL_SURFACE_MAX_EDGE + 1, 10), VirtualTileEnsure::Rejected);
+        assert_eq!(registry.len(), 0);
     }
 }
