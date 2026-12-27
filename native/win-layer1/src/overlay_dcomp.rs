@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows_numerics::Vector2;
+use crate::protocol::{OverlayPatch, OverlayPatchKind};
 use crate::text_format_cache::{dpi_key, TextFormatCache, TextStyleOverride};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -276,6 +277,175 @@ impl VirtualTileGrid {
     #[cfg(test)]
     fn is_trimmed(&self) -> bool {
         self.trimmed
+    }
+}
+
+/// ADR-14 shadow boundary: eligibility is a pure predicate; no COM or drawing
+/// state is consulted. `stable_frames` counts consecutive frames with the same
+/// content key (including the current frame).
+pub const VIRTUAL_TILE_STABLE_FRAMES: u32 = 2;
+/// Opt-in observability switch: absent/unknown values keep shadow mode off.
+pub const DCOMP_VIRTUAL_TILES_ENV: &str = "INFRAME_DCOMP_VIRTUAL_TILES";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirtualTileShadowMode {
+    #[default]
+    Off,
+    Shadow,
+}
+
+impl VirtualTileShadowMode {
+    pub fn from_env_value(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("shadow") => Self::Shadow,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+}
+
+/// Read the opt-in switch on demand (default off).
+pub fn virtual_tile_shadow_mode() -> VirtualTileShadowMode {
+    VirtualTileShadowMode::from_env_value(
+        std::env::var(DCOMP_VIRTUAL_TILES_ENV).ok().as_deref(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualTileRejection {
+    Ephemeral,
+    L1Owned,
+    RichOrGlint,
+    Unstable,
+    Size,
+}
+
+fn virtual_tile_has_rich_content(patch: &OverlayPatch) -> bool {
+    matches!(patch.kind, OverlayPatchKind::Quiz | OverlayPatchKind::Diagram)
+        || patch.quiz.is_some()
+        || patch.diagram.is_some()
+        || patch.quiz_deck.is_some()
+        || patch.chart.is_some()
+        || patch.table.is_some()
+        || patch.figure.is_some()
+}
+
+fn virtual_tile_size_valid(patch: &OverlayPatch) -> bool {
+    let (Ok(width), Ok(height)) = (
+        u32::try_from(patch.rect.width),
+        u32::try_from(patch.rect.height),
+    ) else {
+        return false;
+    };
+    VirtualTileGrid::new(width, height).is_some()
+}
+
+fn virtual_tile_rejection(
+    patch: &OverlayPatch,
+    stable_frames: u32,
+) -> Option<VirtualTileRejection> {
+    if patch.ephemeral {
+        Some(VirtualTileRejection::Ephemeral)
+    } else if crate::webview2_layer::l1_owns_id(&patch.id) {
+        Some(VirtualTileRejection::L1Owned)
+    } else if patch.kind == OverlayPatchKind::Glint || virtual_tile_has_rich_content(patch) {
+        Some(VirtualTileRejection::RichOrGlint)
+    } else if stable_frames < VIRTUAL_TILE_STABLE_FRAMES {
+        Some(VirtualTileRejection::Unstable)
+    } else if !virtual_tile_size_valid(patch) {
+        Some(VirtualTileRejection::Size)
+    } else {
+        None
+    }
+}
+
+/// Pure ADR-14 eligibility for a future virtual-surface tile (shadow only).
+/// Excludes streaming patches, L1-owned patches, glints and rich components,
+/// requires at least two consecutive equal content-key frames, and accepts
+/// only rectangles the existing virtual-tile grid can bound.
+pub fn virtual_tile_candidate(patch: &OverlayPatch, stable_frames: u32) -> bool {
+    virtual_tile_rejection(patch, stable_frames).is_none()
+}
+
+/// Cumulative shadow-only counters. None of these fields affects drawing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VirtualTileShadowCounters {
+    pub frames: u64,
+    pub patches_seen: u64,
+    pub eligible: u64,
+    pub rejected_ephemeral: u64,
+    pub rejected_l1_owned: u64,
+    pub rejected_rich_or_glint: u64,
+    pub rejected_unstable: u64,
+    pub rejected_size: u64,
+}
+
+/// Per-overlay-thread shadow bookkeeping. It never calls the virtual surface
+/// backend; `observe_patch` only updates counters and stability state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualTileShadowTracker {
+    keys: std::collections::HashMap<String, (u64, u32)>,
+    counters: VirtualTileShadowCounters,
+}
+
+impl VirtualTileShadowTracker {
+    pub fn counters(&self) -> &VirtualTileShadowCounters {
+        &self.counters
+    }
+
+    pub fn stable_frames(&self, id: &str) -> u32 {
+        self.keys.get(id).map(|(_, frames)| *frames).unwrap_or(0)
+    }
+
+    /// Must run once per DComp frame before observe_patch. Off is a true no-op.
+    pub fn begin_frame(&mut self, mode: VirtualTileShadowMode) -> bool {
+        if !mode.is_shadow() {
+            return false;
+        }
+        self.counters.frames += 1;
+        true
+    }
+
+    pub fn observe_patch(
+        &mut self,
+        patch: &OverlayPatch,
+        content_key: u64,
+        mode: VirtualTileShadowMode,
+    ) -> bool {
+        if !mode.is_shadow() {
+            return false;
+        }
+        let stable_frames = match self.keys.get(&patch.id) {
+            Some((key, frames)) if *key == content_key => frames.saturating_add(1),
+            _ => 1,
+        };
+        self.keys.insert(patch.id.clone(), (content_key, stable_frames));
+        self.counters.patches_seen += 1;
+        match virtual_tile_rejection(patch, stable_frames) {
+            None => {
+                self.counters.eligible += 1;
+                true
+            }
+            Some(reason) => {
+                match reason {
+                    VirtualTileRejection::Ephemeral => self.counters.rejected_ephemeral += 1,
+                    VirtualTileRejection::L1Owned => self.counters.rejected_l1_owned += 1,
+                    VirtualTileRejection::RichOrGlint => self.counters.rejected_rich_or_glint += 1,
+                    VirtualTileRejection::Unstable => self.counters.rejected_unstable += 1,
+                    VirtualTileRejection::Size => self.counters.rejected_size += 1,
+                }
+                false
+            }
+        }
+    }
+
+    pub fn end_frame(&mut self, patches: &[OverlayPatch]) {
+        let live: std::collections::HashSet<&str> =
+            patches.iter().map(|patch| patch.id.as_str()).collect();
+        self.keys.retain(|id, _| live.contains(id.as_str()));
     }
 }
 
@@ -2470,6 +2640,151 @@ pub fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn virtual_tile_test_patch(id: &str) -> OverlayPatch {
+        OverlayPatch {
+            id: id.to_string(),
+            rect: crate::protocol::Rect { x: 0, y: 0, width: 256, height: 128 },
+            kind: OverlayPatchKind::Text,
+            content: "stable text".to_string(),
+            z_index: 0,
+            ttl_ms: None,
+            created_at: 1,
+            anchor: None,
+            style: None,
+            opacity: None,
+            font_size: None,
+            font_weight: None,
+            font_italic: None,
+            font_family: None,
+            leader_to: None,
+            image_pixels: None,
+            quiz: None,
+            diagram: None,
+            quiz_deck: None,
+            chart: None,
+            table: None,
+            figure: None,
+            quiz_selected: Vec::new(),
+            ephemeral: false,
+        }
+    }
+
+    #[test]
+    fn virtual_tile_candidate_truth_table_requires_every_gate() {
+        let base = virtual_tile_test_patch("round47-candidate-base");
+        assert!(virtual_tile_candidate(&base, VIRTUAL_TILE_STABLE_FRAMES));
+        assert!(!virtual_tile_candidate(&base, 1), "one stable frame is not enough");
+
+        let mut ephemeral = base.clone();
+        ephemeral.ephemeral = true;
+        assert!(!virtual_tile_candidate(&ephemeral, 10), "streaming patches stay on swapchains");
+
+        let mut owned = base.clone();
+        owned.id = "round47-candidate-l1-owned".to_string();
+        crate::webview2_layer::l1_register(&owned.id);
+        let owned_rejected = !virtual_tile_candidate(&owned, 10);
+        crate::webview2_layer::l1_unregister(&owned.id);
+        assert!(owned_rejected, "L1-owned components stay on L1 rendering");
+
+        let mut glint = base.clone();
+        glint.kind = OverlayPatchKind::Glint;
+        assert!(!virtual_tile_candidate(&glint, 10), "glints are excluded");
+
+        let mut quiz = base.clone();
+        quiz.kind = OverlayPatchKind::Quiz;
+        assert!(!virtual_tile_candidate(&quiz, 10), "rich quiz components are excluded");
+
+        let mut diagram_field = base.clone();
+        diagram_field.diagram = Some(crate::protocol::DiagramPayload {
+            format: "mermaid".to_string(),
+            content: Some("graph TD; A-->B".to_string()),
+            content_delta: None,
+        });
+        assert!(!virtual_tile_candidate(&diagram_field, 10), "rich payload fields are excluded");
+
+        let mut zero_width = base.clone();
+        zero_width.rect.width = 0;
+        assert!(!virtual_tile_candidate(&zero_width, 10));
+        let mut negative_height = base.clone();
+        negative_height.rect.height = -1;
+        assert!(!virtual_tile_candidate(&negative_height, 10));
+        let mut oversized = base.clone();
+        oversized.rect.width = VIRTUAL_SURFACE_MAX_EDGE as i32 + 1;
+        assert!(!virtual_tile_candidate(&oversized, 10), "oversized rectangles stay on swapchains");
+
+        let mut callout = base.clone();
+        callout.kind = OverlayPatchKind::Callout;
+        assert!(virtual_tile_candidate(&callout, 2), "stable non-rich annotations are candidates");
+    }
+
+    #[test]
+    fn virtual_tile_shadow_mode_defaults_off_and_accepts_only_shadow() {
+        for raw in [None, Some(""), Some("off"), Some("0"), Some("true"), Some("on"), Some("shadowish")] {
+            assert_eq!(VirtualTileShadowMode::from_env_value(raw), VirtualTileShadowMode::Off, "{raw:?}");
+        }
+        assert_eq!(VirtualTileShadowMode::from_env_value(Some("shadow")), VirtualTileShadowMode::Shadow);
+        assert_eq!(VirtualTileShadowMode::from_env_value(Some("  SHADOW ")), VirtualTileShadowMode::Shadow);
+        assert_eq!(DCOMP_VIRTUAL_TILES_ENV, "INFRAME_DCOMP_VIRTUAL_TILES");
+    }
+
+    #[test]
+    fn virtual_tile_shadow_tracker_counts_stable_candidates_and_off_is_a_noop() {
+        let patch = virtual_tile_test_patch("round47-shadow-tracker");
+        let mut tracker = VirtualTileShadowTracker::default();
+        assert!(!tracker.begin_frame(VirtualTileShadowMode::Off));
+        assert!(!tracker.observe_patch(&patch, 7, VirtualTileShadowMode::Off));
+        assert_eq!(tracker, VirtualTileShadowTracker::default(), "off must not mutate any state");
+
+        assert!(tracker.begin_frame(VirtualTileShadowMode::Shadow));
+        assert!(!tracker.observe_patch(&patch, 7, VirtualTileShadowMode::Shadow));
+        assert_eq!(tracker.stable_frames(&patch.id), 1);
+        assert_eq!(tracker.counters().patches_seen, 1);
+        assert_eq!(tracker.counters().rejected_unstable, 1);
+        assert!(tracker.begin_frame(VirtualTileShadowMode::Shadow));
+        assert!(tracker.observe_patch(&patch, 7, VirtualTileShadowMode::Shadow));
+        assert_eq!(tracker.stable_frames(&patch.id), 2);
+        assert_eq!(tracker.counters().eligible, 1);
+        // A content-key change restarts stability, so a single mutated frame cannot qualify.
+        assert!(tracker.begin_frame(VirtualTileShadowMode::Shadow));
+        assert!(!tracker.observe_patch(&patch, 8, VirtualTileShadowMode::Shadow));
+        assert_eq!(tracker.stable_frames(&patch.id), 1);
+        assert!(tracker.observe_patch(&patch, 8, VirtualTileShadowMode::Shadow));
+        tracker.end_frame(&[]);
+        assert_eq!(tracker.stable_frames(&patch.id), 0);
+    }
+
+    #[test]
+    fn virtual_tile_shadow_mode_off_keeps_draw_call_sequence_identical() {
+        let patches = [
+            virtual_tile_test_patch("round47-draw-sequence-a"),
+            virtual_tile_test_patch("round47-draw-sequence-b"),
+        ];
+        fn run(
+            mode: VirtualTileShadowMode,
+            tracker: &mut VirtualTileShadowTracker,
+            patches: &[OverlayPatch],
+        ) -> Vec<String> {
+            let mut calls = Vec::new();
+            for frame in 0..3u32 {
+                tracker.begin_frame(mode);
+                for (index, patch) in patches.iter().enumerate() {
+                    calls.push(format!("composite:{}:{frame}", patch.id));
+                    let _ = tracker.observe_patch(patch, index as u64, mode);
+                }
+                tracker.end_frame(patches);
+            }
+            calls
+        }
+
+        let mut off_tracker = VirtualTileShadowTracker::default();
+        let baseline = run(VirtualTileShadowMode::Off, &mut off_tracker, &patches);
+        assert_eq!(run(VirtualTileShadowMode::Off, &mut off_tracker, &patches), baseline);
+        assert_eq!(off_tracker, VirtualTileShadowTracker::default());
+        let mut shadow_tracker = VirtualTileShadowTracker::default();
+        assert_eq!(run(VirtualTileShadowMode::Shadow, &mut shadow_tracker, &patches), baseline);
+        assert_eq!(shadow_tracker.counters().frames, 3);
+    }
 
     #[test]
     fn patch_surface_origin_expands_by_optical_padding() {

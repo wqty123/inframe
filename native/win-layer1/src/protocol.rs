@@ -17,6 +17,7 @@ pub const METHOD_AI_DETECT_ELEMENTS: &str = "layer1.ai.detectElements";
 pub const METHOD_CAPTURE_ROI: &str = "layer1.capture.roi";
 pub const METHOD_AI_SEGMENT_SHARED: &str = "layer1.ai.segmentShared";
 pub const METHOD_WINDOW_INFO: &str = "layer1.windowInfo";
+pub const METHOD_CHILD_SESSION_BACKEND_STATUS: &str = "layer1.childSession.backendStatus";
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 

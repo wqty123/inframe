@@ -34,6 +34,7 @@
         "layer1.capture.roi",
         "layer1.capture.window",
         "layer1.captureStream.poll",
+        "layer1.childSession.backendStatus",
         "layer1.childSession.enable",
         "layer1.childSession.probe",
         "layer1.debugClick",
