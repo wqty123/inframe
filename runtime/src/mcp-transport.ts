@@ -348,7 +348,7 @@ const observeOutputSchema = z.object({
     commitSeen: z.number().int().nonnegative().optional(),
     queueDrops: z.number().int().nonnegative().optional(),
     unavailableReason: z.string().optional(),
-  }).optional(),
+  }).strict().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
