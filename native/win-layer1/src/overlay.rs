@@ -2478,8 +2478,101 @@ mod platform {
         crate::webview2_layer::is_live() && crate::webview2_layer::l1_owns_id(&patch.id)
     }
 
-    fn composite_patch_dcomp(
-        painter: &mut crate::overlay_dcomp::DcompPipeline,
+    /// Minimal painter seam shared by the existing flip-swapchain DComp path
+    /// and the opt-in Round56 Active virtual-tile D2D update context.
+    trait PatchD2dPainter {
+        fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32);
+        fn frame(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32);
+        fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32);
+        fn text_with_streaming_style(
+            &self,
+            content: &str,
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+            rgb: [u8; 3],
+            alpha: f32,
+            streaming: bool,
+            style: crate::text_format_cache::TextStyleOverride<'_>,
+        );
+        fn image(
+            &self,
+            payload: &ImagePayload,
+            dest: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+            opacity: f32,
+        ) -> bool;
+        fn glow(
+            &mut self,
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+            radius: f32,
+            rgb: [u8; 3],
+            alpha: f32,
+            deviation: f32,
+        ) -> bool;
+    }
+
+    impl PatchD2dPainter for crate::overlay_dcomp::DcompPipeline {
+        fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32) {
+            crate::overlay_dcomp::DcompPipeline::line(self, x0, y0, x1, y1, rgb, alpha, width);
+        }
+        fn frame(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32) {
+            crate::overlay_dcomp::DcompPipeline::frame(self, rect, rgb, alpha, stroke);
+        }
+        fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
+            crate::overlay_dcomp::DcompPipeline::rounded_fill(self, rect, radius, rgb, alpha);
+        }
+        fn text_with_streaming_style(
+            &self,
+            content: &str,
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+            rgb: [u8; 3],
+            alpha: f32,
+            streaming: bool,
+            style: crate::text_format_cache::TextStyleOverride<'_>,
+        ) {
+            crate::overlay_dcomp::DcompPipeline::text_with_streaming_style(
+                self, content, rect, rgb, alpha, streaming, style,
+            );
+        }
+        fn image(&self, payload: &ImagePayload, dest: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, opacity: f32) -> bool {
+            crate::overlay_dcomp::DcompPipeline::image(self, payload, dest, opacity)
+        }
+        fn glow(&mut self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
+            crate::overlay_dcomp::DcompPipeline::glow(self, rect, radius, rgb, alpha, deviation)
+        }
+    }
+
+    impl PatchD2dPainter for crate::overlay_dcomp::VirtualTileD2dPainter<'_> {
+        fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32) {
+            crate::overlay_dcomp::VirtualTileD2dPainter::line(self, x0, y0, x1, y1, rgb, alpha, width);
+        }
+        fn frame(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32) {
+            crate::overlay_dcomp::VirtualTileD2dPainter::frame(self, rect, rgb, alpha, stroke);
+        }
+        fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
+            crate::overlay_dcomp::VirtualTileD2dPainter::rounded_fill(self, rect, radius, rgb, alpha);
+        }
+        fn text_with_streaming_style(
+            &self,
+            content: &str,
+            rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+            rgb: [u8; 3],
+            alpha: f32,
+            streaming: bool,
+            style: crate::text_format_cache::TextStyleOverride<'_>,
+        ) {
+            crate::overlay_dcomp::VirtualTileD2dPainter::text_with_streaming_style(
+                self, content, rect, rgb, alpha, streaming, style,
+            );
+        }
+        fn image(&self, payload: &ImagePayload, dest: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, opacity: f32) -> bool {
+            crate::overlay_dcomp::VirtualTileD2dPainter::image(self, payload, dest, opacity)
+        }
+        fn glow(&mut self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32, deviation: f32) -> bool {
+            crate::overlay_dcomp::VirtualTileD2dPainter::glow(self, rect, radius, rgb, alpha, deviation)
+        }
+    }
+
+    fn composite_patch_dcomp<P: PatchD2dPainter>(
+        painter: &mut P,
         patch: &OverlayPatch,
         origin_x: i32,
         origin_y: i32,
@@ -2993,6 +3086,50 @@ mod platform {
                         all_ok = false;
                     }
                 }
+                let mut active_virtual_skip: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let virtual_tile_mode = if all_ok {
+                    crate::overlay_dcomp::virtual_tile_shadow_mode()
+                } else {
+                    crate::overlay_dcomp::VirtualTileShadowMode::Off
+                };
+                if all_ok && !virtual_tile_mode.is_active() && pipeline.virtual_tile_active_engaged() {
+                    // Explicit gate switched off: retire virtual visuals before
+                    // the flip loop below repaints those patches (no stale double draw).
+                    pipeline.disengage_virtual_tile_active_gate();
+                }
+                if all_ok && virtual_tile_mode.is_active() {
+                    // Round56 explicit Active gate: only stable ADR-14 candidates
+                    // enter this seam. Off returns before any content-key/planner
+                    // work; Shadow keeps its observational post-draw block below.
+                    let content_keys = overlay_patch_content_keys(patches, &content_versions);
+                    let plan = pipeline.prepare_virtual_tile_route_frame(patches, &content_keys);
+                    let (text_formats, dpi) = pipeline.virtual_tile_text_context();
+                    let outcome = pipeline.apply_virtual_tile_route_frame(
+                        &plan,
+                        patches,
+                        origin_x,
+                        origin_y,
+                        |_id, patch, context| {
+                            // Local overlay coordinates in the exact patch rect:
+                            // composite_patch_dcomp receives origin = patch.rect.
+                            let Some(mut painter) =
+                                crate::overlay_dcomp::VirtualTileD2dPainter::new(
+                                    context,
+                                    Rc::clone(&text_formats),
+                                    dpi,
+                                )
+                            else {
+                                return false;
+                            };
+                            composite_patch_dcomp(&mut painter, patch, patch.rect.x, patch.rect.y);
+                            true
+                        },
+                    );
+                    for id in outcome.routed.into_iter().chain(outcome.blocked.into_iter()) {
+                        active_virtual_skip.insert(id);
+                    }
+                }
                 let mut keep: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 if all_ok {
@@ -3006,6 +3143,9 @@ mod platform {
                         {
                             first_glint_skipped = true;
                             continue; // Lives in the breathing visual this frame.
+                        }
+                        if active_virtual_skip.contains(&patch.id) {
+                            continue; // Active virtual tile owns this patch: no flip draw.
                         }
                         let bounds = leader_aware_patch_bounds(patch);
                         if bounds.width <= 0 || bounds.height <= 0 {
@@ -3045,8 +3185,7 @@ mod platform {
                         // state change, zero COM and zero extra latency work. Shadow aggregates plan counts only and
                         // never applies them, so the flip-swapchain draw sequence above stays
                         // byte-for-byte identical (no double draw, no HDR/waitable/glint change).
-                        let shadow_mode = crate::overlay_dcomp::virtual_tile_shadow_mode();
-                        if shadow_mode.is_shadow() {
+                        if virtual_tile_mode.is_shadow() {
                             let content_keys = overlay_patch_content_keys(patches, &content_versions);
                             let plan = pipeline.prepare_virtual_tile_route_frame(patches, &content_keys);
                             if let Ok(mut totals) = state.virtual_tile_route_totals.lock() {

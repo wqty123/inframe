@@ -292,18 +292,36 @@ pub enum VirtualTileShadowMode {
     #[default]
     Off,
     Shadow,
+    /// Explicit opt-in execution gate (Round56): apply stable static route
+    /// plans to the virtual-surface tier, fail-open on any error.
+    Active,
 }
 
 impl VirtualTileShadowMode {
     pub fn from_env_value(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some(value) if value.eq_ignore_ascii_case("shadow") => Self::Shadow,
+            Some(value) if value.eq_ignore_ascii_case("active") => Self::Active,
             _ => Self::Off,
         }
     }
 
     pub fn is_shadow(self) -> bool {
         matches!(self, Self::Shadow)
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Shadow and Active both observe the ADR-14 eligibility state; only
+    /// Active is allowed to mutate the compositor (see overlay glue).
+    pub fn is_enabled(self) -> bool {
+        !self.is_off()
     }
 }
 
@@ -402,7 +420,7 @@ impl VirtualTileShadowTracker {
 
     /// Must run once per DComp frame before observe_patch. Off is a true no-op.
     pub fn begin_frame(&mut self, mode: VirtualTileShadowMode) -> bool {
-        if !mode.is_shadow() {
+        if !mode.is_enabled() {
             return false;
         }
         self.counters.frames += 1;
@@ -415,7 +433,7 @@ impl VirtualTileShadowTracker {
         content_key: u64,
         mode: VirtualTileShadowMode,
     ) -> bool {
-        if !mode.is_shadow() {
+        if !mode.is_enabled() {
             return false;
         }
         let stable_frames = match self.keys.get(&patch.id) {
@@ -688,9 +706,10 @@ pub struct VirtualTileRouteEntry {
 }
 
 /// Pure frame operations prepared for overlay.rs glue. Nothing here mutates
-/// the compositor; the caller executes these against VirtualSurfaceBackend and
-/// keeps the existing swapchain path as fallback. Shadow mode stays
-/// observational: do not apply this plan until a separate active gate exists.
+/// the compositor; only the explicit Round56 Active gate may execute these
+/// against VirtualSurfaceBackend. Shadow stays observational and Off is a
+/// strict no-op; every failure of an active operation falls back to the
+/// existing flip-swapchain path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VirtualTileRoutePlan {
     pub mode: VirtualTileShadowMode,
@@ -755,7 +774,7 @@ impl VirtualTileRoutePlanner {
         content_keys: &std::collections::HashMap<String, u64>,
     ) -> VirtualTileRoutePlan {
         let mut plan = VirtualTileRoutePlan { mode, ..Default::default() };
-        if !mode.is_shadow() {
+        if !mode.is_enabled() {
             return plan;
         }
         self.shadow.begin_frame(mode);
@@ -826,6 +845,547 @@ impl VirtualTileRoutePlanner {
         plan.trim_hidden = !self.hidden.is_empty();
         self.shadow.end_frame(patches);
         plan
+    }
+}
+
+/// Round56 cumulative Active-gate execution and fail-open counters. Only an
+/// explicitly active frame mutates this state; Off and Shadow leave it default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualTileActiveCounters {
+    pub frames: u64,
+    pub routed_patches: u64,
+    pub ensured: u64,
+    pub updated: u64,
+    pub restored: u64,
+    pub hidden: u64,
+    pub retired: u64,
+    pub trimmed: u64,
+    pub passthrough: u64,
+    /// Fail-open decisions to the existing flip-swapchain path (unsupported
+    /// plans and backend errors combined). Off/Shadow leave this zero.
+    pub fallback: u64,
+    pub fallback_unsupported: u64,
+    pub fallback_backend_error: u64,
+    /// Cleanup itself failed; the stale tile is withheld from both paths for
+    /// one or more frames so a failed hide/retire cannot double-draw.
+    pub fallback_blocked: u64,
+}
+
+/// Per-frame routing decision consumed by overlay.rs. A patch is in exactly
+/// one of the two draw paths unless a failed cleanup forced a temporary
+/// one-frame withhold (blocked) to guarantee no double draw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualTileActiveFrame {
+    pub routed: Vec<String>,
+    pub fallback: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+impl VirtualTileActiveFrame {
+    pub fn skips_swapchain(&self, id: &str) -> bool {
+        self.routed.iter().any(|routed| routed == id) || self.blocked.iter().any(|blocked| blocked == id)
+    }
+
+    pub fn routes_virtual(&self, id: &str) -> bool {
+        self.routed.iter().any(|routed| routed == id)
+    }
+}
+
+/// Backend seam for the pure Active executor. Production implements this over
+/// VirtualSurfaceBackend; tests supply a deterministic fake without COM.
+pub trait VirtualTileActiveSink {
+    /// Create the tile; no draw/offset side effect is implied. Returns false on
+    /// any backend error and the executor must then fail-open.
+    fn ensure_tile(&mut self, entry: &VirtualTileRouteEntry, patch: &OverlayPatch) -> bool;
+    /// Redraw changed tile content (mark dirty + update). Called once after a
+    /// successful ensure and once per deduplicated update entry.
+    fn update_tile(&mut self, entry: &VirtualTileRouteEntry, patch: &OverlayPatch) -> bool;
+    /// Move an already-routed tile to the current patch rect via SetOffset.
+    fn position_tile(&mut self, entry: &VirtualTileRouteEntry, patch: &OverlayPatch) -> bool;
+    fn set_tile_visible(&mut self, id: &str, visible: bool) -> bool;
+    fn trim_hidden_tiles(&mut self) -> usize;
+    fn retire_tile(&mut self, id: &str) -> bool;
+    /// Observability for cleanup failure decisions: false means a failed
+    /// retire left no stale visual, so swapchain fallback is safe.
+    fn has_tile(&self, id: &str) -> bool;
+}
+
+/// True only for the first Active slice's static rect-local patch shapes.
+/// Anchored/leader geometry needs translated/expanded surfaces and rich/glint
+/// kinds are already excluded by ADR-14; both fail-open to flip swapchains.
+fn virtual_tile_active_patch_supported(patch: &OverlayPatch) -> bool {
+    patch.anchor.is_none()
+        && patch.leader_to.is_none()
+        && virtual_tile_candidate(patch, u32::MAX)
+}
+
+/// Stateful Round56 Active scheduler. It executes only an Active plan against a
+/// sink; Shadow/Off plans return without touching state or sink (Shadow stays
+/// observational). All backend-capability checks happen before any mutation,
+/// then backend errors are cleaned up and reported as fail-open fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualTileActiveExecutor {
+    counters: VirtualTileActiveCounters,
+    pending_retire: std::collections::BTreeSet<String>,
+}
+
+impl VirtualTileActiveExecutor {
+    pub fn counters(&self) -> &VirtualTileActiveCounters {
+        &self.counters
+    }
+
+    pub fn pending_retire_len(&self) -> usize {
+        self.pending_retire.len()
+    }
+
+    fn report_failure<S: VirtualTileActiveSink + ?Sized>(
+        &mut self,
+        planner: &mut VirtualTileRoutePlanner,
+        sink: &mut S,
+        id: &str,
+        unsupported: bool,
+        failed: &mut std::collections::BTreeSet<String>,
+        blocked: &mut std::collections::BTreeSet<String>,
+    ) {
+        self.counters.fallback = self.counters.fallback.saturating_add(1);
+        if unsupported {
+            self.counters.fallback_unsupported = self.counters.fallback_unsupported.saturating_add(1);
+        } else {
+            self.counters.fallback_backend_error = self.counters.fallback_backend_error.saturating_add(1);
+        }
+        failed.insert(id.to_owned());
+        planner.reject_tile(id);
+        if sink.retire_tile(id) || !sink.has_tile(id) {
+            return;
+        }
+        // The tile may still be visible, so drawing the swapchain too would be
+        // double draw. Withhold it until a retry can retire the stale visual.
+        self.pending_retire.insert(id.to_owned());
+        blocked.insert(id.to_owned());
+        self.counters.fallback_blocked = self.counters.fallback_blocked.saturating_add(1);
+        tracing::warn!("virtual tile: active fallback blocked cleanly while retrying stale tile {id}");
+    }
+
+    pub fn execute_active_frame<S: VirtualTileActiveSink + ?Sized>(
+        &mut self,
+        planner: &mut VirtualTileRoutePlanner,
+        plan: &VirtualTileRoutePlan,
+        patches: &[OverlayPatch],
+        sink: &mut S,
+    ) -> VirtualTileActiveFrame {
+        if !plan.mode.is_active() {
+            return VirtualTileActiveFrame::default();
+        }
+        self.counters.frames = self.counters.frames.saturating_add(1);
+        self.counters.passthrough = self.counters.passthrough.saturating_add(plan.passthrough.len() as u64);
+        let by_id: std::collections::HashMap<&str, &OverlayPatch> =
+            patches.iter().map(|patch| (patch.id.as_str(), patch)).collect();
+        let mut failed = std::collections::BTreeSet::new();
+        let mut blocked = std::collections::BTreeSet::new();
+
+        // Retry stale cleanup first. While it remains unresolved, that id is
+        // withheld from both draw paths so no stale visual can double-draw.
+        if !self.pending_retire.is_empty() {
+            let pending: Vec<String> = self.pending_retire.iter().cloned().collect();
+            for id in pending {
+                if sink.retire_tile(&id) {
+                    self.pending_retire.remove(&id);
+                    self.counters.retired = self.counters.retired.saturating_add(1);
+                } else {
+                    if planner.is_routed(&id) {
+                        planner.reject_tile(&id);
+                    }
+                    failed.insert(id.clone());
+                    blocked.insert(id);
+                }
+            }
+        }
+
+        for id in &plan.retire {
+            if self.pending_retire.contains(id) {
+                continue;
+            }
+            if sink.retire_tile(id) {
+                self.counters.retired = self.counters.retired.saturating_add(1);
+            } else {
+                self.report_failure(planner, sink, id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        for id in &plan.restore {
+            if failed.contains(id) {
+                continue;
+            }
+            let Some(patch) = by_id.get(id.as_str()).copied() else {
+                self.report_failure(planner, sink, id, true, &mut failed, &mut blocked);
+                continue;
+            };
+            if !virtual_tile_active_patch_supported(patch) {
+                self.report_failure(planner, sink, id, true, &mut failed, &mut blocked);
+                continue;
+            }
+            if sink.set_tile_visible(id, true) {
+                self.counters.restored = self.counters.restored.saturating_add(1);
+            } else {
+                self.report_failure(planner, sink, id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        for id in &plan.hide {
+            if failed.contains(id) {
+                continue;
+            }
+            let unsupported = by_id.get(id.as_str()).is_some_and(|patch| {
+                !virtual_tile_active_patch_supported(patch)
+                    && virtual_tile_rejection(patch, u32::MAX)
+                        != Some(VirtualTileRejection::Ephemeral)
+            });
+            if sink.set_tile_visible(id, false) {
+                self.counters.hidden = self.counters.hidden.saturating_add(1);
+                if unsupported {
+                    // A formerly routed patch became unsupported/ineligible and
+                    // is now excluded from virtual drawing. Count the fail-open
+                    // flip-path decision explicitly.
+                    self.counters.fallback_unsupported = self.counters.fallback_unsupported.saturating_add(1);
+                    self.counters.fallback = self.counters.fallback.saturating_add(1);
+                    failed.insert(id.clone());
+                }
+            } else {
+                self.report_failure(planner, sink, id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        for entry in &plan.ensure {
+            if failed.contains(&entry.id) {
+                continue;
+            }
+            let Some(patch) = by_id.get(entry.id.as_str()).copied() else {
+                self.report_failure(planner, sink, &entry.id, true, &mut failed, &mut blocked);
+                continue;
+            };
+            let width = u32::try_from(patch.rect.width).ok();
+            let height = u32::try_from(patch.rect.height).ok();
+            if !virtual_tile_active_patch_supported(patch)
+                || width != Some(entry.width)
+                || height != Some(entry.height)
+            {
+                self.report_failure(planner, sink, &entry.id, true, &mut failed, &mut blocked);
+                continue;
+            }
+            if !sink.ensure_tile(entry, patch) {
+                self.report_failure(planner, sink, &entry.id, false, &mut failed, &mut blocked);
+                continue;
+            }
+            self.counters.ensured = self.counters.ensured.saturating_add(1);
+            // A fresh virtual surface is blank: paint its initial content now.
+            if sink.update_tile(entry, patch) {
+                self.counters.updated = self.counters.updated.saturating_add(1);
+            } else {
+                self.report_failure(planner, sink, &entry.id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        // Restore can enqueue an update then a changed-content update for the
+        // same id in one frame. Deduplicate by id, keeping the last (current)
+        // content key so at most one virtual redraw happens per patch.
+        let mut latest_updates: std::collections::BTreeMap<&str, &VirtualTileRouteEntry> =
+            std::collections::BTreeMap::new();
+        for entry in &plan.update {
+            latest_updates.insert(entry.id.as_str(), entry);
+        }
+        for (id, entry) in latest_updates {
+            if failed.contains(id) || planner.is_hidden(id) || !planner.is_routed(id) {
+                continue;
+            }
+            let Some(patch) = by_id.get(id).copied() else {
+                self.report_failure(planner, sink, id, true, &mut failed, &mut blocked);
+                continue;
+            };
+            let width = u32::try_from(patch.rect.width).ok();
+            let height = u32::try_from(patch.rect.height).ok();
+            if !virtual_tile_active_patch_supported(patch)
+                || width != Some(entry.width)
+                || height != Some(entry.height)
+            {
+                self.report_failure(planner, sink, id, true, &mut failed, &mut blocked);
+                continue;
+            }
+            if sink.update_tile(entry, patch) {
+                self.counters.updated = self.counters.updated.saturating_add(1);
+            } else {
+                self.report_failure(planner, sink, id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        // Position every successfully admitted tile (including unchanged
+        // ones) after mutations. This is a compositor SetOffset, no repaint.
+        let admitted: Vec<(String, VirtualTileRouteEntry)> = planner
+            .admitted
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        for (id, entry) in admitted {
+            if failed.contains(&id) || blocked.contains(&id) || planner.is_hidden(&id) {
+                continue;
+            }
+            let Some(patch) = by_id.get(id.as_str()).copied() else {
+                self.report_failure(planner, sink, &id, true, &mut failed, &mut blocked);
+                continue;
+            };
+            if !virtual_tile_active_patch_supported(patch) {
+                self.report_failure(planner, sink, &id, true, &mut failed, &mut blocked);
+                continue;
+            }
+            if !sink.position_tile(&entry, patch) {
+                self.report_failure(planner, sink, &id, false, &mut failed, &mut blocked);
+            }
+        }
+
+        if plan.trim_hidden {
+            let trimmed = sink.trim_hidden_tiles();
+            self.counters.trimmed = self.counters.trimmed.saturating_add(trimmed as u64);
+        }
+
+        let routed: Vec<String> = planner
+            .admitted
+            .keys()
+            .filter(|id| !planner.is_hidden(id))
+            .cloned()
+            .collect();
+        self.counters.routed_patches = self.counters.routed_patches.saturating_add(routed.len() as u64);
+        let blocked_vec: Vec<String> = blocked.iter().cloned().collect();
+        let fallback: Vec<String> = failed
+            .iter()
+            .filter(|id| !blocked.contains(*id))
+            .cloned()
+            .collect();
+        VirtualTileActiveFrame { routed, fallback, blocked: blocked_vec }
+    }
+}
+
+/// Production sink over the existing VirtualSurfaceBackend. Every operation
+/// is a direct, fail-open boolean; the deferred device Commit() stays in
+/// DcompPipeline::flush_commit via VirtualSurfaceBackend::commit_pending.
+struct DcompVirtualTileSink<'a, F>
+where
+    F: FnMut(&str, &OverlayPatch, &ID2D1DeviceContext) -> bool,
+{
+    backend: &'a mut VirtualSurfaceBackend,
+    origin_x: i32,
+    origin_y: i32,
+    draw_patch: F,
+}
+
+impl<'a, F> VirtualTileActiveSink for DcompVirtualTileSink<'a, F>
+where
+    F: FnMut(&str, &OverlayPatch, &ID2D1DeviceContext) -> bool,
+{
+    fn ensure_tile(&mut self, entry: &VirtualTileRouteEntry, _patch: &OverlayPatch) -> bool {
+        self.backend.ensure_tile(&entry.id, entry.width, entry.height)
+    }
+
+    fn update_tile(&mut self, entry: &VirtualTileRouteEntry, patch: &OverlayPatch) -> bool {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: entry.width as i32,
+            bottom: entry.height as i32,
+        };
+        if self.backend.mark_tile_dirty(&entry.id, full) == 0 {
+            return false;
+        }
+        let Self { backend, draw_patch, .. } = self;
+        let mut draw_ok = true;
+        let updated = backend.update_tile(&entry.id, |context| {
+            if !draw_patch(&entry.id, patch, context) {
+                draw_ok = false;
+            }
+        });
+        updated && draw_ok
+    }
+
+    fn position_tile(&mut self, entry: &VirtualTileRouteEntry, patch: &OverlayPatch) -> bool {
+        // The Active first slice accepts only rect-local, non-anchored and
+        // leader-less patches, so patch.rect is the resolved overlay rect.
+        self.backend.set_tile_offset(
+            &entry.id,
+            (patch.rect.x - self.origin_x) as f32,
+            (patch.rect.y - self.origin_y) as f32,
+        )
+    }
+
+    fn set_tile_visible(&mut self, id: &str, visible: bool) -> bool {
+        self.backend.set_tile_visible(id, visible)
+    }
+
+    fn trim_hidden_tiles(&mut self) -> usize {
+        self.backend.trim_hidden_tiles()
+    }
+
+    fn retire_tile(&mut self, id: &str) -> bool {
+        self.backend.retire_tile(id)
+    }
+
+    fn has_tile(&self, id: &str) -> bool {
+        self.backend.tile_size(id).is_some()
+    }
+}
+
+/// Minimal D2D drawing facade for a virtual-tile update surface. It mirrors
+/// the DcompPipeline primitives needed by the static (non-glint/non-rich)
+/// Active candidates without touching the main swapchain's context or brush.
+pub(crate) struct VirtualTileD2dPainter<'a> {
+    context: &'a ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    text_formats: std::rc::Rc<TextFormatCache>,
+    dpi: f32,
+}
+
+impl<'a> VirtualTileD2dPainter<'a> {
+    pub(crate) fn new(
+        context: &'a ID2D1DeviceContext,
+        text_formats: std::rc::Rc<TextFormatCache>,
+        dpi: f32,
+    ) -> Option<Self> {
+        let brush = unsafe {
+            context
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    None,
+                )
+                .ok()?
+        };
+        Some(Self { context, brush, text_formats, dpi })
+    }
+
+    fn set_brush(&self, rgb: [u8; 3], alpha: f32) {
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: rgb[0] as f32 / 255.0,
+                g: rgb[1] as f32 / 255.0,
+                b: rgb[2] as f32 / 255.0,
+                a: alpha.clamp(0.0, 1.0),
+            });
+        }
+    }
+
+    pub(crate) fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32) {
+        self.set_brush(rgb, alpha);
+        unsafe {
+            let _ = self.context.DrawLine(
+                Vector2 { x: x0, y: y0 },
+                Vector2 { x: x1, y: y1 },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    pub(crate) fn frame(&self, rect: D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32) {
+        self.set_brush(rgb, alpha);
+        unsafe {
+            let _ = self.context.DrawRectangle(&rect, &self.brush, stroke, None);
+        }
+    }
+
+    pub(crate) fn rounded_fill(&self, rect: D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
+        self.set_brush(rgb, alpha);
+        let rounded = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+        unsafe {
+            let _ = self.context.FillRoundedRectangle(&rounded, &self.brush);
+        }
+    }
+
+    pub(crate) fn text_with_streaming_style(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+        style: TextStyleOverride<'_>,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        self.set_brush(rgb, alpha);
+        let key = self.text_formats.style_key(dpi_key(self.dpi), style);
+        let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
+            return;
+        };
+        unsafe {
+            let _ = self.context.DrawTextLayout(
+                Vector2 { x: rect.left, y: rect.top },
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+    }
+
+    pub(crate) fn image(
+        &self,
+        payload: &crate::protocol::ImagePayload,
+        dest: D2D_RECT_F,
+        opacity: f32,
+    ) -> bool {
+        if payload.width == 0 || payload.height == 0 {
+            return false;
+        }
+        let expected = payload.width as usize * payload.height as usize * 4;
+        if payload.bgra.len() < expected {
+            return false;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let size = D2D_SIZE_U { width: payload.width, height: payload.height };
+            let bitmap = match self.context.CreateBitmap(
+                size,
+                Some(payload.bgra.as_ptr() as *const _),
+                payload.width * 4,
+                &props,
+            ) {
+                Ok(bitmap) => bitmap,
+                Err(_) => return false,
+            };
+            let _ = self.context.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                opacity.clamp(0.0, 1.0),
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            true
+        }
+    }
+
+    /// Glints are never Active candidates (ADR-14); the trait still needs a
+    /// safe failure result, which makes the frame fail-open if ever called.
+    pub(crate) fn glow(
+        &mut self,
+        _rect: D2D_RECT_F,
+        _radius: f32,
+        _rgb: [u8; 3],
+        _alpha: f32,
+        _deviation: f32,
+    ) -> bool {
+        false
     }
 }
 
@@ -1319,6 +1879,11 @@ pub struct DcompPipeline {
     /// COM-free route preparation for the optional virtual-surface tier. It is
     /// inert under the default `virtual_tile_shadow_mode() == Off`.
     virtual_tile_route: VirtualTileRoutePlanner,
+    /// Round56 explicit Active gate executor with fail-open fallback counters.
+    virtual_tile_active: VirtualTileActiveExecutor,
+    /// Tracks the Active gate lifetime so an env switch back to Off/Shadow
+    /// retires every virtual visual before the swapchain draws those patches.
+    virtual_tile_active_engaged: bool,
 }
 
 impl DcompPipeline {
@@ -1631,6 +2196,8 @@ impl DcompPipeline {
             commit_pending: false,
             virtual_surfaces,
             virtual_tile_route: VirtualTileRoutePlanner::default(),
+            virtual_tile_active: VirtualTileActiveExecutor::default(),
+            virtual_tile_active_engaged: false,
             })
         }
     }
@@ -1683,21 +2250,106 @@ impl DcompPipeline {
 
     /// Round51 production-route preparation for overlay.rs glue after PR #196.
     /// Reads the existing opt-in switch on demand (default Off: exact no-op).
-    /// It only plans ensure/update/restore/hide/retire work; it does not mutate
-    /// the compositor and never changes the default swapchain draw path. Under
-    /// the current Shadow mode the plan is preparation only (not applied).
+    /// It plans ensure/update/restore/hide/retire work without mutating the
+    /// compositor. Shadow only records this plan and is never applied; Active
+    /// may pass it to apply_virtual_tile_route_frame (Round56 fail-open seam).
     pub fn prepare_virtual_tile_route_frame(
         &mut self,
         patches: &[OverlayPatch],
         content_keys: &std::collections::HashMap<String, u64>,
     ) -> VirtualTileRoutePlan {
         let mode = virtual_tile_shadow_mode();
+        if mode.is_active() && self.virtual_surfaces.is_none() {
+            // No Device2 virtual-surface tier: Active cannot acquire a tile.
+            // Do not let the planner admit routes that no backend can serve.
+            return VirtualTileRoutePlan { mode, ..Default::default() };
+        }
+        if mode.is_active() {
+            if !self.virtual_tile_active_engaged {
+                // The gate was engaged after a Shadow/Off period. Shadow
+                // admitted state is observational only and has no backend
+                // handles, so start Active from a clean route baseline.
+                self.virtual_tile_route = VirtualTileRoutePlanner::default();
+                self.virtual_tile_active = VirtualTileActiveExecutor::default();
+                self.virtual_tile_active_engaged = true;
+            }
+        } else if self.virtual_tile_active_engaged {
+            self.disengage_virtual_tile_active_gate();
+        }
         self.virtual_tile_route.prepare_frame(mode, patches, content_keys)
+    }
+
+    /// True after the Active gate engaged; used by the overlay frame to detect
+    /// an env switch back to Off/Shadow even though no route plan is prepared.
+    pub fn virtual_tile_active_engaged(&self) -> bool {
+        self.virtual_tile_active_engaged
+    }
+
+    /// Release every virtual visual and route record when leaving Active for
+    /// Off/Shadow. The next frame's swapchain draw starts without a stale tile.
+    pub fn disengage_virtual_tile_active_gate(&mut self) {
+        if !self.virtual_tile_active_engaged {
+            return;
+        }
+        if let Some(backend) = self.virtual_surfaces.as_mut() {
+            let empty = std::collections::HashSet::<String>::new();
+            let _ = backend.retain_tiles(&empty);
+        }
+        self.virtual_tile_route = VirtualTileRoutePlanner::default();
+        self.virtual_tile_active = VirtualTileActiveExecutor::default();
+        self.virtual_tile_active_engaged = false;
+    }
+
+    /// Round56 Active-gate execution seam. Only an Active plan may reach the
+    /// sink; Off/Shadow are a strict no-op. Returns per-frame routed/fallback/
+    /// blocked ids so overlay.rs can skip exactly the virtual-routed patches
+    /// on the flip-swapchain draw loop (never both paths for one patch).
+    pub fn apply_virtual_tile_route_frame<F>(
+        &mut self,
+        plan: &VirtualTileRoutePlan,
+        patches: &[OverlayPatch],
+        origin_x: i32,
+        origin_y: i32,
+        draw_patch: F,
+    ) -> VirtualTileActiveFrame
+    where
+        F: FnMut(&str, &OverlayPatch, &ID2D1DeviceContext) -> bool,
+    {
+        if !plan.mode.is_active() {
+            return VirtualTileActiveFrame::default();
+        }
+        let DcompPipeline {
+            virtual_surfaces,
+            virtual_tile_route,
+            virtual_tile_active,
+            ..
+        } = self;
+        let Some(backend) = virtual_surfaces.as_mut() else {
+            return VirtualTileActiveFrame::default();
+        };
+        let mut sink = DcompVirtualTileSink {
+            backend,
+            origin_x,
+            origin_y,
+            draw_patch,
+        };
+        virtual_tile_active.execute_active_frame(virtual_tile_route, plan, patches, &mut sink)
     }
 
     /// Read-only inspector for the glue/e2e diagnostics; no COM.
     pub fn virtual_tile_route_planner(&self) -> &VirtualTileRoutePlanner {
         &self.virtual_tile_route
+    }
+
+    /// Round56 Active-gate counters/fail-open evidence; inert Off/Shadow default.
+    pub fn virtual_tile_active_executor(&self) -> &VirtualTileActiveExecutor {
+        &self.virtual_tile_active
+    }
+
+    /// Clone the shared text cache and DPI used by the per-patch DComp path so
+    /// an Active virtual-tile draw can use the same text layout semantics.
+    pub(crate) fn virtual_tile_text_context(&self) -> (std::rc::Rc<TextFormatCache>, f32) {
+        (self.text_formats.clone(), self.dpi)
     }
 
     /// Raw COM pointer of the L1 container visual, for the one deliberate cross-crate
@@ -2895,12 +3547,17 @@ mod tests {
     }
 
     #[test]
-    fn virtual_tile_shadow_mode_defaults_off_and_accepts_only_shadow() {
+    fn virtual_tile_mode_defaults_off_and_accepts_explicit_shadow_or_active() {
         for raw in [None, Some(""), Some("off"), Some("0"), Some("true"), Some("on"), Some("shadowish")] {
             assert_eq!(VirtualTileShadowMode::from_env_value(raw), VirtualTileShadowMode::Off, "{raw:?}");
         }
         assert_eq!(VirtualTileShadowMode::from_env_value(Some("shadow")), VirtualTileShadowMode::Shadow);
         assert_eq!(VirtualTileShadowMode::from_env_value(Some("  SHADOW ")), VirtualTileShadowMode::Shadow);
+        assert_eq!(VirtualTileShadowMode::from_env_value(Some("active")), VirtualTileShadowMode::Active);
+        assert_eq!(VirtualTileShadowMode::from_env_value(Some("  ACTIVE ")), VirtualTileShadowMode::Active);
+        assert!(VirtualTileShadowMode::Off.is_off() && !VirtualTileShadowMode::Off.is_enabled());
+        assert!(VirtualTileShadowMode::Shadow.is_shadow() && !VirtualTileShadowMode::Shadow.is_active());
+        assert!(VirtualTileShadowMode::Active.is_active() && !VirtualTileShadowMode::Active.is_shadow());
         assert_eq!(DCOMP_VIRTUAL_TILES_ENV, "INFRAME_DCOMP_VIRTUAL_TILES");
     }
 
@@ -3323,4 +3980,315 @@ mod tests {
         assert_eq!(registry.ensure("round51-bad", VIRTUAL_SURFACE_MAX_EDGE + 1, 10), VirtualTileEnsure::Rejected);
         assert_eq!(registry.len(), 0);
     }
+
+
+    #[derive(Debug, Default)]
+    struct ActiveTestSink {
+        calls: Vec<String>,
+        tiles: std::collections::BTreeMap<String, (u32, u32)>,
+        hidden: std::collections::BTreeSet<String>,
+        fail_ensure: bool,
+        fail_update: bool,
+        fail_retire: bool,
+        fail_position: bool,
+    }
+
+    impl VirtualTileActiveSink for ActiveTestSink {
+        fn ensure_tile(&mut self, entry: &VirtualTileRouteEntry, _patch: &OverlayPatch) -> bool {
+            self.calls.push(format!("ensure:{}:{}x{}", entry.id, entry.width, entry.height));
+            if self.fail_ensure {
+                return false;
+            }
+            self.tiles.insert(entry.id.clone(), (entry.width, entry.height));
+            self.hidden.remove(&entry.id);
+            true
+        }
+
+        fn update_tile(&mut self, entry: &VirtualTileRouteEntry, _patch: &OverlayPatch) -> bool {
+            self.calls.push(format!("update:{}:{}", entry.id, entry.content_key));
+            !self.fail_update && self.tiles.contains_key(&entry.id)
+        }
+
+        fn position_tile(&mut self, entry: &VirtualTileRouteEntry, _patch: &OverlayPatch) -> bool {
+            self.calls.push(format!("position:{}", entry.id));
+            !self.fail_position && self.tiles.contains_key(&entry.id)
+        }
+
+        fn set_tile_visible(&mut self, id: &str, visible: bool) -> bool {
+            self.calls.push(format!("visible:{id}:{visible}"));
+            if !self.tiles.contains_key(id) {
+                return false;
+            }
+            if visible {
+                self.hidden.remove(id);
+            } else {
+                self.hidden.insert(id.to_string());
+            }
+            true
+        }
+
+        fn trim_hidden_tiles(&mut self) -> usize {
+            self.calls.push("trim".to_string());
+            self.hidden.len()
+        }
+
+        fn retire_tile(&mut self, id: &str) -> bool {
+            self.calls.push(format!("retire:{id}"));
+            if self.fail_retire {
+                return false;
+            }
+            self.tiles.remove(id).is_some()
+        }
+
+        fn has_tile(&self, id: &str) -> bool {
+            self.tiles.contains_key(id)
+        }
+    }
+
+    #[test]
+    fn virtual_tile_active_executor_off_and_shadow_are_strict_noops() {
+        let id = "round56-executor-noop";
+        let patch = virtual_tile_test_patch(id);
+        let keys = virtual_tile_route_keys(id, 1);
+        let mut executor = VirtualTileActiveExecutor::default();
+        let mut sink = ActiveTestSink::default();
+
+        let mut off_planner = VirtualTileRoutePlanner::default();
+        let off = off_planner.prepare_frame(VirtualTileShadowMode::Off, &[patch.clone()], &keys);
+        let out = executor.execute_active_frame(&mut off_planner, &off, &[patch.clone()], &mut sink);
+        assert_eq!(out, VirtualTileActiveFrame::default(), "Off plan never routes");
+        assert_eq!(off_planner, VirtualTileRoutePlanner::default());
+        assert_eq!(executor.counters(), &VirtualTileActiveCounters::default());
+        assert!(sink.calls.is_empty());
+
+        // Shadow may prepare observational plans, but executing such a plan
+        // through the Active seam must never touch the sink or executor state.
+        let mut shadow_planner = VirtualTileRoutePlanner::default();
+        let warmup = shadow_planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        let _ = shadow_planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch.clone()], &keys);
+        let shadow_plan = shadow_planner.prepare_frame(VirtualTileShadowMode::Shadow, &[patch], &keys);
+        assert_eq!(warmup.mode, VirtualTileShadowMode::Shadow);
+        let before_planner = shadow_planner.clone();
+        let shadow_out = executor.execute_active_frame(
+            &mut shadow_planner,
+            &shadow_plan,
+            &[virtual_tile_test_patch(id)],
+            &mut sink,
+        );
+        assert_eq!(shadow_out, VirtualTileActiveFrame::default());
+        assert_eq!(shadow_planner, before_planner, "Shadow executor cannot mutate planner");
+        assert_eq!(executor.counters(), &VirtualTileActiveCounters::default());
+        assert!(sink.calls.is_empty(), "Shadow never calls the virtual-surface backend");
+    }
+
+    #[test]
+    fn virtual_tile_active_executor_routes_only_stable_tiles_across_full_lifecycle() {
+        let id = "round56-active-lifecycle";
+        let mut patch = virtual_tile_test_patch(id);
+        let mut keys = virtual_tile_route_keys(id, 1);
+        let mut planner = VirtualTileRoutePlanner::default();
+        let mut executor = VirtualTileActiveExecutor::default();
+        let mut sink = ActiveTestSink::default();
+
+        // Frame 1: VIRTUAL_TILE_STABLE_FRAMES not reached -> flip path only.
+        let first = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert!(first.ensure.is_empty());
+        let out1 = executor.execute_active_frame(&mut planner, &first, &[patch.clone()], &mut sink);
+        assert!(!out1.skips_swapchain(id));
+        assert!(sink.calls.is_empty(), "unstable candidate must not touch backend");
+
+        // Frame 2: stable -> ensure, initial paint, and SetOffset position.
+        let second = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert_eq!(second.ensure.len(), 1);
+        let out2 = executor.execute_active_frame(&mut planner, &second, &[patch.clone()], &mut sink);
+        assert!(out2.routes_virtual(id));
+        assert_eq!(out2.fallback, Vec::<String>::new());
+        assert_eq!(sink.calls, vec![
+            format!("ensure:{id}:256x128"),
+            format!("update:{id}:1"),
+            format!("position:{id}"),
+        ]);
+
+        // Frame 3: unchanged admitted tile stays virtual with no duplicate update.
+        let before = sink.calls.len();
+        let third = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert!(third.ensure.is_empty() && third.update.is_empty());
+        let out3 = executor.execute_active_frame(&mut planner, &third, &[patch.clone()], &mut sink);
+        assert!(out3.routes_virtual(id));
+        assert_eq!(&sink.calls[before..], &[format!("position:{id}")]);
+
+        // Content key change -> one in-place update, no ensure.
+        keys = virtual_tile_route_keys(id, 2);
+        let changed = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert_eq!(changed.update.len(), 1);
+        let before = sink.calls.len();
+        let out4 = executor.execute_active_frame(&mut planner, &changed, &[patch.clone()], &mut sink);
+        assert!(out4.routes_virtual(id));
+        assert_eq!(&sink.calls[before..], &[format!("update:{id}:2"), format!("position:{id}")]);
+
+        // Live but ineligible -> hide, trim hidden pixels, and immediately use flip path.
+        patch.ephemeral = true;
+        let hidden = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert_eq!(hidden.hide, vec![id.to_string()]);
+        let before = sink.calls.len();
+        let out5 = executor.execute_active_frame(&mut planner, &hidden, &[patch.clone()], &mut sink);
+        assert!(!out5.skips_swapchain(id), "hidden tile's patch must draw via swapchain");
+        assert_eq!(&sink.calls[before..], &[format!("visible:{id}:false"), "trim".to_string()]);
+        assert_eq!(executor.counters().hidden, 1);
+        assert_eq!(executor.counters().trimmed, 1);
+
+        // Eligible again -> restore visibility, repaint, and return to virtual path.
+        patch.ephemeral = false;
+        let restored = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert_eq!(restored.restore, vec![id.to_string()]);
+        let before = sink.calls.len();
+        let out6 = executor.execute_active_frame(&mut planner, &restored, &[patch.clone()], &mut sink);
+        assert!(out6.routes_virtual(id));
+        assert_eq!(&sink.calls[before..], &[
+            format!("visible:{id}:true"),
+            format!("update:{id}:2"),
+            format!("position:{id}"),
+        ]);
+
+        // Missing patch -> retire exactly once; no routed state leaks.
+        let gone = planner.prepare_frame(VirtualTileShadowMode::Active, &[], &keys);
+        assert_eq!(gone.retire, vec![id.to_string()]);
+        let before = sink.calls.len();
+        let out7 = executor.execute_active_frame(&mut planner, &gone, &[], &mut sink);
+        assert!(!out7.skips_swapchain(id));
+        assert_eq!(&sink.calls[before..], &[format!("retire:{id}")]);
+        assert_eq!(executor.counters().ensured, 1);
+        assert_eq!(executor.counters().updated, 3);
+        assert_eq!(executor.counters().restored, 1);
+        assert_eq!(executor.counters().hidden, 1);
+        assert_eq!(executor.counters().retired, 1);
+        assert_eq!(executor.counters().fallback_unsupported, 0);
+        assert_eq!(executor.counters().fallback_backend_error, 0);
+    }
+
+    #[test]
+    fn virtual_tile_active_executor_rejects_unsupported_kind_before_backend_paint() {
+        let id = "round56-active-unsupported";
+        let patch = virtual_tile_test_patch(id);
+        let keys = virtual_tile_route_keys(id, 1);
+        let mut planner = VirtualTileRoutePlanner::default();
+        let mut executor = VirtualTileActiveExecutor::default();
+        let mut sink = ActiveTestSink::default();
+
+        let _ = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        let stable = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        let entry = stable.ensure[0].clone();
+        let _ = executor.execute_active_frame(&mut planner, &stable, &[patch.clone()], &mut sink);
+        assert!(planner.is_routed(id));
+
+        // Force an unsupported rich kind into an update plan while the planner
+        // still has the tile admitted. The executor must not paint it; it must
+        // reject the tile, retire any old visual, and signal flip fallback.
+        let mut bad = patch.clone();
+        bad.kind = OverlayPatchKind::Quiz;
+        let bad_plan = VirtualTileRoutePlan { mode: VirtualTileShadowMode::Active, update: vec![entry], ..Default::default() };
+        let before = sink.calls.len();
+        let outcome = executor.execute_active_frame(&mut planner, &bad_plan, &[bad], &mut sink);
+        assert_eq!(outcome.fallback, vec![id.to_string()]);
+        assert!(outcome.routed.is_empty());
+        assert!(!outcome.skips_swapchain(id), "failed virtual route must be drawn by flip path");
+        assert_eq!(&sink.calls[before..], &[format!("retire:{id}")]);
+        assert!(!planner.is_routed(id));
+        assert_eq!(executor.counters().fallback_unsupported, 1);
+        assert_eq!(executor.counters().fallback_backend_error, 0);
+        assert_eq!(executor.counters().fallback, 1);
+
+        // The normal planner also detects a formerly admitted stable tile
+        // becoming a rich kind: it hides the tile and marks passthrough; the
+        // executor hides it and records the unsupported fail-open decision.
+        let id2 = "round56-active-kind-transition";
+        let mut patch2 = virtual_tile_test_patch(id2);
+        let keys2 = virtual_tile_route_keys(id2, 1);
+        let mut planner2 = VirtualTileRoutePlanner::default();
+        let mut executor2 = VirtualTileActiveExecutor::default();
+        let mut sink2 = ActiveTestSink::default();
+        let _ = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        let stable2 = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        let _ = executor2.execute_active_frame(&mut planner2, &stable2, &[patch2.clone()], &mut sink2);
+        patch2.kind = OverlayPatchKind::Quiz;
+        let hidden = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        assert_eq!(hidden.hide, vec![id2.to_string()]);
+        assert_eq!(hidden.passthrough, vec![id2.to_string()]);
+        let outcome = executor2.execute_active_frame(&mut planner2, &hidden, &[patch2.clone()], &mut sink2);
+        assert_eq!(outcome.fallback, vec![id2.to_string()]);
+        assert!(!outcome.skips_swapchain(id2));
+        assert_eq!(executor2.counters().fallback_unsupported, 1);
+        assert_eq!(executor2.counters().fallback, 1);
+    }
+
+    #[test]
+    fn virtual_tile_active_executor_backend_errors_fail_open_and_never_double_draw() {
+        let id = "round56-active-ensure-error";
+        let patch = virtual_tile_test_patch(id);
+        let keys = virtual_tile_route_keys(id, 1);
+        let mut planner = VirtualTileRoutePlanner::default();
+        let mut executor = VirtualTileActiveExecutor::default();
+        let mut sink = ActiveTestSink { fail_ensure: true, ..Default::default() };
+        let _ = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        let stable = planner.prepare_frame(VirtualTileShadowMode::Active, &[patch.clone()], &keys);
+        assert_eq!(stable.ensure.len(), 1);
+        let outcome = executor.execute_active_frame(&mut planner, &stable, &[patch.clone()], &mut sink);
+        assert_eq!(outcome.fallback, vec![id.to_string()]);
+        assert!(outcome.blocked.is_empty());
+        assert!(!outcome.skips_swapchain(id));
+        assert_eq!(sink.calls, vec![format!("ensure:{id}:256x128"), format!("retire:{id}")]);
+        assert!(!planner.is_routed(id));
+        assert_eq!(executor.counters().fallback_backend_error, 1);
+        assert_eq!(executor.counters().fallback, 1);
+
+        // Update error on an admitted tile: cleanup retire succeeds -> exactly
+        // one path is taken next (fallback true, virtual skip false).
+        let id2 = "round56-active-update-error";
+        let patch2 = virtual_tile_test_patch(id2);
+        let mut keys2 = virtual_tile_route_keys(id2, 1);
+        let mut planner2 = VirtualTileRoutePlanner::default();
+        let mut executor2 = VirtualTileActiveExecutor::default();
+        let mut sink2 = ActiveTestSink::default();
+        let _ = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        let stable2 = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        let first_out = executor2.execute_active_frame(&mut planner2, &stable2, &[patch2.clone()], &mut sink2);
+        assert!(first_out.routes_virtual(id2));
+
+        sink2.fail_update = true;
+        let before = sink2.calls.len();
+        keys2 = virtual_tile_route_keys(id2, 2);
+        let changed = planner2.prepare_frame(VirtualTileShadowMode::Active, &[patch2.clone()], &keys2);
+        let failed = executor2.execute_active_frame(&mut planner2, &changed, &[patch2.clone()], &mut sink2);
+        assert_eq!(failed.fallback, vec![id2.to_string()]);
+        assert!(failed.routed.is_empty());
+        assert!(!failed.skips_swapchain(id2), "flip path owns failed tile; no double draw");
+        assert_eq!(&sink2.calls[before..], &[format!("update:{id2}:2"), format!("retire:{id2}")]);
+        assert!(!planner2.is_routed(id2));
+        assert_eq!(executor2.counters().fallback_backend_error, 1);
+
+        // If cleanup itself fails while a stale tile remains, the tile is
+        // withheld from both paths (blocked), never double-drawn.
+        let id3 = "round56-active-blocked";
+        let patch3 = virtual_tile_test_patch(id3);
+        let mut keys3 = virtual_tile_route_keys(id3, 1);
+        let mut planner3 = VirtualTileRoutePlanner::default();
+        let mut executor3 = VirtualTileActiveExecutor::default();
+        let mut sink3 = ActiveTestSink::default();
+        let _ = planner3.prepare_frame(VirtualTileShadowMode::Active, &[patch3.clone()], &keys3);
+        let stable3 = planner3.prepare_frame(VirtualTileShadowMode::Active, &[patch3.clone()], &keys3);
+        let _ = executor3.execute_active_frame(&mut planner3, &stable3, &[patch3.clone()], &mut sink3);
+        sink3.fail_update = true;
+        sink3.fail_retire = true;
+        keys3 = virtual_tile_route_keys(id3, 2);
+        let broken = planner3.prepare_frame(VirtualTileShadowMode::Active, &[patch3.clone()], &keys3);
+        let blocked = executor3.execute_active_frame(&mut planner3, &broken, &[patch3.clone()], &mut sink3);
+        assert!(blocked.routed.is_empty());
+        assert!(blocked.fallback.is_empty(), "blocked tile is not handed to flip path");
+        assert_eq!(blocked.blocked, vec![id3.to_string()]);
+        assert!(blocked.skips_swapchain(id3), "stale visible tile is withheld, no double draw");
+        assert!(!planner3.is_routed(id3));
+        assert_eq!(executor3.pending_retire_len(), 1);
+        assert_eq!(executor3.counters().fallback_blocked, 1);
+    }
+
 }
