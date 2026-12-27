@@ -18,6 +18,8 @@ pub mod bitblt_capture;
 pub mod capture_stream;
 pub mod spatial_ink;
 pub mod ime_candidate;
+#[cfg(windows)]
+pub mod tsf_host;
 pub mod window_capture;
 pub mod debug_override;
 pub mod webview2_layer;
