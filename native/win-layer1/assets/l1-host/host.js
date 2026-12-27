@@ -3313,6 +3313,18 @@
     }
   }
 
+  // ADR-2a: TSF commits arrive from the native host as unified ink_text JSON.
+  // Append to the newest open ink block; the normal submit chord still uses
+  // spatialInkPrompt via inkSubmit (no separate native pinyin state machine).
+  function inkText(message) {
+    const text = typeof message.text === 'string' ? message.text : '';
+    if (!text) return;
+    const block = inkState.blocks[inkState.blocks.length - 1];
+    if (!block || block.text.length >= 500) return;
+    block.text += text.slice(0, 500 - block.text.length);
+    inkRenderBlock(block);
+  }
+
   function handleLayoutSync(patches) {
     // protocol.md §3.3: daemon pushes resolved-rect diffs in page-space physical
     // pixels. Reposition via translate3d against the component's mount-time CSS
@@ -3520,6 +3532,9 @@
         break;
       case 'ink_key':
         inkKey(message);
+        break;
+      case 'ink_text':
+        inkText(message);
         break;
       case 'ink_deactivate':
         inkDeactivate(true);

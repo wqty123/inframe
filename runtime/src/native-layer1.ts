@@ -659,6 +659,15 @@ export interface NativeObserveResult {
     readonly loaded: boolean;
     readonly reason?: string;
   };
+  /** Round50 ADR-2a optional host TSF candidate/commit diagnostics. */
+  readonly tsfHost?: {
+    readonly routingActive: boolean;
+    readonly candidateVisible: boolean;
+    readonly candidateSeen?: number;
+    readonly commitSeen?: number;
+    readonly queueDrops?: number;
+    readonly unavailableReason?: string;
+  };
 }
 
 export interface NativeWindowInfo {
