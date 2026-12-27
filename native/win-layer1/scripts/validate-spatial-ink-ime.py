@@ -3,6 +3,9 @@
 Run on Windows with the real daemon + l1-host + IME host wiring:
     python native/win-layer1/scripts/validate-spatial-ink-ime.py --duration 60 --ime 微软拼音
 
+Pure-memory gate predicate self-check (no MCP, no focus/cursor/key calls):
+    python native/win-layer1/scripts/validate-spatial-ink-ime.py --self-test
+
 Operator setup (script prints this reminder on stderr): put an INEDITABLE foreground
 window under the cursor, start the script, then activate Spatial Ink with the normal
 trigger (default: one Space on a non-editable foreground), type pinyin (e.g. nihao),
@@ -10,7 +13,8 @@ choose a candidate, and commit the text. Do not move the mouse or switch windows
 The script polls 127.0.0.1:39271/mcp using the same flat JSON convention as
 validate-spatial-editing-mcp.py. It only reads observe; it never changes paint or
 focus. A final Esc (and, when a candidate is left open, a 15 s TTL wait) checks that
-no candidate snapshot remains. It is an acceptance harness, not an offline unit test.
+no candidate snapshot remains. It is an acceptance harness; `--self-test` is the
+offline gate-predicate check for CI/dev machines.
 """
 import argparse, ctypes, json, sys, time, urllib.error, urllib.request
 
@@ -83,6 +87,45 @@ def boolish(value):
     return value is True
 
 
+GATE_FIELDS = (
+    "candidateSeen",
+    "commitSeen",
+    "foregroundUnchanged",
+    "cursorUnchanged",
+    "escNoResidual",
+    "ttlNoResidual",
+)
+
+
+def gate_pass(result):
+    """Single source of truth for the six hardware acceptance gates.
+
+    Missing fields and non-true values fail closed. `--self-test` exercises
+    this exact predicate in memory (no MCP, no Win32 input/focus calls).
+    """
+    if not isinstance(result, dict):
+        return False
+    return all(field in result and result.get(field) is True for field in GATE_FIELDS)
+
+
+def self_test():
+    """Pure in-memory mutation check of gate_pass. No network or Win32 calls."""
+    base = {field: True for field in GATE_FIELDS}
+    checks = {"allTruePasses": gate_pass(base) is True}
+    for field in GATE_FIELDS:
+        missing = dict(base)
+        missing.pop(field)
+        checks[field + "MissingFails"] = gate_pass(missing) is False
+        residual = dict(base)
+        residual[field] = False
+        checks[field + "FalseFails"] = gate_pass(residual) is False
+    # Non-boolean truthy values must not bypass the gate either.
+    checks["nonBooleanFails"] = gate_pass({**base, "candidateSeen": 1}) is False
+    passed = all(checks.values())
+    print(json.dumps({"selfTest": True, "pass": passed, "checks": checks}, ensure_ascii=False), flush=True)
+    return 0 if passed else 1
+
+
 def main():
     global URL
     parser = argparse.ArgumentParser(description="Spatial Ink + Microsoft Pinyin 1-minute hardware acceptance")
@@ -90,7 +133,10 @@ def main():
     parser.add_argument("--ime", default="微软拼音", help="IME name to assert/record (default 微软拼音)")
     parser.add_argument("--poll", type=float, default=0.12, help="observe poll interval seconds")
     parser.add_argument("--url", default=URL, help="MCP endpoint (default 127.0.0.1:39271/mcp)")
+    parser.add_argument("--self-test", action="store_true", help="run pure-memory gate predicate checks and exit (no MCP/Win32)")
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
     URL = args.url
     duration = max(1.0, args.duration)
     if sys.platform != "win32":
@@ -203,10 +249,8 @@ def main():
     esc_residual_free = not boolish(final_d.get("candidateVisible"))
     foreground_unchanged = foreground_unchanged and foreground_after == baseline["hwnd"]
     cursor_unchanged = cursor_unchanged and cursor_after == {"x": baseline["x"], "y": baseline["y"]}
-    foreground_unchanged = bool(foreground_unchanged and cursor_unchanged)
-    pass_value = bool(seen_candidate and seen_commit and foreground_unchanged and esc_residual_free and ttl_residual_free)
     result = {
-        "pass": pass_value,
+        "pass": False,
         "candidateSeen": bool(seen_candidate),
         "commitSeen": bool(seen_commit),
         "foregroundUnchanged": bool(foreground_unchanged),
@@ -222,6 +266,8 @@ def main():
         "tsfHost": final_d,
         "warnings": warns[:20],
     }
+    pass_value = gate_pass(result)
+    result["pass"] = pass_value
     print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
     return 0 if pass_value else 1
 
