@@ -9,6 +9,7 @@ Run with the daemon and MCP already up (the acceptance orchestrator does this):
   py -3 native/win-layer1/scripts/validate-zero-app-presence.py
 """
 import json
+import argparse
 import os
 import sys
 import time
@@ -82,6 +83,28 @@ NEW_SHELL_WINDOW_MARKERS = (
     'pseudoconsole',
 )
 
+def _style_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def gate_pass(checks) -> bool:
+    """Fail-closed zero-app-presence gate. Missing/non-True values fail."""
+    if not isinstance(checks, dict) or not checks:
+        return False
+    if any(checks.get(name) is not True for name in ZERO_APP_REQUIRED_CHECKS):
+        return False
+    return all(value is True for value in checks.values())
+
+
+ZERO_APP_REQUIRED_CHECKS = (
+    'is_popup', 'no_shell_chrome_bits', 'required_ex_styles', 'not_appwindow',
+    'overlay_window_present', 'foreground_unchanged_during_paint',
+    'foreground_unchanged_after_expiry', 'no_forbidden_console_or_opencv_windows',
+    'no_new_inframe_shell_windows', 'l1_no_unexpected_top_level_webview_window',
+    'l1_webview2_proxy_required_ex_style', 'l1_webview2_proxy_no_appwindow',
+    'l1_webview2_proxy_no_shell_chrome', 'l1_webview2_proxy_not_taskbar_alt_tab_eligible',
+    'l1_child_windows_frameless', 'l1_host_frameless_css',
+)
 
 def unsigned(value: int) -> int:
     return int(value) & 0xFFFFFFFF
@@ -222,9 +245,14 @@ def window_public_shape(window: dict) -> dict:
 
 def taskbar_alt_tab_eligible_by_style(window: dict) -> bool:
     """Explorer's style-only taskbar/Alt+Tab rule (matches the presence probe)."""
-    exstyle = window['exStyle']
+    if not isinstance(window, dict):
+        return True  # malformed evidence is fail-closed
+    style = window.get('style')
+    exstyle = window.get('exStyle')
+    if not _style_int(style) or not _style_int(exstyle):
+        return True
     return (
-        (window['style'] & WS_CHILD) == 0
+        (style & WS_CHILD) == 0
         and window.get('parent', 0) == 0
         and window.get('owner', 0) == 0
         and (bool(exstyle & WS_EX_APPWINDOW) or not bool(exstyle & WS_EX_TOOLWINDOW))
@@ -233,6 +261,8 @@ def taskbar_alt_tab_eligible_by_style(window: dict) -> bool:
 
 def is_webview2_composition_proxy(window: dict) -> bool:
     """True only for the unavoidable msedgewebview2.exe Chrome_WidgetWin_1 proxy."""
+    if not isinstance(window, dict):
+        return False
     return (
         bool(window.get('inframeOwned'))
         and window.get('processName', '').lower() == WEBVIEW2_PROXY_PROCESS
@@ -243,7 +273,12 @@ def is_webview2_composition_proxy(window: dict) -> bool:
 
 def webview2_proxy_style_failures(window: dict) -> list:
     """Return every violated requirement of the WebView2 proxy style contract."""
-    exstyle = window['exStyle']
+    if not isinstance(window, dict):
+        return ['malformed window']
+    exstyle = window.get('exStyle')
+    style = window.get('style')
+    if not _style_int(exstyle) or not _style_int(style):
+        return ['malformed style/exStyle']
     failures = [
         name for name, bit in (
             ('WS_EX_NOACTIVATE', WS_EX_NOACTIVATE),
@@ -254,11 +289,29 @@ def webview2_proxy_style_failures(window: dict) -> list:
     ]
     if exstyle & WS_EX_APPWINDOW:
         failures.append('WS_EX_APPWINDOW')
-    if window['style'] & SHELL_CHROME_BITS:
+    if style & SHELL_CHROME_BITS:
         failures.append('shell-chrome style bits')
     if taskbar_alt_tab_eligible_by_style(window):
         failures.append('taskbar/Alt+Tab eligible by style')
     return failures
+
+
+def overlay_style_checks(window: dict) -> dict:
+    """Pure fail-closed overlay borderless/no-activation style gate."""
+    names = ('is_popup', 'no_shell_chrome_bits', 'required_ex_styles', 'not_appwindow')
+    if not isinstance(window, dict):
+        return {name: False for name in names}
+    style = window.get('style')
+    exstyle = window.get('exStyle')
+    if not _style_int(style) or not _style_int(exstyle):
+        return {name: False for name in names}
+    return {
+        'is_popup': bool(style & WS_POPUP),
+        'no_shell_chrome_bits': (style & SHELL_CHROME_BITS) == 0,
+        'required_ex_styles': bool((exstyle & REQUIRED_OVERLAY_EX) == REQUIRED_OVERLAY_EX
+            and ((exstyle & WS_EX_LAYERED) or (exstyle & WS_EX_NOREDIRECTIONBITMAP))),
+        'not_appwindow': (exstyle & WS_EX_APPWINDOW) == 0,
+    }
 
 
 def main() -> int:
@@ -329,17 +382,7 @@ def main() -> int:
         l1_structural = l1_host_structural_probe()
         overlay_checks = {}
         if overlay:
-            overlay_checks = {
-                'is_popup': bool(overlay['style'] & WS_POPUP),
-                'no_shell_chrome_bits': (overlay['style'] & SHELL_CHROME_BITS) == 0,
-                # WS_EX_LAYERED is required only on the legacy UpdateLayeredWindow path;
-                # the DirectComposition pipeline strips it once the swapchain owns
-                # composition (WS_EX_NOREDIRECTIONBITMAP present instead). Either
-                # composition mode satisfies the red line; neither means broken overlay.
-                'required_ex_styles': (overlay['exStyle'] & REQUIRED_OVERLAY_EX) == REQUIRED_OVERLAY_EX
-                    and ((overlay['exStyle'] & WS_EX_LAYERED) or (overlay['exStyle'] & WS_EX_NOREDIRECTIONBITMAP)),
-                'not_appwindow': (overlay['exStyle'] & WS_EX_APPWINDOW) == 0,
-            }
+            overlay_checks = overlay_style_checks(overlay)
         else:
             overlay_checks = {'overlay_window_present': False}
 
@@ -391,7 +434,7 @@ def main() -> int:
             'l1_host_frameless_css': bool(l1_structural.get('ok')),
         }
         evidence = {
-            'pass': all(checks.values()),
+            'pass': gate_pass(checks),
             'checks': checks,
             'overlay': window_public_shape(overlay) if overlay else None,
             'foreground': {
@@ -435,5 +478,90 @@ def main() -> int:
     return 0 if evidence.get('pass') else 1
 
 
+
+def self_test() -> int:
+    """Pure-memory fail-closed contract checks; never enumerates windows or opens a pipe."""
+    checks = {}
+    valid_checks = {name: True for name in ZERO_APP_REQUIRED_CHECKS}
+    checks['allRequiredTruePasses'] = gate_pass(valid_checks) is True
+    for name in ZERO_APP_REQUIRED_CHECKS:
+        missing = dict(valid_checks)
+        missing.pop(name)
+        checks[name + 'MissingFails'] = gate_pass(missing) is False
+        false = dict(valid_checks)
+        false[name] = False
+        checks[name + 'FalseFails'] = gate_pass(false) is False
+        wrong = dict(valid_checks)
+        wrong[name] = 'true'
+        checks[name + 'NonBoolFails'] = gate_pass(wrong) is False
+    checks['emptyChecksFails'] = gate_pass({}) is False
+    checks['extraFalseFails'] = gate_pass({**valid_checks, 'unexpected': False}) is False
+
+    # exStyle contract: proper WS_POPUP overlay passes; missing/malformed exStyle fails closed.
+    valid_overlay = {'style': WS_POPUP, 'exStyle': REQUIRED_OVERLAY_EX | WS_EX_NOREDIRECTIONBITMAP}
+    overlay_checks = overlay_style_checks(valid_overlay)
+    checks['validOverlayStylePasses'] = all(value is True for value in overlay_checks.values()) is True
+    for label, bad in (
+        ('missingExStyle', {k: v for k, v in valid_overlay.items() if k != 'exStyle'}),
+        ('malformedExStyle', {'style': WS_POPUP, 'exStyle': '0x8280080'}),
+        ('boolExStyle', {'style': WS_POPUP, 'exStyle': True}),
+        ('malformedStyle', {'style': None, 'exStyle': valid_overlay['exStyle']}),
+    ):
+        checks['overlay' + label + 'Fails'] = all(value is False for value in overlay_style_checks(bad).values())
+    checks['overlayNoPopupFails'] = all(value is False for value in overlay_style_checks({'style': 0, 'exStyle': valid_overlay['exStyle']}).values()) is False
+    checks['overlayMissingBorderlessBitsFails'] = overlay_style_checks({
+        'style': WS_POPUP,
+        'exStyle': (REQUIRED_OVERLAY_EX | WS_EX_NOREDIRECTIONBITMAP) & ~WS_EX_NOACTIVATE,
+    })['required_ex_styles'] is False
+    checks['overlayAppWindowFails'] = overlay_style_checks({
+        'style': WS_POPUP,
+        'exStyle': REQUIRED_OVERLAY_EX | WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
+    })['not_appwindow'] is False
+    checks['overlayShellChromeFails'] = overlay_style_checks({
+        'style': WS_POPUP | WS_CAPTION,
+        'exStyle': valid_overlay['exStyle'],
+    })['no_shell_chrome_bits'] is False
+
+    # WebView2 proxy contract: exact proxy + exact exStyle/no chrome is the only accepted shape.
+    proxy = {
+        'hwnd': 1, 'pid': 2, 'title': WEBVIEW2_PROXY_TITLE, 'className': WEBVIEW2_PROXY_CLASS,
+        'style': 0, 'exStyle': WEBVIEW2_PROXY_REQUIRED_EX,
+        'owner': 0, 'parent': 0, 'processName': WEBVIEW2_PROXY_PROCESS,
+        'inframeOwned': True,
+    }
+    checks['validWebview2ProxyPasses'] = (
+        is_webview2_composition_proxy(proxy) is True and webview2_proxy_style_failures(proxy) == []
+    )
+    for label, bad in (
+        ('missingExStyle', {k: v for k, v in proxy.items() if k != 'exStyle'}),
+        ('malformedExStyle', {**proxy, 'exStyle': 'bad'}),
+        ('boolExStyle', {**proxy, 'exStyle': True}),
+        ('missingToolwindow', {**proxy, 'exStyle': WEBVIEW2_PROXY_REQUIRED_EX & ~WS_EX_TOOLWINDOW}),
+        ('malformedStyle', {**proxy, 'style': None}),
+    ):
+        checks['webview2Proxy' + label + 'Fails'] = bool(webview2_proxy_style_failures(bad))
+    checks['webview2ProxyAppWindowFails'] = 'WS_EX_APPWINDOW' in webview2_proxy_style_failures(
+        {**proxy, 'exStyle': WEBVIEW2_PROXY_REQUIRED_EX | WS_EX_APPWINDOW})
+    checks['webview2ProxyShellChromeFails'] = 'shell-chrome style bits' in webview2_proxy_style_failures(
+        {**proxy, 'style': WS_CAPTION})
+    checks['webview2ProxyWrongProcessRejected'] = is_webview2_composition_proxy({**proxy, 'processName': 'notepad.exe'}) is False
+    checks['webview2ProxyWrongTitleRejected'] = is_webview2_composition_proxy({**proxy, 'title': 'other'}) is False
+    checks['webview2ProxyWrongOwnerRejected'] = is_webview2_composition_proxy({**proxy, 'inframeOwned': False}) is False
+
+    passed = all(value is True for value in checks.values())
+    print(json.dumps({'selfTest': True, 'pass': passed, 'checks': checks}, ensure_ascii=False), flush=True)
+    return 0 if passed else 1
+
+
+def _cli(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='InFrame zero-app-presence red-line validation')
+    parser.add_argument('--self-test', action='store_true',
+                        help='run pure-memory style/gate contract checks without touching the desktop')
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    return main()
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(_cli())
