@@ -128,6 +128,9 @@ pub enum LaunchGateCode {
     InvalidPhase,
     InvalidSessionId,
     InvalidAttachEvidence,
+    /// The injectable lifecycle port could not start the headless launch; the
+    /// machine is back on the terminal `Fallback`/`main_session_uia` route.
+    LaunchFailed,
 }
 
 /// Typed gate error; the caller falls back to `main_session_uia` on any denial.
@@ -485,6 +488,14 @@ impl ChildSessionBackend {
         Ok(())
     }
 
+    /// Explicit transport-disconnect observation (for example a dropped RDP
+    /// channel): an active session degrades immediately and its route becomes
+    /// main_session_uia. Repeated disconnect observations while already Degraded
+    /// are harmless; the caller still owns the reconnect-exhausted decision.
+    pub fn on_transport_disconnected(&mut self) -> Result<(), BackendGateError> {
+        self.on_keepalive(false)
+    }
+
     /// Explicit stop. Clears the attached session id; the second call is a no-op.
     pub fn stop(&mut self, reason: impl Into<String>) -> bool {
         if self.phase == ChildSessionBackendPhase::Stopped {
@@ -495,6 +506,14 @@ impl ChildSessionBackend {
         self.transport_reachable = false;
         self.reason = Some(reason.into());
         true
+    }
+
+    /// Lifecycle teardown name used by hosts and tests. It is the same
+    /// fail-closed terminal transition as [`Self::stop`]: after the first call
+    /// the route is main_session_uia, the session id and transport are cleared,
+    /// and repeat calls return false without mutating state.
+    pub fn shutdown(&mut self, reason: impl Into<String>) -> bool {
+        self.stop(reason)
     }
 
     /// Serializable status snapshot (never a raw handle).
@@ -510,6 +529,217 @@ impl ChildSessionBackend {
             route: self.route_tier(),
             reason: self.reason.clone(),
         }
+    }
+}
+
+/// Injectable side-effect boundary for the child-session lifecycle.
+///
+/// The pure phase machine in [`ChildSessionBackend`] never calls WTS or a
+/// headless RDP client itself. A host that wants to wire the real OS calls
+/// implements this port and passes it to [`ChildSessionLifecycle`]; tests pass
+/// a recording mock and can prove denied requests invoke no side effect.
+///
+/// The only permitted caller of `enable_child_sessions` (the
+/// `WTSEnableChildSessions` boundary) is [`ChildSessionLifecycle::enable_with_opt_in`],
+/// after the explicit `child_session` opt-in and only from the `Disabled`
+/// phase. Neither a construction, a read-only status call nor a denied launch
+/// may call it. No port method may activate, foreground or otherwise move the
+/// main desktop's focus/cursor.
+pub trait ChildSessionLifecyclePort {
+    /// `WTSEnableChildSessions` boundary. Called only after explicit opt-in
+    /// validation; returns whether the call itself succeeded.
+    fn enable_child_sessions(&mut self) -> bool;
+    /// Fresh read-only classification after an explicit enable. Never enables.
+    fn reprobe_child_sessions(&mut self) -> ChildSessionClassification;
+    /// Start the pre-positioned headless loopback launch. Err is fail-open.
+    fn launch_child_session(&mut self) -> Result<(), String>;
+    /// Best-effort close of the loopback transport / offscreen host. Must be
+    /// idempotent and must never bring a window to the foreground.
+    fn shutdown_child_session(&mut self);
+}
+
+/// Lifecycle seam combining the pure [`ChildSessionBackend`] phase machine with
+/// an injectable side-effect port.
+///
+/// Ordering is intentional: all opt-in/phase/transport gates run on the pure
+/// state machine first, so a denied request never reaches the port. A launch
+/// failure is converted to terminal `Fallback` and the port gets one cleanup
+/// call. Shutdown clears the state machine to `Stopped` and closes resources
+/// exactly once.
+pub struct ChildSessionLifecycle<P> {
+    backend: ChildSessionBackend,
+    port: P,
+    /// True after a successful request_launch until shutdown/reconnect-exhausted
+    /// cleanup. Used to make port teardown idempotent across the seam.
+    host_resources_open: bool,
+}
+
+impl<P: ChildSessionLifecyclePort> ChildSessionLifecycle<P> {
+    pub fn new(classification: &ChildSessionClassification, port: P) -> Self {
+        Self {
+            backend: ChildSessionBackend::from_classification(classification),
+            port,
+            host_resources_open: false,
+        }
+    }
+
+    pub fn backend(&self) -> &ChildSessionBackend {
+        &self.backend
+    }
+
+    pub fn port(&self) -> &P {
+        &self.port
+    }
+
+    pub fn host_resources_open(&self) -> bool {
+        self.host_resources_open
+    }
+
+    pub fn phase(&self) -> ChildSessionBackendPhase {
+        self.backend.phase()
+    }
+
+    pub fn status(&self) -> ChildSessionBackendStatus {
+        self.backend.status()
+    }
+
+    pub fn route_tier(&self) -> ChildSessionRouteTier {
+        self.backend.route_tier()
+    }
+
+    pub fn session_id(&self) -> Option<u32> {
+        self.backend.session_id()
+    }
+
+    pub fn launch_attempts(&self) -> u32 {
+        self.backend.launch_attempts()
+    }
+
+    fn cleanup_host_resources(&mut self) {
+        if self.host_resources_open {
+            self.port.shutdown_child_session();
+            self.host_resources_open = false;
+        }
+    }
+
+    /// Explicit opt-in enable seam. Only a `Disabled` backend may request the
+    /// machine-wide `WTSEnableChildSessions` switch, and only when
+    /// `opt_in.child_session` is true. After the port reports success the caller
+    /// supplies a fresh read-only classification (via the port's reprobe) which
+    /// replaces the old Disabled backend. Denials never call the port.
+    pub fn enable_with_opt_in(
+        &mut self,
+        opt_in: ChildSessionLaunchOptIn,
+    ) -> Result<ChildSessionBackendPhase, BackendGateError> {
+        match self.backend.phase() {
+            ChildSessionBackendPhase::Unsupported => {
+                return Err(BackendGateError::new(
+                    LaunchGateCode::UnsupportedHost,
+                    "child sessions are unsupported on this host/build; use main_session_uia",
+                ));
+            }
+            ChildSessionBackendPhase::Disabled => {}
+            phase => {
+                return Err(BackendGateError::new(
+                    LaunchGateCode::InvalidPhase,
+                    format!("explicit enable is only valid from Disabled, not {phase:?}"),
+                ));
+            }
+        }
+        if !opt_in.child_session {
+            return Err(BackendGateError::new(
+                LaunchGateCode::OptInRequired,
+                "enabling child sessions requires the explicit child_session opt-in",
+            ));
+        }
+        if !self.port.enable_child_sessions() {
+            return Err(BackendGateError::new(
+                LaunchGateCode::ChildSessionsDisabled,
+                "explicit child-session enable did not succeed; staying on main_session_uia",
+            ));
+        }
+        let classification = self.port.reprobe_child_sessions();
+        self.backend = ChildSessionBackend::from_classification(&classification);
+        match self.backend.phase() {
+            ChildSessionBackendPhase::Ready | ChildSessionBackendPhase::Unverified => Ok(self.backend.phase()),
+            ChildSessionBackendPhase::Unsupported => Err(BackendGateError::new(
+                LaunchGateCode::UnsupportedHost,
+                "fresh probe after enable still classifies this host/build as unsupported",
+            )),
+            ChildSessionBackendPhase::Disabled => Err(BackendGateError::new(
+                LaunchGateCode::ChildSessionsDisabled,
+                "fresh probe after enable still reports child sessions disabled",
+            )),
+            phase => Err(BackendGateError::new(
+                LaunchGateCode::InvalidPhase,
+                format!("fresh probe after enable returned unexpected phase {phase:?}"),
+            )),
+        }
+    }
+
+    pub fn record_transport_probe(&mut self, reachable: bool) -> Result<(), BackendGateError> {
+        self.backend.record_transport_probe(reachable)
+    }
+
+    /// Request launch through the pure gate machine first; only a fully admitted
+    /// request reaches the port's headless-launch call. Port failure becomes the
+    /// terminal `Fallback` route and triggers best-effort cleanup, never a retry
+    /// or a visible fallback client.
+    pub fn request_launch(
+        &mut self,
+        opt_in: ChildSessionLaunchOptIn,
+    ) -> Result<(), BackendGateError> {
+        self.backend.request_launch(opt_in)?;
+        match self.port.launch_child_session() {
+            Ok(()) => {
+                self.host_resources_open = true;
+                Ok(())
+            }
+            Err(reason) => {
+                let _ = self.backend.on_launch_failed(reason.clone());
+                self.port.shutdown_child_session();
+                self.host_resources_open = false;
+                Err(BackendGateError::new(LaunchGateCode::LaunchFailed, reason))
+            }
+        }
+    }
+
+    pub fn on_session_attached(
+        &mut self,
+        evidence: SessionAttachEvidence,
+    ) -> Result<(), BackendGateError> {
+        self.backend.on_session_attached(evidence)
+    }
+
+    pub fn on_launch_failed(&mut self, reason: impl Into<String>) -> Result<(), BackendGateError> {
+        self.backend.on_launch_failed(reason)?;
+        self.cleanup_host_resources();
+        Ok(())
+    }
+
+    pub fn on_keepalive(&mut self, alive: bool) -> Result<(), BackendGateError> {
+        self.backend.on_keepalive(alive)
+    }
+
+    pub fn on_transport_disconnected(&mut self) -> Result<(), BackendGateError> {
+        self.backend.on_transport_disconnected()
+    }
+
+    pub fn on_reconnect_exhausted(&mut self) -> Result<(), BackendGateError> {
+        self.backend.on_reconnect_exhausted()?;
+        self.cleanup_host_resources();
+        Ok(())
+    }
+
+    /// Terminal fail-closed shutdown: the state machine always moves to
+    /// `Stopped` and its route becomes main_session_uia; an open host transport
+    /// receives exactly one cleanup call. Repeated shutdown is a no-op.
+    pub fn shutdown(&mut self, reason: impl Into<String>) -> bool {
+        let changed = self.backend.shutdown(reason);
+        if changed {
+            self.cleanup_host_resources();
+        }
+        changed
     }
 }
 
@@ -1280,6 +1510,56 @@ mod tests {
         backend
     }
 
+    struct RecordingLifecyclePort {
+        events: Vec<&'static str>,
+        enable_result: bool,
+        reprobe: ChildSessionClassification,
+        launch_result: Result<(), String>,
+    }
+
+    impl RecordingLifecyclePort {
+        fn new(reprobe: ChildSessionClassification) -> Self {
+            Self {
+                events: Vec::new(),
+                enable_result: true,
+                reprobe,
+                launch_result: Ok(()),
+            }
+        }
+
+        fn count(&self, event: &str) -> usize {
+            self.events.iter().filter(|entry| **entry == event).count()
+        }
+    }
+
+    impl ChildSessionLifecyclePort for RecordingLifecyclePort {
+        fn enable_child_sessions(&mut self) -> bool {
+            self.events.push("enable");
+            self.enable_result
+        }
+
+        fn reprobe_child_sessions(&mut self) -> ChildSessionClassification {
+            self.events.push("reprobe");
+            self.reprobe.clone()
+        }
+
+        fn launch_child_session(&mut self) -> Result<(), String> {
+            self.events.push("launch");
+            self.launch_result.clone()
+        }
+
+        fn shutdown_child_session(&mut self) {
+            self.events.push("shutdown");
+        }
+    }
+
+    fn lifecycle_ready() -> ChildSessionLifecycle<RecordingLifecyclePort> {
+        ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::Ready),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready)),
+        )
+    }
+
     #[test]
     fn initial_phase_follows_capability_and_unverified_home_gate() {
         assert_eq!(
@@ -1886,4 +2166,226 @@ mod tests {
         let session_id = current_session_id().expect("ProcessIdToSessionId should succeed");
         assert_ne!(session_id, u32::MAX);
     }
+
+
+    #[test]
+    fn enable_with_opt_in_is_the_only_gated_wts_enable_seam() {
+        let mut unsupported = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::Unsupported),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready)),
+        );
+        assert_eq!(
+            unsupported.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::UnsupportedHost
+        );
+        assert!(unsupported.port().events.is_empty());
+        assert_eq!(unsupported.phase(), ChildSessionBackendPhase::Unsupported);
+
+        let mut disabled = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::ProbeOnly),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready)),
+        );
+        assert_eq!(
+            disabled.enable_with_opt_in(ChildSessionLaunchOptIn::default()).unwrap_err().code,
+            LaunchGateCode::OptInRequired
+        );
+        assert!(disabled.port().events.is_empty(), "denied opt-in must never call WTSEnableChildSessions");
+
+        let mut failing = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::ProbeOnly),
+            RecordingLifecyclePort { enable_result: false, ..RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready)) },
+        );
+        assert_eq!(
+            failing.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::ChildSessionsDisabled
+        );
+        assert_eq!(failing.port().events, vec!["enable"]);
+        assert_eq!(failing.phase(), ChildSessionBackendPhase::Disabled);
+
+        let mut enabled = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::ProbeOnly),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready)),
+        );
+        assert_eq!(enabled.enable_with_opt_in(launch_opt_in()).unwrap(), ChildSessionBackendPhase::Ready);
+        assert_eq!(enabled.port().events, vec!["enable", "reprobe"]);
+        assert!(enabled.backend().child_sessions_enabled());
+        assert_eq!(enabled.phase(), ChildSessionBackendPhase::Ready);
+        // Enabling is only legal from Disabled; Ready is already enabled and never re-calls WTS.
+        assert_eq!(
+            enabled.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(enabled.port().events, vec!["enable", "reprobe"]);
+    }
+
+    #[test]
+    fn lifecycle_request_launch_gates_before_side_effect_and_rejects_duplicate_launch() {
+        let mut lifecycle = lifecycle_ready();
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::TransportUnreachable
+        );
+        assert!(lifecycle.port().events.is_empty());
+        assert_eq!(lifecycle.launch_attempts(), 0);
+
+        lifecycle.record_transport_probe(true).unwrap();
+        assert_eq!(
+            lifecycle.request_launch(ChildSessionLaunchOptIn::default()).unwrap_err().code,
+            LaunchGateCode::OptInRequired
+        );
+        assert!(lifecycle.port().events.is_empty(), "opt-in denial must happen before any port call");
+
+        lifecycle.request_launch(launch_opt_in()).unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Launching);
+        assert_eq!(lifecycle.launch_attempts(), 1);
+        assert_eq!(lifecycle.port().events, vec!["launch"]);
+        assert_eq!(lifecycle.port().count("enable"), 0, "request_launch never calls WTSEnableChildSessions");
+        assert!(lifecycle.host_resources_open());
+
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(lifecycle.launch_attempts(), 1, "duplicate launch must not increment attempts");
+        assert_eq!(lifecycle.port().events, vec!["launch"], "duplicate launch must not call the port twice");
+
+        lifecycle.on_session_attached(attach_evidence(7)).unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Active);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::ChildSession);
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        lifecycle.on_keepalive(false).unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Degraded);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(lifecycle.launch_attempts(), 1);
+        assert_eq!(lifecycle.port().events, vec!["launch"]);
+    }
+
+    #[test]
+    fn lifecycle_launch_port_failure_falls_back_and_cleans_partial_host_once() {
+        let mut port = RecordingLifecyclePort::new(classification(ChildSessionCapability::Ready));
+        port.launch_result = Err("headless client could not start".to_string());
+        let mut lifecycle = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::Ready),
+            port,
+        );
+        lifecycle.record_transport_probe(true).unwrap();
+        let error = lifecycle.request_launch(launch_opt_in()).unwrap_err();
+        assert_eq!(error.code, LaunchGateCode::LaunchFailed);
+        assert_eq!(serde_json::to_value(error.code).unwrap(), "launch_failed");
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Fallback);
+        assert!(lifecycle.phase().is_terminal());
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(lifecycle.session_id(), None);
+        assert!(!lifecycle.host_resources_open());
+        assert_eq!(lifecycle.launch_attempts(), 1);
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+
+        assert!(lifecycle.shutdown("launch failure cleanup"));
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Stopped);
+        assert_eq!(lifecycle.port().count("shutdown"), 1, "shutdown must not double-clean the failed launch");
+        assert!(!lifecycle.shutdown("again"));
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+    }
+
+    #[test]
+    fn abnormal_disconnect_degrades_then_shutdown_cleans_to_terminal_once() {
+        let mut lifecycle = lifecycle_ready();
+        lifecycle.record_transport_probe(true).unwrap();
+        lifecycle.request_launch(launch_opt_in()).unwrap();
+        lifecycle.on_session_attached(attach_evidence(7)).unwrap();
+        assert_eq!(lifecycle.port().events, vec!["launch"]);
+        assert!(lifecycle.host_resources_open());
+
+        lifecycle.on_transport_disconnected().unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Degraded);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(lifecycle.session_id(), Some(7));
+        assert_eq!(lifecycle.port().count("shutdown"), 0, "reconnect window stays open until exhaustion/shutdown");
+        lifecycle.on_transport_disconnected().unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Degraded);
+
+        assert!(lifecycle.shutdown("user shutdown after disconnect"));
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Stopped);
+        assert_eq!(lifecycle.session_id(), None);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(lifecycle.status().session_attached, false);
+        assert!(!lifecycle.backend().transport_reachable());
+        assert!(!lifecycle.host_resources_open());
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+        assert_eq!(lifecycle.status().reason.as_deref(), Some("user shutdown after disconnect"));
+
+        assert!(!lifecycle.shutdown("duplicate shutdown"));
+        assert_eq!(lifecycle.port().count("shutdown"), 1, "shutdown must be idempotent");
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+    }
+
+    #[test]
+    fn shutdown_from_active_immediately_reaches_terminal_and_closes_host_once() {
+        let mut lifecycle = lifecycle_ready();
+        lifecycle.record_transport_probe(true).unwrap();
+        lifecycle.request_launch(launch_opt_in()).unwrap();
+        lifecycle.on_session_attached(attach_evidence(7)).unwrap();
+        assert!(lifecycle.shutdown("user requested stop"));
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Stopped);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(lifecycle.session_id(), None);
+        assert!(!lifecycle.backend().transport_reachable());
+        assert!(!lifecycle.host_resources_open());
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+        assert!(!lifecycle.shutdown("again"));
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+    }
+
+    #[test]
+    fn reconnect_exhaustion_closes_host_once_and_stays_on_main_session_route() {
+        let mut lifecycle = lifecycle_ready();
+        lifecycle.record_transport_probe(true).unwrap();
+        lifecycle.request_launch(launch_opt_in()).unwrap();
+        lifecycle.on_session_attached(attach_evidence(7)).unwrap();
+        lifecycle.on_transport_disconnected().unwrap();
+        lifecycle.on_reconnect_exhausted().unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Fallback);
+        assert_eq!(lifecycle.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(lifecycle.session_id(), None);
+        assert!(!lifecycle.host_resources_open());
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+        assert_eq!(lifecycle.port().count("shutdown"), 1);
+
+        assert!(lifecycle.shutdown("session lost"));
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Stopped);
+        assert_eq!(lifecycle.port().count("shutdown"), 1, "exhausted host was already cleaned");
+        assert_eq!(lifecycle.port().events, vec!["launch", "shutdown"]);
+    }
+
+    #[test]
+    fn backend_shutdown_and_disconnect_are_fail_closed_aliases() {
+        let mut backend = attached_backend();
+        backend.on_transport_disconnected().unwrap();
+        assert_eq!(backend.phase(), ChildSessionBackendPhase::Degraded);
+        assert_eq!(backend.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(backend.session_id(), Some(7));
+        assert!(backend.shutdown("shutdown after disconnect"));
+        assert_eq!(backend.phase(), ChildSessionBackendPhase::Stopped);
+        assert_eq!(backend.session_id(), None);
+        assert!(!backend.transport_reachable());
+        assert_eq!(backend.route_tier(), ChildSessionRouteTier::MainSessionUia);
+        assert!(backend.phase().is_terminal());
+        assert!(!backend.shutdown("again"));
+    }
+
 }
