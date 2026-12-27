@@ -15,10 +15,13 @@
 //!     but its Rust bindings need a native C build/link step and add a much
 //!     heavier build-matrix dependency; it is the natural next backend behind
 //!     the same trait if pdfium's text quality proves insufficient.
-//!   * Chosen first: `pdfium-render` behind the optional `pdfium` cargo
-//!     feature; `lopdf` stays the default/fallback so default and CI builds
-//!     never need the native library. `INFRAME_PDF_ENGINE=auto|pdfium|lopdf`
-//!     selects at runtime and `INFRAME_PDFIUM_LIBRARY` overrides the DLL path.
+//!   * Chosen first: `pdfium-render` is enabled by default through the
+//!     `pdfium` cargo feature (dynamic libloading, so no native SDK is needed
+//!     to build). `INFRAME_PDF_ENGINE=auto` (default) probes the runtime
+//!     library; absent `pdfium.dll` or a probe failure falls back to lopdf
+//!     cleanly. `INFRAME_PDF_ENGINE=lopdf` is the pure-Rust kill switch and
+//!     `INFRAME_PDFIUM_LIBRARY` overrides the DLL path. `--no-default-features`
+//!     remains a valid offline build.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -142,6 +145,102 @@ enum PdfEngineChoice {
     Pdfium,
 }
 
+impl PdfEngineChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Lopdf => "lopdf",
+            Self::Pdfium => "pdfium",
+        }
+    }
+}
+
+/// Stable code carried by the one-time degraded-backend warning and status.
+pub const PDF_BACKEND_UNAVAILABLE_CODE: &str = "pdf_backend_unavailable";
+
+/// Optional, degraded-only observe observability (#132). Healthy observe
+/// responses carry no `pdfBackend` field; see `observe_pdf_backend_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfBackendStatus {
+    /// `INFRAME_PDF_ENGINE` selection after default/unknown normalization.
+    pub requested: String,
+    /// The engine actually serving document text now: `pdfium` or `lopdf`.
+    pub active: String,
+    /// True only when PDFium's dynamic library loaded successfully.
+    pub loaded: bool,
+    /// Present when a requested/auto PDFium path degraded to lopdf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PdfBackendStatus {
+    /// A fallback from auto/pdfium to lopdf is the only degraded state; an
+    /// explicit `lopdf` kill-switch choice is healthy and stays off the wire.
+    pub fn is_degraded(&self) -> bool {
+        self.active == "lopdf" && self.requested != "lopdf"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfActiveBackend {
+    Lopdf,
+    Pdfium,
+}
+
+impl PdfActiveBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lopdf => "lopdf",
+            Self::Pdfium => "pdfium",
+        }
+    }
+}
+
+/// Pure engine-choice decision, separated from the OS/DLL probe so the
+/// auto-fallback truth table is unit-testable without a real pdfium.dll.
+/// `probe_ok` is ignored for an explicit lopdf kill switch (no probe).
+fn choose_pdf_backend(
+    choice: PdfEngineChoice,
+    probe_ok: bool,
+) -> (PdfActiveBackend, PdfBackendStatus) {
+    let requested = choice.as_str().to_string();
+    if choice == PdfEngineChoice::Lopdf {
+        return (
+            PdfActiveBackend::Lopdf,
+            PdfBackendStatus {
+                requested,
+                active: PdfActiveBackend::Lopdf.as_str().to_string(),
+                loaded: false,
+                reason: None,
+            },
+        );
+    }
+    if probe_ok {
+        (
+            PdfActiveBackend::Pdfium,
+            PdfBackendStatus {
+                requested,
+                active: PdfActiveBackend::Pdfium.as_str().to_string(),
+                loaded: true,
+                reason: None,
+            },
+        )
+    } else {
+        (
+            PdfActiveBackend::Lopdf,
+            PdfBackendStatus {
+                requested,
+                active: PdfActiveBackend::Lopdf.as_str().to_string(),
+                loaded: false,
+                reason: Some(format!(
+                    "{PDF_BACKEND_UNAVAILABLE_CODE}: pdfium library unavailable; using lopdf"
+                )),
+            },
+        )
+    }
+}
+
 /// Parses `INFRAME_PDF_ENGINE`: "lopdf" / "pdfium" / "auto" (case-insensitive,
 /// surrounding whitespace ignored). Absent or unknown values mean auto so a
 /// typo never breaks text extraction.
@@ -153,17 +252,34 @@ fn pdf_engine_choice(raw: Option<&str>) -> PdfEngineChoice {
     }
 }
 
+struct SelectedPdfBackend {
+    backend: Box<dyn PdfBackend>,
+    status: PdfBackendStatus,
+}
+
+/// Process-wide selected backend + the first-probe status. The environment
+/// override is read once; restart the daemon to switch engines.
+static PDF_BACKEND_SELECTION: OnceLock<SelectedPdfBackend> = OnceLock::new();
+
+fn selected_pdf_backend() -> &'static SelectedPdfBackend {
+    PDF_BACKEND_SELECTION.get_or_init(select_pdf_backend)
+}
+
 /// Process-wide backend selection for builds without the pdfium feature.
 #[cfg(not(feature = "pdfium"))]
-fn select_pdf_backend() -> Box<dyn PdfBackend> {
-    if pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref())
-        == PdfEngineChoice::Pdfium
-    {
+fn select_pdf_backend() -> SelectedPdfBackend {
+    let choice = pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref());
+    let (_, mut status) = choose_pdf_backend(choice, false);
+    if choice != PdfEngineChoice::Lopdf {
+        status.reason = Some(format!(
+            "{PDF_BACKEND_UNAVAILABLE_CODE}: this build has no `pdfium` feature; using lopdf"
+        ));
         tracing::warn!(
-            "INFRAME_PDF_ENGINE=pdfium requested, but this build has no `pdfium` feature; using lopdf"
+            code = PDF_BACKEND_UNAVAILABLE_CODE,
+            "pdf backend unavailable (build has no `pdfium` feature); using lopdf"
         );
     }
-    Box::new(LopdfBackend)
+    SelectedPdfBackend { backend: Box::new(LopdfBackend), status }
 }
 
 /// Process-wide backend selection for feature-enabled builds. pdfium is
@@ -171,25 +287,57 @@ fn select_pdf_backend() -> Box<dyn PdfBackend> {
 /// lopdf backend is used. A successfully loaded pdfium still falls back per
 /// document through `FallbackBackend`.
 #[cfg(feature = "pdfium")]
-fn select_pdf_backend() -> Box<dyn PdfBackend> {
+fn select_pdf_backend() -> SelectedPdfBackend {
     let choice = pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref());
     if choice == PdfEngineChoice::Lopdf {
-        return Box::new(LopdfBackend);
+        let (_, status) = choose_pdf_backend(choice, false);
+        return SelectedPdfBackend { backend: Box::new(LopdfBackend), status };
     }
     match pdfium_backend::PdfiumBackend::new() {
-        Some(pdfium) => Box::new(FallbackBackend::new(
-            Arc::new(pdfium),
-            Arc::new(LopdfBackend),
-        )),
-        None => Box::new(LopdfBackend),
+        Ok(pdfium) => {
+            let (_, status) = choose_pdf_backend(choice, true);
+            SelectedPdfBackend {
+                backend: Box::new(FallbackBackend::new(
+                    Arc::new(pdfium),
+                    Arc::new(LopdfBackend),
+                )),
+                status,
+            }
+        }
+        Err(error) => {
+            let (_, mut status) = choose_pdf_backend(choice, false);
+            status.reason = Some(format!("{PDF_BACKEND_UNAVAILABLE_CODE}: {error}"));
+            tracing::warn!(
+                code = PDF_BACKEND_UNAVAILABLE_CODE,
+                error = %error,
+                "pdfium backend unavailable; using lopdf"
+            );
+            SelectedPdfBackend { backend: Box::new(LopdfBackend), status }
+        }
     }
 }
 
 /// Process-wide selected PDF backend. The `INFRAME_PDF_ENGINE` override is
 /// read once; restart the daemon to switch engines.
 fn default_pdf_backend() -> &'static dyn PdfBackend {
-    static BACKEND: OnceLock<Box<dyn PdfBackend>> = OnceLock::new();
-    BACKEND.get_or_init(select_pdf_backend).as_ref()
+    selected_pdf_backend().backend.as_ref()
+}
+
+/// Snapshot of the first-probe backend choice. Calling this initializes the
+/// process-wide selection; healthy choices are not copied to observe.
+pub fn pdf_backend_status() -> &'static PdfBackendStatus {
+    &selected_pdf_backend().status
+}
+
+/// Optional observe attachment: only a real auto/pdfium->lopdf degradation is
+/// copied onto the wire. Returns None before any PDF text call initializes the
+/// selection, and None for healthy/auto/pdfium or explicit lopdf.
+pub fn observe_pdf_backend_status() -> Option<PdfBackendStatus> {
+    let selection = PDF_BACKEND_SELECTION.get()?;
+    selection
+        .status
+        .is_degraded()
+        .then(|| selection.status.clone())
 }
 
 /// pdfium-render backend (issue #132), compiled only with `--features pdfium`.
@@ -237,14 +385,8 @@ mod pdfium_backend {
     pub(super) struct PdfiumBackend;
 
     impl PdfiumBackend {
-        pub(super) fn new() -> Option<Self> {
-            match shared_pdfium() {
-                Ok(_) => Some(Self),
-                Err(err) => {
-                    tracing::warn!("pdfium backend unavailable ({err}); using lopdf");
-                    None
-                }
-            }
+        pub(super) fn new() -> Result<Self, String> {
+            shared_pdfium().map(|_| Self)
         }
     }
 
@@ -936,6 +1078,62 @@ mod tests {
             PdfEngineChoice::Auto,
             "unknown names must not break extraction"
         );
+    }
+
+    #[test]
+    fn choose_pdf_backend_truth_table_covers_auto_success_fallback_and_explicit_choices() {
+        let (active, auto_fallback) = choose_pdf_backend(PdfEngineChoice::Auto, false);
+        assert_eq!(active, PdfActiveBackend::Lopdf);
+        assert_eq!(auto_fallback.requested, "auto");
+        assert_eq!(auto_fallback.active, "lopdf");
+        assert!(!auto_fallback.loaded);
+        assert!(auto_fallback.is_degraded());
+        assert!(auto_fallback.reason.as_deref().unwrap().contains(PDF_BACKEND_UNAVAILABLE_CODE));
+
+        let (active, auto_ok) = choose_pdf_backend(PdfEngineChoice::Auto, true);
+        assert_eq!(active, PdfActiveBackend::Pdfium);
+        assert_eq!(auto_ok.requested, "auto");
+        assert_eq!(auto_ok.active, "pdfium");
+        assert!(auto_ok.loaded);
+        assert!(!auto_ok.is_degraded());
+        assert!(auto_ok.reason.is_none());
+
+        // An explicit lopdf kill switch ignores `probe_ok`: it must not probe PDFium.
+        for probe_ok in [true, false] {
+            let (active, status) = choose_pdf_backend(PdfEngineChoice::Lopdf, probe_ok);
+            assert_eq!(active, PdfActiveBackend::Lopdf);
+            assert_eq!(status.requested, "lopdf");
+            assert_eq!(status.active, "lopdf");
+            assert!(!status.loaded);
+            assert!(!status.is_degraded());
+            assert!(status.reason.is_none());
+        }
+
+        let (active, explicit_missing) = choose_pdf_backend(PdfEngineChoice::Pdfium, false);
+        assert_eq!(active, PdfActiveBackend::Lopdf);
+        assert_eq!(explicit_missing.requested, "pdfium");
+        assert_eq!(explicit_missing.active, "lopdf");
+        assert!(explicit_missing.is_degraded());
+        assert!(explicit_missing.reason.as_deref().unwrap().contains(PDF_BACKEND_UNAVAILABLE_CODE));
+    }
+
+    #[test]
+    fn pdf_backend_status_roundtrips_camel_case_and_omits_reason_when_healthy() {
+        let (_, degraded) = choose_pdf_backend(PdfEngineChoice::Auto, false);
+        let value = serde_json::to_value(&degraded).unwrap();
+        assert_eq!(value["requested"], "auto");
+        assert_eq!(value["active"], "lopdf");
+        assert_eq!(value["loaded"], false);
+        assert!(value["reason"].as_str().unwrap().contains(PDF_BACKEND_UNAVAILABLE_CODE));
+        let roundtrip: PdfBackendStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, degraded);
+
+        let (_, healthy) = choose_pdf_backend(PdfEngineChoice::Auto, true);
+        let value = serde_json::to_value(&healthy).unwrap();
+        assert_eq!(value["requested"], "auto");
+        assert_eq!(value["active"], "pdfium");
+        assert_eq!(value["loaded"], true);
+        assert!(value.get("reason").is_none(), "healthy status serializes no reason field");
     }
 
     struct StubDocument {

@@ -1110,7 +1110,7 @@ pub struct DcompPipeline {
     context: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     /// Shared per-DPI DirectWrite text-format cache (issue #129 P1).
-    text_formats: TextFormatCache,
+    text_formats: std::rc::Rc<TextFormatCache>,
     width: u32,
     height: u32,
     frame_bitmap: Option<ID2D1Bitmap1>,
@@ -1430,7 +1430,8 @@ impl DcompPipeline {
             };
             let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_formats = TextFormatCache::new(dwrite);
+            let text_formats =
+                crate::text_format_cache::shared_overlay_text_formats(&dwrite);
             let _ = text_formats.format_for_dpi(dpi);
             tracing::info!("DirectComposition/DXGI/Direct2D overlay pipeline initialized");
 

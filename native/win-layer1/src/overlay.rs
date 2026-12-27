@@ -2,6 +2,7 @@ use crate::protocol::{
     ImagePayload, LeaderPoint, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor,
     PaintOperation, Rect,
 };
+use std::rc::Rc;
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
@@ -2645,7 +2646,7 @@ mod platform {
         /// Lazily created overlay-thread DirectWrite measure cache for the
         /// candidate strip. Initialized only on the first active candidate
         /// measurement; the idle / empty-candidate path never allocates it.
-        static CANDIDATE_TEXT_FORMATS: std::cell::RefCell<Option<crate::text_format_cache::TextFormatCache>> =
+        static CANDIDATE_TEXT_FORMATS: std::cell::RefCell<Option<Rc<crate::text_format_cache::TextFormatCache>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -2666,7 +2667,7 @@ mod platform {
             let mut slot = slot.borrow_mut();
             if slot.is_none() {
                 let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
-                *slot = Some(crate::text_format_cache::TextFormatCache::new(factory));
+                *slot = Some(crate::text_format_cache::shared_overlay_text_formats(&factory));
             }
             slot.as_ref()?.measure_text_width_px(dpi, size_dips, weight, text)
         })

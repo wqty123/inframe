@@ -652,6 +652,13 @@ export interface NativeObserveResult {
     readonly mouseForwardDrops: number;
     readonly criticalFallbackEnqueues?: number;
   };
+  /** #132: degraded-only PDF backend status; absent when healthy or explicit lopdf. */
+  readonly pdfBackend?: {
+    readonly requested: 'auto' | 'lopdf' | 'pdfium';
+    readonly active: 'pdfium' | 'lopdf';
+    readonly loaded: boolean;
+    readonly reason?: string;
+  };
 }
 
 export interface NativeWindowInfo {
