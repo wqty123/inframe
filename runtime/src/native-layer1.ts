@@ -646,6 +646,12 @@ export interface NativeObserveResult {
    * field is then omitted entirely); never carries bitmap bytes in JSON.
    */
   readonly streamEvents?: readonly NativeCaptureStreamEvent[];
+  /** ADR-13: hook outbox/mouse-forward drop counters. Only present when nonzero. */
+  readonly inputHealth?: {
+    readonly outboxDrops: number;
+    readonly mouseForwardDrops: number;
+    readonly criticalFallbackEnqueues?: number;
+  };
 }
 
 export interface NativeWindowInfo {

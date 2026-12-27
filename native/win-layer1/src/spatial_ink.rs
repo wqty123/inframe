@@ -54,6 +54,11 @@ pub use crate::claims::INK_IDLE_TTL_MS;
 static INK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Monotonic activation stamp for diagnostics/stale-state sweeps.
 static INK_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// Set when a non-critical ink message was dropped (outbox contention/capacity).
+/// A silently missing key makes the page and native forwarding state diverge, so
+/// the next ink_active() fails open and tears the grab down instead of swallowing
+/// more keystrokes. Default false (no behaviour change on the healthy path).
+static INK_DESYNC: AtomicBool = AtomicBool::new(false);
 
 /// Last Shift state mirrored to the page as a synthetic VK 16 transition.
 #[cfg(windows)]
@@ -66,6 +71,14 @@ static INK_SHIFT_REPORTED: AtomicBool = AtomicBool::new(false);
 static FOCUS_IS_EDITABLE: AtomicBool = AtomicBool::new(true);
 
 pub fn ink_active() -> bool {
+    if INK_DESYNC.swap(false, Ordering::AcqRel) {
+        // Lost at least one ink_key/activation message: do not keep intercepting keys
+        // against a page whose text buffer is now behind. End ink and make the next
+        // keystroke go to the underlying host.
+        ink_set_active(false);
+        let _ = crate::webview2_layer::queue_static_json_classified(INK_DEACTIVATE_JSON, true);
+        return false;
+    }
     if crate::claims::ink_active() {
         return true;
     }
@@ -689,6 +702,9 @@ pub fn ink_should_open_anchor(x: i32, y: i32) -> bool {
 }
 
 pub fn ink_set_active(active: bool) {
+    // Any explicit lifecycle transition consumes a pending desync marker; a fresh
+    // activation must not inherit a failed forward from the previous block.
+    INK_DESYNC.store(false, Ordering::Release);
     if active {
         INK_ACTIVE.store(true, Ordering::Release);
         INK_SINCE_MS.store(crate::input_preemption::now_ms(), Ordering::Relaxed);
@@ -701,6 +717,15 @@ pub fn ink_set_active(active: bool) {
         // window-region reservation and repaint so the overlay region shrinks back.
         ink_clear_points();
         crate::overlay::request_repaint();
+    }
+}
+
+/// Forward one non-critical ink JSON message. A drop (outbox lock contention or
+/// capacity) means native and page ink state diverged; mark the next ink_active()
+/// to fail open and teardown so we never silently keep swallowing keys.
+fn enqueue_ink_message(json: String) {
+    if !crate::webview2_layer::queue_json_classified(json, false) {
+        INK_DESYNC.store(true, Ordering::Release);
     }
 }
 
@@ -1068,7 +1093,7 @@ pub fn ink_activate_at(x: i32, y: i32) {
         crate::input_preemption::ink_trigger_mode_wire(),
         foreground_host_hwnd(),
     );
-    crate::webview2_layer::queue_json_classified(message.to_string(), false);
+    enqueue_ink_message(message.to_string());
     // A modifier held before activation predates the page's key tracking: push
     // the real Shift state right after the activation message (FIFO outbox).
     force_report_shift();
@@ -1121,7 +1146,7 @@ fn shift_state_for(vk: u32, down: bool) -> bool {
 #[cfg(windows)]
 fn report_shift(state: bool) {
     if INK_SHIFT_REPORTED.swap(state, Ordering::Relaxed) != state {
-        crate::webview2_layer::queue_json_classified(
+        enqueue_ink_message(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": 16u32,
@@ -1129,7 +1154,6 @@ fn report_shift(state: bool) {
                 "ctrl": ctrl_state_down(),
             })
             .to_string(),
-            false,
         );
     }
 }
@@ -1162,7 +1186,7 @@ pub fn ink_forward_key(vk: u32, down: bool) {
             return;
         }
         ink_track_line_width(vk, down, shift);
-        crate::webview2_layer::queue_json_classified(
+        enqueue_ink_message(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": vk,
@@ -1171,13 +1195,12 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "ctrl": ctrl_state_down(),
             })
             .to_string(),
-            false,
         );
     }
     #[cfg(not(windows))]
     {
         ink_track_line_width(vk, down, false);
-        crate::webview2_layer::queue_json_classified(
+        enqueue_ink_message(
             serde_json::json!({
                 "kind": "ink_key",
                 "vk": vk,
@@ -1185,7 +1208,6 @@ pub fn ink_forward_key(vk: u32, down: bool) {
                 "ctrl": false,
             })
             .to_string(),
-            false,
         );
     }
 }
@@ -1765,6 +1787,36 @@ mod tests {
         assert!(text_widths.iter().all(|w| *w == 120));
         ink_set_active(false);
         set_candidate_snapshot(None);
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn dropped_ink_key_sets_desync_and_next_ink_active_fails_open() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        crate::webview2_layer::debug_clear_outbox_for_tests();
+        let _ = ink_clear_points();
+        ink_set_active(true);
+        assert!(ink_active());
+        // Fill the non-critical outbox so the next ink_key is dropped by the normal
+        // capacity policy (simulating contention/capacity failure on the hook path).
+        for i in 0..crate::webview2_layer::OUTBOX_CAPACITY_FOR_TESTS + 8 {
+            let _ = crate::webview2_layer::queue_json_classified(
+                format!(r#"{{"kind":"ink_key","keep":{i}}}"#),
+                false,
+            );
+        }
+        assert!(!INK_DESYNC.load(Ordering::Acquire));
+        ink_forward_key(65, true);
+        assert!(INK_DESYNC.load(Ordering::Acquire), "a dropped ink_key must mark desync");
+        assert!(
+            !ink_active(),
+            "desynced ink must fail open so subsequent keys are not swallowed"
+        );
+        assert!(!crate::claims::ink_active(), "desync exit must release the ink claim");
+        assert!(ink_region_rects().is_empty(), "desync exit must drop window-region reservations");
+        ink_set_active(false);
+        crate::webview2_layer::debug_clear_outbox_for_tests();
         crate::claims::debug_reset();
     }
 }

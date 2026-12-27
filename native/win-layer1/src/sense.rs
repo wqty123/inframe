@@ -28,6 +28,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         stream_events: Vec::new(),
         qpc_ticks: None,
         qpc_freq_hz: None,
+        input_health: None,
     }
 }
 
