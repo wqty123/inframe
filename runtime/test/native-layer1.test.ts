@@ -42,6 +42,12 @@ import {
   chooseWhitespaceRect,
   inferStableHostKey,
   layer1SceneCandidates,
+  SHARED_MEMORY_KIND_AND_FLAGS_OFFSET,
+  SHARED_MEMORY_MAGIC,
+  SHARED_MEMORY_SEQLOCK_OFFSET,
+  SHARED_MEMORY_VERSION,
+  clearSharedMemoryMappingCache,
+  setSharedMemoryKernel32ApiForTests,
   type Layer1Rpc,
   type NativeObserveResult,
 } from '../src/index.js';
@@ -248,18 +254,41 @@ describe('Windows Layer 1 IPC runtime client', () => {
     const durableAfterRelease = runtime.spatialLayerFS.status('screen')?.entries.find((entry) => entry.entryId === 'volume');
     assert.equal(durableAfterRelease?.op.op === 'upsert' && durableAfterRelease.op.semantics?.parameters?.value, 0.6);
 
-    await connector.paint({
-      op: 'upsert', id: 'portal', rect: { x: 300, y: 100, width: 20, height: 20 }, kind: 'image_patch', content: 'portal',
-      semantics: { role: 'portal', sourceRect: { x: 10, y: 10, width: 20, height: 20 } },
+    const portalMemory = new ArrayBuffer(64);
+    const portalDv = new DataView(portalMemory);
+    portalDv.setUint32(0, SHARED_MEMORY_MAGIC, true);
+    portalDv.setUint32(4, SHARED_MEMORY_VERSION, true);
+    portalDv.setUint32(8, 1, true);
+    portalDv.setUint32(12, 1, true);
+    portalDv.setUint32(24, 0, true);
+    portalDv.setBigUint64(28, 1n, true);
+    portalDv.setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 2, true);
+    portalDv.setUint32(SHARED_MEMORY_KIND_AND_FLAGS_OFFSET, 4, true);
+    clearSharedMemoryMappingCache();
+    setSharedMemoryKernel32ApiForTests({
+      view: (_address, size) => { assert.equal(size, portalMemory.byteLength); return portalMemory; },
+      OpenFileMappingW: () => 1,
+      MapViewOfFile: () => 0x3900,
+      UnmapViewOfFile: () => 1,
+      CloseHandle: () => 1,
     });
-    const entriesBeforeRefresh = runtime.spatialLayerFS.status('screen')?.entries.length ?? 0;
-    pointer = undefined;
-    await connector.syncOnce();
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(captureRois.at(-1), { x: 10, y: 10, width: 20, height: 20 });
-    assert.equal(runtime.overlay.get('portal')?.image?.format, 'bgra8');
-    assert.equal(runtime.spatialLayerFS.status('screen')?.entries.length, entriesBeforeRefresh);
+    try {
+      await connector.paint({
+        op: 'upsert', id: 'portal', rect: { x: 300, y: 100, width: 20, height: 20 }, kind: 'image_patch', content: 'portal',
+        semantics: { role: 'portal', sourceRect: { x: 10, y: 10, width: 20, height: 20 } },
+      });
+      const entriesBeforeRefresh = runtime.spatialLayerFS.status('screen')?.entries.length ?? 0;
+      pointer = undefined;
+      await connector.syncOnce();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(captureRois.at(-1), { x: 10, y: 10, width: 20, height: 20 });
+      assert.equal(runtime.overlay.get('portal')?.image?.format, 'bgra8');
+      assert.equal(runtime.spatialLayerFS.status('screen')?.entries.length, entriesBeforeRefresh);
+    } finally {
+      clearSharedMemoryMappingCache();
+      setSharedMemoryKernel32ApiForTests(null);
+    }
     await runtime.stop();
   });
 

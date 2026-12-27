@@ -796,7 +796,13 @@ export interface LocalSlaObservation {
    * the original unadapted operation was applied and dispatched instead.
    */
   readonly preparePaintTimedOut?: boolean;
+  /** Legacy combined paint sink exceeded the remaining hard SLA; original op applied, sink stays in background. */
+  readonly legacyPaintSinkTimedOut?: boolean;
 }
+
+/// Reserved out of an observe wait so the synchronous runtime.observe response
+/// shaping always has headroom inside the 10s hard interactive SLA (ADR-15b).
+export const OBSERVE_RESPONSE_RESERVE_MS = 250;
 
 export interface InframeMcpServerOptions {
   readonly serverName?: string;
@@ -841,7 +847,7 @@ function observeLocalSla(
   tool: LocalSlaToolName,
   startedAt: number,
   observer: ((observation: LocalSlaObservation) => void) | undefined,
-  diagnostics?: { readonly preparePaintTimedOut?: boolean },
+  diagnostics?: { readonly preparePaintTimedOut?: boolean; readonly legacyPaintSinkTimedOut?: boolean },
 ): void {
   if (!observer) return;
   const guard = runtime.slaGuard;
@@ -856,6 +862,7 @@ function observeLocalSla(
       hardSlaMs: guard.hardSlaMs,
       withinHardSla: !guard.exceedsHardSla(elapsedMs),
       ...(diagnostics?.preparePaintTimedOut ? { preparePaintTimedOut: true } : {}),
+      ...(diagnostics?.legacyPaintSinkTimedOut ? { legacyPaintSinkTimedOut: true } : {}),
     });
   } catch {
     // Diagnostics must never change a tool response or mask the real failure.
@@ -1487,7 +1494,9 @@ export function registerInframeMcpTools(
       let waitMs = requestedWaitMs;
       let uiWaitMs = requestedUiWaitMs;
       if (!allowLongPoll && (waitMs > 0 || uiWaitMs > 0)) {
-        const remainingMs = Math.max(0, runtime.slaGuard.hardSlaMs - runtime.slaGuard.elapsedSince(startedAt));
+        // Keep headroom for the synchronous runtime.observe shaping that follows the
+        // wait (ADR-15b): clamp to the remaining hard SLA minus a fixed reserve.
+        const remainingMs = Math.max(0, runtime.slaGuard.remainingHardMs(startedAt) - OBSERVE_RESPONSE_RESERVE_MS);
         waitMs = Math.min(waitMs, remainingMs);
         uiWaitMs = Math.min(uiWaitMs, remainingMs);
       }
@@ -1593,10 +1602,23 @@ export function registerInframeMcpTools(
       }
       // Legacy combined sink (adapt + dispatch): await it so the runtime receives the
       // adapted op, then apply via the zero-copy fast path and return the slim ack.
-      const sunk = await dispatchPaintToSink(paintOp);
-      const effectiveOp = (sunk ?? paintOp) as PaintOp;
+      // ADR-15a: bound that wait by the remaining hard SLA; on timeout apply the
+      // original op and leave the already-started sink in the background (withDeadline
+      // keeps a rejection handler) so the ack can never hang on a wedged native call.
+      const remainingMs = runtime.slaGuard.remainingHardMs(startedAt);
+      const sinkPromise = dispatchPaintToSink(paintOp);
+      const sinkOutcome = await withDeadline(sinkPromise, remainingMs, { clock: runtime.slaGuard.clock });
+      const legacyTimedOut = sinkOutcome.status === 'timed_out';
+      if (legacyTimedOut) {
+        console.warn(`[inframe.mcp] legacy paint sink exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
+      }
+      const effectiveOp = (
+        sinkOutcome.status === 'completed' ? (sinkOutcome.value ?? paintOp) : paintOp
+      ) as PaintOp;
       const ack = runtime.paintFast(effectiveOp, nowTs);
-      observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation);
+      observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation, {
+        ...(legacyTimedOut ? { legacyPaintSinkTimedOut: true } : {}),
+      });
       return jsonToolResult(ack as unknown as Record<string, unknown>);
       });
     },
@@ -1955,6 +1977,10 @@ export function registerInframeMcpTools(
     },
     async (query) => {
       const startedAt = runtime.slaGuard.now();
+      // ADR-15c: recall is a synchronous local ledger read. A timer/race around a
+      // sync call cannot preempt it (the event loop cannot fire mid-stack), so we
+      // deliberately add no fake withDeadline/race wrapper. The bounded Round39 SLA
+      // observation below still records every call, including those past the hard SLA.
       const entries = [...runtime.recall(query)];
       observeLocalSla(runtime, 'inframe.recall', startedAt, options.onLocalSlaObservation);
       return jsonToolResult({ entries });

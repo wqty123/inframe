@@ -286,19 +286,19 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     assert.equal(observeTool.inputSchema.properties.waitForVoiceMs.maximum, 30_000);
 
     await callTool(handle.url, 2, 'inframe.observe', { waitForVoiceMs: 5000 });
-    assert.deepEqual(voiceWaits, [500]);
+    assert.deepEqual(voiceWaits, [250]);
     assert.equal(uiWaits.length, 0);
     assert.equal(observations.length, 0);
     assert.ok(nowCallsAtFirstWait > 0, 'startedAt must be sampled before the wait begins');
     assert.equal(sawLongPollInRequest, false);
 
     await callTool(handle.url, 3, 'inframe.observe', { waitForUiEventMs: 4000 });
-    assert.deepEqual(uiWaits, [500]);
+    assert.deepEqual(uiWaits, [250]);
     assert.equal(observations.length, 0);
 
     await callTool(handle.url, 4, 'inframe.observe', { waitForVoiceMs: 5000, waitForUiEventMs: 4000 });
-    assert.deepEqual(voiceWaits, [500, 500]);
-    assert.deepEqual(uiWaits, [500, 500]);
+    assert.deepEqual(voiceWaits, [250, 250]);
+    assert.deepEqual(uiWaits, [250, 250]);
 
     // The clamp uses elapsed since startedAt, not the full hard SLA.
     const originalElapsedSince = rt.slaGuard.elapsedSince.bind(rt.slaGuard);
@@ -308,14 +308,15 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     } finally {
       rt.slaGuard.elapsedSince = originalElapsedSince;
     }
-    assert.equal(uiWaits[2], 200);
+    assert.deepEqual(uiWaits, [250, 250], '300ms elapsed leaves 200ms minus the 250ms reserve: a zero wait is not started');
+    assert.equal(observations.length, 1, 'a wait clamped to zero by the reserve is a local path');
 
     await callTool(handle.url, 6, 'inframe.observe', { waitForVoiceMs: 5000, longPoll: true });
     assert.equal(voiceWaits[2], 5000);
     assert.equal(sawLongPollInRequest, false, 'longPoll must be stripped before runtime.observe');
 
     await callTool(handle.url, 7, 'inframe.observe', { waitForUiEventMs: 4000, longPoll: true });
-    assert.equal(uiWaits[3], 4000);
+    assert.equal(uiWaits[2], 4000);
 
     const previousAllow = process.env.INFRAME_ALLOW_LONG_POLL;
     process.env.INFRAME_ALLOW_LONG_POLL = '1';
@@ -328,19 +329,19 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     }
 
     await callTool(handle.url, 9, 'inframe.observe', { waitForVoiceMs: 5000 });
-    assert.equal(voiceWaits[4], 500);
-    assert.equal(observations.length, 0, 'long-poll wait paths remain excluded from local SLA samples');
+    assert.equal(voiceWaits[4], 250);
+    assert.equal(observations[1], undefined, 'long-poll wait paths remain excluded from local SLA samples');
 
     const startedAt = clock.now();
     await callTool(handle.url, 10, 'inframe.observe', {});
-    assert.equal(observations.length, 1);
-    assert.equal(observations[0]!.tool, 'inframe.observe');
-    assert.equal(observations[0]!.startedAt, startedAt);
-    assert.equal(observations[0]!.elapsedMs, 0);
-    assert.equal(observations[0]!.localSlaMs, LOCAL_OP_SLA_MS);
-    assert.equal(observations[0]!.withinLocalSla, true);
-    assert.equal(observations[0]!.hardSlaMs, 500);
-    assert.equal(observations[0]!.withinHardSla, true);
+    assert.equal(observations.length, 2);
+    assert.equal(observations[1]!.tool, 'inframe.observe');
+    assert.equal(observations[1]!.startedAt, startedAt);
+    assert.equal(observations[1]!.elapsedMs, 0);
+    assert.equal(observations[1]!.localSlaMs, LOCAL_OP_SLA_MS);
+    assert.equal(observations[1]!.withinLocalSla, true);
+    assert.equal(observations[1]!.hardSlaMs, 500);
+    assert.equal(observations[1]!.withinHardSla, true);
   } finally {
     await handle.close();
     await rt.stop();

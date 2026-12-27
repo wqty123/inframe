@@ -8,6 +8,7 @@ import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFr
 // Re-import every protocol type the client implementation references.
 import {
   LAYER1_PIPE_NAME,
+  captureStreamEventFrameSeq,
   orderCaptureStreamEventsByPriority,
   qpcStageSpansFromObserveResult,
 } from './native-layer1.js';
@@ -59,6 +60,23 @@ function validSourceHwnd(value: number | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0
     ? value
     : undefined;
+}
+
+/** ADR-15d: bounded, cumulative capture-stream consumption summary for diagnostics. */
+export interface CaptureStreamSummary {
+  /** Highest sequence observed (frame/diff frameSeq or padding nextSeq). */
+  readonly lastSeq: number;
+  /** Cumulative event counts consumed by this connector. */
+  readonly kindCounts: Readonly<{ frame: number; diff: number; padding: number }>;
+}
+
+function emptyCaptureStreamSummary(): CaptureStreamSummary {
+  return { lastSeq: 0, kindCounts: { frame: 0, diff: 0, padding: 0 } };
+}
+
+function sourceHwndFromMetadata(value: bigint | undefined): number | undefined {
+  if (value === undefined || value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  return validSourceHwnd(Number(value));
 }
 
 function sourceHwndParam(sourceHwnd: number | undefined): { sourceHwnd?: number } {
@@ -968,6 +986,7 @@ export class Layer1RuntimeConnector {
   private lastCaptureWidth = 0;
   private lastCaptureHeight = 0;
   private lastCaptureStreamEvents: readonly NativeCaptureStreamEvent[] = [];
+  private captureStreamSummaryState: CaptureStreamSummary = emptyCaptureStreamSummary();
   private readonly stableHostKeysByHwnd = new Map<number, string>();
   // Hot windowInfo cache (issue #93): every anchored paint used to pay a synchronous
   // cross-process UIA scroll query (30-300ms) before dispatch. The 40ms observe poll
@@ -1008,6 +1027,11 @@ export class Layer1RuntimeConnector {
    */
   get latestCaptureStreamEvents(): readonly NativeCaptureStreamEvent[] {
     return this.lastCaptureStreamEvents;
+  }
+
+  /** ADR-15d: production-facing, bounded capture-stream consumption summary. */
+  get captureStreamSummary(): CaptureStreamSummary {
+    return this.captureStreamSummaryState;
   }
 
   /**
@@ -1128,12 +1152,30 @@ export class Layer1RuntimeConnector {
       const capture = sourceHwnd === undefined
         ? this.bg.captureRoi(sourceRect)
         : this.bg.captureRoi(sourceRect, sourceHwnd);
-      void capture.then((shared) => {
+      void capture.then(async (shared) => {
         if (shared.format !== 'bgra8') return;
+        let metadataSourceHwnd: number | undefined;
+        const view = await openValidatedWindowsSharedMemory(shared, 'bgra8', 'capture-roi');
+        try {
+          metadataSourceHwnd = sourceHwndFromMetadata(view.metadata?.sourceHwnd);
+        } finally {
+          view.close();
+        }
         const current = this.runtime.overlay.get(patch.id);
         if (!current || current.semantics?.role !== 'portal') return;
+        // ADR-15d: the producer's sourceHwnd is authoritative host attribution.
+        // Fill a missing sourceHostKey (so releaseClosedWindow can evict this portal)
+        // and bind an explicit stable source host key to the actual source window.
+        const sourceHostKey = current.semantics.sourceHostKey
+          ?? (metadataSourceHwnd !== undefined ? `hwnd:${metadataSourceHwnd}` : undefined);
+        if (sourceHostKey !== undefined && metadataSourceHwnd !== undefined) {
+          this.runtime.noteSpatialHostHwnd(sourceHostKey, metadataSourceHwnd);
+        }
         const refreshed: PaintOp = {
           ...current,
+          ...(sourceHostKey !== undefined && current.semantics.sourceHostKey !== sourceHostKey
+            ? { semantics: { ...current.semantics, sourceHostKey } }
+            : {}),
           image: {
             name: shared.name,
             sizeBytes: shared.sizeBytes,
@@ -1593,9 +1635,23 @@ export class Layer1RuntimeConnector {
       );
       this.lastTraceFrameSeq = native.capture.frameSeq;
     }
-    this.lastCaptureStreamEvents = native.streamEvents?.length
+    const captureStreamEvents = native.streamEvents?.length
       ? orderCaptureStreamEventsByPriority(native.streamEvents)
       : [];
+    this.lastCaptureStreamEvents = captureStreamEvents;
+    if (captureStreamEvents.length > 0) {
+      const counts = this.captureStreamSummaryState.kindCounts;
+      const nextCounts = { frame: counts.frame, diff: counts.diff, padding: counts.padding };
+      let lastSeq = this.captureStreamSummaryState.lastSeq;
+      for (const event of captureStreamEvents) {
+        const seq = captureStreamEventFrameSeq(event);
+        if (Number.isFinite(seq) && seq > lastSeq) lastSeq = seq;
+        if ('frame' in event) nextCounts.frame += 1;
+        else if ('diff' in event) nextCounts.diff += 1;
+        else nextCounts.padding += 1;
+      }
+      this.captureStreamSummaryState = { lastSeq, kindCounts: nextCounts };
+    }
     if (native.uiEvents?.length) {
       // Issue #96: filter spatialInk.activated lifecycle signals out of the model-facing
       // stream (they only warm ROI context) and enrich spatialInkPrompt anchors
@@ -1758,7 +1814,7 @@ export class Layer1RuntimeConnector {
       try {
         // Deictic SAM has no certain source window here, so sourceHwnd stays omitted.
         const result = await this.bg.segmentPointShared(ref.targetPoint.x, ref.targetPoint.y, undefined, roi);
-        const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8');
+        const shared = await openValidatedWindowsSharedMemory(result.shared, 'mask8', 'mask8');
         try {
           insertBox(result.bounds ?? mask8BoundsFromSharedPayload(shared));
           // Persist only the compact RLE artifact; the image/mask data plane itself remains
@@ -2292,6 +2348,7 @@ export class Layer1RuntimeConnector {
     this.portalRefreshInFlight.clear();
     this.portalLastRefreshTs.clear();
     this.portalCaptureFailureWarnTs.clear();
+    this.captureStreamSummaryState = emptyCaptureStreamSummary();
     this.client.close();
     if (this.ownsBackgroundClient) this.bg.close();
     // Release cached shared-memory views on daemon close/reconnect (issue #129).

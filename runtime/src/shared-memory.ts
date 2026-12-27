@@ -20,6 +20,15 @@ export const SHARED_MEMORY_METADATA_RESERVED_OFFSET = 60;
 /** Machine-readable code carried by a stale shared-memory frame error. */
 export const SHARED_MEMORY_STALE_FRAME_CODE = 'STALE_FRAME' as const;
 
+/// Production producer kinds encoded in the low bits of `kindAndFlags` (native
+/// `ipc.rs` SHM_KIND_* constants). Higher bits remain available for flags.
+export type SharedMemoryKind = 'mask8' | 'capture-roi' | 'window-capture';
+export const SHARED_MEMORY_KIND_BITS: Readonly<Record<SharedMemoryKind, number>> = {
+  'window-capture': 1 << 0,
+  mask8: 1 << 1,
+  'capture-roi': 1 << 2,
+};
+
 /**
  * The control-plane descriptor no longer matches the mapped frame (its frameSeq moved on).
  * The mapping itself is healthy and stays cached; the caller should refresh its descriptor.
@@ -590,6 +599,7 @@ function sharedMemoryViewForCachedMapping(
 export async function openValidatedWindowsSharedMemory(
   descriptor: NativeSharedMemoryDescriptor,
   expectedFormat?: string,
+  expectedKind?: SharedMemoryKind,
 ): Promise<SharedMemoryView> {
   if (expectedFormat && descriptor.format !== expectedFormat) {
     throw new Error(`unexpected shared memory format "${descriptor.format}", expected "${expectedFormat}"`);
@@ -605,6 +615,7 @@ export async function openValidatedWindowsSharedMemory(
   if (cached && cached.memory.byteLength >= descriptor.sizeBytes) {
     try {
       const { header, seqlock, metadata } = validateSharedMemorySection(cached.memory, descriptor, expectedSeq);
+      assertExpectedSharedMemoryKind(metadata, expectedKind);
       // LRU touch: deleting and re-inserting moves the entry to the most-recently-used end.
       sharedMemoryMappingCache.delete(descriptor.name);
       sharedMemoryMappingCache.set(descriptor.name, cached);
@@ -642,6 +653,7 @@ export async function openValidatedWindowsSharedMemory(
   const section = mapSharedMemorySection(kernel32, descriptor);
   try {
     const { header, seqlock, metadata } = validateSharedMemorySection(section.memory, descriptor, expectedSeq);
+    assertExpectedSharedMemoryKind(metadata, expectedKind);
     const entry: CachedSharedMemoryMapping = {
       name: descriptor.name,
       api: kernel32,
@@ -659,6 +671,20 @@ export async function openValidatedWindowsSharedMemory(
   } catch (err) {
     unmapSharedMemorySection(section);
     throw err;
+  }
+}
+
+function assertExpectedSharedMemoryKind(
+  metadata: SharedMemoryFrameMetadata | undefined,
+  expectedKind: SharedMemoryKind | undefined,
+): void {
+  if (expectedKind === undefined) return;
+  const expectedBit = SHARED_MEMORY_KIND_BITS[expectedKind];
+  const actual = metadata?.kindAndFlags ?? 0;
+  if ((actual & expectedBit) === 0) {
+    throw new SharedMemoryStaleFrameError(
+      `shared memory kindAndFlags 0x${actual.toString(16)} does not include the ${expectedKind} bit (0x${expectedBit.toString(16)})`,
+    );
   }
 }
 
