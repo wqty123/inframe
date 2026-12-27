@@ -1013,6 +1013,9 @@ pub struct SpatialInkImeStatus {
     pub queue_drops: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// Optional non-fatal key-sink advice degradation (healthy omits it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_sink_degraded_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

@@ -444,6 +444,20 @@ export interface InframeRuntimeOptions {
   readonly hostMessageSender?: HostMessageSender;
   /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
   readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
+  /** Round55 diagnostics-only injection: count digest/canonical work without changing the wire. */
+  readonly observeDigestProbe?: ObserveDigestProbe;
+}
+
+export interface ObserveDigestProbe {
+  readonly onDigest?: (field: ObserveFieldName) => void;
+  readonly onCanonicalValue?: (field: ObserveFieldName) => void;
+}
+
+export interface ObserveProfileTimings {
+  readonly spotlightMs: number;
+  readonly revisionsMs: number;
+  readonly assembleMs: number;
+  readonly clampMs: number;
 }
 
 /** Round22: interactive SLA budget plus bounded terminal background-job retention. */
@@ -518,6 +532,11 @@ export class InframeRuntime {
   private pendingObserveFields: Record<string, unknown> | null = null;
   private readonly fieldRevs = new Map<ObserveFieldName, number>();
   private readonly fieldDigests = new Map<ObserveFieldName, string>();
+  /** Round55: JSON.stringify(canonicalValue) prefilter cache, cleared on transient reset. */
+  private readonly lastFieldJson = new Map<ObserveFieldName, string>();
+  private readonly observeDigestProbe: ObserveDigestProbe | undefined;
+  /** Round55 profile-only stage timings consumed by mcp-transport after runtime.observe. */
+  private lastObserveProfile: ObserveProfileTimings | null = null;
   private readonly overlayStateRevs = new Map<string, { hash: string; rev: number }>();
   private lastSceneHwnd: number | undefined;
   /** Original Live Surface specs per paint id, used by resetLiveSurface (issue #91). */
@@ -541,6 +560,7 @@ export class InframeRuntime {
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
+    this.observeDigestProbe = options.observeDigestProbe;
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -680,6 +700,8 @@ export class InframeRuntime {
     this.inputNacks.length = 0;
     this.fieldRevs.clear();
     this.fieldDigests.clear();
+    this.lastFieldJson.clear();
+    this.lastObserveProfile = null;
     this.stateRev = 0;
     this.hasObserveRevisionSubscriber = false;
     this.pendingObserveFields = null;
@@ -827,6 +849,13 @@ export class InframeRuntime {
   /** Current monotonic state revision (used by slim pipeline success finalRev). */
   get stateRevision(): number {
     return this.stateRev;
+  }
+
+  /** Round55: consume optional INFRAME_OBSERVE_PROFILE=1 stage timings (null when off). */
+  takeObserveProfileTimings(): ObserveProfileTimings | null {
+    const timings = this.lastObserveProfile;
+    this.lastObserveProfile = null;
+    return timings;
   }
 
   /** Cache daemon-side paper/background measurements for adaptive rendering decisions. */
@@ -1436,6 +1465,8 @@ export class InframeRuntime {
   /** Primitive 1: `inframe.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
+    const profileEnabled = process.env.INFRAME_OBSERVE_PROFILE === '1';
+    this.lastObserveProfile = null;
     if (req.intent) {
       this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
     }
@@ -1504,6 +1535,7 @@ export class InframeRuntime {
     const speculativeContext = this.speculativeContext && nowTs - this.speculativeContext.warmedTs <= 2_000
       ? this.speculativeContext
       : undefined;
+    let profileMark = profileEnabled ? performance.now() : 0;
     const spotlight = buildAttentionSpotlight({
       focus,
       candidates,
@@ -1523,6 +1555,8 @@ export class InframeRuntime {
     // Round17: only materialise the field when there are actually jobs, so an idle
     // observe (no background work) keeps its exact pre-SLA shape and token cost.
     const backgroundJobs = this.backgroundJobs.snapshot();
+    const spotlightMs = profileEnabled ? performance.now() - profileMark : 0;
+    if (profileEnabled) profileMark = performance.now();
 
     // Field-level revision bookkeeping (issue #114 Phase 1). Digests deliberately
     // ignore volatile wall-clock stamps (focus.ts, expiresTs, spatial lastSeenTs) so
@@ -1587,6 +1621,8 @@ export class InframeRuntime {
       }
       this.pendingObserveFields = observeFields;
     }
+    const revisionsMs = profileEnabled ? performance.now() - profileMark : 0;
+    if (profileEnabled) profileMark = performance.now();
     const resolvedOverlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
     const overlayHandles: OverlayHandle[] = overlays.map((op) => ({
       id: op.id,
@@ -1676,9 +1712,13 @@ export class InframeRuntime {
     }
     // WindowInputMonitor activity is a one-shot reminder: included above, then cleared.
     this.externalWindowActivity = [];
+    const assembleMs = profileEnabled ? performance.now() - profileMark : 0;
+    if (profileEnabled) profileMark = performance.now();
     const finalResult = req.tokenBudget === undefined
       ? result
       : clampObserveEnvelopeToBudget(result, req.tokenBudget);
+    const clampMs = profileEnabled ? performance.now() - profileMark : 0;
+    if (profileEnabled) this.lastObserveProfile = { spotlightMs, revisionsMs, assembleMs, clampMs };
     // Acknowledge only terminal entries that actually survived shaping/clamping. A job
     // that was still running at snapshot time is kept so its completion is never lost.
     const delivered = (finalResult as Record<string, unknown>).backgroundJobs;
@@ -1698,14 +1738,54 @@ export class InframeRuntime {
 
   /** Field-specific digest; volatile wall-clock fields are normalized out. */
   private observeFieldDigest(name: ObserveFieldName, value: unknown): string {
+    this.observeDigestProbe?.onDigest?.(name);
     if (name === 'activeOverlays' && Array.isArray(value)) {
       return value.map((op) => overlayStateHash(op as PaintUpsertOp)).join('|');
     }
     return digestCanonicalValue(this.observeFieldCanonicalValue(name, value)).slice(0, 32);
   }
 
+  /**
+   * Round55 fast unchanged prefilter: JSON.stringify(canonicalValue), except the
+   * volatile wall-clock fields are normalized by a replacer instead of cloning.
+   * Equality is a conservative unchanged fast path. Object key reordering
+   * intentionally falls through to the path's canonical check: sorted-key
+   * digest in refreshObserveRevisions, or hash-free isDeepStrictEqual in
+   * changedObserveFields.
+   */
+  private observeFieldJson(name: ObserveFieldName, value: unknown): string {
+    if (value === undefined) return 'absent';
+    if (name === 'focus' && value && typeof value === 'object') {
+      return JSON.stringify(value, function (this: unknown, key: string, item: unknown): unknown {
+        return key === 'ts' && this === value ? 0 : item;
+      }) ?? 'null';
+    }
+    if (name === 'cognitiveBlockage' && value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      return JSON.stringify([
+        record.detected, record.regressionSaccades, record.dwellMs, record.hint,
+      ]) ?? 'null';
+    }
+    if (name === 'spatialObjects' && Array.isArray(value)) {
+      let topObject: unknown;
+      return JSON.stringify(value, function (this: unknown, key: string, item: unknown): unknown {
+        if (this === value && key !== '') topObject = item;
+        return key === 'lastSeenTs' && this === topObject ? 0 : item;
+      }) ?? 'null';
+    }
+    if (name === 'backgroundJobs' && Array.isArray(value)) {
+      let topObject: unknown;
+      return JSON.stringify(value, function (this: unknown, key: string, item: unknown): unknown {
+        if (this === value && key !== '') topObject = item;
+        return key === 'elapsedMs' && this === topObject ? 0 : item;
+      }) ?? 'null';
+    }
+    return JSON.stringify(value) ?? 'null';
+  }
+
   /** Field values with volatile wall-clock bookkeeping normalized out. */
   private observeFieldCanonicalValue(name: ObserveFieldName, value: unknown): unknown {
+    this.observeDigestProbe?.onCanonicalValue?.(name);
     let canonical: unknown = value;
     if (name === 'focus' && value && typeof value === 'object') {
       canonical = { ...(value as Record<string, unknown>), ts: 0 };
@@ -1729,8 +1809,10 @@ export class InframeRuntime {
 
   /**
    * Round46 ADR-15 fallback for no-sinceRev observes before any delta subscriber:
-   * detect changed fields by canonical-value structural equality instead of rehashed
-   * field digests, so stateRev/fieldRevs advance exactly like the digest path.
+   * detect changed fields by canonical structural equality and stay entirely
+   * hash-free (no observeFieldDigest / SHA-256). Round55 first checks cached
+   * JSON.stringify(canonicalValue); only a mismatch (including key-order-only
+   * differences) falls back to isDeepStrictEqual on canonical copies.
    */
   private changedObserveFields(
     previousFields: Record<string, unknown>,
@@ -1740,11 +1822,6 @@ export class InframeRuntime {
     for (const name of OBSERVE_FIELD_NAMES) {
       const previousValue = previousFields[name];
       const value = fields[name];
-      if (previousValue === undefined && value === undefined) continue;
-      if (previousValue === undefined || value === undefined) {
-        changed.push(name);
-        continue;
-      }
       if (name === 'activeOverlays' && Array.isArray(previousValue) && Array.isArray(value)) {
         if (previousValue.length !== value.length) {
           changed.push(name);
@@ -1761,10 +1838,24 @@ export class InframeRuntime {
         if (differs) changed.push(name);
         continue;
       }
-      if (!isDeepStrictEqual(
+      if (previousValue === undefined && value === undefined) {
+        this.lastFieldJson.set(name, 'absent');
+        continue;
+      }
+      if (previousValue === undefined || value === undefined) {
+        changed.push(name);
+        this.lastFieldJson.set(name, value === undefined ? 'absent' : this.observeFieldJson(name, value));
+        continue;
+      }
+      const currentJson = this.observeFieldJson(name, value);
+      const previousJson = previousValue === value
+        ? currentJson
+        : this.observeFieldJson(name, previousValue);
+      if (currentJson !== previousJson && !isDeepStrictEqual(
         this.observeFieldCanonicalValue(name, previousValue),
         this.observeFieldCanonicalValue(name, value),
       )) changed.push(name);
+      this.lastFieldJson.set(name, currentJson);
     }
     return changed;
   }
@@ -1778,15 +1869,45 @@ export class InframeRuntime {
     const changed: ObserveFieldName[] = [];
     for (const name of OBSERVE_FIELD_NAMES) {
       const value = fields[name];
-      const digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
+      const cachedDigest = this.fieldDigests.get(name);
+      const currentJson = name === 'activeOverlays' ? undefined : this.observeFieldJson(name, value);
+      let digest: string;
+      if (previousFields !== undefined && name !== 'activeOverlays') {
+        const previousValue = previousFields[name];
+        const previousJson = previousValue === undefined
+          ? 'absent'
+          : this.observeFieldJson(name, previousValue);
+        if (currentJson === previousJson) {
+          // JSON prefilter hit: reuse the known previous digest instead of SHA-256.
+          digest = cachedDigest ?? (value === undefined ? 'absent' : this.observeFieldDigest(name, value));
+          nextDigests.set(name, digest);
+          if (currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
+          continue;
+        }
+        digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
+        const previousDigest = previousValue === undefined
+          ? 'absent'
+          : previousValue === value ? digest : this.observeFieldDigest(name, previousValue);
+        if (previousDigest !== digest) changed.push(name);
+        nextDigests.set(name, digest);
+        if (currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
+        continue;
+      }
+      const cachedJson = this.lastFieldJson.get(name);
+      if (name !== 'activeOverlays' && currentJson === cachedJson && cachedDigest !== undefined) {
+        digest = cachedDigest;
+      } else {
+        digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
+      }
       nextDigests.set(name, digest);
+      if (name !== 'activeOverlays' && currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
       if (previousFields !== undefined) {
         const previousValue = previousFields[name];
-        const previousDigest = previousValue === value
-          ? digest
-          : previousValue === undefined ? 'absent' : this.observeFieldDigest(name, previousValue);
+        const previousDigest = previousValue === undefined
+          ? 'absent'
+          : previousValue === value ? digest : this.observeFieldDigest(name, previousValue);
         if (previousDigest !== digest) changed.push(name);
-      } else if (this.fieldDigests.get(name) !== digest) {
+      } else if (cachedDigest !== digest) {
         changed.push(name);
       }
     }

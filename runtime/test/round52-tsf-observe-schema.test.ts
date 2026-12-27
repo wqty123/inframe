@@ -49,6 +49,7 @@ test('round52: complete valid tsfHost diagnostics parse and survive', () => {
     commitSeen: 1,
     queueDrops: 0,
     unavailableReason: 'callbacks: advise KeyEventSink E_INVALIDARG',
+    keySinkDegradedReason: 'advise KeyEventSink: E_INVALIDARG',
   };
   const parsed = schema.safeParse(validObserve(tsfHost));
   assert.equal(parsed.success, true);

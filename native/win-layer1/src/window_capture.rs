@@ -291,6 +291,37 @@ impl FrameBufferPool {
         index
     }
 
+    /// Acquire the buffer for a `CopyPlan::Rects` frame. The dirty-rect path
+    /// must start from the previous frame's pixels, never a zeroed or stale
+    /// alternating slot. If the pool solely owns the current buffer (no reader
+    /// snapshot is alive), reuse it in place and leave untouched pixels intact.
+    /// Otherwise take a private slot, copy the complete previous frame into it
+    /// with `copy_from_slice`, then let the caller apply `copy_rect_rows`; a
+    /// reader holding the previous `Arc` therefore sees an unchanged snapshot.
+    pub fn acquire_for_rects(&mut self, width: u32, height: u32) -> usize {
+        if self.previous_size() == Some((width, height)) {
+            if let Some(current) = self.current {
+                let expected = width as usize * height as usize * 4;
+                let slot = self.slots[current].as_ref();
+                if slot.is_some_and(|slot| slot.len() == expected && Arc::strong_count(slot) == 1) {
+                    self.next_slot = 1 - current;
+                    return current;
+                }
+                if slot.is_some_and(|slot| slot.len() == expected) {
+                    let destination = self.acquire(width, height);
+                    debug_assert_ne!(destination, current, "a pinned current slot must not be handed out");
+                    let previous = self.slots[current]
+                        .as_ref()
+                        .expect("current slot exists after the length check")
+                        .clone();
+                    self.writable(destination).copy_from_slice(previous.as_slice());
+                    return destination;
+                }
+            }
+        }
+        self.acquire(width, height)
+    }
+
     /// Mutable view of an acquired slot's compact BGRA pixels.
     pub fn writable(&mut self, slot: usize) -> &mut [u8] {
         let buffer = self.slots[slot]
@@ -459,7 +490,7 @@ mod platform {
                     self.publish_frame(slot, width, height);
                 }
                 super::CopyPlan::Rects(rects) => {
-                    let slot = self.pool.acquire(width, height);
+                    let slot = self.pool.acquire_for_rects(width, height);
                     let mut copied = true;
                     for rect in &rects {
                         match frame.buffer_crop(
@@ -883,5 +914,54 @@ mod tests {
         pool.writable(slot).fill(4);
         let pixels = pool.publish(slot);
         assert!(pixels.iter().all(|&b| b == 4));
+    }
+
+    #[test]
+    fn copy_plan_rects_preserves_outside_pixels_when_reusing_sole_current_buffer() {
+        let mut pool = FrameBufferPool::new();
+        let slot0 = pool.acquire(4, 4);
+        let original_ptr = pool.writable(slot0).as_ptr() as usize;
+        pool.writable(slot0).fill(0xAA);
+        let _ = pool.publish(slot0); // no reader retains the snapshot
+        assert_eq!(Arc::strong_count(pool.slots[slot0].as_ref().unwrap()), 1);
+
+        let slot = pool.acquire_for_rects(4, 4);
+        assert_eq!(slot, slot0, "sole-owned current buffer is reused in place");
+        assert_eq!(pool.writable(slot).as_ptr() as usize, original_ptr);
+        let src = vec![0x55u8; 2 * 2 * 4];
+        assert!(copy_rect_rows(pool.writable(slot), 4, 4, cr(1, 1, 2, 2), &src, 8));
+        let frame = pool.writable(slot);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let inside = (1..3).contains(&x) && (1..3).contains(&y);
+                let expected = if inside { 0x55 } else { 0xAA };
+                let pixel = &frame[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+                assert!(pixel.iter().all(|&b| b == expected), "pixel ({x},{y}) outside dirty rect changed");
+            }
+        }
+        let published = pool.publish(slot);
+        assert_eq!(published[(0 * 4 + 0) * 4], 0xAA);
+        assert_eq!(published[(1 * 4 + 1) * 4], 0x55);
+        assert_eq!(published[(3 * 4 + 3) * 4], 0xAA);
+    }
+
+    #[test]
+    fn copy_plan_rects_never_mutates_an_externally_held_previous_snapshot() {
+        let mut pool = FrameBufferPool::new();
+        let slot0 = pool.acquire(4, 4);
+        pool.writable(slot0).fill(0xAA);
+        let held = pool.publish(slot0);
+
+        let slot = pool.acquire_for_rects(4, 4);
+        assert_ne!(slot, slot0, "a pinned current slot must not be mutated");
+        assert!(pool.writable(slot).iter().all(|&b| b == 0xAA), "new slot is seeded from previous frame");
+        let src = vec![0x55u8; 2 * 2 * 4];
+        assert!(copy_rect_rows(pool.writable(slot), 4, 4, cr(1, 1, 2, 2), &src, 8));
+        let next = pool.publish(slot);
+        assert!(held.iter().all(|&b| b == 0xAA), "reader snapshot must remain completely unchanged");
+        assert_eq!(next[0], 0xAA);
+        assert_eq!(next[(1 * 4 + 1) * 4], 0x55);
+        assert_eq!(next[(3 * 4 + 3) * 4], 0xAA);
+        assert_ne!(Arc::as_ptr(&held), Arc::as_ptr(&next));
     }
 }

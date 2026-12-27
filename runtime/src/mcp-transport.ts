@@ -16,6 +16,7 @@ import {
   isStrictLoopbackHost,
   isAllowedLoopbackOrigin,
 } from './bridge.js';
+import type { ObserveProfileTimings } from './bridge.js';
 import type {
   ActionOp,
   ObserveRequest,
@@ -348,6 +349,7 @@ const observeOutputSchema = z.object({
     commitSeen: z.number().int().nonnegative().optional(),
     queueDrops: z.number().int().nonnegative().optional(),
     unavailableReason: z.string().optional(),
+    keySinkDegradedReason: z.string().optional(),
   }).strict().optional(),
 }).strict();
 
@@ -800,6 +802,12 @@ export interface LocalSlaObservation {
   /** Runtime hard interactive SLA (10_000ms by default). */
   readonly hardSlaMs: number;
   readonly withinHardSla: boolean;
+  /** Round55: only present when INFRAME_OBSERVE_PROFILE=1 for inframe.observe. */
+  readonly spotlightMs?: number;
+  readonly revisionsMs?: number;
+  readonly assembleMs?: number;
+  readonly clampMs?: number;
+  readonly jsonToolResultMs?: number;
   /**
    * Paint only: preparePaint did not complete within the remaining hard SLA, so
    * the original unadapted operation was applied and dispatched instead.
@@ -856,7 +864,12 @@ function observeLocalSla(
   tool: LocalSlaToolName,
   startedAt: number,
   observer: ((observation: LocalSlaObservation) => void) | undefined,
-  diagnostics?: { readonly preparePaintTimedOut?: boolean; readonly legacyPaintSinkTimedOut?: boolean },
+  diagnostics?: {
+    readonly preparePaintTimedOut?: boolean;
+    readonly legacyPaintSinkTimedOut?: boolean;
+    readonly observeProfile?: ObserveProfileTimings;
+    readonly jsonToolResultMs?: number;
+  },
 ): void {
   if (!observer) return;
   const guard = runtime.slaGuard;
@@ -872,6 +885,13 @@ function observeLocalSla(
       withinHardSla: !guard.exceedsHardSla(elapsedMs),
       ...(diagnostics?.preparePaintTimedOut ? { preparePaintTimedOut: true } : {}),
       ...(diagnostics?.legacyPaintSinkTimedOut ? { legacyPaintSinkTimedOut: true } : {}),
+      ...(diagnostics?.observeProfile === undefined ? {} : {
+        spotlightMs: diagnostics.observeProfile.spotlightMs,
+        revisionsMs: diagnostics.observeProfile.revisionsMs,
+        assembleMs: diagnostics.observeProfile.assembleMs,
+        clampMs: diagnostics.observeProfile.clampMs,
+        ...(diagnostics.jsonToolResultMs === undefined ? {} : { jsonToolResultMs: diagnostics.jsonToolResultMs }),
+      }),
     });
   } catch {
     // Diagnostics must never change a tool response or mask the real failure.
@@ -1554,10 +1574,25 @@ export function registerInframeMcpTools(
         ...request
       } = args;
       const result = runtime.observe(request);
+      const observeProfile = runtime.takeObserveProfileTimings();
       // Long-poll waits are explicit opt-ins: only the local, non-long-poll path
       // (including a wait clamped down to zero by the hard SLA) is sampled so
       // deliberate waiting is never mistaken for SLA drift.
-      if (waitMs === 0 && uiWaitMs === 0) {
+      const localObservePath = waitMs === 0 && uiWaitMs === 0;
+      if (localObservePath && observeProfile !== null) {
+        // Round55 INFRAME_OBSERVE_PROFILE=1: measure only the serialization/schema
+        // projection tail, then attach it beside the existing SLA sample. Default
+        // (profile off) keeps the exact prior order: sample then jsonToolResult.
+        const jsonStart = performance.now();
+        const jsonResult = jsonToolResult(result as unknown as Record<string, unknown>);
+        const jsonToolResultMs = performance.now() - jsonStart;
+        observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation, {
+          observeProfile,
+          jsonToolResultMs,
+        });
+        return jsonResult;
+      }
+      if (localObservePath) {
         observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation);
       }
       return jsonToolResult(result as unknown as Record<string, unknown>);

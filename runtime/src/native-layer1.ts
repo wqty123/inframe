@@ -667,6 +667,7 @@ export interface NativeObserveResult {
     readonly commitSeen?: number;
     readonly queueDrops?: number;
     readonly unavailableReason?: string;
+    readonly keySinkDegradedReason?: string;
   };
 }
 
