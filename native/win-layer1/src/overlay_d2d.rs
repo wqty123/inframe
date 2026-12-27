@@ -411,7 +411,7 @@ pub struct D2dPainter {
     target: std::cell::RefCell<TargetState>,
     /// Shared per-monitor-DPI `IDWriteTextFormat` LRU (issue #118/#129): mixed-DPI
     /// desktops reuse the right scaled format instead of rebuilding one per paint.
-    text_formats: TextFormatCache,
+    text_formats: std::rc::Rc<TextFormatCache>,
     /// DPI of the monitor currently being painted; `text()` looks its format up here.
     active_dpi: std::cell::Cell<u32>,
     /// `(patch_id, content_key)` -> decoded GPU bitmap, cleared with the target.
@@ -431,7 +431,8 @@ impl D2dPainter {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
             let (dc_target, brush) = Self::create_target(&factory)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let text_formats = TextFormatCache::new(dwrite);
+            let text_formats =
+                crate::text_format_cache::shared_overlay_text_formats(&dwrite);
             let _ = text_formats.format_for_key(96);
             tracing::info!("Direct2D/DirectWrite overlay backend initialized");
             Some(Self {
@@ -761,7 +762,8 @@ impl Drop for D2dPainter {
         self.bitmaps.get_mut().clear();
         self.patch_id_hashes.get_mut().clear();
         self.content_hashes.get_mut().clear();
-        self.text_formats.clear();
+        // `text_formats` is the overlay thread's shared Rc cache: this drop only
+        // releases our reference; it must never clear another backend's entries.
     }
 }
 

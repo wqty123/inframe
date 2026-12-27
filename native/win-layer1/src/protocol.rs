@@ -1,5 +1,6 @@
 use crate::ai::AsrWordEvent;
 use crate::ai_service::{AiStatus, SegmentationMaskRle};
+use crate::document_text::PdfBackendStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -988,6 +989,11 @@ pub struct ObserveResult {
     /// mouse-forward drop is non-zero; a healthy observe stays byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_health: Option<InputHealth>,
+    /// #132 PDF backend degradation (optional, degraded-only): attached only
+    /// when an auto/pdfium choice actually fell back to lopdf. Healthy observe
+    /// remains byte-identical and MCP's normal response surface is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_backend: Option<PdfBackendStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

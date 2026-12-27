@@ -8,10 +8,11 @@ publish = false
 description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
 
 [features]
-default = []
-# Issue #132: opt-in pdfium-render text backend. It dynamic-loads PDFium at
+default = ["pdfium"]
+# Issue #132: default pdfium-render text backend. It dynamic-loads PDFium at
 # runtime (pdfium.dll / INFRAME_PDFIUM_LIBRARY) and falls back to lopdf when
-# the library is absent, so enabling this feature needs no native SDK to build.
+# the library is absent, so the default feature needs no native SDK to build or
+# link. INFRAME_PDF_ENGINE=lopdf is the explicit pure-Rust kill switch.
 pdfium = ["dep:pdfium-render"]
 
 [dependencies]

@@ -128,6 +128,14 @@ fn attach_observe_input_health(result: &mut ObserveResult) {
     }
 }
 
+/// #132: degraded-only PDF backend status. Does not initialize the PDF probe;
+/// an uninitialized or healthy selection contributes no field (zero token cost).
+fn attach_observe_pdf_backend(result: &mut ObserveResult) {
+    if let Some(status) = crate::document_text::observe_pdf_backend_status() {
+        result.pdf_backend = Some(status);
+    }
+}
+
 /// Event-driven wakeup for long-polling `layer1.observe` calls (issues #98/#112).
 ///
 /// `observe(waitEventsMs)` used to poll every 1ms and only watched ASR/hotkeys — it could
@@ -1080,6 +1088,7 @@ impl Layer1Daemon {
                                 let capture_qpc_ticks = capture_qpc.finish();
                                 attach_observe_qpc_metadata(&mut result, capture_qpc_ticks);
                                 attach_observe_input_health(&mut result);
+                                attach_observe_pdf_backend(&mut result);
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
                                 // teardown signal for capture-stream source cursors.
@@ -4198,6 +4207,40 @@ mod platform {
             healthy.input_health = input_health_snapshot(1, 0, 0);
             let value = serde_json::to_value(&healthy).unwrap();
             assert!(value["inputHealth"].get("criticalFallbackEnqueues").is_none());
+        }
+
+        #[test]
+        fn pdf_backend_status_is_optional_camel_case_and_legacy_payloads_stay_valid() {
+            let mut healthy = crate::sense::empty_observe(42);
+            assert!(
+                serde_json::to_value(&healthy).unwrap().get("pdfBackend").is_none(),
+                "a healthy observe must not carry pdfBackend"
+            );
+            healthy.pdf_backend = Some(crate::document_text::PdfBackendStatus {
+                requested: "auto".to_string(),
+                active: "lopdf".to_string(),
+                loaded: false,
+                reason: Some(format!(
+                    "{}: pdfium library unavailable; using lopdf",
+                    crate::document_text::PDF_BACKEND_UNAVAILABLE_CODE
+                )),
+            });
+            let value = serde_json::to_value(&healthy).unwrap();
+            assert_eq!(value["pdfBackend"]["requested"], "auto");
+            assert_eq!(value["pdfBackend"]["active"], "lopdf");
+            assert_eq!(value["pdfBackend"]["loaded"], false);
+            assert!(value["pdfBackend"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("pdf_backend_unavailable"));
+            let roundtrip: ObserveResult = serde_json::from_value(value).unwrap();
+            let status = roundtrip.pdf_backend.as_ref().unwrap();
+            assert_eq!(status.requested, "auto");
+            assert_eq!(status.active, "lopdf");
+            assert!(status.is_degraded());
+            let legacy: ObserveResult =
+                serde_json::from_value(serde_json::json!({"tsMs": 1})).unwrap();
+            assert_eq!(legacy.pdf_backend, None, "older payloads remain valid");
         }
     }
 }

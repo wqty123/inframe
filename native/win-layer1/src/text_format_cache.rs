@@ -28,6 +28,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::DirectWrite::{
@@ -289,10 +290,6 @@ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
         evicted
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
@@ -476,14 +473,6 @@ impl TextFormatCache {
             TEXT_FORMAT_CACHE_CAPACITY,
             TEXT_LAYOUT_CACHE_CAPACITY,
         )
-    }
-
-    /// Release cached DirectWrite format/layout/measurement references (e.g. when
-    /// the owning D2D/DComp painter drops so device objects are not retained).
-    pub(crate) fn clear(&mut self) {
-        self.formats.get_mut().clear();
-        self.layouts.get_mut().clear();
-        self.width_cache.get_mut().clear();
     }
 
     fn with_capacities(
@@ -712,6 +701,31 @@ impl TextFormatCache {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+thread_local! {
+    /// #129: one DirectWrite format/layout/measure cache shared by every
+    /// overlay backend on this thread. DirectWrite COM objects are thread-bound
+    /// so this deliberately uses Rc (not Arc/Mutex).
+    static SHARED_OVERLAY_TEXT_FORMATS: RefCell<Option<Rc<TextFormatCache>>> =
+        const { RefCell::new(None) };
+}
+
+/// Return the overlay thread's one shared TextFormatCache. The first caller
+/// creates it from `factory`; every later D2D painter, DComp pipeline and
+/// candidate-width measure receives a cheap Rc clone. Rc's last drop releases
+/// the DirectWrite references automatically — individual painters must not
+/// call `TextFormatCache::clear` on this shared cache.
+pub(crate) fn shared_overlay_text_formats(factory: &IDWriteFactory) -> Rc<TextFormatCache> {
+    SHARED_OVERLAY_TEXT_FORMATS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Rc::new(TextFormatCache::new(factory.clone())));
+        }
+        slot.as_ref()
+            .expect("shared overlay text cache initialized")
+            .clone()
+    })
 }
 
 #[cfg(test)]
@@ -1222,6 +1236,52 @@ mod tests {
         assert_eq!((stats.hits, stats.misses), (3, 3));
         assert_eq!(cache.width_cache_len(), 3);
         assert_eq!(cache.layout_len(), 0);
+    }
+
+    #[test]
+    fn shared_overlay_text_formats_is_one_rc_per_thread_and_independent_elsewhere() {
+        SHARED_OVERLAY_TEXT_FORMATS.with(|slot| *slot.borrow_mut() = None);
+        let factory = dwrite_factory();
+        let first = shared_overlay_text_formats(&factory);
+        let second = shared_overlay_text_formats(&factory);
+        assert!(Rc::ptr_eq(&first, &second), "same overlay thread reuses the same Rc");
+        assert_eq!(Rc::strong_count(&first), 3, "thread slot + two callers");
+        let other_thread_independent = std::thread::spawn(|| {
+            let factory = dwrite_factory();
+            let a = shared_overlay_text_formats(&factory);
+            let b = shared_overlay_text_formats(&factory);
+            Rc::ptr_eq(&a, &b)
+        })
+        .join()
+        .unwrap();
+        assert!(other_thread_independent, "another thread has its own cache instance");
+        SHARED_OVERLAY_TEXT_FORMATS.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        assert_eq!(Rc::strong_count(&first), 2, "thread slot released; callers retain their Rc");
+        drop(first);
+        drop(second);
+    }
+
+    #[test]
+    fn shared_overlay_text_formats_survives_dropping_one_backend_handle() {
+        SHARED_OVERLAY_TEXT_FORMATS.with(|slot| *slot.borrow_mut() = None);
+        let factory = dwrite_factory();
+        let d2d_backend = shared_overlay_text_formats(&factory);
+        let dcomp_backend = shared_overlay_text_formats(&factory);
+        let _ = d2d_backend.format_for_key(96);
+        let cached_formats = d2d_backend.format_len();
+        assert!(cached_formats > 0, "the shared cache has warmed formats");
+        let before = dcomp_backend.format_len();
+        drop(d2d_backend); // a painter drop must not clear the shared cache
+        assert_eq!(dcomp_backend.format_len(), before, "entries stay after the first Rc drop");
+        assert!(dcomp_backend.format_len() > 0);
+        let _ = dcomp_backend.format_for_key(96);
+        assert_eq!(dcomp_backend.format_len(), before, "the surviving backend hits the same LRU");
+        SHARED_OVERLAY_TEXT_FORMATS.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        drop(dcomp_backend);
     }
 
     #[test]

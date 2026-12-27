@@ -29,6 +29,7 @@ pub fn empty_observe(ts_ms: u64) -> ObserveResult {
         qpc_ticks: None,
         qpc_freq_hz: None,
         input_health: None,
+        pdf_backend: None,
     }
 }
 
