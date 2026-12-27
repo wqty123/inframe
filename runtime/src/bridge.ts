@@ -1,4 +1,5 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { createServer, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
@@ -511,6 +512,10 @@ export class InframeRuntime {
   private spatialOverlaySyncChain: Promise<void> = Promise.resolve();
   // Issue #114 Phase 1: monotonic revision + per-field digests for sinceRev omission.
   private stateRev = 0;
+  /** Sticky per-session flag: a sinceRev client has asked for incremental omissions. */
+  private hasObserveRevisionSubscriber = false;
+  /** Raw previous field views from skipped no-sinceRev observes (latest only). */
+  private pendingObserveFields: Record<string, unknown> | null = null;
   private readonly fieldRevs = new Map<ObserveFieldName, number>();
   private readonly fieldDigests = new Map<ObserveFieldName, string>();
   private readonly overlayStateRevs = new Map<string, { hash: string; rev: number }>();
@@ -676,6 +681,8 @@ export class InframeRuntime {
     this.fieldRevs.clear();
     this.fieldDigests.clear();
     this.stateRev = 0;
+    this.hasObserveRevisionSubscriber = false;
+    this.pendingObserveFields = null;
     this.overlayStateRevs.clear();
     this.liveSurfaceBaselines.clear();
     this.activeSpatialBranches.clear();
@@ -1459,6 +1466,7 @@ export class InframeRuntime {
     const sinceRev = requestedSinceRev !== undefined && requestedSinceRev <= this.stateRev
       ? requestedSinceRev
       : undefined;
+    if (requestedSinceRev !== undefined) this.hasObserveRevisionSubscriber = true;
 
     const allActive = this.overlay.listActive(nowTs);
     const overlays = req.includeOverlays === false
@@ -1519,7 +1527,12 @@ export class InframeRuntime {
     // Field-level revision bookkeeping (issue #114 Phase 1). Digests deliberately
     // ignore volatile wall-clock stamps (focus.ts, expiresTs, spatial lastSeenTs) so
     // unchanged content keeps its earlier revision and can be omitted by sinceRev.
-    this.refreshObserveRevisions({
+    // Round46 ADR-15: only pay for all tracked field digests once a sinceRev delta
+    // client has identified itself. Before that (after the one baseline analyse) a
+    // full no-sinceRev observe skips field hashing and only retains a raw snapshot
+    // that the first sinceRev call can reconcile lazily before filtering. Subscriber
+    // mode retains the original every-observe revision semantics exactly.
+    const observeFields: Record<string, unknown> = {
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
       activeOverlays: allActive,
@@ -1539,14 +1552,47 @@ export class InframeRuntime {
       ...(untrustedScreenContent ? { untrustedScreenContent } : {}),
       ...(externalWindowActivity.length > 0 ? { externalWindowActivity } : {}),
       ...(backgroundJobs.length > 0 ? { backgroundJobs } : {}),
-    });
-    const overlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
-    this.refreshOverlayStateRevs(allActive, overlayFieldRev);
+    };
+    if (this.hasObserveRevisionSubscriber) {
+      const pending = this.pendingObserveFields;
+      this.pendingObserveFields = null;
+      if (pending !== null) {
+        // First sinceRev after a skipped full-view observe: derive the previous
+        // digests lazily from the raw field snapshot instead of paying them for
+        // every intermediate no-sinceRev call. No content is missed; only the
+        // baseline is refreshed to the last full response before filtering.
+        this.refreshObserveRevisions(observeFields, pending);
+      } else {
+        this.refreshObserveRevisions(observeFields);
+      }
+      this.refreshOverlayStateRevs(allActive, this.fieldRevs.get('activeOverlays') ?? this.stateRev);
+    } else if (this.fieldDigests.size === 0) {
+      this.refreshObserveRevisions(observeFields);
+      this.refreshOverlayStateRevs(allActive, this.fieldRevs.get('activeOverlays') ?? this.stateRev);
+      this.pendingObserveFields = observeFields;
+    } else {
+      // No sinceRev subscriber yet: skip the canonical full-field digest work,
+      // but compare against the previous raw snapshot structurally so stateRev /
+      // fieldRevs keep the original per-observation revision semantics.
+      const previousPending = this.pendingObserveFields;
+      if (previousPending !== null) {
+        const changed = this.changedObserveFields(previousPending, observeFields);
+        if (changed.length > 0) {
+          this.stateRev += 1;
+          for (const name of changed) this.fieldRevs.set(name, this.stateRev);
+          if (changed.includes('activeOverlays')) {
+            this.refreshOverlayStateRevs(allActive, this.fieldRevs.get('activeOverlays') ?? this.stateRev);
+          }
+        }
+      }
+      this.pendingObserveFields = observeFields;
+    }
+    const resolvedOverlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
     const overlayHandles: OverlayHandle[] = overlays.map((op) => ({
       id: op.id,
       kind: op.kind,
       rect: op.rect,
-      rev: this.overlayStateRevs.get(op.id)?.rev ?? overlayFieldRev,
+      rev: this.overlayStateRevs.get(op.id)?.rev ?? resolvedOverlayFieldRev,
       stateHash: overlayStateHash(op),
     }));
 
@@ -1655,6 +1701,11 @@ export class InframeRuntime {
     if (name === 'activeOverlays' && Array.isArray(value)) {
       return value.map((op) => overlayStateHash(op as PaintUpsertOp)).join('|');
     }
+    return digestCanonicalValue(this.observeFieldCanonicalValue(name, value)).slice(0, 32);
+  }
+
+  /** Field values with volatile wall-clock bookkeeping normalized out. */
+  private observeFieldCanonicalValue(name: ObserveFieldName, value: unknown): unknown {
     let canonical: unknown = value;
     if (name === 'focus' && value && typeof value === 'object') {
       canonical = { ...(value as Record<string, unknown>), ts: 0 };
@@ -1673,18 +1724,80 @@ export class InframeRuntime {
       // the signal that must bump rev (and be re-delivered).
       canonical = value.map((job) => ({ ...(job as Record<string, unknown>), elapsedMs: 0 }));
     }
-    return digestCanonicalValue(canonical).slice(0, 32);
+    return canonical;
+  }
+
+  /**
+   * Round46 ADR-15 fallback for no-sinceRev observes before any delta subscriber:
+   * detect changed fields by canonical-value structural equality instead of rehashed
+   * field digests, so stateRev/fieldRevs advance exactly like the digest path.
+   */
+  private changedObserveFields(
+    previousFields: Record<string, unknown>,
+    fields: Record<string, unknown>,
+  ): ObserveFieldName[] {
+    const changed: ObserveFieldName[] = [];
+    for (const name of OBSERVE_FIELD_NAMES) {
+      const previousValue = previousFields[name];
+      const value = fields[name];
+      if (previousValue === undefined && value === undefined) continue;
+      if (previousValue === undefined || value === undefined) {
+        changed.push(name);
+        continue;
+      }
+      if (name === 'activeOverlays' && Array.isArray(previousValue) && Array.isArray(value)) {
+        if (previousValue.length !== value.length) {
+          changed.push(name);
+          continue;
+        }
+        let differs = false;
+        for (let index = 0; index < value.length; index += 1) {
+          if (overlayStateHash(previousValue[index] as PaintUpsertOp)
+            !== overlayStateHash(value[index] as PaintUpsertOp)) {
+            differs = true;
+            break;
+          }
+        }
+        if (differs) changed.push(name);
+        continue;
+      }
+      if (!isDeepStrictEqual(
+        this.observeFieldCanonicalValue(name, previousValue),
+        this.observeFieldCanonicalValue(name, value),
+      )) changed.push(name);
+    }
+    return changed;
   }
 
   /** Bump the monotonic revision once when any observable field digest changed. */
-  private refreshObserveRevisions(fields: Record<string, unknown>): void {
+  private refreshObserveRevisions(
+    fields: Record<string, unknown>,
+    previousFields?: Record<string, unknown>,
+  ): void {
     const nextDigests = new Map<ObserveFieldName, string>();
     const changed: ObserveFieldName[] = [];
     for (const name of OBSERVE_FIELD_NAMES) {
       const value = fields[name];
       const digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
       nextDigests.set(name, digest);
-      if (this.fieldDigests.get(name) !== digest) changed.push(name);
+      if (previousFields !== undefined) {
+        const previousValue = previousFields[name];
+        const previousDigest = previousValue === value
+          ? digest
+          : previousValue === undefined ? 'absent' : this.observeFieldDigest(name, previousValue);
+        if (previousDigest !== digest) changed.push(name);
+      } else if (this.fieldDigests.get(name) !== digest) {
+        changed.push(name);
+      }
+    }
+    if (previousFields !== undefined) {
+      // Reconciled from a lazily stored raw snapshot: record all current digests,
+      // then one normal revision bump for the fields that moved since that snapshot.
+      for (const [name, digest] of nextDigests) this.fieldDigests.set(name, digest);
+      if (changed.length === 0) return;
+      this.stateRev += 1;
+      for (const name of changed) this.fieldRevs.set(name, this.stateRev);
+      return;
     }
     if (changed.length === 0) return;
     this.stateRev += 1;

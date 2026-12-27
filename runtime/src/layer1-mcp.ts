@@ -257,6 +257,8 @@ export interface Layer1McpRuntimeHandle {
   readonly url?: string;
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
+  /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
+  readonly captureStreamSummary: Layer1RuntimeConnector['captureStreamSummary'];
   close(): Promise<void>;
 }
 
@@ -454,6 +456,9 @@ export async function startLayer1McpRuntime(
     transport,
     ...(transportHandle && 'url' in transportHandle ? { url: transportHandle.url } : {}),
     localSlaObservations,
+    get captureStreamSummary() {
+      return connector.captureStreamSummary;
+    },
     close: async () => {
       if (closed) return;
       closed = true;

@@ -3,6 +3,12 @@ import test from 'node:test';
 import {
   InframeRuntime,
   Layer1RuntimeConnector,
+  SHARED_MEMORY_KIND_AND_FLAGS_OFFSET,
+  SHARED_MEMORY_MAGIC,
+  SHARED_MEMORY_SEQLOCK_OFFSET,
+  SHARED_MEMORY_VERSION,
+  clearSharedMemoryMappingCache,
+  setSharedMemoryKernel32ApiForTests,
 } from '../src/index.js';
 import { PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS } from '../src/layer1-client.js';
 import type {
@@ -21,6 +27,29 @@ const MASK_DESCRIPTOR: NativeSharedMemoryDescriptor = {
   name: 'Local\\inframe-round38-mask', sizeBytes: 128, headerBytes: 64, width: 8, height: 8,
   originX: 0, originY: 0, format: 'mask8', frameSeq: 1,
 };
+
+function installRoiSharedMemory(): void {
+  const memory = new ArrayBuffer(ROI_DESCRIPTOR.sizeBytes);
+  const dv = new DataView(memory);
+  dv.setUint32(0, SHARED_MEMORY_MAGIC, true);
+  dv.setUint32(4, SHARED_MEMORY_VERSION, true);
+  dv.setUint32(8, ROI_DESCRIPTOR.width, true);
+  dv.setUint32(12, ROI_DESCRIPTOR.height, true);
+  dv.setInt32(16, ROI_DESCRIPTOR.originX, true);
+  dv.setInt32(20, ROI_DESCRIPTOR.originY, true);
+  dv.setUint32(24, 64, true);
+  dv.setBigUint64(28, BigInt(ROI_DESCRIPTOR.frameSeq), true);
+  dv.setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 2, true);
+  dv.setUint32(SHARED_MEMORY_KIND_AND_FLAGS_OFFSET, 4, true);
+  clearSharedMemoryMappingCache();
+  setSharedMemoryKernel32ApiForTests({
+    view: (_address, size) => { assert.equal(size, memory.byteLength); return memory; },
+    OpenFileMappingW: () => 1,
+    MapViewOfFile: () => 0x3800,
+    UnmapViewOfFile: () => 1,
+    CloseHandle: () => 1,
+  });
+}
 
 function emptyObserve(): NativeObserveResult {
   return {
@@ -91,6 +120,7 @@ test('round38 ADR-7 portal capture failures warn once per portal per throttle wi
     warnings.push(args);
   };
   try {
+    installRoiSharedMemory();
     let fail = true;
     let captures = 0;
     const connector = new Layer1RuntimeConnector(runtime, makeRpc(async () => {
@@ -144,6 +174,8 @@ test('round38 ADR-7 portal capture failures warn once per portal per throttle wi
     assert.equal(warnings.length, 3, 'successful portal captures must not warn');
     assert.equal(runtime.overlay.get('round38:portal-success')?.image?.name, ROI_DESCRIPTOR.name);
   } finally {
+    clearSharedMemoryMappingCache();
+    setSharedMemoryKernel32ApiForTests(null);
     console.warn = realWarn;
     Date.now = realNow;
     await runtime.stop();
