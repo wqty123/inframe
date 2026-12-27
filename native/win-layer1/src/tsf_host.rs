@@ -94,6 +94,7 @@ pub fn host_key_queue_dropped() -> u64 {
 static TSF_CANDIDATE_SEEN: AtomicU64 = AtomicU64::new(0);
 static TSF_COMMIT_SEEN: AtomicU64 = AtomicU64::new(0);
 static TSF_LAST_UNAVAILABLE: Mutex<Option<String>> = Mutex::new(None);
+static TSF_KEY_SINK_DEGRADED: Mutex<Option<String>> = Mutex::new(None);
 
 /// Counted when a non-empty candidate snapshot becomes visible.
 pub fn note_candidate_snapshot(visible: bool) {
@@ -118,7 +119,13 @@ pub fn host_status_snapshot() -> Option<crate::protocol::SpatialInkImeStatus> {
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    if !active && candidate_seen == 0 && commit_seen == 0 && queue_drops == 0 && reason.is_none() {
+    let degraded_reason = TSF_KEY_SINK_DEGRADED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if !active && candidate_seen == 0 && commit_seen == 0 && queue_drops == 0
+        && reason.is_none() && degraded_reason.is_none()
+    {
         return None;
     }
     Some(crate::protocol::SpatialInkImeStatus {
@@ -128,6 +135,7 @@ pub fn host_status_snapshot() -> Option<crate::protocol::SpatialInkImeStatus> {
         commit_seen,
         queue_drops,
         unavailable_reason: reason,
+        key_sink_degraded_reason: degraded_reason,
     })
 }
 
@@ -150,16 +158,22 @@ thread_local! {
 /// snapshots to spatial_ink. It never calls an OS foreground/focus API.
 #[cfg(windows)]
 pub fn service_overlay_thread(overlay_hwnd: isize) {
+    service_overlay_thread_with_switch(overlay_hwnd, tsf_host_enabled());
+}
+
+#[cfg(windows)]
+fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
     };
-    if !tsf_host_enabled() {
+    if !enabled {
         OVERLAY_HOST.with(|slot| {
             if let Some(mut host) = slot.borrow_mut().take() {
                 host.shutdown();
             }
         });
+        let _ = take_host_keys();
         HOST_DEACTIVATE_PENDING.store(false, Ordering::Release);
         set_host_routing_active(false);
         return;
@@ -170,6 +184,7 @@ pub fn service_overlay_thread(overlay_hwnd: isize) {
         let mut borrowed = slot.borrow_mut();
         if !ink_active {
             set_host_routing_active(false);
+            let _ = take_host_keys();
             if let Some(host) = borrowed.as_mut() {
                 let cleared = host.deactivate_ink();
                 if cleared {
@@ -198,6 +213,7 @@ pub fn service_overlay_thread(overlay_hwnd: isize) {
         let host = borrowed.as_mut().expect("overlay TSF host");
         if deactivate_pending {
             host.deactivate_ink();
+            let _ = take_host_keys();
             crate::spatial_ink::set_candidate_snapshot(None);
             set_host_routing_active(false);
             return;
@@ -210,6 +226,9 @@ pub fn service_overlay_thread(overlay_hwnd: isize) {
                             *slot = Some(reason);
                         }
                     }
+                    if let Ok(mut slot) = TSF_KEY_SINK_DEGRADED.lock() {
+                        *slot = None;
+                    }
                     set_host_routing_active(false);
                     crate::spatial_ink::set_candidate_snapshot(None);
                     return;
@@ -221,6 +240,9 @@ pub fn service_overlay_thread(overlay_hwnd: isize) {
         }
         if let Ok(mut slot) = TSF_LAST_UNAVAILABLE.lock() {
             *slot = None;
+        }
+        if let Ok(mut slot) = TSF_KEY_SINK_DEGRADED.lock() {
+            *slot = host.health().key_sink_degraded_reason.clone();
         }
         if let Some((left, top, right, bottom)) = crate::spatial_ink::ink_composition_screen_rect() {
             host.set_active_composition(ImeRect::new(left, top, right, bottom));
@@ -271,6 +293,10 @@ pub struct TsfHostHealth {
     pub phase: TsfHostPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional degraded detail when the app-level ITfKeyEventSink could not
+    /// be advised; omitted when healthy so the default wire shape is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_sink_degraded_reason: Option<String>,
     pub init_attempts: u32,
     pub init_failures: u32,
     pub teardown_count: u32,
@@ -283,6 +309,7 @@ impl Default for TsfHostHealth {
         Self {
             phase: TsfHostPhase::Uninitialized,
             reason: None,
+            key_sink_degraded_reason: None,
             init_attempts: 0,
             init_failures: 0,
             teardown_count: 0,
@@ -379,6 +406,11 @@ pub trait TsfHostBackend {
     /// Give a real COM backend access to the host's candidate/composition
     /// tracker so its UIElement sink can drive the same state the renderer reads.
     fn attach_candidate_tracker(&mut self, _tracker: Arc<Mutex<CandidateWindowTracker>>) {}
+    /// Optional key-sink degradation detail (e.g. E_INVALIDARG on a no-focus
+    /// host). None on healthy backends so serialized health stays unchanged.
+    fn key_sink_degraded_reason(&self) -> Option<String> { None }
+    /// Deactivate/focus-loss hook: reset per-composition committed-text history.
+    fn reset_text_edit_history(&mut self) {}
 }
 
 /// One raw key event queued by the LL hook thread. The queue carries plain data;
@@ -557,6 +589,10 @@ impl<B: TsfHostBackend> TsfHost<B> {
                 self.client_id = Some(client_id);
                 self.health.phase = TsfHostPhase::Active;
                 self.health.reason = None;
+                self.health.key_sink_degraded_reason = self
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.key_sink_degraded_reason());
                 true
             }
             Err(error) => {
@@ -717,6 +753,9 @@ impl<B: TsfHostBackend> TsfHost<B> {
         if cleared {
             self.health.focus_lost_clears += 1;
         }
+        if let Some(backend) = self.backend.as_mut() {
+            backend.reset_text_edit_history();
+        }
         cleared
     }
 
@@ -730,6 +769,9 @@ impl<B: TsfHostBackend> TsfHost<B> {
             .deactivate();
         if cleared {
             self.health.ink_deactivations += 1;
+        }
+        if let Some(backend) = self.backend.as_mut() {
+            backend.reset_text_edit_history();
         }
         cleared
     }
@@ -760,7 +802,8 @@ pub struct WindowsTsfBackend {
     text_sink: Option<windows::Win32::UI::TextServices::ITfTextEditSink>,
     text_cookie: Option<u32>,
     key_sink: Option<windows::Win32::UI::TextServices::ITfKeyEventSink>,
-    key_sink_error: Option<String>,
+    key_sink_degraded_reason: Option<String>,
+    last_committed: Arc<Mutex<String>>,
     candidate_tracker: Option<Arc<Mutex<CandidateWindowTracker>>>,
     client_id: Option<u32>,
     activated: bool,
@@ -784,7 +827,8 @@ impl WindowsTsfBackend {
             text_sink: None,
             text_cookie: None,
             key_sink: None,
-            key_sink_error: None,
+            key_sink_degraded_reason: None,
+            last_committed: Arc::new(Mutex::new(String::new())),
             candidate_tracker: None,
             client_id: None,
             activated: false,
@@ -864,6 +908,17 @@ impl TsfHostBackend for WindowsTsfBackend {
         self.candidate_tracker = Some(tracker);
     }
 
+    fn key_sink_degraded_reason(&self) -> Option<String> {
+        self.key_sink_degraded_reason.clone()
+    }
+
+    fn reset_text_edit_history(&mut self) {
+        self.last_committed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     fn start(&mut self) -> Result<u32, TsfHostError> {
         use windows::core::Interface;
         use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -911,7 +966,7 @@ impl TsfHostBackend for WindowsTsfBackend {
                     // no-focus host with E_INVALIDARG. The thread manager and
                     // TestKeyDown path remain usable; record the limitation
                     // instead of throwing the whole IME host away.
-                    self.key_sink_error = Some(error.to_string());
+                    self.key_sink_degraded_reason = Some(error.to_string());
                 }
             }
 
@@ -990,7 +1045,11 @@ impl TsfHostBackend for WindowsTsfBackend {
                 ));
             };
             let thread_sink: windows::Win32::UI::TextServices::ITfThreadMgrEventSink =
-                com_callbacks::HostThreadEventSink { tracker: Arc::clone(&tracker) }.into();
+                com_callbacks::HostThreadEventSink {
+                    tracker: Arc::clone(&tracker),
+                    last_committed: Arc::clone(&self.last_committed),
+                }
+                .into();
             match com_callbacks::advise_thread_event_sink(&thread_mgr, &thread_sink) {
                 Ok(cookie) => {
                     self.thread_sink = Some(thread_sink);
@@ -1028,7 +1087,7 @@ impl TsfHostBackend for WindowsTsfBackend {
             let text_sink: windows::Win32::UI::TextServices::ITfTextEditSink =
                 com_callbacks::HostTextEditSink {
                     tracker: Arc::clone(&tracker),
-                    last_committed: Mutex::new(String::new()),
+                    last_committed: Arc::clone(&self.last_committed),
                 }
                 .into();
             match com_callbacks::advise_text_edit_sink(&context, &text_sink) {
@@ -1077,6 +1136,7 @@ impl TsfHostBackend for WindowsTsfBackend {
                 }
             }
             self.ui_sink = None;
+            self.ui_manager = None;
             self.thread_sink = None;
             self.text_sink = None;
             self.key_sink = None;
@@ -1190,6 +1250,9 @@ mod com_callbacks {
     #[implement(ITfThreadMgrEventSink)]
     pub(super) struct HostThreadEventSink {
         pub(super) tracker: Arc<Mutex<CandidateWindowTracker>>,
+        /// Shared with the TextEditSink so focus loss clears committed-text
+        /// history together with candidate state (new composition starts clean).
+        pub(super) last_committed: Arc<Mutex<String>>,
     }
 
     impl ITfThreadMgrEventSink_Impl for HostThreadEventSink_Impl {
@@ -1205,6 +1268,10 @@ mod com_callbacks {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .focus_lost();
+            self.last_committed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             if cleared {
                 crate::spatial_ink::set_candidate_snapshot(None);
                 crate::spatial_ink::tsf_focus_lost();
@@ -1312,7 +1379,7 @@ mod com_callbacks {
     #[implement(ITfTextEditSink)]
     pub(super) struct HostTextEditSink {
         pub(super) tracker: Arc<Mutex<CandidateWindowTracker>>,
-        pub(super) last_committed: Mutex<String>,
+        pub(super) last_committed: Arc<Mutex<String>>,
     }
 
     impl ITfTextEditSink_Impl for HostTextEditSink_Impl {
@@ -1676,6 +1743,16 @@ mod tests {
                 assert!(host.is_active());
                 assert!(host.health().reason.is_none());
                 assert!(host.client_id().is_some());
+                let backend = host.backend.as_ref().expect("active host has backend");
+                assert_eq!(
+                    host.health().key_sink_degraded_reason.is_some(),
+                    !backend.key_sink_advised(),
+                    "key sink degradation must be visible in health only when advice failed"
+                );
+                assert!(backend.ui_manager.is_some(), "active host owns ITfUIElementMgr");
+                let mut backend = host.backend.take().expect("take active backend for shutdown assertions");
+                backend.shutdown();
+                assert!(backend.ui_manager.is_none(), "shutdown must release the UI element manager reference");
                 host.shutdown();
                 assert_eq!(host.phase(), TsfHostPhase::Stopped);
             } else {
@@ -1685,5 +1762,112 @@ mod tests {
             drop(host);
             CoUninitialize();
         }
+    }
+
+    #[derive(Clone)]
+    struct HistoryProbeBackend {
+        committed: Arc<Mutex<String>>,
+        resets: Arc<Mutex<u32>>,
+        degraded_reason: Option<String>,
+    }
+
+    impl TsfHostBackend for HistoryProbeBackend {
+        fn start(&mut self) -> Result<u32, TsfHostError> { Ok(17) }
+        fn shutdown(&mut self) {}
+        fn key_sink_degraded_reason(&self) -> Option<String> { self.degraded_reason.clone() }
+        fn reset_text_edit_history(&mut self) {
+            *self.resets.lock().unwrap() += 1;
+            self.committed.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn key_sink_degraded_reason_is_optional_on_the_health_wire_shape() {
+        let history = Arc::new(Mutex::new(String::new()));
+        let resets = Arc::new(Mutex::new(0));
+        let degraded = "advise KeyEventSink: E_INVALIDARG";
+        let mut host = TsfHost::new(
+            HistoryProbeBackend {
+                committed: Arc::clone(&history),
+                resets: Arc::clone(&resets),
+                degraded_reason: Some(degraded.to_string()),
+            },
+            0x1234, ImeRect::new(0, 0, 800, 600), (0, 0),
+        );
+        assert!(host.initialize());
+        assert_eq!(host.health().key_sink_degraded_reason.as_deref(), Some(degraded));
+        let wire = serde_json::to_value(host.health()).unwrap();
+        assert_eq!(wire["keySinkDegradedReason"], degraded);
+        let (mut plain, _trace) = test_host(None);
+        assert!(plain.initialize());
+        let wire = serde_json::to_value(plain.health()).unwrap();
+        assert!(wire.get("keySinkDegradedReason").is_none(), "healthy wire format must be unchanged");
+    }
+
+    #[test]
+    fn focus_loss_and_deactivate_reset_shared_text_edit_history() {
+        let history = Arc::new(Mutex::new("你好".to_string()));
+        let resets = Arc::new(Mutex::new(0));
+        let mut host = TsfHost::new(
+            HistoryProbeBackend { committed: Arc::clone(&history), resets: Arc::clone(&resets), degraded_reason: None },
+            0x1234, ImeRect::new(0, 0, 800, 600), (0, 0),
+        );
+        assert!(host.initialize());
+        assert!(host.set_active_composition(ImeRect::new(10, 20, 110, 60)).is_none());
+        assert!(host.begin_ui_element(3));
+        assert!(host.focus_lost());
+        assert!(history.lock().unwrap().is_empty(), "focus loss must reset last_committed");
+        assert_eq!(*resets.lock().unwrap(), 1);
+        assert!(host.set_active_composition(ImeRect::new(10, 20, 110, 60)).is_none());
+        assert!(host.begin_ui_element(4));
+        *history.lock().unwrap() = "世界".to_string();
+        assert!(host.deactivate_ink());
+        assert!(history.lock().unwrap().is_empty(), "deactivate must reset last_committed");
+        assert_eq!(*resets.lock().unwrap(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_backend_resets_shared_last_committed_history() {
+        let mut backend = WindowsTsfBackend::new();
+        let shared = Arc::clone(&backend.last_committed);
+        *shared.lock().unwrap() = "你好".to_string();
+        backend.reset_text_edit_history();
+        assert!(shared.lock().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabled_and_inactive_service_clear_queued_hook_keys() {
+        let _guard = crate::claims::test_guard();
+        let _ = take_host_keys();
+        assert!(host_key_queue().push(TsfKeyEvent::new(65, true)));
+        service_overlay_thread_with_switch(0, false);
+        assert!(host_key_queue().is_empty(), "disabled TSF host must drop queued raw keys");
+
+        crate::claims::debug_reset();
+        crate::spatial_ink::ink_set_active(false);
+        HOST_DEACTIVATE_PENDING.store(false, Ordering::Release);
+        assert!(host_key_queue().push(TsfKeyEvent::new(66, true)));
+        service_overlay_thread_with_switch(0, true);
+        assert!(host_key_queue().is_empty(), "inactive ink must drop queued raw keys");
+        HOST_DEACTIVATE_PENDING.store(false, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deactivate_pending_service_clears_queued_hook_keys() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        let _ = take_host_keys();
+        crate::spatial_ink::ink_set_active(true);
+        HOST_DEACTIVATE_PENDING.store(true, Ordering::Release);
+        assert!(host_key_queue().push(TsfKeyEvent::new(67, true)));
+        service_overlay_thread_with_switch(0, true);
+        assert!(host_key_queue().is_empty(), "deactivate_pending must drop queued raw keys");
+        assert!(!host_routing_active());
+        crate::spatial_ink::ink_set_active(false);
+        HOST_DEACTIVATE_PENDING.store(false, Ordering::Release);
+        crate::claims::debug_reset();
     }
 }

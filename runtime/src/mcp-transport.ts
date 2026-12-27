@@ -348,6 +348,7 @@ const observeOutputSchema = z.object({
     commitSeen: z.number().int().nonnegative().optional(),
     queueDrops: z.number().int().nonnegative().optional(),
     unavailableReason: z.string().optional(),
+    keySinkDegradedReason: z.string().optional(),
   }).strict().optional(),
 }).strict();
 
