@@ -1710,6 +1710,9 @@ mod platform {
         /// JSON-serialize the whole patch (or hash multi-megabyte image buffers) per frame.
         content_versions: Mutex<std::collections::HashMap<String, u64>>,
         next_content_version: AtomicU64,
+        /// Round47 ADR-14 shadow-only virtual-tile observability. Never drives
+        /// the backend or changes flip-swapchain drawing.
+        virtual_tile_shadow: Mutex<crate::overlay_dcomp::VirtualTileShadowTracker>,
     }
 
     struct OverlayBackbuffer {
@@ -2984,6 +2987,25 @@ mod platform {
                     }
                     if all_ok {
                         pipeline.prune_patch_visuals(&keep);
+                        // Round47 ADR-14: optional shadow accounting only. Off (the
+                        // default) reads no map/increments no counters; this block never
+                        // mutates the pipeline and never calls VirtualSurfaceBackend, so the
+                        // flip-swapchain draw sequence above stays byte-for-byte identical.
+                        let shadow_mode = crate::overlay_dcomp::virtual_tile_shadow_mode();
+                        if shadow_mode.is_shadow() {
+                            if let Ok(mut shadow) = state.virtual_tile_shadow.lock() {
+                                shadow.begin_frame(shadow_mode);
+                                for patch in patches.iter() {
+                                    let version = content_versions
+                                        .get(&patch.id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let key = patch_content_key(patch, version);
+                                    let _ = shadow.observe_patch(patch, key, shadow_mode);
+                                }
+                                shadow.end_frame(patches);
+                            }
+                        }
                     }
                 }
                 pipeline.glint_frame_end();
@@ -3262,6 +3284,9 @@ mod platform {
             patches: Mutex::new(Vec::new()),
             content_versions: Mutex::new(std::collections::HashMap::new()),
             next_content_version: AtomicU64::new(0),
+            virtual_tile_shadow: Mutex::new(
+                crate::overlay_dcomp::VirtualTileShadowTracker::default(),
+            ),
         });
         let state_ptr = Box::into_raw(state);
         let hwnd = match create_overlay_window(state_ptr) {

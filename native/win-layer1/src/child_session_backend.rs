@@ -93,6 +93,16 @@ impl ChildSessionBackendPhase {
     }
 }
 
+/// Pure route-tier fallback for a phase: only a healthy attached (`Active`)
+/// child session may route off the safe default; every other phase is
+/// `main_session_uia`. Kept free of backend/global state for RPC status tests.
+pub fn route_tier_for_phase(phase: ChildSessionBackendPhase) -> ChildSessionRouteTier {
+    match phase {
+        ChildSessionBackendPhase::Active => ChildSessionRouteTier::ChildSession,
+        _ => ChildSessionRouteTier::MainSessionUia,
+    }
+}
+
 /// Explicit opt-in flags for a child-session launch. `Default` is all false:
 /// nothing in this module ever opts in on the user's behalf.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +170,15 @@ pub struct ChildSessionBackendStatus {
     /// `child_session` only while `phase == Active`; otherwise `main_session_uia`.
     pub route: ChildSessionRouteTier,
     pub reason: Option<String>,
+}
+
+impl ChildSessionBackendStatus {
+    /// Pure read-only status for an RPC probe classification. No launch, attach,
+    /// enable or loopback probe is attempted; `route` is derived solely from
+    /// the resulting phase via [`route_tier_for_phase`] (default main_session_uia).
+    pub fn from_classification(classification: &ChildSessionClassification) -> Self {
+        ChildSessionBackend::from_classification(classification).status()
+    }
 }
 
 /// Evidence gathered from a fresh WTS enumeration after a loopback launch.
@@ -256,10 +275,7 @@ impl ChildSessionBackend {
     /// Routing tier this backend currently offers. Only an `Active` session may
     /// route to the child-session lane; everything else stays on the safe default.
     pub fn route_tier(&self) -> ChildSessionRouteTier {
-        match self.phase {
-            ChildSessionBackendPhase::Active => ChildSessionRouteTier::ChildSession,
-            _ => ChildSessionRouteTier::MainSessionUia,
-        }
+        route_tier_for_phase(self.phase)
     }
 
     /// Record a pre-launch loopback listener probe. Reachability alone never
@@ -1289,6 +1305,76 @@ mod tests {
             ChildSessionBackend::from_classification(&unverified_home_classification()).phase(),
             ChildSessionBackendPhase::Unverified
         );
+    }
+
+    #[test]
+    fn child_session_backend_status_roundtrips_every_phase_with_safe_route_tiers() {
+        let phases = [
+            ChildSessionBackendPhase::Unsupported,
+            ChildSessionBackendPhase::Disabled,
+            ChildSessionBackendPhase::Unverified,
+            ChildSessionBackendPhase::Ready,
+            ChildSessionBackendPhase::Launching,
+            ChildSessionBackendPhase::Active,
+            ChildSessionBackendPhase::Degraded,
+            ChildSessionBackendPhase::Fallback,
+            ChildSessionBackendPhase::Stopped,
+        ];
+        for phase in phases {
+            let status = ChildSessionBackendStatus {
+                phase,
+                child_sessions_enabled: false,
+                unverified_sku: false,
+                transport_reachable: false,
+                session_id: None,
+                launch_attempts: 0,
+                session_attached: false,
+                route: route_tier_for_phase(phase),
+                reason: None,
+            };
+            let encoded = serde_json::to_string(&status).unwrap();
+            let decoded: ChildSessionBackendStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status, "status JSON must roundtrip for {phase:?}");
+            let expected_route = if phase == ChildSessionBackendPhase::Active {
+                ChildSessionRouteTier::ChildSession
+            } else {
+                ChildSessionRouteTier::MainSessionUia
+            };
+            assert_eq!(decoded.route, expected_route, "only Active may route to child_session");
+            if phase != ChildSessionBackendPhase::Active {
+                assert_eq!(decoded.route, ChildSessionRouteTier::MainSessionUia);
+            }
+        }
+    }
+
+    #[test]
+    fn child_session_backend_status_from_classification_never_launches_or_claims_active() {
+        for (capability, expected_phase) in [
+            (ChildSessionCapability::Unsupported, ChildSessionBackendPhase::Unsupported),
+            (ChildSessionCapability::ProbeOnly, ChildSessionBackendPhase::Disabled),
+            (ChildSessionCapability::Ready, ChildSessionBackendPhase::Ready),
+        ] {
+            let status = ChildSessionBackendStatus::from_classification(&classification(capability));
+            assert_eq!(status.phase, expected_phase);
+            assert!(!status.session_attached);
+            assert_eq!(status.launch_attempts, 0);
+            assert_eq!(status.route, ChildSessionRouteTier::MainSessionUia);
+            let json = serde_json::to_value(&status).unwrap();
+            assert_eq!(json["route"], serde_json::json!("main_session_uia"));
+        }
+        let home = ChildSessionBackendStatus::from_classification(&unverified_home_classification());
+        assert_eq!(home.phase, ChildSessionBackendPhase::Unverified);
+        assert_eq!(home.route, ChildSessionRouteTier::MainSessionUia);
+    }
+
+    #[test]
+    fn child_session_backend_status_method_is_in_the_ipc_schema() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../protocol/ipc-v1.schema.json")).unwrap();
+        let methods = schema["properties"]["method"]["enum"].as_array().unwrap();
+        assert!(methods.iter().any(|method| {
+            method.as_str() == Some(crate::protocol::METHOD_CHILD_SESSION_BACKEND_STATUS)
+        }));
     }
 
     #[test]

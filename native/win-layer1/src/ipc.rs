@@ -17,6 +17,7 @@ use crate::protocol::{
     ObserveResult, METHOD_AI_DETECT_ELEMENTS,
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
+    METHOD_CHILD_SESSION_BACKEND_STATUS,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
 use serde::{Deserialize, Serialize};
@@ -1732,6 +1733,16 @@ impl Layer1Daemon {
                     id,
                     &crate::child_session::probe_child_sessions(),
                 )
+            }
+            METHOD_CHILD_SESSION_BACKEND_STATUS => {
+                // Round47 ADR-14: read-only classification -> pure status machine.
+                // This arm never launches, attaches, enables or runs a loopback probe.
+                let probe = crate::child_session::probe_child_sessions();
+                let status =
+                    crate::child_session_backend::ChildSessionBackendStatus::from_classification(
+                        &probe.classification,
+                    );
+                RpcResponse::ok_serialized(id, &status)
             }
             "layer1.capture.window" => {
                 // Occlusion-immune per-window capture (issue #90 item 1): frames come
