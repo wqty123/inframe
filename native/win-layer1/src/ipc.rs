@@ -136,6 +136,15 @@ fn attach_observe_pdf_backend(result: &mut ObserveResult) {
     }
 }
 
+/// Round50 ADR-2a: optional TSF candidate/commit diagnostics for the hardware
+/// IME validator. Absent on a healthy idle observe (zero token cost).
+#[cfg(windows)]
+fn attach_observe_tsf_host(result: &mut ObserveResult) {
+    if let Some(status) = crate::tsf_host::host_status_snapshot() {
+        result.tsf_host = Some(status);
+    }
+}
+
 /// Event-driven wakeup for long-polling `layer1.observe` calls (issues #98/#112).
 ///
 /// `observe(waitEventsMs)` used to poll every 1ms and only watched ASR/hotkeys — it could
@@ -1087,8 +1096,10 @@ impl Layer1Daemon {
                                 result.ai_status = Some(self.ai.status());
                                 let capture_qpc_ticks = capture_qpc.finish();
                                 attach_observe_qpc_metadata(&mut result, capture_qpc_ticks);
-                                attach_observe_input_health(&mut result);
-                                attach_observe_pdf_backend(&mut result);
+                attach_observe_input_health(&mut result);
+                attach_observe_pdf_backend(&mut result);
+                #[cfg(windows)]
+                attach_observe_tsf_host(&mut result);
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
                                 // teardown signal for capture-stream source cursors.

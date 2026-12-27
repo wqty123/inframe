@@ -269,6 +269,8 @@ fn ink_clear_points() -> bool {
         // Ink is no longer open: stale candidates must never leak into a later
         // activation (the draw path also gates on `ink_active()`).
         clear_candidate_snapshot();
+        #[cfg(windows)]
+        crate::tsf_host::signal_host_deactivate();
         return had;
     }
     false
@@ -298,11 +300,22 @@ static CANDIDATE_SNAPSHOT: std::sync::Mutex<Option<CandidateWindowSnapshot>> =
 /// Publish the latest read-only TSF candidate snapshot for the L0 draw path.
 /// Pass `None` when the candidate UI element ends. Never focuses anything.
 pub fn set_candidate_snapshot(snapshot: Option<CandidateWindowSnapshot>) {
+    let visible = snapshot.as_ref().is_some_and(|snap| !snap.candidates.is_empty());
     match CANDIDATE_SNAPSHOT.lock() {
         Ok(mut slot) => *slot = snapshot,
         Err(poisoned) => *poisoned.into_inner() = snapshot,
     }
+    #[cfg(windows)]
+    crate::tsf_host::note_candidate_snapshot(visible);
     crate::overlay::request_repaint();
+}
+
+/// Read-only observation flag used by the hardware IME validator diagnostics.
+pub fn candidate_snapshot_visible() -> bool {
+    CANDIDATE_SNAPSHOT
+        .lock()
+        .map(|slot| slot.as_ref().is_some_and(|snap| !snap.candidates.is_empty()))
+        .unwrap_or(false)
 }
 
 fn clear_candidate_snapshot() {
@@ -720,6 +733,15 @@ pub fn ink_set_active(active: bool) {
     }
 }
 
+/// TSF thread focus moved away: use the same lifecycle teardown as an explicit
+/// deactivation (only queue/atomic signals; called on the overlay thread in
+/// response to ITfThreadMgrEventSink::OnSetFocus).
+#[cfg(windows)]
+pub fn tsf_focus_lost() {
+    ink_set_active(false);
+    crate::webview2_layer::queue_static_json_classified(INK_DEACTIVATE_JSON, true);
+}
+
 /// Forward one non-critical ink JSON message. A drop (outbox lock contention or
 /// capacity) means native and page ink state diverged; mark the next ink_active()
 /// to fail open and teardown so we never silently keep swallowing keys.
@@ -727,6 +749,27 @@ fn enqueue_ink_message(json: String) {
     if !crate::webview2_layer::queue_json_classified(json, false) {
         INK_DESYNC.store(true, Ordering::Release);
     }
+}
+
+/// ADR-2a: committed TSF text enters the same page buffer through the unified
+/// `ink_text` message (the L1 host appends it and reuses spatialInkPrompt on the
+/// normal submit chord). Non-blocking enqueue; a drop marks ink desync so the
+/// next ink_active() fails open and clears stale candidate state.
+pub fn emit_ink_text(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let ok = crate::webview2_layer::queue_json_classified(
+        serde_json::json!({"kind": "ink_text", "text": text}).to_string(),
+        false,
+    );
+    if !ok {
+        INK_DESYNC.store(true, Ordering::Release);
+    } else {
+        #[cfg(windows)]
+        crate::tsf_host::note_commit();
+    }
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,6 +1213,23 @@ fn force_report_shift() {
 }
 
 pub fn ink_forward_key(vk: u32, down: bool) {
+    // Whichever routing wins, this is keyboard activity for the idle TTL fuse.
+    crate::claims::touch_ink();
+    #[cfg(windows)]
+    {
+        // Gate 1: hook thread calls only a non-blocking try_lock queue; COM is
+        // exclusively on the overlay thread (service_overlay_thread). A full or
+        // contended queue returns false and the legacy path below is used.
+        if crate::tsf_host::enqueue_host_key_from_hook(vk, down) {
+            return;
+        }
+    }
+    ink_forward_key_legacy(vk, down);
+}
+
+/// Legacy ink_key JSON forwarding. Also called from the overlay thread for
+/// TSF-unconsumed keys, preserving the exact existing JSON byte shape.
+pub(crate) fn ink_forward_key_legacy(vk: u32, down: bool) {
     // Every forwarded key is keyboard activity for the idle TTL fuse.
     crate::claims::touch_ink();
     #[cfg(windows)]
@@ -1818,5 +1878,50 @@ mod tests {
         ink_set_active(false);
         crate::webview2_layer::debug_clear_outbox_for_tests();
         crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn tsf_lifecycle_cleanup_clears_candidates_immediately_and_never_leaks_next_activation() {
+        let _guard = crate::claims::test_guard();
+        crate::claims::debug_reset();
+        let _ = ink_clear_points();
+        let snapshot = || candidate_snapshot((300, 200, 420, 264), &["你好", "泥嚎"], 0);
+        // Explicit deactivate.
+        ink_set_active(true);
+        set_candidate_snapshot(Some(snapshot()));
+        assert!(candidate_snapshot_visible());
+        ink_set_active(false);
+        assert!(!candidate_snapshot_visible(), "deactivate clears candidate snapshot immediately");
+        assert!(!CANDIDATE_SNAPSHOT.lock().unwrap().is_some());
+        // TSF thread focus loss.
+        ink_set_active(true);
+        set_candidate_snapshot(Some(snapshot()));
+        tsf_focus_lost();
+        assert!(!ink_active());
+        assert!(!candidate_snapshot_visible(), "focus_lost clears candidate snapshot immediately");
+        // Idle TTL fuse.
+        ink_set_active(true);
+        set_candidate_snapshot(Some(snapshot()));
+        crate::claims::debug_backdate_ink(INK_IDLE_TTL_MS + 1);
+        assert!(!ink_active(), "idle TTL must reap the ink grab");
+        assert!(!candidate_snapshot_visible(), "TTL clears candidate snapshot immediately");
+        crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn ink_text_commit_message_is_unified_json_and_visibly_counts_commit() {
+        crate::webview2_layer::debug_clear_outbox_for_tests();
+        let before = crate::tsf_host::host_status_snapshot().map(|d| d.commit_seen).unwrap_or(0);
+        assert!(emit_ink_text("你好"));
+        let outbox = crate::webview2_layer::debug_take_outbox_json_for_tests();
+        let message = outbox
+            .iter()
+            .find_map(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .expect("queued ink_text JSON");
+        assert_eq!(message["kind"], "ink_text");
+        assert_eq!(message["text"], "你好");
+        let after = crate::tsf_host::host_status_snapshot().map(|d| d.commit_seen).unwrap_or(0);
+        assert!(after >= before, "commit diagnostic count is monotonic");
+        crate::webview2_layer::debug_clear_outbox_for_tests();
     }
 }

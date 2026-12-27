@@ -2752,6 +2752,9 @@ mod platform {
         if width <= 0 || height <= 0 {
             return;
         }
+        // ADR-2a host TSF service: thread-local ITfThreadMgr lifecycle, hook key
+        // queue drain (TestKeyDown/KeyDown) and candidate snapshot mirroring.
+        crate::tsf_host::service_overlay_thread(hwnd.0 as isize);
         let content_versions: std::collections::HashMap<String, u64> = state
             .content_versions
             .lock()

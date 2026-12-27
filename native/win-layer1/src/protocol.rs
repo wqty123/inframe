@@ -994,6 +994,25 @@ pub struct ObserveResult {
     /// remains byte-identical and MCP's normal response surface is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_backend: Option<PdfBackendStatus>,
+    /// Round50 ADR-2a host TSF diagnostics: attached only while an IME/TSF
+    /// observation is meaningful (host routing active or counters non-zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsf_host: Option<SpatialInkImeStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpatialInkImeStatus {
+    pub routing_active: bool,
+    pub candidate_visible: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub candidate_seen: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub commit_seen: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub queue_drops: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

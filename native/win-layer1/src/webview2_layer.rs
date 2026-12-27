@@ -636,6 +636,16 @@ mod platform {
         let _ = take_critical_fallback();
     }
 
+    /// Test-only: drain and expose raw queued JSON strings so routing tests can
+    /// assert byte-identical ink_key payloads after TSF pass-through.
+    #[cfg(test)]
+    pub fn debug_take_outbox_json_for_tests() -> Vec<String> {
+        take_outbox_for_pump()
+            .into_iter()
+            .map(|item| item.json.into_owned())
+            .collect()
+    }
+
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
     /// Non-hook callers keep the blocking lock and the serde_json classification.
     pub fn queue_json(json: String) {
@@ -2028,7 +2038,7 @@ mod platform {
 pub use platform::{critical_fallback_count, hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(all(windows, test))]
-pub(crate) use platform::{debug_clear_outbox_for_tests, debug_set_live, OUTBOX_CAPACITY_FOR_TESTS};
+pub(crate) use platform::{debug_clear_outbox_for_tests, debug_set_live, debug_take_outbox_json_for_tests, OUTBOX_CAPACITY_FOR_TESTS};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
