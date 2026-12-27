@@ -293,6 +293,86 @@ export function digestCanonicalValue(value: unknown): string {
 }
 
 /**
+ * Round59 JSON-equality fast path for the spatialObjects observe field.
+ * Returns true only when the two values would serialize to the same JSON
+ * string with the spatial field's canonical rule (top-level lastSeenTs → 0).
+ * Object key order is part of the comparison, exactly like JSON.stringify: a
+ * key-order-only difference returns false so the existing canonical digest /
+ * isDeepStrictEqual fallback decides it is semantically unchanged. Unknown
+ * prototypes, toJSON/accessors and exotic values fail closed (false).
+ */
+function sameOrderedJsonValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  const leftType = typeof left;
+  if (leftType !== typeof right) return false;
+  if (leftType === 'number') return Number.isNaN(left as number) && Number.isNaN(right as number);
+  if (leftType !== 'object') return false;
+  const leftIsArray = Array.isArray(left);
+  if (leftIsArray !== Array.isArray(right)) return false;
+  if (leftIsArray) {
+    const leftArray = left as readonly unknown[];
+    const rightArray = right as readonly unknown[];
+    if (leftArray.length !== rightArray.length) return false;
+    for (let index = 0; index < leftArray.length; index += 1) {
+      if (!sameOrderedJsonValue(leftArray[index], rightArray[index])) return false;
+    }
+    return true;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftProto = Object.getPrototypeOf(leftRecord) as unknown;
+  const rightProto = Object.getPrototypeOf(rightRecord) as unknown;
+  if ((leftProto !== Object.prototype && leftProto !== null)
+    || (rightProto !== Object.prototype && rightProto !== null)) return false;
+  if (typeof leftRecord.toJSON === 'function' || typeof rightRecord.toJSON === 'function') return false;
+  const leftKeys = Object.keys(leftRecord);
+  const rightKeys = Object.keys(rightRecord);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index] as string;
+    if (key !== rightKeys[index]) return false;
+    if (!sameOrderedJsonValue(leftRecord[key], rightRecord[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * Round59 fast path for the large `spatialObjects` field. Compares array order,
+ * object key order and every property except the volatile top-level lastSeenTs
+ * (which observeFieldCanonicalValue normalizes to 0). This avoids JSON.stringify
+ * and canonical object copies for unchanged 512-object snapshots.
+ */
+function sameSpatialObjectsJson(previous: unknown, current: unknown): boolean {
+  if (previous === current) return true;
+  if (!Array.isArray(previous) || !Array.isArray(current) || previous.length !== current.length) return false;
+  for (let index = 0; index < previous.length; index += 1) {
+    const a = previous[index];
+    const b = current[index];
+    if (a === b) continue;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) return false;
+    const left = a as Record<string, unknown>;
+    const right = b as Record<string, unknown>;
+    const leftProto = Object.getPrototypeOf(left) as unknown;
+    const rightProto = Object.getPrototypeOf(right) as unknown;
+    if ((leftProto !== Object.prototype && leftProto !== null)
+      || (rightProto !== Object.prototype && rightProto !== null)) return false;
+    if (typeof left.toJSON === 'function' || typeof right.toJSON === 'function') return false;
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (let keyIndex = 0; keyIndex < leftKeys.length; keyIndex += 1) {
+      const key = leftKeys[keyIndex] as string;
+      if (key !== rightKeys[keyIndex]) return false;
+      if (key === 'lastSeenTs') continue;
+      if (!sameOrderedJsonValue(left[key], right[key])) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Stable fingerprint of an overlay's content/state (issue #114 Phase 1): all paint
  * fields except the wall-clock createdAt bookkeeping. 16 hex chars keeps the handle
  * token-cheap while still distinguishing any relevant state change.
@@ -451,6 +531,8 @@ export interface InframeRuntimeOptions {
 export interface ObserveDigestProbe {
   readonly onDigest?: (field: ObserveFieldName) => void;
   readonly onCanonicalValue?: (field: ObserveFieldName) => void;
+  /** Round59: called whenever a field still enters the JSON.stringify prefilter. */
+  readonly onFieldJson?: (field: ObserveFieldName) => void;
 }
 
 export interface ObserveProfileTimings {
@@ -534,6 +616,8 @@ export class InframeRuntime {
   private readonly fieldDigests = new Map<ObserveFieldName, string>();
   /** Round55: JSON.stringify(canonicalValue) prefilter cache, cleared on transient reset. */
   private readonly lastFieldJson = new Map<ObserveFieldName, string>();
+  /** Round59: previous raw field value for allocation-free spatial-object equality. */
+  private readonly lastFieldValue = new Map<ObserveFieldName, unknown>();
   private readonly observeDigestProbe: ObserveDigestProbe | undefined;
   /** Round55 profile-only stage timings consumed by mcp-transport after runtime.observe. */
   private lastObserveProfile: ObserveProfileTimings | null = null;
@@ -701,6 +785,7 @@ export class InframeRuntime {
     this.fieldRevs.clear();
     this.fieldDigests.clear();
     this.lastFieldJson.clear();
+    this.lastFieldValue.clear();
     this.lastObserveProfile = null;
     this.stateRev = 0;
     this.hasObserveRevisionSubscriber = false;
@@ -1754,6 +1839,7 @@ export class InframeRuntime {
    * changedObserveFields.
    */
   private observeFieldJson(name: ObserveFieldName, value: unknown): string {
+    this.observeDigestProbe?.onFieldJson?.(name);
     if (value === undefined) return 'absent';
     if (name === 'focus' && value && typeof value === 'object') {
       return JSON.stringify(value, function (this: unknown, key: string, item: unknown): unknown {
@@ -1840,11 +1926,22 @@ export class InframeRuntime {
       }
       if (previousValue === undefined && value === undefined) {
         this.lastFieldJson.set(name, 'absent');
+        this.lastFieldValue.set(name, value);
         continue;
       }
       if (previousValue === undefined || value === undefined) {
         changed.push(name);
         this.lastFieldJson.set(name, value === undefined ? 'absent' : this.observeFieldJson(name, value));
+        this.lastFieldValue.set(name, value);
+        continue;
+      }
+      if (previousValue === value && this.lastFieldJson.has(name)) {
+        this.lastFieldValue.set(name, value);
+        continue;
+      }
+      if (name === 'spatialObjects' && this.lastFieldJson.has(name)
+        && sameSpatialObjectsJson(previousValue, value)) {
+        this.lastFieldValue.set(name, value);
         continue;
       }
       const currentJson = this.observeFieldJson(name, value);
@@ -1856,6 +1953,7 @@ export class InframeRuntime {
         this.observeFieldCanonicalValue(name, value),
       )) changed.push(name);
       this.lastFieldJson.set(name, currentJson);
+      this.lastFieldValue.set(name, value);
     }
     return changed;
   }
@@ -1870,6 +1968,25 @@ export class InframeRuntime {
     for (const name of OBSERVE_FIELD_NAMES) {
       const value = fields[name];
       const cachedDigest = this.fieldDigests.get(name);
+      // Round59: prove unchanged via exact reference / normalized spatial snapshot
+      // before allocating JSON and re-running JSON.stringify on 512 objects.
+      if (name !== 'activeOverlays') {
+        const previousValue = previousFields === undefined
+          ? this.lastFieldValue.get(name)
+          : previousFields[name];
+        const sameReference = previousValue === value;
+        const canFastReuse = cachedDigest !== undefined
+          && this.lastFieldJson.has(name)
+          && (previousFields !== undefined
+            ? (sameReference || (name === 'spatialObjects' && sameSpatialObjectsJson(previousValue, value)))
+            : ((sameReference && (value === null || typeof value !== 'object'))
+              || (name === 'spatialObjects' && !sameReference && sameSpatialObjectsJson(previousValue, value))));
+        if (canFastReuse) {
+          nextDigests.set(name, cachedDigest as string);
+          this.lastFieldValue.set(name, value);
+          continue;
+        }
+      }
       const currentJson = name === 'activeOverlays' ? undefined : this.observeFieldJson(name, value);
       let digest: string;
       if (previousFields !== undefined && name !== 'activeOverlays') {
@@ -1882,6 +1999,7 @@ export class InframeRuntime {
           digest = cachedDigest ?? (value === undefined ? 'absent' : this.observeFieldDigest(name, value));
           nextDigests.set(name, digest);
           if (currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
+          this.lastFieldValue.set(name, value);
           continue;
         }
         digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
@@ -1891,6 +2009,7 @@ export class InframeRuntime {
         if (previousDigest !== digest) changed.push(name);
         nextDigests.set(name, digest);
         if (currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
+        this.lastFieldValue.set(name, value);
         continue;
       }
       const cachedJson = this.lastFieldJson.get(name);
@@ -1900,7 +2019,10 @@ export class InframeRuntime {
         digest = value === undefined ? 'absent' : this.observeFieldDigest(name, value);
       }
       nextDigests.set(name, digest);
-      if (name !== 'activeOverlays' && currentJson !== undefined) this.lastFieldJson.set(name, currentJson);
+      if (name !== 'activeOverlays' && currentJson !== undefined) {
+        this.lastFieldJson.set(name, currentJson);
+        this.lastFieldValue.set(name, value);
+      }
       if (previousFields !== undefined) {
         const previousValue = previousFields[name];
         const previousDigest = previousValue === undefined
