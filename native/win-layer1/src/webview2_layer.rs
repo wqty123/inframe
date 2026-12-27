@@ -223,6 +223,8 @@ mod platform {
 
     const MOUSE_FORWARD_QUEUE_CAPACITY: usize = 256;
     const OUTBOX_CAPACITY: usize = 256;
+    #[cfg(test)]
+    pub const OUTBOX_CAPACITY_FOR_TESTS: usize = OUTBOX_CAPACITY;
     /// WM_LBUTTONUP: must never be dropped by a full queue or the page stays stuck
     /// in a pressed/dragging state (issue #110).
     const MOUSE_KIND_LBUTTON_UP: i32 = 514;
@@ -555,6 +557,85 @@ mod platform {
     /// mirroring `mouse_forward_drop_count`.
     static OUTBOX_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// Lock-free critical fallback (ADR-13): a Treiber stack of hook-origin
+    /// critical messages that could not take `WV2_OUTBOX` with `try_lock`.
+    /// The hook never blocks: a CAS push is the only enqueue operation. The
+    /// overlay thread drains this stack first on its next ready pump.
+    struct CriticalFallbackNode {
+        item: OutboxItem,
+        next: *mut CriticalFallbackNode,
+    }
+    static CRITICAL_FALLBACK_HEAD: std::sync::atomic::AtomicPtr<CriticalFallbackNode> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    /// Count of critical messages accepted through the lock-free fallback
+    /// (a recovery, not a drop). Omitted from inputHealth when zero.
+    static CRITICAL_FALLBACK_ENQUEUES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// Rollback switch: `INFRAME_OUTBOX_CRITICAL_FALLBACK=0` restores the old
+    /// drop-under-contention behavior for emergency rollback/tests. Default is on.
+    fn critical_fallback_enabled() -> bool {
+        std::env::var_os("INFRAME_OUTBOX_CRITICAL_FALLBACK").map_or(true, |value| value != "0")
+    }
+
+    /// Push one critical item with a CAS loop (lock-free; callers are the LL hooks
+    /// and must never wait). A Treiber stack preserves every accepted retry message.
+    fn push_critical_fallback(item: OutboxItem) {
+        use std::sync::atomic::Ordering;
+        let node = Box::into_raw(Box::new(CriticalFallbackNode {
+            item,
+            next: std::ptr::null_mut(),
+        }));
+        let mut head = CRITICAL_FALLBACK_HEAD.load(Ordering::Acquire);
+        loop {
+            // SAFETY: `node` is exclusively owned by this producer until a successful
+            // CAS publishes it; no other thread may read `next` before that.
+            unsafe { (*node).next = head; }
+            match CRITICAL_FALLBACK_HEAD.compare_exchange_weak(
+                head,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => head = observed,
+            }
+        }
+        CRITICAL_FALLBACK_ENQUEUES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Atomically take the whole fallback stack and return items in enqueue order.
+    /// Only the overlay pump calls this; taking the head clears the pending state.
+    fn take_critical_fallback() -> Vec<OutboxItem> {
+        use std::sync::atomic::Ordering;
+        let mut cursor = CRITICAL_FALLBACK_HEAD.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let mut items = Vec::new();
+        while !cursor.is_null() {
+            // SAFETY: swap gave this consumer exclusive ownership of the chain; every
+            // node was allocated with Box::into_raw and is reclaimed exactly once here.
+            let node = unsafe { Box::from_raw(cursor) };
+            cursor = node.next;
+            items.push(node.item);
+        }
+        items.reverse();
+        items
+    }
+
+    /// Number of critical messages accepted by the lock-free fallback path.
+    pub fn critical_fallback_count() -> u64 {
+        CRITICAL_FALLBACK_ENQUEUES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only cleanup shared by outbox and spatial_ink stateful tests.
+    #[cfg(test)]
+    pub fn debug_clear_outbox_for_tests() {
+        WV2_OUTBOX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let _ = take_critical_fallback();
+    }
+
     /// Queue a render/control JSON message for the L1 host page. Safe from any thread.
     /// Non-hook callers keep the blocking lock and the serde_json classification.
     pub fn queue_json(json: String) {
@@ -564,8 +645,9 @@ mod platform {
     /// Hook-safe classified enqueue (ADR-11): the caller already knows whether the
     /// payload is safety-critical, so the LL-keyboard-hook thread skips the
     /// `serde_json::from_str` classification pass entirely and never blocks on
-    /// `WV2_OUTBOX` — lock contention drops the message (counted by
-    /// `outbox_drop_count`) instead of risking LowLevelHooksTimeout.
+    /// `WV2_OUTBOX`. Under contention non-critical messages are dropped (counted by
+    /// `outbox_drop_count`); critical teardown messages enter the lock-free fallback
+    /// stack (ADR-13) so the next pump delivers them instead of risking a stuck page.
     /// Returns true when the message was accepted into the queue.
     pub fn queue_json_classified(json: String, critical: bool) -> bool {
         enqueue_outbox_preclassified(Cow::Owned(json), critical, true)
@@ -609,6 +691,11 @@ mod platform {
             match WV2_OUTBOX.try_lock() {
                 Ok(mut outbox) => queued = push_outbox_message(&mut outbox, item),
                 Err(_) => {
+                    if critical && critical_fallback_enabled() {
+                        push_critical_fallback(item);
+                        crate::overlay::request_repaint();
+                        return true;
+                    }
                     OUTBOX_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
@@ -624,6 +711,19 @@ mod platform {
             crate::overlay::request_repaint();
         }
         queued
+    }
+
+    /// Take all pending outbox work for one pump, critical fallback first. The
+    /// fallback head was cleared with `swap(null)` so a successful drain clears the
+    /// pending state even if the normal `WV2_OUTBOX` mutex is currently contested.
+    fn take_outbox_for_pump() -> Vec<OutboxItem> {
+        let mut drained = take_critical_fallback();
+        if let Ok(mut outbox) = WV2_OUTBOX.lock() {
+            if !outbox.is_empty() {
+                drained.append(&mut outbox);
+            }
+        }
+        drained
     }
 
     /// Drain the outbox into the live WebView2. Must be called on the overlay thread
@@ -668,17 +768,19 @@ mod platform {
         if !PAGE_READY.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let drained: Vec<OutboxItem> = match WV2_OUTBOX.lock() {
-            Ok(mut outbox) if !outbox.is_empty() => std::mem::take(&mut *outbox),
-            _ => return,
-        };
-        let shared_buffer_available = SHARED_BUFFER_CAPABLE.load(std::sync::atomic::Ordering::Acquire);
         WV2_WEBVIEW.with(|cell| {
             let borrow = cell.borrow();
             let Some(webview) = borrow.as_ref() else {
                 tracing::debug!("L1 pump: webview cell empty");
                 return;
             };
+            // Drain only once a live webview is present, so neither fallback nor normal
+            // queued messages are consumed into a closure that can no longer deliver.
+            let drained = take_outbox_for_pump();
+            if drained.is_empty() {
+                return;
+            }
+            let shared_buffer_available = SHARED_BUFFER_CAPABLE.load(std::sync::atomic::Ordering::Acquire);
             tracing::debug!(count = drained.len(), "L1 pump: posting to host page");
             for item in drained {
                 if let Err(err) = deliver_outbox_message(
@@ -1516,20 +1618,14 @@ mod platform {
         impl OutboxTestScope {
             fn new() -> Self {
                 let serial = crate::claims::test_guard();
-                WV2_OUTBOX
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
+                debug_clear_outbox_for_tests();
                 Self { _serial: serial }
             }
         }
 
         impl Drop for OutboxTestScope {
             fn drop(&mut self) {
-                WV2_OUTBOX
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clear();
+                debug_clear_outbox_for_tests();
             }
         }
 
@@ -1567,7 +1663,7 @@ mod platform {
         }
 
         #[test]
-        fn hook_safe_outbox_enqueue_try_lock_returns_immediately_and_counts_drop() {
+        fn hook_safe_outbox_enqueue_try_lock_is_nonblocking_and_preserves_critical() {
             let _scope = OutboxTestScope::new();
             let before = outbox_drop_count();
             let held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
@@ -1583,15 +1679,77 @@ mod platform {
             assert_eq!(outbox_drop_count(), before + 1);
             assert!(WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
 
-            // The classified static path is nonblocking too, including critical payloads.
+            // Critical teardown on a contended lock takes the lock-free fallback: the
+            // hook returns immediately, no drop is recorded, and the next pump drains it.
+            let before_fallback = critical_fallback_count();
             let held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
-            assert!(!queue_static_json_classified(r#"{"kind":"ink_deactivate"}"#, true));
+            let started = std::time::Instant::now();
+            assert!(queue_static_json_classified(
+                crate::spatial_ink::INK_DEACTIVATE_JSON,
+                true
+            ));
+            let elapsed = started.elapsed();
             drop(held);
-            assert_eq!(outbox_drop_count(), before + 2);
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "critical fallback hook enqueue blocked {elapsed:?} on a held lock"
+            );
+            assert_eq!(outbox_drop_count(), before + 1, "fallback is not a drop");
+            assert_eq!(critical_fallback_count(), before_fallback + 1);
+            let drained = take_outbox_for_pump();
+            assert_eq!(drained.len(), 1, "the next pump must deliver the critical fallback");
+            assert!(drained[0].critical);
+            assert_eq!(drained[0].json, crate::spatial_ink::INK_DEACTIVATE_JSON);
+            assert!(take_outbox_for_pump().is_empty(), "fallback flag must clear after drain");
 
             // Once the lock is free the same hook-path enqueue is accepted again.
             assert!(queue_json_classified(r#"{"kind":"ink_key"}"#.to_string(), false));
-            assert_eq!(outbox_drop_count(), before + 2, "success must not count as a drop");
+            assert_eq!(outbox_drop_count(), before + 1, "success must not count as a drop");
+            assert_eq!(take_outbox_for_pump().len(), 1);
+        }
+
+        #[test]
+        fn critical_fallback_preserves_fifo_and_pump_drains_it_before_normal_queue() {
+            let _scope = OutboxTestScope::new();
+            let before_fallback = critical_fallback_count();
+            let first = r#"{"kind":"ink_deactivate","n":1}"#;
+            let second = r#"{"kind":"ink_deactivate","n":2}"#;
+            {
+                let _held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+                assert!(queue_json_classified(first.to_string(), true));
+                assert!(queue_static_json_classified(second, true));
+            }
+            assert_eq!(critical_fallback_count(), before_fallback + 2);
+            assert!(queue_json_classified(r#"{"kind":"ink_key"}"#.to_string(), false));
+            let drained = take_outbox_for_pump();
+            let json: Vec<&str> = drained.iter().map(|item| item.json.as_ref()).collect();
+            assert_eq!(json, vec![first, second, r#"{"kind":"ink_key"}"#]);
+            assert!(drained[0].critical && drained[1].critical && !drained[2].critical);
+            assert!(take_outbox_for_pump().is_empty());
+        }
+
+        #[test]
+        fn critical_fallback_env_zero_restores_counted_drop() {
+            let _scope = OutboxTestScope::new();
+            let key = "INFRAME_OUTBOX_CRITICAL_FALLBACK";
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, "0");
+            let before_drops = outbox_drop_count();
+            let before_fallback = critical_fallback_count();
+            {
+                let _held = WV2_OUTBOX.lock().unwrap_or_else(|p| p.into_inner());
+                assert!(!queue_static_json_classified(
+                    crate::spatial_ink::INK_DEACTIVATE_JSON,
+                    true
+                ));
+            }
+            assert_eq!(outbox_drop_count(), before_drops + 1);
+            assert_eq!(critical_fallback_count(), before_fallback);
+            assert!(take_outbox_for_pump().is_empty(), "disabled fallback must not enqueue");
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
         }
 
         #[test]
@@ -1867,10 +2025,10 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{critical_fallback_count, hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(all(windows, test))]
-pub(crate) use platform::debug_set_live;
+pub(crate) use platform::{debug_clear_outbox_for_tests, debug_set_live, OUTBOX_CAPACITY_FOR_TESTS};
 
 #[cfg(not(windows))]
 pub fn webview2_layer_unavailable() {}
@@ -1896,6 +2054,11 @@ pub fn queue_static_json_classified(_json: &'static str, _critical: bool) -> boo
 
 #[cfg(not(windows))]
 pub fn outbox_drop_count() -> u64 {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn critical_fallback_count() -> u64 {
     0
 }
 

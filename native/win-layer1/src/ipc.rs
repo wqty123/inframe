@@ -12,7 +12,7 @@ use crate::protocol::{
 use crate::protocol::{
     AiDetectElementsRequest, AiDetectElementsResult, AiSegmentRequest, AiSegmentResult,
     AiSegmentSharedResult, CaptureRoiRequest,
-    CaptureRoiResult, ImagePayload, ObserveRequest, OcrWord, PaintOperation, PointerSample,
+    CaptureRoiResult, ImagePayload, InputHealth, ObserveRequest, OcrWord, PaintOperation, PointerSample,
     RpcRequest, RpcResponse, UiaChangeKind, UiaNode, WindowInfo, WindowInfoRequest,
     ObserveResult, METHOD_AI_DETECT_ELEMENTS,
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
@@ -96,6 +96,34 @@ fn attach_observe_qpc_metadata(result: &mut ObserveResult, ticks: [u64; CAPTURE_
     if let Some(capture) = result.capture.as_mut() {
         capture.qpc_ticks = Some(ticks);
         capture.qpc_freq_hz = freq;
+    }
+}
+
+/// ADR-13: surface atomically-maintained input drop/fallback counters only when a
+/// drop is non-zero. Two relaxed atomic loads on every observe; healthy results
+/// keep the exact pre-ADR-13 wire shape. Tests may seed the counters directly.
+fn input_health_snapshot(
+    outbox_drops: u64,
+    mouse_forward_drops: u64,
+    critical_fallback_enqueues: u64,
+) -> Option<InputHealth> {
+    if outbox_drops == 0 && mouse_forward_drops == 0 {
+        return None;
+    }
+    Some(InputHealth {
+        outbox_drops,
+        mouse_forward_drops,
+        critical_fallback_enqueues,
+    })
+}
+
+fn attach_observe_input_health(result: &mut ObserveResult) {
+    if let Some(health) = input_health_snapshot(
+        crate::webview2_layer::outbox_drop_count(),
+        crate::webview2_layer::mouse_forward_drop_count(),
+        crate::webview2_layer::critical_fallback_count(),
+    ) {
+        result.input_health = Some(health);
     }
 }
 
@@ -1050,6 +1078,7 @@ impl Layer1Daemon {
                                 result.ai_status = Some(self.ai.status());
                                 let capture_qpc_ticks = capture_qpc.finish();
                                 attach_observe_qpc_metadata(&mut result, capture_qpc_ticks);
+                                attach_observe_input_health(&mut result);
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
                                 // teardown signal for capture-stream source cursors.
@@ -4139,6 +4168,25 @@ mod platform {
                 read_line_bounded(&mut reader).await.unwrap(),
                 BoundedLine::InvalidUtf8
             ));
+        }
+
+        #[test]
+        fn input_health_zero_is_omitted_and_nonzero_serializes_camel_case() {
+            assert_eq!(input_health_snapshot(0, 0, 7), None, "fallback alone is not a drop");
+            let mut healthy = crate::sense::empty_observe(42);
+            assert!(serde_json::to_value(&healthy).unwrap().get("inputHealth").is_none());
+            healthy.input_health = input_health_snapshot(2, 0, 1);
+            let value = serde_json::to_value(&healthy).unwrap();
+            assert_eq!(value["inputHealth"]["outboxDrops"], 2);
+            assert_eq!(value["inputHealth"]["mouseForwardDrops"], 0);
+            assert_eq!(value["inputHealth"]["criticalFallbackEnqueues"], 1);
+            let roundtrip: ObserveResult = serde_json::from_value(value).unwrap();
+            assert_eq!(roundtrip.input_health.as_ref().unwrap().outbox_drops, 2);
+            let legacy: ObserveResult = serde_json::from_value(serde_json::json!({"tsMs": 1})).unwrap();
+            assert_eq!(legacy.input_health, None, "older payloads remain valid");
+            healthy.input_health = input_health_snapshot(1, 0, 0);
+            let value = serde_json::to_value(&healthy).unwrap();
+            assert!(value["inputHealth"].get("criticalFallbackEnqueues").is_none());
         }
     }
 }

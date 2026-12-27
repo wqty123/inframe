@@ -983,6 +983,27 @@ pub struct ObserveResult {
     /// `QueryPerformanceFrequency` in Hz; omitted when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qpc_freq_hz: Option<u64>,
+    /// Lock-free input pipeline health (ADR-13): only attached when an outbox or
+    /// mouse-forward drop is non-zero; a healthy observe stays byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_health: Option<InputHealth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHealth {
+    /// Hook-safe outbox messages dropped under contention/capacity or by the
+    /// explicit fallback-off rollback switch.
+    pub outbox_drops: u64,
+    /// Mouse-forward hook events dropped under queue-lock contention (ADR-2b).
+    pub mouse_forward_drops: u64,
+    /// Critical messages rescued by the lock-free fallback stack (not drops).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub critical_fallback_enqueues: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// A single node-level change in a `showDiff` UIA delta. `path` is the
