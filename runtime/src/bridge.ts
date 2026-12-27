@@ -1,4 +1,5 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { createServer, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
@@ -1748,8 +1749,9 @@ export class InframeRuntime {
    * Round55 fast unchanged prefilter: JSON.stringify(canonicalValue), except the
    * volatile wall-clock fields are normalized by a replacer instead of cloning.
    * Equality is a conservative unchanged fast path. Object key reordering
-   * intentionally falls through to the canonical digest (sorted keys), where
-   * the digest comparison keeps the prior revision unchanged.
+   * intentionally falls through to the path's canonical check: sorted-key
+   * digest in refreshObserveRevisions, or hash-free isDeepStrictEqual in
+   * changedObserveFields.
    */
   private observeFieldJson(name: ObserveFieldName, value: unknown): string {
     if (value === undefined) return 'absent';
@@ -1807,10 +1809,10 @@ export class InframeRuntime {
 
   /**
    * Round46 ADR-15 fallback for no-sinceRev observes before any delta subscriber:
-   * detect changed fields by canonical digest instead of rehashed field digests,
-   * so stateRev/fieldRevs advance exactly like the digest path. Round55 first
-   * checks cached JSON.stringify(canonicalValue), skipping SHA-256 and the
-   * canonical-copy/digest path for unchanged fields.
+   * detect changed fields by canonical structural equality and stay entirely
+   * hash-free (no observeFieldDigest / SHA-256). Round55 first checks cached
+   * JSON.stringify(canonicalValue); only a mismatch (including key-order-only
+   * differences) falls back to isDeepStrictEqual on canonical copies.
    */
   private changedObserveFields(
     previousFields: Record<string, unknown>,
@@ -1843,22 +1845,16 @@ export class InframeRuntime {
       if (previousValue === undefined || value === undefined) {
         changed.push(name);
         this.lastFieldJson.set(name, value === undefined ? 'absent' : this.observeFieldJson(name, value));
-        this.fieldDigests.set(name, value === undefined ? 'absent' : this.observeFieldDigest(name, value));
         continue;
       }
       const currentJson = this.observeFieldJson(name, value);
       const previousJson = previousValue === value
         ? currentJson
         : this.observeFieldJson(name, previousValue);
-      let currentDigest: string | undefined;
-      if (currentJson !== previousJson) {
-        currentDigest = this.observeFieldDigest(name, value);
-        const previousDigest = previousValue === value
-          ? currentDigest
-          : this.observeFieldDigest(name, previousValue);
-        if (currentDigest !== previousDigest) changed.push(name);
-      }
-      if (currentDigest !== undefined) this.fieldDigests.set(name, currentDigest);
+      if (currentJson !== previousJson && !isDeepStrictEqual(
+        this.observeFieldCanonicalValue(name, previousValue),
+        this.observeFieldCanonicalValue(name, value),
+      )) changed.push(name);
       this.lastFieldJson.set(name, currentJson);
     }
     return changed;
