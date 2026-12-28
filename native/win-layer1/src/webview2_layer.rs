@@ -489,6 +489,196 @@ mod platform {
         }
     }
 
+    const TABLE_EDIT_MAX_ID_CHARS: usize = 128;
+    const TABLE_EDIT_MAX_VALUE_CHARS: usize = 4096;
+    const TABLE_EDIT_MAX_SOURCE_CHARS: usize = 32;
+    const TABLE_EDIT_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    const TABLE_EDIT_MAX_INDEX: u64 = u32::MAX as u64;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct ParsedTableEdit {
+        overlay_id: String,
+        rev: u64,
+        edit_id: String,
+        row: u64,
+        col: u64,
+        value: String,
+        previous_value: Option<String>,
+        source: String,
+        ts_ms: Option<u64>,
+    }
+
+    impl ParsedTableEdit {
+        fn to_data(&self) -> serde_json::Value {
+            let mut payload = serde_json::Map::new();
+            payload.insert("overlayId".to_string(), serde_json::json!(self.overlay_id));
+            payload.insert("rev".to_string(), serde_json::json!(self.rev));
+            payload.insert("editId".to_string(), serde_json::json!(self.edit_id));
+            let mut cell = serde_json::Map::new();
+            cell.insert("row".to_string(), serde_json::json!(self.row));
+            cell.insert("col".to_string(), serde_json::json!(self.col));
+            cell.insert("value".to_string(), serde_json::json!(self.value));
+            payload.insert("cell".to_string(), serde_json::Value::Object(cell));
+            if let Some(previous) = &self.previous_value {
+                payload.insert("previousValue".to_string(), serde_json::json!(previous));
+            }
+            payload.insert("source".to_string(), serde_json::json!(self.source));
+            if let Some(ts_ms) = self.ts_ms {
+                payload.insert("tsMs".to_string(), serde_json::json!(ts_ms));
+            }
+            serde_json::Value::Object(payload)
+        }
+    }
+
+    fn table_edit_valid_id(value: &str) -> bool {
+        !value.is_empty()
+            && value.chars().count() <= TABLE_EDIT_MAX_ID_CHARS
+            && !value.chars().any(|c| c.is_control())
+    }
+
+    fn table_edit_normalize_value(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push('\n');
+                }
+                '\t' | '\n' => out.push(ch),
+                c if c.is_control() => {}
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn table_edit_integer(value: Option<&serde_json::Value>, max: u64) -> Option<u64> {
+        let value = value?;
+        let number = if let Some(raw) = value.as_u64() {
+            raw
+        } else if let Some(raw) = value.as_f64() {
+            if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 || raw > max as f64 {
+                return None;
+            }
+            raw as u64
+        } else {
+            return None;
+        };
+        if number <= max { Some(number) } else { None }
+    }
+
+    fn table_edit_field<'a>(
+        value: &'a serde_json::Value,
+        data: Option<&'a serde_json::Map<String, serde_json::Value>>,
+        key: &str,
+    ) -> Option<&'a serde_json::Value> {
+        value.get(key).or_else(|| data.and_then(|mirror| mirror.get(key)))
+    }
+
+    /// Parse the canonical protocol §6.1 `table_edit` page→daemon payload.
+    /// Flattened fields and their data mirror must agree; malformed, oversized or
+    /// out-of-range events fail closed (`None`) and are dropped by the router.
+    fn parse_table_edit_interaction(value: &serde_json::Value) -> Option<ParsedTableEdit> {
+        let mirror = match value.get("data") {
+            Some(raw) => Some(raw.as_object()?),
+            None => None,
+        };
+        if let Some(mirror) = mirror {
+            const MIRROR_KEYS: [&str; 9] = [
+                "overlayId",
+                "rev",
+                "editId",
+                "cell",
+                "previousValue",
+                "source",
+                "tsMs",
+                "cardId",
+                "card_id",
+            ];
+            if mirror.keys().any(|key| !MIRROR_KEYS.contains(&key.as_str())) {
+                return None;
+            }
+            for key in MIRROR_KEYS {
+                if let (Some(top), Some(nested)) = (value.get(key), mirror.get(key)) {
+                    if top != nested {
+                        return None;
+                    }
+                }
+            }
+        }
+        let overlay_id = table_edit_field(value, mirror, "overlayId")?.as_str()?;
+        if !table_edit_valid_id(overlay_id) {
+            return None;
+        }
+        for key in ["cardId", "card_id"] {
+            if let Some(card) = table_edit_field(value, mirror, key) {
+                if card.as_str() != Some(overlay_id) {
+                    return None;
+                }
+            }
+        }
+        let rev = table_edit_integer(
+            table_edit_field(value, mirror, "rev"),
+            TABLE_EDIT_MAX_SAFE_INTEGER,
+        )?;
+        let edit_id = table_edit_field(value, mirror, "editId")?.as_str()?;
+        if !table_edit_valid_id(edit_id) {
+            return None;
+        }
+        let cell = table_edit_field(value, mirror, "cell")?.as_object()?;
+        let row = table_edit_integer(cell.get("row"), TABLE_EDIT_MAX_INDEX)?;
+        let col = table_edit_integer(cell.get("col"), TABLE_EDIT_MAX_INDEX)?;
+        let raw_value = cell.get("value")?.as_str()?;
+        let cell_value = table_edit_normalize_value(raw_value);
+        if cell_value.chars().count() > TABLE_EDIT_MAX_VALUE_CHARS {
+            return None;
+        }
+        let previous_value = match table_edit_field(value, mirror, "previousValue") {
+            None => None,
+            Some(raw) => {
+                let normalized = table_edit_normalize_value(raw.as_str()?);
+                Some(normalized.chars().take(TABLE_EDIT_MAX_VALUE_CHARS).collect())
+            }
+        };
+        let source = match table_edit_field(value, mirror, "source") {
+            None => "contenteditable".to_string(),
+            Some(raw) => {
+                let source = raw.as_str()?;
+                if source.is_empty()
+                    || source.chars().count() > TABLE_EDIT_MAX_SOURCE_CHARS
+                    || source.chars().any(|c| c.is_control())
+                {
+                    return None;
+                }
+                source.to_string()
+            }
+        };
+        let ts_ms = match table_edit_field(value, mirror, "tsMs") {
+            None => None,
+            Some(raw) => Some(table_edit_integer(Some(raw), TABLE_EDIT_MAX_SAFE_INTEGER)?),
+        };
+        Some(ParsedTableEdit {
+            overlay_id: overlay_id.to_string(),
+            rev,
+            edit_id: edit_id.to_string(),
+            row,
+            col,
+            value: cell_value,
+            previous_value,
+            source,
+            ts_ms,
+        })
+    }
+
+    /// Return `(overlay_id/card_id, canonical data mirror)` for valid table_edit messages.
+    fn table_edit_message_payload(value: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+        let edit = parse_table_edit_interaction(value)?;
+        Some((edit.overlay_id.clone(), edit.to_data()))
+    }
+
     /// Parse a `component_moved` interaction (issue #99): top-level `cardId`/`card_id`
     /// (or the flattened `id`) plus finite numeric `dx`/`dy` in physical screen pixels.
     /// Returns `(card_id, dx_rounded, dy_rounded)`. `rect` is intentionally not read:
@@ -1261,7 +1451,7 @@ mod platform {
                                         })),
                                     );
                                 }
-                                if kind == "quiz_submit" || kind == "interaction" {
+                                if kind == "quiz_submit" || kind == "interaction" || kind == "table_edit" {
                                     let card_id = value
                                         .get("cardId")
                                         .or_else(|| value.get("card_id"))
@@ -1278,7 +1468,21 @@ mod platform {
                                         .or_else(|| value.get("selected_ids"))
                                         .and_then(|v| v.as_array())
                                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
-                                    if kind == "interaction" && action == "component_moved" {
+                                    if action == "table_edit" && (kind == "interaction" || kind == "table_edit") {
+                                        // §6.1: validate and forward only canonical table_edit payloads;
+                                        // malformed/oversized/out-of-range events are dropped fail-closed.
+                                        match table_edit_message_payload(&value) {
+                                            Some((overlay_id, data)) => crate::overlay::emit_ui_event_data(
+                                                overlay_id,
+                                                "table_edit".to_string(),
+                                                None,
+                                                Some(data),
+                                            ),
+                                            None => tracing::warn!(
+                                                "ignored malformed L1 table_edit interaction"
+                                            ),
+                                        }
+                                    } else if kind == "interaction" && action == "component_moved" {
                                         // Free-drag drop (issue #99): the page sends physical
                                         // screen-pixel dx/dy. Queue the move for the overlay
                                         // thread (which owns the patches) and wake it; that
@@ -1378,6 +1582,177 @@ mod platform {
                 "action": "select"
             });
             assert_eq!(interaction_payload(&envelope_only), None);
+        }
+
+
+        fn table_edit_fixture() -> serde_json::Value {
+            serde_json::json!({
+                "kind": "interaction",
+                "protocolVersion": 1,
+                "cardId": "pdf-table-1",
+                "overlayId": "pdf-table-1",
+                "action": "table_edit",
+                "event": "table_edit",
+                "rev": 3,
+                "editId": "pdf-table-1:3:2:1:0f8a",
+                "cell": {"row": 2, "col": 1, "value": "42"},
+                "previousValue": "41",
+                "source": "contenteditable",
+                "tsMs": 1_760_000_000_000_u64,
+                "data": {
+                    "overlayId": "pdf-table-1",
+                    "rev": 3,
+                    "editId": "pdf-table-1:3:2:1:0f8a",
+                    "cell": {"row": 2, "col": 1, "value": "42"},
+                    "previousValue": "41",
+                    "source": "contenteditable",
+                    "tsMs": 1_760_000_000_000_u64
+                }
+            })
+        }
+
+        #[test]
+        fn table_edit_parses_canonical_contract_and_builds_data_mirror() {
+            let value = table_edit_fixture();
+            let parsed = parse_table_edit_interaction(&value).expect("canonical table_edit");
+            assert_eq!(parsed.overlay_id, "pdf-table-1");
+            assert_eq!(parsed.rev, 3);
+            assert_eq!(parsed.edit_id, "pdf-table-1:3:2:1:0f8a");
+            assert_eq!((parsed.row, parsed.col), (2, 1));
+            assert_eq!(parsed.value, "42");
+            assert_eq!(parsed.previous_value.as_deref(), Some("41"));
+            assert_eq!(parsed.source, "contenteditable");
+            assert_eq!(parsed.ts_ms, Some(1_760_000_000_000));
+            let (overlay_id, data) = table_edit_message_payload(&value).expect("forward payload");
+            assert_eq!(overlay_id, "pdf-table-1");
+            assert_eq!(
+                data,
+                serde_json::json!({
+                    "overlayId": "pdf-table-1",
+                    "rev": 3,
+                    "editId": "pdf-table-1:3:2:1:0f8a",
+                    "cell": {"row": 2, "col": 1, "value": "42"},
+                    "previousValue": "41",
+                    "source": "contenteditable",
+                    "tsMs": 1_760_000_000_000_u64
+                })
+            );
+        }
+
+        #[test]
+        fn table_edit_normalizes_value_and_defaults_optional_fields() {
+            let mut value = table_edit_fixture();
+            value["cell"]["value"] = serde_json::json!("a\r\nb\u{0000}\tc");
+            value["previousValue"] = serde_json::json!("x\r\n");
+            value["data"]["cell"]["value"] = serde_json::json!("a\r\nb\u{0000}\tc");
+            value["data"]["previousValue"] = serde_json::json!("x\r\n");
+            let parsed = parse_table_edit_interaction(&value).expect("normalized value");
+            assert_eq!(parsed.value, "a\nb\tc");
+            assert_eq!(parsed.previous_value.as_deref(), Some("x\n"));
+
+            let minimal = serde_json::json!({
+                "kind": "interaction",
+                "cardId": "t1",
+                "overlayId": "t1",
+                "action": "table_edit",
+                "rev": 0,
+                "editId": "e1",
+                "cell": {"row": 0, "col": 0, "value": ""}
+            });
+            let parsed = parse_table_edit_interaction(&minimal).expect("minimal valid table_edit");
+            assert_eq!(parsed.source, "contenteditable");
+            assert_eq!(parsed.previous_value, None);
+            assert_eq!(parsed.ts_ms, None);
+            assert_eq!(parsed.value, "");
+        }
+
+        #[test]
+        fn table_edit_rejects_malformed_bounds_lengths_and_conflicting_mirrors() {
+            let mut bad = Vec::new();
+            let mut missing_overlay = table_edit_fixture();
+            missing_overlay.as_object_mut().unwrap().remove("overlayId");
+            missing_overlay["data"].as_object_mut().unwrap().remove("overlayId");
+            bad.push(missing_overlay);
+            let mut card_mismatch = table_edit_fixture();
+            card_mismatch["cardId"] = serde_json::json!("other");
+            bad.push(card_mismatch);
+            let mut mirror_conflict = table_edit_fixture();
+            mirror_conflict["data"]["rev"] = serde_json::json!(4);
+            bad.push(mirror_conflict);
+            let mut mirror_not_object = table_edit_fixture();
+            mirror_not_object["data"] = serde_json::json!("mirror");
+            bad.push(mirror_not_object);
+            let mut mirror_extra = table_edit_fixture();
+            mirror_extra["data"]["unexpected"] = serde_json::json!(true);
+            bad.push(mirror_extra);
+            for (field, replacement) in [
+                ("overlayId", serde_json::json!("")),
+                ("overlayId", serde_json::json!("x".repeat(129))),
+                ("overlayId", serde_json::json!("bad\nid")),
+                ("editId", serde_json::json!("")),
+                ("editId", serde_json::json!("x".repeat(129))),
+                ("editId", serde_json::json!("bad\tid")),
+                ("rev", serde_json::json!(-1)),
+                ("rev", serde_json::json!(1.5)),
+                ("rev", serde_json::json!("3")),
+                ("rev", serde_json::json!(9_007_199_254_740_992_u64)),
+                ("previousValue", serde_json::json!(7)),
+                ("source", serde_json::json!("")),
+                ("source", serde_json::json!("x".repeat(33))),
+                ("source", serde_json::json!("bad\nsource")),
+                ("tsMs", serde_json::json!(-1)),
+                ("tsMs", serde_json::json!(1.5)),
+            ] {
+                let mut candidate = table_edit_fixture();
+                candidate[field] = replacement.clone();
+                if candidate["data"].get(field).is_some() {
+                    candidate["data"][field] = replacement;
+                }
+                bad.push(candidate);
+            }
+            for (field, replacement) in [
+                ("row", serde_json::json!(-1)),
+                ("row", serde_json::json!(1.5)),
+                ("row", serde_json::json!(4_294_967_296_u64)),
+                ("row", serde_json::json!("2")),
+                ("col", serde_json::json!(-1)),
+                ("col", serde_json::json!(1.5)),
+                ("col", serde_json::json!(4_294_967_296_u64)),
+                ("col", serde_json::json!("1")),
+                ("value", serde_json::json!(42)),
+            ] {
+                let mut candidate = table_edit_fixture();
+                candidate["cell"][field] = replacement.clone();
+                candidate["data"]["cell"][field] = replacement;
+                bad.push(candidate);
+            }
+            let mut oversize = table_edit_fixture();
+            let long_value = serde_json::json!("x".repeat(4097));
+            oversize["cell"]["value"] = long_value.clone();
+            oversize["data"]["cell"]["value"] = long_value;
+            bad.push(oversize);
+            let mut missing_cell = table_edit_fixture();
+            missing_cell.as_object_mut().unwrap().remove("cell");
+            missing_cell["data"].as_object_mut().unwrap().remove("cell");
+            bad.push(missing_cell);
+            for candidate in bad {
+                assert_eq!(
+                    parse_table_edit_interaction(&candidate),
+                    None,
+                    "must reject {candidate}"
+                );
+                assert_eq!(table_edit_message_payload(&candidate), None);
+            }
+
+            let mut limit = table_edit_fixture();
+            let exact = serde_json::json!("x".repeat(4096));
+            limit["cell"]["value"] = exact.clone();
+            limit["data"]["cell"]["value"] = exact;
+            limit["cell"]["row"] = serde_json::json!(u32::MAX);
+            limit["data"]["cell"]["row"] = serde_json::json!(u32::MAX);
+            let parsed = parse_table_edit_interaction(&limit).expect("4096-char and max-index boundary accepted");
+            assert_eq!(parsed.value.chars().count(), 4096);
+            assert_eq!(parsed.row, u32::MAX as u64);
         }
 
         #[test]
