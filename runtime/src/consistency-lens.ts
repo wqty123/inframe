@@ -1,4 +1,5 @@
 import type { OverlayStyle, PaintUpsertOp, Rect, SpatialPaintSemantics } from './types.js';
+import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 
 /**
  * Universal screen-level consistency lens (issue #156 capability 3).
@@ -61,6 +62,10 @@ export interface ClaimRecord {
   readonly subjectKey: string;
   readonly numericValue?: number;
   readonly unit?: string;
+  /** Optional BCP 47 language metadata carried through comparison/evidence unchanged in meaning. */
+  readonly language?: string;
+  /** Optional BCP 47 locale metadata (canonicalized when valid; invalid tags are ignored fail-open). */
+  readonly locale?: string;
   readonly normalizedText: string;
   readonly sourceRef: string;
   readonly qpcTick: number;
@@ -76,6 +81,8 @@ export interface ConsistencyEvidence {
   readonly normalizedText: string;
   readonly numericValue?: number;
   readonly unit?: string;
+  readonly language?: string;
+  readonly locale?: string;
   readonly qpcTick: number;
   readonly bounds: Rect;
 }
@@ -86,6 +93,8 @@ export interface ConsistencyHoverEvidence {
   readonly kind: ConsistencyDiscrepancyKind;
   readonly subjectKey: string;
   readonly headline: string;
+  /** Canonical language/locale tags present on the involved claims, if any. */
+  readonly languages?: readonly string[];
   readonly claims: readonly ConsistencyEvidence[];
 }
 
@@ -105,6 +114,8 @@ export interface ConsistencyDiscrepancy {
   readonly baselineValue?: number;
   readonly maxAbsoluteDeviation?: number;
   readonly maxRelativeDeviation?: number;
+  /** Canonical language/locale tags present on the involved claims, if any. */
+  readonly languages?: readonly string[];
   readonly tolerance: ConsistencyToleranceWindow;
   readonly absoluteTolerance: number;
   readonly relativeTolerance: number;
@@ -191,15 +202,36 @@ export function isWithinConsistencyTolerance(
   }));
 }
 
-/** NFKC + trim + whitespace collapse + case fold; trailing sentence punctuation is ignored. */
+/** Canonical BCP 47 metadata tag; malformed/unknown tags are ignored fail-open. */
+export function normalizeConsistencyLocaleTag(tag: string | undefined): string | undefined {
+  if (typeof tag !== 'string' || tag.length > 64) return undefined;
+  return normalizeTransformLocaleTag(tag);
+}
+
+/**
+ * NFKC + EN/JA punctuation folding + whitespace/punctuation-spacing collapse +
+ * case fold; trailing sentence punctuation is ignored for stable comparison.
+ */
 export function normalizeConsistencyText(text: string): string {
   if (typeof text !== 'string') throw new TypeError('consistency normalizedText must be a string');
   return text
     .normalize('NFKC')
+    // Japanese/typographic punctuation that NFKC deliberately leaves untouched.
+    .replace(/、/gu, ',')
+    .replace(/。/gu, '.')
+    .replace(/[・･]/gu, '·')
+    .replace(/[「」『』]/gu, '"')
+    .replace(/【/gu, '[')
+    .replace(/】/gu, ']')
+    .replace(/〜/gu, '~')
+    .replace(/[−‐‑‒–—―]/gu, '-')
+    .replace(/[“”„]/gu, '"')
+    .replace(/[‘’]/gu, "'")
     .trim()
     .toLowerCase()
     .replace(/\s+/gu, ' ')
-    .replace(/[\s.。!！?？;；]+$/u, '')
+    .replace(/\s*([,.;:!?()\[\]{}"'~·-])\s*/gu, '$1')
+    .replace(/[\s.,!?;:、。]+$/u, '')
     .trim();
 }
 
@@ -245,6 +277,8 @@ function snapshotClaim(input: ClaimRecord): ClaimRecord {
   if (unit !== undefined && typeof unit !== 'string') {
     throw new TypeError('consistency unit must be a string when present');
   }
+  const language = normalizeConsistencyLocaleTag(input.language);
+  const locale = normalizeConsistencyLocaleTag(input.locale);
   const copy: ClaimRecord = {
     claimId,
     hwnd,
@@ -252,6 +286,8 @@ function snapshotClaim(input: ClaimRecord): ClaimRecord {
     subjectKey,
     ...(numericValue === undefined ? {} : { numericValue }),
     ...(unit === undefined ? {} : { unit }),
+    ...(language === undefined ? {} : { language }),
+    ...(locale === undefined ? {} : { locale }),
     normalizedText,
     sourceRef,
     qpcTick,
@@ -265,6 +301,15 @@ function claimIdCompare(a: ClaimRecord, b: ClaimRecord): number {
 
 function uniqueSorted(values: readonly string[]): string[] {
   return [...new Set(values)].sort();
+}
+
+function languagesForClaims(claims: readonly ClaimRecord[]): string[] {
+  const values: string[] = [];
+  for (const claim of claims) {
+    if (claim.language !== undefined) values.push(claim.language);
+    if (claim.locale !== undefined) values.push(claim.locale);
+  }
+  return uniqueSorted(values);
 }
 
 function formatNumber(value: number): string {
@@ -288,6 +333,8 @@ function evidenceFor(claim: ClaimRecord): ConsistencyEvidence {
     normalizedText: claim.normalizedText,
     ...(claim.numericValue === undefined ? {} : { numericValue: claim.numericValue }),
     ...(claim.unit === undefined ? {} : { unit: claim.unit }),
+    ...(claim.language === undefined ? {} : { language: claim.language }),
+    ...(claim.locale === undefined ? {} : { locale: claim.locale }),
     qpcTick: claim.qpcTick,
     bounds: claim.bounds,
   };
@@ -301,6 +348,7 @@ interface DiscrepancySeed {
   readonly normalizedTexts: readonly string[];
   readonly numericValues: readonly number[];
   readonly units: readonly string[];
+  readonly languages?: readonly string[];
   readonly baselineClaimId?: string;
   readonly baselineValue?: number;
   readonly maxAbsoluteDeviation?: number;
@@ -320,6 +368,7 @@ function buildDiscrepancy(seed: DiscrepancySeed, tolerance: ConsistencyTolerance
     normalizedTexts: seed.normalizedTexts,
     numericValues: seed.numericValues,
     units: seed.units,
+    ...(seed.languages === undefined || seed.languages.length === 0 ? {} : { languages: seed.languages }),
     ...(seed.baselineClaimId === undefined ? {} : { baselineClaimId: seed.baselineClaimId }),
     ...(seed.baselineValue === undefined ? {} : { baselineValue: seed.baselineValue }),
     ...(seed.maxAbsoluteDeviation === undefined ? {} : { maxAbsoluteDeviation: seed.maxAbsoluteDeviation }),
@@ -343,6 +392,7 @@ function buildDiscrepancy(seed: DiscrepancySeed, tolerance: ConsistencyTolerance
           kind: seed.kind,
           subjectKey: seed.subjectKey,
           headline: seed.message,
+          ...(seed.languages === undefined || seed.languages.length === 0 ? {} : { languages: seed.languages }),
           claims: claims.map(evidenceFor),
         };
       }
@@ -710,6 +760,7 @@ export class ConsistencyLens {
           normalizedTexts: uniqueSorted(participants.map((claim) => this.canonicalFor(claim).canonicalText)),
           numericValues,
           units: unitKey === undefined ? [] : [unitKey],
+          languages: languagesForClaims(participants),
           baselineClaimId: baseline.claimId,
           baselineValue,
           maxAbsoluteDeviation: absoluteDeviation,
@@ -743,6 +794,7 @@ export class ConsistencyLens {
           .map((claim) => claim.numericValue as number)
           .sort((a, b) => a - b),
         units,
+        languages: languagesForClaims(unitClaims),
         message: 'Unit conflict for "' + subjectKey + '": ' + summarizeLabels(units, 6),
       }, tolerance));
     }
@@ -770,6 +822,7 @@ export class ConsistencyLens {
           units: uniqueSorted(textualClaims
             .map((claim) => this.canonicalFor(claim).canonicalUnit)
             .filter((unit): unit is string => unit !== undefined)),
+          languages: languagesForClaims(textualClaims),
           message: 'Explicit value conflict for "' + subjectKey + '": ' + summarizeLabels(labels, 4),
         }, tolerance));
       }
