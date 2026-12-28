@@ -200,6 +200,34 @@ def main():
     ))
     checks['katex_css_offline_no_remote_or_import'] = not re.search(r'https?://|@import', katex_css)
 
+    # Round75: §6.1 canonical table_edit producer + safe text/interaction contract.
+    checks['table_edit_contract_tokens'] = all(token in js for token in (
+        'function buildTableEditPayload(',
+        'function normalizeTableEditValue(',
+        'function tableEditId(',
+        'overlayId: component.id',
+        'data: { ...payload }',
+        'syncTableRevision(ts, component)',
+        'wrap.dataset.tableRev',
+        'ts.rev = built.rev + 1',
+        'built.cell.value === normalizeTableEditValue(previous)',
+        "td.contentEditable = 'true'",
+        'if (!spec.editable)',
+        'td.textContent = value',
+    ))
+    checks['table_edit_cell_text_xss_safe'] = (
+        'td.innerHTML' not in js
+        and 'td.textContent = initialValue' in js
+        and 'td.textContent = value' in js
+        and "sendUiEvent(component.id, 'table_edit'" in js
+    )
+    checks['lang_attr_propagation_tokens'] = all(token in js for token in (
+        'function hostLanguageTag(',
+        'rootEl.lang = language',
+        'element.lang = componentLang',
+        "element.removeAttribute('lang')",
+    ))
+
     component_tokens = ('quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment')
     checks['component_renderers_present'] = all(token in js for token in component_tokens)
 
@@ -263,6 +291,26 @@ def main():
                 for match in re.finditer(r'(?<![\w-])' + prop_pattern + r'\s*:\s*([^;]+)', body)
             )
         return values
+
+    # Round75: EN/JA/ZH-CN/ZH-TW offline Windows font stacks, no remote/CDN fonts.
+    lang_en_css = ' '.join(css_by_selector.get(':lang(en)', []))
+    lang_ja_css = ' '.join(css_by_selector.get(':lang(ja)', []))
+    lang_zh_cn_css = ' '.join(css_by_selector.get(':lang(zh-CN)', []))
+    lang_zh_tw_css = ' '.join(css_by_selector.get(':lang(zh-TW)', []))
+    checks['multilingual_offline_font_fallbacks'] = (
+        all(token in css for token in (
+            ':lang(en)', ':lang(ja)', ':lang(zh-CN)', ':lang(zh-TW)',
+            '--l1-font-sans', '--l1-font-mono', 'font-family: var(--l1-font-sans)',
+        ))
+        and '"Segoe UI' in lang_en_css
+        and '"Yu Gothic UI"' in lang_ja_css
+        and '"Meiryo"' in lang_ja_css
+        and lang_ja_css.find('"Yu Gothic UI"') < lang_ja_css.find('"Segoe UI"')
+        and '"Microsoft YaHei UI"' in lang_zh_cn_css
+        and lang_zh_cn_css.find('"Microsoft YaHei UI"') < lang_zh_cn_css.find('"Segoe UI"')
+        and '"Microsoft JhengHei UI"' in lang_zh_tw_css
+        and not re.search(r'https?://|@import|url\s*\(', ' '.join((lang_en_css, lang_ja_css, lang_zh_cn_css, lang_zh_tw_css)))
+    )
 
     frameless_default_selectors = (
         '.l1-component', '.l1-surface', '.l1-quiz-option', '.l1-score-pill', '.l1-option-key',
@@ -561,6 +609,56 @@ def main():
         spatial_behavior_ok = proc.returncode == 0 and proc.stdout.strip() == 'ok'
         details['spatialBehaviorCheck'] = (proc.stderr or proc.stdout).strip()[-500:]
     checks['spatial_behavior'] = spatial_behavior_ok
+
+    table_pure_open = js.find('// <l1-table-edit-pure>')
+    table_pure_close = js.find('// </l1-table-edit-pure>')
+    table_pure = js[table_pure_open:table_pure_close] if 0 <= table_pure_open < table_pure_close else ''
+    checks['table_edit_pure_block_present'] = all(token in table_pure for token in (
+        'function buildTableEditPayload(',
+        'function normalizeTableEditValue(',
+        'function tableEditId(',
+        'function isValidTableOverlayId(',
+        'cell: { row, col, value }',
+        'overlayId,',
+        'editId,',
+        'previousValue,',
+        "source: 'contenteditable'",
+    ))
+
+    table_behavior_ok = False
+    if node and table_pure:
+        table_harness = '\n'.join((
+            "const vm = require('node:vm');",
+            'const code = ' + json.dumps(table_pure) + ';',
+            'const ctx = {};',
+            'vm.createContext(ctx);',
+            "vm.runInContext(code + ';globalThis.api = { B: buildTableEditPayload, N: normalizeTableEditValue, E: tableEditId, V: isValidTableOverlayId };', ctx);",
+            'const {B, N, E, V} = ctx.api;',
+            'const check = (cond, msg) => { if (!cond) throw new Error(msg); };',
+            "const base = {overlayId: 'pdf-table-1', rev: 3, row: 2, col: 1, rowCount: 4, columnCount: 3, value: '42', previousValue: '41', editSeq: 7};",
+            'const p = B(base);',
+            "check(p && p.overlayId === 'pdf-table-1' && p.rev === 3 && p.editId && p.editId.length <= 128, 'canonical payload');",
+            'check(p.cell.row === 2 && p.cell.col === 1 && p.cell.value === "42", "cell shape");',
+            "check(p.previousValue === '41' && p.source === 'contenteditable', 'previous/source');",
+            "check(B({...base, value: 'a\\r\\nb\\u0000\\tc'}).cell.value === 'a\\nb\\tc', 'value control normalization');",
+            "const xss = '<img src=x onerror=alert(1)>';",
+            "check(B({...base, value: xss}).cell.value === xss, 'XSS text stays plain text for textContent');",
+            "check(B({...base, editSeq: 8}).editId !== p.editId, 'editId changes per attempt');",
+            "check(E('x'.repeat(127), 3, 2, 1, 7).length === 128, 'editId bounded at 128');",
+            "check(V('pdf-table-1') && !V('') && !V('bad\\nid') && !V('x'.repeat(129)), 'overlayId bounds/control');",
+            "check(B({...base, row: 4}) === null && B({...base, col: 3}) === null, 'row/col out of bounds');",
+            "check(B({...base, row: -1}) === null && B({...base, row: 1.5}) === null && B({...base, col: '1'}) === null, 'row/col integer');",
+            "check(B({...base, rowCount: 0}) === null && B({...base, columnCount: 0}) === null, 'empty table bounds');",
+            "check(B({...base, value: 'x'.repeat(4097)}) === null, 'value ceiling 4096');",
+            "check(B({...base, value: 42}) === null && B({...base, rev: -1}) === null && B({...base, rev: 1.5}) === null, 'value/rev types');",
+            "check(B({...base, overlayId: 'x'.repeat(129)}) === null, 'overlayId ceiling 128');",
+            "check(N('a\\r\\nb') === 'a\\nb' && N('\\u0000A\\tB\\u000C') === 'A\\tB', 'normalization helper');",
+            "process.stdout.write('ok');",
+        ))
+        proc = subprocess.run([node, '-e', table_harness], capture_output=True, text=True, timeout=20)
+        table_behavior_ok = proc.returncode == 0 and proc.stdout.strip() == 'ok'
+        details['tableEditBehaviorCheck'] = (proc.stderr or proc.stdout).strip()[-500:]
+    checks['table_edit_behavior'] = table_behavior_ok
 
     failed = fail_list(checks)
     output = {

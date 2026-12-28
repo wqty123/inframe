@@ -13,6 +13,7 @@
       polarity: 'dark',
       accentRgb: [112, 196, 255],
       fontScale: 1,
+      lang: 'en',
     },
   };
 
@@ -330,6 +331,13 @@
     return luminance > 0.52 ? 'light' : 'dark';
   }
 
+  function hostLanguageTag(value) {
+    if (typeof value !== 'string') return undefined;
+    const tag = value.trim().replace(/_/g, '-');
+    if (!tag || tag.length > 64 || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return undefined;
+    return tag;
+  }
+
   function applyTheme(theme = {}, options = {}) {
     const styleTheme = isPlainObject(theme.style) ? theme.style : {};
     const rgbInput = theme.hostBgRgb ?? theme.hostBackgroundRgb ?? theme.backgroundRgb ?? styleTheme.backgroundRgb ?? state.theme.hostBgRgb;
@@ -337,8 +345,10 @@
     const polarity = theme.hostPolarity ?? theme.polarity ?? polarityForRgb(hostBgRgb);
     const accentRgb = normalizeRgb(theme.accentRgb ?? styleTheme.accentRgb ?? state.theme.accentRgb, state.theme.accentRgb);
     const fontScale = clamp(Number(theme.fontScale ?? state.theme.fontScale) || 1, 0.75, 1.5);
-    state.theme = { hostBgRgb, polarity: polarity === 'light' ? 'light' : 'dark', accentRgb, fontScale };
+    const language = hostLanguageTag(theme.lang ?? theme.language ?? theme.locale) ?? state.theme.lang;
+    state.theme = { hostBgRgb, polarity: polarity === 'light' ? 'light' : 'dark', accentRgb, fontScale, lang: language };
     const rootEl = document.documentElement;
+    if (language) rootEl.lang = language;
     rootEl.style.setProperty('--host-bg-rgb', hostBgRgb.join(', '));
     rootEl.style.setProperty('--host-polarity', state.theme.polarity);
     rootEl.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
@@ -348,6 +358,10 @@
   }
 
   function applyComponentTheme(element, component) {
+    const componentLang = hostLanguageTag(component.lang ?? component.language ?? component.locale
+      ?? component.semantics?.parameters?.targetLocale ?? component.semantics?.parameters?.remapLocale);
+    if (componentLang) element.lang = componentLang;
+    else element.removeAttribute('lang');
     const style = isPlainObject(component.style) ? component.style : {};
     const host = isPlainObject(component.host) ? component.host : {};
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
@@ -927,12 +941,71 @@
     return wrap;
   }
 
+  // <l1-table-edit-pure>
+  // Round75 §6.1 table_edit payload validation (offline-testable pure helpers).
+  const TABLE_EDIT_MAX_VALUE_CHARS = 4096;
+  const TABLE_EDIT_MAX_ID_CHARS = 128;
+
+  function normalizeTableEditValue(value) {
+    return String(value ?? '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  }
+
+  function isValidTableOverlayId(value) {
+    return typeof value === 'string'
+      && value.length > 0
+      && value.length <= TABLE_EDIT_MAX_ID_CHARS
+      && !/[\u0000-\u001F]/.test(value);
+  }
+
+  function tableEditId(overlayId, rev, row, col, seq) {
+    const suffix = ':' + rev + ':' + row + ':' + col + ':' + seq;
+    const room = Math.max(0, TABLE_EDIT_MAX_ID_CHARS - suffix.length);
+    return (String(overlayId).slice(0, room) + suffix).slice(0, TABLE_EDIT_MAX_ID_CHARS);
+  }
+
+  function buildTableEditPayload(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const overlayId = input.overlayId;
+    const rev = input.rev;
+    const row = input.row;
+    const col = input.col;
+    const rowCount = input.rowCount;
+    const columnCount = input.columnCount;
+    if (!isValidTableOverlayId(overlayId)) return null;
+    if (!Number.isSafeInteger(rev) || rev < 0) return null;
+    if (!Number.isSafeInteger(row) || row < 0 || !Number.isSafeInteger(col) || col < 0) return null;
+    if (!Number.isSafeInteger(rowCount) || rowCount < 0 || !Number.isSafeInteger(columnCount) || columnCount < 0) return null;
+    if (row >= rowCount || col >= columnCount) return null;
+    if (typeof input.value !== 'string') return null;
+    const value = normalizeTableEditValue(input.value);
+    if (value.length > TABLE_EDIT_MAX_VALUE_CHARS) return null;
+    const seq = Number.isSafeInteger(input.editSeq) && input.editSeq > 0 ? input.editSeq : 1;
+    const editId = tableEditId(overlayId, rev, row, col, seq);
+    if (editId.length === 0 || editId.length > TABLE_EDIT_MAX_ID_CHARS) return null;
+    const previousValue = typeof input.previousValue === 'string'
+      ? normalizeTableEditValue(input.previousValue).slice(0, TABLE_EDIT_MAX_VALUE_CHARS)
+      : '';
+    // cell.value stays plain text: the page writes it with textContent, never HTML.
+    return {
+      overlayId,
+      rev,
+      editId,
+      cell: { row, col, value },
+      previousValue,
+      source: 'contenteditable',
+    };
+  }
+  // </l1-table-edit-pure>
+
   function normalizeTable(component) {
     const spec = isPlainObject(component.table) ? component.table : {};
     return {
       columns: (Array.isArray(spec.columns) ? spec.columns : []).map(String),
       rows: (Array.isArray(spec.rows) ? spec.rows : []).map((row) => Array.isArray(row) ? row.map(String) : [String(row)]),
       sortable: spec.sortable !== false,
+      editable: spec.editable !== false,
       title: String(spec.title ?? component.content ?? ''),
     };
   }
@@ -940,10 +1013,19 @@
   function tableState(id) {
     let current = state.table.get(id);
     if (!current) {
-      current = { sortIndex: -1, ascending: true, filter: '' };
+      current = { sortIndex: -1, ascending: true, filter: '', rev: 0, editSeq: 0 };
       state.table.set(id, current);
     }
+    if (!Number.isSafeInteger(current.rev) || current.rev < 0) current.rev = 0;
+    if (!Number.isSafeInteger(current.editSeq) || current.editSeq < 0) current.editSeq = 0;
     return current;
+  }
+
+  function syncTableRevision(ts, component) {
+    const params = component && component.semantics && component.semantics.parameters;
+    const supplied = params && typeof params === 'object' ? params.tableRev : undefined;
+    if (Number.isSafeInteger(supplied) && supplied >= 0 && supplied > ts.rev) ts.rev = supplied;
+    return ts.rev;
   }
 
   function renderTable(component) {
@@ -954,6 +1036,8 @@
       return wrap;
     }
     const ts = tableState(component.id);
+    syncTableRevision(ts, component);
+    wrap.dataset.tableRev = String(ts.rev);
     const toolbar = el('div', 'l1-table-toolbar');
     const title = el('div', 'l1-title', spec.title || 'Table');
     toolbar.appendChild(title);
@@ -1016,8 +1100,14 @@
         const initialValue = entry.values[columnIndex] ?? '';
         td.textContent = initialValue;
         hit(td, 'table_cell_inspect', `cell:${entry.sourceIndex}:${columnIndex}`, { rowIndex: entry.sourceIndex, columnIndex });
-        // Inline cell editing (issue #113): contenteditable commits on blur/Enter,
-        // Escape reverts, and the committed value is reported back as table_edit.
+        if (!spec.editable) {
+          td.dataset.editable = 'false';
+          tr.appendChild(td);
+          return;
+        }
+        // Inline cell editing (issue #113 / Round75 §6.1): contenteditable commits on
+        // blur/Enter, Escape reverts, and the committed value is reported as a
+        // canonical table_edit payload with overlayId/rev/editId/cell.
         td.contentEditable = 'true';
         td.spellcheck = false;
         td.dataset.editable = 'true';
@@ -1042,23 +1132,38 @@
         });
         td.addEventListener('blur', () => {
           if (cancelled) return;
-          const value = String(td.textContent ?? '');
-          const previous = entry.values[columnIndex] ?? '';
-          if (value === previous) return;
+          const previous = String(entry.values[columnIndex] ?? '');
+          syncTableRevision(ts, component);
+          const seq = (Number.isSafeInteger(ts.editSeq) ? ts.editSeq : 0) + 1;
+          const built = buildTableEditPayload({
+            overlayId: component.id,
+            rev: ts.rev,
+            row: entry.sourceIndex,
+            col: columnIndex,
+            rowCount: spec.rows.length,
+            columnCount: spec.columns.length,
+            value: String(td.textContent ?? ''),
+            previousValue: previous,
+            editSeq: seq,
+          });
+          if (!built || built.cell.value === normalizeTableEditValue(previous)) {
+            // Invalid/oversized/out-of-bounds edits fail closed to the prior text.
+            td.textContent = previous;
+            return;
+          }
+          const value = built.cell.value;
+          ts.editSeq = seq;
           entry.values[columnIndex] = value;
           const backing = component.table;
           if (backing && Array.isArray(backing.rows) && Array.isArray(backing.rows[entry.sourceIndex])) {
             backing.rows[entry.sourceIndex][columnIndex] = value;
           }
-          const payload = {
-            rowIndex: entry.sourceIndex,
-            columnIndex,
-            column: spec.columns[columnIndex] ?? '',
-            value,
-            previousValue: previous,
-            source: 'contenteditable',
-          };
-          sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: payload });
+          ts.rev = built.rev + 1;
+          wrap.dataset.tableRev = String(ts.rev);
+          td.textContent = value;
+          const payload = { ...built, tsMs: tsMs() };
+          // Flattened top-level fields + exact data mirror for observe uiEvents.
+          sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: { ...payload } });
           queueHitReport();
         });
         tr.appendChild(td);
