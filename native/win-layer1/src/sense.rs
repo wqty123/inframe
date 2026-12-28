@@ -590,8 +590,57 @@ mod platform {
         pub monitor_handle: std::sync::atomic::AtomicIsize,
     }
 
+    /// Minimum spacing between expensive full/mostly-full monitor WGC copies
+    /// (Round81 idle-CPU root cause). The monitor session runs for the whole
+    /// daemon lifetime; small dirty rectangles still copy immediately, while
+    /// full-area updates (empty dirty list = full frame per WGC) are coalesced.
+    const MONITOR_HEAVY_FRAME_MIN_INTERVAL_MS: u64 = 100;
+
+    /// Sum of dirty-rect areas clipped to the frame. Pure helper for the idle
+    /// frame gate so tests never touch WGC or a real desktop.
+    fn monitor_dirty_area(width: u32, height: u32, dirty: &[DirtyRect]) -> u128 {
+        let frame_w = width as i64;
+        let frame_h = height as i64;
+        let mut area = 0u128;
+        for rect in dirty {
+            let x0 = i64::from(rect.x).max(0);
+            let y0 = i64::from(rect.y).max(0);
+            let x1 = (i64::from(rect.x) + i64::from(rect.width)).clamp(0, frame_w);
+            let y1 = (i64::from(rect.y) + i64::from(rect.height)).clamp(0, frame_h);
+            if x1 > x0 && y1 > y0 {
+                area = area.saturating_add((x1 - x0) as u128 * (y1 - y0) as u128);
+            }
+        }
+        area
+    }
+
+    /// True when applying this frame would copy at least half of the surface
+    /// (WGC's empty dirty-list contract means the whole frame is new).
+    fn monitor_frame_is_heavy_update(width: u32, height: u32, dirty: &[DirtyRect]) -> bool {
+        let total = width as u128 * height as u128;
+        if total == 0 {
+            return false;
+        }
+        if dirty.is_empty() {
+            return true;
+        }
+        monitor_dirty_area(width, height, dirty).saturating_mul(2) >= total
+    }
+
+    /// Bounded idle coalescing gate for heavy monitor frames. Time is supplied
+    /// explicitly so the 60/120Hz → ≤10Hz behavior is unit-testable offline.
+    fn monitor_heavy_frame_due(now_ms: u64, last_ms: Option<u64>) -> bool {
+        match last_ms {
+            None => true,
+            Some(last) => {
+                now_ms.saturating_sub(last) >= MONITOR_HEAVY_FRAME_MIN_INTERVAL_MS
+            }
+        }
+    }
+
     struct CaptureHandler {
         shared: Arc<CaptureShared>,
+        last_heavy_frame_ms: Option<u64>,
     }
 
     impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -599,7 +648,10 @@ mod platform {
         type Error = BoxError;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { shared: ctx.flags })
+            Ok(Self {
+                shared: ctx.flags,
+                last_heavy_frame_ms: None,
+            })
         }
 
         fn on_frame_arrived(
@@ -620,6 +672,20 @@ mod platform {
                 .collect::<Vec<_>>();
             let width = frame.width();
             let height = frame.height();
+            // Round81 idle-CPU root cause: the monitor session is always live and
+            // WGC's empty dirty-list means "whole frame new", so a 60/120Hz stream
+            // used to map + copy a full 4K surface on every callback and bump
+            // frame_seq, re-triggering OCR on unchanged/idle frames. Coalesce only
+            // heavy (>=50% area) updates to ≤10Hz; small dirty rectangles stay
+            // frame-synchronous and avoid any additional active-interaction latency.
+            // Gate BEFORE frame.buffer() so skipped frames never map/copy GPU memory.
+            let now_ms = now_ms();
+            let heavy_update = monitor_frame_is_heavy_update(width, height, &dirty_rects);
+            if heavy_update
+                && !monitor_heavy_frame_due(now_ms, self.last_heavy_frame_ms)
+            {
+                return Ok(());
+            }
             let timestamp_qpc_us = frame
                 .timestamp()
                 .map(|ts| (ts.Duration / 10).max(0) as u64)
@@ -715,6 +781,9 @@ mod platform {
                 self.shared.pixels.store(Some(Arc::new(frame_pixels)));
             }
 
+            if heavy_update {
+                self.last_heavy_frame_ms = Some(now_ms);
+            }
             if let Ok(mut meta) = self.shared.meta.lock() {
                 *meta = Some(CaptureFrameMeta {
                     frame_seq,
@@ -1941,6 +2010,54 @@ mod platform {
             shared.request_ocr(Some(roi));
             assert!(shared.ocr_wanted.swap(false, Ordering::AcqRel));
             assert!(!shared.ocr_wanted.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn monitor_frame_gate_classifies_heavy_updates_and_clips_dirty_rects() {
+            assert!(monitor_frame_is_heavy_update(1920, 1080, &[]));
+            let full = DirtyRect { x: 0, y: 0, width: 1920, height: 1080 };
+            assert!(monitor_frame_is_heavy_update(1920, 1080, &[full]));
+            let halves = [
+                DirtyRect { x: 0, y: 0, width: 960, height: 1080 },
+                DirtyRect { x: 960, y: 0, width: 960, height: 1080 },
+            ];
+            assert!(monitor_frame_is_heavy_update(1920, 1080, &halves));
+            let exact_half = DirtyRect { x: 0, y: 0, width: 960, height: 1080 };
+            assert!(monitor_frame_is_heavy_update(1920, 1080, &[exact_half]));
+            let almost_half = DirtyRect { x: 0, y: 0, width: 959, height: 1080 };
+            assert!(!monitor_frame_is_heavy_update(1920, 1080, &[almost_half]));
+            let small = DirtyRect { x: 10, y: 20, width: 100, height: 80 };
+            assert!(!monitor_frame_is_heavy_update(1920, 1080, &[small]));
+            let clipped = DirtyRect { x: -100, y: -100, width: 150, height: 150 };
+            assert_eq!(monitor_dirty_area(1920, 1080, &[clipped]), 2_500);
+            assert!(!monitor_frame_is_heavy_update(1920, 1080, &[clipped]));
+            let outside = DirtyRect { x: 3000, y: 3000, width: 100, height: 100 };
+            assert_eq!(monitor_dirty_area(1920, 1080, &[outside]), 0);
+            assert!(!monitor_frame_is_heavy_update(1920, 1080, &[outside]));
+            assert!(!monitor_frame_is_heavy_update(0, 1080, &[]));
+            assert!(!monitor_frame_is_heavy_update(1920, 0, &[]));
+        }
+
+        #[test]
+        fn monitor_heavy_gate_coalesces_60hz_full_frame_callbacks_to_ten_hz() {
+            assert!(monitor_heavy_frame_due(1_000, None));
+            assert!(!monitor_heavy_frame_due(1_000, Some(1_000)));
+            assert!(!monitor_heavy_frame_due(1_099, Some(1_000)));
+            assert!(monitor_heavy_frame_due(1_100, Some(1_000)));
+            // A backwards sample clock must not open the gate.
+            assert!(!monitor_heavy_frame_due(900, Some(1_000)));
+            let mut last = None;
+            let mut accepted = 0usize;
+            for tick in 0..=375u64 {
+                let now = tick * 16; // 6 seconds of 60Hz WGC callbacks
+                if monitor_heavy_frame_due(now, last) {
+                    last = Some(now);
+                    accepted += 1;
+                }
+            }
+            // 376 heavy callbacks at 60Hz collapse to <= 61 copies (~10Hz).
+            assert!(accepted <= 61, "heavy copies must be coalesced: {accepted}");
+            assert!(accepted >= 2, "heavy frame progress must not stall");
         }
 
         #[test]
