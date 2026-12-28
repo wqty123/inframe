@@ -216,16 +216,37 @@ export function normalizeTransformRemapLocale(locale: string | undefined): strin
   return canonical;
 }
 
+export const TRANSFORM_SKELETON_LABEL_CACHE_LIMIT = 32;
+const skeletonLabelCache = new Map<string, string>();
+
 /**
  * Frameless skeleton label. With a remapLocale it renders a locale-formatted
  * zero progress marker, which makes the local remap observable without a
- * translation service.
+ * translation service. Identical canonical locales share a bounded LRU.
  */
 export function transformSkeletonLabel(remapLocale?: string): string {
   const locale = normalizeTransformRemapLocale(remapLocale);
   if (locale === undefined) return '⋯';
+  const cached = skeletonLabelCache.get(locale);
+  if (cached !== undefined) {
+    // Simple LRU: a hit refreshes recency; eviction removes the oldest key.
+    skeletonLabelCache.delete(locale);
+    skeletonLabelCache.set(locale, cached);
+    return cached;
+  }
   const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }).format(0);
-  return '⋯ ' + percent;
+  const label = '⋯ ' + percent;
+  if (skeletonLabelCache.size >= TRANSFORM_SKELETON_LABEL_CACHE_LIMIT) {
+    const oldest = skeletonLabelCache.keys().next().value;
+    if (oldest !== undefined) skeletonLabelCache.delete(oldest);
+  }
+  skeletonLabelCache.set(locale, label);
+  return label;
+}
+
+/** Current bounded skeleton label cache size (diagnostics/tests; pure cache). */
+export function transformSkeletonLabelCacheSize(): number {
+  return skeletonLabelCache.size;
 }
 
 function defaultTransformClock(): number {
@@ -440,11 +461,39 @@ export class TransformInterlayerSession {
   dispose(): boolean {
     if (this.disposedValue) return false;
     this.disposedValue = true;
+    this.clearBufferedContent();
     for (const registry of [...this.attachedRegistries]) registry.unregister(this);
     this.attachedRegistries.clear();
     releaseTransformPin(this.store, this.originalVersion);
     this.store.releaseBranch(this.branchId);
     return true;
+  }
+
+  /**
+   * Clears only the in-memory streaming buffer and its incremental code-point
+   * index. Lifecycle, CoW pointer, pin ownership, complexity and locale stay
+   * untouched. Repeated calls are no-ops returning false; the next chunk starts
+   * from a fresh code-point boundary instead of reusing stale indexes.
+   */
+  resetBuffer(): boolean {
+    this.assertUsable('resetBuffer');
+    return this.clearBufferedContent();
+  }
+
+  private clearBufferedContent(): boolean {
+    const hadBufferedState = this.chunkParts.length > 0
+      || this.contentCache !== ''
+      || this.codePointEnds.length > 0
+      || this.contentUtf16Length > 0
+      || this.pendingHighSurrogate
+      || this.chunkCountValue > 0;
+    this.chunkParts = [];
+    this.contentCache = '';
+    this.codePointEnds = [];
+    this.contentUtf16Length = 0;
+    this.pendingHighSurrogate = false;
+    this.chunkCountValue = 0;
+    return hadBufferedState;
   }
 
   private assertUsable(operation: string): void {
@@ -572,12 +621,7 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer branch is no longer retained: ' + this.branchId);
     }
     this.phaseValue = 'skeleton';
-    this.chunkParts = [];
-    this.contentCache = '';
-    this.codePointEnds = [];
-    this.contentUtf16Length = 0;
-    this.pendingHighSurrogate = false;
-    this.chunkCountValue = 0;
+    this.clearBufferedContent();
     this.commitState();
     const op: PaintOp = {
       op: 'begin',
@@ -739,6 +783,9 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer original snapshot is no longer retained: ' + this.elementId);
     }
     this.phaseValue = 'rolled_back';
+    // The transient buffer is not part of the restored CoW snapshot; clear its
+    // chunks and code-point indexes so they cannot be misread by a later frame.
+    this.clearBufferedContent();
     this.lastRollbackMsValue = Math.max(0, this.clock() - startedAt);
     return [{ op: 'remove', id: this.streamId }];
   }

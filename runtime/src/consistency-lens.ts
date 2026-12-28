@@ -855,30 +855,25 @@ function consistencySemantics(
   };
 }
 
-function hoverEvidenceParameters(discrepancy: ConsistencyDiscrepancy): Record<string, number | string | boolean> {
+function hoverEvidenceParameters(
+  discrepancy: ConsistencyDiscrepancy,
+  hoverEvidenceJson: string,
+): Record<string, number | string | boolean> {
   return {
     consistency: 'hover-evidence',
     discrepancyId: discrepancy.discrepancyId,
     discrepancyKind: discrepancy.kind,
     subjectKey: discrepancy.subjectKey,
     hoverOnly: true,
-    hoverEvidence: JSON.stringify(discrepancy.hoverEvidence),
+    hoverEvidence: hoverEvidenceJson,
   };
 }
 
-/**
- * Thin ink underline strips, one per participating claim. The strip sits on
- * the claim's bottom edge; style intentionally has no backgroundRgb, rect
- * uses kind outline on a 2px-high strip (not a card), and no surfaceMode is
- * set, so the underlying pixels stay visible. Hover evidence is carried in
- * semantics.parameters.hoverEvidence / hoverOnly.
- */
-export function consistencyUnderlinePaintOps(
+function consistencyUnderlinePaintOpsWithResolved(
   discrepancy: ConsistencyDiscrepancy,
-  options: ConsistencyPaintOptions = {},
+  resolved: ResolvedPaintOptions,
+  hoverEvidenceJson: string,
 ): readonly PaintUpsertOp[] {
-  const resolved = resolvePaintOptions(options);
-  const hoverEvidenceJson = JSON.stringify(discrepancy.hoverEvidence);
   const ops: PaintUpsertOp[] = [];
   for (const claim of discrepancy.claims) {
     const height = Math.min(resolved.thickness, Math.max(1, claim.bounds.height));
@@ -914,17 +909,33 @@ export function consistencyUnderlinePaintOps(
 }
 
 /**
+ * Thin ink underline strips, one per participating claim. The strip sits on
+ * the claim's bottom edge; style intentionally has no backgroundRgb, rect
+ * uses kind outline on a 2px-high strip (not a card), and no surfaceMode is
+ * set, so the underlying pixels stay visible. Hover evidence is carried in
+ * semantics.parameters.hoverEvidence / hoverOnly.
+ */
+export function consistencyUnderlinePaintOps(
+  discrepancy: ConsistencyDiscrepancy,
+  options: ConsistencyPaintOptions = {},
+): readonly PaintUpsertOp[] {
+  const resolved = resolvePaintOptions(options);
+  return consistencyUnderlinePaintOpsWithResolved(
+    discrepancy, resolved, JSON.stringify(discrepancy.hoverEvidence),
+  );
+}
+
+/**
  * A frameless text op carrying the discrepancy evidence. It defaults to
  * kind text with NO style.backgroundRgb, so the native overlay paints ink
  * only (no card). semantics.parameters.hoverOnly marks it for host-side
  * hover gating; there is no popup window or focus-changing field.
  */
-export function consistencyHoverEvidencePaintOps(
+function consistencyHoverEvidencePaintOpsWithResolved(
   discrepancy: ConsistencyDiscrepancy,
-  options: ConsistencyPaintOptions = {},
+  resolved: ResolvedPaintOptions,
+  hoverEvidenceJson: string,
 ): readonly PaintUpsertOp[] {
-  if (discrepancy.claims.length === 0) return [];
-  const resolved = resolvePaintOptions(options);
   const primary = discrepancy.claims[0] as ClaimRecord;
   const sourceSummary = summarizeLabels(discrepancy.claims.slice(0, 4).map((claim) =>
     claim.claimId + ' <- ' + claim.sourceRef + ' @qpc=' + claim.qpcTick), 4);
@@ -938,7 +949,7 @@ export function consistencyHoverEvidencePaintOps(
     height: evidenceHeight,
   };
   const style: OverlayStyle = { textRgb: resolved.inkRgb, accentRgb: resolved.inkRgb };
-  const hover = hoverEvidenceParameters(discrepancy);
+  const hover = hoverEvidenceParameters(discrepancy, hoverEvidenceJson);
   return [{
     op: 'upsert',
     id: 'consistency:hover-evidence:' + discrepancy.discrepancyId,
@@ -954,14 +965,30 @@ export function consistencyHoverEvidencePaintOps(
   }];
 }
 
+export function consistencyHoverEvidencePaintOps(
+  discrepancy: ConsistencyDiscrepancy,
+  options: ConsistencyPaintOptions = {},
+): readonly PaintUpsertOp[] {
+  if (discrepancy.claims.length === 0) return [];
+  const resolved = resolvePaintOptions(options);
+  return consistencyHoverEvidencePaintOpsWithResolved(
+    discrepancy, resolved, JSON.stringify(discrepancy.hoverEvidence),
+  );
+}
+
 /** Underlines plus hover-evidence text (underlines first). */
 export function consistencyPaintOps(
   discrepancy: ConsistencyDiscrepancy,
   options: ConsistencyPaintOptions = {},
 ): readonly PaintUpsertOp[] {
+  const resolved = resolvePaintOptions(options);
+  // One serialization feeds every underline op AND the hover-evidence op.
+  const hoverEvidenceJson = JSON.stringify(discrepancy.hoverEvidence);
+  const underlines = consistencyUnderlinePaintOpsWithResolved(discrepancy, resolved, hoverEvidenceJson);
+  if (discrepancy.claims.length === 0) return underlines;
   return [
-    ...consistencyUnderlinePaintOps(discrepancy, options),
-    ...consistencyHoverEvidencePaintOps(discrepancy, options),
+    ...underlines,
+    ...consistencyHoverEvidencePaintOpsWithResolved(discrepancy, resolved, hoverEvidenceJson),
   ];
 }
 
