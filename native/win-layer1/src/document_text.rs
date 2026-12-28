@@ -41,6 +41,11 @@ pub struct DocumentTextResult {
     /// True when the text layer was empty (scanned/image-only PDF) — the caller
     /// should fall back to the OCR path instead of treating this as a failure.
     pub text_layer_empty: bool,
+    /// Optional deterministic geometric tables extracted from positioned document
+    /// text fragments (Round82 extractor). Omitted when no table was detected /
+    /// no geometry is available, keeping older payloads and consumers unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<DocumentTable>>,
 }
 
 /// Hard input bound: a page with more fragments than this is rejected fail-open
@@ -550,6 +555,13 @@ trait PdfDocumentHandle: Send + Sync {
     fn page_count(&self) -> u32;
     /// Extracts one 1-based page as plain text.
     fn extract_page_text(&self, page: u32) -> Result<String, String>;
+
+    /// Optional positioned glyph/word/span fragments for geometric table
+    /// extraction. Backends without layout metadata (e.g. pure lopdf fallback)
+    /// return an empty list; geometry errors are non-fatal for text extraction.
+    fn extract_page_fragments(&self, _page: u32) -> Result<Vec<DocumentTextFragment>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// Pluggable PDF text engine boundary (issue #132). The default backend is
@@ -918,6 +930,67 @@ mod pdfium_backend {
                 .map_err(|err| format!("pdfium text extraction failed: {err}"))?;
             Ok(text.all())
         }
+
+        fn extract_page_fragments(&self, page: u32) -> Result<Vec<super::DocumentTextFragment>, String> {
+            let index = page.saturating_sub(1) as i32;
+            let page = self
+                .document
+                .pages()
+                .get(index)
+                .map_err(|err| format!("pdfium page load failed: {err}"))?;
+            let page_height = page.height().value;
+            if !page_height.is_finite() || page_height <= 0.0 {
+                return Ok(Vec::new());
+            }
+            let text = page
+                .text()
+                .map_err(|err| format!("pdfium text extraction failed: {err}"))?;
+            let mut fragments = Vec::new();
+            for segment in text.segments().iter() {
+                let segment_text = segment.text();
+                if segment_text.trim().is_empty() {
+                    continue;
+                }
+                let bounds = segment.bounds();
+                let left = bounds.left().value.min(bounds.right().value);
+                let right = bounds.left().value.max(bounds.right().value);
+                // PDF coordinates are bottom-up; convert to deterministic
+                // top-down document pixels so table row order matches reading order.
+                let top = page_height
+                    - bounds.top().value.max(bounds.bottom().value);
+                let bottom = page_height
+                    - bounds.top().value.min(bounds.bottom().value);
+                if !left.is_finite()
+                    || !right.is_finite()
+                    || !top.is_finite()
+                    || !bottom.is_finite()
+                {
+                    continue;
+                }
+                let x0 = left.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let y0 = top.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let x1 = right.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let y1 = bottom.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                fragments.push(super::DocumentTextFragment::new(
+                    segment_text,
+                    super::Rect {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    },
+                ));
+                // Bound geometry ingestion; extraction fails open if above the
+                // shared table fragment cap.
+                if fragments.len() > super::DOCUMENT_TABLE_MAX_FRAGMENTS {
+                    break;
+                }
+            }
+            Ok(fragments)
+        }
     }
 
     impl PdfBackend for PdfiumBackend {
@@ -961,8 +1034,10 @@ fn pdf_text_result_with_backend(
         ));
     }
     let mut text = String::new();
+    let mut tables = Vec::new();
     for page in &selected {
         text.push_str(&document.extract_page_text(*page)?);
+        tables.extend(extract_page_tables(&document, *page));
     }
     Ok(DocumentTextResult {
         path: path.to_string(),
@@ -970,6 +1045,7 @@ fn pdf_text_result_with_backend(
         pages: selected,
         text_layer_empty: text.trim().is_empty(),
         text,
+        tables: if tables.is_empty() { None } else { Some(tables) },
     })
 }
 
@@ -1133,9 +1209,28 @@ struct PageCacheKey {
 struct PdfTextCache {
     documents: Mutex<LruCache<DocumentCacheKey, Arc<dyn PdfDocumentHandle>>>,
     pages: Mutex<LruCache<PageCacheKey, Arc<str>>>,
+    /// Per-page geometric tables (only pages that produced at least one table);
+    /// bounded by the same page LRU capacity as text.
+    page_tables: Mutex<LruCache<PageCacheKey, Arc<Vec<DocumentTable>>>>,
     /// Cache-miss observability for tests: parsing/extraction only happen here.
     document_loads: AtomicU64,
     page_extractions: AtomicU64,
+}
+
+/// Optional geometry extraction for one page. Geometry is additive and must
+/// never turn a previously successful text read into an error (fail-open).
+fn extract_page_tables(document: &Arc<dyn PdfDocumentHandle>, page: u32) -> Vec<DocumentTable> {
+    match document.extract_page_fragments(page) {
+        Ok(fragments) => extract_document_tables(&fragments),
+        Err(err) => {
+            tracing::warn!(
+                page,
+                error = %err,
+                "document geometry extraction failed; tables omitted"
+            );
+            Vec::new()
+        }
+    }
 }
 
 impl PdfTextCache {
@@ -1143,6 +1238,7 @@ impl PdfTextCache {
         Self {
             documents: Mutex::new(LruCache::new(document_capacity)),
             pages: Mutex::new(LruCache::new(page_capacity)),
+            page_tables: Mutex::new(LruCache::new(page_capacity)),
             document_loads: AtomicU64::new(0),
             page_extractions: AtomicU64::new(0),
         }
@@ -1201,6 +1297,28 @@ impl PdfTextCache {
         }
         Ok(text)
     }
+
+    /// Extracts and caches one page's geometric tables. Missing geometry or
+    /// malformed fragments fail open to an empty list; the text path is untouched.
+    fn page_tables(
+        &self,
+        backend: &'static str,
+        file_version: &FileVersion,
+        document: &Arc<dyn PdfDocumentHandle>,
+        page: u32,
+    ) -> Arc<Vec<DocumentTable>> {
+        let key = PageCacheKey { backend, file_version: file_version.clone(), page };
+        if let Ok(mut guard) = self.page_tables.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return hit;
+            }
+        }
+        let tables = Arc::new(extract_page_tables(document, page));
+        if let Ok(mut guard) = self.page_tables.lock() {
+            guard.insert(key, tables.clone());
+        }
+        tables
+    }
 }
 
 /// Resolves a requested page selection against `page_count`: an empty list means
@@ -1250,8 +1368,15 @@ fn pdf_text_result_with_backend_in(
     // (`[1]` -> `[2]`) reuses the parsed handle; an overlapping range (`[1]` ->
     // `[1, 2]`) extracts only the page that is not cached yet.
     let mut text = String::new();
+    let mut tables = Vec::new();
     for page in &selected {
         text.push_str(&cache.page_text(backend.name(), &file_version, &document, *page)?);
+        tables.extend(
+            cache
+                .page_tables(backend.name(), &file_version, &document, *page)
+                .iter()
+                .cloned(),
+        );
     }
     Ok(DocumentTextResult {
         path: path.to_string(),
@@ -1259,6 +1384,7 @@ fn pdf_text_result_with_backend_in(
         pages: selected,
         text_layer_empty: text.trim().is_empty(),
         text,
+        tables: if tables.is_empty() { None } else { Some(tables) },
     })
 }
 
@@ -1899,6 +2025,110 @@ mod tests {
         }
     }
 
+    struct GeometryStubDocument {
+        pages: Vec<&'static str>,
+        fragments: Vec<Vec<DocumentTextFragment>>,
+        fragment_error: bool,
+        fragment_extractions: Arc<AtomicU64>,
+    }
+
+    impl PdfDocumentHandle for GeometryStubDocument {
+        fn page_count(&self) -> u32 {
+            self.pages.len() as u32
+        }
+
+        fn extract_page_text(&self, page: u32) -> Result<String, String> {
+            self.pages
+                .get(page.saturating_sub(1) as usize)
+                .map(|text| (*text).to_string())
+                .ok_or_else(|| format!("geometry stub page {page} missing"))
+        }
+
+        fn extract_page_fragments(&self, page: u32) -> Result<Vec<DocumentTextFragment>, String> {
+            self.fragment_extractions.fetch_add(1, Ordering::Relaxed);
+            if self.fragment_error {
+                return Err("geometry stub unavailable".to_string());
+            }
+            Ok(self
+                .fragments
+                .get(page.saturating_sub(1) as usize)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    struct GeometryStubBackend {
+        name: &'static str,
+        pages: Vec<&'static str>,
+        fragments: Vec<Vec<DocumentTextFragment>>,
+        fragment_error: bool,
+        opens: AtomicU64,
+        fragment_extractions: Arc<AtomicU64>,
+    }
+
+    impl GeometryStubBackend {
+        fn new(
+            name: &'static str,
+            pages: &[&'static str],
+            fragments: Vec<Vec<DocumentTextFragment>>,
+        ) -> Self {
+            Self {
+                name,
+                pages: pages.to_vec(),
+                fragments,
+                fragment_error: false,
+                opens: AtomicU64::new(0),
+                fragment_extractions: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn with_fragment_error(mut self) -> Self {
+            self.fragment_error = true;
+            self
+        }
+    }
+
+    impl PdfBackend for GeometryStubBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn open(&self, _path: &str) -> Result<Arc<dyn PdfDocumentHandle>, String> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(GeometryStubDocument {
+                pages: self.pages.clone(),
+                fragments: self.fragments.clone(),
+                fragment_error: self.fragment_error,
+                fragment_extractions: self.fragment_extractions.clone(),
+            }))
+        }
+    }
+
+    fn table_geometry_fragments(y_offset: i32) -> Vec<DocumentTextFragment> {
+        let at = |text: &str, x: i32, y: i32, width: i32, height: i32| {
+            DocumentTextFragment::new(
+                text,
+                Rect {
+                    x,
+                    y: y + y_offset,
+                    width,
+                    height,
+                },
+            )
+        };
+        vec![
+            at("Name", 20, 10, 40, 14),
+            at("Role", 180, 10, 40, 14),
+            at("Score", 340, 10, 50, 14),
+            at("Ada", 20, 40, 24, 14),
+            at("Engineer", 180, 40, 56, 14),
+            at("95", 340, 40, 14, 14),
+            at("Grace", 20, 70, 36, 14),
+            at("Admiral", 180, 70, 48, 14),
+            at("89", 340, 70, 14, 14),
+        ]
+    }
+
     struct FailingBackend {
         name: &'static str,
         opens: AtomicU64,
@@ -1956,6 +2186,151 @@ mod tests {
         assert_eq!(first_backend.extractions.load(Ordering::Relaxed), 2);
         assert_eq!(first_backend.opens.load(Ordering::Relaxed), 1);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn geometry_tables_flow_through_document_text_result_and_cache() {
+        let path = temp_pdf_path("geometry-tables");
+        std::fs::write(&path, b"geometry stub ignores bytes").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let cache = PdfTextCache::new(2, 8);
+        let backend = GeometryStubBackend::new(
+            "geometry-stub",
+            &["page one", "page two"],
+            vec![table_geometry_fragments(0), Vec::new()],
+        );
+
+        let first = pdf_text_result_with_backend_in(&cache, &backend, &path_str, &[1]).unwrap();
+        assert_eq!(first.text, "page one");
+        let tables = first.tables.as_ref().expect("page 1 table is exposed");
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.columns, vec!["Name", "Role", "Score"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Ada", "Engineer", "95"],
+                vec!["Grace", "Admiral", "89"],
+            ]
+        );
+        assert_eq!(table.cell_rects.len(), 2);
+        assert!(table.cell_rects.iter().all(|row| row.len() == 3));
+        assert_eq!(table.cell_rects[0][0].x, 20);
+        assert_eq!(table.cell_rects[0][0].y, 40);
+        assert_eq!(table.cell_rects[0][0].height, 14);
+        assert!(table.cell_rects[0][0].width > 0);
+        assert_eq!(table.cell_rects[1][2].x, table.cell_rects[0][2].x);
+        assert!(table.bounds.width > 0 && table.bounds.height > 0);
+
+        // The wire shape uses camelCase and exposes the optional tables matrix.
+        let wire = serde_json::to_value(&first).unwrap();
+        assert_eq!(wire["tables"][0]["columns"][0], "Name");
+        assert_eq!(wire["tables"][0]["rows"][0][1], "Engineer");
+        assert_eq!(wire["tables"][0]["cellRects"][0][0]["x"], 20);
+        assert_eq!(wire["text"], "page one");
+        assert_eq!(wire["textLayerEmpty"], false);
+
+        // A cached repeat reuses both text and geometry (no extra fragment extraction).
+        let repeated = pdf_text_result_with_backend_in(&cache, &backend, &path_str, &[1]).unwrap();
+        assert_eq!(repeated.tables, first.tables);
+        assert_eq!(backend.fragment_extractions.load(Ordering::Relaxed), 1);
+
+        // A page with no table omits tables; mixed page selection keeps only tables.
+        let second = pdf_text_result_with_backend_in(&cache, &backend, &path_str, &[2]).unwrap();
+        assert_eq!(second.text, "page two");
+        assert!(second.tables.is_none());
+        let second_wire = serde_json::to_value(&second).unwrap();
+        assert!(second_wire.get("tables").is_none());
+        let both = pdf_text_result_with_backend_in(&cache, &backend, &path_str, &[1, 2]).unwrap();
+        assert_eq!(both.text, "page onepage two");
+        assert_eq!(both.tables.as_ref().map(Vec::len), Some(1));
+        assert_eq!(backend.fragment_extractions.load(Ordering::Relaxed), 2);
+
+        // Uncached backend path uses the same optional geometry wiring.
+        let uncached = pdf_text_result_with_backend(&backend, "ignored.pdf", &[1]).unwrap();
+        assert_eq!(uncached.tables.as_ref().map(Vec::len), Some(1));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn geometry_tables_are_omitted_for_prose_malformed_and_unavailable_fragments() {
+        let path = temp_pdf_path("geometry-omission");
+        std::fs::write(&path, b"geometry stub ignores bytes").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let cache = PdfTextCache::new(2, 8);
+
+        // Sparse prose fragments do not form a table and must omit the field.
+        let prose = vec![
+            DocumentTextFragment::new("The", Rect { x: 20, y: 10, width: 20, height: 12 }),
+            DocumentTextFragment::new("quick", Rect { x: 43, y: 10, width: 30, height: 12 }),
+            DocumentTextFragment::new("brown", Rect { x: 76, y: 10, width: 30, height: 12 }),
+            DocumentTextFragment::new("fox", Rect { x: 109, y: 10, width: 18, height: 12 }),
+            DocumentTextFragment::new("jumps", Rect { x: 20, y: 26, width: 30, height: 12 }),
+            DocumentTextFragment::new("over", Rect { x: 53, y: 26, width: 24, height: 12 }),
+            DocumentTextFragment::new("the", Rect { x: 80, y: 26, width: 18, height: 12 }),
+            DocumentTextFragment::new("lazy", Rect { x: 101, y: 26, width: 24, height: 12 }),
+            DocumentTextFragment::new("dog", Rect { x: 20, y: 42, width: 20, height: 12 }),
+            DocumentTextFragment::new("without", Rect { x: 43, y: 42, width: 38, height: 12 }),
+            DocumentTextFragment::new("columns", Rect { x: 84, y: 42, width: 42, height: 12 }),
+        ];
+        let prose_backend = GeometryStubBackend::new(
+            "geometry-prose",
+            &["prose only"],
+            vec![prose],
+        );
+        let prose_result =
+            pdf_text_result_with_backend_in(&cache, &prose_backend, &path_str, &[1]).unwrap();
+        assert_eq!(prose_result.text, "prose only");
+        assert!(prose_result.tables.is_none());
+        let prose_wire = serde_json::to_value(&prose_result).unwrap();
+        assert!(prose_wire.get("tables").is_none());
+        assert_eq!(
+            prose_wire.as_object().unwrap().keys().cloned().collect::<Vec<_>>(),
+            vec!["pageCount", "pages", "path", "text", "textLayerEmpty"]
+        );
+        let legacy: DocumentTextResult = serde_json::from_value(serde_json::json!({
+            "path": "legacy.pdf", "pageCount": 1, "pages": [1],
+            "text": "old payload", "textLayerEmpty": false
+        }))
+        .unwrap();
+        assert!(legacy.tables.is_none());
+
+        // Empty, zero/negative-extent and blank fragments all fail open with no tables.
+        let malformed = vec![
+            DocumentTextFragment::new("", Rect { x: 0, y: 0, width: 0, height: 0 }),
+            DocumentTextFragment::new("negative", Rect { x: 10, y: 10, width: -4, height: 14 }),
+            DocumentTextFragment::new("zero", Rect { x: 10, y: 10, width: 10, height: 0 }),
+            DocumentTextFragment::new("   ", Rect { x: 10, y: 10, width: 10, height: 14 }),
+        ];
+        let malformed_backend = GeometryStubBackend::new(
+            "geometry-malformed",
+            &["malformed fragments"],
+            vec![malformed],
+        );
+        let malformed_result = pdf_text_result_with_backend_in(
+            &cache,
+            &malformed_backend,
+            &path_str,
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(malformed_result.text, "malformed fragments");
+        assert!(malformed_result.tables.is_none());
+        assert!(serde_json::to_value(&malformed_result).unwrap().get("tables").is_none());
+
+        // A backend geometry failure must never break the previously successful text path.
+        let error_backend = GeometryStubBackend::new(
+            "geometry-error",
+            &["text survives"],
+            vec![Vec::new()],
+        )
+        .with_fragment_error();
+        let error_result =
+            pdf_text_result_with_backend_in(&cache, &error_backend, &path_str, &[1]).unwrap();
+        assert_eq!(error_result.text, "text survives");
+        assert!(error_result.tables.is_none());
+        assert_eq!(error_backend.fragment_extractions.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_file(&path);
     }
 

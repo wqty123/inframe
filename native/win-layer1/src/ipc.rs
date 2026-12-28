@@ -2565,8 +2565,28 @@ mod tests {
             pages: vec![1, 3],
             text: "hello\n世界".into(),
             text_layer_empty: false,
+            tables: None,
         };
         assert_ok_serialized_matches_legacy(42, &document_text);
+        let document_tables = crate::document_text::DocumentTextResult {
+            path: "C:/docs/table.pdf".into(),
+            page_count: 1,
+            pages: vec![1],
+            text: "Name Score\nAda 95".into(),
+            text_layer_empty: false,
+            tables: Some(vec![crate::document_text::DocumentTable {
+                columns: vec!["Name".into(), "Score".into()],
+                rows: vec![vec!["Ada".into(), "95".into()]],
+                cell_rects: vec![vec![
+                    crate::protocol::Rect { x: 20, y: 40, width: 100, height: 14 },
+                    crate::protocol::Rect { x: 180, y: 40, width: 80, height: 14 },
+                ]],
+                bounds: crate::protocol::Rect { x: 20, y: 10, width: 240, height: 44 },
+            }]),
+        };
+        let wire = assert_ok_serialized_matches_legacy(44, &document_tables);
+        assert_eq!(wire["result"]["tables"][0]["columns"][0], "Name");
+        assert_eq!(wire["result"]["tables"][0]["cellRects"][0][1]["x"], 180);
 
         let window = crate::protocol::WindowInfo {
             hwnd: 12345,
