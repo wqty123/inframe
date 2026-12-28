@@ -1128,6 +1128,9 @@ export class Layer1RuntimeConnector {
   private readonly portalLastRefreshTs = new Map<string, number>();
   /** Last time a portal capture failure was warned about, keyed by portal id. */
   private readonly portalCaptureFailureWarnTs = new Map<string, number>();
+  /** Round76: live-mutable copies of startup options for settings hot-apply. */
+  private gazeEnabledValue: boolean;
+  private reflexInkEnabledValue: boolean;
   private liveSurfaceCapture: {
     readonly id: string;
     readonly interaction: 'drag' | 'slider' | 'reorder';
@@ -1145,6 +1148,28 @@ export class Layer1RuntimeConnector {
   ) {
     this.bg = backgroundClient ?? client;
     this.ownsBackgroundClient = backgroundClient !== undefined && backgroundClient !== client;
+    this.gazeEnabledValue = options.gaze !== false;
+    this.reflexInkEnabledValue = options.reflexInk !== false;
+  }
+
+  /** Round76: live setting for webcam/sidecar gaze ingestion. */
+  get gazeEnabled(): boolean {
+    return this.gazeEnabledValue;
+  }
+
+  /** Round76: live setting for automatic L0 glints/cognitive hints. */
+  get reflexInkEnabled(): boolean {
+    return this.reflexInkEnabledValue;
+  }
+
+  /** Round76: apply gazeEnabled without restarting the connector. */
+  setGazeEnabled(enabled: boolean): void {
+    this.gazeEnabledValue = enabled !== false;
+  }
+
+  /** Round76: apply reflexInkEnabled without restarting the connector. */
+  setReflexInkEnabled(enabled: boolean): void {
+    this.reflexInkEnabledValue = enabled !== false;
   }
 
   /**
@@ -1888,7 +1913,7 @@ export class Layer1RuntimeConnector {
             y: focus.resolvedCandidate.box.y + focus.resolvedCandidate.box.height / 2,
           }
           : focus.gaze ?? focus.pointer;
-        if (point && this.options.reflexInk !== false) this.paintL0Glint('l0:voice-trigger', point, 420, event.endMs);
+        if (point && this.reflexInkEnabledValue) this.paintL0Glint('l0:voice-trigger', point, 420, event.endMs);
       }
     }
     if (includeScene) {
@@ -2200,7 +2225,7 @@ export class Layer1RuntimeConnector {
 
   /** L0 deterministic local cognitive hint: cheap native glint, expires within one second. */
   private maybePaintCognitiveHint(): void {
-    if (this.options.reflexInk === false) return;
+    if (!this.reflexInkEnabledValue) return;
     if (this.options.cognitiveHints !== true) return;
     const now = Date.now();
     if (now < this.cognitiveHintUntilTs) {
@@ -2405,7 +2430,7 @@ export class Layer1RuntimeConnector {
     /** Calibration drift flag from the sidecar; kept on the forwarded sample. */
     offScreen?: boolean;
   }): void {
-    if (this.options.gaze === false) return;
+    if (!this.gazeEnabledValue) return;
     const width = this.sidecarScreenWidth || this.lastCaptureWidth;
     const height = this.sidecarScreenHeight || this.lastCaptureHeight;
     if (!(width > 0) || !(height > 0)) return;
@@ -2448,7 +2473,7 @@ export class Layer1RuntimeConnector {
   /** Upstream I-DT fixations from the EyeTrax/EyeTrackLib sidecar, fed straight into the
    *  attention engine — the adapter's own detector stays off for sidecar samples. */
   pushSidecarFixation(fixation: { startMs: number; endMs: number; cx: number; cy: number; durMs: number }): void {
-    if (this.options.gaze === false) return;
+    if (!this.gazeEnabledValue) return;
     if (![fixation.startMs, fixation.endMs, fixation.cx, fixation.cy].every(Number.isFinite)) return;
     this.runtime.attention.recordFixation({
       startTs: fixation.startMs,
