@@ -95,6 +95,16 @@ export const PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS = 30_000;
 /** ADR-12: hard cap for the per-portal refresh timestamp table (currently active ids only). */
 export const PORTAL_REFRESH_STATE_MAX = 128;
 
+/** Round69: deictic duplicate suppression window (streaming onset revisions). */
+export const RECENT_DEICTIC_DEDUP_WINDOW_MS = 400;
+/** Round69: stale per-phrase dedup timestamps expire after this event-time span. */
+export const RECENT_DEICTIC_TTL_MS = 5_000;
+/** Round69: hard cap for the per-phrase deictic dedup table. */
+export const RECENT_DEICTIC_PHRASE_MAX = 32;
+/** Round69: hard caps for the other per-hwnd advisory caches. */
+export const WINDOW_INFO_HOT_CACHE_MAX = 32;
+export const STABLE_HOST_KEYS_MAX = 128;
+
 interface PendingRequest {
   resolve(value: unknown): void;
   reject(error: Error): void;
@@ -1073,6 +1083,10 @@ export class Layer1RuntimeConnector {
   private lastMonitorRefreshTs = 0;
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
+  /** Round69: invalidates stale poll-chain completions after stop/restart. */
+  private pollGeneration = 0;
+  /** Round69: joined by any overlapping syncOnce call (manual or poll tick). */
+  private syncInFlight: Promise<NativeObserveResult> | null = null;
   private gazeAdapter: ExternalGazeStreamAdapter | null = null;
   private gazeScreenKey: string | null = null;
   private latestVisualSamples: readonly NativeVisualSample[] = [];
@@ -1503,6 +1517,27 @@ export class Layer1RuntimeConnector {
     }
   }
 
+  /** Round69: keep per-hwnd advisory maps bounded from every insertion path. */
+  private rememberStableHostKey(hwnd: number, hostKey: string): void {
+    this.stableHostKeysByHwnd.delete(hwnd);
+    this.stableHostKeysByHwnd.set(hwnd, hostKey);
+    while (this.stableHostKeysByHwnd.size > STABLE_HOST_KEYS_MAX) {
+      const oldest = this.stableHostKeysByHwnd.keys().next().value;
+      if (oldest === undefined) break;
+      this.stableHostKeysByHwnd.delete(oldest);
+    }
+  }
+
+  private rememberWindowInfoHot(hwnd: number, info: NativeWindowInfo): void {
+    this.windowInfoHotCache.delete(hwnd);
+    this.windowInfoHotCache.set(hwnd, { info, tsMs: Date.now() });
+    while (this.windowInfoHotCache.size > WINDOW_INFO_HOT_CACHE_MAX) {
+      const oldest = this.windowInfoHotCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.windowInfoHotCache.delete(oldest);
+    }
+  }
+
   private rememberStableHostKeys(native: NativeObserveResult): void {
     const windowNodes: NativeUiaNode[] = [];
     const fallbackNodes: NativeUiaNode[] = [];
@@ -1519,13 +1554,7 @@ export class Layer1RuntimeConnector {
       if (!hwnd) continue;
       const key = inferStableHostKey(node);
       if (!key) continue;
-      this.stableHostKeysByHwnd.delete(hwnd);
-      this.stableHostKeysByHwnd.set(hwnd, key);
-    }
-    while (this.stableHostKeysByHwnd.size > 128) {
-      const oldest = this.stableHostKeysByHwnd.keys().next().value;
-      if (oldest === undefined) break;
-      this.stableHostKeysByHwnd.delete(oldest);
+      this.rememberStableHostKey(hwnd, key);
     }
   }
 
@@ -1544,7 +1573,7 @@ export class Layer1RuntimeConnector {
         // live scroll movement without any model/context refreshes.
         info = await this.client.windowInfo(op.anchor.hwnd);
         this.rememberHostClientGeometry(info);
-        this.windowInfoHotCache.set(op.anchor.hwnd, { info, tsMs: Date.now() });
+        this.rememberWindowInfoHot(op.anchor.hwnd, info);
       } catch {
         info = undefined;
       }
@@ -1604,10 +1633,7 @@ export class Layer1RuntimeConnector {
           controlType: 'Window',
         });
       }
-      if (hostKey) {
-        this.stableHostKeysByHwnd.delete(op.anchor.hwnd);
-        this.stableHostKeysByHwnd.set(op.anchor.hwnd, hostKey);
-      }
+      if (hostKey) this.rememberStableHostKey(op.anchor.hwnd, hostKey);
     }
 
     const scrollXRatio = op.anchor.scrollXRatio ?? info?.scrollXRatio;
@@ -1695,7 +1721,22 @@ export class Layer1RuntimeConnector {
     this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
-  async syncOnce(includeScene = true): Promise<NativeObserveResult> {
+  /**
+   * Single-flight guard: concurrent syncOnce calls join the in-flight observation
+   * instead of issuing overlapping Layer1 observes. Sequential callers are unchanged.
+   */
+  syncOnce(includeScene = true): Promise<NativeObserveResult> {
+    if (this.syncInFlight !== null) return this.syncInFlight;
+    const run = this.syncOnceImpl(includeScene);
+    this.syncInFlight = run;
+    const clear = (): void => {
+      if (this.syncInFlight === run) this.syncInFlight = null;
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  private async syncOnceImpl(includeScene = true): Promise<NativeObserveResult> {
     const captureStart = performance.now();
     // Keep the virtual-desktop origin fresh (display topology can change at runtime).
     this.refreshMonitorTopology();
@@ -1713,13 +1754,7 @@ export class Layer1RuntimeConnector {
     this.rememberStableHostKeys(native);
     this.rememberHostClientGeometry(native.foregroundWindow);
     if (native.foregroundWindow) {
-      this.windowInfoHotCache.delete(native.foregroundWindow.hwnd);
-      this.windowInfoHotCache.set(native.foregroundWindow.hwnd, { info: native.foregroundWindow, tsMs: Date.now() });
-      while (this.windowInfoHotCache.size > 32) {
-        const oldest = this.windowInfoHotCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.windowInfoHotCache.delete(oldest);
-      }
+      this.rememberWindowInfoHot(native.foregroundWindow.hwnd, native.foregroundWindow);
     }
     this.maybeAutoMountSpatialHost(native);
     if (native.capture) {
@@ -1834,18 +1869,12 @@ export class Layer1RuntimeConnector {
     for (const event of native.asrWordEvents) {
       if ((event.kind ?? 'deictic') === 'deictic') {
         const phraseKey = event.text.trim().toLowerCase();
-        const previousTs = this.recentDeicticEventTsByPhrase.get(phraseKey);
-        this.recentDeicticEventTsByPhrase.set(phraseKey, event.startMs);
-        if (this.recentDeicticEventTsByPhrase.size > 32) {
-          const oldest = this.recentDeicticEventTsByPhrase.keys().next().value;
-          if (oldest !== undefined) this.recentDeicticEventTsByPhrase.delete(oldest);
-        }
         // Streaming recognizers may revise token onset slightly before the endpoint; those
         // duplicates land within a few hundred ms of each other and must collapse into one
         // trigger. A wider window would wrongly merge legitimate repetitions — "把这个移到
         // 这里…这里也要" has two real bindings a second apart, and issue #66 requires the
         // full-utterance time-window disambiguation to bind each one separately.
-        if (previousTs === undefined || Math.abs(event.startMs - previousTs) > 400) {
+        if (this.shouldTriggerDeicticPhrase(phraseKey, event.startMs)) {
           this.runtime.attention.ingest({ kind: 'utterance', phrase: event.text, spokenTs: event.startMs });
           this.maybeSegmentDeicticReference(event);
         }
@@ -1892,6 +1921,29 @@ export class Layer1RuntimeConnector {
     } catch {
       // L0 reflection is best-effort and must never block the control path.
     }
+  }
+
+  /**
+   * Bounded, event-time deictic duplicate tracker. The 400ms window is unchanged;
+   * entries beyond the 5s TTL are useless for suppression and are pruned, and a
+   * hard 32-phrase LRU cap keeps long sessions bounded even under novel phrases.
+   */
+  private shouldTriggerDeicticPhrase(phraseKey: string, startMs: number): boolean {
+    const state = this.recentDeicticEventTsByPhrase;
+    for (const [key, priorTs] of state) {
+      if (Math.abs(startMs - priorTs) > RECENT_DEICTIC_TTL_MS) state.delete(key);
+    }
+    const previousTs = state.get(phraseKey);
+    // Refresh recency even for duplicates that are suppressed: the most recent
+    // phrases are the only ones that can still suppress a trigger in this window.
+    state.delete(phraseKey);
+    state.set(phraseKey, startMs);
+    while (state.size > RECENT_DEICTIC_PHRASE_MAX) {
+      const oldest = state.keys().next().value;
+      if (oldest === undefined) break;
+      state.delete(oldest);
+    }
+    return previousTs === undefined || Math.abs(startMs - previousTs) > RECENT_DEICTIC_DEDUP_WINDOW_MS;
   }
 
   private maybeSegmentDeicticReference(event: NativeAsrWordEvent): void {
@@ -2263,8 +2315,7 @@ export class Layer1RuntimeConnector {
         controlType: 'Window',
       });
     if (!hostKey) return;
-    this.stableHostKeysByHwnd.delete(info.hwnd);
-    this.stableHostKeysByHwnd.set(info.hwnd, hostKey);
+    this.rememberStableHostKey(info.hwnd, hostKey);
     this.runtime.noteSpatialHostHwnd(hostKey, info.hwnd);
     if (this.lastForegroundHostKey === hostKey) return;
     this.lastForegroundHostKey = hostKey;
@@ -2416,11 +2467,17 @@ export class Layer1RuntimeConnector {
     // Full-screen UIA/OCR is expensive and is not part of the reflex loop. It is opt-in
     // for global orchestration; gaze-triggered ROI warming supplies the normal context path.
     const scenePollMs = this.options.scenePollMs ?? Number.POSITIVE_INFINITY;
+    const generation = ++this.pollGeneration;
     let lastScenePoll = 0;
+    const arm = (delay: number): void => {
+      if (this.pollGeneration !== generation) return;
+      this.timer = setTimeout(() => void tick(), delay);
+      this.timer.unref();
+    };
     const tick = async (): Promise<void> => {
+      if (this.pollGeneration !== generation) return;
       if (this.polling) {
-        this.timer = setTimeout(() => void tick(), pollMs);
-        this.timer.unref();
+        arm(pollMs);
         return;
       }
       this.polling = true;
@@ -2435,17 +2492,20 @@ export class Layer1RuntimeConnector {
         this.polling = false;
         // With event long-polling the wait already provides the idle cadence. Scheduling
         // another fixed poll quantum here would reintroduce up to pollMs of voice latency.
-        const longPollMs = this.options.observe?.waitEventsMs ?? this.options.eventWaitMs ?? 40;
-        const nextDelay = longPollMs > 0 ? 0 : pollMs;
-        this.timer = setTimeout(() => void tick(), nextDelay);
-        this.timer.unref();
+        // A stopPolling() during this await advances the generation: never arm a new chain.
+        if (this.pollGeneration === generation) {
+          const longPollMs = this.options.observe?.waitEventsMs ?? this.options.eventWaitMs ?? 40;
+          arm(longPollMs > 0 ? 0 : pollMs);
+        }
       }
     };
-    this.timer = setTimeout(() => void tick(), 0);
-    this.timer.unref();
+    arm(0);
   }
 
   stopPolling(): void {
+    // Invalidate the current tick/finally chain before clearing its pending timer: a slow
+    // syncOnce that is still awaited must not re-arm polling after stop.
+    this.pollGeneration += 1;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
