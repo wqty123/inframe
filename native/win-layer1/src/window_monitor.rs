@@ -307,12 +307,24 @@ mod platform {
 
     /// True when a WinEvent can change what WindowInputMonitorCore::tick sees for
     /// the target. Pure, so tests can cover it without generating real events.
-    pub(super) fn window_event_matches_target(event: u32, hwnd: isize, target: isize) -> bool {
+    pub(super) fn window_event_matches_target(
+        event: u32,
+        hwnd: isize,
+        target: isize,
+        id_object: i32,
+        id_child: i32,
+    ) -> bool {
         match event {
             // Any foreground change may enter or leave the target.
             EVENT_SYSTEM_FOREGROUND => true,
-            // Only the target's own destroy/restore changes its monitor sample.
-            EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZEEND => hwnd == target,
+            // EVENT_OBJECT_DESTROY also fires for child controls and other
+            // non-window objects. Only OBJID_WINDOW (0) + CHILDID_SELF (0)
+            // is the target top-level window's own destruction.
+            EVENT_OBJECT_DESTROY => {
+                hwnd == target && id_object == 0 && id_child == 0
+            }
+            // Restore-from-minimize for the target is always its own window event.
+            EVENT_SYSTEM_MINIMIZEEND => hwnd == target,
             _ => false,
         }
     }
@@ -321,8 +333,8 @@ mod platform {
         _hook: HWINEVENTHOOK,
         event: u32,
         hwnd: HWND,
-        _id_object: i32,
-        _id_child: i32,
+        id_object: i32,
+        id_child: i32,
         _id_event_thread: u32,
         _dwm_event_time: u32,
     ) {
@@ -342,7 +354,7 @@ mod platform {
             // wakeups until an explicit arm transition).
             return;
         };
-        if !window_event_matches_target(event, hwnd.0 as isize, target) {
+        if !window_event_matches_target(event, hwnd.0 as isize, target, id_object, id_child) {
             return;
         }
         state.epoch = state.epoch.wrapping_add(1);
@@ -796,12 +808,33 @@ mod tests {
             EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_MINIMIZESTART,
         };
-        assert!(platform::window_event_matches_target(EVENT_SYSTEM_FOREGROUND, 999, 42));
-        assert!(platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 42, 42));
-        assert!(!platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 41, 42));
-        assert!(platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZEEND, 42, 42));
-        assert!(!platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZEEND, 41, 42));
-        assert!(!platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZESTART, 42, 42));
+        assert!(platform::window_event_matches_target(EVENT_SYSTEM_FOREGROUND, 999, 42, 0, 0));
+        assert!(platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 42, 42, 0, 0));
+        assert!(!platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 41, 42, 0, 0));
+        assert!(platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZEEND, 42, 42, 0, 0));
+        assert!(!platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZEEND, 41, 42, 0, 0));
+        assert!(!platform::window_event_matches_target(EVENT_SYSTEM_MINIMIZESTART, 42, 42, 0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winevent_destroy_requires_objid_window_and_childid_self() {
+        use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_DESTROY;
+        // Top-level target destruction: id_object == OBJID_WINDOW (0),
+        // id_child == CHILDID_SELF (0).
+        assert!(platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 42, 42, 0, 0));
+        // Child controls / other accessible objects on the same top-level hwnd
+        // must not pretend that the top-level window itself was destroyed.
+        for (id_object, id_child) in [(1_i32, 0_i32), (-4, 0), (0, 1), (0, -2), (1, 1)] {
+            assert!(
+                !platform::window_event_matches_target(
+                    EVENT_OBJECT_DESTROY, 42, 42, id_object, id_child,
+                ),
+                "destroy ids ({id_object}, {id_child}) must be ignored"
+            );
+        }
+        // A true top-level destroy for a different hwnd stays irrelevant too.
+        assert!(!platform::window_event_matches_target(EVENT_OBJECT_DESTROY, 41, 42, 0, 0));
     }
 
     #[cfg(windows)]
