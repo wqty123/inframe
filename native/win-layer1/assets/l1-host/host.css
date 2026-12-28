@@ -792,6 +792,41 @@ input:focus-visible,
   margin: 0;
 }
 
+/* Round72: inline/block math shares the sampled component polarity, stays fully
+   transparent, and never traps drag/click-through pointer handling. */
+.l1-math-inline {
+  color: inherit;
+}
+
+.l1-math-inline .katex,
+.l1-math .katex {
+  color: inherit;
+}
+
+.l1-math-inline.l1-math-block {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.l1-math-fallback {
+  display: inline;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgb(var(--l1-ink-rgb));
+  background: transparent;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35);
+}
+
+.l1-math-fallback.l1-math-block {
+  display: block;
+  margin: 0;
+  text-align: left;
+}
+
 .l1-mermaid,
 .l1-diagram {
   width: 100%;
