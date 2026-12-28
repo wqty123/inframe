@@ -371,6 +371,17 @@ export class OverlaySurfaceManager {
     return [...this.layers.values()].sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
   }
 
+  /**
+   * Number of live layers after the same expiry/materialization steps listActive
+   * performs. This avoids copying and zIndex-sorting the whole active set for
+   * paintFast's ack, whose only count consumer is the map's size.
+   */
+  activeCount(nowTs: TimestampMs = Date.now()): number {
+    this.evictExpired(nowTs);
+    this.materializePending();
+    return this.layers.size;
+  }
+
   private expiryOf(layer: UpsertPaintOp): number {
     return layer.ttlMs !== undefined && layer.createdAt !== undefined
       ? layer.createdAt + layer.ttlMs
