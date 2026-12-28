@@ -16,6 +16,40 @@ pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
 /// WS_DLGFRAME, WS_CAPTION and WS_THICKFRAME so annotations have no shell chrome.
 pub const OVERLAY_WINDOW_STYLE: u32 = 0x8000_0000; // WS_POPUP
 
+// ---- Round71: click-through hit-testing and cursor contract ----
+// A DirectComposition overlay keeps WS_EX_TRANSPARENT after WS_EX_LAYERED is
+// stripped, but without an explicit WM_NCHITTEST result the default window
+// procedure can treat the full-screen window as a hit target. That both blocks
+// clicks to the app beneath and lets the system fall back to a busy/spinning
+// cursor because the class cursor was never set. These pure contracts are used
+// by overlay_wndproc and tested offline without Win32 calls.
+pub const OVERLAY_WM_NCHITTEST: u32 = 0x0084;
+pub const OVERLAY_WM_SETCURSOR: u32 = 0x0020;
+pub const OVERLAY_HTTRANSPARENT: isize = -1; // HTTRANSPARENT
+pub const OVERLAY_SETCURSOR_HANDLED: isize = 1; // TRUE: WM_SETCURSOR handled
+pub const OVERLAY_ARROW_CURSOR_ID: usize = 32512; // IDC_ARROW
+
+/// True when the overlay's extended style still carries WS_EX_TRANSPARENT.
+pub fn overlay_ex_style_is_click_through(ex_style: u32) -> bool {
+    (ex_style & (CLICK_THROUGH_EX_STYLE & 0x0000_0020)) != 0
+}
+
+/// Pure dispatch for the two overlay_wndproc messages that must never reach
+/// DefWindowProc with default busy-cursor/hit-test behavior. `None` means the
+/// caller should fall back to DefWindowProc (e.g. a future non-click-through
+/// interactive mode or a failed arrow-cursor load).
+pub fn overlay_wndproc_pure_result(
+    msg: u32,
+    click_through: bool,
+    cursor_applied: bool,
+) -> Option<isize> {
+    match msg {
+        OVERLAY_WM_NCHITTEST if click_through => Some(OVERLAY_HTTRANSPARENT),
+        OVERLAY_WM_SETCURSOR if cursor_applied => Some(OVERLAY_SETCURSOR_HANDLED),
+        _ => None,
+    }
+}
+
 /// Effective patch opacity (issue #127): top-level `opacity` wins over the legacy
 /// `style.opacity`; non-finite values fall back to fully opaque and both are clamped.
 fn effective_patch_opacity(patch: &OverlayPatch) -> f32 {
@@ -910,6 +944,51 @@ mod tests {
     }
 
     #[test]
+    fn round71_clickthrough_nchittest_is_httransparent() {
+        // The overlay keeps WS_EX_TRANSPARENT even after the DComp path strips
+        // WS_EX_LAYERED; both the style predicate and WM_NCHITTEST must agree.
+        assert_ne!(CLICK_THROUGH_EX_STYLE & 0x0000_0020, 0);
+        assert!(overlay_ex_style_is_click_through(CLICK_THROUGH_EX_STYLE));
+        assert!(!overlay_ex_style_is_click_through(CLICK_THROUGH_EX_STYLE & !0x0000_0020));
+        assert!(!overlay_ex_style_is_click_through(0));
+        assert_eq!(OVERLAY_HTTRANSPARENT, -1);
+        assert_eq!(
+            overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, true, false),
+            Some(OVERLAY_HTTRANSPARENT)
+        );
+        // A future non-click-through interactive mode falls back to DefWindowProc.
+        assert_eq!(overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, false, false), None);
+    }
+
+    #[test]
+    fn round71_setcursor_returns_handled_and_uses_arrow_contract() {
+        assert_eq!(OVERLAY_WM_SETCURSOR, 0x0020);
+        assert_eq!(OVERLAY_ARROW_CURSOR_ID, 32512);
+        assert_eq!(OVERLAY_SETCURSOR_HANDLED, 1);
+        assert_eq!(
+            overlay_wndproc_pure_result(OVERLAY_WM_SETCURSOR, false, true),
+            Some(OVERLAY_SETCURSOR_HANDLED)
+        );
+        // If loading IDC_ARROW fails, do not swallow WM_SETCURSOR with a stale busy cursor.
+        assert_eq!(overlay_wndproc_pure_result(OVERLAY_WM_SETCURSOR, false, false), None);
+        assert_eq!(overlay_wndproc_pure_result(0x000F, true, true), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn round71_win32_constants_match_wndproc_and_capture_exclusion_contracts() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HTTRANSPARENT, IDC_ARROW, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WM_SETCURSOR,
+        };
+        assert_eq!(OVERLAY_WM_NCHITTEST, WM_NCHITTEST);
+        assert_eq!(OVERLAY_WM_SETCURSOR, WM_SETCURSOR);
+        assert_eq!(OVERLAY_HTTRANSPARENT, HTTRANSPARENT as isize);
+        assert_eq!(OVERLAY_ARROW_CURSOR_ID, IDC_ARROW.0 as usize);
+        // WDA_EXCLUDEFROMCAPTURE is an intentional fail-closed guard; never relax it.
+        assert_eq!(WDA_EXCLUDEFROMCAPTURE.0, 0x11);
+    }
+
+    #[test]
     fn top_level_opacity_overrides_style_and_clamps() {
         let mut patches = Vec::new();
         let upsert: PaintOperation = serde_json::from_value(serde_json::json!({
@@ -1685,7 +1764,8 @@ mod platform {
         GetClientRect, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        GetWindowLongPtrW, LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        IDC_ARROW, WM_NCHITTEST, WM_SETCURSOR,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -3682,9 +3762,14 @@ mod platform {
         let window_name = wide("inframe layer1 overlay");
         unsafe {
             let module = GetModuleHandleW(PCWSTR::null()).map_err(|err| err.to_string())?;
+            // Round71: GCLP_HCURSOR must be the arrow, never 0. A null class cursor
+            // makes Windows fall back to the shared busy/spinning cursor on hover.
+            let arrow_cursor = LoadCursorW(None, IDC_ARROW)
+                .map_err(|err| format!("LoadCursorW(IDC_ARROW) failed: {err}"))?;
             let class = WNDCLASSW {
                 lpfnWndProc: Some(overlay_wndproc),
                 hInstance: windows::Win32::Foundation::HINSTANCE(module.0),
+                hCursor: arrow_cursor,
                 lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
                 ..Default::default()
             };
@@ -3753,6 +3838,23 @@ mod platform {
         }
     }
 
+    fn overlay_click_through_enabled(hwnd: HWND) -> bool {
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        overlay_ex_style_is_click_through(ex_style)
+    }
+
+    fn apply_overlay_arrow_cursor() -> bool {
+        match unsafe { LoadCursorW(None, IDC_ARROW) } {
+            Ok(cursor) => {
+                unsafe {
+                    let _ = SetCursor(Some(cursor));
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     unsafe extern "system" fn overlay_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -3760,6 +3862,25 @@ mod platform {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            // Round71: explicit HTTRANSPARENT keeps the DirectComposition overlay
+            // click-through even after WS_EX_LAYERED is stripped and prevents the
+            // full-screen window from hijacking hover/clicks from the app beneath.
+            WM_NCHITTEST => {
+                let click_through = overlay_click_through_enabled(hwnd);
+                match overlay_wndproc_pure_result(msg, click_through, false) {
+                    Some(result) => LRESULT(result),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            // Round71: never let DefWindowProc choose a busy/spinning cursor for the
+            // overlay. Set IDC_ARROW and return TRUE so hover stays neutral.
+            WM_SETCURSOR => {
+                let cursor_applied = apply_overlay_arrow_cursor();
+                match overlay_wndproc_pure_result(msg, false, cursor_applied) {
+                    Some(result) => LRESULT(result),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
             WM_NCCREATE => {
                 let create = &*(lparam.0 as *const CREATESTRUCTW);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
