@@ -19,6 +19,9 @@ import {
 import type { ObserveProfileTimings } from './bridge.js';
 import type {
   ActionOp,
+  ChildSessionControlResult,
+  ChildSessionLaunchOptIn,
+  ChildSessionStatus,
   ObserveRequest,
   PaintImageSource,
   Rect,
@@ -159,6 +162,15 @@ export function createDriverBackedAction(op: ActionOp, driver: RuntimeActionDriv
   };
 }
 
+/** Optional child-session host bridge injected into the MCP transport (Round61). */
+export interface ChildSessionBridge {
+  getStatus?(): Promise<ChildSessionStatus>;
+  launch?(optIn: ChildSessionLaunchOptIn): Promise<ChildSessionControlResult> | ChildSessionControlResult;
+  stop?(request?: { readonly reason?: string }): Promise<ChildSessionControlResult> | ChildSessionControlResult;
+  /** Optional cheap cached read for observe; undefined omits the field entirely. */
+  observeState?(): ChildSessionStatus | undefined | Promise<ChildSessionStatus | undefined>;
+}
+
 export class UnsupportedRuntimeActionDriver implements RuntimeActionDriver {
   prepare(op: ActionOp): never {
     throw new Error(`No RuntimeActionDriver is configured for action kind "${op.kind}"`);
@@ -242,6 +254,35 @@ const observeInputSchema = z.object({
   showDiff: z.boolean().optional(),
   maxDiffNotifications: z.number().int().positive().max(1000).optional(),
 }).strict();
+
+const childSessionStatusSchema = z.object({
+  phase: z.enum(['unsupported', 'disabled', 'unverified', 'ready', 'launching', 'active', 'degraded', 'fallback', 'stopped']),
+  childSessionsEnabled: z.boolean(),
+  unverifiedSku: z.boolean(),
+  transportReachable: z.boolean(),
+  sessionId: z.number().int().nonnegative().nullable(),
+  launchAttempts: z.number().int().nonnegative(),
+  sessionAttached: z.boolean(),
+  route: z.enum(['child_session', 'main_session_uia', 'interception_opt_in']),
+  reason: z.string().nullable(),
+}).strict();
+
+const childSessionLaunchOptInSchema = z.object({
+  childSession: z.boolean().optional(),
+  acceptUnverifiedSku: z.boolean().optional(),
+}).strict();
+
+const childSessionCallSchema = z.union([
+  z.object({
+    op: z.literal('launch'),
+    optIn: childSessionLaunchOptInSchema.optional(),
+    childSession: z.boolean().optional(),
+    acceptUnverifiedSku: z.boolean().optional(),
+  }).strict(),
+  z.object({ op: z.literal('stop'), reason: z.string().min(1).max(512).optional() }).strict(),
+]);
+
+
 
 const observeOutputSchema = z.object({
   ts: z.number(),
@@ -351,6 +392,8 @@ const observeOutputSchema = z.object({
     unavailableReason: z.string().optional(),
     keySinkDegradedReason: z.string().optional(),
   }).strict().optional(),
+  // Round61: read-only child-session state; absent by default and absent at idle.
+  childSession: childSessionStatusSchema.optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
@@ -684,6 +727,11 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
     laneId: z.union([z.string().min(1).max(256), z.number().int()]).optional(),
     hwnd: z.number().int().positive().optional(),
     childSessionId: z.union([z.string().min(1).max(256), z.number().int()]).optional(),
+    // Round61 control branches: object form is a third exclusive act input. A
+    // boolean childSession:true is accepted only to explicitly authorize an
+    // action whose kind is childSession.launch (stop is already fail-closed).
+    childSession: z.union([z.boolean(), childSessionCallSchema]).optional(),
+    acceptUnverifiedSku: z.boolean().optional(),
   };
   if (resolved.allowForeground) {
     shape.foreground = z.boolean().optional();
@@ -696,6 +744,12 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
   return z.object(shape).strict().superRefine((value, ctx) => {
     const hasAction = value.action !== undefined;
     const hasPipeline = value.pipeline !== undefined;
+    if (value.childSession !== undefined && typeof value.childSession === 'object') {
+      if (hasAction || hasPipeline) {
+        ctx.addIssue({ code: 'custom', path: ['childSession'], message: 'childSession cannot be combined with action or pipeline' });
+      }
+      return;
+    }
     if (hasAction === hasPipeline) {
       ctx.addIssue({
         code: 'custom',
@@ -717,6 +771,9 @@ const actCompletedOutputSchema = z.object({
   onFail: z.enum(['abort', 'fallback_next', 'yield_roi']).optional(),
   message: z.string().optional(),
   yieldRoi: z.unknown().optional(),
+  /** Round61: main-session fallback marker for typed child-session refusals. */
+  route: z.string().optional(),
+  childSession: childSessionStatusSchema.optional(),
 }).strict();
 
 /** Round17: an act that exceeded the soft-degrade deadline keeps running in the background. */
@@ -825,6 +882,8 @@ export interface InframeMcpServerOptions {
   readonly serverName?: string;
   readonly serverVersion?: string;
   readonly actionDriver?: RuntimeActionDriver;
+  /** Round61: optional child-session host bridge; absent => child_session_not_wired. */
+  readonly childSessionBridge?: ChildSessionBridge;
   /** Optional native side-effect sink for paint operations; the in-memory overlay remains the returned active set. */
   readonly paintSink?: (op: PaintOp) => Promise<PaintOp | void> | PaintOp | void;
   /**
@@ -1474,6 +1533,159 @@ function cachedActInputSchema(policy: ActPolicy | undefined): ReturnType<typeof 
   return schema;
 }
 
+// ---------------------------------------------------------------------------
+// Round61 child-session control + lane guards (never a fifth MCP primitive).
+// ---------------------------------------------------------------------------
+
+/** Return the id suffix of a canonical childSession:<id> lane, else undefined. */
+export function childSessionLaneTarget(laneId: LaneId | undefined): string | undefined {
+  if (typeof laneId !== 'string') return undefined;
+  const trimmed = laneId.trim();
+  if (!trimmed.startsWith('childSession:')) return undefined;
+  return trimmed.slice('childSession:'.length).trim();
+}
+
+function asChildSessionStatus(value: unknown): ChildSessionStatus | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return typeof (value as { phase?: unknown }).phase === 'string'
+    ? value as ChildSessionStatus
+    : undefined;
+}
+
+/** Idle/terminal statuses are omitted from observe; only a live attempt/session adds tokens. */
+export function childSessionObserveVisible(status: ChildSessionStatus | undefined): status is ChildSessionStatus {
+  if (!status) return false;
+  return status.sessionAttached || status.phase === 'launching' || status.phase === 'active' || status.phase === 'degraded';
+}
+
+async function readChildSessionStatus(bridge: ChildSessionBridge): Promise<ChildSessionStatus> {
+  const legacy = bridge as ChildSessionBridge & { status?: () => Promise<ChildSessionStatus> };
+  const getter = typeof bridge.getStatus === 'function'
+    ? bridge.getStatus.bind(bridge)
+    : typeof legacy.status === 'function' ? legacy.status.bind(bridge) : undefined;
+  if (!getter) throw new Error('child-session bridge has no status method');
+  const status = asChildSessionStatus(await getter());
+  if (!status) throw new Error('child-session bridge returned malformed status');
+  return status;
+}
+
+async function readChildSessionForObserve(bridge: ChildSessionBridge): Promise<ChildSessionStatus | undefined> {
+  try {
+    if (typeof bridge.observeState === 'function') {
+      const status = asChildSessionStatus(await bridge.observeState());
+      return childSessionObserveVisible(status) ? status : undefined;
+    }
+    if (typeof bridge.getStatus === 'function' || typeof (bridge as { status?: unknown }).status === 'function') {
+      const status = await readChildSessionStatus(bridge);
+      return childSessionObserveVisible(status) ? status : undefined;
+    }
+  } catch {
+    // Observation must stay read-only/best-effort even when the host bridge is down.
+  }
+  return undefined;
+}
+
+function normalizeChildSessionControlResult(raw: unknown, fallbackCode: string): ChildSessionControlResult {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const record = raw as Partial<ChildSessionControlResult> & { phase?: unknown };
+    if (typeof record.ok === 'boolean') {
+      const status = asChildSessionStatus(record.status);
+      return {
+        ok: record.ok,
+        ...(typeof record.code === 'string' ? { code: record.code } : {}),
+        ...(typeof record.message === 'string' ? { message: record.message } : {}),
+        ...(status ? { status } : {}),
+        ...(typeof record.changed === 'boolean' ? { changed: record.changed } : {}),
+      };
+    }
+    const status = asChildSessionStatus(record);
+    if (status) return { ok: true, status };
+  }
+  return { ok: false, code: fallbackCode, message: 'child-session bridge returned no recognisable result' };
+}
+
+type ChildSessionControlCommand =
+  | { readonly kind: 'launch'; readonly optIn: ChildSessionLaunchOptIn; readonly actionId?: string }
+  | { readonly kind: 'stop'; readonly reason?: string; readonly actionId?: string };
+
+async function runChildSessionControl(
+  command: ChildSessionControlCommand,
+  bridge: ChildSessionBridge | undefined,
+): Promise<Record<string, unknown>> {
+  if (!bridge || (command.kind === 'launch' ? typeof bridge.launch !== 'function' : typeof bridge.stop !== 'function')) {
+    return {
+      ok: false, code: 'child_session_not_wired', route: 'main_session_uia',
+      message: 'No ChildSessionBridge is configured; no host child session was launched or stopped.',
+    };
+  }
+  try {
+    const raw = command.kind === 'launch'
+      ? await bridge.launch!(command.optIn)
+      : await bridge.stop!(command.reason !== undefined ? { reason: command.reason } : undefined);
+    const result = normalizeChildSessionControlResult(raw, command.kind === 'launch' ? 'child_session_launch_failed' : 'child_session_stop_failed');
+    if (!result.ok) {
+      return {
+        ok: false,
+        code: result.code ?? (command.kind === 'launch' ? 'child_session_launch_failed' : 'child_session_stop_failed'),
+        message: result.message ?? 'child-session control failed',
+        route: 'main_session_uia',
+        ...(result.status ? { childSession: result.status } : {}),
+      };
+    }
+    return {
+      ok: true,
+      ...(command.actionId ? { actionId: command.actionId } : {}),
+      ...(result.status ? { childSession: result.status } : {}),
+      ...(command.kind === 'stop' && result.changed !== undefined ? { details: { changed: result.changed } } : {}),
+    };
+  } catch (error) {
+    return {
+      ok: false, code: 'child_session_rpc_failed', route: 'main_session_uia',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function denyChildSessionLanes(
+  lanes: readonly (LaneId | undefined)[],
+  bridge: ChildSessionBridge | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  const targets = [...new Set(lanes.map((lane) => childSessionLaneTarget(lane)).filter((id): id is string => id !== undefined))];
+  if (targets.length === 0) return undefined;
+  if (!bridge) {
+    return {
+      ok: false, code: 'child_session_not_wired', route: 'main_session_uia',
+      message: 'No ChildSessionBridge is configured; child-session lanes stay on main_session_uia.',
+    };
+  }
+  let status: ChildSessionStatus;
+  try {
+    status = await readChildSessionStatus(bridge);
+  } catch (error) {
+    return {
+      ok: false, code: 'child_session_status_unavailable', route: 'main_session_uia',
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (status.phase !== 'active' || !status.sessionAttached || typeof status.sessionId !== 'number' || !Number.isInteger(status.sessionId)) {
+    return {
+      ok: false, code: 'child_session_lane_not_active', route: 'main_session_uia',
+      message: 'childSessionId lanes require phase active with an attached, matching session; staying on main_session_uia.',
+      details: { phase: status.phase, sessionId: status.sessionId, requested: targets },
+    };
+  }
+  const mismatch = targets.find((target) => target !== String(status.sessionId));
+  if (mismatch !== undefined) {
+    return {
+      ok: false, code: 'child_session_lane_mismatch', route: 'main_session_uia',
+      message: 'childSessionId lane does not match the active child session id: ' + mismatch,
+      details: { phase: status.phase, sessionId: status.sessionId, requested: mismatch },
+    };
+  }
+  return undefined;
+}
+
+
 /** Mounts the four universal Inframe primitives onto an official MCP server instance. */
 export function registerInframeMcpTools(
   server: McpServer,
@@ -1573,7 +1785,13 @@ export function registerInframeMcpTools(
         longPoll: _longPoll,
         ...request
       } = args;
-      const result = runtime.observe(request);
+      const runtimeResult = runtime.observe(request);
+      const observedChildSession = runtimeResult.childSession === undefined && options.childSessionBridge !== undefined
+        ? await readChildSessionForObserve(options.childSessionBridge)
+        : undefined;
+      const result: ObserveResult = observedChildSession === undefined
+        ? runtimeResult
+        : { ...runtimeResult, childSession: observedChildSession };
       const observeProfile = runtime.takeObserveProfileTimings();
       // Long-poll waits are explicit opt-ins: only the local, non-long-poll path
       // (including a wait clamped down to zero by the hard SLA) is sampled so
@@ -1684,7 +1902,77 @@ export function registerInframeMcpTools(
         foreground?: boolean; systemInput?: boolean; inputGap?: { quietForMs?: number; maxWaitMs?: number };
         laneId?: LaneId; hwnd?: number; childSessionId?: LaneId;
       };
+      const childSessionInput = (args as unknown as { childSession?: unknown }).childSession;
+      const acceptUnverifiedSku = (args as unknown as { acceptUnverifiedSku?: unknown }).acceptUnverifiedSku === true;
+      if (childSessionInput !== undefined && typeof childSessionInput === 'object') {
+        const nested = childSessionInput as {
+          op?: unknown;
+          optIn?: { childSession?: unknown; acceptUnverifiedSku?: unknown };
+          childSession?: unknown;
+          acceptUnverifiedSku?: unknown;
+          reason?: unknown;
+        };
+        if (nested.op === 'launch') {
+          const optedIn = nested.optIn?.childSession === true || nested.childSession === true;
+          if (!optedIn) {
+            return jsonToolResult({
+              ok: false, code: 'child_session_opt_in_required', route: 'main_session_uia',
+              message: 'childSession.launch requires explicit optIn.childSession: true; no launch was attempted.',
+            });
+          }
+          const optIn = {
+            childSession: true as const,
+            acceptUnverifiedSku: nested.optIn?.acceptUnverifiedSku === true || nested.acceptUnverifiedSku === true || acceptUnverifiedSku,
+          };
+          return jsonToolResult(await runChildSessionControl({ kind: 'launch', optIn }, options.childSessionBridge));
+        }
+        if (nested.op === 'stop') {
+          return jsonToolResult(await runChildSessionControl({
+            kind: 'stop',
+            ...(typeof nested.reason === 'string' ? { reason: nested.reason } : {}),
+          }, options.childSessionBridge));
+        }
+        return jsonToolResult({
+          ok: false, code: 'child_session_invalid_action', route: 'main_session_uia',
+          message: 'childSession.op must be launch or stop.',
+        });
+      }
+      if (action?.kind === 'childSession.launch' || action?.kind === 'childSession.stop') {
+        if (action.kind === 'childSession.launch') {
+          const explicitChildSessionOptIn = childSessionInput === true || action.payload?.childSession === true;
+          if (!explicitChildSessionOptIn) {
+            return jsonToolResult({
+              ok: false, code: 'child_session_opt_in_required', route: 'main_session_uia',
+              message: 'childSession.launch requires explicit childSession: true; no launch was attempted.',
+            });
+          }
+          const acceptUnverifiedSkuValue = acceptUnverifiedSku || action.payload?.acceptUnverifiedSku === true;
+          const optIn = { childSession: true as const, acceptUnverifiedSku: acceptUnverifiedSkuValue };
+          return jsonToolResult(await runChildSessionControl({ kind: 'launch', optIn, actionId: action.id }, options.childSessionBridge));
+        }
+        const reason = typeof action.payload?.reason === 'string' ? action.payload.reason : undefined;
+        return jsonToolResult(await runChildSessionControl({
+          kind: 'stop',
+          ...(reason !== undefined ? { reason } : {}),
+          actionId: action.id,
+        }, options.childSessionBridge));
+      }
       const requestLaneId = laneId ?? hwndLaneId(hwnd) ?? childSessionLaneId(childSessionId);
+      // Pre-scan every effective lane before any driver/executor call. A pipeline's
+      // step 1 must never be reached after a forbidden child lane in step 2.
+      const guardLanes: Array<LaneId | undefined> = pipeline !== undefined
+        ? pipeline.map((step, index) => pipelineStepLaneId(step, index, requestLaneId === undefined ? {} : { laneId: requestLaneId }))
+        : action !== undefined
+          ? [requestLaneId ?? actionLaneId(action)]
+          : requestLaneId !== undefined ? [requestLaneId] : [];
+      const childLaneDenied = await denyChildSessionLanes(guardLanes, options.childSessionBridge);
+      if (childLaneDenied) return jsonToolResult(childLaneDenied);
+      if (action?.kind.startsWith('spatial.') && guardLanes.some((lane) => childSessionLaneTarget(lane) !== undefined)) {
+        return jsonToolResult({
+          ok: false, code: 'child_session_lane_unsupported_action', route: 'main_session_uia',
+          message: 'spatial.* actions bypass the action pipeline and cannot target a child-session lane; staying on main_session_uia.',
+        });
+      }
       const interactionId = `act:${randomUUID()}`;
       const progress: BackgroundJobProgress = pipeline !== undefined
         ? { phase: 'running', completedSteps: 0, totalSteps: pipeline.length, percent: 0 }

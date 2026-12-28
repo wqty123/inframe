@@ -36,6 +36,7 @@ import {
 } from './spatial-layerfs.js';
 import type {
   ActionOp,
+  ChildSessionStatus,
   ConfirmWriteHandler,
   InputNackEvent,
   ObserveRequest,
@@ -143,7 +144,7 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
     }
     return undefined;
   };
-  const priority = ['intent', 'backgroundJobs', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
+  const priority = ['intent', 'childSession', 'backgroundJobs', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
   for (const field of priority) {
     if (!(field in raw) || raw[field] === undefined) continue;
     const value = raw[field];
@@ -191,13 +192,14 @@ type ObserveFieldName =
   | 'spotlight'
   | 'untrustedScreenContent'
   | 'externalWindowActivity'
-  | 'backgroundJobs';
+  | 'backgroundJobs'
+  | 'childSession';
 
 const OBSERVE_FIELD_NAMES: readonly ObserveFieldName[] = [
   'focus', 'intent', 'activeOverlays', 'recentSignalsCount', 'inputNacks', 'voiceEvents',
   'latestUtterance', 'uiEvents', 'latencyTraces', 'spatialObjects', 'visualSamples',
   'spatialWorkspaces', 'gazePronouns', 'cognitiveBlockage', 'speculativeContext', 'spotlight',
-  'untrustedScreenContent', 'externalWindowActivity', 'backgroundJobs',
+  'untrustedScreenContent', 'externalWindowActivity', 'backgroundJobs', 'childSession',
 ];
 
 /**
@@ -526,6 +528,8 @@ export interface InframeRuntimeOptions {
   readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
   /** Round55 diagnostics-only injection: count digest/canonical work without changing the wire. */
   readonly observeDigestProbe?: ObserveDigestProbe;
+  /** Round61: optional sync read-only child-session state; undefined omits the observe field. */
+  readonly childSessionStatus?: () => ChildSessionStatus | undefined;
 }
 
 export interface ObserveDigestProbe {
@@ -584,6 +588,7 @@ export class InframeRuntime {
   private readonly spatialSnapshotLimit: number | undefined;
   /** Optional runtime → L1 host control-message sink (spatial_edit toggle). */
   private hostMessageSender: HostMessageSender | null;
+  private childSessionStatusProvider: (() => ChildSessionStatus | undefined) | undefined;
   private spatialEditModeActive = false;
 
   private readonly ownsLedger: boolean;
@@ -645,6 +650,7 @@ export class InframeRuntime {
     this.hostMessageSender = options.hostMessageSender ?? null;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
     this.observeDigestProbe = options.observeDigestProbe;
+    this.childSessionStatusProvider = options.childSessionStatus;
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -678,6 +684,11 @@ export class InframeRuntime {
   /** Registers (or clears) the runtime → L1 host control-message sink. */
   setHostMessageSender(sender: HostMessageSender | null): void {
     this.hostMessageSender = sender;
+  }
+
+  /** Round61: registers (or clears) the sync optional child-session status provider. */
+  setChildSessionStatusProvider(provider: (() => ChildSessionStatus | undefined) | null): void {
+    this.childSessionStatusProvider = provider ?? undefined;
   }
 
   /**
@@ -1651,6 +1662,7 @@ export class InframeRuntime {
     // full no-sinceRev observe skips field hashing and only retains a raw snapshot
     // that the first sinceRev call can reconcile lazily before filtering. Subscriber
     // mode retains the original every-observe revision semantics exactly.
+    const childSessionStatus = this.childSessionStatusProvider?.();
     const observeFields: Record<string, unknown> = {
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
@@ -1671,6 +1683,7 @@ export class InframeRuntime {
       ...(untrustedScreenContent ? { untrustedScreenContent } : {}),
       ...(externalWindowActivity.length > 0 ? { externalWindowActivity } : {}),
       ...(backgroundJobs.length > 0 ? { backgroundJobs } : {}),
+      ...(childSessionStatus !== undefined ? { childSession: childSessionStatus } : {}),
     };
     if (this.hasObserveRevisionSubscriber) {
       const pending = this.pendingObserveFields;
@@ -1753,6 +1766,7 @@ export class InframeRuntime {
       put('speculativeContext', speculativeContext);
       put('untrustedScreenContent', untrustedScreenContent);
       put('externalWindowActivity', externalWindowActivity);
+      put('childSession', childSessionStatus);
     } else {
       // Default spotlight: curated fields only. Heavy raw frames (focus, latency
       // traces, spatial objects, visual samples, speculative context) can be pulled
@@ -1771,6 +1785,7 @@ export class InframeRuntime {
       putFresh('spatialWorkspaces', spatialWorkspaces, spatialWorkspaces.length > 0);
       putFresh('cognitiveBlockage', cognitiveBlockage, cognitiveBlockage.detected);
       putFresh('externalWindowActivity', externalWindowActivity, externalWindowActivity.length > 0);
+      putFresh('childSession', childSessionStatus, childSessionStatus !== undefined);
     }
     // Always surface live background jobs regardless of sinceRev/viewMode: their
     // progress/completion is the only automatic notification path (no new MCP tool).

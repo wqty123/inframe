@@ -17,9 +17,10 @@ use crate::protocol::{
     ObserveResult, METHOD_AI_DETECT_ELEMENTS,
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
-    METHOD_CHILD_SESSION_BACKEND_STATUS,
+    METHOD_CHILD_SESSION_BACKEND_STATUS, METHOD_CHILD_SESSION_REQUEST_LAUNCH, METHOD_CHILD_SESSION_STOP,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
+use crate::child_session_backend::{BackendGateError, ChildSessionLaunchOptIn, LaunchGateCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(windows)]
@@ -451,6 +452,9 @@ pub struct Layer1Daemon {
     #[cfg(windows)]
     interaction_owner: AtomicU64,
     last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
+    /// Issue #90 Round61: lazily owned real lifecycle + off-thread supervisor.
+    /// It is created only by a child-session RPC; read-only observe never touches it.
+    child_session: Mutex<Option<crate::child_session_runtime::ChildSessionRuntime>>,
 }
 
 #[cfg(windows)]
@@ -938,6 +942,33 @@ fn publish_sam_mask_response(
     }
 }
 
+fn child_session_launch_opt_in(params: &Value) -> ChildSessionLaunchOptIn {
+    ChildSessionLaunchOptIn {
+        child_session: params.get("childSession").and_then(Value::as_bool) == Some(true),
+        accept_unverified_sku: params
+            .get("acceptUnverifiedSku")
+            .or_else(|| params.get("accept_unverified_sku"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn child_session_gate_error_response(id: u64, error: BackendGateError) -> RpcResponse {
+    let code = serde_json::to_value(error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "launch_failed".to_string());
+    let mut response = RpcResponse::err(id, -32080, format!("{code}: {}", error.message));
+    if let Some(rpc_error) = response.error.as_mut() {
+        rpc_error.data = Some(serde_json::json!({
+            "code": code,
+            "message": error.message,
+            "route": "main_session_uia",
+        }));
+    }
+    response
+}
+
 impl Layer1Daemon {
     pub fn start() -> Result<Self, String> {
         let overlay = crate::overlay::OverlayHandle::spawn()?;
@@ -987,7 +1018,37 @@ impl Layer1Daemon {
             #[cfg(windows)]
             interaction_owner: AtomicU64::new(0),
             last_emitted_pointer: Mutex::new(None),
+            child_session: Mutex::new(None),
         })
+    }
+
+    /// Lazily initialize the owned child-session lifecycle and run `f` under its lock.
+    fn with_child_session_runtime<T>(
+        &self,
+        f: impl FnOnce(&mut crate::child_session_runtime::ChildSessionRuntime) -> T,
+    ) -> Result<T, String> {
+        let mut guard = self
+            .child_session
+            .lock()
+            .map_err(|_| "child_session state lock poisoned".to_string())?;
+        if guard.is_none() {
+            *guard = Some(crate::child_session_runtime::ChildSessionRuntime::new()?);
+        }
+        let runtime = guard
+            .as_mut()
+            .ok_or_else(|| "child_session runtime unavailable".to_string())?;
+        Ok(f(runtime))
+    }
+
+    /// Unconditional best-effort fail-closed teardown for daemon exit paths.
+    fn shutdown_child_session(&self, reason: &str) {
+        let mut guard = self
+            .child_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = guard.as_mut() {
+            let _ = runtime.shutdown(reason);
+        }
     }
 
     fn throttle_pointer_sample(&self, sample: PointerSample) -> Option<PointerSample> {
@@ -1741,11 +1802,34 @@ impl Layer1Daemon {
                 )
             }
             "layer1.childSession.enable" => {
-                // Issue #90: explicit opt-in only; the probe above stays read-only.
-                RpcResponse::ok_serialized(
-                    id,
-                    &crate::child_session::enable_child_sessions(),
-                )
+                // Issue #90 Round61: no direct WTS bypass. Enabling is a lifecycle
+                // opt-in operation; without an explicit childSession:true it is a
+                // typed gate denial and the port is never called.
+                let opt_in = child_session_launch_opt_in(&request.params);
+                if !opt_in.child_session {
+                    return child_session_gate_error_response(
+                        id,
+                        BackendGateError {
+                            code: LaunchGateCode::OptInRequired,
+                            message: "layer1.childSession.enable requires explicit params {childSession: true}; staying on main_session_uia".to_string(),
+                        },
+                    );
+                }
+                match self.with_child_session_runtime(|runtime| runtime.enable_with_opt_in(opt_in)) {
+                    Ok(Ok(phase)) => match self.with_child_session_runtime(|runtime| runtime.status()) {
+                        Ok(status) => RpcResponse::ok(id, serde_json::json!({
+                            "ok": true,
+                            "phase": phase,
+                            "childSessionsEnabled": status.child_sessions_enabled,
+                            "callSucceeded": true,
+                            "notes": [],
+                            "status": status,
+                        })),
+                        Err(err) => RpcResponse::err(id, -32000, err),
+                    },
+                    Ok(Err(error)) => child_session_gate_error_response(id, error),
+                    Err(err) => RpcResponse::err(id, -32000, err),
+                }
             }
             "layer1.childSession.probe" => {
                 // Child Session environment self-check (issue #90 PoC DoD-1).
@@ -1755,15 +1839,80 @@ impl Layer1Daemon {
                 )
             }
             METHOD_CHILD_SESSION_BACKEND_STATUS => {
-                // Round47 ADR-14: read-only classification -> pure status machine.
-                // This arm never launches, attaches, enables or runs a loopback probe.
-                let probe = crate::child_session::probe_child_sessions();
-                let status =
-                    crate::child_session_backend::ChildSessionBackendStatus::from_classification(
-                        &probe.classification,
-                    );
+                // Round47/61: when a lifecycle is owned it is authoritative. A read-only
+                // status call before any child-session RPC must not lazily spawn a
+                // supervisor/thread or turn a future stop into terminal Stopped.
+                let guard = self
+                    .child_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let status = match guard.as_ref() {
+                    Some(runtime) => runtime.status(),
+                    None => {
+                        let probe = crate::child_session::probe_child_sessions();
+                        crate::child_session_backend::ChildSessionBackendStatus::from_classification(
+                            &probe.classification,
+                        )
+                    }
+                };
                 RpcResponse::ok_serialized(id, &status)
             }
+            METHOD_CHILD_SESSION_REQUEST_LAUNCH => {
+                // Internal opt-in launch. The lifecycle runs all gates before the
+                // non-blocking host port and the off-thread supervisor wait for attach.
+                let opt_in = child_session_launch_opt_in(&request.params);
+                if !opt_in.child_session {
+                    return child_session_gate_error_response(
+                        id,
+                        BackendGateError {
+                            code: LaunchGateCode::OptInRequired,
+                            message: "layer1.childSession.requestLaunch requires explicit params {childSession: true}; staying on main_session_uia".to_string(),
+                        },
+                    );
+                }
+                match self.with_child_session_runtime(|runtime| runtime.request_launch(opt_in)) {
+                    Ok(Ok(())) => match self.with_child_session_runtime(|runtime| runtime.status()) {
+                        Ok(status) => RpcResponse::ok(id, serde_json::json!({
+                            "ok": true,
+                            "phase": status.phase,
+                            "status": status,
+                        })),
+                        Err(err) => RpcResponse::err(id, -32000, err),
+                    },
+                    Ok(Err(error)) => child_session_gate_error_response(id, error),
+                    Err(err) => RpcResponse::err(id, -32000, err),
+                }
+            }
+            METHOD_CHILD_SESSION_STOP => {
+                // Explicit stop is always fail-closed and idempotent; it never
+                // accepts attach evidence and never needs an opt-in payload. A stop
+                // before lazy init does NOT create a runtime (that would poison the
+                // first future launch by making the lifecycle terminal Stopped).
+                let mut guard = self
+                    .child_session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(runtime) = guard.as_mut() {
+                    let changed = runtime.shutdown("layer1.childSession.stop requested");
+                    let status = runtime.status();
+                    RpcResponse::ok(id, serde_json::json!({
+                        "ok": true,
+                        "changed": changed,
+                        "status": status,
+                    }))
+                } else {
+                    let probe = crate::child_session::probe_child_sessions();
+                    let status = crate::child_session_backend::ChildSessionBackendStatus::from_classification(
+                        &probe.classification,
+                    );
+                    RpcResponse::ok(id, serde_json::json!({
+                        "ok": true,
+                        "changed": false,
+                        "status": status,
+                    }))
+                }
+            }
+
             "layer1.capture.window" => {
                 // Occlusion-immune per-window capture (issue #90 item 1): frames come
                 // from the target window's own DWM surface — visible even when fully
@@ -1885,6 +2034,9 @@ impl Layer1Daemon {
                 }
             }
             METHOD_SHUTDOWN => {
+                // Issue #90 Round61: unconditional fail-closed teardown of an owned
+                // child-session lifecycle, independent of whether shutdown was requested.
+                self.shutdown_child_session("layer1 shutdown RPC");
                 let _ = shutdown.send(true);
                 RpcResponse::ok(id, serde_json::json!({"ok": true}))
             }
@@ -1999,6 +2151,7 @@ impl Layer1Daemon {
     /// hold daemon references, Arc::try_unwrap fails — this signals every
     /// subsystem through &self so shutdown is never skipped entirely.
     pub fn shutdown_shared(&self) {
+        self.shutdown_child_session("layer1 daemon shutdown");
         self.input_preemption.shutdown();
         self.ai.shutdown();
         self.sense.shutdown();
@@ -2008,6 +2161,7 @@ impl Layer1Daemon {
     }
 
     pub fn shutdown(self) {
+        self.shutdown_child_session("layer1 daemon exit shutdown");
         self.input_preemption.shutdown();
         self.ai.shutdown();
         self.sense.shutdown();
@@ -4252,6 +4406,41 @@ mod platform {
             let legacy: ObserveResult =
                 serde_json::from_value(serde_json::json!({"tsMs": 1})).unwrap();
             assert_eq!(legacy.pdf_backend, None, "older payloads remain valid");
+        }
+
+        #[test]
+        fn child_session_launch_opt_in_requires_explicit_bool() {
+            let none = child_session_launch_opt_in(&serde_json::json!({}));
+            assert!(!none.child_session);
+            assert!(!none.accept_unverified_sku);
+            let false_value = child_session_launch_opt_in(&serde_json::json!({"childSession": false}));
+            assert!(!false_value.child_session);
+            let yes = child_session_launch_opt_in(&serde_json::json!({"childSession": true}));
+            assert!(yes.child_session);
+            assert!(!yes.accept_unverified_sku);
+            let sku = child_session_launch_opt_in(&serde_json::json!({"childSession": true, "acceptUnverifiedSku": true}));
+            assert!(sku.accept_unverified_sku);
+            let snake = child_session_launch_opt_in(&serde_json::json!({"childSession": true, "accept_unverified_sku": true}));
+            assert!(snake.accept_unverified_sku);
+        }
+
+        #[test]
+        fn child_session_gate_error_response_is_typed_and_routes_main_session_uia() {
+            let response = child_session_gate_error_response(
+                61,
+                BackendGateError {
+                    code: LaunchGateCode::TransportUnreachable,
+                    message: "loopback listener unavailable".to_string(),
+                },
+            );
+            assert_eq!(response.id, 61);
+            let error = response.error.expect("gate denial must be a JSON-RPC error");
+            assert_eq!(error.code, -32080);
+            assert!(error.message.contains("transport_unreachable"));
+            let data = error.data.expect("typed gate data");
+            assert_eq!(data["code"], "transport_unreachable");
+            assert_eq!(data["route"], "main_session_uia");
+            assert_eq!(data["message"], "loopback listener unavailable");
         }
     }
 }
