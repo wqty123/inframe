@@ -216,6 +216,142 @@ export function normalizeTransformRemapLocale(locale: string | undefined): strin
   return canonical;
 }
 
+
+/** Supported target-locale keys for the generic EN/JA/ZH translation stack. */
+export type TransformLocaleKey = 'en' | 'ja' | 'zh-CN' | 'zh-TW';
+
+/** Deterministic offline font stacks consumed by a future host.css/overlay slice. */
+export interface TransformLocaleFontStacks {
+  readonly sansSerif: readonly string[];
+  readonly monospace: readonly string[];
+  readonly cjkFallback: readonly string[];
+  readonly sansSerifCss: string;
+  readonly monospaceCss: string;
+  readonly cjkFallbackCss: string;
+}
+
+export interface TransformLocaleProfile {
+  /** Raw caller tag before normalization, when one was supplied. */
+  readonly requestedLocale?: string;
+  /** Canonical BCP 47 tag for the effective supported locale. */
+  readonly canonicalLocale: string;
+  /** Effective supported locale key (unknown/invalid tags fail open to 'en'). */
+  readonly locale: TransformLocaleKey;
+  readonly language: string;
+  /** True when the requested tag was invalid or outside EN/JA/ZH. */
+  readonly fallback: boolean;
+  readonly fontStacks: TransformLocaleFontStacks;
+}
+
+const GENERIC_FONT_FAMILIES = new Set(['sans-serif', 'serif', 'monospace', 'system-ui', 'ui-monospace', 'ui-sans-serif']);
+
+function cssFontFamilyStack(names: readonly string[]): string {
+  return names.map((name) => GENERIC_FONT_FAMILIES.has(name) ? name : '"' + name.replace(/["\\]/g, '') + '"').join(', ');
+}
+
+function createLocaleFontStacks(
+  sansSerif: readonly string[],
+  monospace: readonly string[],
+  cjkFallback: readonly string[],
+): TransformLocaleFontStacks {
+  const sans = Object.freeze([...sansSerif]);
+  const mono = Object.freeze([...monospace]);
+  const cjk = Object.freeze([...cjkFallback]);
+  return Object.freeze({
+    sansSerif: sans,
+    monospace: mono,
+    cjkFallback: cjk,
+    sansSerifCss: cssFontFamilyStack(sans),
+    monospaceCss: cssFontFamilyStack(mono),
+    cjkFallbackCss: cssFontFamilyStack(cjk),
+  });
+}
+
+/** Static, dependency-free metadata: no external URLs or CDN fonts are referenced. */
+export const TRANSFORM_LOCALE_FONT_STACKS: Readonly<Record<TransformLocaleKey, TransformLocaleFontStacks>> = Object.freeze({
+  en: createLocaleFontStacks(
+    ['Segoe UI', 'Arial', 'Helvetica Neue', 'Yu Gothic UI', 'Microsoft YaHei UI', 'sans-serif'],
+    ['Cascadia Mono', 'Consolas', 'Courier New', 'Yu Gothic UI', 'Microsoft YaHei UI', 'monospace'],
+    ['Yu Gothic UI', 'Microsoft YaHei UI', 'Microsoft JhengHei UI'],
+  ),
+  ja: createLocaleFontStacks(
+    ['Yu Gothic UI', 'Meiryo', 'MS PGothic', 'Segoe UI', 'Arial', 'sans-serif'],
+    ['Cascadia Mono', 'Consolas', 'Yu Gothic UI', 'Meiryo', 'monospace'],
+    ['Yu Gothic UI', 'Meiryo', 'MS PGothic', 'Noto Sans CJK JP'],
+  ),
+  'zh-CN': createLocaleFontStacks(
+    ['Microsoft YaHei UI', 'Microsoft YaHei', 'SimSun', 'Segoe UI', 'Arial', 'sans-serif'],
+    ['Cascadia Mono', 'Consolas', 'Microsoft YaHei UI', 'SimSun', 'monospace'],
+    ['Microsoft YaHei UI', 'Microsoft YaHei', 'SimSun', 'Noto Sans CJK SC'],
+  ),
+  'zh-TW': createLocaleFontStacks(
+    ['Microsoft JhengHei UI', 'Microsoft JhengHei', 'MingLiU', 'Segoe UI', 'Arial', 'sans-serif'],
+    ['Cascadia Mono', 'Consolas', 'Microsoft JhengHei UI', 'MingLiU', 'monospace'],
+    ['Microsoft JhengHei UI', 'Microsoft JhengHei', 'MingLiU', 'Noto Sans CJK TC'],
+  ),
+});
+
+/** Non-throwing BCP 47 canonicalizer used by the translation/font metadata seam. */
+export function normalizeTransformLocaleTag(locale: string | undefined): string | undefined {
+  if (locale === undefined || typeof locale !== 'string') return undefined;
+  const trimmed = locale.trim().replace(/_/g, '-');
+  if (trimmed.length === 0 || trimmed.length > 64) return undefined;
+  try {
+    const canonical = Intl.getCanonicalLocales(trimmed)[0];
+    return typeof canonical === 'string' && canonical.length > 0 ? canonical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve target locale + deterministic offline font stacks. Invalid/unknown
+ * tags are fail-open (never throw) and fall back to the neutral EN profile.
+ */
+export function resolveTransformLocaleProfile(locale?: string): TransformLocaleProfile {
+  const requestedLocale = typeof locale === 'string' ? locale : undefined;
+  const canonical = normalizeTransformLocaleTag(locale);
+  if (canonical === undefined) {
+    return Object.freeze({
+      ...(requestedLocale === undefined ? {} : { requestedLocale }),
+      canonicalLocale: 'en',
+      locale: 'en',
+      language: 'en',
+      fallback: locale !== undefined,
+      fontStacks: TRANSFORM_LOCALE_FONT_STACKS.en,
+    });
+  }
+  let language = 'en';
+  let key: TransformLocaleKey | undefined;
+  try {
+    const parsed = new Intl.Locale(canonical);
+    language = parsed.language.toLowerCase();
+    if (language === 'en') key = 'en';
+    else if (language === 'ja') key = 'ja';
+    else if (language === 'zh') {
+      const script = parsed.script?.toLowerCase();
+      const region = parsed.region?.toUpperCase();
+      key = script === 'hant' || region === 'TW' || region === 'HK' || region === 'MO' ? 'zh-TW' : 'zh-CN';
+    }
+  } catch {
+    key = undefined;
+  }
+  const effective = key ?? 'en';
+  return Object.freeze({
+    ...(requestedLocale === undefined ? {} : { requestedLocale }),
+    canonicalLocale: key === undefined ? 'en' : canonical,
+    locale: effective,
+    language: key === undefined ? 'en' : language,
+    fallback: key === undefined,
+    fontStacks: TRANSFORM_LOCALE_FONT_STACKS[effective],
+  });
+}
+
+/** Effective supported target locale key; invalid/unknown tags fall back to 'en'. */
+export function normalizeTransformTargetLocale(locale?: string): TransformLocaleKey {
+  return resolveTransformLocaleProfile(locale).locale;
+}
+
 /** Maximum entries retained by the module-level skeleton label memo. */
 export const TRANSFORM_SKELETON_LABEL_CACHE_LIMIT = 32;
 
@@ -309,12 +445,15 @@ export class TransformInterlayerSession {
   private readonly clock: () => number;
   private complexityValue: number;
   private localeValue: string | undefined;
+  private localeProfileValue: TransformLocaleProfile;
   private phaseValue: TransformPhase = 'idle';
   private chunkParts: string[] = [];
   private contentCache: string | null = '';
   private codePointEnds: number[] = [];
   private contentUtf16Length = 0;
   private pendingHighSurrogate = false;
+  /** Trailing high surrogate withheld from incremental deltas until its low half arrives. */
+  private pendingEmitHighSurrogate = '';
   private chunkCountValue = 0;
   private lastEnterMsValue = 0;
   private lastRollbackMsValue = 0;
@@ -338,6 +477,7 @@ export class TransformInterlayerSession {
     this.clock = options.now ?? defaultTransformClock;
     this.complexityValue = normalizeTransformComplexity(options.complexity ?? 1);
     this.localeValue = normalizeTransformRemapLocale(options.remapLocale);
+    this.localeProfileValue = resolveTransformLocaleProfile(this.localeValue);
     const kind = options.kind ?? TRANSFORM_INTERLAYER_DEFAULT_KIND;
     if (!(TRANSFORM_INTERLAYER_KINDS as readonly string[]).includes(kind)) {
       throw new RangeError('transform interlayer kind is not a paint upsert kind: ' + String(kind));
@@ -422,6 +562,11 @@ export class TransformInterlayerSession {
     return this.localeValue;
   }
 
+  /** Deterministic locale + offline font stack metadata for the active remap target. */
+  get localeProfile(): TransformLocaleProfile {
+    return this.localeProfileValue;
+  }
+
   get phase(): TransformPhase {
     return this.phaseValue;
   }
@@ -451,7 +596,7 @@ export class TransformInterlayerSession {
     const count = this.codePointEnds.length;
     if (count === 0) return transformSkeletonLabel(this.localeValue);
     const scalar = this.complexityValue;
-    if (scalar >= 1) return this.readBufferedContent();
+    if (scalar >= 1) return this.completeBufferedContent();
     const budget = Math.round(count * scalar);
     if (budget <= 0) return transformSkeletonLabel(this.localeValue);
     // codePointEnds was built incrementally, so slicing is O(1) boundary math.
@@ -526,7 +671,15 @@ export class TransformInterlayerSession {
       phase,
       sourceHwnd: this.sourceHwnd,
     };
-    if (this.localeValue !== undefined) parameters.remapLocale = this.localeValue;
+    if (this.localeValue !== undefined) {
+      parameters.remapLocale = this.localeValue;
+      const profile = this.localeProfileValue;
+      parameters.targetLocale = profile.locale;
+      parameters.localeFallback = profile.fallback;
+      parameters.fontSans = profile.fontStacks.sansSerifCss;
+      parameters.fontMono = profile.fontStacks.monospaceCss;
+      parameters.fontCjk = profile.fontStacks.cjkFallbackCss;
+    }
     return {
       role: 'hint',
       sourceHostKey: 'hwnd:' + this.sourceHwnd,
@@ -547,7 +700,7 @@ export class TransformInterlayerSession {
       phase: this.phaseValue,
       complexity: this.complexityValue,
       ...(this.localeValue === undefined ? {} : { remapLocale: this.localeValue }),
-      content: this.readBufferedContent(),
+      content: this.completeBufferedContent(),
       projectedContent: this.projectedContent,
       chunkCount: this.chunkCountValue,
       updatedAtMs: this.clock(),
@@ -585,7 +738,36 @@ export class TransformInterlayerSession {
     this.codePointEnds = [];
     this.contentUtf16Length = 0;
     this.pendingHighSurrogate = false;
+    this.pendingEmitHighSurrogate = '';
     this.chunkCountValue = 0;
+  }
+
+  /** Complete UTF-16 prefix ending on a full code point (never a lone high surrogate). */
+  private completeContentUtf16Length(): number {
+    const ends = this.codePointEnds;
+    return ends.length === 0 ? 0 : ends[ends.length - 1]!;
+  }
+
+  private completeBufferedContent(): string {
+    return this.readBufferedContent().slice(0, this.completeContentUtf16Length());
+  }
+
+  /** Keep the incremental-emit withholding flag in sync after a full-content emission. */
+  private syncPendingEmitFromBuffer(): void {
+    this.pendingEmitHighSurrogate = this.pendingHighSurrogate ? this.readBufferedContent().slice(-1) : '';
+  }
+
+  /** Withhold an incomplete trailing high surrogate from a delta; emit it with the next low half. */
+  private withholdIncompleteHighSurrogate(deltaText: string): string {
+    let combined = this.pendingEmitHighSurrogate + deltaText;
+    this.pendingEmitHighSurrogate = '';
+    if (combined.length === 0) return '';
+    const last = combined.charCodeAt(combined.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      this.pendingEmitHighSurrogate = combined.slice(-1);
+      combined = combined.slice(0, -1);
+    }
+    return combined;
   }
 
   /**
@@ -601,28 +783,37 @@ export class TransformInterlayerSession {
     if (this.pendingHighSurrogate && deltaText.length > 0) {
       const first = deltaText.charCodeAt(0);
       if (first >= 0xdc00 && first <= 0xdfff) {
-        this.contentUtf16Length += 1;
-        this.codePointEnds[this.codePointEnds.length - 1] = this.contentUtf16Length;
+        // Complete the pair: the high half was withheld from codePointEnds until now.
+        this.contentUtf16Length += 2;
+        this.codePointEnds.push(this.contentUtf16Length);
         index = 1;
+      } else {
+        // Malformed input: the previous high half stands alone as one code unit.
+        this.contentUtf16Length += 1;
+        this.codePointEnds.push(this.contentUtf16Length);
       }
     }
     this.pendingHighSurrogate = false;
     while (index < deltaText.length) {
       const unit = deltaText.charCodeAt(index);
-      if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < deltaText.length) {
-        const next = deltaText.charCodeAt(index + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          this.contentUtf16Length += 2;
-          this.codePointEnds.push(this.contentUtf16Length);
-          index += 2;
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (index + 1 < deltaText.length) {
+          const next = deltaText.charCodeAt(index + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            this.contentUtf16Length += 2;
+            this.codePointEnds.push(this.contentUtf16Length);
+            index += 2;
+            continue;
+          }
+        } else {
+          // Withhold the trailing high half from projected content until low arrives.
+          this.pendingHighSurrogate = true;
+          index += 1;
           continue;
         }
       }
       this.contentUtf16Length += 1;
       this.codePointEnds.push(this.contentUtf16Length);
-      if (unit >= 0xd800 && unit <= 0xdbff && index === deltaText.length - 1) {
-        this.pendingHighSurrogate = true;
-      }
       index += 1;
     }
   }
@@ -678,7 +869,10 @@ export class TransformInterlayerSession {
       throw new Error('transform chunk must carry contentDelta/text, complexity, or remapLocale');
     }
     if (scalarChanged) this.complexityValue = normalizeTransformComplexity(normalized.complexity as number);
-    if (localeChanged) this.localeValue = normalizeTransformRemapLocale(normalized.remapLocale);
+    if (localeChanged) {
+      this.localeValue = normalizeTransformRemapLocale(normalized.remapLocale);
+      this.localeProfileValue = resolveTransformLocaleProfile(this.localeValue);
+    }
     if (deltaText.length === 0) return this.emitProjectionUpdate();
     const wasSkeleton = this.phaseValue === 'skeleton';
     this.appendBufferedContent(deltaText);
@@ -693,11 +887,14 @@ export class TransformInterlayerSession {
     }
     const semantics = this.semanticsFor('streaming');
     if (this.complexityValue >= 1) {
+      // EN/JA multi-byte/emoji streams: never emit a lone trailing high surrogate.
+      const emittedDelta = this.withholdIncompleteHighSurrogate(deltaText);
       if (wasSkeleton) {
-        return [{ op: 'delta', streamId: this.streamId, content: '', contentDelta: deltaText, semantics }];
+        return [{ op: 'delta', streamId: this.streamId, content: '', contentDelta: emittedDelta, semantics }];
       }
-      return [{ op: 'delta', streamId: this.streamId, contentDelta: deltaText, semantics }];
+      return [{ op: 'delta', streamId: this.streamId, contentDelta: emittedDelta, semantics }];
     }
+    this.syncPendingEmitFromBuffer();
     return [{ op: 'delta', streamId: this.streamId, content: this.projectedContent, semantics }];
   }
 
@@ -706,6 +903,7 @@ export class TransformInterlayerSession {
     if (this.phaseValue === 'idle' || this.phaseValue === 'rolled_back') return [];
     this.commitState();
     if (this.phaseValue === 'skeleton') {
+      this.syncPendingEmitFromBuffer();
       return [{
         op: 'delta',
         streamId: this.streamId,
@@ -714,6 +912,7 @@ export class TransformInterlayerSession {
       }];
     }
     if (this.phaseValue === 'streaming') {
+      this.syncPendingEmitFromBuffer();
       return [{
         op: 'delta',
         streamId: this.streamId,
@@ -758,6 +957,7 @@ export class TransformInterlayerSession {
     const next = normalizeTransformRemapLocale(locale);
     if (next === this.localeValue) return [];
     this.localeValue = next;
+    this.localeProfileValue = resolveTransformLocaleProfile(next);
     return this.emitProjectionUpdate();
   }
 
@@ -769,6 +969,7 @@ export class TransformInterlayerSession {
     if (complexity === this.complexityValue && locale === this.localeValue) return [];
     this.complexityValue = complexity;
     this.localeValue = locale;
+    this.localeProfileValue = resolveTransformLocaleProfile(locale);
     return this.emitProjectionUpdate();
   }
 
@@ -779,6 +980,7 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer cannot be readied from ' + this.phaseValue);
     }
     this.phaseValue = 'ready';
+    this.pendingEmitHighSurrogate = '';
     this.commitState();
     const op: PaintOp = {
       op: 'ready',
