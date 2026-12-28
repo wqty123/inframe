@@ -688,12 +688,21 @@ export interface NativeWindowInfo {
   readonly scrollYViewPercent?: number;
 }
 
+export interface DocumentTable {
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly string[])[];
+  readonly cellRects: readonly (readonly Rect[])[];
+  readonly bounds: Rect;
+}
+
 export interface DocumentTextResult {
   readonly path: string;
   readonly pageCount: number;
   readonly pages: readonly number[];
   readonly text: string;
   readonly textLayerEmpty: boolean;
+  /** Optional deterministic geometric tables; omitted when none were detected. */
+  readonly tables?: readonly DocumentTable[];
 }
 
 export interface Layer1Rpc {

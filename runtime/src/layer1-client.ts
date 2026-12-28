@@ -39,6 +39,7 @@ import type {
   NativeVisualSample,
   NativeVisualSampleRequest,
   NativeWindowInfo,
+  DocumentTextResult,
   Layer1Rpc,
 } from './native-layer1.js';
 
@@ -219,20 +220,8 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   }
 
   /** PDF text-layer direct read (issue #89 P2): exact text without OCR. */
-  async documentText(params: { path?: string; uri?: string; pages?: number[] }): Promise<{
-    path: string;
-    pageCount: number;
-    pages: number[];
-    text: string;
-    textLayerEmpty: boolean;
-  }> {
-    return (await this.call('layer1.documentText', params)) as {
-      path: string;
-      pageCount: number;
-      pages: number[];
-      text: string;
-      textLayerEmpty: boolean;
-    };
+  async documentText(params: { path?: string; uri?: string; pages?: number[] }): Promise<DocumentTextResult> {
+    return (await this.call('layer1.documentText', params)) as DocumentTextResult;
   }
 
   async windowInfo(hwnd: number): Promise<NativeWindowInfo> {
@@ -2312,7 +2301,7 @@ export class Layer1RuntimeConnector {
     this.lastDocumentTextKey = hash;
     const hostKey = `hash:${hash}`;
     const documentRpc = this.bg as Layer1Rpc & {
-      documentText?: (params: { uri: string }) => Promise<{ text: string; textLayerEmpty: boolean }>;
+      documentText?: (params: { uri: string }) => Promise<DocumentTextResult>;
     };
     if (typeof documentRpc.documentText !== 'function') return;
     // PDF text-layer extraction parses up to 200 pages synchronously in the daemon;
