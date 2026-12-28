@@ -942,9 +942,10 @@
   }
 
   // <l1-table-edit-pure>
-  // Round75 §6.1 table_edit payload validation (offline-testable pure helpers).
+  // Round75/77 §6.1 table_edit payload validation + commit/cancel state helpers.
   const TABLE_EDIT_MAX_VALUE_CHARS = 4096;
   const TABLE_EDIT_MAX_ID_CHARS = 128;
+  const TABLE_EDIT_DEDUPE_WINDOW_MS = 250;
 
   function normalizeTableEditValue(value) {
     return String(value ?? '')
@@ -963,6 +964,33 @@
     const suffix = ':' + rev + ':' + row + ':' + col + ':' + seq;
     const room = Math.max(0, TABLE_EDIT_MAX_ID_CHARS - suffix.length);
     return (String(overlayId).slice(0, room) + suffix).slice(0, TABLE_EDIT_MAX_ID_CHARS);
+  }
+
+  function evaluateTableEditCommit(input, lastCommit, nowMs) {
+    const built = buildTableEditPayload(input);
+    if (!built) return { kind: 'invalid', payload: null, next: lastCommit || null, reason: 'invalid_or_too_long' };
+    const previousValue = input && typeof input.previousValue === 'string'
+      ? normalizeTableEditValue(input.previousValue)
+      : '';
+    if (built.cell.value === previousValue) {
+      return { kind: 'noop', payload: null, next: lastCommit || null, reason: 'unchanged' };
+    }
+    const atMs = Number.isFinite(nowMs) ? nowMs : 0;
+    const fingerprint = tableEditCommitFingerprint(built);
+    if (lastCommit && lastCommit.fingerprint === fingerprint
+      && Number.isFinite(lastCommit.atMs) && atMs >= lastCommit.atMs
+      && atMs - lastCommit.atMs < TABLE_EDIT_DEDUPE_WINDOW_MS) {
+      return { kind: 'duplicate', payload: null, next: lastCommit, reason: 'duplicate_within_window' };
+    }
+    return { kind: 'commit', payload: built, next: { fingerprint, atMs }, reason: 'commit' };
+  }
+
+  function tableEditCommitFingerprint(payload) {
+    return [payload.overlayId, payload.rev, payload.cell.row, payload.cell.col, payload.cell.value].join('\u001f');
+  }
+
+  function resolveTableEditCancel(editingBase) {
+    return { kind: 'cancel', value: normalizeTableEditValue(editingBase), payload: null };
   }
 
   function buildTableEditPayload(input) {
@@ -1013,11 +1041,12 @@
   function tableState(id) {
     let current = state.table.get(id);
     if (!current) {
-      current = { sortIndex: -1, ascending: true, filter: '', rev: 0, editSeq: 0 };
+      current = { sortIndex: -1, ascending: true, filter: '', rev: 0, editSeq: 0, lastCommit: null };
       state.table.set(id, current);
     }
     if (!Number.isSafeInteger(current.rev) || current.rev < 0) current.rev = 0;
     if (!Number.isSafeInteger(current.editSeq) || current.editSeq < 0) current.editSeq = 0;
+    if (!current.lastCommit || typeof current.lastCommit !== 'object') current.lastCommit = null;
     return current;
   }
 
@@ -1113,20 +1142,39 @@
         td.dataset.editable = 'true';
         let editingBase = initialValue;
         let cancelled = false;
+        let composing = false;
         td.addEventListener('click', (event) => event.stopPropagation());
         td.addEventListener('pointerdown', (event) => event.stopPropagation());
         td.addEventListener('focus', () => {
           editingBase = entry.values[columnIndex] ?? '';
           cancelled = false;
+          td.dataset.editState = 'editing';
+          td.removeAttribute('aria-invalid');
+          td.removeAttribute('title');
+        });
+        td.addEventListener('compositionstart', () => { composing = true; });
+        td.addEventListener('compositionend', () => { composing = false; });
+        td.addEventListener('input', () => {
+          if (td.dataset.editState === 'invalid') {
+            td.dataset.editState = 'editing';
+            td.removeAttribute('aria-invalid');
+            td.removeAttribute('title');
+          }
         });
         td.addEventListener('keydown', (event) => {
+          // EN/JA/ZH IME composition: never submit/cancel on Enter/Escape mid-composition.
+          if (composing || event.isComposing) return;
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
             td.blur();
           } else if (event.key === 'Escape') {
             event.preventDefault();
             cancelled = true;
-            td.textContent = editingBase;
+            const cancelledEdit = resolveTableEditCancel(editingBase);
+            td.textContent = cancelledEdit.value;
+            delete td.dataset.editState;
+            td.removeAttribute('aria-invalid');
+            td.removeAttribute('title');
             td.blur();
           }
         });
@@ -1134,8 +1182,11 @@
           if (cancelled) return;
           const previous = String(entry.values[columnIndex] ?? '');
           syncTableRevision(ts, component);
+          const nowMs = tsMs();
           const seq = (Number.isSafeInteger(ts.editSeq) ? ts.editSeq : 0) + 1;
-          const built = buildTableEditPayload({
+          // Commit is debounced to blur/Enter and identical re-commits within
+          // TABLE_EDIT_DEDUPE_WINDOW_MS are suppressed; empty clears are valid §6.1 edits.
+          const outcome = evaluateTableEditCommit({
             overlayId: component.id,
             rev: ts.rev,
             row: entry.sourceIndex,
@@ -1145,13 +1196,24 @@
             value: String(td.textContent ?? ''),
             previousValue: previous,
             editSeq: seq,
-          });
-          if (!built || built.cell.value === normalizeTableEditValue(previous)) {
-            // Invalid/oversized/out-of-bounds edits fail closed to the prior text.
+          }, ts.lastCommit, nowMs);
+          if (outcome.kind !== 'commit' || !outcome.payload) {
             td.textContent = previous;
+            if (outcome.kind === 'invalid') {
+              // Oversized/out-of-bounds edits fail closed and keep a visible error state.
+              td.dataset.editState = 'invalid';
+              td.setAttribute('aria-invalid', 'true');
+              td.title = 'Invalid cell value (max 4096 characters)';
+            } else {
+              delete td.dataset.editState;
+              td.removeAttribute('aria-invalid');
+              td.removeAttribute('title');
+            }
             return;
           }
+          const built = outcome.payload;
           const value = built.cell.value;
+          ts.lastCommit = outcome.next;
           ts.editSeq = seq;
           entry.values[columnIndex] = value;
           const backing = component.table;
@@ -1161,7 +1223,10 @@
           ts.rev = built.rev + 1;
           wrap.dataset.tableRev = String(ts.rev);
           td.textContent = value;
-          const payload = { ...built, tsMs: tsMs() };
+          delete td.dataset.editState;
+          td.removeAttribute('aria-invalid');
+          td.removeAttribute('title');
+          const payload = { ...built, tsMs: nowMs };
           // Flattened top-level fields + exact data mirror for observe uiEvents.
           sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: { ...payload } });
           queueHitReport();
