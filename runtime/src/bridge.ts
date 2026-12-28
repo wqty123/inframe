@@ -2175,7 +2175,7 @@ export class InframeRuntime {
       ok: true,
       ...(targetId !== undefined ? { id: targetId } : {}),
       rev: this.stateRev,
-      activeCount: this.overlay.listActive(nowTs).length,
+      activeCount: this.overlay.activeCount(nowTs),
     };
   }
 
