@@ -911,6 +911,10 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
         assert_eq!(runtime.enable_with_opt_in(opt_in).unwrap(), ChildSessionBackendPhase::Ready);
         assert_eq!(*events.lock().unwrap(), vec!["enable", "reprobe"]);
+        // Seed the launch-snapshot baseline: session 1 is pre-existing evidence, not
+        // a newly attached child. The old test accidentally relied on the host's
+        // current session id being 1 to filter it out.
+        kit.set_sessions(&[obs(1, true)]);
         runtime.request_launch(opt_in).unwrap();
         assert_eq!(*events.lock().unwrap(), vec!["enable", "reprobe", "launch"]);
         assert_eq!(kit.probe_calls.load(Ordering::Relaxed), 1);
@@ -969,6 +973,9 @@ mod tests {
         let port = RecordingPort::new(ready_classification(), Ok(()));
         let events = Arc::clone(&port.events);
         let mut runtime = runtime_with_port(ready_classification(), port, &kit);
+        // Session 1 is the pre-launch baseline on any runner (it used to be
+        // filtered only when the host's own session id happened to be 1).
+        kit.set_sessions(&[obs(1, true)]);
         runtime.request_launch(ChildSessionLaunchOptIn { child_session: true, accept_unverified_sku: false }).unwrap();
         let id = fresh_session(&[]);
         assert!(matches!(
