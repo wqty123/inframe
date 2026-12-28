@@ -18,6 +18,7 @@ import type {
   SpotlightParafovea,
   SpotlightPeriphery,
   SpotlightText,
+  SpotlightWindowHandle,
   SpotlightWindowSkeleton,
   TimestampMs,
   UiEvent,
@@ -961,19 +962,30 @@ const NON_ASCII_TEXT = /[^\x00-\x7f]/;
 const NON_ASCII_CODE_POINT = /[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7f]/g;
 
 /**
- * Weighted token volume of already-serialized text: ASCII UTF-16 code units cost
- * 1 unit, non-ASCII code points cost 4 units (a surrogate pair is one code point),
- * and 4 units = 1 estimated token (ceil). Regex matching keeps the common all-ASCII
- * path out of per-character JavaScript loops.
+ * Weighted token volume of already-serialized text in quarter-token units:
+ * ASCII UTF-16 code units cost 1, non-ASCII code points cost 4 (a surrogate pair
+ * is one code point), and 4 units = 1 estimated token (ceil). Regex matching keeps
+ * the common all-ASCII path out of per-character JavaScript loops. This is the
+ * exact integral quantity behind estimateTextTokens, also used for incremental
+ * weighted-cap comparisons without re-stringifying a growing array.
  */
-function estimateTextTokens(text: string): number {
-  if (!NON_ASCII_TEXT.test(text)) return Math.ceil(text.length / 4);
+function estimateTextWeight(text: string): number {
+  if (!NON_ASCII_TEXT.test(text)) return text.length;
   let weighted = text.length;
   NON_ASCII_CODE_POINT.lastIndex = 0;
   for (let match = NON_ASCII_CODE_POINT.exec(text); match !== null; match = NON_ASCII_CODE_POINT.exec(text)) {
     weighted += 4 - match[0].length;
   }
-  return Math.ceil(weighted / 4);
+  return weighted;
+}
+
+/** The weighted-units quantity behind estimateTokens for any JSON value. */
+function estimateValueWeight(value: unknown): number {
+  return estimateTextWeight(typeof value === 'string' ? value : JSON.stringify(value) ?? '');
+}
+
+function estimateTextTokens(text: string): number {
+  return Math.ceil(estimateTextWeight(text) / 4);
 }
 
 /**
@@ -1299,6 +1311,9 @@ function sortByDistance<T extends { readonly box: Rect; readonly id: string }>(
   });
 }
 
+const EMPTY_FOVEA_WEIGHT = estimateValueWeight({ texts: [], controls: [] });
+const EMPTY_PERIPHERY_WEIGHT = estimateValueWeight({ windows: [] });
+
 function fitFovea(
   texts: readonly SpotlightText[],
   controls: readonly SpotlightControl[],
@@ -1306,19 +1321,25 @@ function fitFovea(
 ): { fovea: SpotlightFovea; dropped: boolean } {
   const fovea = { texts: [] as SpotlightText[], controls: [] as SpotlightControl[] };
   let dropped = false;
+  const weightedCap = cap * 4;
+  let usedWeight = EMPTY_FOVEA_WEIGHT;
   for (const control of controls) {
-    fovea.controls.push(control);
-    if (estimateTokens(fovea) > cap) {
-      fovea.controls.pop();
+    const deltaWeight = (fovea.controls.length === 0 ? 0 : 1) + estimateValueWeight(control);
+    if (usedWeight + deltaWeight > weightedCap) {
       dropped = true;
+      continue;
     }
+    fovea.controls.push(control);
+    usedWeight += deltaWeight;
   }
   for (const text of texts) {
-    fovea.texts.push(text);
-    if (estimateTokens(fovea) > cap) {
-      fovea.texts.pop();
+    const deltaWeight = (fovea.texts.length === 0 ? 0 : 1) + estimateValueWeight(text);
+    if (usedWeight + deltaWeight > weightedCap) {
       dropped = true;
+      continue;
     }
+    fovea.texts.push(text);
+    usedWeight += deltaWeight;
   }
   return { fovea, dropped };
 }
@@ -1331,11 +1352,13 @@ function fitParafovea(
 ): { parafovea: SpotlightParafovea; dropped: boolean } {
   let skeleton: SpotlightWindowSkeleton = { ...template, freeMargins: [] };
   let dropped = false;
+  const weightedCap = cap * 4;
   const dropOrder: ReadonlyArray<'documentUri' | 'page' | 'box' | 'app' | 'title' | 'hwnd'> = [
     'documentUri', 'page', 'box', 'app', 'title', 'hwnd',
   ];
   let dropIndex = 0;
-  while (estimateTokens({ window: skeleton, landmarks: [] }) > cap && dropIndex < dropOrder.length) {
+  let containerWeight = estimateValueWeight({ window: skeleton, landmarks: [] });
+  while (containerWeight > weightedCap && dropIndex < dropOrder.length) {
     const field = dropOrder[dropIndex];
     dropIndex += 1;
     if (field && skeleton[field] !== undefined) {
@@ -1343,51 +1366,70 @@ function fitParafovea(
       delete next[field];
       skeleton = next as unknown as SpotlightWindowSkeleton;
       dropped = true;
+      containerWeight = estimateValueWeight({ window: skeleton, landmarks: [] });
     }
   }
+  let usedWeight = containerWeight;
   const keptMargins: SpotlightFreeMargin[] = [];
   const keptLandmarks: SpotlightLandmark[] = [];
   for (const margin of margins) {
-    keptMargins.push(margin);
-    if (estimateTokens({ window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }) > cap) {
-      keptMargins.pop();
+    const deltaWeight = (keptMargins.length === 0 ? 0 : 1) + estimateValueWeight(margin);
+    if (usedWeight + deltaWeight > weightedCap) {
       dropped = true;
+      continue;
     }
+    keptMargins.push(margin);
+    usedWeight += deltaWeight;
   }
   for (const landmark of landmarks) {
-    keptLandmarks.push(landmark);
-    if (estimateTokens({ window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }) > cap) {
-      keptLandmarks.pop();
+    const deltaWeight = (keptLandmarks.length === 0 ? 0 : 1) + estimateValueWeight(landmark);
+    if (usedWeight + deltaWeight > weightedCap) {
       dropped = true;
+      continue;
     }
+    keptLandmarks.push(landmark);
+    usedWeight += deltaWeight;
   }
   return { parafovea: { window: { ...skeleton, freeMargins: keptMargins }, landmarks: keptLandmarks }, dropped };
 }
 
 function fitPeriphery(
-  windows: readonly SpotlightWindowHandleInput[],
+  windows: readonly SpotlightWindowHandle[],
   cap: number,
 ): { periphery: SpotlightPeriphery; dropped: boolean } {
-  const kept: SpotlightWindowHandleInput[] = [];
+  const kept: SpotlightWindowHandle[] = [];
   let dropped = false;
+  const weightedCap = cap * 4;
+  let usedWeight = EMPTY_PERIPHERY_WEIGHT;
   for (const window of windows) {
-    kept.push(window);
-    if (estimateTokens({ windows: kept }) > cap) {
-      kept.pop();
+    const deltaWeight = (kept.length === 0 ? 0 : 1) + estimateValueWeight(window);
+    if (usedWeight + deltaWeight > weightedCap) {
       dropped = true;
+      continue;
     }
+    kept.push(window);
+    usedWeight += deltaWeight;
   }
   return { periphery: { windows: kept }, dropped };
 }
 
-interface SpotlightWindowHandleInput {
-  readonly hwnd: number;
-  readonly app: string;
-  readonly title: string;
-  readonly handle: string;
+/** Internal structural seam used by the deterministic legacy-oracle test. */
+interface SpotlightFitters {
+  readonly fitFovea: typeof fitFovea;
+  readonly fitParafovea: typeof fitParafovea;
+  readonly fitPeriphery: typeof fitPeriphery;
 }
 
-export function buildAttentionSpotlight(input: AttentionSpotlightInput): AttentionSpotlight {
+const DEFAULT_SPOTLIGHT_FITTERS: SpotlightFitters = { fitFovea, fitParafovea, fitPeriphery };
+
+/**
+ * `fitters` is an optional test seam only; production callers get the weighted
+ * incremental fitFovea/fitParafovea/fitPeriphery implementation by default.
+ */
+export function buildAttentionSpotlight(
+  input: AttentionSpotlightInput,
+  fitters: SpotlightFitters = DEFAULT_SPOTLIGHT_FITTERS,
+): AttentionSpotlight {
   const total = normalizeSpotlightBudget(input.tokenBudget);
   const budget = splitSpotlightBudget(total);
   const candidates = input.candidates ?? [];
@@ -1501,7 +1543,7 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
     freeMargins: [],
   };
 
-  const peripheryCandidates: SpotlightWindowHandleInput[] = groups
+  const peripheryCandidates: SpotlightWindowHandle[] = groups
     .filter((group) => group.hwnd !== hwnd)
     .map((group) => ({
       hwnd: group.hwnd,
@@ -1510,9 +1552,9 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
       handle: 'win:' + group.hwnd,
     }));
 
-  const fittedFovea = fitFovea(sortByDistance(texts, scopeX, scopeY), sortByDistance(controls, scopeX, scopeY), budget.fovea);
-  const fittedParafovea = fitParafovea(windowSkeleton, margins, landmarks, budget.parafovea);
-  const fittedPeriphery = fitPeriphery(peripheryCandidates, budget.periphery);
+  const fittedFovea = fitters.fitFovea(sortByDistance(texts, scopeX, scopeY), sortByDistance(controls, scopeX, scopeY), budget.fovea);
+  const fittedParafovea = fitters.fitParafovea(windowSkeleton, margins, landmarks, budget.parafovea);
+  const fittedPeriphery = fitters.fitPeriphery(peripheryCandidates, budget.periphery);
 
   const keptTexts = [...fittedFovea.fovea.texts];
   const keptControls = [...fittedFovea.fovea.controls];
