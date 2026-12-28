@@ -37,6 +37,8 @@
         "layer1.childSession.backendStatus",
         "layer1.childSession.enable",
         "layer1.childSession.probe",
+        "layer1.childSession.requestLaunch",
+        "layer1.childSession.stop",
         "layer1.debugClick",
         "layer1.debugHostMessage",
         "layer1.debugSetCursorOverride",

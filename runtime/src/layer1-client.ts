@@ -2,7 +2,8 @@ import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, UiEvent } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, UiEvent } from './types.js';
+import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
@@ -181,6 +182,24 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   /** Child Session environment probe (issue #90 PoC). */
   async childSessionProbe(): Promise<unknown> {
     return this.call('layer1.childSession.probe', {});
+  }
+
+  /** Round61: authoritative owned-lifecycle status (read-only, lazy daemon state). */
+  async childSessionBackendStatus(): Promise<ChildSessionStatus> {
+    return (await this.call('layer1.childSession.backendStatus', {})) as ChildSessionStatus;
+  }
+
+  /** Round61: internal opt-in launch RPC; gate failures arrive as JSON-RPC errors with data.code. */
+  async childSessionRequestLaunch(optIn: ChildSessionLaunchOptIn): Promise<ChildSessionControlResult> {
+    return (await this.call('layer1.childSession.requestLaunch', {
+      childSession: optIn.childSession === true,
+      acceptUnverifiedSku: optIn.acceptUnverifiedSku === true,
+    })) as ChildSessionControlResult;
+  }
+
+  /** Round61: internal fail-closed stop RPC (idempotent). */
+  async childSessionStop(params: { readonly reason?: string } = {}): Promise<ChildSessionControlResult> {
+    return (await this.call('layer1.childSession.stop', params)) as ChildSessionControlResult;
   }
 
   /** Gaze-prewarm (issue #89 P2): encoder pass runs at fixation time so the
@@ -459,6 +478,99 @@ export class Layer1RuntimeActionDriver implements RuntimeActionDriver {
 
   async rollback(_op: ActionOp, state: unknown): Promise<void> {
     await this.client.rollbackAction(requireTokenState(state));
+  }
+}
+
+/**
+ * Round61 Layer1-backed ChildSessionBridge used by the runtime MCP transport.
+ * Launch/stop traffic goes only to the internal `layer1.childSession.*` RPCs;
+ * `observeState` is a cached O(1) read after any status/launch/stop interaction.
+ */
+export class Layer1ChildSessionBridge implements ChildSessionBridge {
+  private cachedStatus: ChildSessionStatus | undefined;
+
+  constructor(private readonly client: Layer1Rpc) {}
+
+  private remember(status: ChildSessionStatus | undefined): void {
+    if (status !== undefined) this.cachedStatus = status;
+  }
+
+  private static visible(status: ChildSessionStatus): boolean {
+    return status.sessionAttached
+      || status.phase === 'launching'
+      || status.phase === 'active'
+      || status.phase === 'degraded';
+  }
+
+  async getStatus(): Promise<ChildSessionStatus> {
+    if (typeof this.client.childSessionBackendStatus !== 'function') {
+      throw new Layer1RpcError(-32601, 'layer1.childSession.backendStatus is not wired by this daemon');
+    }
+    const status = await this.client.childSessionBackendStatus();
+    this.remember(status);
+    return status;
+  }
+
+  private mapRpcError(error: unknown, fallback: string): ChildSessionControlResult {
+    if (error instanceof Layer1RpcError) {
+      const data = error.data && typeof error.data === 'object' ? error.data as { code?: unknown; message?: unknown } : undefined;
+      let code = typeof data?.code === 'string' ? data.code : undefined;
+      if (code === undefined) {
+        const match = /^([a-z][a-z0-9_]*):\s/.exec(error.message);
+        if (match?.[1]) code = match[1];
+      }
+      if (error.code === -32601) code = 'child_session_not_wired';
+      return {
+        ok: false,
+        code: code ?? fallback,
+        message: typeof data?.message === 'string' ? data.message : error.message,
+      };
+    }
+    return { ok: false, code: fallback, message: error instanceof Error ? error.message : String(error) };
+  }
+
+  async launch(optIn: ChildSessionLaunchOptIn): Promise<ChildSessionControlResult> {
+    if (typeof this.client.childSessionRequestLaunch !== 'function') {
+      return { ok: false, code: 'child_session_not_wired', message: 'layer1.childSession.requestLaunch is not wired by this daemon' };
+    }
+    try {
+      const result = await this.client.childSessionRequestLaunch({
+        childSession: optIn.childSession === true,
+        acceptUnverifiedSku: optIn.acceptUnverifiedSku === true,
+      });
+      if (result.ok) this.remember(result.status);
+      return result;
+    } catch (error) {
+      return this.mapRpcError(error, 'child_session_launch_failed');
+    }
+  }
+
+  async stop(request?: { readonly reason?: string }): Promise<ChildSessionControlResult> {
+    if (typeof this.client.childSessionStop !== 'function') {
+      return { ok: false, code: 'child_session_not_wired', message: 'layer1.childSession.stop is not wired by this daemon' };
+    }
+    try {
+      const result = await this.client.childSessionStop(request?.reason !== undefined ? { reason: request.reason } : {});
+      this.remember(result.status);
+      return result;
+    } catch (error) {
+      return this.mapRpcError(error, 'child_session_stop_failed');
+    }
+  }
+
+  async observeState(): Promise<ChildSessionStatus | undefined> {
+    if (this.cachedStatus === undefined) return undefined;
+    // A launch/active/degraded status can advance asynchronously via the daemon
+    // supervisor. Refresh only while there is a live transition/session, then omit
+    // all idle/terminal state (zero repeated observe token cost).
+    if (this.cachedStatus.phase === 'launching' || this.cachedStatus.phase === 'active' || this.cachedStatus.phase === 'degraded') {
+      try {
+        await this.getStatus();
+      } catch {
+        // Keep the last cached snapshot for this read-only observation.
+      }
+    }
+    return Layer1ChildSessionBridge.visible(this.cachedStatus) ? this.cachedStatus : undefined;
   }
 }
 

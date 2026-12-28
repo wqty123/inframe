@@ -9,6 +9,7 @@ pub mod ai_service;
 pub mod diagram;
 pub mod child_session;
 pub mod child_session_backend;
+pub mod child_session_runtime;
 pub mod claims;
 pub mod document;
 pub mod document_text;

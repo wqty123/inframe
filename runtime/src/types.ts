@@ -363,6 +363,37 @@ export interface AttentionSpotlight {
   readonly truncated?: boolean;
 }
 
+export type ChildSessionBackendPhase =
+  | 'unsupported' | 'disabled' | 'unverified' | 'ready'
+  | 'launching' | 'active' | 'degraded' | 'fallback' | 'stopped';
+export type ChildSessionRouteTier = 'child_session' | 'main_session_uia' | 'interception_opt_in';
+
+/** Read-only, wire-shaped view of the owned native child-session lifecycle. */
+export interface ChildSessionStatus {
+  readonly phase: ChildSessionBackendPhase;
+  readonly childSessionsEnabled: boolean;
+  readonly unverifiedSku: boolean;
+  readonly transportReachable: boolean;
+  readonly sessionId: number | null;
+  readonly launchAttempts: number;
+  readonly sessionAttached: boolean;
+  readonly route: ChildSessionRouteTier;
+  readonly reason: string | null;
+}
+
+export interface ChildSessionLaunchOptIn {
+  readonly childSession: boolean;
+  readonly acceptUnverifiedSku?: boolean;
+}
+
+export interface ChildSessionControlResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly message?: string;
+  readonly status?: ChildSessionStatus;
+  readonly changed?: boolean;
+}
+
 export interface ObserveResult {
   readonly ts: TimestampMs;
   /** Monotonic state revision; pass back as `sinceRev` to omit unchanged fields. */
@@ -407,6 +438,8 @@ export interface ObserveResult {
    * idle observe keeps its exact pre-SLA shape and zero extra token cost.
    */
   readonly backgroundJobs?: readonly BackgroundJobSnapshot[];
+  /** Round61: optional read-only child-session status; omitted when idle or not wired. */
+  readonly childSession?: ChildSessionStatus;
 }
 
 /**

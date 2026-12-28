@@ -154,6 +154,7 @@ export async function probeEyetraxPythonAsync(cwd = process.cwd()): Promise<stri
   return process.platform === 'win32' ? 'python.exe' : 'python3';
 }
 import {
+  Layer1ChildSessionBridge,
   Layer1RuntimeActionDriver,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
@@ -377,9 +378,13 @@ export async function startLayer1McpRuntime(
     }
 
     const actionDriver = new Layer1RuntimeActionDriver(client);
+    // Round61: inject the Layer1 child-session control bridge through the same
+    // options captured by the stateless MCP server; tools remain the same four.
+    const childSessionBridge = options.server?.childSessionBridge ?? new Layer1ChildSessionBridge(client);
     const serverOptions: InframeMcpServerOptions = {
       ...options.server,
       actionDriver,
+      childSessionBridge,
       // Issue #114 Phase 2: pre-step physical-input sequence for pipeline preemption.
       inputSequence: options.server?.inputSequence
         ?? (async () => (await client.inputSequence()).sequence),

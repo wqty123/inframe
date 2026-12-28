@@ -1,7 +1,7 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 import { FIRST_VISUAL_FEEDBACK_SLA_MS } from './sla-budget.js';
@@ -698,6 +698,10 @@ export interface DocumentTextResult {
 
 export interface Layer1Rpc {
   documentText?(params: { path?: string; uri?: string; pages?: number[] }): Promise<DocumentTextResult>;
+  /** Round61 child-session internal RPCs. Optional for older daemon/fake clients. */
+  childSessionBackendStatus?(): Promise<ChildSessionStatus>;
+  childSessionRequestLaunch?(optIn: ChildSessionLaunchOptIn): Promise<ChildSessionControlResult>;
+  childSessionStop?(params?: { readonly reason?: string }): Promise<ChildSessionControlResult>;
   observe(req?: NativeObserveRequest): Promise<NativeObserveResult>;
   windowInfo(hwnd: number): Promise<NativeWindowInfo>;
   paint(op: PaintOp): Promise<void>;
