@@ -1482,25 +1482,32 @@ export class InframeRuntime {
     // debounced release event — it must survive the 30s in-memory ring so a later
     // recall can rehydrate the exact parametric state the user left behind.
     for (const event of events) {
-      const name = (event as { event?: string }).event ?? '';
-      const liveUpdate = parseLiveSurfaceEvent(event);
-      if (liveUpdate) {
-        this.applyLiveSurfaceUpdate(liveUpdate, event.tsMs || Date.now());
-        this.ledger.append({
-          ts: event.tsMs || Date.now(),
-          kind: 'observe',
-          text: `liveSurface:${liveUpdate.id} ${liveUpdate.type === 'state' ? 'liveSurface.state' : 'liveSurface.dissolved'} ${JSON.stringify(event).slice(0, 2000)}`,
-        });
-      }
-      const spatialAction = isSpatialHostEventAction(event.action)
-        ? event.action
-        : isSpatialHostEventAction(name) ? name : undefined;
-      if (spatialAction) this.applySpatialHostEvent(spatialAction, event);
-      if (event.action === 'component_moved' || name === 'component_moved') {
-        this.applyComponentMovedEvent(event);
-      }
-      if (event.action === 'table_edit' || name === 'table_edit') {
-        this.applyTableEditEvent(event);
+      // Host interaction events are untrusted input: any malformed/throw-prone
+      // event fails closed for that event only and must never abort the rest of
+      // the observe UI-event batch or break the runtime event loop.
+      try {
+        const name = (event as { event?: string }).event ?? '';
+        const liveUpdate = parseLiveSurfaceEvent(event);
+        if (liveUpdate) {
+          this.applyLiveSurfaceUpdate(liveUpdate, event.tsMs || Date.now());
+          this.ledger.append({
+            ts: event.tsMs || Date.now(),
+            kind: 'observe',
+            text: `liveSurface:${liveUpdate.id} ${liveUpdate.type === 'state' ? 'liveSurface.state' : 'liveSurface.dissolved'} ${JSON.stringify(event).slice(0, 2000)}`,
+          });
+        }
+        const spatialAction = isSpatialHostEventAction(event.action)
+          ? event.action
+          : isSpatialHostEventAction(name) ? name : undefined;
+        if (spatialAction) this.applySpatialHostEvent(spatialAction, event);
+        if (event.action === 'component_moved' || name === 'component_moved') {
+          this.applyComponentMovedEvent(event);
+        }
+        if (event.action === 'table_edit' || name === 'table_edit') {
+          this.applyTableEditEvent(event);
+        }
+      } catch {
+        // The event stays in the raw observe ring as untrusted evidence only.
       }
     }
     if (events.length > 0) {
@@ -1515,20 +1522,33 @@ export class InframeRuntime {
   /** Extract canonical table_edit payload from either the UiEvent data mirror or flattened fields. */
   private tableEditPayload(event: UiEvent): unknown {
     const record = event as unknown as Record<string, unknown>;
-    if (isPlainRecord(record.data)) {
-      const data = record.data;
-      // §6.1: when the flattened event and its data mirror are both present they
-      // must agree; a conflicting duplicate is rejected rather than silently winning.
-      for (const key of ['overlayId', 'rev', 'editId', 'cell'] as const) {
+    const dataValue = record.data;
+    if (dataValue !== undefined) {
+      // §6.1: data must be a plain object and an exact mirror of payload fields;
+      // reject non-objects, unknown mirror keys and conflicting duplicates instead
+      // of silently letting one side win.
+      if (!isPlainRecord(dataValue)) return null;
+      const prototype = Object.getPrototypeOf(dataValue) as unknown;
+      if (prototype !== Object.prototype && prototype !== null) return null;
+      const data = dataValue;
+      const allowedMirrorKeys = new Set([
+        'overlayId', 'cardId', 'card_id', 'rev', 'editId', 'cell',
+        'previousValue', 'source', 'tsMs',
+      ]);
+      for (const key of Object.keys(data)) {
+        if (!allowedMirrorKeys.has(key)) return null;
+      }
+      for (const key of [
+        'overlayId', 'cardId', 'card_id', 'rev', 'editId', 'cell',
+        'previousValue', 'source', 'tsMs',
+      ] as const) {
         if (record[key] !== undefined && data[key] !== undefined && !isDeepStrictEqual(record[key], data[key])) return null;
       }
-      const merged: Record<string, unknown> = { ...record, ...data };
-      if (merged.overlayId === undefined && typeof merged.cardId === 'string') merged.overlayId = merged.cardId;
-      return merged;
+      // overlayId is required by §6.1; do not synthesize it from cardId here.
+      return { ...record, ...data };
     }
-    if (record.overlayId === undefined && typeof record.cardId === 'string') {
-      return { ...record, overlayId: record.cardId };
-    }
+    // overlayId stays required for flattened events too; parseTableEditEvent
+    // rejects missing/empty/invalid ids fail-closed.
     return record;
   }
 

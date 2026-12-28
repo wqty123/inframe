@@ -679,6 +679,8 @@ export const TABLE_EDIT_MAX_VALUE_CHARS = 4096;
 export const TABLE_EDIT_MAX_ID_CHARS = 128;
 /** Bounded per-overlay editId dedupe window for idempotent retries. */
 export const TABLE_EDIT_DEDUPE_MAX = 256;
+/** Hard cap for the optional source identifier in a table_edit event. */
+export const TABLE_EDIT_MAX_SOURCE_CHARS = 32;
 
 export interface TableEditCell {
   readonly row: number;
@@ -723,11 +725,73 @@ export interface TableEditParseSuccess {
 
 export type TableEditParseResult = TableEditParseSuccess | TableEditParseFailure;
 
-/** Normalizes CRLF and strips C0 controls except tab/newline; value stays plain text. */
+/**
+ * JS strings can carry unpaired UTF-16 surrogates (e.g. malformed JSON `\uD800`).
+ * Such values are not valid Unicode text and must fail closed before cache/paint
+ * or HTML projection paths see them.
+ */
+function hasUnpairedSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (index + 1 >= value.length) return true;
+      const next = value.charCodeAt(index + 1);
+      if (next < 0xDC00 || next > 0xDFFF) return true;
+      index += 1;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Count Unicode scalar values, not UTF-16 code units (astral chars count once). */
+function unicodeScalarLength(value: string): number {
+  let count = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) index += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function truncateUnicodeScalars(value: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (value.length <= maxChars) return value;
+  let count = 0;
+  let out = '';
+  for (const scalar of value) {
+    if (count >= maxChars) break;
+    out += scalar;
+    count += 1;
+  }
+  return out;
+}
+
+/** C0, DEL and C1 controls are forbidden in identifiers/source; value strips C0/C1. */
+function hasTableEditControlChar(value: string): boolean {
+  return /[\u0000-\u001F\u007F-\u009F]/.test(value);
+}
+
+function validTableEditString(value: unknown, maxChars: number): value is string {
+  if (typeof value !== 'string') return false;
+  // O(1) guard before scanning a hostile megabyte string; even all surrogate pairs
+  // cannot fit in maxChars scalars beyond 2 code units each.
+  if (value.length > maxChars * 2) return false;
+  if (hasUnpairedSurrogate(value)) return false;
+  if (unicodeScalarLength(value) > maxChars) return false;
+  return !hasTableEditControlChar(value);
+}
+
+/** Normalizes CRLF and strips C0/C1 controls except tab/newline; value stays plain text. */
 export function normalizeTableEditValue(value: string): string {
   return String(value)
     .replace(/\r\n?/g, '\n')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '');
 }
 
 /** Explicit HTML projection for consumers that cannot use textContent/DOM text nodes. */
@@ -748,16 +812,28 @@ function tableEditFailure(code: TableEditParseFailureCode, message: string): Tab
 
 /**
  * Strict syntactic validation for the canonical §6 table_edit payload. Runtime
- * checks overlay existence, bounds, revision and idempotency separately.
+ * checks overlay existence, bounds, revision and idempotency separately. This
+ * entry point never throws: hostile getters/proxies or malformed Unicode fail closed.
  */
 export function parseTableEditEvent(input: unknown): TableEditParseResult {
+  try {
+    return parseTableEditEventUnchecked(input);
+  } catch {
+    return tableEditFailure('invalid_event', 'table_edit payload is not safely readable');
+  }
+}
+
+function parseTableEditEventUnchecked(input: unknown): TableEditParseResult {
   if (!isPlainRecord(input)) return tableEditFailure('invalid_event', 'table_edit payload must be an object');
   const overlayId = input.overlayId;
-  if (typeof overlayId !== 'string' || overlayId.length === 0 || overlayId.length > TABLE_EDIT_MAX_ID_CHARS || /[\u0000-\u001F]/.test(overlayId)) {
-    return tableEditFailure('invalid_overlay_id', 'overlayId must be a non-empty bounded string');
+  if (!validTableEditString(overlayId, TABLE_EDIT_MAX_ID_CHARS) || overlayId.length === 0) {
+    return tableEditFailure('invalid_overlay_id', 'overlayId must be a non-empty bounded string without invalid Unicode/control characters');
   }
-  if (input.cardId !== undefined && input.cardId !== overlayId) {
-    return tableEditFailure('overlay_id_mismatch', 'cardId must equal overlayId');
+  if (
+    (input.cardId !== undefined && input.cardId !== overlayId)
+    || (input.card_id !== undefined && input.card_id !== overlayId)
+  ) {
+    return tableEditFailure('overlay_id_mismatch', 'cardId/card_id must equal overlayId');
   }
   const rev = input.rev;
   if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 0) {
@@ -767,8 +843,8 @@ export function parseTableEditEvent(input: unknown): TableEditParseResult {
   if (editId === undefined || editId === null || editId === '') {
     return tableEditFailure('missing_edit_id', 'editId is required for idempotency');
   }
-  if (typeof editId !== 'string' || editId.length > TABLE_EDIT_MAX_ID_CHARS || /[\u0000-\u001F]/.test(editId)) {
-    return tableEditFailure('invalid_edit_id', 'editId must be a bounded string without control characters');
+  if (!validTableEditString(editId, TABLE_EDIT_MAX_ID_CHARS)) {
+    return tableEditFailure('invalid_edit_id', 'editId must be a bounded string without invalid Unicode/control characters');
   }
   const cell = input.cell;
   if (!isPlainRecord(cell)) return tableEditFailure('invalid_cell', 'cell must be an object with row, col and value');
@@ -783,25 +859,45 @@ export function parseTableEditEvent(input: unknown): TableEditParseResult {
   if (typeof cell.value !== 'string') {
     return tableEditFailure('invalid_value', 'cell.value must be a plain-text string');
   }
+  if (hasUnpairedSurrogate(cell.value)) {
+    return tableEditFailure('invalid_value', 'cell.value contains invalid Unicode');
+  }
+  // Bound raw decode work before normalization; legitimate 4096-scalar values
+  // need at most 8192 UTF-16 code units.
+  if (cell.value.length > TABLE_EDIT_MAX_VALUE_CHARS * 2) {
+    return tableEditFailure('value_too_long', 'cell.value exceeds ' + TABLE_EDIT_MAX_VALUE_CHARS + ' characters');
+  }
   const value = normalizeTableEditValue(cell.value);
-  if (value.length > TABLE_EDIT_MAX_VALUE_CHARS) {
+  if (unicodeScalarLength(value) > TABLE_EDIT_MAX_VALUE_CHARS) {
     return tableEditFailure('value_too_long', 'cell.value exceeds ' + TABLE_EDIT_MAX_VALUE_CHARS + ' characters');
   }
   let previousValue: string | undefined;
   if (input.previousValue !== undefined) {
-    if (typeof input.previousValue !== 'string') {
-      return tableEditFailure('invalid_event', 'previousValue must be a string when present');
+    if (typeof input.previousValue !== 'string' || hasUnpairedSurrogate(input.previousValue)) {
+      return tableEditFailure('invalid_event', 'previousValue must be a valid Unicode string when present');
     }
-    previousValue = normalizeTableEditValue(input.previousValue).slice(0, TABLE_EDIT_MAX_VALUE_CHARS);
+    if (input.previousValue.length > TABLE_EDIT_MAX_VALUE_CHARS * 4) {
+      return tableEditFailure('invalid_event', 'previousValue exceeds a safe diagnostic bound');
+    }
+    previousValue = truncateUnicodeScalars(
+      normalizeTableEditValue(input.previousValue),
+      TABLE_EDIT_MAX_VALUE_CHARS,
+    );
   }
   let source = 'contenteditable';
   if (input.source !== undefined) {
-    if (typeof input.source !== 'string' || input.source.length === 0 || input.source.length > 32 || /[\u0000-\u001F]/.test(input.source)) {
-      return tableEditFailure('invalid_event', 'source must be a bounded string');
+    if (!validTableEditString(input.source, TABLE_EDIT_MAX_SOURCE_CHARS) || input.source.length === 0) {
+      return tableEditFailure('invalid_event', 'source must be a bounded string without invalid Unicode/control characters');
     }
     source = input.source;
   }
-  const tsMs = typeof input.tsMs === 'number' && Number.isFinite(input.tsMs) && input.tsMs >= 0 ? input.tsMs : undefined;
+  let tsMs: number | undefined;
+  if (input.tsMs !== undefined) {
+    if (typeof input.tsMs !== 'number' || !Number.isSafeInteger(input.tsMs) || input.tsMs < 0) {
+      return tableEditFailure('invalid_event', 'tsMs must be a non-negative safe integer when present');
+    }
+    tsMs = input.tsMs;
+  }
   return {
     ok: true,
     event: Object.freeze({
