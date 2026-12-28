@@ -1297,7 +1297,9 @@ impl<'a> VirtualTileD2dPainter<'a> {
         }
     }
 
-    pub(crate) fn text_with_streaming_style(
+    /// Locale-aware text draw: selects the locale-specific DirectWrite format
+    /// bucket while preserving explicit font-family overrides from `style`.
+    pub(crate) fn text_with_streaming_style_locale(
         &self,
         content: &str,
         rect: D2D_RECT_F,
@@ -1305,6 +1307,7 @@ impl<'a> VirtualTileD2dPainter<'a> {
         alpha: f32,
         streaming: bool,
         style: TextStyleOverride<'_>,
+        locale: Option<&str>,
     ) {
         if content.is_empty() {
             return;
@@ -1315,7 +1318,7 @@ impl<'a> VirtualTileD2dPainter<'a> {
             return;
         }
         self.set_brush(rgb, alpha);
-        let key = self.text_formats.style_key(dpi_key(self.dpi), style);
+        let key = self.text_formats.style_key_for_locale(dpi_key(self.dpi), style, locale);
         let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };
@@ -2152,7 +2155,7 @@ impl DcompPipeline {
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let text_formats =
                 crate::text_format_cache::shared_overlay_text_formats(&dwrite);
-            let _ = text_formats.format_for_dpi(dpi);
+            let _ = text_formats.format_for_locale(dpi_key(dpi), None);
             tracing::info!("DirectComposition/DXGI/Direct2D overlay pipeline initialized");
 
             Some(Self {
@@ -2960,7 +2963,7 @@ impl DcompPipeline {
             self.dpi = if raw == 0 { 96.0 } else { raw as f32 };
             // Warm the shared per-DPI cache entry for the new monitor; switching
             // back to a previously seen DPI is then a pure cache hit (issue #129 P1).
-            let _ = self.text_formats.format_for_dpi(self.dpi);
+            let _ = self.text_formats.format_for_locale(dpi_key(self.dpi), None);
             // Display-geometry/layout changes invalidate every per-anchor surface:
             // drop the cached patch visuals (and detach them from the tree) so
             // patch_id content keys are treated as misses and the next frame
@@ -3223,6 +3226,21 @@ impl DcompPipeline {
         streaming: bool,
         style: TextStyleOverride<'_>,
     ) {
+        self.text_with_streaming_style_locale(content, rect, rgb, alpha, streaming, style, None);
+    }
+
+    /// Locale-aware variant: selects the locale-specific DirectWrite format
+    /// bucket while preserving explicit font-family overrides from `style`.
+    pub(crate) fn text_with_streaming_style_locale(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+        style: TextStyleOverride<'_>,
+        locale: Option<&str>,
+    ) {
         if content.is_empty() {
             return;
         }
@@ -3232,7 +3250,7 @@ impl DcompPipeline {
             return;
         }
         self.set_brush(rgb, alpha);
-        let key = self.text_formats.style_key(dpi_key(self.dpi), style);
+        let key = self.text_formats.style_key_for_locale(dpi_key(self.dpi), style, locale);
         let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };
@@ -3485,6 +3503,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             leader_to: None,
             image_pixels: None,
             quiz: None,

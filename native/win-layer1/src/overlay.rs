@@ -74,6 +74,39 @@ fn patch_text_style(patch: &OverlayPatch) -> crate::text_format_cache::TextStyle
     }
 }
 
+/// Extract the canonical known BCP-47 locale for L0 DirectWrite selection.
+/// Priority: `semantics.parameters.targetLocale` > `remapLocale` > `locale`
+/// > `lang`, then style-level `locale`/`lang`. Missing or invalid tags fail
+/// open to None (which maps to the stable default en-US cache bucket).
+pub(crate) fn patch_locale(patch: &OverlayPatch) -> Option<&'static str> {
+    if let Some(parameters) = patch.semantics.as_ref().map(|semantics| &semantics.parameters) {
+        for candidate in [
+            parameters.target_locale.as_deref(),
+            parameters.remap_locale.as_deref(),
+            parameters.locale.as_deref(),
+            parameters.lang.as_deref(),
+        ] {
+            if let Some(raw) = candidate {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return crate::text_format_cache::canonical_text_locale(Some(trimmed));
+                }
+            }
+        }
+    }
+    if let Some(style) = patch.style.as_ref() {
+        for candidate in [style.locale.as_deref(), style.lang.as_deref()] {
+            if let Some(raw) = candidate {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return crate::text_format_cache::canonical_text_locale(Some(trimmed));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn patch_from_upsert(
     id: String,
@@ -104,6 +137,7 @@ pub fn patch_from_upsert(
         font_weight: None,
         font_italic: None,
         font_family: None,
+        semantics: None,
         leader_to,
         image_pixels: None,
         quiz,
@@ -373,6 +407,7 @@ pub fn apply_patch_operation_with_image(
             font_weight,
             font_italic,
             font_family,
+            semantics,
             ..
         } => {
             patches.retain(|patch| patch.id != id);
@@ -384,6 +419,7 @@ pub fn apply_patch_operation_with_image(
             patch.font_weight = font_weight;
             patch.font_italic = font_italic;
             patch.font_family = font_family;
+            patch.semantics = semantics;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -413,6 +449,7 @@ pub fn apply_patch_operation_with_image(
             font_weight,
             font_italic,
             font_family,
+            semantics,
             ..
         } => {
             patches.retain(|patch| patch.id != stream_id);
@@ -424,6 +461,7 @@ pub fn apply_patch_operation_with_image(
             patch.font_weight = font_weight;
             patch.font_italic = font_italic;
             patch.font_family = font_family;
+            patch.semantics = semantics;
             patch.quiz_deck = quiz_deck;
             patch.chart = chart;
             patch.table = table;
@@ -454,6 +492,7 @@ pub fn apply_patch_operation_with_image(
             font_weight,
             font_italic,
             font_family,
+            semantics,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -486,6 +525,9 @@ pub fn apply_patch_operation_with_image(
                 }
                 if font_family.is_some() {
                     patch.font_family = font_family;
+                }
+                if semantics.is_some() {
+                    patch.semantics = semantics;
                 }
                 if anchor.is_some() {
                     patch.anchor = anchor;
@@ -557,6 +599,7 @@ pub fn apply_patch_operation_with_image(
             font_weight,
             font_italic,
             font_family,
+            semantics,
             ..
         } => {
             if let Some(patch) = patches.iter_mut().find(|patch| patch.id == stream_id) {
@@ -589,6 +632,9 @@ pub fn apply_patch_operation_with_image(
                 }
                 if font_family.is_some() {
                     patch.font_family = font_family;
+                }
+                if semantics.is_some() {
+                    patch.semantics = semantics;
                 }
                 if let Some(ttl_ms) = ttl_ms {
                     patch.ttl_ms = Some(ttl_ms);
@@ -1063,6 +1109,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         apply_patch_operation(
@@ -1091,6 +1138,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         assert_eq!(patches.len(), 1);
@@ -1133,6 +1181,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         assert_eq!(patches[0].leader_to, Some(LeaderPoint { x: 40.0, y: 2.0 }));
@@ -1161,6 +1210,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         assert_eq!(patches[0].content, "a+b");
@@ -1191,6 +1241,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         assert_eq!(patches[0].content, "a+b+c");
@@ -1244,6 +1295,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
             Some(image.clone()),
         );
@@ -1273,6 +1325,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             },
         );
         assert_eq!(patches[0].image_pixels, Some(image));
@@ -1325,6 +1378,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
             leader_to: None,
             image_pixels: None,
             quiz: None,
@@ -1671,6 +1725,107 @@ mod tests {
     }
 
     #[test]
+    fn patch_locale_priority_and_fail_open_normalization() {
+        use crate::protocol::{PaintSemantics, PaintSemanticsParameters};
+        let rect = Rect { x: 0, y: 0, width: 10, height: 10 };
+        let make = |target: Option<&str>, remap: Option<&str>, locale: Option<&str>, lang: Option<&str>| {
+            let mut patch = patch_from_upsert(
+                "locale".into(), rect, OverlayPatchKind::Text, "text".into(),
+                None, None, None, None, None, None, None, None,
+            );
+            patch.semantics = Some(PaintSemantics {
+                parameters: PaintSemanticsParameters {
+                    target_locale: target.map(str::to_string),
+                    remap_locale: remap.map(str::to_string),
+                    locale: locale.map(str::to_string),
+                    lang: lang.map(str::to_string),
+                },
+            });
+            patch
+        };
+        assert_eq!(patch_locale(&make(Some("ja-JP"), Some("zh-CN"), Some("zh-TW"), Some("en-US"))), Some("ja-JP"));
+        assert_eq!(patch_locale(&make(None, Some("zh_cn"), Some("ja-JP"), Some("en-US"))), Some("zh-CN"));
+        assert_eq!(patch_locale(&make(None, None, Some("zh_hant_tw"), Some("ja-JP"))), Some("zh-TW"));
+        assert_eq!(patch_locale(&make(None, None, None, Some("ja_JP"))), Some("ja-JP"));
+        assert_eq!(patch_locale(&make(Some("  "), Some("zh-CN"), None, None)), Some("zh-CN"));
+        // Invalid/unknown tag fails open to None (default en-US key).
+        assert_eq!(patch_locale(&make(Some("xx-YY"), Some("zh-CN"), None, None)), None);
+        assert_eq!(patch_locale(&make(None, Some("not a locale"), None, None)), None);
+        let plain = patch_from_upsert(
+            "plain".into(), rect, OverlayPatchKind::Text, "text".into(),
+            None, None, None, None, None, None, None, None,
+        );
+        assert_eq!(patch_locale(&plain), None);
+        let mut style_locale = plain.clone();
+        style_locale.style = Some(OverlayStyle {
+            locale: Some("zh-Hant-TW".into()),
+            ..Default::default()
+        });
+        assert_eq!(patch_locale(&style_locale), Some("zh-TW"));
+        let mut style_lang = plain;
+        style_lang.style = Some(OverlayStyle {
+            lang: Some("ja-JP".into()),
+            ..Default::default()
+        });
+        assert_eq!(patch_locale(&style_lang), Some("ja-JP"));
+    }
+
+    #[test]
+    fn paint_semantics_locale_flows_through_stream_and_explicit_family_wins() {
+        let mut patches = Vec::new();
+        let upsert: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "loc",
+            "rect": {"x": 0, "y": 0, "width": 120, "height": 40},
+            "kind": "text", "content": "合計", "fontFamily": "Consolas",
+            "semantics": {
+                "role": "hint",
+                "sourceHostKey": "hwnd:1",
+                "parameters": {
+                    "targetLocale": "ja-JP", "remapLocale": "zh-CN",
+                    "locale": "zh-TW", "lang": "en-US",
+                    "phase": "ready", "complexity": 0.5
+                }
+            }
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, upsert);
+        let patch = patches.iter().find(|patch| patch.id == "loc").unwrap();
+        assert_eq!(patch_locale(patch), Some("ja-JP"));
+        let style = patch_text_style(patch);
+        assert_eq!(style.family, Some("Consolas"));
+
+        let delta: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "delta", "streamId": "loc",
+            "semantics": {"parameters": {"remapLocale": "zh-TW"}}
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, delta);
+        let patch = patches.iter().find(|patch| patch.id == "loc").unwrap();
+        assert_eq!(patch_locale(patch), Some("zh-TW"));
+        assert_eq!(patch.font_family.as_deref(), Some("Consolas"));
+
+        let ready: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "ready", "streamId": "loc",
+            "semantics": {"parameters": {"targetLocale": "zh-CN", "remapLocale": "ja-JP"}}
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, ready);
+        let patch = patches.iter().find(|patch| patch.id == "loc").unwrap();
+        assert_eq!(patch_locale(patch), Some("zh-CN"));
+        assert_eq!(patch.font_family.as_deref(), Some("Consolas"));
+
+        // A malformed/non-string locale candidate must not reject the paint or
+        // poison the existing locale; invalid text fails open to None.
+        let invalid: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "delta", "streamId": "loc",
+            "semantics": {"parameters": {"targetLocale": 42, "remapLocale": "xx-YY"}}
+        }))
+        .unwrap();
+        apply_patch_operation(&mut patches, invalid);
+        let patch = patches.iter().find(|patch| patch.id == "loc").unwrap();
+        assert_eq!(patch_locale(patch), None);
+    }
+    #[test]
     fn font_style_fields_flow_from_paint_ops_to_patch_defaults_and_stream_updates() {
         let mut patches = Vec::new();
         let upsert: PaintOperation = serde_json::from_value(serde_json::json!({
@@ -2016,7 +2171,7 @@ mod platform {
             OverlayPatchKind::Quiz => [120, 200, 255],
             OverlayPatchKind::Diagram => [180, 160, 255],
         };
-        let style = patch.style;
+        let style = patch.style.as_ref();
         let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
         // Cards default to a dark translucent surface: painting the accent color as the
         // background floods the screen with saturated opaque rectangles that violate the
@@ -2082,7 +2237,7 @@ mod platform {
                 // Frameless ink by default (issue #108): an unstyled Text/Callout must not
                 // paint a saturated red/orange solid box over the user's screen. Only an
                 // explicit background_rgb opts into a filled card.
-                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
                     let radius = (rect.bottom - rect.top).clamp(8, 24);
                     surface.rounded_rect(&rect, radius, background, opacity);
                 }
@@ -2456,12 +2611,12 @@ mod platform {
             }
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
                 // Frameless ink by default (issue #108) — fill only when explicitly styled.
-                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2489,9 +2644,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text_with_streaming_style(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     } else {
-                        painter.text_with_streaming_style(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2504,10 +2659,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text_with_streaming_style(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2542,7 +2697,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
 
@@ -2564,7 +2719,7 @@ mod platform {
         fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: f32, width: f32);
         fn frame(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, rgb: [u8; 3], alpha: f32, stroke: f32);
         fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32);
-        fn text_with_streaming_style(
+        fn text_with_streaming_style_locale(
             &self,
             content: &str,
             rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
@@ -2572,6 +2727,7 @@ mod platform {
             alpha: f32,
             streaming: bool,
             style: crate::text_format_cache::TextStyleOverride<'_>,
+            locale: Option<&str>,
         );
         fn image(
             &self,
@@ -2599,7 +2755,7 @@ mod platform {
         fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
             crate::overlay_dcomp::DcompPipeline::rounded_fill(self, rect, radius, rgb, alpha);
         }
-        fn text_with_streaming_style(
+        fn text_with_streaming_style_locale(
             &self,
             content: &str,
             rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
@@ -2607,9 +2763,10 @@ mod platform {
             alpha: f32,
             streaming: bool,
             style: crate::text_format_cache::TextStyleOverride<'_>,
+            locale: Option<&str>,
         ) {
-            crate::overlay_dcomp::DcompPipeline::text_with_streaming_style(
-                self, content, rect, rgb, alpha, streaming, style,
+            crate::overlay_dcomp::DcompPipeline::text_with_streaming_style_locale(
+                self, content, rect, rgb, alpha, streaming, style, locale,
             );
         }
         fn image(&self, payload: &ImagePayload, dest: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, opacity: f32) -> bool {
@@ -2630,7 +2787,7 @@ mod platform {
         fn rounded_fill(&self, rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, radius: f32, rgb: [u8; 3], alpha: f32) {
             crate::overlay_dcomp::VirtualTileD2dPainter::rounded_fill(self, rect, radius, rgb, alpha);
         }
-        fn text_with_streaming_style(
+        fn text_with_streaming_style_locale(
             &self,
             content: &str,
             rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
@@ -2638,9 +2795,10 @@ mod platform {
             alpha: f32,
             streaming: bool,
             style: crate::text_format_cache::TextStyleOverride<'_>,
+            locale: Option<&str>,
         ) {
-            crate::overlay_dcomp::VirtualTileD2dPainter::text_with_streaming_style(
-                self, content, rect, rgb, alpha, streaming, style,
+            crate::overlay_dcomp::VirtualTileD2dPainter::text_with_streaming_style_locale(
+                self, content, rect, rgb, alpha, streaming, style, locale,
             );
         }
         fn image(&self, payload: &ImagePayload, dest: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, opacity: f32) -> bool {
@@ -2711,12 +2869,12 @@ mod platform {
             }
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
                 // Frameless ink by default (issue #108) — fill only when explicitly styled.
-                if patch.style.and_then(|st| st.background_rgb).is_some() {
+                if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2744,9 +2902,9 @@ mod platform {
                         patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
                     );
                     if quiz.question.is_empty() {
-                        painter.text_with_streaming_style(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     } else {
-                        painter.text_with_streaming_style(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     }
                     let selected = quiz_selection_for(&patch.id);
                     for (index, option) in quiz.options.iter().enumerate() {
@@ -2759,10 +2917,10 @@ mod platform {
                         } else {
                             painter.frame(rrect, accent, opacity * 0.7, 1.0);
                         }
-                        painter.text_with_streaming_style(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch));
+                        painter.text_with_streaming_style_locale(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                     }
                 } else if !patch.content.is_empty() {
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::Diagram => {
@@ -2797,7 +2955,7 @@ mod platform {
                 if !drawn && !patch.content.is_empty() {
                     // Non-svg formats (mermaid/katex/html_fragment) render as text until
                     // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming_style(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
 
