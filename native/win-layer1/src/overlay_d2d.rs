@@ -433,7 +433,7 @@ impl D2dPainter {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
             let text_formats =
                 crate::text_format_cache::shared_overlay_text_formats(&dwrite);
-            let _ = text_formats.format_for_key(96);
+            let _ = text_formats.format_for_locale(96, None);
             tracing::info!("Direct2D/DirectWrite overlay backend initialized");
             Some(Self {
                 factory,
@@ -525,7 +525,7 @@ impl D2dPainter {
         // Select the text format for the monitor that owns this DC (issue #118).
         let dpi_key = normalize_dpi(GetDeviceCaps(Some(hdc), LOGPIXELSY));
         self.active_dpi.set(dpi_key);
-        let _ = self.text_formats.format_for_key(dpi_key);
+        let _ = self.text_formats.format_for_locale(dpi_key, None);
         {
             let target = self.target.borrow();
             target.dc_target.BeginDraw();
@@ -636,6 +636,21 @@ impl D2dPainter {
         streaming: bool,
         style: TextStyleOverride<'_>,
     ) {
+        self.text_with_streaming_style_locale(content, rect, rgb, alpha, streaming, style, None);
+    }
+
+    /// Locale-aware variant: selects the locale-specific DirectWrite format
+    /// bucket while preserving explicit font-family overrides from `style`.
+    pub(crate) fn text_with_streaming_style_locale(
+        &self,
+        content: &str,
+        rect: D2D_RECT_F,
+        rgb: [u8; 3],
+        alpha: f32,
+        streaming: bool,
+        style: TextStyleOverride<'_>,
+        locale: Option<&str>,
+    ) {
         if content.is_empty() {
             return;
         }
@@ -644,7 +659,7 @@ impl D2dPainter {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let key = self.text_formats.style_key(self.active_dpi.get(), style);
+        let key = self.text_formats.style_key_for_locale(self.active_dpi.get(), style, locale);
         let Some(layout) = self.text_formats.layout(key, content, width, height, streaming) else {
             return;
         };

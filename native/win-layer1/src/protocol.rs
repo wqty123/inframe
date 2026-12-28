@@ -218,7 +218,43 @@ pub enum AnchorCoordinateSpace {
     ClientNormalized,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+/// Parse an optional locale string without rejecting the whole paint when a
+/// producer sends a non-string value: invalid candidates fail open to None.
+fn deserialize_optional_locale<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| value.as_str().map(str::to_owned)))
+}
+
+/// Lightweight optional locale parameters carried in runtime `semantics.parameters`.
+/// Unknown parameters (complexity, hover evidence, font stacks, ...) are ignored
+/// by serde; only the four documented locale keys are retained.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PaintSemanticsParameters {
+    #[serde(default, deserialize_with = "deserialize_optional_locale")]
+    pub target_locale: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_locale")]
+    pub remap_locale: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_locale")]
+    pub locale: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_locale")]
+    pub lang: Option<String>,
+}
+
+/// Optional paint semantic metadata used by L0 locale font selection. Additive
+/// and bounded: existing role/parameters payloads remain valid and unknown keys
+/// are ignored during decode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PaintSemantics {
+    #[serde(default)]
+    pub parameters: PaintSemanticsParameters,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +267,11 @@ pub struct OverlayStyle {
     /// fully opaque shape edges; translucent surfaces (e.g. soft glints) set this lower.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// Optional style-level locale fallback when `semantics.parameters` omits one.
+    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 /// Thin callout leader endpoint. Anchored patches interpret this in the same host-client
@@ -303,6 +344,8 @@ pub enum PaintOperation {
         font_italic: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_family: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantics: Option<PaintSemantics>,
     },
     Begin {
         stream_id: String,
@@ -345,6 +388,8 @@ pub enum PaintOperation {
         font_italic: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_family: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantics: Option<PaintSemantics>,
     },
     Delta {
         stream_id: String,
@@ -390,6 +435,8 @@ pub enum PaintOperation {
         font_italic: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_family: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantics: Option<PaintSemantics>,
     },
     Ready {
         stream_id: String,
@@ -437,6 +484,8 @@ pub enum PaintOperation {
         font_italic: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_family: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantics: Option<PaintSemantics>,
     },
     Cancelled {
         stream_id: String,
@@ -688,6 +737,10 @@ pub struct OverlayPatch {
     /// Optional font family name. Unset keeps Segoe UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
+    /// Optional locale metadata carried from paint `semantics.parameters` for
+    /// the L0 DirectWrite locale/font stack (missing/invalid -> default en-US).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantics: Option<PaintSemantics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_to: Option<LeaderPoint>,
     #[serde(skip)]
@@ -1271,6 +1324,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -1304,6 +1358,7 @@ mod tests {
             font_weight: None,
             font_italic: None,
             font_family: None,
+            semantics: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);
@@ -1353,6 +1408,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paint_semantics_decodes_locale_parameters_lightweight_and_lossy() {
+        let op: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "p",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi",
+            "semantics": {
+                "role": "hint", "sourceHostKey": "hwnd:7",
+                "parameters": {
+                    "targetLocale": "ja-JP", "remapLocale": "zh-CN",
+                    "locale": "zh-TW", "lang": "en-US",
+                    "phase": "ready", "complexity": 0.5
+                }
+            }
+        }))
+        .unwrap();
+        match op {
+            PaintOperation::Upsert { semantics: Some(semantics), .. } => {
+                assert_eq!(semantics.parameters.target_locale.as_deref(), Some("ja-JP"));
+                assert_eq!(semantics.parameters.remap_locale.as_deref(), Some("zh-CN"));
+                assert_eq!(semantics.parameters.locale.as_deref(), Some("zh-TW"));
+                assert_eq!(semantics.parameters.lang.as_deref(), Some("en-US"));
+            }
+            other => panic!("expected upsert with semantics, got {other:?}"),
+        }
+        // Non-string locale fields are ignored instead of rejecting the paint op;
+        // unrelated semantics keys are ignored by serde.
+        let lossy: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "p",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi",
+            "semantics": {"parameters": {
+                "targetLocale": 42, "remapLocale": ["zh-CN"], "locale": null,
+                "lang": "ja_JP", "unrelated": {"nested": true}
+            }}
+        }))
+        .unwrap();
+        match lossy {
+            PaintOperation::Upsert { semantics: Some(semantics), .. } => {
+                assert_eq!(semantics.parameters.target_locale, None);
+                assert_eq!(semantics.parameters.remap_locale, None);
+                assert_eq!(semantics.parameters.locale, None);
+                assert_eq!(semantics.parameters.lang.as_deref(), Some("ja_JP"));
+            }
+            other => panic!("expected upsert with semantics, got {other:?}"),
+        }
+        // Legacy payloads omit semantics and keep serializing without the field.
+        let legacy: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "p",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "kind": "text", "content": "hi"
+        }))
+        .unwrap();
+        let out = serde_json::to_value(&legacy).unwrap();
+        assert!(out.get("semantics").is_none());
+    }
     #[test]
     fn overlay_patch_font_style_fields_roundtrip_and_default_absent() {
         let patch: OverlayPatch = serde_json::from_value(serde_json::json!({

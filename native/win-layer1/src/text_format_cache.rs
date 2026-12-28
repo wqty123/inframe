@@ -122,22 +122,19 @@ pub(crate) enum TextLocale {
 }
 
 impl TextLocale {
-    /// Normalize common BCP-47 spellings (`ja-jp`, `zh_Hant_TW`, scripts/regions).
-    /// Invalid/unknown tags fail open to the neutral en-US profile.
-    pub(crate) fn from_tag(tag: Option<&str>) -> Self {
-        let Some(raw) = tag else {
-            return Self::EnUs;
-        };
+    /// Parse a known BCP-47 spelling (`ja-jp`, `zh_Hant_TW`, scripts/regions);
+    /// unknown/blank tags return None so callers can fail open explicitly.
+    pub(crate) fn parse_tag(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Self::EnUs;
+            return None;
         }
         let normalized = trimmed.replace('_', "-");
         let mut parts = normalized.split('-');
         let language = parts.next().unwrap_or("").to_ascii_lowercase();
         match language.as_str() {
-            "ja" => Self::JaJp,
-            "en" => Self::EnUs,
+            "ja" => Some(Self::JaJp),
+            "en" => Some(Self::EnUs),
             "zh" => {
                 let mut hant = false;
                 let mut tw_region = false;
@@ -151,13 +148,19 @@ impl TextLocale {
                     }
                 }
                 if hant || tw_region {
-                    Self::ZhTw
+                    Some(Self::ZhTw)
                 } else {
-                    Self::ZhCn
+                    Some(Self::ZhCn)
                 }
             }
-            _ => Self::EnUs,
+            _ => None,
         }
+    }
+
+    /// Normalize common BCP-47 spellings (`ja-jp`, `zh_Hant_TW`, scripts/regions).
+    /// Invalid/unknown tags fail open to the neutral en-US profile.
+    pub(crate) fn from_tag(tag: Option<&str>) -> Self {
+        tag.and_then(Self::parse_tag).unwrap_or(Self::EnUs)
     }
 
     pub(crate) const fn id(self) -> u16 {
@@ -210,6 +213,17 @@ impl TextLocale {
 /// Canonical BCP-47 locale string for cache/format metadata.
 pub(crate) fn normalize_text_locale(tag: Option<&str>) -> &'static str {
     TextLocale::from_tag(tag).bcp47()
+}
+
+/// Canonical known BCP-47 locale, or None for missing/unknown/blank tags.
+/// L0 metadata extraction uses this to fail open without turning an invalid
+/// tag into a fabricated locale; `None` still maps to the default en-US key.
+pub(crate) fn canonical_text_locale(tag: Option<&str>) -> Option<&'static str> {
+    let raw = tag?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    TextLocale::parse_tag(raw).map(TextLocale::bcp47)
 }
 
 /// Ordered offline fallback stack for a target locale.
@@ -700,7 +714,6 @@ impl TextFormatCache {
     }
 
     /// Cached default format for an explicit BCP-47 locale (None -> en-US).
-    #[allow(dead_code)]
     pub(crate) fn format_for_locale(&self, dpi: u32, locale: Option<&str>) -> Option<IDWriteTextFormat> {
         self.format(TextFormatKey::for_locale(dpi, locale))
     }
@@ -748,7 +761,6 @@ impl TextFormatCache {
     }
 
     /// Like `style_key`, but attests the target locale as an extra cache dimension.
-    #[allow(dead_code)]
     pub(crate) fn style_key_for_locale(
         &self,
         dpi: u32,
@@ -1647,6 +1659,46 @@ mod tests {
         assert!(std::mem::size_of::<TextFormatKey>() <= 32);
     }
 
+    #[test]
+    fn locale_style_keys_isolate_buckets_and_explicit_family_stays_distinct() {
+        let cache = TextFormatCache::new(dwrite_factory());
+        let default_style = TextStyleOverride::default();
+        let en = cache.style_key_for_locale(96, default_style, None);
+        let ja = cache.style_key_for_locale(96, default_style, Some("ja-JP"));
+        let zh = cache.style_key_for_locale(96, default_style, Some("zh_cn"));
+        let tw = cache.style_key_for_locale(96, default_style, Some("zh-Hant-TW"));
+        assert_eq!(en, TextFormatKey::for_dpi(96));
+        assert_eq!(ja.locale(), TextLocale::JaJp);
+        assert_eq!(zh.locale(), TextLocale::ZhCn);
+        assert_eq!(tw.locale(), TextLocale::ZhTw);
+        assert_ne!(ja, en);
+        assert_ne!(zh, ja);
+        assert_ne!(tw, zh);
+        // Invalid/unknown locale metadata leaves the default key untouched.
+        assert_eq!(cache.style_key_for_locale(96, default_style, Some("xx-YY")), en);
+        assert_eq!(canonical_text_locale(Some("ja-jp")), Some("ja-JP"));
+        assert_eq!(canonical_text_locale(Some("xx-YY")), None);
+        assert_eq!(canonical_text_locale(None), None);
+        assert_eq!(canonical_text_locale(Some("  ")), None);
+        // An explicit fontFamily remains an explicit interned family even when
+        // a Japanese locale would otherwise choose Yu Gothic UI.
+        let explicit = cache.style_key_for_locale(
+            96,
+            TextStyleOverride {
+                family: Some("Consolas"),
+                ..Default::default()
+            },
+            Some("ja-JP"),
+        );
+        assert_eq!(explicit.locale(), TextLocale::JaJp);
+        assert_ne!(explicit.family_id, DEFAULT_FAMILY_ID);
+        assert_ne!(explicit, ja);
+        assert_eq!(
+            effective_font_family(TextLocale::JaJp, explicit.family_id, &cache.families.borrow()),
+            "Consolas"
+        );
+        assert!(cache.format_for_locale(96, None).is_some());
+    }
     #[test]
     fn effective_font_family_selects_locale_primary_and_honours_explicit_family() {
         let mut families = FontFamilyRegistry::new();
