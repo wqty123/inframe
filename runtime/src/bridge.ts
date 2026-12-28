@@ -537,6 +537,10 @@ export interface ObserveDigestProbe {
   readonly onCanonicalValue?: (field: ObserveFieldName) => void;
   /** Round59: called whenever a field still enters the JSON.stringify prefilter. */
   readonly onFieldJson?: (field: ObserveFieldName) => void;
+  /** Round65: called only when a previously-uncached overlayStateHash is actually computed. */
+  readonly onOverlayStateHash?: (op: PaintUpsertOp) => void;
+  /** Round65: called for each lazy overlayHandles mapping entry. */
+  readonly onOverlayHandle?: (op: PaintUpsertOp) => void;
 }
 
 export interface ObserveProfileTimings {
@@ -627,6 +631,8 @@ export class InframeRuntime {
   /** Round55 profile-only stage timings consumed by mcp-transport after runtime.observe. */
   private lastObserveProfile: ObserveProfileTimings | null = null;
   private readonly overlayStateRevs = new Map<string, { hash: string; rev: number }>();
+  /** Round65: identity-scoped hash memo, lazily allocated and reset at each observe. */
+  private overlayStateHashCache: WeakMap<PaintUpsertOp, string> | undefined;
   private lastSceneHwnd: number | undefined;
   /** Original Live Surface specs per paint id, used by resetLiveSurface (issue #91). */
   private readonly liveSurfaceBaselines = new Map<string, LiveSurfaceSpec>();
@@ -1561,6 +1567,10 @@ export class InframeRuntime {
   /** Primitive 1: `inframe.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
+    // Hash memo is scoped to this synchronous observe: one op identity hashes at
+    // most once across field digests, change detection, revs refresh and assembly.
+    // Lazy allocation keeps the zero-overlay idle bench path allocation-free.
+    this.overlayStateHashCache = undefined;
     const profileEnabled = process.env.INFRAME_OBSERVE_PROFILE === '1';
     this.lastObserveProfile = null;
     if (req.intent) {
@@ -1721,17 +1731,26 @@ export class InframeRuntime {
     }
     const revisionsMs = profileEnabled ? performance.now() - profileMark : 0;
     if (profileEnabled) profileMark = performance.now();
-    const resolvedOverlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
-    const overlayHandles: OverlayHandle[] = overlays.map((op) => ({
-      id: op.id,
-      kind: op.kind,
-      rect: op.rect,
-      rev: this.overlayStateRevs.get(op.id)?.rev ?? resolvedOverlayFieldRev,
-      stateHash: overlayStateHash(op),
-    }));
-
     const isChanged = (name: ObserveFieldName): boolean =>
       sinceRev === undefined || (this.fieldRevs.get(name) ?? 0) > sinceRev;
+    // Only materialize handle wrappers when this response will actually put
+    // activeOverlays from them: never for full (raw overlays), and never when a
+    // sinceRev watermark suppresses the field or spotlight omits overlays.
+    const needsOverlayHandles = isChanged('activeOverlays')
+      && (viewMode === 'delta' || (viewMode === 'spotlight' && req.includeOverlays !== false));
+    const resolvedOverlayFieldRev = this.fieldRevs.get('activeOverlays') ?? this.stateRev;
+    const overlayHandles: OverlayHandle[] | undefined = needsOverlayHandles
+      ? overlays.map((op) => {
+          this.observeDigestProbe?.onOverlayHandle?.(op);
+          return {
+            id: op.id,
+            kind: op.kind,
+            rect: op.rect,
+            rev: this.overlayStateRevs.get(op.id)?.rev ?? resolvedOverlayFieldRev,
+            stateHash: this.overlayStateRevs.get(op.id)?.hash ?? this.overlayStateHashForObserve(op),
+          };
+        })
+      : undefined;
     const result: Record<string, unknown> = { ts: nowTs, rev: this.stateRev, viewMode };
     const put = (name: ObserveFieldName, value: unknown): void => {
       if (value === undefined) return;
@@ -1840,7 +1859,7 @@ export class InframeRuntime {
   private observeFieldDigest(name: ObserveFieldName, value: unknown): string {
     this.observeDigestProbe?.onDigest?.(name);
     if (name === 'activeOverlays' && Array.isArray(value)) {
-      return value.map((op) => overlayStateHash(op as PaintUpsertOp)).join('|');
+      return value.map((op) => this.overlayStateHashForObserve(op as PaintUpsertOp)).join('|');
     }
     return digestCanonicalValue(this.observeFieldCanonicalValue(name, value)).slice(0, 32);
   }
@@ -1930,8 +1949,16 @@ export class InframeRuntime {
         }
         let differs = false;
         for (let index = 0; index < value.length; index += 1) {
-          if (overlayStateHash(previousValue[index] as PaintUpsertOp)
-            !== overlayStateHash(value[index] as PaintUpsertOp)) {
+          const previousOp = previousValue[index] as PaintUpsertOp;
+          const currentOp = value[index] as PaintUpsertOp;
+          if (previousOp === currentOp) continue;
+          const currentHash = this.overlayStateHashForObserve(currentOp);
+          // overlayStateRevs already holds the previous active state's hash; use it
+          // before falling back so a replaced op never needs a second hash of its
+          // stale previous object just to decide whether activeOverlays changed.
+          const previousHash = this.overlayStateRevs.get(previousOp.id)?.hash
+            ?? this.overlayStateHashForObserve(previousOp);
+          if (previousHash !== currentHash) {
             differs = true;
             break;
           }
@@ -2065,18 +2092,40 @@ export class InframeRuntime {
     }
   }
 
+  /** Round65: one identity-scoped hash computation per op inside one observe. */
+  private overlayStateHashForObserve(op: PaintUpsertOp): string {
+    let cache = this.overlayStateHashCache;
+    if (cache === undefined) {
+      cache = new WeakMap<PaintUpsertOp, string>();
+      this.overlayStateHashCache = cache;
+    }
+    const cached = cache.get(op);
+    if (cached !== undefined) return cached;
+    this.observeDigestProbe?.onOverlayStateHash?.(op);
+    const hash = overlayStateHash(op);
+    cache.set(op, hash);
+    return hash;
+  }
+
   /** Per-overlay state revision: only changed stateHash entries get a new rev. */
   private refreshOverlayStateRevs(allActive: readonly PaintUpsertOp[], rev: number): void {
+    if (allActive.length === 0) {
+      // Common idle path: no active overlays means no Set allocation and a
+      // direct clear of any stale keys (never a ghost rev entry).
+      if (this.overlayStateRevs.size !== 0) this.overlayStateRevs.clear();
+      return;
+    }
     const seen = new Set<string>();
     for (const op of allActive) {
       seen.add(op.id);
-      const hash = overlayStateHash(op);
+      const hash = this.overlayStateHashForObserve(op);
       const existing = this.overlayStateRevs.get(op.id);
       if (!existing || existing.hash !== hash) {
         this.overlayStateRevs.set(op.id, { hash, rev });
       }
     }
-    for (const id of [...this.overlayStateRevs.keys()]) {
+    // Map iteration permits deleting the current key: no keys array copy.
+    for (const id of this.overlayStateRevs.keys()) {
       if (!seen.has(id)) this.overlayStateRevs.delete(id);
     }
   }
