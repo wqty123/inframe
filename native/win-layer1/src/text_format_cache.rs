@@ -74,7 +74,149 @@ pub(crate) const DEFAULT_FAMILY_ID: u16 = 0;
 const MIN_SIZE_TENTHS: u32 = 10;
 const MAX_SIZE_TENTHS: u32 = 640;
 const MAX_WEIGHT: u32 = 999;
-const DEFAULT_FAMILY_NAME: &str = "Segoe UI";
+pub(crate) const DEFAULT_FAMILY_NAME: &str = "Segoe UI";
+
+/// Canonical default text locale (host CSS defaults to :lang(en)). Existing
+/// `TextFormatKey::for_dpi` continues to use family id 0 / this locale id 0.
+pub(crate) const DEFAULT_TEXT_LOCALE: &str = "en-US";
+pub(crate) const DEFAULT_LOCALE_ID: u16 = 0;
+
+const EN_US_FONT_FALLBACKS: &[&str] = &[
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Meiryo",
+    "Microsoft YaHei UI",
+    "Microsoft JhengHei UI",
+];
+const JA_JP_FONT_FALLBACKS: &[&str] = &[
+    "Yu Gothic UI",
+    "Meiryo",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Microsoft JhengHei UI",
+];
+const ZH_CN_FONT_FALLBACKS: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Meiryo",
+    "Microsoft JhengHei UI",
+];
+const ZH_TW_FONT_FALLBACKS: &[&str] = &[
+    "Microsoft JhengHei UI",
+    "Microsoft JhengHei",
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Meiryo",
+    "Microsoft YaHei UI",
+];
+
+/// Supported offline text locales, normalized from BCP-47 tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TextLocale {
+    EnUs,
+    JaJp,
+    ZhCn,
+    ZhTw,
+}
+
+impl TextLocale {
+    /// Normalize common BCP-47 spellings (`ja-jp`, `zh_Hant_TW`, scripts/regions).
+    /// Invalid/unknown tags fail open to the neutral en-US profile.
+    pub(crate) fn from_tag(tag: Option<&str>) -> Self {
+        let Some(raw) = tag else {
+            return Self::EnUs;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::EnUs;
+        }
+        let normalized = trimmed.replace('_', "-");
+        let mut parts = normalized.split('-');
+        let language = parts.next().unwrap_or("").to_ascii_lowercase();
+        match language.as_str() {
+            "ja" => Self::JaJp,
+            "en" => Self::EnUs,
+            "zh" => {
+                let mut hant = false;
+                let mut tw_region = false;
+                for part in parts {
+                    let lower = part.to_ascii_lowercase();
+                    if lower == "hant" {
+                        hant = true;
+                    }
+                    if matches!(lower.as_str(), "tw" | "hk" | "mo") {
+                        tw_region = true;
+                    }
+                }
+                if hant || tw_region {
+                    Self::ZhTw
+                } else {
+                    Self::ZhCn
+                }
+            }
+            _ => Self::EnUs,
+        }
+    }
+
+    pub(crate) const fn id(self) -> u16 {
+        match self {
+            Self::EnUs => 0,
+            Self::JaJp => 1,
+            Self::ZhCn => 2,
+            Self::ZhTw => 3,
+        }
+    }
+
+    pub(crate) const fn from_id(id: u16) -> Self {
+        match id {
+            1 => Self::JaJp,
+            2 => Self::ZhCn,
+            3 => Self::ZhTw,
+            _ => Self::EnUs,
+        }
+    }
+
+    pub(crate) const fn bcp47(self) -> &'static str {
+        match self {
+            Self::EnUs => DEFAULT_TEXT_LOCALE,
+            Self::JaJp => "ja-JP",
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+        }
+    }
+
+    /// Ordered Windows-native offline font fallback stack; primary is first.
+    pub(crate) const fn font_fallbacks(self) -> &'static [&'static str] {
+        match self {
+            Self::EnUs => EN_US_FONT_FALLBACKS,
+            Self::JaJp => JA_JP_FONT_FALLBACKS,
+            Self::ZhCn => ZH_CN_FONT_FALLBACKS,
+            Self::ZhTw => ZH_TW_FONT_FALLBACKS,
+        }
+    }
+
+    pub(crate) const fn primary_font(self) -> &'static str {
+        match self {
+            Self::EnUs => "Segoe UI",
+            Self::JaJp => "Yu Gothic UI",
+            Self::ZhCn => "Microsoft YaHei UI",
+            Self::ZhTw => "Microsoft JhengHei UI",
+        }
+    }
+}
+
+/// Canonical BCP-47 locale string for cache/format metadata.
+pub(crate) fn normalize_text_locale(tag: Option<&str>) -> &'static str {
+    TextLocale::from_tag(tag).bcp47()
+}
+
+/// Ordered offline fallback stack for a target locale.
+pub(crate) fn text_locale_font_fallbacks(tag: Option<&str>) -> &'static [&'static str] {
+    TextLocale::from_tag(tag).font_fallbacks()
+}
+
 
 /// Monitor DPI quantized to the cache key. Failure or a bogus value falls back
 /// to 96 DPI instead of poisoning the cache with a zero-size format.
@@ -121,6 +263,8 @@ pub(crate) struct TextFormatKey {
     pub(crate) weight: u32,
     pub(crate) style: u32,
     pub(crate) family_id: u16,
+    /// Interned locale profile id; 0 is the stable default (en-US).
+    pub(crate) locale_id: u16,
 }
 
 impl TextFormatKey {
@@ -134,7 +278,23 @@ impl TextFormatKey {
             weight: normalize_weight(weight),
             style: normalize_style(style),
             family_id,
+            locale_id: DEFAULT_LOCALE_ID,
         }
+    }
+
+    /// Locale-normalized copy of this key; unknown/invalid tags fall back to en-US.
+    pub(crate) fn with_locale(mut self, locale: Option<&str>) -> Self {
+        self.locale_id = TextLocale::from_tag(locale).id();
+        self
+    }
+
+    /// Default style key for a target locale (default bytes are unchanged).
+    pub(crate) fn for_locale(dpi: u32, locale: Option<&str>) -> Self {
+        Self::for_dpi(dpi).with_locale(locale)
+    }
+
+    pub(crate) fn locale(self) -> TextLocale {
+        TextLocale::from_id(self.locale_id)
     }
 
     /// Default typography for a DPI: Segoe UI, 13.0px, weight 400, upright.
@@ -413,15 +573,30 @@ pub(crate) struct WidthCacheStats {
     pub(crate) bypasses: u64,
 }
 
+/// Locale default uses the locale's offline primary font; an explicit interned
+/// family override always wins for non-default family ids.
+fn effective_font_family<'a>(
+    locale: TextLocale,
+    family_id: u16,
+    families: &'a FontFamilyRegistry,
+) -> &'a str {
+    if family_id == DEFAULT_FAMILY_ID {
+        locale.primary_font()
+    } else {
+        families.name(family_id)
+    }
+}
+
 fn build_text_format_with_family(
     factory: &IDWriteFactory,
     key: &TextFormatKey,
     family: &str,
+    locale: &str,
 ) -> Option<IDWriteTextFormat> {
     unsafe {
         let scale = (key.dpi as f32 / 96.0).clamp(0.75, 4.0);
         let family_wide = wide(family);
-        let locale_wide = wide("zh-cn");
+        let locale_wide = wide(locale);
         let format = factory
             .CreateTextFormat(
                 PCWSTR::from_raw(family_wide.as_ptr()),
@@ -524,6 +699,12 @@ impl TextFormatCache {
         self.format(TextFormatKey::for_dpi_f32(dpi))
     }
 
+    /// Cached default format for an explicit BCP-47 locale (None -> en-US).
+    #[allow(dead_code)]
+    pub(crate) fn format_for_locale(&self, dpi: u32, locale: Option<&str>) -> Option<IDWriteTextFormat> {
+        self.format(TextFormatKey::for_locale(dpi, locale))
+    }
+
     /// Cached format for a full style key (proposal 34).
     pub(crate) fn format(&self, key: TextFormatKey) -> Option<IDWriteTextFormat> {
         if let Some(format) = self.formats.borrow_mut().get(&key) {
@@ -531,7 +712,9 @@ impl TextFormatCache {
         }
         let format = {
             let families = self.families.borrow();
-            build_text_format_with_family(&self.factory, &key, families.name(key.family_id))?
+            let locale = key.locale();
+            let family = effective_font_family(locale, key.family_id, &families);
+            build_text_format_with_family(&self.factory, &key, family, locale.bcp47())?
         };
         self.formats.borrow_mut().insert(key, format.clone());
         Some(format)
@@ -562,6 +745,17 @@ impl TextFormatCache {
             key.family_id = self.intern_family(family);
         }
         TextFormatKey::new(key.dpi, key.size_tenths, key.weight, key.style, key.family_id)
+    }
+
+    /// Like `style_key`, but attests the target locale as an extra cache dimension.
+    #[allow(dead_code)]
+    pub(crate) fn style_key_for_locale(
+        &self,
+        dpi: u32,
+        style: TextStyleOverride<'_>,
+        locale: Option<&str>,
+    ) -> TextFormatKey {
+        self.style_key(dpi, style).with_locale(locale)
     }
 
     /// Shaped `IDWriteTextLayout` for `text` in a `max_width` x `max_height`
@@ -1386,5 +1580,97 @@ mod tests {
         let stats = cache.width_cache_stats();
         assert_eq!((stats.hits, stats.misses, stats.bypasses), (0, 0, 0));
         assert_eq!(cache.layout_len(), 0);
+    }
+
+    #[test]
+    fn text_locale_normalizes_bcp47_and_offline_fallback_stacks() {
+        assert_eq!(normalize_text_locale(None), "en-US");
+        assert_eq!(normalize_text_locale(Some("")), "en-US");
+        assert_eq!(normalize_text_locale(Some("ja-jp")), "ja-JP");
+        assert_eq!(normalize_text_locale(Some("ja_JP")), "ja-JP");
+        assert_eq!(normalize_text_locale(Some("JA")), "ja-JP");
+        assert_eq!(normalize_text_locale(Some("en_us")), "en-US");
+        assert_eq!(normalize_text_locale(Some("zh-cn")), "zh-CN");
+        assert_eq!(normalize_text_locale(Some("zh_Hans_CN")), "zh-CN");
+        assert_eq!(normalize_text_locale(Some("zh-Hant-TW")), "zh-TW");
+        assert_eq!(normalize_text_locale(Some("zh-HK")), "zh-TW");
+        assert_eq!(normalize_text_locale(Some("zh-SG")), "zh-CN");
+        assert_eq!(normalize_text_locale(Some("fr-FR")), "en-US");
+        assert_eq!(normalize_text_locale(Some("not a locale")), "en-US");
+
+        let en = text_locale_font_fallbacks(Some("en-US"));
+        let ja = text_locale_font_fallbacks(Some("ja-jp"));
+        let zh = text_locale_font_fallbacks(Some("zh-cn"));
+        let tw = text_locale_font_fallbacks(Some("zh-Hant-TW"));
+        assert_eq!(en[0], "Segoe UI");
+        assert_eq!(ja[0], "Yu Gothic UI");
+        assert_eq!(ja[1], "Meiryo");
+        assert_eq!(zh[0], "Microsoft YaHei UI");
+        assert_eq!(tw[0], "Microsoft JhengHei UI");
+        for stack in [en, ja, zh, tw] {
+            for expected in [
+                "Segoe UI",
+                "Yu Gothic UI",
+                "Meiryo",
+                "Microsoft YaHei UI",
+                "Microsoft JhengHei UI",
+            ] {
+                assert!(stack.contains(&expected), "locale stack missing {expected}");
+            }
+            assert!(stack.iter().all(|font| !font.contains("http") && !font.contains("://")));
+        }
+        assert_eq!(TextLocale::from_tag(Some("ja-JP")).bcp47(), "ja-JP");
+        assert_eq!(TextLocale::from_tag(Some("ja-JP")).id(), 1);
+        assert_eq!(TextLocale::from_id(1), TextLocale::JaJp);
+        assert_eq!(TextLocale::from_id(9_999), TextLocale::EnUs);
+    }
+
+    #[test]
+    fn text_format_key_locale_dimension_preserves_default_key() {
+        let base = TextFormatKey::for_dpi(96);
+        assert_eq!(base, TextFormatKey::new(96, 130, 400, 0, 0));
+        assert_eq!(base.locale_id, DEFAULT_LOCALE_ID);
+        assert_eq!(base.locale(), TextLocale::EnUs);
+        assert_eq!(base.with_locale(Some("en-US")), base);
+        assert_eq!(base.with_locale(Some("fr-FR")), base);
+        let ja = base.with_locale(Some("ja-JP"));
+        let zh = base.with_locale(Some("zh_cn"));
+        let tw = base.with_locale(Some("zh-Hant-TW"));
+        assert_ne!(ja, base);
+        assert_ne!(zh, base);
+        assert_ne!(tw, base);
+        assert_ne!(ja, zh);
+        assert_ne!(zh, tw);
+        assert_eq!(ja.with_locale(Some("ja-jp")), ja);
+        assert_eq!(TextFormatKey::for_locale(96, Some("zh-CN")), zh);
+        assert_eq!(TextFormatKey::for_locale(96, None), base);
+        assert!(std::mem::size_of::<TextFormatKey>() <= 32);
+    }
+
+    #[test]
+    fn effective_font_family_selects_locale_primary_and_honours_explicit_family() {
+        let mut families = FontFamilyRegistry::new();
+        let default_family = DEFAULT_FAMILY_ID;
+        assert_eq!(
+            effective_font_family(TextLocale::EnUs, default_family, &families),
+            "Segoe UI"
+        );
+        assert_eq!(
+            effective_font_family(TextLocale::JaJp, default_family, &families),
+            "Yu Gothic UI"
+        );
+        assert_eq!(
+            effective_font_family(TextLocale::ZhCn, default_family, &families),
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(
+            effective_font_family(TextLocale::ZhTw, default_family, &families),
+            "Microsoft JhengHei UI"
+        );
+        let explicit = families.intern("Consolas");
+        assert_eq!(
+            effective_font_family(TextLocale::JaJp, explicit, &families),
+            "Consolas"
+        );
     }
 }
