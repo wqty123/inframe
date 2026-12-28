@@ -9,6 +9,7 @@ import {
   type AcpHandoff,
 } from './acp.js';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
+import { InframeSettingsStore } from './settings.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 import { openSqliteStoresInParallel } from './sqlite-startup.js';
@@ -18,13 +19,17 @@ function argValue(name: string): string | undefined {
 }
 
 const useStdio = process.argv.includes('--stdio');
-const permissionModeText = argValue('permission-mode') ?? process.env.INFRAME_PERMISSION_MODE ?? 'confirm_writes';
-if (!['read_only', 'confirm_writes', 'full_access'].includes(permissionModeText)) {
-  throw new Error(`invalid permission mode: ${permissionModeText}`);
+// Round70: load the local settings source once; CLI/env still win at startup.
+const settingsStore = new InframeSettingsStore({ env: process.env });
+const settingsAtStart = settingsStore.snapshot().settings;
+const explicitPermissionMode = argValue('permission-mode') ?? process.env.INFRAME_PERMISSION_MODE;
+if (explicitPermissionMode !== undefined && !['read_only', 'confirm_writes', 'full_access'].includes(explicitPermissionMode)) {
+  throw new Error(`invalid permission mode: ${explicitPermissionMode}`);
 }
+const permissionModeText = explicitPermissionMode ?? settingsAtStart.permissionMode;
 const permissionMode = permissionModeText as 'read_only' | 'confirm_writes' | 'full_access';
-const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT;
-const port = portText ? Number(portText) : 39271;
+const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT ?? String(settingsAtStart.httpPort);
+const port = Number(portText);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error(`invalid MCP port: ${portText}`);
 }
@@ -40,8 +45,7 @@ const { ledger, spatialLayerFS } = await openSqliteStoresInParallel(
 
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
-  ...(process.env.INFRAME_REFLEX_INK === '0' ? { reflexInk: false } : {}),
-  ...(process.env.INFRAME_GAZE === '0' ? { gaze: false } : {}),
+  settingsStore,
   runtime: {
     permissionMode,
     ledger,
@@ -56,6 +60,9 @@ if (useStdio) {
   console.error('inframe Layer1 MCP runtime listening on stdio');
 } else {
   console.error(`inframe Layer1 MCP runtime listening at ${handle.url}`);
+  if (handle.settingsUrl) {
+    console.error(`inframe settings page (on-demand loopback): ${handle.settingsUrl}`);
+  }
 }
 
 // ACP agent Job Object wiring (issue #89 P2 / original #86): when the operator

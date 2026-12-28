@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createServer, type Server as NodeHttpServer } from 'node:http';
+import { createServer, type IncomingMessage, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
@@ -17,6 +17,8 @@ import {
   isAllowedLoopbackOrigin,
 } from './bridge.js';
 import type { ObserveProfileTimings } from './bridge.js';
+import { InframeSettingsStore } from './settings.js';
+import { handleInframeSettingsRequest, type InframeSettingsStatusProvider } from './settings-http.js';
 import type {
   ActionOp,
   ChildSessionControlResult,
@@ -129,6 +131,27 @@ export function isAllowedStrictIPv4LoopbackOrigin(originHeader: string | undefin
   const match = /^https?:\/\/([^/?#]+)/i.exec(originHeader.trim());
   if (!match?.[1]) return false;
   return isStrictIPv4LoopbackAuthority(match[1]);
+}
+
+/**
+ * Round70: settings routes are stricter than the MCP bridge. Host must be a literal
+ * IPv4 loopback authority and any browser Origin must exactly match this server's
+ * http://127.0.0.1:<port> origin. Non-browser clients may omit Origin. Cross-site
+ * Sec-Fetch-Site is rejected as defense in depth (CSRF).
+ */
+export function isSameOriginSettingsRequest(req: IncomingMessage): boolean {
+  const host = String(req.headers.host ?? '').trim();
+  if (!isStrictIPv4LoopbackAuthority(host)) return false;
+  const rawOrigin = req.headers.origin;
+  if (Array.isArray(rawOrigin) && rawOrigin.length > 1) return false;
+  const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+  if (origin !== undefined) {
+    if (origin.trim().toLowerCase() !== `http://${host.toLowerCase()}`) return false;
+  }
+  const rawSite = req.headers['sec-fetch-site'];
+  const site = Array.isArray(rawSite) ? rawSite[0] : rawSite;
+  if (site !== undefined && site !== 'same-origin' && site !== 'none') return false;
+  return true;
 }
 
 /** JSON-shaped driver used by MCP clients, which cannot pass function closures over the wire. */
@@ -2390,6 +2413,10 @@ export interface InframeMcpHttpServerOptions extends InframeMcpServerOptions {
   readonly responseMode?: 'auto' | 'sse' | 'json';
   readonly manageRuntime?: boolean;
   readonly maxRequestBodySize?: number;
+  /** Round70: local persistent settings source; defaults to ~/.inframe/settings.json. */
+  readonly settingsStore?: InframeSettingsStore;
+  /** Round70: in-memory status snapshot for the settings page (no hot-path RPC). */
+  readonly getSettingsRuntimeStatus?: InframeSettingsStatusProvider;
 }
 
 export interface InframeMcpHttpServerHandle {
@@ -2399,6 +2426,8 @@ export interface InframeMcpHttpServerHandle {
   readonly port: number;
   readonly path: `/${string}`;
   readonly url: string;
+  /** Round70: on-demand loopback settings page URL (never auto-opened). */
+  readonly settingsUrl: string;
   close(): Promise<void>;
 }
 
@@ -2435,17 +2464,51 @@ export async function startInframeMcpHttpServer(
   const nodeHandler = toNodeHandler(mcpHandler, {
     ...(options.maxRequestBodySize ? { maxRequestBodySize: options.maxRequestBodySize } : {}),
   });
+  const settingsStore = options.settingsStore ?? new InframeSettingsStore({ env: process.env });
+  const getSettingsRuntimeStatus: InframeSettingsStatusProvider = options.getSettingsRuntimeStatus ?? (() => {
+    const state = runtime.getState();
+    return {
+      daemon: {
+        state,
+        health: state === 'ACTIVE' ? 'active' : 'inactive',
+        detail: 'runtime lifecycle state (daemon RPC health not polled on page load)',
+      },
+      activeOverlays: runtime.overlay.activeCount(),
+      activeOverlaysSampledAt: Date.now(),
+      recentSla: [],
+    };
+  });
 
   const server = createServer((req, res) => {
     void (async () => {
       try {
         const requestUrl = new URL(req.url ?? '/', `http://${host}`);
-        if (requestUrl.pathname !== path) {
+        const pathname = requestUrl.pathname;
+        const isMcpRoute = pathname === path;
+        const isSettingsRoute = pathname === '/settings' || pathname === '/api/settings';
+        if (!isMcpRoute && !isSettingsRoute) {
           writeJsonError(res, 404, 'not_found');
           return;
         }
         if (!isStrictIPv4LoopbackAuthority(req.headers.host ?? '')) {
           writeJsonError(res, 403, 'forbidden_host');
+          return;
+        }
+        if (isSettingsRoute) {
+          if (!isSameOriginSettingsRequest(req)) {
+            writeJsonError(res, 403, 'forbidden_origin');
+            return;
+          }
+          await handleInframeSettingsRequest(req, res, {
+            store: settingsStore,
+            mcpPath: path,
+            getMcpEndpoint: () => {
+              const bound = server.address();
+              const boundPort = bound && typeof bound !== 'string' ? bound.port : port;
+              return `http://${host}:${boundPort}${path}`;
+            },
+            getRuntimeStatus: getSettingsRuntimeStatus,
+          });
           return;
         }
         const origin = req.headers.origin;
@@ -2497,6 +2560,7 @@ export async function startInframeMcpHttpServer(
     port: address.port,
     path,
     url: `http://${host}:${address.port}${path}`,
+    settingsUrl: `http://${host}:${address.port}/settings`,
     close,
   };
 }

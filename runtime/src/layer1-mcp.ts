@@ -15,6 +15,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
+import { InframeSettingsStore } from './settings.js';
 
 function isBareCommand(executable: string): boolean {
   return !/[\\/]/.test(executable);
@@ -238,6 +239,10 @@ export interface Layer1McpRuntimeOptions {
   /** Automatic L0 glints/cognitive hints; validation harnesses disable for deterministic pixels. */
   readonly reflexInk?: boolean;
   readonly gaze?: boolean;
+  /** Round70: override/initial value for the gaze sidecar (settings/env apply when omitted). */
+  readonly gazeSidecarEnabled?: boolean;
+  /** Round70: injectable local persisted settings store (tests / custom data dir). */
+  readonly settingsStore?: InframeSettingsStore;
   readonly runtime?: InframeRuntimeOptions;
   readonly client?: WindowsLayer1IpcClientOptions;
   readonly server?: Omit<InframeMcpServerOptions, 'actionDriver' | 'paintSink'>;
@@ -256,6 +261,10 @@ export interface Layer1McpRuntimeHandle {
   readonly connector: Layer1RuntimeConnector;
   readonly transport: 'http' | 'stdio';
   readonly url?: string;
+  /** Round70: on-demand loopback settings page URL (HTTP transport only). */
+  readonly settingsUrl?: string;
+  /** Round70: local persistent settings source (in-memory snapshot + change seam). */
+  readonly settingsStore: InframeSettingsStore;
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
   /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
@@ -275,7 +284,16 @@ export async function startLayer1McpRuntime(
     LOCAL_SLA_OBSERVATION_RING_CAPACITY,
   );
   const callerLocalSlaObserver = options.server?.onLocalSlaObservation;
-  const runtime = new InframeRuntime(options.runtime);
+  // Round70: one cached settings load at startup; env still overrides the file.
+  const settingsStore = options.settingsStore ?? new InframeSettingsStore({ env: process.env });
+  const initialSettings = settingsStore.snapshot().settings;
+  const gazeEnabled = options.gaze ?? initialSettings.gazeEnabled;
+  const reflexInkEnabled = options.reflexInk ?? initialSettings.reflexInkEnabled;
+  const sidecarEnabled = options.gazeSidecarEnabled ?? initialSettings.gazeSidecarEnabled;
+  const runtime = new InframeRuntime({
+    ...options.runtime,
+    permissionMode: options.runtime?.permissionMode ?? initialSettings.permissionMode,
+  });
   await runtime.start();
   const client = new WindowsLayer1IpcClient(options.client);
   // Independent background connection (issue #93): the daemon accepts concurrent pipe
@@ -286,8 +304,8 @@ export async function startLayer1McpRuntime(
   const connector = new Layer1RuntimeConnector(runtime, client, {
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.observe !== undefined ? { observe: options.observe } : {}),
-    ...(options.reflexInk !== undefined ? { reflexInk: options.reflexInk } : {}),
-    ...(options.gaze !== undefined ? { gaze: options.gaze } : {}),
+    reflexInk: reflexInkEnabled,
+    gaze: gazeEnabled,
   }, backgroundClient);
   runtime.setSpatialOverlayListener(async (op) => {
     // Listener failures must not escape as unhandled rejections out of the runtime's
@@ -301,7 +319,8 @@ export async function startLayer1McpRuntime(
   });
   let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
   let gazeSidecar: GazeSidecar | null = null;
-  const sidecarDisabled = process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
+  const sidecarDisabled = !gazeEnabled || !sidecarEnabled
+    || process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
   try {
     if (options.validateConnection ?? true) {
       await client.aiStatus();
@@ -420,6 +439,26 @@ export async function startLayer1McpRuntime(
       transportHandle = await startInframeMcpHttpServer(runtime, {
         ...serverOptions,
         manageRuntime: false,
+        settingsStore,
+        getSettingsRuntimeStatus: () => {
+          const state = runtime.getState();
+          return {
+            daemon: {
+              state,
+              health: state === 'ACTIVE' ? 'active' as const : 'inactive' as const,
+              detail: 'runtime lifecycle state (daemon IPC health not polled on page load)',
+            },
+            activeOverlays: runtime.overlay.activeCount(),
+            activeOverlaysSampledAt: Date.now(),
+            recentSla: localSlaObservations.snapshot().slice(-8).map((observation) => ({
+              tool: observation.tool,
+              startedAt: observation.startedAt,
+              elapsedMs: observation.elapsedMs,
+              withinLocalSla: observation.withinLocalSla,
+              withinHardSla: observation.withinHardSla,
+            })),
+          };
+        },
         ...(options.host !== undefined ? { host: options.host } : {}),
         ...(options.port !== undefined ? { port: options.port } : {}),
         ...(options.path !== undefined ? { path: options.path } : {}),
@@ -460,6 +499,8 @@ export async function startLayer1McpRuntime(
     connector,
     transport,
     ...(transportHandle && 'url' in transportHandle ? { url: transportHandle.url } : {}),
+    ...(transportHandle && 'settingsUrl' in transportHandle ? { settingsUrl: transportHandle.settingsUrl } : {}),
+    settingsStore,
     localSlaObservations,
     get captureStreamSummary() {
       return connector.captureStreamSummary;
