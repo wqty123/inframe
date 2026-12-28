@@ -1001,15 +1001,43 @@ export function splitSpotlightBudget(total: number): SpotlightBudget {
 
 const SPOTLIGHT_WINDOW_ROLES: ReadonlySet<string> = new Set(['window', 'document', 'pane']);
 
+interface SpotlightKindInfo {
+  readonly role: string | undefined;
+  readonly patterns: readonly string[];
+  readonly windowContainer: boolean;
+}
+
+const SPOTLIGHT_KIND_CACHE_LIMIT = 256;
+const SPOTLIGHT_KIND_CACHE = new Map<string, SpotlightKindInfo>();
+const NON_UIA_KIND_INFO: SpotlightKindInfo = {
+  role: undefined,
+  patterns: Object.freeze([]),
+  windowContainer: false,
+};
+
+/** Per-kind role/pattern/window classification is pure; cache it across observes. */
+function spotlightKindInfo(kind: string): SpotlightKindInfo {
+  if (!kind.startsWith('uia.')) return NON_UIA_KIND_INFO;
+  const cached = SPOTLIGHT_KIND_CACHE.get(kind);
+  if (cached !== undefined) return cached;
+  const roleText = kind.slice(4).trim().toLowerCase();
+  const role = roleText.length > 0 ? roleText : undefined;
+  const info: SpotlightKindInfo = {
+    role,
+    patterns: role === undefined ? EMPTY_SPOTLIGHT_PATTERNS : supportedPatternsFor(role),
+    windowContainer: role !== undefined && SPOTLIGHT_WINDOW_ROLES.has(role),
+  };
+  if (SPOTLIGHT_KIND_CACHE.size >= SPOTLIGHT_KIND_CACHE_LIMIT) SPOTLIGHT_KIND_CACHE.clear();
+  SPOTLIGHT_KIND_CACHE.set(kind, info);
+  return info;
+}
+
 function roleFromKind(kind: string): string | undefined {
-  if (!kind.startsWith('uia.')) return undefined;
-  const role = kind.slice(4).trim().toLowerCase();
-  return role.length > 0 ? role : undefined;
+  return spotlightKindInfo(kind).role;
 }
 
 function isWindowContainerKind(kind: string): boolean {
-  const role = roleFromKind(kind);
-  return role !== undefined && SPOTLIGHT_WINDOW_ROLES.has(role);
+  return spotlightKindInfo(kind).windowContainer;
 }
 
 /**
@@ -1041,8 +1069,10 @@ const UIA_ACTION_PATTERNS: Readonly<Record<string, readonly string[]>> = {
   list: ['SelectionItem'],
 };
 
+const EMPTY_SPOTLIGHT_PATTERNS: readonly string[] = Object.freeze([]);
+
 function supportedPatternsFor(role: string): readonly string[] {
-  return UIA_ACTION_PATTERNS[role] ?? [];
+  return UIA_ACTION_PATTERNS[role] ?? EMPTY_SPOTLIGHT_PATTERNS;
 }
 
 function rectArea(rect: Rect): number {
@@ -1158,24 +1188,39 @@ interface WindowGroup {
 }
 
 function processLabelFromObjectId(objectId: string): string | undefined {
-  const match = /^uia:(\d+):/.exec(objectId);
-  if (!match || !match[1]) return undefined;
-  return 'pid:' + match[1];
+  if (!objectId.startsWith('uia:')) return undefined;
+  let end = 4;
+  while (end < objectId.length) {
+    const code = objectId.charCodeAt(end);
+    if (code < 48 || code > 57) break;
+    end += 1;
+  }
+  if (end === 4 || objectId.charCodeAt(end) !== 58) return undefined;
+  return 'pid:' + objectId.slice(4, end);
 }
 
 function groupWindows(objects: readonly SpatialObject[]): WindowGroup[] {
   const byHwnd = new Map<number, WindowGroup>();
+  let activeHwnd: number | undefined;
+  let activeGroup: WindowGroup | undefined;
   for (const object of objects) {
     if (object.source === 'overlay' || !finiteNumber(object.hwnd)) continue;
     const hwnd = object.hwnd;
-    let group = byHwnd.get(hwnd);
-    if (!group) {
-      group = { hwnd };
-      byHwnd.set(hwnd, group);
+    let group = activeGroup;
+    if (group === undefined || activeHwnd !== hwnd) {
+      group = byHwnd.get(hwnd);
+      if (!group) {
+        group = { hwnd };
+        byHwnd.set(hwnd, group);
+      }
+      activeHwnd = hwnd;
+      activeGroup = group;
     }
     const app = processLabelFromObjectId(object.objectId);
     if (app) group.app = app;
-    if (/^uia\.(window|document)$/i.test(object.kind)) {
+    const kindInfo = spotlightKindInfo(object.kind);
+    if ((kindInfo.role === 'window' || kindInfo.role === 'document')
+      && /^uia\.(window|document)$/i.test(object.kind)) {
       if (!group.windowBox || rectArea(object.box) > rectArea(group.windowBox)) {
         group.windowBox = object.box;
         group.title = object.label;
@@ -1242,6 +1287,9 @@ function sortByDistance<T extends { readonly box: Rect; readonly id: string }>(
   x: number | undefined,
   y: number | undefined,
 ): T[] {
+  // Without a focus point every distance is Infinity and the old comparator
+  // returned NaN (all equal), so the stable sort is exactly the input order.
+  if (x === undefined || y === undefined) return [...items];
   const distanceOf = (item: T): number =>
     x !== undefined && y !== undefined ? distanceToRect(item.box, x, y) : Number.POSITIVE_INFINITY;
   return [...items].sort((a, b) => {
@@ -1350,8 +1398,12 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
   const groups = groupWindows(spatialObjects);
 
   let windowCandidate: SceneCandidate | undefined;
-  for (const candidate of candidates) {
-    if (!isWindowContainerKind(candidate.kind)) continue;
+  const candidateKindInfos = new Array<SpotlightKindInfo>(candidates.length);
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index] as SceneCandidate;
+    const kindInfo = spotlightKindInfo(candidate.kind);
+    candidateKindInfos[index] = kindInfo;
+    if (!kindInfo.windowContainer) continue;
     if (!windowCandidate || rectArea(candidate.box) > rectArea(windowCandidate.box)) windowCandidate = candidate;
   }
   const mainGroup = input.hwnd !== undefined ? groups.find((group) => group.hwnd === input.hwnd) : undefined;
@@ -1371,42 +1423,54 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
 
   const containerBox = input.focus.resolvedCandidate?.box;
   const untrustedFlag = input.untrustedScreenText === true ? { untrusted: true as const } : {};
+  const needsCandidateCenter = containerBox !== undefined || windowBox !== undefined;
+  const hasFocusPoint = scopeX !== undefined && scopeY !== undefined;
   const texts: SpotlightText[] = [];
   const controls: SpotlightControl[] = [];
   const landmarkPool: Array<{ landmark: SpotlightLandmark; distance: number; prior: number }> = [];
-  for (const candidate of candidates) {
-    if (isWindowContainerKind(candidate.kind)) continue;
-    const role = roleFromKind(candidate.kind);
-    const patterns = role ? supportedPatternsFor(role) : [];
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index] as SceneCandidate;
+    const kindInfo = candidateKindInfos[index] as SpotlightKindInfo;
+    if (kindInfo.windowContainer) continue;
+    const role = kindInfo.role;
+    const patterns = kindInfo.patterns;
     const actionable = role !== undefined && patterns.length > 0;
     const distance = scopeX !== undefined && scopeY !== undefined
       ? distanceToRect(candidate.box, scopeX, scopeY)
       : Number.POSITIVE_INFINITY;
-    const candidateCenter = rectCenter(candidate.box);
+    let candidateCenterX = 0;
+    let candidateCenterY = 0;
+    if (needsCandidateCenter) {
+      candidateCenterX = candidate.box.x + candidate.box.width / 2;
+      candidateCenterY = candidate.box.y + candidate.box.height / 2;
+    }
     const inContainer = containerBox !== undefined
-      && pointInRect(containerBox, candidateCenter.x, candidateCenter.y);
+      && pointInRect(containerBox, candidateCenterX, candidateCenterY);
     const inFovea = scopeX !== undefined && scopeY !== undefined
       && (distance <= SPOTLIGHT_FOVEA_RADIUS_PX || inContainer || pointInRect(candidate.box, scopeX, scopeY));
     if (actionable && role !== undefined) {
-      const control: SpotlightControl = {
-        id: candidate.id,
-        role,
-        name: candidate.label,
-        supportedPatterns: patterns,
-        box: candidate.box,
-        ...untrustedFlag,
-      };
       if (inFovea) {
-        controls.push(control);
-      } else if (windowBox === undefined || pointInRect(windowBox, candidateCenter.x, candidateCenter.y)) {
+        controls.push({
+          id: candidate.id,
+          role,
+          name: candidate.label,
+          supportedPatterns: patterns,
+          box: candidate.box,
+          ...untrustedFlag,
+        });
+      } else if (windowBox === undefined || pointInRect(windowBox, candidateCenterX, candidateCenterY)) {
         // Quiet-window suppression (issue #114): a control outside the focused window
         // stays a one-line periphery handle, never a parafovea landmark. Only the
         // focused window contributes nearby landmarks.
-        landmarkPool.push({
-          landmark: { id: control.id, role: control.role, label: control.name, box: control.box },
-          distance,
-          prior: candidate.prior ?? 0.5,
-        });
+        // Without a focus point the stable sort is a no-op, so only the first five
+        // landmark slots can survive the later slice; skip allocating the rest.
+        if (hasFocusPoint || landmarkPool.length < 5) {
+          landmarkPool.push({
+            landmark: { id: candidate.id, role, label: candidate.label, box: candidate.box },
+            distance,
+            prior: candidate.prior ?? 0.5,
+          });
+        }
       }
       continue;
     }
@@ -1417,12 +1481,14 @@ export function buildAttentionSpotlight(input: AttentionSpotlightInput): Attenti
     }
   }
 
-  landmarkPool.sort((a, b) => {
-    const delta = a.distance - b.distance;
-    if (delta !== 0) return delta;
-    if (a.prior !== b.prior) return b.prior - a.prior;
-    return a.landmark.id < b.landmark.id ? -1 : a.landmark.id > b.landmark.id ? 1 : 0;
-  });
+  if (scopeX !== undefined && scopeY !== undefined && landmarkPool.length > 1) {
+    landmarkPool.sort((a, b) => {
+      const delta = a.distance - b.distance;
+      if (delta !== 0) return delta;
+      if (a.prior !== b.prior) return b.prior - a.prior;
+      return a.landmark.id < b.landmark.id ? -1 : a.landmark.id > b.landmark.id ? 1 : 0;
+    });
+  }
   const landmarks = landmarkPool.slice(0, 5).map((entry) => entry.landmark);
 
   const windowSkeleton: SpotlightWindowSkeleton = {
