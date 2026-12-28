@@ -842,6 +842,29 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_excludes_own_session_for_zero_and_one_without_baseline_help() {
+        for own in [0_u32, 1_u32] {
+            let mut supervisor = ChildSessionSupervisor::new(ChildSessionSupervisorConfig::default());
+            // Deliberately no baseline: the own-session filter must do this work.
+            supervisor.launch_started(0, &[], Some(own));
+            assert_eq!(
+                supervisor.tick(1, &[obs(own, true)]),
+                None,
+                "own session {own} must not attach even when it is not in the baseline",
+            );
+            let id = fresh_session(&[own]);
+            assert_ne!(id, own);
+            assert!(
+                matches!(
+                    supervisor.tick(2, &[obs(own, true), obs(id, true)]),
+                    Some(ChildSessionSupervisorEvent::Attach(ref evidence)) if evidence.session_id == id,
+                ),
+                "a newer non-own active session attaches for own session {own}",
+            );
+        }
+    }
+
+    #[test]
     fn supervisor_keepalive_recovers_then_degrades_to_reconnect_exhausted() {
         let config = ChildSessionSupervisorConfig {
             tick_interval_ms: 10,
@@ -911,18 +934,18 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
         assert_eq!(runtime.enable_with_opt_in(opt_in).unwrap(), ChildSessionBackendPhase::Ready);
         assert_eq!(*events.lock().unwrap(), vec!["enable", "reprobe"]);
-        // Seed the launch-snapshot baseline: session 1 is pre-existing evidence, not
-        // a newly attached child. The old test accidentally relied on the host's
-        // current session id being 1 to filter it out.
-        kit.set_sessions(&[obs(1, true)]);
+        // Use the runner's actual own session for the pre-launch baseline and
+        // snapshot. It is 1 on a desktop host but may be Session 0 on CI.
+        let own = current_session_id().unwrap_or(1);
+        let id = fresh_session(&[own]);
+        kit.set_sessions(&[obs(own, true)]);
         runtime.request_launch(opt_in).unwrap();
         assert_eq!(*events.lock().unwrap(), vec!["enable", "reprobe", "launch"]);
         assert_eq!(kit.probe_calls.load(Ordering::Relaxed), 1);
         assert_eq!(runtime.phase(), ChildSessionBackendPhase::Launching);
 
-        let id = fresh_session(&[]);
         assert_eq!(
-            runtime.tick_with_snapshot(50, &[obs(1, true), obs(id, true)]),
+            runtime.tick_with_snapshot(50, &[obs(own, true), obs(id, true)]),
             Some(ChildSessionSupervisorEvent::Attach(SessionAttachEvidence {
                 session_id: id, active: true, new_since_launch: true,
             })),
@@ -973,21 +996,22 @@ mod tests {
         let port = RecordingPort::new(ready_classification(), Ok(()));
         let events = Arc::clone(&port.events);
         let mut runtime = runtime_with_port(ready_classification(), port, &kit);
-        // Session 1 is the pre-launch baseline on any runner (it used to be
-        // filtered only when the host's own session id happened to be 1).
-        kit.set_sessions(&[obs(1, true)]);
+        // The actual own session may be Session 0 on CI; seed it as the
+        // pre-launch baseline and keep it in every snapshot.
+        let own = current_session_id().unwrap_or(1);
+        let id = fresh_session(&[own]);
+        kit.set_sessions(&[obs(own, true)]);
         runtime.request_launch(ChildSessionLaunchOptIn { child_session: true, accept_unverified_sku: false }).unwrap();
-        let id = fresh_session(&[]);
         assert!(matches!(
-            runtime.tick_with_snapshot(10, &[obs(1, true), obs(id, true)]),
+            runtime.tick_with_snapshot(10, &[obs(own, true), obs(id, true)]),
             Some(ChildSessionSupervisorEvent::Attach(_)),
         ));
-        assert_eq!(runtime.tick_with_snapshot(20, &[obs(1, true), obs(id, false)]), Some(ChildSessionSupervisorEvent::Keepalive(false)));
+        assert_eq!(runtime.tick_with_snapshot(20, &[obs(own, true), obs(id, false)]), Some(ChildSessionSupervisorEvent::Keepalive(false)));
         assert_eq!(runtime.phase(), ChildSessionBackendPhase::Degraded);
-        assert_eq!(runtime.tick_with_snapshot(25, &[obs(1, true), obs(id, true)]), Some(ChildSessionSupervisorEvent::Keepalive(true)));
+        assert_eq!(runtime.tick_with_snapshot(25, &[obs(own, true), obs(id, true)]), Some(ChildSessionSupervisorEvent::Keepalive(true)));
         assert_eq!(runtime.phase(), ChildSessionBackendPhase::Active);
-        assert_eq!(runtime.tick_with_snapshot(35, &[obs(1, true), obs(id, false)]), Some(ChildSessionSupervisorEvent::Keepalive(false)));
-        assert_eq!(runtime.tick_with_snapshot(40, &[obs(1, true)]), Some(ChildSessionSupervisorEvent::ReconnectExhausted));
+        assert_eq!(runtime.tick_with_snapshot(35, &[obs(own, true), obs(id, false)]), Some(ChildSessionSupervisorEvent::Keepalive(false)));
+        assert_eq!(runtime.tick_with_snapshot(40, &[obs(own, true)]), Some(ChildSessionSupervisorEvent::ReconnectExhausted));
         assert_eq!(runtime.phase(), ChildSessionBackendPhase::Fallback);
         assert_eq!(events.lock().unwrap().iter().filter(|e| e.as_str() == "shutdown").count(), 1);
         assert!(runtime.shutdown("round61 test shutdown"));
