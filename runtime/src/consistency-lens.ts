@@ -855,14 +855,22 @@ function consistencySemantics(
   };
 }
 
-function hoverEvidenceParameters(discrepancy: ConsistencyDiscrepancy): Record<string, number | string | boolean> {
+/**
+ * Shared hover-evidence semantics. An optional pre-serialized hoverEvidenceJson
+ * is reused when present (Proposal 67) so composite callers serialize once;
+ * callers that omit it keep the original JSON.stringify fallback.
+ */
+function hoverEvidenceParameters(
+  discrepancy: ConsistencyDiscrepancy,
+  hoverEvidenceJson?: string,
+): Record<string, number | string | boolean> {
   return {
     consistency: 'hover-evidence',
     discrepancyId: discrepancy.discrepancyId,
     discrepancyKind: discrepancy.kind,
     subjectKey: discrepancy.subjectKey,
     hoverOnly: true,
-    hoverEvidence: JSON.stringify(discrepancy.hoverEvidence),
+    hoverEvidence: hoverEvidenceJson ?? JSON.stringify(discrepancy.hoverEvidence),
   };
 }
 
@@ -876,9 +884,10 @@ function hoverEvidenceParameters(discrepancy: ConsistencyDiscrepancy): Record<st
 export function consistencyUnderlinePaintOps(
   discrepancy: ConsistencyDiscrepancy,
   options: ConsistencyPaintOptions = {},
+  hoverEvidenceJson?: string,
 ): readonly PaintUpsertOp[] {
   const resolved = resolvePaintOptions(options);
-  const hoverEvidenceJson = JSON.stringify(discrepancy.hoverEvidence);
+  const serializedHoverEvidence = hoverEvidenceJson ?? JSON.stringify(discrepancy.hoverEvidence);
   const ops: PaintUpsertOp[] = [];
   for (const claim of discrepancy.claims) {
     const height = Math.min(resolved.thickness, Math.max(1, claim.bounds.height));
@@ -906,7 +915,7 @@ export function consistencyUnderlinePaintOps(
         discrepancyKind: discrepancy.kind,
         subjectKey: discrepancy.subjectKey,
         hoverOnly: true,
-        hoverEvidence: hoverEvidenceJson,
+        hoverEvidence: serializedHoverEvidence,
       }, claim.bounds),
     });
   }
@@ -922,6 +931,7 @@ export function consistencyUnderlinePaintOps(
 export function consistencyHoverEvidencePaintOps(
   discrepancy: ConsistencyDiscrepancy,
   options: ConsistencyPaintOptions = {},
+  hoverEvidenceJson?: string,
 ): readonly PaintUpsertOp[] {
   if (discrepancy.claims.length === 0) return [];
   const resolved = resolvePaintOptions(options);
@@ -938,7 +948,7 @@ export function consistencyHoverEvidencePaintOps(
     height: evidenceHeight,
   };
   const style: OverlayStyle = { textRgb: resolved.inkRgb, accentRgb: resolved.inkRgb };
-  const hover = hoverEvidenceParameters(discrepancy);
+  const hover = hoverEvidenceParameters(discrepancy, hoverEvidenceJson);
   return [{
     op: 'upsert',
     id: 'consistency:hover-evidence:' + discrepancy.discrepancyId,
@@ -959,9 +969,12 @@ export function consistencyPaintOps(
   discrepancy: ConsistencyDiscrepancy,
   options: ConsistencyPaintOptions = {},
 ): readonly PaintUpsertOp[] {
+  // Proposal 67: serialize the hover evidence exactly once per discrepancy and
+  // share it with both lanes instead of re-stringifying in each helper.
+  const hoverEvidenceJson = JSON.stringify(discrepancy.hoverEvidence);
   return [
-    ...consistencyUnderlinePaintOps(discrepancy, options),
-    ...consistencyHoverEvidencePaintOps(discrepancy, options),
+    ...consistencyUnderlinePaintOps(discrepancy, options, hoverEvidenceJson),
+    ...consistencyHoverEvidencePaintOps(discrepancy, options, hoverEvidenceJson),
   ];
 }
 
