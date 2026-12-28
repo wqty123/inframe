@@ -284,6 +284,248 @@ fn debug_set_ll_hook_swallow_disabled(disabled: bool) {
     LL_HOOK_SWALLOW_KILL_TEST.with(|cell| cell.set(disabled));
 }
 
+/// Low-level-hook latency policy (Gate 1 watchdog, Round66).
+///
+/// Windows removes a low-level hook whose callback stalls past its
+/// `LowLevelHooksTimeout`; these defaults leave a large margin while still
+/// noticing a single severe stall or a short run of slow callbacks.
+pub const LL_HOOK_LATENCY_WARN_MS: u64 = 50;
+pub const LL_HOOK_LATENCY_SEVERE_MS: u64 = 250;
+pub const LL_HOOK_LATENCY_CONSECUTIVE_LIMIT: u32 = 3;
+pub const LL_HOOK_LATENCY_BACKOFF_MS: u64 = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlHookLatencyAction {
+    Normal,
+    Slow,
+    Backoff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlHookLatencySnapshot {
+    pub last_ms: u64,
+    pub max_ms: u64,
+    pub slow_callbacks: u64,
+    pub consecutive_slow: u32,
+    pub backoff_entries: u64,
+    pub backoff_until_ms: u64,
+    pub force_pass_through: bool,
+}
+
+/// Lock-free, allocation-free LL-hook latency watchdog.
+///
+/// Every field is an atomic scalar. The hook callback records its latency in
+/// microseconds; a single severe stall (>250ms by default) or 3 consecutive
+/// slow callbacks (>50ms) arms a short pass-through window. During that window
+/// the hook procs return `CallNextHookEx` unconditionally instead of swallowing
+/// physical input. The existing `INFRAME_DISABLE_LL_HOOK_SWALLOW` kill-switch
+/// remains a separate, earlier branch and the highest priority fail-open path.
+pub struct LlHookLatencyWatchdog {
+    warn_us: u64,
+    severe_us: u64,
+    backoff_us: u64,
+    consecutive_limit: u32,
+    last_ms: AtomicU64,
+    max_ms: AtomicU64,
+    slow_callbacks: AtomicU64,
+    backoff_entries: AtomicU64,
+    consecutive_slow: AtomicU32,
+    backoff_until_us: AtomicU64,
+}
+
+impl LlHookLatencyWatchdog {
+    pub const fn new() -> Self {
+        Self::with_policy_ms(
+            LL_HOOK_LATENCY_WARN_MS,
+            LL_HOOK_LATENCY_SEVERE_MS,
+            LL_HOOK_LATENCY_CONSECUTIVE_LIMIT,
+            LL_HOOK_LATENCY_BACKOFF_MS,
+        )
+    }
+
+    pub const fn with_policy_ms(
+        warn_ms: u64,
+        severe_ms: u64,
+        consecutive_limit: u32,
+        backoff_ms: u64,
+    ) -> Self {
+        Self {
+            warn_us: warn_ms.saturating_mul(1_000),
+            severe_us: severe_ms.saturating_mul(1_000),
+            backoff_us: backoff_ms.saturating_mul(1_000),
+            consecutive_limit: if consecutive_limit == 0 { 1 } else { consecutive_limit },
+            last_ms: AtomicU64::new(0),
+            max_ms: AtomicU64::new(0),
+            slow_callbacks: AtomicU64::new(0),
+            backoff_entries: AtomicU64::new(0),
+            consecutive_slow: AtomicU32::new(0),
+            backoff_until_us: AtomicU64::new(0),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.last_ms.store(0, Ordering::Relaxed);
+        self.max_ms.store(0, Ordering::Relaxed);
+        self.slow_callbacks.store(0, Ordering::Relaxed);
+        self.backoff_entries.store(0, Ordering::Relaxed);
+        self.consecutive_slow.store(0, Ordering::Relaxed);
+        self.backoff_until_us.store(0, Ordering::Relaxed);
+    }
+
+    /// True while the short pass-through window is armed. Expiry clears the
+    /// window and the slow streak so normal swallowing can resume cleanly.
+    #[inline]
+    pub fn is_backoff_active(&self, now_us: u64) -> bool {
+        let mut until = self.backoff_until_us.load(Ordering::Acquire);
+        loop {
+            if until == 0 {
+                return false;
+            }
+            if now_us < until {
+                return true;
+            }
+            match self.backoff_until_us.compare_exchange(
+                until,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.consecutive_slow.store(0, Ordering::Relaxed);
+                    return false;
+                }
+                Err(latest) => until = latest,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_backoff_active_ms(&self, now_ms: u64) -> bool {
+        self.is_backoff_active(now_ms.saturating_mul(1_000))
+    }
+
+    fn arm_backoff(&self, now_us: u64) {
+        let deadline = now_us.saturating_add(self.backoff_us);
+        let previous = self.backoff_until_us.fetch_max(deadline, Ordering::AcqRel);
+        if previous == 0 {
+            self.backoff_entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one completed hook callback. All thresholds compare strictly:
+    /// exactly 50ms / 250ms is not over. The streak is cleared on a fast call;
+    /// slow candidates are still measured after a rejected attempt (no early
+    /// break) so a later small callback cannot leave a stale backoff armed.
+    pub fn record_callback_us(&self, duration_us: u64, now_us: u64) -> LlHookLatencyAction {
+        self.is_backoff_active(now_us);
+        let duration_ms = duration_us.saturating_add(999) / 1_000;
+        self.last_ms.store(duration_ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(duration_ms, Ordering::Relaxed);
+        if duration_us > self.warn_us {
+            self.slow_callbacks.fetch_add(1, Ordering::Relaxed);
+            let streak = self
+                .consecutive_slow
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if duration_us > self.severe_us || streak >= self.consecutive_limit {
+                self.consecutive_slow.store(0, Ordering::Relaxed);
+                self.arm_backoff(now_us);
+                return LlHookLatencyAction::Backoff;
+            }
+            return LlHookLatencyAction::Slow;
+        }
+        self.consecutive_slow.store(0, Ordering::Relaxed);
+        LlHookLatencyAction::Normal
+    }
+
+    pub fn record_callback_ms(&self, duration_ms: u64, now_ms: u64) -> LlHookLatencyAction {
+        self.record_callback_us(
+            duration_ms.saturating_mul(1_000),
+            now_ms.saturating_mul(1_000),
+        )
+    }
+
+    pub fn snapshot(&self, now_us: u64) -> LlHookLatencySnapshot {
+        let force_pass_through = self.is_backoff_active(now_us);
+        LlHookLatencySnapshot {
+            last_ms: self.last_ms.load(Ordering::Relaxed),
+            max_ms: self.max_ms.load(Ordering::Relaxed),
+            slow_callbacks: self.slow_callbacks.load(Ordering::Relaxed),
+            consecutive_slow: self.consecutive_slow.load(Ordering::Relaxed),
+            backoff_entries: self.backoff_entries.load(Ordering::Relaxed),
+            backoff_until_ms: self.backoff_until_us.load(Ordering::Acquire) / 1_000,
+            force_pass_through,
+        }
+    }
+}
+
+impl Default for LlHookLatencyWatchdog {
+    fn default() -> Self { Self::new() }
+}
+
+static LL_HOOK_LATENCY_WATCHDOG: LlHookLatencyWatchdog = LlHookLatencyWatchdog::new();
+
+/// Convert a monotonic QPC tick span to microseconds without allocating.
+/// Non-Windows test builds use the capture helper's nanosecond clock stand-in.
+#[inline]
+fn qpc_ticks_to_us_with_frequency(ticks: u64, frequency: u64) -> u64 {
+    if frequency == 0 {
+        return 0;
+    }
+    let micros = (ticks as u128).saturating_mul(1_000_000) / (frequency as u128);
+    micros.min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn qpc_ticks_to_us(ticks: u64) -> u64 {
+    #[cfg(windows)]
+    let frequency = crate::protocol::qpc_freq_hz();
+    #[cfg(not(windows))]
+    let frequency = 1_000_000_000u64;
+    qpc_ticks_to_us_with_frequency(ticks, frequency)
+}
+
+/// RAII measurement for one low-level hook callback. Drop always records the
+/// elapsed callback time (including the final CallNextHookEx) on every return path.
+struct LlHookLatencyGuard {
+    start_tick: u64,
+    start_us: u64,
+    force_pass_through: bool,
+}
+
+impl LlHookLatencyGuard {
+    #[inline]
+    fn enter() -> Self {
+        let start_tick = crate::capture_stream::query_performance_counter_tick();
+        let start_us = qpc_ticks_to_us(start_tick);
+        let force_pass_through = LL_HOOK_LATENCY_WATCHDOG.is_backoff_active(start_us);
+        Self { start_tick, start_us, force_pass_through }
+    }
+
+    #[inline]
+    fn force_pass_through(&self) -> bool {
+        self.force_pass_through
+    }
+}
+
+impl Drop for LlHookLatencyGuard {
+    fn drop(&mut self) {
+        let end_tick = crate::capture_stream::query_performance_counter_tick();
+        let duration_us = qpc_ticks_to_us(end_tick.saturating_sub(self.start_tick));
+        LL_HOOK_LATENCY_WATCHDOG.record_callback_us(
+            duration_us,
+            self.start_us.saturating_add(duration_us),
+        );
+    }
+}
+
+/// Shared fail-open branch for hook procs. The kill-switch is passed separately
+/// (and evaluated before the watchdog guard is entered) so it always wins.
+#[inline]
+fn ll_hook_force_pass_through(kill_switch: bool, watchdog_backoff: bool) -> bool {
+    kill_switch || watchdog_backoff
+}
+
 /// ADR-2b fail-open gate for L1 hit-region swallowing: a physical event may be
 /// consumed only while the WebView2 host is live and the point is inside a
 /// currently reported hit region. Residual regions cannot eat physical input
@@ -698,6 +940,11 @@ impl InputPreemptionMonitor {
         // ADR-2b: resolve the emergency LL-hook kill-switch once at start so no
         // hook callback ever touches the environment.
         let _ = ll_hook_swallow_disabled();
+        // Round66: reset the latency watchdog and warm the QPC frequency/clock
+        // OnceLock before any hook callback can reach the zero-allocation guard.
+        LL_HOOK_LATENCY_WATCHDOG.reset();
+        let _ = crate::protocol::qpc_freq_hz();
+        let _ = crate::capture_stream::query_performance_counter_tick();
         crate::spatial_ink::start_focus_watcher();
         // Hooks are process-global; spawn_hook_thread keeps exactly one live thread
         // and respawns if a previous one already exited.
@@ -886,10 +1133,15 @@ unsafe fn hook_thread_main(generation: u64) {
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // ADR-2b kill-switch: force every physical event through untouched.
-        if code >= 0 && ll_hook_swallow_disabled() {
+        if code >= 0 && ll_hook_force_pass_through(ll_hook_swallow_disabled(), false) {
             return CallNextHookEx(None, code, wparam, lparam);
         }
         if code >= 0 {
+            // Latency watchdog: once armed, never swallow until the short window expires.
+            let latency_guard = LlHookLatencyGuard::enter();
+            if ll_hook_force_pass_through(false, latency_guard.force_pass_through()) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let hook = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let message = wparam.0 as u32;
             // Precise self-injection filtering: events carrying the daemon's own
@@ -1053,10 +1305,15 @@ unsafe fn hook_thread_main(generation: u64) {
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // ADR-2b kill-switch: force every physical event through untouched.
-        if code >= 0 && ll_hook_swallow_disabled() {
+        if code >= 0 && ll_hook_force_pass_through(ll_hook_swallow_disabled(), false) {
             return CallNextHookEx(None, code, wparam, lparam);
         }
         if code >= 0 {
+            // Latency watchdog: once armed, never swallow until the short window expires.
+            let latency_guard = LlHookLatencyGuard::enter();
+            if ll_hook_force_pass_through(false, latency_guard.force_pass_through()) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let hook = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let message = wparam.0 as u32;
             let vk = hook.vkCode;
@@ -2185,6 +2442,114 @@ mod tests {
 
         crate::claims::clear_hit_regions();
         crate::claims::debug_reset();
+    }
+
+    #[test]
+    fn ll_hook_watchdog_fast_and_boundary_callbacks_never_backoff() {
+        let watchdog = LlHookLatencyWatchdog::new();
+        assert_eq!(watchdog.record_callback_ms(0, 10), LlHookLatencyAction::Normal);
+        // Compare strictly: exactly 50ms is at the boundary, not over it.
+        assert_eq!(watchdog.record_callback_ms(50, 20), LlHookLatencyAction::Normal);
+        for i in 0..64 {
+            assert_eq!(
+                watchdog.record_callback_ms(49, 100 + i),
+                LlHookLatencyAction::Normal,
+                "fast callback {i} must never arm a backoff"
+            );
+        }
+        let snapshot = watchdog.snapshot(10_000);
+        assert_eq!(snapshot.last_ms, 49);
+        assert_eq!(snapshot.max_ms, 50);
+        assert_eq!(snapshot.slow_callbacks, 0);
+        assert_eq!(snapshot.consecutive_slow, 0);
+        assert_eq!(snapshot.backoff_entries, 0);
+        assert_eq!(snapshot.backoff_until_ms, 0);
+        assert!(!snapshot.force_pass_through);
+        assert!(!watchdog.is_backoff_active_ms(10_000));
+    }
+
+    #[test]
+    fn ll_hook_watchdog_single_glitch_is_a_warning_but_consecutive_slow_arms_backoff() {
+        let watchdog = LlHookLatencyWatchdog::new();
+        // One >50ms glitch: counted, no pass-through yet.
+        assert_eq!(watchdog.record_callback_ms(51, 100), LlHookLatencyAction::Slow);
+        assert_eq!(watchdog.snapshot(101).consecutive_slow, 1);
+        assert_eq!(watchdog.snapshot(101).slow_callbacks, 1);
+        assert_eq!(watchdog.snapshot(101).backoff_entries, 0);
+        assert!(!watchdog.is_backoff_active_ms(101));
+        // A normal callback resets the streak; another single glitch is not two in a row.
+        assert_eq!(watchdog.record_callback_ms(10, 110), LlHookLatencyAction::Normal);
+        assert_eq!(watchdog.snapshot(111).consecutive_slow, 0);
+        assert_eq!(watchdog.record_callback_ms(60, 120), LlHookLatencyAction::Slow);
+        assert!(!watchdog.is_backoff_active_ms(120));
+
+        assert_eq!(watchdog.record_callback_ms(60, 130), LlHookLatencyAction::Slow);
+        assert_eq!(watchdog.record_callback_ms(60, 140), LlHookLatencyAction::Backoff);
+        let armed = watchdog.snapshot(141);
+        assert_eq!(armed.consecutive_slow, 0);
+        assert_eq!(armed.backoff_entries, 1);
+        assert_eq!(armed.backoff_until_ms, 1_140);
+        assert!(armed.force_pass_through);
+        assert!(watchdog.is_backoff_active_ms(1_139));
+        assert!(!watchdog.is_backoff_active_ms(1_140), "window ends at its deadline");
+        assert_eq!(watchdog.snapshot(1_140).backoff_until_ms, 0);
+
+        // After expiry the streak starts fresh: one slow callback does not instantly re-arm.
+        assert_eq!(watchdog.record_callback_ms(5, 1_141), LlHookLatencyAction::Normal);
+        assert_eq!(watchdog.record_callback_ms(60, 1_142), LlHookLatencyAction::Slow);
+        assert!(!watchdog.is_backoff_active_ms(1_143));
+        assert_eq!(watchdog.snapshot(1_143).consecutive_slow, 1);
+        assert_eq!(watchdog.snapshot(1_143).backoff_entries, 1);
+    }
+
+    #[test]
+    fn ll_hook_watchdog_single_severe_stall_arms_then_expires_and_can_rearm() {
+        let watchdog = LlHookLatencyWatchdog::new();
+        // Exactly 250ms is only a slow warning; the single severe threshold is strict.
+        assert_eq!(watchdog.record_callback_ms(250, 100), LlHookLatencyAction::Slow);
+        assert!(!watchdog.is_backoff_active_ms(101));
+
+        let watchdog = LlHookLatencyWatchdog::new();
+        assert_eq!(watchdog.record_callback_ms(251, 200), LlHookLatencyAction::Backoff);
+        let armed = watchdog.snapshot(200);
+        assert_eq!(armed.backoff_entries, 1);
+        assert_eq!(armed.backoff_until_ms, 1_200);
+        assert!(watchdog.is_backoff_active_ms(200));
+        assert!(watchdog.is_backoff_active_ms(1_199));
+        assert!(!watchdog.is_backoff_active_ms(1_200));
+        assert_eq!(watchdog.snapshot(1_200).backoff_until_ms, 0);
+        assert_eq!(watchdog.snapshot(1_200).consecutive_slow, 0);
+
+        assert_eq!(watchdog.record_callback_ms(5, 1_201), LlHookLatencyAction::Normal);
+        assert_eq!(watchdog.record_callback_ms(251, 1_500), LlHookLatencyAction::Backoff);
+        assert_eq!(watchdog.snapshot(1_500).backoff_entries, 2);
+        assert_eq!(watchdog.snapshot(1_500).backoff_until_ms, 2_500);
+    }
+
+    #[test]
+    fn ll_hook_watchdog_kill_switch_is_highest_priority_fail_open() {
+        let watchdog = LlHookLatencyWatchdog::new();
+        assert_eq!(watchdog.record_callback_ms(300, 100), LlHookLatencyAction::Backoff);
+        assert!(watchdog.is_backoff_active_ms(101));
+
+        debug_set_ll_hook_swallow_disabled(true);
+        assert!(ll_hook_swallow_disabled(), "kill-switch must remain visible");
+        // Same truth table used by the procs: kill-switch first; watchdog backoff is ORed.
+        assert!(ll_hook_force_pass_through(true, false));
+        assert!(ll_hook_force_pass_through(true, true));
+        assert!(ll_hook_force_pass_through(false, true));
+        assert!(!ll_hook_force_pass_through(false, false));
+        debug_set_ll_hook_swallow_disabled(false);
+        assert!(ll_hook_force_pass_through(false, watchdog.is_backoff_active_ms(101)));
+    }
+
+    #[test]
+    fn ll_hook_watchdog_qpc_conversion_uses_integral_ticks() {
+        assert_eq!(qpc_ticks_to_us_with_frequency(10_000_000, 10_000_000), 1_000_000);
+        assert_eq!(qpc_ticks_to_us_with_frequency(50_000, 10_000_000), 5_000);
+        assert_eq!(qpc_ticks_to_us_with_frequency(1, 10_000_000), 0);
+        assert_eq!(qpc_ticks_to_us_with_frequency(100, 0), 0);
+        assert!(qpc_ticks_to_us_with_frequency(u64::MAX, 10_000_000) >= u64::MAX / 1_000);
     }
 }
 
