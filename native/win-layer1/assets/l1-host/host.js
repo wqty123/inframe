@@ -30,6 +30,8 @@
     textChars: 512 * 1024,
     mermaidChars: 64 * 1024,
     imageChars: 8 * 1024 * 1024,
+    katexChars: 256 * 1024,
+    katexNodes: 6000,
   };
   // Strict allow-lists for html_fragment (issue #97). Anything outside is dropped
   // by DOMPurify instead of relying on a blacklist.
@@ -44,6 +46,221 @@
   // escape its declared rect with position:fixed (issue #97).
   const SAFE_CSS_PROPERTIES = new Set(['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'opacity', 'color', 'font-size', 'font-family', 'font-weight', 'font-style', 'text-anchor', 'dominant-baseline', 'marker-start', 'marker-mid', 'marker-end', 'shape-rendering', 'paint-order', 'stop-color', 'stop-opacity', 'visibility', 'display', 'background-color', 'border-color', 'border-width', 'border-style']);
   const vendorLoads = new Map();
+
+  // <l1-katex-pure>
+  // Round72: offline-testable KaTeX math contracts. Delimiters and safety checks
+  // live here so validate-l1-katex.mjs can execute them without a browser or CDN.
+  const KATEX_MAX_TEX_CHARS = 4096;
+  const KATEX_CACHE_MAX = 128;
+  const KATEX_CACHE_MAX_HTML_CHARS = 64 * 1024;
+  const KATEX_FALLBACK_CLASS = 'l1-math-fallback';
+  // Strict pre-render deny list: trust:false already blocks these in KaTeX, but
+  // blocking them before render keeps fallback plain text deterministic and
+  // prevents any future option regression from reaching raw HTML/CSS sinks.
+  const KATEX_FORBIDDEN_COMMAND_RE = /\\(?:htmlClass|htmlData|htmlId|htmlStyle|href|url|includegraphics|style|class|cssId|def|gdef|edef|xdef|newcommand|renewcommand|providecommand|let|futurelet|write|read|openout|closeout|input|include|special|catcode)\b/i;
+  const KATEX_ALLOWED_TAGS = [
+    'span', 'math', 'semantics', 'annotation', 'mrow', 'msup', 'msub', 'msubsup',
+    'mi', 'mn', 'mo', 'ms', 'mtext', 'mspace', 'mfrac', 'msqrt', 'mroot', 'mtable',
+    'mtr', 'mtd', 'mstyle', 'mover', 'munder', 'munderover', 'mpadded', 'mphantom',
+    'menclose', 'mglyph', 'mmultiscripts', 'mprescripts', 'none', 'merror',
+    'svg', 'g', 'defs', 'path', 'rect', 'line', 'polyline', 'polygon', 'circle',
+    'ellipse', 'text', 'tspan', 'title', 'desc', 'use', 'symbol', 'marker',
+    'clipPath', 'mask', 'pattern', 'linearGradient', 'radialGradient', 'stop',
+  ];
+  const KATEX_ALLOWED_ATTR = [
+    'class', 'style', 'aria-hidden', 'role', 'xmlns', 'encoding', 'accent',
+    'columnalign', 'columnspacing', 'displaystyle', 'fence', 'lspace', 'mathbackground',
+    'mathcolor', 'mathvariant', 'minsize', 'notation', 'rowspacing', 'scriptlevel',
+    'stretchy', 'voffset', 'width', 'height', 'viewBox', 'preserveAspectRatio', 'd',
+    'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity',
+    'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+    'stroke-miterlimit', 'transform', 'opacity', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+    'cx', 'cy', 'r', 'rx', 'ry', 'points', 'clip-path', 'mask', 'offset', 'stop-color',
+    'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility',
+    'display', 'shape-rendering', 'paint-order', 'focusable', 'mathvariant',
+  ];
+  const KATEX_FORBID_TAGS = [
+    'script', 'style', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form',
+    'input', 'textarea', 'select', 'button', 'audio', 'video', 'source', 'track',
+    'canvas', 'template', 'noscript', 'foreignObject', 'a', 'img', 'command', 'keygen',
+  ];
+  const KATEX_FORBID_ATTR = [
+    'href', 'xlink:href', 'src', 'srcset', 'srcdoc', 'formaction', 'action', 'target',
+    'id', 'name', 'onerror', 'onload', 'onclick', 'onmouseover', 'onmouseenter',
+    'onmouseleave', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup',
+    'onfocus', 'onblur', 'oninput', 'onchange', 'onwheel', 'oncontextmenu',
+    'onkeydown', 'onkeyup', 'onkeypress', 'onanimationstart', 'ontransitionend',
+  ];
+  // Only presentation/layout declarations KaTeX itself emits are retained; values
+  // cannot reference URLs, CSS variables, calc(), or escape this component.
+  const KATEX_SAFE_CSS_PROPERTIES = new Set([
+    'height', 'width', 'min-width', 'max-width', 'top', 'bottom', 'left', 'right',
+    'vertical-align', 'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+    'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+    'border-width', 'border-style', 'border-color', 'border-top-width', 'border-right-width',
+    'border-bottom-width', 'border-left-width', 'border-top-style', 'border-right-style',
+    'border-bottom-style', 'border-left-style', 'border-top-color', 'border-right-color',
+    'border-bottom-color', 'border-left-color', 'color', 'background-color', 'line-height',
+    'letter-spacing', 'white-space', 'display', 'overflow', 'position', 'font-size',
+    'font-family', 'font-weight', 'font-style', 'text-align', 'text-indent',
+  ]);
+  const katexRenderCache = new Map();
+
+  function isUnsafeKatexSource(tex) {
+    const source = String(tex ?? '');
+    if (source.length > KATEX_MAX_TEX_CHARS) return true;
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(source)) return true;
+    return KATEX_FORBIDDEN_COMMAND_RE.test(source);
+  }
+
+  function katexRenderOptions(displayMode) {
+    return {
+      throwOnError: true,
+      displayMode: displayMode === true,
+      strict: 'ignore',
+      trust: false,
+      maxSize: 20,
+      maxExpand: 200,
+    };
+  }
+
+  // Split mixed text into text/math segments. Unclosed/escaped delimiters stay
+  // literal text (fail-open); $$...$$ and \[...\] are blocks, $...$ and \(...\)
+  // are inline. A single $ never crosses a newline.
+  function parseMathSegments(text) {
+    const source = String(text ?? '');
+    const segments = [];
+    const pushText = (value) => {
+      if (!value) return;
+      const last = segments[segments.length - 1];
+      if (last && last.kind === 'text') last.text += value;
+      else segments.push({ kind: 'text', text: value });
+    };
+    let cursor = 0;
+    let search = 0;
+    while (search < source.length) {
+      let token = null;
+      if (source[search] === '\\') {
+        if (source.startsWith('\\(', search)) {
+          const end = source.indexOf('\\)', search + 2);
+          if (end >= search + 2) token = { displayMode: false, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
+        } else if (source.startsWith('\\[', search)) {
+          const end = source.indexOf('\\]', search + 2);
+          if (end >= search + 2) token = { displayMode: true, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
+        }
+        if (!token) { search += 2; continue; }
+      } else if (source[search] === '$') {
+        if (source.startsWith('$$', search)) {
+          const end = source.indexOf('$$', search + 2);
+          if (end > search + 2) token = { displayMode: true, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
+          else { search += 2; continue; }
+        } else {
+          let end = search + 1;
+          let found = -1;
+          while (end < source.length && source[end] !== '\n') {
+            if (source[end] === '\\' && source[end + 1] === '$') { end += 2; continue; }
+            if (source[end] === '$') { found = end; break; }
+            end += 1;
+          }
+          if (found > search + 1) token = { displayMode: false, tex: source.slice(search + 1, found), raw: source.slice(search, found + 1) };
+          else { search += 1; continue; }
+        }
+      } else { search += 1; continue; }
+      if (!token) { search += 1; continue; }
+      pushText(source.slice(cursor, search));
+      const tex = token.tex.trim();
+      if (tex) segments.push({ kind: 'math', displayMode: token.displayMode, tex, raw: token.raw });
+      else pushText(token.raw);
+      cursor = search + token.raw.length;
+      search = cursor;
+    }
+    pushText(source.slice(cursor));
+    return segments;
+  }
+
+  function katexCacheKey(tex, displayMode) {
+    return `${displayMode === true ? 'D' : 'I'}\u001f${tex}`;
+  }
+
+  function katexCacheGet(key) {
+    const hit = katexRenderCache.get(key);
+    if (hit === undefined) return undefined;
+    katexRenderCache.delete(key);
+    katexRenderCache.set(key, hit);
+    return hit;
+  }
+
+  function katexCacheSet(key, value) {
+    if (value && typeof value.html === 'string' && value.html.length > KATEX_CACHE_MAX_HTML_CHARS) return;
+    katexRenderCache.delete(key);
+    katexRenderCache.set(key, value);
+    while (katexRenderCache.size > KATEX_CACHE_MAX) {
+      const oldest = katexRenderCache.keys().next().value;
+      if (oldest === undefined) break;
+      katexRenderCache.delete(oldest);
+    }
+  }
+
+  function katexCacheSize() {
+    return katexRenderCache.size;
+  }
+
+  function renderKatexSource(katex, tex, displayMode) {
+    const source = String(tex ?? '');
+    if (isUnsafeKatexSource(source)) return { ok: false, reason: 'unsafe' };
+    if (!katex || typeof katex.renderToString !== 'function') return { ok: false, reason: 'unavailable' };
+    try {
+      const html = katex.renderToString(source, katexRenderOptions(displayMode === true));
+      if (typeof html !== 'string' || !html) return { ok: false, reason: 'empty' };
+      return { ok: true, html };
+    } catch (error) {
+      return { ok: false, reason: 'malformed', detail: String(error && error.message ? error.message : error).slice(0, 160) };
+    }
+  }
+
+  // Dedicated math component payload: tolerate optional $...$, $$...$$, \(...\)
+  // or \[...\] wrappers while preserving the legacy displayMode default (block).
+  function normalizeMathPayload(raw, displayModeSetting) {
+    const text = String(raw ?? '');
+    const trimmed = text.trim();
+    const requested = displayModeSetting === undefined ? null : displayModeSetting !== false;
+    const block = /^\$\$([\s\S]*)\$\$$/.exec(trimmed) || /^\\\[([\s\S]*)\\\]$/.exec(trimmed);
+    if (block) return { tex: block[1].trim(), displayMode: requested === null ? true : requested };
+    const inline = /^\$([^$\n]*)\$$/.exec(trimmed) || /^\\\(([\s\S]*)\\\)$/.exec(trimmed);
+    if (inline) return { tex: inline[1].trim(), displayMode: requested === null ? false : requested };
+    return { tex: text, displayMode: requested === null ? true : requested };
+  }
+
+  function katexPurifyConfig() {
+    return {
+      ALLOWED_TAGS: KATEX_ALLOWED_TAGS,
+      ALLOWED_ATTR: KATEX_ALLOWED_ATTR,
+      FORBID_TAGS: KATEX_FORBID_TAGS,
+      FORBID_ATTR: KATEX_FORBID_ATTR,
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: true,
+      SAFE_FOR_TEMPLATES: true,
+      KEEP_CONTENT: true,
+    };
+  }
+
+  function sanitizeKatexCssValue(value) {
+    const input = String(value ?? '');
+    if (/url\s*\(|expression\s*\(|javascript:|@import|behavior\s*:|-moz-binding|var\s*\(|calc\s*\(|!important|[<>]/i.test(input)) return null;
+    const kept = [];
+    for (const declaration of input.split(';')) {
+      const colon = declaration.indexOf(':');
+      if (colon < 0) continue;
+      const prop = declaration.slice(0, colon).trim().toLowerCase();
+      const val = declaration.slice(colon + 1).trim();
+      if (!prop || !val || !KATEX_SAFE_CSS_PROPERTIES.has(prop)) continue;
+      if (prop === 'position' && !/^relative$/i.test(val)) continue;
+      if (/expression|javascript|url|calc|var/i.test(val)) continue;
+      kept.push(`${prop}: ${val}`);
+    }
+    return kept.join('; ');
+  }
+  // </l1-katex-pure>
 
   function bridge() {
     return window.chrome && window.chrome.webview ? window.chrome.webview : null;
@@ -298,10 +515,11 @@
 
   function appendRichText(target, text) {
     const source = String(text ?? '');
-    const pattern = /(\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g;
+    const segments = parseMathSegments(source);
+    const hasMath = segments.some((segment) => segment.kind === 'math');
     // KaTeX is lazy-loaded (issue #124): if math tokens are present before the
-    // vendor bundle arrives, show plain text now and re-render once it lands.
-    if (!window.katex && /\\\([\s\S]+?\\\)|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/.test(source)) {
+    // vendor bundle arrives, show the plain fallback now and re-render once it lands.
+    if (hasMath && !window.katex) {
       ensureKatex().then((ok) => {
         if (!ok || !target.isConnected) return;
         target.textContent = '';
@@ -309,26 +527,25 @@
         queueHitReport();
       });
     }
-    let last = 0;
-    for (const match of source.matchAll(pattern)) {
-      if (match.index > last) target.appendChild(document.createTextNode(source.slice(last, match.index)));
-      const token = match[0];
-      const displayMode = token.startsWith('$$');
-      const tex = displayMode ? token.slice(2, -2) : token.startsWith('\\(') ? token.slice(2, -2) : token.slice(1, -1);
+    for (const segment of segments) {
+      if (segment.kind === 'text') {
+        target.appendChild(document.createTextNode(segment.text));
+        continue;
+      }
       const span = document.createElement('span');
-      if (window.katex) {
-        try {
-          window.katex.render(tex, span, { throwOnError: false, displayMode, strict: 'warn' });
-        } catch {
-          span.textContent = token;
-        }
+      span.className = segment.displayMode ? 'l1-math-inline l1-math-block' : 'l1-math-inline';
+      const rendered = renderKatexSanitized(segment.tex, segment.displayMode);
+      if (rendered.ok) {
+        span.innerHTML = rendered.html;
+        span.dataset.mathStatus = 'rendered';
       } else {
-        span.textContent = token;
+        // Fail-open: malformed, unclosed, unsafe or unavailable math stays monospace text.
+        span.classList.add(KATEX_FALLBACK_CLASS);
+        span.textContent = segment.raw;
+        span.dataset.mathStatus = rendered.reason ?? 'fallback';
       }
       target.appendChild(span);
-      last = match.index + token.length;
     }
-    if (last < source.length) target.appendChild(document.createTextNode(source.slice(last)));
   }
 
   function el(tag, className, text) {
@@ -905,6 +1122,28 @@
     return loadVendorScript('mermaid', './vendor/mermaid/mermaid.min.js', () => Boolean(window.mermaid));
   }
 
+  // Cached, sanitized KaTeX render: keyed by exact source + display mode so streaming
+  // deltas naturally miss and old revisions age out through the bounded LRU.
+  function renderKatexSanitized(tex, displayMode) {
+    const source = String(tex ?? '');
+    if (isUnsafeKatexSource(source)) return { ok: false, reason: 'unsafe' };
+    const key = katexCacheKey(source, displayMode === true);
+    const cached = katexCacheGet(key);
+    if (cached !== undefined) return cached;
+    const katex = window.katex;
+    if (!katex) return { ok: false, reason: 'unavailable' };
+    const rendered = renderKatexSource(katex, source, displayMode === true);
+    if (!rendered.ok) {
+      if (rendered.reason === 'malformed') katexCacheSet(key, rendered);
+      return rendered;
+    }
+    const clean = sanitizeKatexHtml(rendered.html);
+    if (!clean) return { ok: false, reason: 'sanitized' };
+    const safe = { ok: true, html: clean };
+    katexCacheSet(key, safe);
+    return safe;
+  }
+
   // -----------------------------------------------------------------------
   // Output sanitization (issue #97/#112/#124): DOMPurify 3.2.4 (vendored offline)
   // with strict allow-lists for html_fragment, figure SVG and Mermaid output.
@@ -935,6 +1174,7 @@
   function enforceSanitizedTree(fragment, options = {}) {
     const maxNodes = options.maxNodes ?? SANITIZE_LIMITS.maxNodes;
     const allowStyle = options.allowStyle === true;
+    const sanitizeStyle = typeof options.cssSanitizer === 'function' ? options.cssSanitizer : sanitizeCssValue;
     const elements = [...fragment.querySelectorAll('*')];
     if (elements.length > maxNodes) {
       for (const node of elements.slice(maxNodes)) node.remove();
@@ -942,7 +1182,7 @@
     let textBudget = SANITIZE_LIMITS.textChars;
     for (const node of [...fragment.querySelectorAll('*')]) {
       if (node.hasAttribute('style')) {
-        const safe = allowStyle ? sanitizeCssValue(node.getAttribute('style')) : null;
+        const safe = allowStyle ? sanitizeStyle(node.getAttribute('style')) : null;
         if (safe) node.setAttribute('style', safe);
         else node.removeAttribute('style');
       }
@@ -1016,6 +1256,17 @@
     }, { maxChars: SANITIZE_LIMITS.svgChars, maxNodes: SANITIZE_LIMITS.maxNodes, allowStyle: true });
   }
 
+  // KaTeX output is treated as untrusted markup even with trust:false: allow only
+  // its known HTML/MathML/SVG vocabulary plus a strict presentation-only CSS filter.
+  function sanitizeKatexHtml(html) {
+    return sanitizeWithPolicy(html, katexPurifyConfig(), {
+      maxChars: SANITIZE_LIMITS.katexChars,
+      maxNodes: SANITIZE_LIMITS.katexNodes,
+      allowStyle: true,
+      cssSanitizer: sanitizeKatexCssValue,
+    });
+  }
+
   function renderFigure(component) {
     const spec = isPlainObject(component.figure) ? component.figure : {};
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
@@ -1053,39 +1304,42 @@
     return wrap;
   }
 
-  function renderMathInto(wrap, tex, component) {
+  function renderMathInto(wrap, tex, displayMode) {
     wrap.textContent = '';
-    try {
-      window.katex.render(tex, wrap, {
-        throwOnError: false,
-        displayMode: component.displayMode !== false,
-        strict: 'warn',
-        maxSize: 20,
-        maxExpand: 200,
-      });
-    } catch (error) {
-      wrap.textContent = tex;
-      wrap.appendChild(el('div', 'l1-error', String(error)));
+    wrap.dataset.mathStatus = '';
+    const rendered = renderKatexSanitized(tex, displayMode === true);
+    if (rendered.ok) {
+      wrap.innerHTML = rendered.html;
+      wrap.dataset.mathStatus = 'rendered';
+      return;
     }
+    const fallback = el('code', `${KATEX_FALLBACK_CLASS}${displayMode === true ? ' l1-math-block' : ''}`);
+    fallback.textContent = String(tex ?? '');
+    wrap.appendChild(fallback);
+    wrap.dataset.mathStatus = rendered.reason ?? 'fallback';
   }
 
   function renderMath(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
-    const tex = String(component.math ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
+    const rawTex = String(component.math ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
+    const parsed = normalizeMathPayload(rawTex, component.displayMode);
     const wrap = el('div', 'l1-math l1-surface');
-    if (!tex.trim()) {
-      wrap.appendChild(el('div', 'l1-error', 'empty KaTeX payload'));
+    if (!parsed.tex.trim()) {
+      const fallback = el('code', `${KATEX_FALLBACK_CLASS} l1-math-block`);
+      fallback.textContent = rawTex;
+      wrap.appendChild(fallback);
+      wrap.dataset.mathStatus = 'empty';
       return wrap;
     }
     if (window.katex) {
-      renderMathInto(wrap, tex, component);
+      renderMathInto(wrap, parsed.tex, parsed.displayMode);
     } else {
       // Lazy KaTeX (issue #124): show the source immediately, then swap in the
       // typeset formula once the vendor bundle has loaded.
-      wrap.textContent = tex;
+      renderMathInto(wrap, parsed.tex, parsed.displayMode);
       ensureKatex().then((ok) => {
         if (!ok || !wrap.isConnected) return;
-        renderMathInto(wrap, tex, component);
+        renderMathInto(wrap, parsed.tex, parsed.displayMode);
         queueHitReport();
       });
     }

@@ -155,6 +155,15 @@ def main():
         checks['host_js_syntax'] = False
         details['nodeCheck'] = 'node executable not found'
 
+    katex_suite = ROOT / 'scripts' / 'validate-l1-katex.mjs'
+    if node and katex_suite.exists():
+        katex_proc = subprocess.run([node, str(katex_suite)], capture_output=True, text=True, timeout=60)
+        checks['katex_offline_suite'] = katex_proc.returncode == 0
+        details['katexOfflineSuite'] = (katex_proc.stderr or katex_proc.stdout).strip()[-500:]
+    else:
+        checks['katex_offline_suite'] = False
+        details['katexOfflineSuite'] = 'katex offline suite or node executable not found'
+
     js_contract_tokens = (
         "kind: 'host_ready'",
         "case 'render'",
@@ -173,6 +182,23 @@ def main():
         'katex.render',
     )
     checks['host_js_contract_tokens'] = all(token in js for token in js_contract_tokens)
+    checks['katex_math_security_contract_tokens'] = all(token in js for token in (
+        'trust: false',
+        'throwOnError: true',
+        'KATEX_FORBIDDEN_COMMAND_RE',
+        'sanitizeKatexHtml',
+        'katexPurifyConfig',
+        'renderKatexSanitized',
+        'parseMathSegments',
+        'KATEX_CACHE_MAX',
+        'l1-math-fallback',
+    ))
+    checks['katex_fallback_css_transparent_monospace'] = all(token in css for token in (
+        '.l1-math-fallback',
+        'font-family: ui-monospace',
+        'background: transparent',
+    ))
+    checks['katex_css_offline_no_remote_or_import'] = not re.search(r'https?://|@import', katex_css)
 
     component_tokens = ('quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment')
     checks['component_renderers_present'] = all(token in js for token in component_tokens)
