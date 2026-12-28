@@ -164,6 +164,15 @@ def main():
         checks['katex_offline_suite'] = False
         details['katexOfflineSuite'] = 'katex offline suite or node executable not found'
 
+    tables_suite = ROOT / 'scripts' / 'validate-l1-tables.mjs'
+    if node and tables_suite.exists():
+        tables_proc = subprocess.run([node, str(tables_suite)], capture_output=True, text=True, timeout=30)
+        checks['table_offline_suite'] = tables_proc.returncode == 0
+        details['tableOfflineSuite'] = (tables_proc.stderr or tables_proc.stdout).strip()[-500:]
+    else:
+        checks['table_offline_suite'] = False
+        details['tableOfflineSuite'] = 'table offline suite or node executable not found'
+
     js_contract_tokens = (
         "kind: 'host_ready'",
         "case 'render'",
@@ -210,11 +219,25 @@ def main():
         'syncTableRevision(ts, component)',
         'wrap.dataset.tableRev',
         'ts.rev = built.rev + 1',
-        'built.cell.value === normalizeTableEditValue(previous)',
+        'evaluateTableEditCommit({',
+        'resolveTableEditCancel(editingBase)',
+        'TABLE_EDIT_DEDUPE_WINDOW_MS',
         "td.contentEditable = 'true'",
         'if (!spec.editable)',
         'td.textContent = value',
+        "td.dataset.editState = 'invalid'",
+        "td.dataset.editState = 'editing'",
+        "td.setAttribute('aria-invalid', 'true')",
+        'event.isComposing',
     ))
+    checks['table_edit_css_states'] = all(token in css for token in (
+        '.l1-table [contenteditable="true"][data-edit-state="editing"]',
+        '.l1-table [contenteditable="true"][data-edit-state="invalid"]',
+        '.l1-table [contenteditable="true"][aria-invalid="true"]',
+        '--l1-bad-rgb',
+        '--l1-accent-rgb',
+        'font-family: inherit',
+    )) and ':lang(ja)' in css and ':lang(zh-CN)' in css and ':lang(en)' in css and ':lang(zh-TW)' in css
     checks['table_edit_cell_text_xss_safe'] = (
         'td.innerHTML' not in js
         and 'td.textContent = initialValue' in js
@@ -618,6 +641,10 @@ def main():
         'function normalizeTableEditValue(',
         'function tableEditId(',
         'function isValidTableOverlayId(',
+        'function evaluateTableEditCommit(',
+        'function tableEditCommitFingerprint(',
+        'function resolveTableEditCancel(',
+        'TABLE_EDIT_DEDUPE_WINDOW_MS',
         'cell: { row, col, value }',
         'overlayId,',
         'editId,',
