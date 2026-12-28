@@ -55,9 +55,26 @@ try {
   const remotePattern = /https?:\/\/(?!www\.w3\.org\/2000\/svg)|\/\/unpkg\.com|\/\/cdn\./i;
   check('katex_page_has_no_remote_cdn', ![indexHtml, hostCss, hostJs, katexCss].some((text) => remotePattern.test(text)));
   check('katex_css_loaded_locally', indexHtml.includes('./vendor/katex/katex.min.css') && hostJs.includes('./vendor/katex/katex.min.js'));
-  const contractTokens = ['trust: false', 'throwOnError: true', 'KATEX_FORBIDDEN_COMMAND_RE', 'sanitizeKatexHtml', 'katexPurifyConfig', 'renderKatexSanitized', 'parseMathSegments', 'KATEX_CACHE_MAX', 'l1-math-fallback'];
+  const contractTokens = ['trust: false', 'throwOnError: true', 'KATEX_FORBIDDEN_COMMAND_RE', 'sanitizeKatexHtml', 'katexPurifyConfig', 'renderKatexSanitized', 'parseMathSegments', 'katexSourceRejectReason', 'appendTableCellMath', 'KATEX_CACHE_MAX', 'l1-math-fallback'];
   check('katex_host_js_security_contract_tokens', contractTokens.every((token) => hostJs.includes(token)), contractTokens.filter((token) => !hostJs.includes(token)));
   check('katex_fallback_css_transparent_monospace', hostCss.includes('.l1-math-fallback') && hostCss.includes('font-family: ui-monospace') && hostCss.includes('background: transparent'));
+  check('katex_error_state_frameless_css', [
+    '.l1-math-fallback[data-math-status="malformed"]',
+    '.l1-math-fallback[data-math-status="unsafe"]',
+    '.l1-math-fallback[data-math-status="oversized"]',
+    'box-shadow: inset 0 -1px 0 rgba(var(--l1-bad-rgb)',
+    'background: transparent',
+    'color: rgb(var(--l1-ink-rgb))',
+  ].every((token) => hostCss.includes(token)));
+  check('katex_table_cell_math_raw_edit_contract', [
+    'function appendTableCellMath(',
+    'appendTableCellMath(td, initialValue)',
+    'appendTableCellMath(td, value)',
+    "td.querySelector('.l1-math-inline')",
+    "target.dataset.editState === 'editing'",
+    'td.textContent = initialValue',
+    'td.textContent = value',
+  ].every((token) => hostJs.includes(token)));
 
   // ---- extract and evaluate offline pure KaTeX contracts ----
   const pureStart = hostJs.indexOf('// <l1-katex-pure>');
@@ -65,7 +82,7 @@ try {
   const pureEnd = hostJs.indexOf(pureEndMarker, pureStart);
   const pure = pureStart >= 0 && pureEnd > pureStart ? hostJs.slice(pureStart, pureEnd + pureEndMarker.length) : '';
   check('katex_pure_block_present', pure.length > 0);
-  const apiNames = ['parseMathSegments', 'isUnsafeKatexSource', 'katexRenderOptions', 'normalizeMathPayload', 'renderKatexSource', 'katexPurifyConfig', 'sanitizeKatexCssValue', 'katexCacheKey', 'katexCacheGet', 'katexCacheSet', 'katexCacheSize'];
+  const apiNames = ['parseMathSegments', 'isUnsafeKatexSource', 'katexSourceRejectReason', 'katexRenderOptions', 'normalizeMathPayload', 'renderKatexSource', 'katexPurifyConfig', 'sanitizeKatexCssValue', 'katexCacheKey', 'katexCacheGet', 'katexCacheSet', 'katexCacheSize'];
   let api = null;
   if (pure) {
     const ctx = { console };
@@ -107,16 +124,46 @@ try {
     expectEqual('katex_inline_does_not_cross_newline', api.parseMathSegments('$a\nb$'), [
       { kind: 'text', text: '$a\nb$' },
     ]);
+    expectEqual('katex_currency_plain_text', api.parseMathSegments('Price $100 and $200 today'), [
+      { kind: 'text', text: 'Price $100 and $200 today' },
+    ]);
+    expectEqual('katex_escaped_currency_and_math', api.parseMathSegments('Price \\$19.99 and $x^2$'), [
+      { kind: 'text', text: 'Price \\$19.99 and ' },
+      { kind: 'math', displayMode: false, tex: 'x^2', raw: '$x^2$' },
+    ]);
+    expectEqual('katex_currency_prefix_not_math', api.parseMathSegments('US$100 is not math'), [
+      { kind: 'text', text: 'US$100 is not math' },
+    ]);
+    expectEqual('katex_currency_pair_then_math', api.parseMathSegments('Price $100 and formula $x+1$'), [
+      { kind: 'text', text: 'Price $100 and formula ' },
+      { kind: 'math', displayMode: false, tex: 'x+1', raw: '$x+1$' },
+    ]);
+    expectEqual('katex_nested_inline_fallback', api.parseMathSegments('$a $b$ c$'), [
+      { kind: 'text', text: '$a $b$ c$' },
+    ]);
+    expectEqual('katex_nested_block_fallback', api.parseMathSegments('$$a $b$ c$$'), [
+      { kind: 'text', text: '$$a $b$ c$$' },
+    ]);
+    expectEqual('katex_unclosed_block_inner_math_fallback', api.parseMathSegments('A $$x+1 $y$'), [
+      { kind: 'text', text: 'A $$x+1 $y$' },
+    ]);
+    expectEqual('katex_unclosed_paren_line_fallback', api.parseMathSegments('A \\(x+ $y$'), [
+      { kind: 'text', text: 'A \\(x+ $y$' },
+    ]);
+    expectEqual('katex_unclosed_square_fallback', api.parseMathSegments('A \\[x+ $y$'), [
+      { kind: 'text', text: 'A \\[x+ $y$' },
+    ]);
     expectEqual('katex_payload_block_delimiters', api.normalizeMathPayload('$$x^2$$', undefined), { tex: 'x^2', displayMode: true });
     expectEqual('katex_payload_inline_delimiters', api.normalizeMathPayload('$x^2$', undefined), { tex: 'x^2', displayMode: false });
     expectEqual('katex_payload_legacy_block_default', api.normalizeMathPayload('x^2', undefined), { tex: 'x^2', displayMode: true });
     expectEqual('katex_payload_explicit_inline_override', api.normalizeMathPayload('$$x^2$$', false), { tex: 'x^2', displayMode: false });
 
     // Security deny list, strict options and post-render policy.
-    const forbidden = ['\\href{javascript:alert(1)}{x}', '\\htmlClass{evil}{x}', '\\htmlStyle{color:red}{x}', '\\htmlData{x}{y}', '\\htmlId{x}{y}', '\\includegraphics{x}', '\\url{javascript:alert(1)}', '\\style{color:red}{x}'];
+    const forbidden = ['\\href{javascript:alert(1)}{x}', '\\htmlClass{evil}{x}', '\\htmlStyle{color:red}{x}', '\\htmlData{x}{y}', '\\htmlId{x}{y}', '\\includegraphics{x}', '\\url{javascript:alert(1)}', '\\style{color:red}{x}', '\\class{evil}{x}', '\\cssId{evil}{x}', '\\def\\x{y}', '\\newcommand{\\x}{y}'];
     check('katex_forbidden_commands_blocked', forbidden.every((source) => api.isUnsafeKatexSource(source) === true), forbidden.filter((source) => !api.isUnsafeKatexSource(source)));
     check('katex_normal_commands_allowed', ['\\frac{1}{2}', '\\sqrt{x}', '\\text{hello}', 'a < b', '\\color{red}{x}'].every((source) => api.isUnsafeKatexSource(source) === false));
     check('katex_oversized_or_control_source_blocked', api.isUnsafeKatexSource('x'.repeat(4097)) && api.isUnsafeKatexSource('x\u0000y'));
+    check('katex_source_reject_reason_contracts', api.katexSourceRejectReason('x'.repeat(4097)) === 'oversized' && api.katexSourceRejectReason('x\u0000y') === 'control' && api.katexSourceRejectReason('\\href{x}{y}') === 'forbidden' && api.katexSourceRejectReason('x^2') === null);
     const opts = api.katexRenderOptions(false);
     check('katex_render_options_secure', opts.trust === false && opts.throwOnError === true && opts.displayMode === false && opts.strict === 'ignore' && opts.maxSize === 20 && opts.maxExpand === 200, opts);
     check('katex_render_options_block_mode', api.katexRenderOptions(true).displayMode === true);
@@ -160,6 +207,10 @@ try {
     check('katex_render_block', block.ok === true && block.html.includes('katex-display') && block.html.includes('<math'), block);
     const malformed = api.renderKatexSource(katex, '\\frac{1}{', false);
     check('katex_malformed_fail_open', malformed.ok === false && malformed.reason === 'malformed', malformed);
+    const oversizedFormula = api.renderKatexSource(katex, 'x'.repeat(4097), false);
+    check('katex_oversized_fail_closed', oversizedFormula.ok === false && oversizedFormula.reason === 'oversized', oversizedFormula);
+    const controlFormula = api.renderKatexSource(katex, 'x\u0000y', false);
+    check('katex_control_fail_closed', controlFormula.ok === false && controlFormula.reason === 'control', controlFormula);
     const unsafe = api.renderKatexSource(katex, '\\href{javascript:alert(1)}{x}', false);
     check('katex_xss_href_preblocked', unsafe.ok === false && unsafe.reason === 'unsafe', unsafe);
     const escapedImg = api.renderKatexSource(katex, '\\text{<img src=x onerror=alert(1)>}', false);
