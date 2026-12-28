@@ -200,12 +200,28 @@ def main():
         'renderKatexSanitized',
         'parseMathSegments',
         'KATEX_CACHE_MAX',
+        'katexSourceRejectReason',
+        'appendTableCellMath',
         'l1-math-fallback',
     ))
     checks['katex_fallback_css_transparent_monospace'] = all(token in css for token in (
         '.l1-math-fallback',
         'font-family: ui-monospace',
         'background: transparent',
+    ))
+    checks['katex_error_state_frameless_css'] = all(token in css for token in (
+        '.l1-math-fallback[data-math-status="malformed"]',
+        '.l1-math-fallback[data-math-status="unsafe"]',
+        '.l1-math-fallback[data-math-status="oversized"]',
+        'box-shadow: inset 0 -1px 0 rgba(var(--l1-bad-rgb)',
+        'color: rgb(var(--l1-ink-rgb))',
+    ))
+    checks['katex_table_cell_math_raw_edit_contract'] = all(token in js for token in (
+        'function appendTableCellMath(',
+        'appendTableCellMath(td, initialValue)',
+        'appendTableCellMath(td, value)',
+        "td.querySelector('.l1-math-inline')",
+        "target.dataset.editState === 'editing'",
     ))
     checks['katex_css_offline_no_remote_or_import'] = not re.search(r'https?://|@import', katex_css)
 

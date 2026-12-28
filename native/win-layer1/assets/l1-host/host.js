@@ -107,11 +107,16 @@
   ]);
   const katexRenderCache = new Map();
 
-  function isUnsafeKatexSource(tex) {
+  function katexSourceRejectReason(tex) {
     const source = String(tex ?? '');
-    if (source.length > KATEX_MAX_TEX_CHARS) return true;
-    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(source)) return true;
-    return KATEX_FORBIDDEN_COMMAND_RE.test(source);
+    if (source.length > KATEX_MAX_TEX_CHARS) return 'oversized';
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(source)) return 'control';
+    if (KATEX_FORBIDDEN_COMMAND_RE.test(source)) return 'forbidden';
+    return null;
+  }
+
+  function isUnsafeKatexSource(tex) {
+    return katexSourceRejectReason(tex) !== null;
   }
 
   function katexRenderOptions(displayMode) {
@@ -125,9 +130,27 @@
     };
   }
 
-  // Split mixed text into text/math segments. Unclosed/escaped delimiters stay
-  // literal text (fail-open); $$...$$ and \[...\] are blocks, $...$ and \(...\)
-  // are inline. A single $ never crosses a newline.
+  function findKatexClosing(source, start, needle, stopAtNewline) {
+    for (let i = start; i < source.length; i += 1) {
+      if (stopAtNewline && source[i] === '\n') return -1;
+      if (source.startsWith(needle, i)) return i;
+      if (source[i] === '\\') { i += 1; continue; }
+    }
+    return -1;
+  }
+
+  function hasUnescapedSingleDollar(text) {
+    for (let i = 0; i < text.length; i += 1) {
+      if (text[i] === '\\') { i += 1; continue; }
+      if (text[i] === '$') return true;
+    }
+    return false;
+  }
+
+  // Split mixed text into text/math segments. Unclosed, nested or escaped
+  // delimiters stay literal text (fail-open); $$...$$ and \[...\] are blocks,
+  // $...$ and \(...\) are inline. Currency forms like $100 / \$19.99 / US$9
+  // never open math, and a single $ never crosses a newline.
   function parseMathSegments(text) {
     const source = String(text ?? '');
     const segments = [];
@@ -139,41 +162,84 @@
     };
     let cursor = 0;
     let search = 0;
-    while (search < source.length) {
-      let token = null;
-      if (source[search] === '\\') {
-        if (source.startsWith('\\(', search)) {
-          const end = source.indexOf('\\)', search + 2);
-          if (end >= search + 2) token = { displayMode: false, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
-        } else if (source.startsWith('\\[', search)) {
-          const end = source.indexOf('\\]', search + 2);
-          if (end >= search + 2) token = { displayMode: true, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
-        }
-        if (!token) { search += 2; continue; }
-      } else if (source[search] === '$') {
-        if (source.startsWith('$$', search)) {
-          const end = source.indexOf('$$', search + 2);
-          if (end > search + 2) token = { displayMode: true, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) };
-          else { search += 2; continue; }
-        } else {
-          let end = search + 1;
-          let found = -1;
-          while (end < source.length && source[end] !== '\n') {
-            if (source[end] === '\\' && source[end + 1] === '$') { end += 2; continue; }
-            if (source[end] === '$') { found = end; break; }
-            end += 1;
-          }
-          if (found > search + 1) token = { displayMode: false, tex: source.slice(search + 1, found), raw: source.slice(search, found + 1) };
-          else { search += 1; continue; }
-        }
-      } else { search += 1; continue; }
-      if (!token) { search += 1; continue; }
+    const pushToken = (token) => {
       pushText(source.slice(cursor, search));
       const tex = token.tex.trim();
       if (tex) segments.push({ kind: 'math', displayMode: token.displayMode, tex, raw: token.raw });
       else pushText(token.raw);
       cursor = search + token.raw.length;
       search = cursor;
+    };
+    while (search < source.length) {
+      const ch = source[search];
+      if (ch === '\\') {
+        if (source.startsWith('\\(', search)) {
+          const end = findKatexClosing(source, search + 2, '\\)', true);
+          if (end >= search + 2) {
+            pushToken({ displayMode: false, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) });
+            continue;
+          }
+          // Unclosed inline \(...\): keep the rest of this line literal, never reinterpret inner $.
+          const newline = source.indexOf('\n', search + 2);
+          search = newline < 0 ? source.length : newline + 1;
+          continue;
+        }
+        if (source.startsWith('\\[', search)) {
+          const end = findKatexClosing(source, search + 2, '\\]', false);
+          if (end >= search + 2) {
+            pushToken({ displayMode: true, tex: source.slice(search + 2, end), raw: source.slice(search, end + 2) });
+            continue;
+          }
+          // Unclosed block \[...\]: everything after is literal fallback text.
+          search = source.length;
+          break;
+        }
+        search += 2;
+        continue;
+      }
+      if (ch === '$') {
+        if (source.startsWith('$$', search)) {
+          const end = findKatexClosing(source, search + 2, '$$', false);
+          if (end < search + 2) { search = source.length; break; }
+          const raw = source.slice(search, end + 2);
+          const inner = source.slice(search + 2, end);
+          // Nested single-dollar delimiters inside a block are a syntax error; keep literal.
+          if (hasUnescapedSingleDollar(inner)) { search = end + 2; continue; }
+          pushToken({ displayMode: true, tex: inner, raw });
+          continue;
+        }
+        const prev = search > 0 ? source[search - 1] : '';
+        const next = source[search + 1];
+        // Currency: US$100 or $ followed by whitespace is never an opener.
+        if (/[A-Za-z0-9]/.test(prev) || next === undefined || /\s/.test(next)) { search += 1; continue; }
+        let scan = search + 1;
+        let matched = -1;
+        let abortAt = -1;
+        while (scan < source.length && source[scan] !== '\n') {
+          if (source[scan] === '\\') { scan += 2; continue; }
+          if (source[scan] === '$') {
+            const before = source[scan - 1];
+            const after = source[scan + 1];
+            // A closing $ cannot follow whitespace or precede a digit/$ (currency pair guard).
+            if (scan > search + 1 && !/\s/.test(before) && !(after !== undefined && /[0-9$]/.test(after))) {
+              matched = scan;
+              break;
+            }
+            // A digit-leading opener is likely currency: leave later real math pairs alone.
+            abortAt = /[0-9]/.test(next) ? search + 1 : scan + (after === '$' ? 2 : 1);
+            break;
+          }
+          scan += 1;
+        }
+        if (matched > search + 1) {
+          pushToken({ displayMode: false, tex: source.slice(search + 1, matched), raw: source.slice(search, matched + 1) });
+          continue;
+        }
+        if (abortAt > search) { search = abortAt; continue; }
+        search += 1;
+        continue;
+      }
+      search += 1;
     }
     pushText(source.slice(cursor));
     return segments;
@@ -208,7 +274,10 @@
 
   function renderKatexSource(katex, tex, displayMode) {
     const source = String(tex ?? '');
-    if (isUnsafeKatexSource(source)) return { ok: false, reason: 'unsafe' };
+    const rejectReason = katexSourceRejectReason(source);
+    if (rejectReason === 'oversized') return { ok: false, reason: 'oversized' };
+    if (rejectReason === 'control') return { ok: false, reason: 'control' };
+    if (rejectReason !== null) return { ok: false, reason: 'unsafe' };
     if (!katex || typeof katex.renderToString !== 'function') return { ok: false, reason: 'unavailable' };
     try {
       const html = katex.renderToString(source, katexRenderOptions(displayMode === true));
@@ -535,7 +604,8 @@
     // vendor bundle arrives, show the plain fallback now and re-render once it lands.
     if (hasMath && !window.katex) {
       ensureKatex().then((ok) => {
-        if (!ok || !target.isConnected) return;
+        // Do not replace a table cell that the user is actively editing (Round77 raw text contract).
+        if (!ok || !target.isConnected || (target.dataset && target.dataset.editState === 'editing')) return;
         target.textContent = '';
         appendRichText(target, source);
         queueHitReport();
@@ -560,6 +630,16 @@
       }
       target.appendChild(span);
     }
+  }
+
+  function appendTableCellMath(td, text) {
+    const source = String(text ?? '');
+    // Fast path: plain cells never pay for delimiter tokenization.
+    if (!/\$|\\\(|\\\[/.test(source)) return;
+    const segments = parseMathSegments(source);
+    if (!segments.some((segment) => segment.kind === 'math')) return;
+    td.textContent = '';
+    appendRichText(td, source);
   }
 
   function el(tag, className, text) {
@@ -1128,6 +1208,7 @@
         const td = document.createElement('td');
         const initialValue = entry.values[columnIndex] ?? '';
         td.textContent = initialValue;
+        appendTableCellMath(td, initialValue);
         hit(td, 'table_cell_inspect', `cell:${entry.sourceIndex}:${columnIndex}`, { rowIndex: entry.sourceIndex, columnIndex });
         if (!spec.editable) {
           td.dataset.editable = 'false';
@@ -1148,6 +1229,8 @@
         td.addEventListener('focus', () => {
           editingBase = entry.values[columnIndex] ?? '';
           cancelled = false;
+          // Round79: editing always shows raw plain text, never rendered formula markup.
+          if (td.querySelector('.l1-math-inline')) td.textContent = editingBase;
           td.dataset.editState = 'editing';
           td.removeAttribute('aria-invalid');
           td.removeAttribute('title');
@@ -1179,7 +1262,10 @@
           }
         });
         td.addEventListener('blur', () => {
-          if (cancelled) return;
+          if (cancelled) {
+            appendTableCellMath(td, editingBase);
+            return;
+          }
           const previous = String(entry.values[columnIndex] ?? '');
           syncTableRevision(ts, component);
           const nowMs = tsMs();
@@ -1199,6 +1285,7 @@
           }, ts.lastCommit, nowMs);
           if (outcome.kind !== 'commit' || !outcome.payload) {
             td.textContent = previous;
+            appendTableCellMath(td, previous);
             if (outcome.kind === 'invalid') {
               // Oversized/out-of-bounds edits fail closed and keep a visible error state.
               td.dataset.editState = 'invalid';
@@ -1226,6 +1313,8 @@
           delete td.dataset.editState;
           td.removeAttribute('aria-invalid');
           td.removeAttribute('title');
+          // Display read-only math again after the raw-text edit commit.
+          appendTableCellMath(td, value);
           const payload = { ...built, tsMs: nowMs };
           // Flattened top-level fields + exact data mirror for observe uiEvents.
           sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: { ...payload } });
