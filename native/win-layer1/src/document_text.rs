@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::{Rect, TablePayload};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentTextResult {
@@ -39,6 +41,506 @@ pub struct DocumentTextResult {
     /// True when the text layer was empty (scanned/image-only PDF) — the caller
     /// should fall back to the OCR path instead of treating this as a failure.
     pub text_layer_empty: bool,
+}
+
+/// Hard input bound: a page with more fragments than this is rejected fail-open
+/// before any sorting/clustering, bounding CPU and allocations for malformed input.
+pub const DOCUMENT_TABLE_MAX_FRAGMENTS: usize = 4096;
+/// Maximum physical rows (header + data) emitted for one table.
+pub const DOCUMENT_TABLE_MAX_ROWS: usize = 128;
+/// Maximum aligned columns emitted for one table.
+pub const DOCUMENT_TABLE_MAX_COLUMNS: usize = 32;
+/// Maximum characters kept in one extracted cell/header (matches table_edit's cap).
+pub const DOCUMENT_TABLE_MAX_CELL_CHARS: usize = 4096;
+
+/// One positioned text run from a document text layer or OCR pass: a glyph,
+/// word, or span rectangle. Generic geometry only; no document/app-specific
+/// assumptions are encoded in this type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentTextFragment {
+    pub text: String,
+    pub rect: Rect,
+}
+
+impl DocumentTextFragment {
+    pub fn new(text: impl Into<String>, rect: Rect) -> Self {
+        Self {
+            text: text.into(),
+            rect,
+        }
+    }
+}
+
+/// Deterministic geometric table extraction result. The first aligned physical
+/// row is the header (`columns`); `rows` and `cell_rects` contain data rows only
+/// and share the same `[row][col]` shape so a `table_edit` row/col maps directly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentTable {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    /// `cell_rects[row][col]` is the full column/row grid rectangle for the
+    /// matching `rows[row][col]` cell (empty cells still receive a grid rect).
+    pub cell_rects: Vec<Vec<Rect>>,
+    /// Union of the header + data table region in document coordinates.
+    pub bounds: Rect,
+}
+
+impl DocumentTable {
+    /// Convert the extracted structure into the existing protocol table payload
+    /// for the overlay/`table_edit` closed loop. Extraction leaves mutability
+    /// policy to the caller (`sortable`/`editable` are unset).
+    pub fn to_table_payload(&self) -> TablePayload {
+        TablePayload {
+            columns: self.columns.clone(),
+            rows: self.rows.clone(),
+            sortable: None,
+            editable: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FragmentToken {
+    text: String,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+impl FragmentToken {
+    fn center2(&self) -> i64 {
+        self.y0 + self.y1
+    }
+
+}
+
+#[derive(Debug, Clone)]
+struct TableRow {
+    tokens: Vec<FragmentToken>,
+    top: i64,
+    bottom: i64,
+    center2_sum: i64,
+}
+
+impl TableRow {
+    fn center2(&self) -> i64 {
+        self.center2_sum / self.tokens.len().max(1) as i64
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TableCell {
+    text: String,
+    x0: i64,
+    x1: i64,
+}
+
+fn table_rect_bounds(rect: &Rect) -> Option<(i64, i64, i64, i64)> {
+    if rect.width <= 0 || rect.height <= 0 {
+        return None;
+    }
+    let x0 = i64::from(rect.x);
+    let y0 = i64::from(rect.y);
+    Some((
+        x0,
+        y0,
+        x0 + i64::from(rect.width),
+        y0 + i64::from(rect.height),
+    ))
+}
+
+fn table_rect_from_bounds(x0: i64, y0: i64, x1: i64, y1: i64) -> Option<Rect> {
+    let x0 = x0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let y0 = y0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let x1 = x1.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let y1 = y1.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let width = (x1 - i64::from(x0)).clamp(1, i64::from(i32::MAX)) as i32;
+    let height = (y1 - i64::from(y0)).clamp(1, i64::from(i32::MAX)) as i32;
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
+fn table_median(mut values: Vec<i64>) -> i64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+/// Normalize one fragment to bounded, control-free plain text; whitespace runs
+/// become a single space and CJK characters are preserved verbatim.
+fn normalize_fragment_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if chars >= DOCUMENT_TABLE_MAX_CELL_CHARS {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= DOCUMENT_TABLE_MAX_CELL_CHARS {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out
+}
+
+fn join_row_token_text(
+    tokens: &[FragmentToken],
+    start: usize,
+    end: usize,
+    join_gap: i64,
+) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for index in start..end {
+        let token = &tokens[index];
+        if index > start {
+            let gap = token.x0 - tokens[index - 1].x1;
+            if gap > join_gap && chars < DOCUMENT_TABLE_MAX_CELL_CHARS {
+                out.push(' ');
+                chars += 1;
+            }
+        }
+        for ch in token.text.chars() {
+            if chars >= DOCUMENT_TABLE_MAX_CELL_CHARS {
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if chars >= DOCUMENT_TABLE_MAX_CELL_CHARS {
+            break;
+        }
+    }
+    out
+}
+
+fn build_row_cells(tokens: &[FragmentToken], split_gap: i64, join_gap: i64) -> Vec<TableCell> {
+    let mut cells = Vec::new();
+    if tokens.is_empty() {
+        return cells;
+    }
+    let mut start = 0usize;
+    for index in 1..=tokens.len() {
+        let split = index == tokens.len()
+            || tokens[index].x0 - tokens[index - 1].x1 > split_gap;
+        if !split {
+            continue;
+        }
+        let slice = &tokens[start..index];
+        let text = join_row_token_text(tokens, start, index, join_gap);
+        if !text.is_empty() {
+            let x0 = slice.iter().map(|token| token.x0).min().unwrap_or(0);
+            let x1 = slice.iter().map(|token| token.x1).max().unwrap_or(x0);
+            cells.push(TableCell { text, x0, x1 });
+        }
+        start = index;
+    }
+    cells
+}
+
+fn cluster_document_rows(mut tokens: Vec<FragmentToken>, median_height: i64) -> Vec<TableRow> {
+    tokens.sort_by(|a, b| {
+        (a.center2(), a.x0, a.y0, a.x1, a.text.as_str()).cmp(&(
+            b.center2(),
+            b.x0,
+            b.y0,
+            b.x1,
+            b.text.as_str(),
+        ))
+    });
+    let tolerance = median_height.max(1);
+    let mut rows: Vec<TableRow> = Vec::new();
+    for token in tokens {
+        let joins_last = rows.last().is_some_and(|row| {
+            (token.center2() - row.center2()).abs() <= tolerance
+        });
+        if joins_last {
+            let row = rows.last_mut().expect("checked above");
+            row.top = row.top.min(token.y0);
+            row.bottom = row.bottom.max(token.y1);
+            row.center2_sum += token.center2();
+            row.tokens.push(token);
+        } else {
+            rows.push(TableRow {
+                top: token.y0,
+                bottom: token.y1,
+                center2_sum: token.center2(),
+                tokens: vec![token],
+            });
+        }
+    }
+    for row in &mut rows {
+        row.tokens
+            .sort_by(|a, b| (a.x0, a.x1, a.y0, a.text.as_str()).cmp(&(b.x0, b.x1, b.y0, b.text.as_str())));
+    }
+    rows.sort_by_key(|row| {
+        (
+            row.center2(),
+            row.top,
+            row.tokens.first().map(|token| token.x0).unwrap_or(0),
+        )
+    });
+    rows
+}
+
+fn map_cell_to_column(cell: &TableCell, clusters: &[(i64, i64)]) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    for (index, &(left, right)) in clusters.iter().enumerate() {
+        let overlap = (cell.x1.min(right) - cell.x0.max(left)).max(0);
+        if overlap > 0 && best.map_or(true, |(_, best_overlap)| overlap > best_overlap) {
+            best = Some((index, overlap));
+        }
+    }
+    if let Some((index, _)) = best {
+        return Some(index);
+    }
+    // A very narrow cell between touching clusters: fall back to the nearest
+    // cluster center so deterministic alignment still works at integer bounds.
+    let center = cell.x0 + (cell.x1 - cell.x0) / 2;
+    clusters
+        .iter()
+        .enumerate()
+        .min_by_key(|(index, &(left, right))| {
+            let cluster_center = left + (right - left) / 2;
+            ((cluster_center - center).abs(), *index)
+        })
+        .map(|(index, _)| index)
+}
+
+fn map_row_cells<'a>(
+    cells: &'a [TableCell],
+    clusters: &[(i64, i64)],
+    column_count: usize,
+) -> Option<Vec<Option<&'a TableCell>>> {
+    let mut mapped = vec![None; column_count];
+    for cell in cells {
+        let column = map_cell_to_column(cell, clusters)?;
+        if column >= column_count || mapped[column].is_some() {
+            return None;
+        }
+        mapped[column] = Some(cell);
+    }
+    Some(mapped)
+}
+
+fn extract_table_from_band(
+    rows: &[TableRow],
+    row_cells: &[Vec<TableCell>],
+    band: &[usize],
+    columns_cap: usize,
+    rows_cap: usize,
+) -> Option<DocumentTable> {
+    let first_row = *band.first()?;
+    let last_row = *band.last()?;
+    if last_row.saturating_sub(first_row) + 1 > rows_cap {
+        return None;
+    }
+    let mut intervals: Vec<(i64, i64)> = band
+        .iter()
+        .flat_map(|&row_index| row_cells[row_index].iter().map(|cell| (cell.x0, cell.x1)))
+        .collect();
+    intervals.sort_unstable();
+    let mut clusters: Vec<(i64, i64)> = Vec::new();
+    for (x0, x1) in intervals {
+        if let Some(last) = clusters.last_mut() {
+            if x0 < last.1 {
+                last.0 = last.0.min(x0);
+                last.1 = last.1.max(x1);
+                continue;
+            }
+        }
+        clusters.push((x0, x1));
+    }
+    if clusters.len() < 2 || clusters.len() > columns_cap {
+        return None;
+    }
+    // Every anchor row must align cleanly and use distinct columns.
+    for &row_index in band {
+        let mapped = map_row_cells(&row_cells[row_index], &clusters, clusters.len())?;
+        if mapped.iter().filter(|cell| cell.is_some()).count() < 2 {
+            return None;
+        }
+    }
+    let header_cells = &row_cells[first_row];
+    let header_mapped = map_row_cells(header_cells, &clusters, clusters.len())?;
+    let columns: Vec<String> = header_mapped
+        .iter()
+        .map(|cell| cell.map(|cell| cell.text.clone()).unwrap_or_default())
+        .collect();
+    let mut column_bounds = Vec::with_capacity(clusters.len());
+    for index in 0..clusters.len() {
+        let left = if index == 0 {
+            clusters[index].0
+        } else {
+            (clusters[index - 1].1 + clusters[index].0) / 2
+        };
+        let right = if index + 1 == clusters.len() {
+            clusters[index].1
+        } else {
+            (clusters[index].1 + clusters[index + 1].0) / 2
+        };
+        if right <= left {
+            return None;
+        }
+        column_bounds.push((left, right));
+    }
+    let mut data_rows: Vec<Vec<String>> = Vec::new();
+    let mut cell_rects: Vec<Vec<Rect>> = Vec::new();
+    let mut data_top: Option<i64> = None;
+    let mut data_bottom: Option<i64> = None;
+    for row_index in (first_row + 1)..=last_row {
+        let cells = &row_cells[row_index];
+        if cells.is_empty() {
+            continue;
+        }
+        let Some(mapped) = map_row_cells(cells, &clusters, clusters.len()) else {
+            continue;
+        };
+        let mut text_row = vec![String::new(); columns.len()];
+        for (column, cell) in mapped.iter().enumerate() {
+            if let Some(cell) = cell {
+                text_row[column] = cell.text.clone();
+            }
+        }
+        let row = &rows[row_index];
+        let mut rects = Vec::with_capacity(columns.len());
+        for &(left, right) in &column_bounds {
+            rects.push(table_rect_from_bounds(left, row.top, right, row.bottom)?);
+        }
+        data_rows.push(text_row);
+        cell_rects.push(rects);
+        data_top = Some(data_top.map_or(row.top, |top| top.min(row.top)));
+        data_bottom = Some(data_bottom.map_or(row.bottom, |bottom| bottom.max(row.bottom)));
+    }
+    if data_rows.is_empty() || 1 + data_rows.len() > rows_cap {
+        return None;
+    }
+    let table_bounds = table_rect_from_bounds(
+        column_bounds.first().map(|bounds| bounds.0)?,
+        rows[first_row].top.min(data_top?),
+        column_bounds.last().map(|bounds| bounds.1)?,
+        rows[first_row].bottom.max(data_bottom?),
+    )?;
+    Some(DocumentTable {
+        columns,
+        rows: data_rows,
+        cell_rects,
+        bounds: table_bounds,
+    })
+}
+
+/// Extract deterministic geometric tables from positioned text fragments. Pure
+/// offline and on-demand: callers pass fragments only when document extraction
+/// actually needs structure, so idle/capture/UI threads pay zero cost. No table
+/// (or sparse prose) returns an empty `Vec` quickly and fail-open.
+pub fn extract_document_tables(fragments: &[DocumentTextFragment]) -> Vec<DocumentTable> {
+    if fragments.is_empty() || fragments.len() > DOCUMENT_TABLE_MAX_FRAGMENTS {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    let mut heights = Vec::new();
+    for fragment in fragments {
+        let Some((x0, y0, x1, y1)) = table_rect_bounds(&fragment.rect) else {
+            continue;
+        };
+        let text = normalize_fragment_text(&fragment.text);
+        if text.is_empty() {
+            continue;
+        }
+        heights.push(y1 - y0);
+        tokens.push(FragmentToken {
+            text,
+            x0,
+            y0,
+            x1,
+            y1,
+        });
+    }
+    // At least two rows with two cells are needed for a table; this fast path
+    // keeps sparse prose and malformed tiny inputs allocation-light.
+    if tokens.len() < 4 {
+        return Vec::new();
+    }
+    let median_height = table_median(heights);
+    let rows = cluster_document_rows(tokens, median_height);
+    if rows.len() < 2 {
+        return Vec::new();
+    }
+    let split_gap = (median_height * 3 / 4).max(2);
+    let join_gap = (median_height / 5).max(1);
+    let row_cells: Vec<Vec<TableCell>> = rows
+        .iter()
+        .map(|row| build_row_cells(&row.tokens, split_gap, join_gap))
+        .collect();
+    let anchors: Vec<usize> = row_cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cells)| cells.len() >= 2)
+        .map(|(index, _)| index)
+        .collect();
+    if anchors.len() < 2 {
+        return Vec::new();
+    }
+    let band_gap_limit = (median_height * 4).max(4);
+    let mut bands: Vec<Vec<usize>> = Vec::new();
+    for anchor in anchors {
+        let joins_last = bands
+            .last()
+            .and_then(|band| band.last())
+            .is_some_and(|&previous| {
+                rows[anchor].top - rows[previous].bottom <= band_gap_limit
+            });
+        if joins_last {
+            bands
+                .last_mut()
+                .expect("checked above")
+                .push(anchor);
+        } else {
+            bands.push(vec![anchor]);
+        }
+    }
+    let mut tables = Vec::new();
+    for band in bands {
+        if band.len() < 2 {
+            continue;
+        }
+        if let Some(table) = extract_table_from_band(
+            &rows,
+            &row_cells,
+            &band,
+            DOCUMENT_TABLE_MAX_COLUMNS,
+            DOCUMENT_TABLE_MAX_ROWS,
+        ) {
+            tables.push(table);
+        }
+    }
+    tables
+}
+
+/// Convenience for callers that only consume the first detected table.
+pub fn extract_document_table(fragments: &[DocumentTextFragment]) -> Option<DocumentTable> {
+    extract_document_tables(fragments).into_iter().next()
 }
 
 /// One open PDF document behind the text-extraction boundary. Implementations
@@ -793,6 +1295,216 @@ pub async fn pdf_text_result_cached_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn df(text: &str, x: i32, y: i32, width: i32, height: i32) -> DocumentTextFragment {
+        DocumentTextFragment::new(
+            text,
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        )
+    }
+
+    #[test]
+    fn document_table_extracts_standard_multiline_multicolumn_grid() {
+        let fragments = vec![
+            df("Name", 20, 10, 40, 14),
+            df("Role", 180, 10, 40, 14),
+            df("Score", 340, 10, 50, 14),
+            df("Ada", 20, 40, 24, 14),
+            df("Lovelace", 50, 40, 56, 14),
+            df("Engineer", 180, 40, 56, 14),
+            df("95", 340, 40, 14, 14),
+            df("Grace", 20, 70, 36, 14),
+            df("Admiral", 180, 70, 48, 14),
+            df("89", 340, 70, 14, 14),
+            df("Linus", 20, 100, 36, 14),
+            df("Maintainer", 180, 100, 72, 14),
+            df("77", 340, 100, 14, 14),
+        ];
+        let table = extract_document_table(&fragments).expect("standard table");
+        assert_eq!(table.columns, vec!["Name", "Role", "Score"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Ada Lovelace", "Engineer", "95"],
+                vec!["Grace", "Admiral", "89"],
+                vec!["Linus", "Maintainer", "77"],
+            ]
+        );
+        assert_eq!(table.cell_rects.len(), table.rows.len());
+        assert!(table.cell_rects.iter().all(|row| row.len() == table.columns.len()));
+        let first = table.cell_rects[0][0];
+        assert_eq!(first.x, 20);
+        assert_eq!(first.y, 40);
+        assert_eq!(first.height, 14);
+        assert!(first.width > 0);
+        assert_eq!(table.cell_rects[1][2].x, table.cell_rects[0][2].x);
+        assert!(table.bounds.x <= 20 && table.bounds.y <= 10);
+        assert!(table.bounds.x + table.bounds.width >= 390);
+        assert!(table.bounds.y + table.bounds.height >= 114);
+        let payload = table.to_table_payload();
+        assert_eq!(payload.columns, table.columns);
+        assert_eq!(payload.rows, table.rows);
+        assert_eq!(payload.sortable, None);
+        assert_eq!(payload.editable, None);
+        // Deterministic repeated extraction.
+        assert_eq!(extract_document_tables(&fragments), vec![table]);
+    }
+
+    #[test]
+    fn document_table_aligns_missing_and_empty_cells_to_inferred_columns() {
+        let fragments = vec![
+            // Header intentionally has no token for the middle column.
+            df("Name", 20, 10, 40, 14),
+            df("Score", 340, 10, 50, 14),
+            // Missing middle cell.
+            df("Alice", 20, 40, 36, 14),
+            df("10", 340, 40, 14, 14),
+            // Single-cell row between anchors, aligned to the middle column.
+            df("Lead", 180, 55, 32, 14),
+            // Trailing empty cell.
+            df("Bob", 20, 70, 28, 14),
+            df("QA", 180, 70, 20, 14),
+        ];
+        let table = extract_document_table(&fragments).expect("sparse cells table");
+        assert_eq!(table.columns, vec!["Name", "", "Score"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Alice", "", "10"],
+                vec!["", "Lead", ""],
+                vec!["Bob", "QA", ""],
+            ]
+        );
+        assert_eq!(table.cell_rects.len(), 3);
+        assert!(table.cell_rects.iter().all(|row| row.len() == 3));
+        // Empty cells still receive positive, row-aligned editable grid rects.
+        let empty = table.cell_rects[0][1];
+        assert_eq!(empty.y, 40);
+        assert_eq!(empty.height, 14);
+        assert!(empty.width > 0);
+        assert_eq!(table.cell_rects[1][1].y, 55);
+        let trailing = table.cell_rects[2][2];
+        assert_eq!(trailing.y, 70);
+        assert!(trailing.width > 0);
+    }
+
+    #[test]
+    fn document_table_fails_open_for_prose_and_sparse_fragments() {
+        let prose = vec![
+            df("The", 20, 10, 20, 12),
+            df("quick", 43, 10, 30, 12),
+            df("brown", 76, 10, 30, 12),
+            df("fox", 109, 10, 18, 12),
+            df("jumps", 20, 26, 30, 12),
+            df("over", 53, 26, 24, 12),
+            df("the", 80, 26, 18, 12),
+            df("lazy", 101, 26, 24, 12),
+            df("dog", 20, 42, 20, 12),
+            df("without", 43, 42, 38, 12),
+            df("any", 84, 42, 22, 12),
+            df("columns", 109, 42, 42, 12),
+        ];
+        assert!(extract_document_tables(&prose).is_empty());
+        assert!(extract_document_table(&prose).is_none());
+        assert!(extract_document_tables(&[df("One", 20, 10, 24, 12)]).is_empty());
+        assert!(extract_document_tables(&[
+            df("   ", 20, 10, 24, 12),
+            df("ignored", 20, 10, 0, 12),
+            df("ignored", 20, 10, 24, -4),
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn document_table_preserves_english_japanese_and_chinese_cells() {
+        let fragments = vec![
+            df("Item", 20, 10, 32, 16),
+            df("数量", 180, 10, 32, 16),
+            df("备注", 340, 10, 32, 16),
+            df("Total", 20, 40, 36, 16),
+            df("合計", 180, 40, 32, 16),
+            df("总计", 340, 40, 32, 16),
+            // CJK glyph fragments inside one cell must not gain artificial spaces.
+            df("合", 20, 70, 14, 16),
+            df("計", 34, 70, 14, 16),
+            df("3", 180, 70, 10, 16),
+            df("总", 340, 70, 14, 16),
+            df("计", 354, 70, 14, 16),
+        ];
+        let table = extract_document_table(&fragments).expect("multilingual table");
+        assert_eq!(table.columns, vec!["Item", "数量", "备注"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["Total", "合計", "总计"],
+                vec!["合計", "3", "总计"],
+            ]
+        );
+    }
+
+    #[test]
+    fn document_table_bounds_huge_fragment_rows_columns_and_cell_text() {
+        // Oversized input fails open before sorting.
+        let mut huge = Vec::with_capacity(DOCUMENT_TABLE_MAX_FRAGMENTS + 1);
+        for index in 0..=DOCUMENT_TABLE_MAX_FRAGMENTS {
+            let column = index % 2;
+            huge.push(df(
+                if column == 0 { "a" } else { "b" },
+                20 + column as i32 * 160,
+                (index / 2) as i32 * 20,
+                20,
+                12,
+            ));
+        }
+        assert!(extract_document_tables(&huge).is_empty());
+
+        // More than 32 aligned columns is rejected as a whole band.
+        let mut wide = Vec::new();
+        for column in 0..=DOCUMENT_TABLE_MAX_COLUMNS {
+            wide.push(df("H", 20 + column as i32 * 60, 10, 20, 14));
+            wide.push(df("v", 20 + column as i32 * 60, 40, 20, 14));
+        }
+        assert!(extract_document_tables(&wide).is_empty());
+
+        // More than 128 physical rows is rejected instead of growing unbounded.
+        let mut tall = Vec::new();
+        for row in 0..=DOCUMENT_TABLE_MAX_ROWS {
+            let y = row as i32 * 24;
+            tall.push(df("A", 20, y, 20, 14));
+            tall.push(df("B", 180, y, 20, 14));
+        }
+        assert!(extract_document_tables(&tall).is_empty());
+
+        // A giant cell is clipped to the cell/table_edit character cap.
+        let giant = "x".repeat(DOCUMENT_TABLE_MAX_CELL_CHARS + 100);
+        let fragments = vec![
+            df("A", 20, 10, 20, 14),
+            df("B", 180, 10, 20, 14),
+            df(&giant, 20, 40, 20, 14),
+            df("1", 180, 40, 10, 14),
+        ];
+        let table = extract_document_table(&fragments).expect("bounded giant cell");
+        assert_eq!(table.rows[0][0].chars().count(), DOCUMENT_TABLE_MAX_CELL_CHARS);
+        assert!(table.columns.iter().all(|column| column.chars().count() <= DOCUMENT_TABLE_MAX_CELL_CHARS));
+
+        // Extreme i32 coordinates clamp instead of overflowing.
+        let extreme = vec![
+            df("A", i32::MAX - 200, i32::MAX - 100, 20, 14),
+            df("B", i32::MAX - 60, i32::MAX - 100, 20, 14),
+            df("1", i32::MAX - 200, i32::MAX - 60, 20, 14),
+            df("2", i32::MAX - 60, i32::MAX - 60, 20, 14),
+        ];
+        let table = extract_document_table(&extreme).expect("extreme coords bounded");
+        assert!(table.bounds.width > 0 && table.bounds.height > 0);
+        assert!(table.cell_rects.iter().flatten().all(|rect| rect.width > 0 && rect.height > 0));
+    }
+
+
 
     #[test]
     fn local_pdf_path_handles_rfc8089_localhost_and_drive_urls() {
