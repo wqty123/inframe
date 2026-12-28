@@ -42,11 +42,10 @@ function closeWindow(rt: InframeRuntime, hwnd: number, tsMs = 1): void {
 
 function hasLifecycleOwner(rt: InframeRuntime): boolean {
   return Object.values(rt).some((value) => value instanceof TransformSessionRegistry
-    || value instanceof ConsistencyLens
-    || value instanceof SemanticPipeBuffer);
+    || value instanceof ConsistencyLens);
 }
 
-test('round34 InframeRuntimeOptions no longer exposes transformSessions / consistencyLens / semanticPipe', async () => {
+test('round34 options stay scoped and round73 semanticPipe is production-wired', async () => {
   // Compile-time: re-adding a removed option would turn its @ts-expect-error
   // into an unused directive and fail the build.
   // @ts-expect-error transformSessions DI was removed from InframeRuntimeOptions
@@ -61,18 +60,21 @@ test('round34 InframeRuntimeOptions no longer exposes transformSessions / consis
 
   const bare = new InframeRuntime();
   const bareKeys = Object.keys(bare).sort();
-  for (const key of ['transformSessions', 'consistencyLens', 'semanticPipe']) {
+  for (const key of ['transformSessions', 'consistencyLens']) {
     assert.equal(key in bare, false, key + ' is no longer an InframeRuntime member');
   }
+  // Round73: the semantic pipe is now owned by the production runtime.
+  assert.equal(bare.semanticPipe instanceof SemanticPipeBuffer, true);
   assert.equal(hasLifecycleOwner(bare), false);
 
-  // Closing a window, starting and stopping never lazily instantiate an owner.
+  // Closing a window, starting and stopping keeps the owned buffer stable.
   closeWindow(bare, A_HWND);
   await bare.start();
   await bare.stop();
   await bare.stop();
   assert.deepEqual(Object.keys(bare).sort(), bareKeys);
   assert.equal(hasLifecycleOwner(bare), false);
+  assert.equal(bare.semanticPipe instanceof SemanticPipeBuffer, true);
 });
 
 test('round26 transform registry evictHwnd disposes only A transform sessions and unpins A; B stays reference-identical', () => {

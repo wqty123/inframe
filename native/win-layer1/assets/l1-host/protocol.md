@@ -440,12 +440,84 @@ Currently emitted actions include:
 
 - quiz: `quiz_select_option`, `quiz_toggle_option`, `quiz_submit`, `quiz_toggle_hint`, `quiz_previous`, `quiz_next`;
 - chart: `chart_inspect`, `chart_click`;
-- table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default.
+- table: `table_filter`, `table_sort`, `table_row_click`, `table_cell_inspect` is exposed as a hit action for routing but is not emitted on hover by default; inline cell commits use the canonical `table_edit` contract in section 6.1.
 - live surface: `liveSurface.state` (slider/node values; `data` carries `{event, id, params, nodes}`), `liveSurface.dissolved` (`data` carries `{event, id, dissolved}`);
 - spatial ink: `spatialInkPrompt` is a top-level page message (not wrapped in `interaction`) with `anchors` (`{id, text, x, y, tsMs, hostHwnd?, hostBgRgb?, roiContext?}`), `submittedAtMs`, and `submitTrigger` (`"enter"` | `"ctrl_enter"`, the chord that actually submitted). New blocks are also announced as generic `action:"spatialInk.activated"` interaction events (`cardId:"spatial-ink"`, top-level `{event, id, x, y, tsMs}`); `ink_state` reports `{kind:"ink_state", active}`. The `ink_activate` policy fields (`submitKey`, `triggerMode`) and `hostHwnd` are documented in section 4.2.
 - free drag: `component_moved` is sent as `kind:"interaction"` with the flattened payload `{event:"component_moved", id, dx, dy, rect, devicePixelRatio}` (section 4.3). The daemon replaces that raw message with an enriched `action:"component_moved"` uiEvent carrying `data:{event, id, dx, dy, rect, anchor}` after the anchor/rect writeback; no generic interaction event is emitted for it.
 
 `correct` is omitted/`undefined` when the agent did not supply the optional `correctIds` extension.
+
+### 6.1 Live table edit contract (`table_edit`)
+
+`table_edit` is the canonical page → daemon event for committing one edited table cell.
+Slice 1 defines and validates this contract in the runtime; the host page / `webview2_layer.rs`
+producer migration is tracked in Slice 2. The event is flattened at the top level (the existing
+`sendUiEvent` wire shape). When a `data` object is also present for the observe `uiEvents`
+channel it MUST be an exact mirror of the payload fields; conflicting duplicates are rejected.
+
+```json
+{
+  "kind": "interaction",
+  "protocolVersion": 1,
+  "cardId": "pdf-table-1",
+  "overlayId": "pdf-table-1",
+  "action": "table_edit",
+  "event": "table_edit",
+  "rev": 3,
+  "editId": "pdf-table-1:3:2:1:0f8a",
+  "cell": { "row": 2, "col": 1, "value": "42" },
+  "previousValue": "41",
+  "source": "contenteditable",
+  "tsMs": 1760000000000
+}
+```
+
+Field contract:
+
+| Field | Type | Requirement |
+| --- | --- | --- |
+| `overlayId` | string | Required; non-empty, <=128 chars, no control characters. Must equal `cardId` when `cardId` is present and must name a live overlay with a `table` payload. |
+| `rev` | integer | Required; non-negative safe integer. Revision of the table snapshot the page edited against. |
+| `editId` | string | Required for idempotency; non-empty, <=128 chars, no control characters. Unique per edit attempt/retry. |
+| `cell.row` | integer | Required; non-negative safe integer and `< table.rows.length`. |
+| `cell.col` | integer | Required; non-negative safe integer and `< table.columns.length`. |
+| `cell.value` | string | Required; plain text (never HTML), <=4096 characters after normalization (`CRLF`/`CR` -> `LF`, C0 controls except tab/newline stripped). |
+| `previousValue` | string | Optional diagnostic echo only; the daemon computes the authoritative pre-edit cell text from the live overlay. |
+| `source` | string | Optional bounded identifier (default `contenteditable`). |
+| `tsMs` | integer | Event wall-clock timestamp (non-negative finite); used for audit/event ordering. |
+
+#### Revision and conflict rules
+
+- A fresh live table overlay starts at `rev: 0` unless the daemon supplied an initial
+  non-negative integer `semantics.parameters.tableRev`. The current authoritative value is
+  exposed in the runtime and written back to `semantics.parameters.tableRev` after an accepted edit.
+- An accepted edit increments the table revision by exactly one (`nextRev = rev + 1`).
+  Replacing the table columns/rows through a newer paint also advances the revision; an identical
+  table repaint keeps it. The host page must echo the revision it rendered in the next edit.
+- `rev` must equal the live authoritative revision. A lower or higher revision is a stale/conflict
+  event and is ignored without mutating the overlay or invoking callbacks.
+- Duplicate `editId` detection is bounded per overlay (oldest-first, 256 entries).
+  Re-delivery with the same `editId` and same `rev`/`row`/`col`/`value` is an idempotent no-op;
+  reuse of the same `editId` with different cell data is an idempotency conflict and is also ignored.
+  Duplicate detection is checked before the revision comparison so retries of an already-accepted
+  edit are harmless.
+
+#### Validation, XSS and fail-closed behavior
+
+- Reject (no mutation, no callback, no exception) when: payload shape/type is invalid;
+  `cardId` != `overlayId`; the overlay is missing/expired/not a table; `table.editable === false`;
+  row/col is non-integer, negative or out of bounds; `cell.value` is non-string or exceeds the 4096
+  character cap; `editId`/`rev` fails validation; revision is stale; or `editId` conflicts.
+- `cell.value` is always plain text. The host/daemon MUST write it with `textContent` or an
+  equivalent text node and MUST NOT interpolate it into HTML. When an HTML string projection is
+  unavoidable, escape `& < > " '` first. As defense in depth the runtime's accepted callback
+  carries `escapedValue` next to the plain `cell.value`; XSS payloads such as `<img onerror=...>` or
+  `<script>...</script>` remain literal cell text and are never parsed as markup.
+- Invalid events may remain in the raw observe `uiEvents` ring as untrusted evidence for the model,
+  but they never apply to the table and never invoke a `table_edit` subscriber.
+- Accepted runtime callbacks receive `{overlayId, rev, nextRev, editId, cell:{row,col,value},
+  previousValue, escapedValue, source, tsMs}` exactly once, after the overlay/paint state update.
+
 
 ## 7. Hit-region reports
 

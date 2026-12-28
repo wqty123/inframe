@@ -670,6 +670,153 @@ export function toOverlayPatch(payload: SemanticPipePayload, options: SemanticPi
 }
 
 // ---------------------------------------------------------------------------
+// Host table_edit interaction contract (Round73 / protocol §6)
+// ---------------------------------------------------------------------------
+
+/** Hard cap for one edited table cell value (characters after control normalization). */
+export const TABLE_EDIT_MAX_VALUE_CHARS = 4096;
+/** Hard cap for overlay/edit identifiers in a table_edit event. */
+export const TABLE_EDIT_MAX_ID_CHARS = 128;
+/** Bounded per-overlay editId dedupe window for idempotent retries. */
+export const TABLE_EDIT_DEDUPE_MAX = 256;
+
+export interface TableEditCell {
+  readonly row: number;
+  readonly col: number;
+  /** Plain text; consumers must use textContent or escapeTableEditTextForHtml. */
+  readonly value: string;
+}
+
+export interface ParsedTableEditEvent {
+  readonly overlayId: string;
+  readonly rev: number;
+  readonly editId: string;
+  readonly cell: TableEditCell;
+  readonly previousValue?: string;
+  readonly source: string;
+  readonly tsMs?: number;
+}
+
+export type TableEditParseFailureCode =
+  | 'invalid_event'
+  | 'invalid_overlay_id'
+  | 'overlay_id_mismatch'
+  | 'invalid_rev'
+  | 'missing_edit_id'
+  | 'invalid_edit_id'
+  | 'invalid_cell'
+  | 'invalid_row'
+  | 'invalid_col'
+  | 'invalid_value'
+  | 'value_too_long';
+
+export interface TableEditParseFailure {
+  readonly ok: false;
+  readonly code: TableEditParseFailureCode;
+  readonly message: string;
+}
+
+export interface TableEditParseSuccess {
+  readonly ok: true;
+  readonly event: ParsedTableEditEvent;
+}
+
+export type TableEditParseResult = TableEditParseSuccess | TableEditParseFailure;
+
+/** Normalizes CRLF and strips C0 controls except tab/newline; value stays plain text. */
+export function normalizeTableEditValue(value: string): string {
+  return String(value)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+}
+
+/** Explicit HTML projection for consumers that cannot use textContent/DOM text nodes. */
+export function escapeTableEditTextForHtml(value: string): string {
+  const escapes: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  };
+  return String(value).replace(/[&<>"']/g, (char) => escapes[char] ?? char);
+}
+
+function tableEditFailure(code: TableEditParseFailureCode, message: string): TableEditParseFailure {
+  return { ok: false, code, message };
+}
+
+/**
+ * Strict syntactic validation for the canonical §6 table_edit payload. Runtime
+ * checks overlay existence, bounds, revision and idempotency separately.
+ */
+export function parseTableEditEvent(input: unknown): TableEditParseResult {
+  if (!isPlainRecord(input)) return tableEditFailure('invalid_event', 'table_edit payload must be an object');
+  const overlayId = input.overlayId;
+  if (typeof overlayId !== 'string' || overlayId.length === 0 || overlayId.length > TABLE_EDIT_MAX_ID_CHARS || /[\u0000-\u001F]/.test(overlayId)) {
+    return tableEditFailure('invalid_overlay_id', 'overlayId must be a non-empty bounded string');
+  }
+  if (input.cardId !== undefined && input.cardId !== overlayId) {
+    return tableEditFailure('overlay_id_mismatch', 'cardId must equal overlayId');
+  }
+  const rev = input.rev;
+  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 0) {
+    return tableEditFailure('invalid_rev', 'rev must be a non-negative safe integer');
+  }
+  const editId = input.editId;
+  if (editId === undefined || editId === null || editId === '') {
+    return tableEditFailure('missing_edit_id', 'editId is required for idempotency');
+  }
+  if (typeof editId !== 'string' || editId.length > TABLE_EDIT_MAX_ID_CHARS || /[\u0000-\u001F]/.test(editId)) {
+    return tableEditFailure('invalid_edit_id', 'editId must be a bounded string without control characters');
+  }
+  const cell = input.cell;
+  if (!isPlainRecord(cell)) return tableEditFailure('invalid_cell', 'cell must be an object with row, col and value');
+  const row = cell.row;
+  if (typeof row !== 'number' || !Number.isSafeInteger(row) || row < 0) {
+    return tableEditFailure('invalid_row', 'cell.row must be a non-negative safe integer');
+  }
+  const col = cell.col;
+  if (typeof col !== 'number' || !Number.isSafeInteger(col) || col < 0) {
+    return tableEditFailure('invalid_col', 'cell.col must be a non-negative safe integer');
+  }
+  if (typeof cell.value !== 'string') {
+    return tableEditFailure('invalid_value', 'cell.value must be a plain-text string');
+  }
+  const value = normalizeTableEditValue(cell.value);
+  if (value.length > TABLE_EDIT_MAX_VALUE_CHARS) {
+    return tableEditFailure('value_too_long', 'cell.value exceeds ' + TABLE_EDIT_MAX_VALUE_CHARS + ' characters');
+  }
+  let previousValue: string | undefined;
+  if (input.previousValue !== undefined) {
+    if (typeof input.previousValue !== 'string') {
+      return tableEditFailure('invalid_event', 'previousValue must be a string when present');
+    }
+    previousValue = normalizeTableEditValue(input.previousValue).slice(0, TABLE_EDIT_MAX_VALUE_CHARS);
+  }
+  let source = 'contenteditable';
+  if (input.source !== undefined) {
+    if (typeof input.source !== 'string' || input.source.length === 0 || input.source.length > 32 || /[\u0000-\u001F]/.test(input.source)) {
+      return tableEditFailure('invalid_event', 'source must be a bounded string');
+    }
+    source = input.source;
+  }
+  const tsMs = typeof input.tsMs === 'number' && Number.isFinite(input.tsMs) && input.tsMs >= 0 ? input.tsMs : undefined;
+  return {
+    ok: true,
+    event: Object.freeze({
+      overlayId,
+      rev,
+      editId,
+      cell: Object.freeze({ row, col, value }),
+      ...(previousValue === undefined ? {} : { previousValue }),
+      source,
+      ...(tsMs === undefined ? {} : { tsMs }),
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Bounded CoW SemanticPipeBuffer
 // ---------------------------------------------------------------------------
 

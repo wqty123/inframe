@@ -75,29 +75,33 @@ class ManualClock implements SlaClock {
   }
 }
 
-test('round27 semanticPipe is no longer runtime DI: omitted owners stay undefined and allocate nothing extra', async () => {
+test('round73 semanticPipe is production-owned, cleared on stop, and remains non-DI', async () => {
   const bare = new InframeRuntime();
-  assert.equal(Object.hasOwn(bare, 'semanticPipe'), false);
+  assert.equal(Object.hasOwn(bare, 'semanticPipe'), true);
   assert.equal(Object.hasOwn(bare, 'transformSessions'), false);
   assert.equal(Object.hasOwn(bare, 'consistencyLens'), false);
   const bareKeys = Object.keys(bare).sort();
   const hasPipeOwner = (rt: InframeRuntime): boolean => Object.values(rt).some((value) => value instanceof SemanticPipeBuffer);
-  assert.equal(hasPipeOwner(bare), false);
+  assert.equal(hasPipeOwner(bare), true);
+  const owned = bare.semanticPipe;
+  owned.write(payload('owned-pipe', B_HWND));
+  assert.equal(owned.size, 1);
 
-  // semanticPipe is no longer an InframeRuntimeOptions key.
+  // semanticPipe remains non-DI: direct importers cannot override the owned buffer.
   // @ts-expect-error semanticPipe DI was removed from InframeRuntimeOptions
   const rejectedSemanticPipe: InframeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer({ capacity: 4, ttlMs: 60_000, now: () => 0 }) };
   void rejectedSemanticPipe;
 
-  // Closing a window and stopping without owners never lazily instantiates any.
+  // stop() clears the runtime-owned per-session payloads while keeping the owner stable.
   closeWindow(bare, A_HWND);
   await bare.start();
   await bare.stop();
   await bare.stop();
-  assert.equal(Object.hasOwn(bare, 'semanticPipe'), false);
+  assert.equal(owned.size, 0);
+  assert.equal(Object.hasOwn(bare, 'semanticPipe'), true);
   assert.equal(Object.hasOwn(bare, 'transformSessions'), false);
   assert.equal(Object.hasOwn(bare, 'consistencyLens'), false);
-  assert.equal(hasPipeOwner(bare), false);
+  assert.equal(bare.semanticPipe, owned);
   assert.deepEqual(Object.keys(bare).sort(), bareKeys);
 });
 
@@ -113,7 +117,8 @@ test('round27 semanticPipe evictHwnd only evicts the closed hwnd, preserving oth
   assert.equal(pipe.snapshot().dropBindings.length, 2);
   const before = pipe.snapshot();
 
-  // The runtime no longer reaches a semantic pipe on any window activity.
+  // An independently owned pipe is not touched by runtime window activity;
+  // the runtime only evicts its own production semanticPipe.
   rt.ingestExternalWindowActivity([{ hwnd: A_HWND, reason: 'pointer_entered', tsMs: 1 }]);
   assert.equal(pipe.size, 3);
   assert.equal(pipe.snapshot(), before);

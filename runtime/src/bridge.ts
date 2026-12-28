@@ -20,6 +20,14 @@ import {
   type SpatialTransformPatch,
 } from './spatial-patch.js';
 import { applyLiveSurfaceDissolved, applyLiveSurfaceState, copyLiveSurfaceSpec, parseLiveSurfaceEvent, type LiveSurfaceEventUpdate, type LiveSurfaceSpec } from './live-surface-state.js';
+import {
+  SemanticPipeBuffer,
+  TABLE_EDIT_DEDUPE_MAX,
+  escapeTableEditTextForHtml,
+  parseTableEditEvent,
+  type SemanticPipeOverlayOptions,
+  type TableEditCell,
+} from './semantic-pipe.js';
 import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
@@ -512,6 +520,31 @@ function spatialHostEventPayload(event: UiEvent): Record<string, unknown> | unde
   return Object.keys(flat).length > 0 ? flat : undefined;
 }
 
+/** Normalized, validated table_edit callback delivered to production subscribers. */
+export interface InframeTableEditEvent {
+  readonly overlayId: string;
+  /** Revision the host page rendered and edited against. */
+  readonly rev: number;
+  /** Revision after the accepted edit (next host/paint expectation). */
+  readonly nextRev: number;
+  readonly editId: string;
+  readonly cell: TableEditCell;
+  /** Authoritative pre-edit cell text read from the live overlay table. */
+  readonly previousValue: string;
+  /** HTML-safe projection for logs/HTML serializers; render `cell.value` as text. */
+  readonly escapedValue: string;
+  readonly source: string;
+  readonly tsMs: number;
+}
+
+export type InframeTableEditListener = (event: InframeTableEditEvent) => void;
+
+interface TableEditTrack {
+  rev: number;
+  signature: string;
+  edits: Map<string, string>;
+}
+
 export interface InframeRuntimeOptions {
   readonly permissionMode?: PermissionMode;
   readonly onConfirmWrite?: ConfirmWriteHandler;
@@ -574,7 +607,10 @@ export class InframeRuntime {
     // TTL-expired overlay cards must leave the spatial object graph too —
     // otherwise ghost nodes keep polluting relations and growing the O(N^2)
     // matrix (issue #85).
-    this.overlay.onEvict((surfaceId) => this.spatialObjects.evictOverlaySurface(surfaceId));
+    this.overlay.onEvict((surfaceId) => {
+      this.spatialObjects.evictOverlaySurface(surfaceId);
+      this.tableEditTracks.delete(surfaceId);
+    });
     return true;
   })();
   readonly executor: ReversibleExecutor;
@@ -586,6 +622,10 @@ export class InframeRuntime {
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
   readonly backgroundJobs: BackgroundJobTracker;
+  /** Round73: production-owned cross-window semantic payload buffer (issue #156). */
+  readonly semanticPipe: SemanticPipeBuffer;
+  private readonly tableEditTracks = new Map<string, TableEditTrack>();
+  private readonly tableEditListeners = new Set<InframeTableEditListener>();
 
   /** CoW snapshot history for the overlay list (L1 spatial edit bridge, issue #156). */
   private spatialSnapshotValue: SpatialSnapshotStore | null = null;
@@ -655,6 +695,7 @@ export class InframeRuntime {
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
+    this.semanticPipe = new SemanticPipeBuffer({ now: () => this.slaGuard.clock.now() });
     this.observeDigestProbe = options.observeDigestProbe;
     this.childSessionStatusProvider = options.childSessionStatus;
     this.backgroundJobs = new BackgroundJobTracker({
@@ -817,6 +858,10 @@ export class InframeRuntime {
     this.externalWindowActivity = [];
     this.spatialObjects.clear();
     this.spatialSnapshotValue = null;
+    // Round73: semantic pipe payloads/bindings and their edit revisions are
+    // per-session state; clear them on stop/reset while preserving subscribers.
+    this.semanticPipe.clear();
+    this.tableEditTracks.clear();
     // InteractionTraceRecorder has no clear API; replace the bounded recorder so
     // latency traces from the finished session are not replayed in the next one.
     (this as unknown as { traces: InteractionTraceRecorder }).traces = new InteractionTraceRecorder();
@@ -850,6 +895,8 @@ export class InframeRuntime {
 
   /** Drops one closed hwnd's spatial bucket, its anchored overlays and its host state. */
   private releaseClosedWindow(hwnd: number, nowTs = Date.now()): void {
+    // Round73: production-owned semantic pipe mirrors the same window lifecycle.
+    if (Number.isInteger(hwnd) && hwnd >= 0) this.semanticPipe.evictHwnd(hwnd);
     if (!Number.isFinite(hwnd) || hwnd <= 0) return;
     const target = Math.trunc(hwnd);
     const hostKeys = new Set<string>([`hwnd:${target}`]);
@@ -896,6 +943,7 @@ export class InframeRuntime {
       this.spatialHostByPaintId.delete(id);
       this.liveSurfaceBaselines.delete(id);
       this.overlayStateRevs.delete(id);
+      this.tableEditTracks.delete(id);
       this.queueSpatialOverlayOp(removeOp);
     }
 
@@ -1451,6 +1499,9 @@ export class InframeRuntime {
       if (event.action === 'component_moved' || name === 'component_moved') {
         this.applyComponentMovedEvent(event);
       }
+      if (event.action === 'table_edit' || name === 'table_edit') {
+        this.applyTableEditEvent(event);
+      }
     }
     if (events.length > 0) {
       // Monotonic ingestion sequence (issue #77): wall-clock tsMs can repeat within the
@@ -1458,6 +1509,101 @@ export class InframeRuntime {
       // in after-stamp comparisons. The internal wait contract uses this counter instead.
       this.uiEventSeq += events.length;
       for (const listener of [...this.uiEventListeners]) listener();
+    }
+  }
+
+  /** Extract canonical table_edit payload from either the UiEvent data mirror or flattened fields. */
+  private tableEditPayload(event: UiEvent): unknown {
+    const record = event as unknown as Record<string, unknown>;
+    if (isPlainRecord(record.data)) {
+      const data = record.data;
+      // §6.1: when the flattened event and its data mirror are both present they
+      // must agree; a conflicting duplicate is rejected rather than silently winning.
+      for (const key of ['overlayId', 'rev', 'editId', 'cell'] as const) {
+        if (record[key] !== undefined && data[key] !== undefined && !isDeepStrictEqual(record[key], data[key])) return null;
+      }
+      const merged: Record<string, unknown> = { ...record, ...data };
+      if (merged.overlayId === undefined && typeof merged.cardId === 'string') merged.overlayId = merged.cardId;
+      return merged;
+    }
+    if (record.overlayId === undefined && typeof record.cardId === 'string') {
+      return { ...record, overlayId: record.cardId };
+    }
+    return record;
+  }
+
+  /**
+   * Validate a host table_edit against the live editable overlay table and
+   * apply it with optimistic-revision + bounded editId idempotency. Malformed,
+   * stale, duplicate, out-of-bounds or unknown-overlay events are no-ops and
+   * never throw into the UI event channel or invoke subscribers.
+   */
+  private applyTableEditEvent(event: UiEvent): void {
+    if (this.state !== 'ACTIVE') return;
+    const payload = this.tableEditPayload(event);
+    if (payload === null) return;
+    const parsed = parseTableEditEvent(payload);
+    if (!parsed.ok) return;
+    const edit = parsed.event;
+    const current = this.overlay.get(edit.overlayId);
+    const table = current?.table;
+    if (!current || !table) return;
+    if (table.editable === false) return;
+    let track = this.tableEditTracks.get(edit.overlayId);
+    if (!track) {
+      this.syncTableEditTrackFromPaint(edit.overlayId, current);
+      track = this.tableEditTracks.get(edit.overlayId);
+    }
+    if (!track) return;
+    // Idempotency is checked before rev so an accepted retry is a quiet duplicate.
+    const signature = edit.rev + '|' + edit.cell.row + '|' + edit.cell.col + '|' + edit.cell.value;
+    if (track.edits.has(edit.editId)) return;
+    if (edit.rev !== track.rev) return;
+    const rows = table.rows;
+    if (edit.cell.row >= rows.length || edit.cell.col >= table.columns.length) return;
+    const previousValue = String(rows[edit.cell.row]?.[edit.cell.col] ?? '');
+    const nextRow = [...(rows[edit.cell.row] ?? [])];
+    while (nextRow.length <= edit.cell.col) nextRow.push('');
+    nextRow[edit.cell.col] = edit.cell.value;
+    const nextRows = rows.map((row, index) => (index === edit.cell.row ? nextRow : row));
+    const nextRev = track.rev + 1;
+    const nextOp: PaintUpsertOp = {
+      ...current,
+      table: { ...table, rows: nextRows },
+      semantics: {
+        ...(current.semantics ?? { role: 'annotation' as const }),
+        parameters: { ...(current.semantics?.parameters ?? {}), tableRev: nextRev },
+      },
+    };
+    const nowTs = Number.isFinite(event.tsMs) && event.tsMs > 0 ? event.tsMs : Date.now();
+    try {
+      this.applyPaint(nextOp, nowTs);
+    } catch {
+      return;
+    }
+    track.edits.set(edit.editId, signature);
+    while (track.edits.size > TABLE_EDIT_DEDUPE_MAX) {
+      const oldest = track.edits.keys().next().value;
+      if (oldest === undefined) break;
+      track.edits.delete(oldest);
+    }
+    const callback: InframeTableEditEvent = {
+      overlayId: edit.overlayId,
+      rev: edit.rev,
+      nextRev,
+      editId: edit.editId,
+      cell: edit.cell,
+      previousValue,
+      escapedValue: escapeTableEditTextForHtml(edit.cell.value),
+      source: edit.source,
+      tsMs: edit.tsMs ?? nowTs,
+    };
+    for (const listener of [...this.tableEditListeners]) {
+      try {
+        listener(callback);
+      } catch {
+        // A diagnostics/callback subscriber must never break the UI event path.
+      }
     }
   }
 
@@ -2160,6 +2306,30 @@ export class InframeRuntime {
     };
   }
 
+  /** Subscribe to accepted §6 table_edit callbacks. Returns an unsubscribe function. */
+  onTableEdit(listener: InframeTableEditListener): () => void {
+    this.tableEditListeners.add(listener);
+    return () => { this.tableEditListeners.delete(listener); };
+  }
+
+  /** Current live revision for an editable table overlay (undefined when not a table). */
+  tableEditRevision(overlayId: string): number | undefined {
+    return this.tableEditTracks.get(overlayId)?.rev;
+  }
+
+  /**
+   * Round73 production projection: materialize a semantic-pipe payload through
+   * primitive 2 (`inframe.paint`) as an overlay component. No new MCP tool.
+   */
+  paintSemanticPipe(pipeId: string, options: SemanticPipeOverlayOptions = {}): PaintUpsertOp | undefined {
+    this.assertActive();
+    const nowTs = options.nowMs ?? this.slaGuard.clock.now();
+    const patch = this.semanticPipe.toOverlayPatch(pipeId, { ...options, nowMs: nowTs });
+    if (!patch) return undefined;
+    this.applyPaint(patch, nowTs);
+    return patch;
+  }
+
   /** Primitive 2: `inframe.paint` */
   paint(op: PaintOp, nowTs = Date.now()): readonly PaintOp[] {
     this.applyPaint(op, nowTs);
@@ -2184,6 +2354,7 @@ export class InframeRuntime {
     // Capture the initial Live Surface spec before any state event mutates sliders/nodes.
     if (op.op === 'clear_all') {
       this.liveSurfaceBaselines.clear();
+      this.tableEditTracks.clear();
     } else if (op.op === 'remove') {
       this.liveSurfaceBaselines.delete(op.id);
     } else if (op.op === 'upsert' && op.liveSurface && !this.liveSurfaceBaselines.has(op.id)) {
@@ -2192,6 +2363,10 @@ export class InframeRuntime {
     this.overlay.applyFast(op, nowTs);
     const targetId = op.op === 'clear_all' ? undefined : ('id' in op ? op.id : op.streamId);
     const materialized = targetId ? this.overlay.get(targetId) : undefined;
+    if (targetId && (materialized?.table !== undefined
+      || (this.tableEditTracks.size > 0 && this.tableEditTracks.has(targetId)))) {
+      this.syncTableEditTrackFromPaint(targetId, materialized);
+    }
     this.spatialObjects.updateFromPaint(op, nowTs, materialized);
     const isL0 = targetId?.startsWith('l0:') === true;
     if (!isL0) {
@@ -2212,6 +2387,38 @@ export class InframeRuntime {
     // Issue #114 Phase 1: every applied paint advances the monotonic state revision.
     this.stateRev += 1;
     return targetId;
+  }
+
+  private tableRevFromPatch(patch: PaintUpsertOp | undefined): number | undefined {
+    const raw = patch?.semantics?.parameters?.tableRev;
+    return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+  }
+
+  /**
+   * Keep per-table revision/idempotency state in lockstep with paint updates.
+   * Only table-bearing paints or already-tracked ids reach the JSON signature,
+   * so the unused semantic-pipe path adds no observe/paint serialization work.
+   */
+  private syncTableEditTrackFromPaint(targetId: string, materialized: PaintUpsertOp | undefined): void {
+    const table = materialized?.table;
+    if (!table) {
+      this.tableEditTracks.delete(targetId);
+      return;
+    }
+    const signature = JSON.stringify([table.columns, table.rows]);
+    const existing = this.tableEditTracks.get(targetId);
+    if (!existing) {
+      this.tableEditTracks.set(targetId, {
+        rev: this.tableRevFromPatch(materialized) ?? 0,
+        signature,
+        edits: new Map(),
+      });
+      return;
+    }
+    if (existing.signature === signature) return;
+    const declared = this.tableRevFromPatch(materialized);
+    existing.rev = declared !== undefined && declared > existing.rev ? declared : existing.rev + 1;
+    existing.signature = signature;
   }
 
   /**
