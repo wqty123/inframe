@@ -216,16 +216,75 @@ export function normalizeTransformRemapLocale(locale: string | undefined): strin
   return canonical;
 }
 
+/** Maximum entries retained by the module-level skeleton label memo. */
+export const TRANSFORM_SKELETON_LABEL_CACHE_LIMIT = 32;
+
+/**
+ * Memoized locale-specialized skeleton labels (Proposal 66). The map is
+ * module-level because skeleton labels are pure functions of the normalized
+ * locale; eviction is FIFO by first insertion (the oldest Map key), which keeps
+ * the bound deterministic without reading a clock.
+ */
+const skeletonLabelCache = new Map<string, string>();
+
+let skeletonLabelCacheHits = 0;
+let skeletonLabelCacheMisses = 0;
+let skeletonLabelCacheEvictions = 0;
+
+export interface TransformSkeletonLabelCacheStats {
+  readonly size: number;
+  readonly limit: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+}
+
+/** Observability for the skeleton-label memo used by the transform hot path. */
+export function getTransformSkeletonLabelCacheStats(): TransformSkeletonLabelCacheStats {
+  return {
+    size: skeletonLabelCache.size,
+    limit: TRANSFORM_SKELETON_LABEL_CACHE_LIMIT,
+    hits: skeletonLabelCacheHits,
+    misses: skeletonLabelCacheMisses,
+    evictions: skeletonLabelCacheEvictions,
+  };
+}
+
+/** @internal Test seam: clears the skeleton label memo and its counters. */
+export function resetTransformSkeletonLabelCacheForTests(): void {
+  skeletonLabelCache.clear();
+  skeletonLabelCacheHits = 0;
+  skeletonLabelCacheMisses = 0;
+  skeletonLabelCacheEvictions = 0;
+}
+
 /**
  * Frameless skeleton label. With a remapLocale it renders a locale-formatted
  * zero progress marker, which makes the local remap observable without a
- * translation service.
+ * translation service. Labels are memoized by canonical locale in a bounded
+ * module-level cache; the 33rd distinct locale deterministically evicts the
+ * oldest inserted key.
  */
 export function transformSkeletonLabel(remapLocale?: string): string {
   const locale = normalizeTransformRemapLocale(remapLocale);
   if (locale === undefined) return '⋯';
+  const cached = skeletonLabelCache.get(locale);
+  if (cached !== undefined) {
+    skeletonLabelCacheHits += 1;
+    return cached;
+  }
+  skeletonLabelCacheMisses += 1;
   const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }).format(0);
-  return '⋯ ' + percent;
+  const label = '⋯ ' + percent;
+  if (skeletonLabelCache.size >= TRANSFORM_SKELETON_LABEL_CACHE_LIMIT) {
+    const oldest = skeletonLabelCache.keys().next().value;
+    if (oldest !== undefined) {
+      skeletonLabelCache.delete(oldest);
+      skeletonLabelCacheEvictions += 1;
+    }
+  }
+  skeletonLabelCache.set(locale, label);
+  return label;
 }
 
 function defaultTransformClock(): number {
@@ -519,6 +578,16 @@ export class TransformInterlayerSession {
     return this.contentCache;
   }
 
+  /** Clears every incremental streaming-text buffer; enter() and rollback() share this reset. */
+  private resetBuffer(): void {
+    this.chunkParts = [];
+    this.contentCache = '';
+    this.codePointEnds = [];
+    this.contentUtf16Length = 0;
+    this.pendingHighSurrogate = false;
+    this.chunkCountValue = 0;
+  }
+
   /**
    * Appends a chunk to the in-memory buffer and incrementally records each
    * code point's UTF-16 end offset. A surrogate pair split across chunks is
@@ -572,12 +641,7 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer branch is no longer retained: ' + this.branchId);
     }
     this.phaseValue = 'skeleton';
-    this.chunkParts = [];
-    this.contentCache = '';
-    this.codePointEnds = [];
-    this.contentUtf16Length = 0;
-    this.pendingHighSurrogate = false;
-    this.chunkCountValue = 0;
+    this.resetBuffer();
     this.commitState();
     const op: PaintOp = {
       op: 'begin',
@@ -739,6 +803,7 @@ export class TransformInterlayerSession {
       throw new Error('transform interlayer original snapshot is no longer retained: ' + this.elementId);
     }
     this.phaseValue = 'rolled_back';
+    this.resetBuffer();
     this.lastRollbackMsValue = Math.max(0, this.clock() - startedAt);
     return [{ op: 'remove', id: this.streamId }];
   }
