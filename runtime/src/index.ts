@@ -18,9 +18,9 @@ export * from './trace.js';
 export * from './sla-budget.js';
 
 /**
- * @experimental Standalone module export: there is no default production
- * wiring. InframeRuntime does not construct, accept or clear a semantic pipe
- * buffer; direct importers own its lifecycle (evictHwnd/clear).
+ * Round73: production-wired. InframeRuntime constructs and owns a
+ * SemanticPipeBuffer, clears/evicts it with runtime/window lifecycle, projects
+ * payloads through `inframe.paint`, and validates §6 table_edit callbacks.
  */
 export * from './semantic-pipe.js';
 /**

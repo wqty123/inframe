@@ -81,9 +81,10 @@ Newtype 不是「命令框 + 固定快捷键 + 针对某个 App 写插件」的�
 
 #### 实验性独立模块（源码已导出，但无默认生产接线）
 在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`InframeRuntime` 默认不构造也不托管其生命周期：
-- `runtime/src/semantic-pipe.ts`：语义管道缓冲（已含单测 `semantic-pipe-round20.test.ts`、`semantic-pipe-round23.test.ts`）。
 - `runtime/src/transform-interlayer.ts`：流式变换中间层与骨架标签缓存（PR `#210` 已补齐 `resetBuffer` 与 32 项 FIFO 缓存）。
 - `runtime/src/consistency-lens.ts`：一致性透镜与 `hoverEvidence` JSON 复用（PR `#209` 已合入，含 `round24`/`round28`/`proposal67` 单测）。
+
+> `runtime/src/semantic-pipe.ts` 已在 Round73 正式接线到生产 `InframeRuntime`（构造/窗口与 stop 生命周期、`paintSemanticPipe` 经 `inframe.paint` 投影、`table_edit` 回调校验；顶层 MCP 仍仅 4 个原语）。
 
 #### 需显式开启（opt-in）的能力
 - `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
@@ -127,7 +128,7 @@ Newtype 不是「命令框 + 固定快捷键 + 针对某个 App 写插件」的�
 │   │   ├── spatial*.ts           # 空间对象、Spatial LayerFS 与批注补丁
 │   │   ├── gaze-sidecar.ts       # EyeTrax 眼动 sidecar 进程封装
 │   │   ├── acp.ts                # ACP 客户端与 Job Object 托管
-│   │   ├── semantic-pipe.ts      # [@experimental] 语义管道缓冲
+│   │   ├── semantic-pipe.ts      # 语义管道缓冲（Round73 生产接线）
 │   │   ├── transform-interlayer.ts # [@experimental] 流式变换中间层
 │   │   └── consistency-lens.ts   # [@experimental] 一致性透镜
 │   ├── scripts/bench-observe-tail.mjs # observe 尾延迟离线基准
