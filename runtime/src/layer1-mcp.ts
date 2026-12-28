@@ -15,7 +15,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
-import { InframeSettingsStore } from './settings.js';
+import { InframeSettingsStore, type InframeSettingKey, type InframeSettingsLiveApplier } from './settings.js';
 
 function isBareCommand(executable: string): boolean {
   return !/[\\/]/.test(executable);
@@ -319,6 +319,26 @@ export async function startLayer1McpRuntime(
   });
   let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
   let gazeSidecar: GazeSidecar | null = null;
+  let detachLiveSettings: (() => void) | null = null;
+  // Round76: persisted POST /api/settings hot-applies the switches that have a
+  // real active runtime consumer. Unsupported switches stay restartRequired.
+  const liveSettingsApplier: InframeSettingsLiveApplier = (event) => {
+    const applied: InframeSettingKey[] = [];
+    for (const key of event.changedFields) {
+      if (key === 'gazeEnabled') {
+        connector.setGazeEnabled(event.next.settings.gazeEnabled);
+        applied.push(key);
+      } else if (key === 'reflexInkEnabled') {
+        connector.setReflexInkEnabled(event.next.settings.reflexInkEnabled);
+        applied.push(key);
+      } else if (key === 'permissionMode') {
+        runtime.executor.setPermissionMode(event.next.settings.permissionMode);
+        applied.push(key);
+      }
+    }
+    return applied;
+  };
+  detachLiveSettings = settingsStore.setLiveApplier(liveSettingsApplier);
   const sidecarDisabled = !gazeEnabled || !sidecarEnabled
     || process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
   try {
@@ -469,6 +489,11 @@ export async function startLayer1McpRuntime(
     // MCP port is occupied). Best-effort clean up every owned resource so a failed boot
     // cannot leave the webcam/process tree behind; never let cleanup mask the boot error.
     try {
+      detachLiveSettings?.();
+    } catch {
+      // best-effort settings hook cleanup
+    }
+    try {
       gazeSidecar?.stop();
     } catch {
       // best-effort startup cleanup
@@ -516,6 +541,7 @@ export async function startLayer1McpRuntime(
           errors.push(error);
         }
       };
+      await attempt(() => detachLiveSettings?.());
       await attempt(() => gazeSidecar?.stop());
       await attempt(async () => {
         if (transportHandle) await transportHandle.close();

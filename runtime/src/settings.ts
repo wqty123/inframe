@@ -81,6 +81,8 @@ export interface InframeSettingsSnapshot {
   /** Writable fields whose effective value differs from the running/applied baseline. */
   readonly restartRequired: boolean;
   readonly restartRequiredFields: readonly InframeSettingKey[];
+  /** Writable fields applied live through a registered runtime applier (never env-locked). */
+  readonly appliedLiveFields: readonly InframeSettingKey[];
 }
 
 export interface InframeSettingsStoreOptions {
@@ -91,6 +93,8 @@ export interface InframeSettingsStoreOptions {
   readonly envPriority?: InframeSettingsEnvPriority;
   /** Explicit startup port (e.g. --port) for read-only display. */
   readonly httpPort?: number;
+  /** Optional live-apply hook; see setLiveApplier() for the runtime-owned wiring seam. */
+  readonly liveApplier?: InframeSettingsLiveApplier;
 }
 
 export class SettingsValidationError extends Error {
@@ -129,6 +133,20 @@ const settingsPatchSchema = rawSettingsPatchSchema.refine(
 );
 
 export type InframeSettingsPatch = z.infer<typeof rawSettingsPatchSchema>;
+
+export interface InframeSettingsLiveApplyEvent {
+  readonly patch: InframeSettingsPatch;
+  /** Effective writable fields changed by this update and eligible for live application. */
+  readonly changedFields: readonly InframeSettingKey[];
+  readonly previous: InframeSettingsSnapshot;
+  /** Effective snapshot after persistence, before acknowledgement. */
+  readonly next: InframeSettingsSnapshot;
+}
+
+/** Apply hot-capable switches to the active runtime; return the keys actually applied. */
+export type InframeSettingsLiveApplier = (
+  event: InframeSettingsLiveApplyEvent,
+) => readonly InframeSettingKey[] | Promise<readonly InframeSettingKey[]>;
 
 function zodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => `${issue.path.length > 0 ? issue.path.join('.') : '(root)'}: ${issue.message}`);
@@ -228,6 +246,8 @@ export class InframeSettingsStore {
   private loadError: string | null = null;
   private appliedSettings: InframeWritableSettings;
   private snapshotValue!: InframeSettingsSnapshot;
+  private liveApplier: InframeSettingsLiveApplier | null;
+  private readonly appliedLiveFieldSet = new Set<InframeSettingKey>();
   private readonly listeners = new Set<(snapshot: InframeSettingsSnapshot) => void>();
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -250,6 +270,7 @@ export class InframeSettingsStore {
     this.persisted = DEFAULT_INFRAME_SETTINGS;
     this.readInitialFile();
     this.appliedSettings = this.effectiveWritableSettings();
+    this.liveApplier = options.liveApplier ?? null;
     this.snapshotValue = this.buildSnapshot();
   }
 
@@ -264,28 +285,75 @@ export class InframeSettingsStore {
     return () => { this.listeners.delete(listener); };
   }
 
-  /** Mark the current effective writable values as applied (future hot-apply seam). */
+  /** Register (or clear) the runtime live-apply hook; returns a safe disposer. */
+  setLiveApplier(applier: InframeSettingsLiveApplier | null): () => void {
+    const previous = this.liveApplier;
+    this.liveApplier = applier;
+    return () => {
+      if (this.liveApplier === applier) this.liveApplier = previous;
+    };
+  }
+
+  /** Mark the current effective writable values as applied (manual acknowledgement seam). */
   acknowledgeApplied(settings: Partial<InframeWritableSettings> = this.effectiveWritableSettings()): void {
     const applied: { -readonly [K in InframeSettingKey]?: InframeWritableSettings[K] } = { ...this.appliedSettings };
     for (const [key, value] of Object.entries(settings)) {
       if (isSettingKey(key) && value !== undefined) {
         applied[key] = value as never;
+        this.appliedLiveFieldSet.delete(key);
       }
     }
     this.appliedSettings = Object.freeze({ ...this.appliedSettings, ...applied });
     this.snapshotValue = this.buildSnapshot();
   }
 
-  /** Validate, serialize and atomically persist a partial update, then notify listeners. */
+  /** Validate, serialize and atomically persist a partial update, apply live hooks, then notify listeners. */
   async update(input: unknown): Promise<InframeSettingsSnapshot> {
     const patch = parseInframeSettingsPatch(input);
     const work = async (): Promise<InframeSettingsSnapshot> => {
+      const previous = this.snapshotValue;
       const next: InframeWritableSettings = Object.freeze({ ...this.persisted, ...patch });
       await writeSettingsFileAtomically(this.filePath, next);
       this.persisted = next;
       this.hasFileValues = true;
       this.loadStatus = 'loaded';
       this.loadError = null;
+      const beforeApply = this.buildSnapshot();
+      // Env-sourced values are startup-locked and are never sent to the live applier.
+      const changedFields = INFRAME_SETTINGS_KEYS.filter((key) =>
+        patch[key] !== undefined
+        && beforeApply.sources[key] !== 'env'
+        && beforeApply.settings[key] !== this.appliedSettings[key]);
+      const appliedKeys: InframeSettingKey[] = [];
+      if (this.liveApplier !== null && changedFields.length > 0) {
+        try {
+          const result = await this.liveApplier({
+            patch,
+            changedFields: Object.freeze([...changedFields]),
+            previous,
+            next: beforeApply,
+          });
+          if (Array.isArray(result)) {
+            const seen = new Set<InframeSettingKey>();
+            for (const key of result) {
+              if (typeof key === 'string' && isSettingKey(key) && changedFields.includes(key) && !seen.has(key)) {
+                seen.add(key);
+                appliedKeys.push(key);
+              }
+            }
+          }
+        } catch {
+          // Fail closed: no acknowledgement, so the fields remain restartRequired.
+        }
+      }
+      if (appliedKeys.length > 0) {
+        const applied: { -readonly [K in InframeSettingKey]?: InframeWritableSettings[K] } = { ...this.appliedSettings };
+        for (const key of appliedKeys) {
+          applied[key] = beforeApply.settings[key] as never;
+          this.appliedLiveFieldSet.add(key);
+        }
+        this.appliedSettings = Object.freeze({ ...this.appliedSettings, ...applied });
+      }
       this.snapshotValue = this.buildSnapshot();
       for (const listener of [...this.listeners]) {
         try { listener(this.snapshotValue); } catch { /* a listener must not break the write/response */ }
@@ -374,6 +442,8 @@ export class InframeSettingsStore {
       }
     }
     const restartRequiredFields = INFRAME_SETTINGS_KEYS.filter((key) => effective[key] !== this.appliedSettings[key]);
+    const appliedLiveFields = INFRAME_SETTINGS_KEYS.filter((key) =>
+      this.appliedLiveFieldSet.has(key) && !restartRequiredFields.includes(key));
     return Object.freeze({
       settings: Object.freeze({ ...effective, httpPort: this.configuredHttpPort }),
       persisted: this.persisted,
@@ -386,6 +456,7 @@ export class InframeSettingsStore {
       filePath: this.filePath,
       restartRequired: restartRequiredFields.length > 0,
       restartRequiredFields: Object.freeze(restartRequiredFields),
+      appliedLiveFields: Object.freeze(appliedLiveFields),
     });
   }
 }

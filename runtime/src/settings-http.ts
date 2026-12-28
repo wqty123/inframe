@@ -27,7 +27,19 @@ export interface InframeSettingsHttpContext {
   readonly mcpPath: string;
   readonly getMcpEndpoint: () => string;
   readonly getRuntimeStatus?: InframeSettingsStatusProvider;
+  /** Round76: read-only loopback bind host used in the MCP status summary. */
+  readonly mcpHost?: string;
+  /** Round76: actual registered MCP primitive names (defaults to the four universal names). */
+  readonly mcpToolNames?: readonly string[];
 }
+
+/** Read-only summary contract: the top-level MCP surface stays exactly four primitives. */
+export const INFRAME_SETTINGS_MCP_PRIMITIVES = Object.freeze([
+  'inframe.observe',
+  'inframe.paint',
+  'inframe.act',
+  'inframe.recall',
+] as const);
 
 const SETTINGS_BODY_LIMIT_BYTES = 16 * 1024;
 
@@ -96,6 +108,10 @@ export interface InframeSettingsApiResponse {
   readonly filePath: string;
   readonly restartRequired: boolean;
   readonly restartRequiredFields: readonly InframeSettingKey[];
+  /** Fields persisted by this page and applied to the active runtime without restart. */
+  readonly appliedLive: readonly InframeSettingKey[];
+  /** Env-sourced fields that cannot be hot-changed by this page. */
+  readonly envLockedFields: readonly InframeSettingKey[];
   readonly readOnly: { readonly httpPort: { readonly value: number; readonly reason: string } };
   readonly mcp: {
     readonly transport: 'streamable-http';
@@ -105,13 +121,30 @@ export interface InframeSettingsApiResponse {
     readonly httpPortReadOnly: true;
     readonly httpPortRestartNote: string;
     readonly auth: { readonly mode: 'loopback-only'; readonly tokenRequired: false; readonly detail: string };
+    readonly readOnlyStatus: {
+      readonly primitives: {
+        readonly count: number;
+        readonly names: readonly string[];
+        readonly universalOnly: boolean;
+      };
+      readonly loopback: {
+        readonly status: 'loopback-ready';
+        readonly loopbackOnly: true;
+        readonly host: string;
+        readonly endpoint: string;
+      };
+      readonly tokenExposed: false;
+    };
     readonly clientConfig: { readonly mcpServers: { readonly inframe: { readonly type: 'http'; readonly url: string } } };
   };
   readonly status: InframeSettingsRuntimeStatus & { readonly sampledAt: number };
 }
 
-async function buildSettingsApiResponse(context: InframeSettingsHttpContext): Promise<InframeSettingsApiResponse> {
-  const snapshot = context.store.snapshot();
+async function buildSettingsApiResponse(
+  context: InframeSettingsHttpContext,
+  snapshotOverride?: InframeSettingsSnapshot,
+): Promise<InframeSettingsApiResponse> {
+  const snapshot = snapshotOverride ?? context.store.snapshot();
   const endpoint = context.getMcpEndpoint();
   let port = snapshot.settings.httpPort;
   try {
@@ -119,6 +152,11 @@ async function buildSettingsApiResponse(context: InframeSettingsHttpContext): Pr
     if (Number.isInteger(parsed) && parsed > 0) port = parsed;
   } catch { /* keep configured port fallback */ }
   const status = await collectStatus(context);
+  const primitiveNames = context.mcpToolNames !== undefined
+    ? [...new Set(context.mcpToolNames)]
+    : [...INFRAME_SETTINGS_MCP_PRIMITIVES];
+  const universalOnly = primitiveNames.length === INFRAME_SETTINGS_MCP_PRIMITIVES.length
+    && INFRAME_SETTINGS_MCP_PRIMITIVES.every((name, index) => primitiveNames[index] === name);
   return {
     ok: true,
     settings: { ...snapshot.settings, httpPort: port },
@@ -132,6 +170,8 @@ async function buildSettingsApiResponse(context: InframeSettingsHttpContext): Pr
     filePath: snapshot.filePath,
     restartRequired: snapshot.restartRequired,
     restartRequiredFields: snapshot.restartRequiredFields,
+    appliedLive: snapshot.appliedLiveFields,
+    envLockedFields: snapshot.envOverrides,
     readOnly: {
       httpPort: {
         value: port,
@@ -149,6 +189,20 @@ async function buildSettingsApiResponse(context: InframeSettingsHttpContext): Pr
         mode: 'loopback-only',
         tokenRequired: false,
         detail: '仅绑定 127.0.0.1，并校验 Host/Origin 同源；不暴露到局域网。',
+      },
+      readOnlyStatus: {
+        primitives: {
+          count: primitiveNames.length,
+          names: primitiveNames,
+          universalOnly,
+        },
+        loopback: {
+          status: 'loopback-ready',
+          loopbackOnly: true,
+          host: context.mcpHost ?? '127.0.0.1',
+          endpoint,
+        },
+        tokenExposed: false,
       },
       clientConfig: { mcpServers: { inframe: { type: 'http', url: endpoint } } },
     },
@@ -241,8 +295,9 @@ export async function handleInframeSettingsRequest(
     writeSettingsJson(res, 400, { error: 'invalid_json' });
     return;
   }
+  let updatedSnapshot: InframeSettingsSnapshot;
   try {
-    await context.store.update(parsed);
+    updatedSnapshot = await context.store.update(parsed);
   } catch (error) {
     if (error instanceof SettingsValidationError) {
       writeSettingsJson(res, 400, { error: 'invalid_settings', issues: error.issues });
@@ -251,7 +306,7 @@ export async function handleInframeSettingsRequest(
     writeSettingsJson(res, 500, { error: 'settings_write_failed', message: error instanceof Error ? error.message : String(error) });
     return;
   }
-  writeSettingsJson(res, 200, await buildSettingsApiResponse(context));
+  writeSettingsJson(res, 200, await buildSettingsApiResponse(context, updatedSnapshot));
 }
 
 export const SETTINGS_PAGE_HTML = [
@@ -287,7 +342,7 @@ export const SETTINGS_PAGE_HTML = [
   "<form id=\"settings-form\">",
   "<section class=\"panel\" aria-labelledby=\"inputs-title\">",
   "<h2 id=\"inputs-title\">输入流开关 / Input streams</h2>",
-  "<p class=\"hint\">改动会写入本地配置文件；热应用尚未接入的字段将在下一次启动生效。环境变量存在时以环境变量为准（见页面底部来源提示）。</p>",
+  "<p class=\"hint\">改动会写入本地配置文件；支持热生效的字段会立即应用到活跃 runtime，其余字段标注为需下一次启动生效。环境变量存在时以环境变量为准（见页面底部来源提示）。</p>",
   "<div class=\"row\"><input type=\"checkbox\" id=\"gazeEnabled\"><label for=\"gazeEnabled\">眼动输入 / Gaze input<small>webcam / EyeTrax 视线焦点。环境变量：INFRAME_GAZE</small></label></div>",
   "<div class=\"row\"><input type=\"checkbox\" id=\"gazeSidecarEnabled\"><label for=\"gazeSidecarEnabled\">EyeTrax Sidecar / Gaze sidecar<small>本地 Python EyeTrax 进程。环境变量：INFRAME_GAZE_SIDECAR</small></label></div>",
   "<div class=\"row\"><input type=\"checkbox\" id=\"reflexInkEnabled\"><label for=\"reflexInkEnabled\">反射墨迹 / Reflex ink<small>L0 glints 与认知提示。环境变量：INFRAME_REFLEX_INK</small></label></div>",
@@ -304,6 +359,8 @@ export const SETTINGS_PAGE_HTML = [
   "<div class=\"grid\" style=\"margin-top:12px\">",
   "<div class=\"kv\"><div class=\"k\">MCP HTTP 端点 / Endpoint</div><div class=\"v\"><code id=\"mcp-endpoint\">—</code></div></div>",
   "<div class=\"kv\"><div class=\"k\">鉴权状态 / Auth status</div><div class=\"v\" id=\"mcp-auth\">—</div></div>",
+  "<div class=\"kv\"><div class=\"k\">MCP 原语（只读） / Primitives</div><div class=\"v\" id=\"mcp-primitives\">—</div></div>",
+  "<div class=\"kv\"><div class=\"k\">Loopback 连接状态 / Loopback status</div><div class=\"v\" id=\"mcp-loopback\">—</div></div>",
   "</div>",
   "<div style=\"margin-top:12px\"><div class=\"k\" style=\"color:var(--muted);font-size:12px\">一键复制 MCP 客户端配置 / Copy config</div><pre id=\"mcp-config\">—</pre><button type=\"button\" class=\"secondary\" id=\"copy-mcp\">复制配置 / Copy</button></div>",
   "</section>",
@@ -318,7 +375,7 @@ export const SETTINGS_PAGE_HTML = [
   "</section>",
   "<div class=\"actions\"><button type=\"submit\" id=\"save-btn\">保存设置 / Save</button><button type=\"button\" class=\"secondary\" id=\"reload-btn\">刷新 / Reload</button><span id=\"save-status\" role=\"status\" aria-live=\"polite\"></span></div>",
   "</form>",
-  "<section class=\"panel\"><h2>生效状态 / Effective state</h2><div id=\"effective-note\" class=\"hint\">—</div><div id=\"env-note\" class=\"hint\">—</div><div id=\"file-note\" class=\"hint\">—</div></section>",
+  "<section class=\"panel\"><h2>生效状态 / Effective state</h2><div id=\"applied-live-note\" class=\"hint\">—</div><div id=\"effective-note\" class=\"hint\">—</div><div id=\"env-note\" class=\"hint\">—</div><div id=\"file-note\" class=\"hint\">—</div></section>",
   "<footer>提示：本页面不包含外部 CDN、不自动启动浏览器、不创建窗口或任务栏入口；请按需访问本机 URL。配置写入采用临时文件 + rename 原子替换。</footer>",
   "</main>",
   "<script>",
@@ -330,6 +387,7 @@ export const SETTINGS_PAGE_HTML = [
   "  function setSaveStatus(text,kind){var el=$('save-status'); el.textContent=text||''; el.className='status '+(kind||'');}",
   "  function formatSla(list){if(!list||!list.length)return '—'; return list.map(function(s){return s.tool+'  '+Number(s.elapsedMs).toFixed(1)+'ms  local='+(s.withinLocalSla?'ok':'over')+'  hard='+(s.withinHardSla?'ok':'over');}).join('\\n');}",
   "  function renderStatus(status){status=status||{}; var d=status.daemon||{}; $('daemon-status').textContent=(d.health||'unknown')+' / '+(d.state||'unknown')+(d.detail?' · '+d.detail:''); $('active-overlays').textContent=status.activeOverlays==null?'—':String(status.activeOverlays); $('sla-list').textContent=formatSla(status.recentSla);}",
+  "  function renderMcpReadOnly(mcp){var ro=mcp&&mcp.readOnlyStatus; $('mcp-primitives').textContent=(ro&&ro.primitives)?(ro.primitives.count+' · '+(ro.primitives.names||[]).join(', ')+(ro.primitives.universalOnly?' · universal only':' · nonstandard')):'—'; $('mcp-loopback').textContent=(ro&&ro.loopback)?(ro.loopback.status+' · '+ro.loopback.host+(ro.loopback.loopbackOnly?' · loopback only':'')+' · tokenExposed='+String(ro.tokenExposed)):'—';}",
   "  function render(data){",
   "    latest=data; var s=data.settings||{};",
   "    FIELDS.forEach(function(f){var el=$(f); if(el){el.checked=!!s[f]; el.title='source: '+((data.sources||{})[f]||'default');}});",
@@ -337,17 +395,19 @@ export const SETTINGS_PAGE_HTML = [
   "    $('httpPort').value=s.httpPort==null?'':String(s.httpPort);",
   "    $('mcp-endpoint').textContent=(data.mcp&&data.mcp.endpoint)||'—';",
   "    $('mcp-auth').textContent=(data.mcp&&data.mcp.auth)?(data.mcp.auth.mode+(data.mcp.auth.tokenRequired?' · token':' · no token')+' · '+data.mcp.auth.detail):'—';",
+  "    renderMcpReadOnly(data.mcp);",
   "    $('mcp-config').textContent=JSON.stringify((data.mcp&&data.mcp.clientConfig)||{},null,2);",
   "    renderStatus(data.status);",
-  "    var restart=data.restartRequired?'需要下一次启动生效的字段：'+(data.restartRequiredFields||[]).join(', '):'当前已是最新生效状态';",
-  "    $('effective-note').textContent=restart;",
-  "    $('env-note').textContent='环境变量覆盖 / Env overrides: '+((data.envOverrides&&data.envOverrides.length)?data.envOverrides.join(', '):'无')+'（优先级：'+(data.envPriority||'override')+'）';",
+  "    var live=Array.isArray(data.appliedLive)?data.appliedLive:[]; var restartFields=Array.isArray(data.restartRequiredFields)?data.restartRequiredFields:[];",
+  "    $('applied-live-note').textContent='已热生效字段 / Applied live: '+(live.length?live.join(', '):'无 / none');",
+  "    $('effective-note').textContent=restartFields.length?'需要下一次启动生效 / Restart required: '+restartFields.join(', '):'无需重启 / No restart required';",
+  "    $('env-note').textContent='环境变量锁定 / Env locked: '+((data.envLockedFields&&data.envLockedFields.length)?data.envLockedFields.join(', '):'无 / none')+' · 覆盖 / overrides: '+((data.envOverrides&&data.envOverrides.length)?data.envOverrides.join(', '):'无 / none')+'（优先级：'+(data.envPriority||'override')+'）';",
   "    $('file-note').textContent='本地配置文件 / File: '+(data.filePath||'—')+'（'+(data.loadStatus||'missing')+'）';",
   "    $('load-pill').textContent='loopback ready';",
   "  }",
   "  async function load(){try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); render(d); setSaveStatus('', '');}catch(e){setSaveStatus('读取失败 / Load failed: '+e.message,'err');}}",
-  "  async function refreshStatus(){if(document.hidden||!latest)return; try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(r.ok){latest=d; renderStatus(d.status); $('mcp-endpoint').textContent=(d.mcp&&d.mcp.endpoint)||'—';}}catch(_e){}}",
-  "  async function save(ev){ev.preventDefault(); var patch={}; FIELDS.forEach(function(f){var el=$(f); if(el&&el.type==='checkbox')patch[f]=el.checked;}); patch.permissionMode=$('permissionMode').value; setSaveStatus('保存中…/ Saving…','warn'); try{var r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify(patch)}); var d=await r.json(); if(!r.ok){setSaveStatus('保存失败 / Save failed: '+(d.error||('HTTP '+r.status))+(d.issues?': '+d.issues.join('; '):''),'err'); return;} render(d); setSaveStatus(d.restartRequired?'已保存；需要下一次启动生效：'+(d.restartRequiredFields||[]).join(', '):'已保存并生效 / Saved','ok');}catch(e){setSaveStatus('保存失败 / Save failed: '+e.message,'err');}}",
+  "  async function refreshStatus(){if(document.hidden||!latest)return; try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(r.ok){latest=d; renderStatus(d.status); $('mcp-endpoint').textContent=(d.mcp&&d.mcp.endpoint)||'—'; renderMcpReadOnly(d.mcp);}}catch(_e){}}",
+  "  async function save(ev){ev.preventDefault(); var patch={}; FIELDS.forEach(function(f){var el=$(f); if(el&&el.type==='checkbox')patch[f]=el.checked;}); patch.permissionMode=$('permissionMode').value; setSaveStatus('保存中…/ Saving…','warn'); try{var r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify(patch)}); var d=await r.json(); if(!r.ok){setSaveStatus('保存失败 / Save failed: '+(d.error||('HTTP '+r.status))+(d.issues?': '+d.issues.join('; '):''),'err'); return;} render(d); var live=Array.isArray(d.appliedLive)?d.appliedLive:[]; var restartFields=Array.isArray(d.restartRequiredFields)?d.restartRequiredFields:[]; setSaveStatus('已保存 / Saved'+(live.length?' · 已热生效 / applied live: '+live.join(', '):'')+(restartFields.length?' · 需重启 / restart required: '+restartFields.join(', '):' · 无需重启 / no restart required'),restartFields.length?'warn':'ok');}catch(e){setSaveStatus('保存失败 / Save failed: '+e.message,'err');}}",
   "  async function copyConfig(){var text=$('mcp-config').textContent||''; try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text);}else{var ta=document.createElement('textarea'); ta.value=text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();} setSaveStatus('MCP 配置已复制 / Copied','ok');}catch(e){setSaveStatus('复制失败 / Copy failed: '+e.message,'err');}}",
   "  $('settings-form').addEventListener('submit',save);",
   "  $('reload-btn').addEventListener('click',load);",

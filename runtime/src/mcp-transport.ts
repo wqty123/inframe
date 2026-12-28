@@ -2502,6 +2502,8 @@ export async function startInframeMcpHttpServer(
           await handleInframeSettingsRequest(req, res, {
             store: settingsStore,
             mcpPath: path,
+            mcpHost: host,
+            mcpToolNames: UNIVERSAL_MCP_TOOL_NAMES,
             getMcpEndpoint: () => {
               const bound = server.address();
               const boundPort = bound && typeof bound !== 'string' ? bound.port : port;
