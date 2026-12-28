@@ -1,5 +1,11 @@
 import type { OverlayStyle, PaintUpsertOp, Rect, SpatialPaintSemantics } from './types.js';
-import { normalizeTransformLocaleTag } from './transform-interlayer.js';
+import {
+  TRANSFORM_TRANSLATION_MAX_CHARS,
+  normalizeTransformLocaleTag,
+  normalizeTransformSemanticUnit,
+  normalizeTransformTranslationText,
+  sanitizeTransformText,
+} from './transform-interlayer.js';
 
 /**
  * Universal screen-level consistency lens (issue #156 capability 3).
@@ -32,6 +38,8 @@ export const CONSISTENCY_UNDERLINE_THICKNESS_PX = 2;
 export const CONSISTENCY_DEFAULT_INK_RGB: readonly [number, number, number] = [214, 58, 58];
 export const CONSISTENCY_DEFAULT_PAINT_TTL_MS = 15_000;
 export const CONSISTENCY_DEFAULT_PAINT_Z_INDEX = 9_000;
+/** Hard cap for one claim's user-controlled text; oversized claims fail closed. */
+export const CONSISTENCY_MAX_TEXT_CHARS = TRANSFORM_TRANSLATION_MAX_CHARS;
 
 /** Tolerance knobs. Both the short and long spellings are accepted. */
 export interface ConsistencyTolerance {
@@ -214,7 +222,8 @@ export function normalizeConsistencyLocaleTag(tag: string | undefined): string |
  */
 export function normalizeConsistencyText(text: string): string {
   if (typeof text !== 'string') throw new TypeError('consistency normalizedText must be a string');
-  return text
+  const safe = sanitizeTransformText(text, CONSISTENCY_MAX_TEXT_CHARS).text;
+  return safe
     .normalize('NFKC')
     // Japanese/typographic punctuation that NFKC deliberately leaves untouched.
     .replace(/、/gu, ',')
@@ -230,6 +239,9 @@ export function normalizeConsistencyText(text: string): string {
     .trim()
     .toLowerCase()
     .replace(/\s+/gu, ' ')
+    // Mixed CJK-ASCII/CJK-CJK boundary whitespace is comparison-only noise.
+    .replace(/([\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])[ \t]+/gu, '$1')
+    .replace(/[ \t]+([\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])/gu, '$1')
     .replace(/\s*([,.;:!?()\[\]{}"'~·-])\s*/gu, '$1')
     .replace(/[\s.,!?;:、。]+$/u, '')
     .trim();
@@ -239,8 +251,7 @@ export function normalizeConsistencyText(text: string): string {
 export function normalizeConsistencyUnit(unit: string | undefined): string | undefined {
   if (unit === undefined) return undefined;
   if (typeof unit !== 'string') throw new TypeError('consistency unit must be a string');
-  const canonical = unit.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
-  return canonical.length === 0 ? undefined : canonical;
+  return normalizeTransformSemanticUnit(unit);
 }
 
 function snapshotClaim(input: ClaimRecord): ClaimRecord {
@@ -267,6 +278,9 @@ function snapshotClaim(input: ClaimRecord): ClaimRecord {
   const normalizedText = input.normalizedText;
   if (typeof normalizedText !== 'string') {
     throw new TypeError('consistency normalizedText must be a string');
+  }
+  if (normalizedText.length > CONSISTENCY_MAX_TEXT_CHARS) {
+    throw new RangeError('consistency normalizedText exceeds ' + CONSISTENCY_MAX_TEXT_CHARS + ' characters');
   }
   const sourceRef = input.sourceRef;
   if (typeof sourceRef !== 'string') throw new TypeError('consistency sourceRef must be a string');
@@ -409,6 +423,8 @@ function buildDiscrepancy(seed: DiscrepancySeed, tolerance: ConsistencyTolerance
 interface CanonicalClaim {
   readonly canonicalText: string;
   readonly canonicalUnit: string | undefined;
+  /** Semantic key for textual claims (numbers/currency/units/percent/CJK-boundary fold); lazy for numeric claims. */
+  readonly semanticText: string | undefined;
 }
 
 export class ConsistencyLens {
@@ -460,6 +476,9 @@ export class ConsistencyLens {
     const canonical: CanonicalClaim = {
       canonicalText: normalizeConsistencyText(stored.normalizedText),
       canonicalUnit: normalizeConsistencyUnit(stored.unit),
+      semanticText: stored.numericValue === undefined
+        ? normalizeTransformTranslationText(stored.normalizedText)
+        : undefined,
     };
     const previous = this.claimsById.get(stored.claimId);
     if (previous !== undefined) this.unindex(previous);
@@ -804,13 +823,16 @@ export class ConsistencyLens {
     if (textualClaims.length >= 2) {
       const textGroups = new Map<string, ClaimRecord[]>();
       for (const claim of textualClaims) {
-        const textKey = this.canonicalFor(claim).canonicalText;
+        const canonical = this.canonicalFor(claim);
+        const textKey = canonical.semanticText && canonical.semanticText.length > 0
+          ? canonical.semanticText
+          : canonical.canonicalText;
         const group = textGroups.get(textKey);
         if (group === undefined) textGroups.set(textKey, [claim]);
         else group.push(claim);
       }
       if (textGroups.size > 1) {
-        const normalizedTexts = [...textGroups.keys()].sort();
+        const normalizedTexts = uniqueSorted(textualClaims.map((claim) => this.canonicalFor(claim).canonicalText));
         const labels = normalizedTexts.map((text) => '"' + truncateText(text, 80) + '"');
         output.push(buildDiscrepancy({
           id: 'value-conflict:' + subjectKey,

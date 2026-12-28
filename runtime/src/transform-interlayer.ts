@@ -198,6 +198,431 @@ export function projectTransformContent(content: string, complexity: number): st
   return codePoints.slice(0, budget).join('');
 }
 
+/** Hard bound for a single translation-consistency input (never unbounded work). */
+export const TRANSFORM_TRANSLATION_MAX_CHARS = 16384;
+export const TRANSFORM_TRANSLATION_MAX_PROTECTED_TERMS = 64;
+export const TRANSFORM_TRANSLATION_MAX_TERM_CHARS = 128;
+
+export interface TransformSanitizedText {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly invalidUnicode: boolean;
+  readonly controlsRemoved: boolean;
+}
+
+export interface TransformSemanticTokens {
+  readonly numbers: readonly string[];
+  readonly currencies: readonly string[];
+  readonly units: readonly string[];
+  readonly percentages: readonly string[];
+}
+
+export type TransformTranslationConsistencyStatus =
+  | 'consistent'
+  | 'inconsistent'
+  | 'empty'
+  | 'oversized'
+  | 'unsafe_input'
+  | 'invalid_input';
+
+export interface TransformTranslationConsistencyOptions {
+  /** Caller-supplied protected terminology/proper nouns; invalid entries are ignored safely. */
+  readonly protectedTerms?: readonly string[];
+  /** Auto-protect mixed-case/acronym/digit-bearing ASCII proper nouns (default true). */
+  readonly autoProperNouns?: boolean;
+  /** Bounded input length (default TRANSFORM_TRANSLATION_MAX_CHARS). */
+  readonly maxChars?: number;
+}
+
+export interface TransformTranslationConsistencyReport {
+  readonly ok: boolean;
+  readonly status: TransformTranslationConsistencyStatus;
+  /** True when malformed input was safely sanitized/truncated instead of throwing. */
+  readonly safeFallback: boolean;
+  readonly warnings: readonly string[];
+  readonly normalizedSource: string;
+  readonly normalizedCandidate: string;
+  readonly sourceTokens: TransformSemanticTokens;
+  readonly candidateTokens: TransformSemanticTokens;
+  readonly missingTokens: TransformSemanticTokens;
+  readonly extraTokens: TransformSemanticTokens;
+  readonly requiredTerms: readonly string[];
+  readonly missingTerms: readonly string[];
+  readonly extraTerms: readonly string[];
+  readonly boundaryNormalized: boolean;
+}
+
+const TRANSFORM_UNIT_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  ms: 'ms', msec: 'ms', 'ミリ秒': 'ms', '毫秒': 'ms',
+  s: 's', sec: 's', secs: 's', second: 's', seconds: 's', '秒': 's', '秒钟': 's',
+  min: 'min', mins: 'min', minute: 'min', minutes: 'min', '分': 'min', '分钟': 'min',
+  h: 'h', hr: 'h', hrs: 'h', hour: 'h', hours: 'h', '時間': 'h', '小时': 'h',
+  mm: 'mm', millimeter: 'mm', millimeters: 'mm', 'ミリメートル': 'mm', '毫米': 'mm',
+  cm: 'cm', centimeter: 'cm', centimeters: 'cm', 'センチメートル': 'cm', '厘米': 'cm',
+  m: 'm', meter: 'm', meters: 'm', 'メートル': 'm', '米': 'm',
+  km: 'km', kilometer: 'km', kilometers: 'km', 'キロメートル': 'km', '千米': 'km', '公里': 'km',
+  g: 'g', gram: 'g', grams: 'g', 'グラム': 'g', '克': 'g',
+  kg: 'kg', kilogram: 'kg', kilograms: 'kg', 'キログラム': 'kg', '千克': 'kg', '公斤': 'kg',
+  b: 'b', byte: 'b', bytes: 'b', 'バイト': 'b', '字节': 'b',
+  kb: 'kb', kilobyte: 'kb', kilobytes: 'kb', 'キロバイト': 'kb', '千字节': 'kb',
+  mb: 'mb', megabyte: 'mb', megabytes: 'mb', 'メガバイト': 'mb', '兆字节': 'mb',
+  gb: 'gb', gigabyte: 'gb', gigabytes: 'gb', 'ギガバイト': 'gb', '吉字节': 'gb',
+  hz: 'hz', hertz: 'hz', 'ヘルツ': 'hz', '赫兹': 'hz',
+  '°c': '°c', '℃': '°c', '摂氏': '°c', celsius: '°c', '摄氏度': '°c',
+  px: 'px', pixel: 'px', pixels: 'px', 'ピクセル': 'px', '像素': 'px',
+  pt: 'pt', dpi: 'dpi', fps: 'fps', bps: 'bps', kbps: 'kbps', mbps: 'mbps',
+  usd: 'usd', 'ドル': 'usd', '米ドル': 'usd', dollar: 'usd', dollars: 'usd', '$': 'usd',
+  jpy: 'jpy', '円': 'jpy', yen: 'jpy', '¥': 'jpy', '￥': 'jpy',
+  eur: 'eur', 'ユーロ': 'eur', euro: 'eur', euros: 'eur', '€': 'eur',
+  gbp: 'gbp', 'ポンド': 'gbp', pound: 'gbp', pounds: 'gbp', '£': 'gbp',
+  cny: 'cny', rmb: 'cny', '元': 'cny', '人民币': 'cny', '人民元': 'cny', yuan: 'cny',
+  '%': '%', 'パーセント': '%', percent: '%', percents: '%',
+});
+
+const TRANSFORM_CURRENCY_PREFIX: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['¥', 'jpy'], ['￥', 'jpy'], ['$', 'usd'], ['€', 'eur'], ['£', 'gbp'], ['₩', 'krw'], ['₹', 'inr'],
+  ['人民币', 'cny'], ['人民元', 'cny'], ['米ドル', 'usd'], ['ドル', 'usd'], ['ユーロ', 'eur'], ['ポンド', 'gbp'], ['ルピー', 'inr'],
+  ['jpy', 'jpy'], ['usd', 'usd'], ['eur', 'eur'], ['gbp', 'gbp'], ['cny', 'cny'], ['rmb', 'cny'], ['krw', 'krw'], ['inr', 'inr'],
+  ['円', 'jpy'], ['元', 'cny'], ['원', 'krw'],
+]);
+const TRANSFORM_CURRENCY_SUFFIX: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['人民元', 'cny'], ['人民币', 'cny'], ['ドル', 'usd'], ['米ドル', 'usd'], ['ユーロ', 'eur'], ['ポンド', 'gbp'],
+  ['dollars', 'usd'], ['dollar', 'usd'], ['euros', 'eur'], ['euro', 'eur'], ['pounds', 'gbp'], ['pound', 'gbp'],
+  ['yen', 'jpy'], ['yuan', 'cny'], ['rmb', 'cny'], ['jpy', 'jpy'], ['usd', 'usd'], ['eur', 'eur'], ['gbp', 'gbp'], ['cny', 'cny'], ['krw', 'krw'], ['inr', 'inr'],
+  ['円', 'jpy'], ['元', 'cny'], ['원', 'krw'], ['ルピー', 'inr'], ['₩', 'krw'], ['₹', 'inr'],
+]);
+const TRANSFORM_PERCENT_WORDS = ['パーセント', 'percents', 'percent'];
+const TRANSFORM_NON_PHYSICAL_UNITS = new Set(['jpy', 'usd', 'eur', 'gbp', 'cny', 'krw', 'inr', '%']);
+const TRANSFORM_NUMBER_BODY = '(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?';
+
+function escapeTransformRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function canonicalTransformNumber(raw: string): string {
+  let value = raw.replace(/,/g, '').trim();
+  if (value.startsWith('+')) value = value.slice(1);
+  value = value.replace(/^(-?)0+(?=\d)/, '$1');
+  if (/^-?0(?:\.0*)?$/.test(value)) value = '0';
+  if (value.includes('.')) value = value.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return value;
+}
+
+function removeTransformCjkBoundarySpaces(text: string): string {
+  return text
+    .replace(/([\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])[ \t]+/gu, '$1')
+    .replace(/[ \t]+([\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])/gu, '$1');
+}
+
+/** Safe bounded Unicode/control sanitizer: never throws; malformed halves become U+FFFD. */
+export function sanitizeTransformText(text: string, maxChars: number = TRANSFORM_TRANSLATION_MAX_CHARS): TransformSanitizedText {
+  if (typeof text !== 'string') return { text: '', truncated: false, invalidUnicode: false, controlsRemoved: false };
+  const rawLimit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : TRANSFORM_TRANSLATION_MAX_CHARS;
+  const limit = Math.max(1, Math.min(rawLimit, 65536));
+  let truncated = false;
+  let input = text;
+  if (input.length > limit) {
+    truncated = true;
+    input = input.slice(0, limit);
+    const last = input.charCodeAt(input.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) input = input.slice(0, -1);
+  }
+  let out = '';
+  let invalidUnicode = false;
+  let controlsRemoved = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input.slice(i, i + 2);
+        i += 1;
+      } else {
+        invalidUnicode = true;
+        out += '\uFFFD';
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) { invalidUnicode = true; out += '\uFFFD'; continue; }
+    if (code === 0x0d) { out += '\n'; if (input.charCodeAt(i + 1) === 0x0a) i += 1; continue; }
+    if (code === 0x09 || code === 0x0a) { out += input[i]; continue; }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) { controlsRemoved = true; continue; }
+    if ((code >= 0x200b && code <= 0x200f) || (code >= 0x202a && code <= 0x202e)
+      || (code >= 0x2060 && code <= 0x206f) || code === 0xfeff || code === 0x2028 || code === 0x2029) {
+      controlsRemoved = true;
+      continue;
+    }
+    out += input[i];
+  }
+  return { text: out, truncated, invalidUnicode, controlsRemoved };
+}
+
+/** Canonical unit/currency/percent alias; keeps existing unknown-unit spellings verbatim. */
+export function normalizeTransformSemanticUnit(unit: string | undefined): string | undefined {
+  if (unit === undefined) return undefined;
+  if (typeof unit !== 'string') throw new TypeError('transform semantic unit must be a string');
+  const safe = sanitizeTransformText(unit, 128).text;
+  const canonical = safe.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
+  if (canonical.length === 0) return undefined;
+  return TRANSFORM_UNIT_ALIASES[canonical] ?? canonical;
+}
+
+function canonicalizeTransformSemanticText(raw: string): string {
+  let text = raw.normalize('NFKC');
+  text = text
+    .replace(/、/gu, ',')
+    .replace(/。/gu, '.')
+    .replace(/[・･]/gu, '·')
+    .replace(/[「」『』]/gu, '"')
+    .replace(/【/gu, '[')
+    .replace(/】/gu, ']')
+    .replace(/〜/gu, '~')
+    .replace(/[−‐‑‒–—―]/gu, '-')
+    .replace(/[“”„]/gu, '"')
+    .replace(/[‘’]/gu, "'")
+    .trim()
+    .toLowerCase();
+  // Percent wording -> canonical % suffix (NFKC already folded full-width ％).
+  for (const word of TRANSFORM_PERCENT_WORDS) {
+    const suffix = /^[a-z]+$/.test(word) ? '(?![a-z])' : '';
+    text = text.replace(new RegExp('(' + TRANSFORM_NUMBER_BODY + ')\\s*' + escapeTransformRegExp(word) + suffix, 'gu'), '$1%');
+  }
+  text = text.replace(new RegExp('(' + TRANSFORM_NUMBER_BODY + ')\\s*%', 'gu'), '$1%');
+  // Currency symbols/codes/words adjacent to a number -> number + canonical ISO code.
+  for (const [token, code] of TRANSFORM_CURRENCY_PREFIX) {
+    const prefix = /^[a-z]+$/.test(token) ? '(?<![a-z])' : '';
+    text = text.replace(new RegExp(prefix + escapeTransformRegExp(token) + '\\s*(' + TRANSFORM_NUMBER_BODY + ')', 'gu'), (_match, number) => number + code);
+  }
+  for (const [token, code] of TRANSFORM_CURRENCY_SUFFIX) {
+    const suffix = /^[a-z]+$/.test(token) ? '(?![a-z])' : '';
+    text = text.replace(new RegExp('(' + TRANSFORM_NUMBER_BODY + ')\\s*' + escapeTransformRegExp(token) + suffix, 'gu'), '$1' + code);
+  }
+  // Known unit aliases after a number -> compact canonical unit suffix.
+  const unitEntries = Object.entries(TRANSFORM_UNIT_ALIASES).sort((left, right) => right[0].length - left[0].length);
+  for (const [alias, canonical] of unitEntries) {
+    if (alias === '%' || /^[a-z]+$/.test(alias) && alias.length > 20) continue;
+    const suffix = /^[a-z]+$/.test(alias) ? '(?![a-z])' : '';
+    text = text.replace(new RegExp('(' + TRANSFORM_NUMBER_BODY + ')\\s*' + escapeTransformRegExp(alias) + suffix, 'gu'), '$1' + canonical);
+  }
+  text = text.replace(/(?<![a-z0-9])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)/gu, (_match, number) => canonicalTransformNumber(number));
+  text = text.replace(/\s+/gu, ' ').trim();
+  text = removeTransformCjkBoundarySpaces(text);
+  text = text.replace(/\s*([,.;:!?()\[\]{}"'~·-])\s*/gu, '$1');
+  return text.replace(/[\s.,!?;:、。]+$/u, '').trim();
+}
+
+/** Canonical semantic comparison text (numbers/currency/units/percent + CJK-ASCII boundary fold). */
+export function normalizeTransformTranslationText(text: string): string {
+  if (typeof text !== 'string') throw new TypeError('transform translation text must be a string');
+  if (text.length === 0) return '';
+  return canonicalizeTransformSemanticText(sanitizeTransformText(text, TRANSFORM_TRANSLATION_MAX_CHARS).text);
+}
+
+function emptyTransformSemanticTokens(): TransformSemanticTokens {
+  return Object.freeze({ numbers: Object.freeze([]), currencies: Object.freeze([]), units: Object.freeze([]), percentages: Object.freeze([]) });
+}
+
+function canonicalTransformTokensFromText(normalized: string): TransformSemanticTokens {
+  if (normalized.length === 0) return emptyTransformSemanticTokens();
+  const numberMatches = normalized.match(/(?<![a-z0-9])-?\d+(?:\.\d+)?/gu) ?? [];
+  const numbers = numberMatches.map(canonicalTransformNumber).sort();
+  const currencyMatches = normalized.match(/(?<![a-z])(?:jpy|usd|eur|gbp|cny|krw|inr)(?![a-z])/gu) ?? [];
+  const currencies = currencyMatches.map((code) => code.toUpperCase()).sort();
+  const percentageMatches = [...normalized.matchAll(/(\d+(?:\.\d+)?)\s*%/gu)].map((match) => canonicalTransformNumber(match[1] ?? '') + '%').sort();
+  const canonicalUnitNames = [...new Set(Object.values(TRANSFORM_UNIT_ALIASES))]
+    .filter((unit) => !TRANSFORM_NON_PHYSICAL_UNITS.has(unit));
+  const unitPattern = canonicalUnitNames.sort((left, right) => right.length - left.length).map(escapeTransformRegExp).join('|');
+  const unitMatches = unitPattern.length > 0
+    ? [...normalized.matchAll(new RegExp('(\\d+(?:\\.\\d+)?)\\s*(' + unitPattern + ')(?![a-z])', 'gu'))].map((match) => match[2] as string).sort()
+    : [];
+  return Object.freeze({
+    numbers: Object.freeze(numbers),
+    currencies: Object.freeze(currencies),
+    units: Object.freeze(unitMatches),
+    percentages: Object.freeze(percentageMatches),
+  });
+}
+
+/** Generic semantic-token inventory (numbers, currencies, units, percentages). */
+export function extractTransformSemanticTokens(text: string): TransformSemanticTokens {
+  if (typeof text !== 'string') return emptyTransformSemanticTokens();
+  const safe = sanitizeTransformText(text, TRANSFORM_TRANSLATION_MAX_CHARS);
+  return canonicalTransformTokensFromText(canonicalizeTransformSemanticText(safe.text));
+}
+
+/** Auto-detect ASCII acronym/camelCase/digit-bearing proper nouns; currency/unit codes excluded. */
+function detectTransformProperNouns(rawText: string): string[] {
+  const tokens = rawText.normalize('NFKC').match(/[A-Za-z][A-Za-z0-9]*/gu) ?? [];
+  const found = new Set<string>();
+  for (const token of tokens) {
+    if (token.length < 2) continue;
+    if (!/[A-Za-z]/.test(token)) continue;
+    if (!/[A-Z0-9]/.test(token.slice(1))) continue;
+    const lower = token.toLowerCase();
+    if (TRANSFORM_UNIT_ALIASES[lower] !== undefined) continue;
+    if (TRANSFORM_NON_PHYSICAL_UNITS.has(lower)) continue;
+    if (/(?:jpy|usd|eur|gbp|cny|krw|inr)/.test(lower) && lower.length <= 4) continue;
+    const normalized = canonicalizeTransformSemanticText(token);
+    if (normalized.length > 0) found.add(normalized);
+  }
+  return [...found].sort();
+}
+
+function transformTermPresent(normalizedText: string, normalizedTerm: string): boolean {
+  if (normalizedTerm.length === 0) return false;
+  let pattern = escapeTransformRegExp(normalizedTerm);
+  if (/^[a-z0-9]/i.test(normalizedTerm)) pattern = '(?<![a-z0-9])' + pattern;
+  if (/[a-z0-9]$/i.test(normalizedTerm)) pattern = pattern + '(?![a-z0-9])';
+  try {
+    return new RegExp(pattern, 'u').test(normalizedText);
+  } catch {
+    return normalizedText.includes(normalizedTerm);
+  }
+}
+
+function subtractTransformTokenLists(source: readonly string[], candidate: readonly string[]): readonly string[] {
+  const counts = new Map<string, number>();
+  for (const token of candidate) counts.set(token, (counts.get(token) ?? 0) + 1);
+  const missing: string[] = [];
+  for (const token of source) {
+    const count = counts.get(token) ?? 0;
+    if (count > 0) counts.set(token, count - 1);
+    else missing.push(token);
+  }
+  return Object.freeze(missing.sort());
+}
+
+function transformTokenSetDifference(source: TransformSemanticTokens, candidate: TransformSemanticTokens): TransformSemanticTokens {
+  return Object.freeze({
+    numbers: subtractTransformTokenLists(source.numbers, candidate.numbers),
+    currencies: subtractTransformTokenLists(source.currencies, candidate.currencies),
+    units: subtractTransformTokenLists(source.units, candidate.units),
+    percentages: subtractTransformTokenLists(source.percentages, candidate.percentages),
+  });
+}
+
+function transformTokensEqual(left: TransformSemanticTokens, right: TransformSemanticTokens): boolean {
+  const same = (a: readonly string[], b: readonly string[]): boolean =>
+    a.length === b.length && a.every((value, index) => value === b[index]);
+  return same(left.numbers, right.numbers)
+    && same(left.currencies, right.currencies)
+    && same(left.units, right.units)
+    && same(left.percentages, right.percentages);
+}
+
+/**
+ * Generic EN/JA/ZH translation consistency audit: numbers/currencies/units/percentages
+ * are preserved as bounded semantic token multisets, protected/auto proper nouns stay
+ * present, and mixed CJK-ASCII/fullwidth boundaries normalize for comparison only.
+ * Empty, oversized, control-character or malformed-Unicode inputs never throw; they
+ * return an explicit fail-closed status with safeFallback where applicable.
+ */
+export function auditTransformTranslationConsistency(
+  source: string,
+  candidate: string,
+  options: TransformTranslationConsistencyOptions = {},
+): TransformTranslationConsistencyReport {
+  const warnings: string[] = [];
+  if (typeof source !== 'string' || typeof candidate !== 'string') {
+    return Object.freeze({
+      ok: false,
+      status: 'invalid_input' as const,
+      safeFallback: false,
+      warnings: Object.freeze(['non_string_input']),
+      normalizedSource: '',
+      normalizedCandidate: '',
+      sourceTokens: emptyTransformSemanticTokens(),
+      candidateTokens: emptyTransformSemanticTokens(),
+      missingTokens: emptyTransformSemanticTokens(),
+      extraTokens: emptyTransformSemanticTokens(),
+      requiredTerms: Object.freeze([]),
+      missingTerms: Object.freeze([]),
+      extraTerms: Object.freeze([]),
+      boundaryNormalized: false,
+    });
+  }
+  const optionRecord = options !== null && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  let maxChars = TRANSFORM_TRANSLATION_MAX_CHARS;
+  if (optionRecord.maxChars !== undefined) {
+    if (typeof optionRecord.maxChars === 'number' && Number.isFinite(optionRecord.maxChars) && optionRecord.maxChars >= 256) {
+      maxChars = Math.min(Math.floor(optionRecord.maxChars), 65536);
+    } else {
+      warnings.push('invalid_max_chars_defaulted');
+    }
+  }
+  const rawSource = sanitizeTransformText(source, maxChars);
+  const rawCandidate = sanitizeTransformText(candidate, maxChars);
+  const unsafe = rawSource.invalidUnicode || rawCandidate.invalidUnicode
+    || rawSource.controlsRemoved || rawCandidate.controlsRemoved;
+  const oversized = rawSource.truncated || rawCandidate.truncated;
+  if (oversized) warnings.push('input_truncated');
+  if (rawSource.invalidUnicode || rawCandidate.invalidUnicode) warnings.push('unpaired_surrogate_replaced');
+  if (rawSource.controlsRemoved || rawCandidate.controlsRemoved) warnings.push('control_chars_removed');
+
+  const boundaryNormalized = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF][ \t]+[A-Za-z0-9]|[A-Za-z0-9][ \t]+[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF][ \t]+[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u.test(rawSource.text)
+    || /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF][ \t]+[A-Za-z0-9]|[A-Za-z0-9][ \t]+[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]|[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF][ \t]+[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u.test(rawCandidate.text);
+  const normalizedSource = canonicalizeTransformSemanticText(rawSource.text);
+  const normalizedCandidate = canonicalizeTransformSemanticText(rawCandidate.text);
+  const sourceTokens = canonicalTransformTokensFromText(normalizedSource);
+  const candidateTokens = canonicalTransformTokensFromText(normalizedCandidate);
+  const missingTokens = transformTokenSetDifference(sourceTokens, candidateTokens);
+  const extraTokens = transformTokenSetDifference(candidateTokens, sourceTokens);
+
+  const protectedTerms = new Set<string>();
+  const rawTerms = Array.isArray(optionRecord.protectedTerms) ? optionRecord.protectedTerms : [];
+  if (rawTerms.length > TRANSFORM_TRANSLATION_MAX_PROTECTED_TERMS) warnings.push('protected_terms_truncated');
+  for (const rawTerm of rawTerms.slice(0, TRANSFORM_TRANSLATION_MAX_PROTECTED_TERMS)) {
+    if (typeof rawTerm !== 'string') { warnings.push('protected_term_not_string'); continue; }
+    const safeTerm = sanitizeTransformText(rawTerm, TRANSFORM_TRANSLATION_MAX_TERM_CHARS);
+    if (safeTerm.truncated || safeTerm.invalidUnicode || safeTerm.controlsRemoved) warnings.push('protected_term_sanitized');
+    if (safeTerm.text.trim().length === 0) { warnings.push('protected_term_empty'); continue; }
+    const normalizedTerm = canonicalizeTransformSemanticText(safeTerm.text);
+    if (normalizedTerm.length > 0) protectedTerms.add(normalizedTerm);
+  }
+  const autoProperNouns = optionRecord.autoProperNouns !== false;
+  const requiredTermSet = new Set<string>(protectedTerms);
+  if (autoProperNouns) {
+    for (const term of detectTransformProperNouns(rawSource.text)) requiredTermSet.add(term);
+  }
+  const requiredTerms = [...requiredTermSet].sort();
+  const missingTerms = requiredTerms.filter((term) => !transformTermPresent(normalizedCandidate, term));
+  const extraTermSet = new Set<string>();
+  if (autoProperNouns) {
+    for (const term of detectTransformProperNouns(rawCandidate.text)) {
+      if (!requiredTermSet.has(term)) extraTermSet.add(term);
+    }
+  }
+  const extraTerms = [...extraTermSet].sort();
+
+  const empty = normalizedSource.trim().length === 0 || normalizedCandidate.trim().length === 0;
+  if (empty) warnings.push('empty_input');
+  const tokensMatch = transformTokensEqual(sourceTokens, candidateTokens);
+  const termsMatch = missingTerms.length === 0 && extraTerms.length === 0;
+  let status: TransformTranslationConsistencyStatus = 'consistent';
+  if (oversized) status = 'oversized';
+  else if (unsafe) status = 'unsafe_input';
+  else if (empty) status = 'empty';
+  else if (!tokensMatch || !termsMatch) status = 'inconsistent';
+  const ok = status === 'consistent';
+  const safeFallback = status === 'oversized' || status === 'unsafe_input' || status === 'empty';
+  return Object.freeze({
+    ok,
+    status,
+    safeFallback,
+    warnings: Object.freeze(warnings),
+    normalizedSource,
+    normalizedCandidate,
+    sourceTokens,
+    candidateTokens,
+    missingTokens,
+    extraTokens,
+    requiredTerms: Object.freeze(requiredTerms),
+    missingTerms: Object.freeze(missingTerms),
+    extraTerms: Object.freeze(extraTerms),
+    boundaryNormalized,
+  });
+}
+
 /** Canonicalizes and validates an optional BCP 47 locale tag. */
 export function normalizeTransformRemapLocale(locale: string | undefined): string | undefined {
   if (locale === undefined) return undefined;
