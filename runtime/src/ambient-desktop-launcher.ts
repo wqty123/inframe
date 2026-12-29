@@ -15,6 +15,7 @@ export const AMBIENT_DESKTOP_TYPING_CARD_ID = 'ambient-desktop-typing' as const;
 export const AMBIENT_DESKTOP_TYPING_INTENT = 'ambient_typing' as const;
 export const AMBIENT_DESKTOP_TYPING_DEFAULT_MAX_CHARS = 256;
 export const AMBIENT_DESKTOP_TYPING_DEFAULT_IDLE_MS = 2_000;
+export const AMBIENT_DESKTOP_TYPING_MAX_FOCUS_KEY_CHARS = 256;
 
 export type AmbientDesktopFocusKind = 'blank_desktop' | 'editable' | 'secure_input' | 'window' | 'unknown';
 
@@ -114,7 +115,7 @@ export interface AmbientDesktopLauncherOptions {
 const FOCUS_KINDS: ReadonlySet<string> = new Set([
   'blank_desktop', 'editable', 'secure_input', 'window', 'unknown',
 ]);
-const CONTROL_TEXT_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_TEXT_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -130,11 +131,20 @@ export function isAmbientDesktopTypingEligible(focus: AmbientDesktopFocus | null
 
 function normalizeFocus(value: unknown): AmbientDesktopFocus | null {
   if (!isRecord(value) || typeof value.kind !== 'string' || !FOCUS_KINDS.has(value.kind)) return null;
-  if (value.focusKey !== undefined && typeof value.focusKey !== 'string') return null;
+  let focusKey: string | undefined;
+  if (value.focusKey !== undefined) {
+    if (typeof value.focusKey !== 'string') return null;
+    // An opaque handle must be non-blank, bounded and control-free; an invalid
+    // handle fails closed instead of being compared as if it identified a target.
+    if (value.focusKey.trim().length === 0
+      || value.focusKey.length > AMBIENT_DESKTOP_TYPING_MAX_FOCUS_KEY_CHARS
+      || CONTROL_TEXT_RE.test(value.focusKey)) return null;
+    focusKey = value.focusKey;
+  }
   if (value.imeComposing !== undefined && typeof value.imeComposing !== 'boolean') return null;
   return {
     kind: value.kind as AmbientDesktopFocusKind,
-    ...(value.focusKey !== undefined ? { focusKey: value.focusKey } : {}),
+    ...(focusKey !== undefined ? { focusKey } : {}),
     ...(value.imeComposing !== undefined ? { imeComposing: value.imeComposing } : {}),
   };
 }
@@ -152,6 +162,8 @@ export class AmbientDesktopTypingLauncher {
   private stateValue: AmbientDesktopLauncherState = 'idle';
   private bufferValue = '';
   private lastActivityTs = 0;
+  /** Monotonic high-water mark for accepted event timestamps; -1 = no epoch yet. */
+  private lastSeenTs = -1;
   private focusValue: AmbientDesktopFocus | null = null;
   private imeComposingValue = false;
 
@@ -231,24 +243,44 @@ export class AmbientDesktopTypingLauncher {
 
   /** Feed one keyboard/focus/composition/tick event and receive the deterministic transition. */
   dispatch(event: AmbientDesktopLauncherEvent): AmbientDesktopLauncherOutcome {
-    if (!isRecord(event) || typeof event.type !== 'string') return this.failClosed();
-    const ts = this.resolveTs(event.tsMs);
-    if (ts === null) return this.failClosed();
-    let reason: AmbientTypingResetReason | null = null;
-    if (this.stateValue === 'capturing' && ts - this.lastActivityTs >= this.idleTimeoutMs) {
-      reason = this.resetSession('idle-timeout');
-    }
-    switch (event.type) {
-      case 'tick':
-        return this.outcome(false, null, reason);
-      case 'focus':
-        return this.onFocus(event.focus, reason);
-      case 'composition':
-        return this.onComposition(event.active, reason);
-      case 'key':
-        return this.onKey(event, ts, reason);
-      default:
-        return this.failClosed();
+    try {
+      if (!isRecord(event) || typeof event.type !== 'string') return this.failClosed();
+      const type = event.type;
+      const hasExplicitTs = event.tsMs !== undefined;
+      const focusInput: unknown = type === 'focus' ? event.focus : undefined;
+      const ts = this.resolveTs(event.tsMs);
+      if (ts === null) return this.failClosed();
+      // Out-of-order / rolled-back timestamps fail closed: a stale event must never
+      // start a capture, extend the idle window or overwrite lastActivityTs.
+      if (this.lastSeenTs >= 0 && ts < this.lastSeenTs) return this.failClosed();
+      this.lastSeenTs = ts;
+      let reason: AmbientTypingResetReason | null = null;
+      if (this.stateValue === 'capturing' && ts - this.lastActivityTs >= this.idleTimeoutMs) {
+        reason = this.resetSession('idle-timeout');
+      }
+      switch (type) {
+        case 'tick':
+          return this.outcome(false, null, reason);
+        case 'focus': {
+          const outcome = this.onFocus(focusInput, reason);
+          // A timestamp-less unknown-focus dispatch is the runtime lifecycle reset
+          // (stop/reset); clear the high-water mark so a new session may use a new
+          // clock epoch. Host focus observations always carry tsMs.
+          if (!hasExplicitTs && isRecord(focusInput) && focusInput.kind === 'unknown') {
+            this.lastSeenTs = -1;
+          }
+          return outcome;
+        }
+        case 'composition':
+          return this.onComposition(event.active, reason);
+        case 'key':
+          return this.onKey(event, ts, reason);
+        default:
+          return this.failClosed();
+      }
+    } catch {
+      // Hostile getters / throwing inputs must not escape the event channel.
+      return this.failClosed();
     }
   }
 
@@ -274,7 +306,15 @@ export class AmbientDesktopTypingLauncher {
       const reset = this.resetSession(why);
       return this.outcome(false, null, reset ?? priorReason);
     }
-    if (previous === null || previous.kind !== 'blank_desktop' || previous.focusKey !== normalized.focusKey) {
+    // Align with the native same_blank rule: a blank-desktop focus without a
+    // present focusKey is not a stable identity, so a repeated focus event is a
+    // focus change (reset), never a way to keep an orphaned buffer alive.
+    const sameBlank = previous !== null
+      && previous.kind === 'blank_desktop'
+      && previous.focusKey !== undefined
+      && normalized.focusKey !== undefined
+      && previous.focusKey === normalized.focusKey;
+    if (!sameBlank) {
       const reset = this.resetSession('focus-change');
       return this.outcome(false, null, reset ?? priorReason);
     }

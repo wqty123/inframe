@@ -1758,6 +1758,10 @@ export class InframeRuntime {
   dispatchAmbientDesktopEvent(event: AmbientDesktopLauncherEvent): AmbientDesktopLauncherOutcome | null {
     const launcher = this.ambientDesktopLauncher;
     if (launcher === null) return null;
+    // The ambient capture gate is only live while the runtime is ACTIVE. Events
+    // delivered while STOPPED/STOPPING/PAUSED/STARTING are ignored so a rapid
+    // stop/start cannot leave a capture buffer behind or emit a late intent.
+    if (this.state !== 'ACTIVE') return null;
     const outcome = launcher.dispatch(event);
     if (outcome.intent !== null) this.ingestUiEvents([outcome.intent]);
     return outcome;
