@@ -178,6 +178,13 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       CREATE TRIGGER IF NOT EXISTS recall_entries_grams_ad AFTER DELETE ON recall_entries BEGIN
         DELETE FROM recall_entries_grams WHERE entry_id = old.id;
       END;
+      -- P1: one-time gram backfill marker. After the legacy backfill succeeds we
+      -- persist this flag so every restart is O(1) instead of rescanning all
+      -- non-Chinese rows through NOT EXISTS.
+      CREATE TABLE IF NOT EXISTS recall_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       COMMIT;
     `);
     // FTS rebuild (issue #92): a migration drops the index but leaves entries in
@@ -194,27 +201,37 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       // Rebuild failure must never block startup; recall degrades to LIKE below.
     }
     // Auto-migrate old databases (issue #147 proposal 23): entries written
-    // before the gram table existed get a one-time index backfill. Startup
-    // stays non-fatal; short queries fall back to LIKE if this fails.
+    // before the gram table existed get a one-time index backfill. The persisted
+    // recall_meta marker makes later startups O(1): non-Chinese rows are no
+    // longer re-scanned through NOT EXISTS every restart. Startup stays
+    // non-fatal; short queries fall back to LIKE if this fails.
     try {
-      const missing = db.prepare(
-        'SELECT e.id, e.text FROM recall_entries e WHERE length(e.text) > 0 AND NOT EXISTS (SELECT 1 FROM recall_entries_grams g WHERE g.entry_id = e.id)',
-      ).all() as Array<{ id: number; text: string }>;
-      const toFill = missing
-        .map((row) => ({ id: row.id, grams: recallQueryGrams(row.text) }))
-        .filter((row) => row.grams.length > 0);
-      if (toFill.length > 0) {
-        db.exec('BEGIN IMMEDIATE;');
-        try {
-          const fill = db.prepare(
-            'INSERT OR IGNORE INTO recall_entries_grams(gram, entry_id) SELECT value, ? FROM json_each(?)',
-          );
-          for (const row of toFill) fill.run(row.id, JSON.stringify(row.grams));
-          db.exec('COMMIT;');
-        } catch (err) {
-          try { db.exec('ROLLBACK;'); } catch { /* ignore rollback failure */ }
-          throw err;
+      const backfillDone = db
+        .prepare("SELECT value FROM recall_meta WHERE key = 'grams_backfill_v1'")
+        .get() as { value?: string } | undefined;
+      if (backfillDone?.value !== 'done') {
+        const missing = db.prepare(
+          'SELECT e.id, e.text FROM recall_entries e WHERE length(e.text) > 0 AND NOT EXISTS (SELECT 1 FROM recall_entries_grams g WHERE g.entry_id = e.id)',
+        ).all() as Array<{ id: number; text: string }>;
+        const toFill = missing
+          .map((row) => ({ id: row.id, grams: recallQueryGrams(row.text) }))
+          .filter((row) => row.grams.length > 0);
+        if (toFill.length > 0) {
+          db.exec('BEGIN IMMEDIATE;');
+          try {
+            const fill = db.prepare(
+              'INSERT OR IGNORE INTO recall_entries_grams(gram, entry_id) SELECT value, ? FROM json_each(?)',
+            );
+            for (const row of toFill) fill.run(row.id, JSON.stringify(row.grams));
+            db.exec('COMMIT;');
+          } catch (err) {
+            try { db.exec('ROLLBACK;'); } catch { /* ignore rollback failure */ }
+            throw err;
+          }
         }
+        db.prepare(
+          "INSERT OR REPLACE INTO recall_meta(key, value) VALUES('grams_backfill_v1', 'done')",
+        ).run();
       }
     } catch {
       shortIndexReady = false;
@@ -340,12 +357,18 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       if (closed) throw new Error('SqliteRecallLedger is closed');
       const regionJson = input.region ? JSON.stringify(input.region) : null;
       const metaJson = input.metadata ? JSON.stringify(input.metadata) : null;
+      const grams = recallQueryGrams(input.text);
       let entryId = 0;
       db.exec('BEGIN IMMEDIATE;');
       try {
         const res = insertStmt.run(input.ts, input.kind, input.text, regionJson, metaJson);
         entryId = Number(res.lastInsertRowid);
-        insertGramStmt.run(entryId, JSON.stringify(recallQueryGrams(input.text)));
+        // Empty gram sets (non-Chinese text) must not pay for json_each('[]'), and
+        // when the short index is unavailable we must not write grams the query
+        // path will ignore: both lanes consistently fall back to LIKE.
+        if (shortIndexReady && grams.length > 0) {
+          insertGramStmt.run(entryId, JSON.stringify(grams));
+        }
         db.exec('COMMIT;');
       } catch (err) {
         try { db.exec('ROLLBACK;'); } catch { /* ignore rollback failure */ }

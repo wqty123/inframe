@@ -10,6 +10,7 @@ import {
 } from './acp.js';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
 import { InframeSettingsStore } from './settings.js';
+import { settingsEnvWithCliPermissionMode } from './settings-http.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 import { openSqliteStoresInParallel } from './sqlite-startup.js';
@@ -20,12 +21,18 @@ function argValue(name: string): string | undefined {
 
 const useStdio = process.argv.includes('--stdio');
 // Round70: load the local settings source once; CLI/env still win at startup.
-const settingsStore = new InframeSettingsStore({ env: process.env });
-const settingsAtStart = settingsStore.snapshot().settings;
-const explicitPermissionMode = argValue('permission-mode') ?? process.env.INFRAME_PERMISSION_MODE;
+const cliPermissionMode = argValue('permission-mode');
+const explicitPermissionMode = cliPermissionMode ?? process.env.INFRAME_PERMISSION_MODE;
 if (explicitPermissionMode !== undefined && !['read_only', 'confirm_writes', 'full_access'].includes(explicitPermissionMode)) {
   throw new Error(`invalid permission mode: ${explicitPermissionMode}`);
 }
+// CLI --permission-mode is a startup-locked override: express it as the store's
+// permission-mode env input (CLI still outranks env) so settings-page saves cannot
+// hot-apply a file-sourced mode over the operator's explicit read_only choice.
+const settingsStore = new InframeSettingsStore({
+  env: settingsEnvWithCliPermissionMode(process.env, cliPermissionMode),
+});
+const settingsAtStart = settingsStore.snapshot().settings;
 const permissionModeText = explicitPermissionMode ?? settingsAtStart.permissionMode;
 const permissionMode = permissionModeText as 'read_only' | 'confirm_writes' | 'full_access';
 const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT ?? String(settingsAtStart.httpPort);
@@ -54,6 +61,14 @@ const handle = await startLayer1McpRuntime({
     ownsSpatialLayerFS: true,
   },
   ...(useStdio ? {} : { port }),
+}).catch((error) => {
+  // A startup rejection after both stores opened (e.g. the MCP port is occupied)
+  // must release the ledger/spatial SQLite handles before the process exits.
+  // startLayer1McpRuntime already best-effort stopped an acquired runtime; close()
+  // is idempotent, so these calls are safe in either failure position.
+  try { ledger.close(); } catch { /* best-effort startup cleanup */ }
+  try { spatialLayerFS.close(); } catch { /* best-effort startup cleanup */ }
+  throw error;
 });
 
 if (useStdio) {
