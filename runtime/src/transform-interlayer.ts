@@ -78,6 +78,8 @@ export const TRANSFORM_INTERLAYER_SKELETON_BUDGET_MS = 300;
 /** rollback() must restore the original snapshot locally within this budget. */
 export const TRANSFORM_INTERLAYER_ROLLBACK_BUDGET_MS = 50;
 export const TRANSFORM_INTERLAYER_DEFAULT_KIND = 'text' as const;
+/** Hard bound for the per-session streaming text buffer (UTF-16 code units). */
+export const TRANSFORM_INTERLAYER_MAX_CONTENT_CHARS = 65_536;
 
 const TRANSFORM_INTERLAYER_KINDS = ['text', 'callout', 'outline', 'image_patch', 'glint', 'diagram', 'quiz'] as const;
 
@@ -629,9 +631,14 @@ export function normalizeTransformRemapLocale(locale: string | undefined): strin
   if (typeof locale !== 'string' || locale.trim().length === 0) {
     throw new RangeError('transform remapLocale must be a non-empty BCP 47 locale tag');
   }
+  const trimmed = locale.trim();
+  // Keep cache keys bounded: canonical locale tags longer than this are rejected.
+  if (trimmed.length > 64) {
+    throw new RangeError('transform remapLocale must be at most 64 characters: ' + locale);
+  }
   let canonical: string | undefined;
   try {
-    canonical = Intl.getCanonicalLocales(locale)[0];
+    canonical = Intl.getCanonicalLocales(trimmed)[0];
   } catch {
     canonical = undefined;
   }
@@ -882,6 +889,7 @@ export class TransformInterlayerSession {
   private chunkCountValue = 0;
   private lastEnterMsValue = 0;
   private lastRollbackMsValue = 0;
+  private lastClockMsValue = 0;
   private disposedValue = false;
   private readonly attachedRegistries = new Set<TransformSessionRegistry>();
 
@@ -1128,8 +1136,20 @@ export class TransformInterlayerSession {
       content: this.completeBufferedContent(),
       projectedContent: this.projectedContent,
       chunkCount: this.chunkCountValue,
-      updatedAtMs: this.clock(),
+      updatedAtMs: this.readFiniteClock() ?? this.lastClockMsValue,
     };
+  }
+
+  /** Read the injected monotonic clock, failing closed on non-finite or throwing clocks. */
+  private readFiniteClock(): number | null {
+    try {
+      const value = this.clock();
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+      this.lastClockMsValue = value;
+      return value;
+    } catch {
+      return null;
+    }
   }
 
   /** Commits one CoW snapshot: only the bound object changes, everything else is shared. */
@@ -1252,7 +1272,10 @@ export class TransformInterlayerSession {
     if (this.phaseValue !== 'idle' && this.phaseValue !== 'rolled_back') {
       throw new Error('transform interlayer already entered: ' + this.elementId + ' is ' + this.phaseValue);
     }
-    const startedAt = this.clock();
+    const startedAt = this.readFiniteClock();
+    if (startedAt === null) {
+      throw new RangeError('transform interlayer enter clock returned a non-finite timestamp');
+    }
     if (this.phaseValue === 'rolled_back' && !this.store.switchBranch(this.branchId)) {
       throw new Error('transform interlayer branch is no longer retained: ' + this.branchId);
     }
@@ -1269,7 +1292,7 @@ export class TransformInterlayerSession {
       ...(this.ttlMs === undefined ? {} : { ttlMs: this.ttlMs }),
       semantics: this.semanticsFor('skeleton'),
     };
-    this.lastEnterMsValue = Math.max(0, this.clock() - startedAt);
+    this.lastEnterMsValue = Math.max(0, (this.readFiniteClock() ?? startedAt) - startedAt);
     return [op];
   }
 
@@ -1283,7 +1306,14 @@ export class TransformInterlayerSession {
     if (this.phaseValue !== 'skeleton' && this.phaseValue !== 'streaming') {
       throw new Error('transform interlayer is not streaming: ' + this.elementId + ' is ' + this.phaseValue);
     }
+    if (typeof chunk !== 'string' && (chunk === null || typeof chunk !== 'object' || Array.isArray(chunk))) {
+      throw new TypeError('transform chunk must be a string or TransformInterlayerChunk object');
+    }
     const normalized: TransformInterlayerChunk = typeof chunk === 'string' ? { contentDelta: chunk } : chunk;
+    if (normalized.contentDelta !== undefined && normalized.text !== undefined
+      && normalized.contentDelta !== normalized.text) {
+      throw new TypeError('transform chunk contentDelta and text disagree');
+    }
     const deltaText = normalized.contentDelta ?? normalized.text ?? '';
     if (typeof deltaText !== 'string') {
       throw new TypeError('transform chunk contentDelta/text must be a string');
@@ -1293,10 +1323,20 @@ export class TransformInterlayerSession {
     if (deltaText.length === 0 && !scalarChanged && !localeChanged) {
       throw new Error('transform chunk must carry contentDelta/text, complexity, or remapLocale');
     }
-    if (scalarChanged) this.complexityValue = normalizeTransformComplexity(normalized.complexity as number);
+    // Validate every control before mutating state: a malformed chunk must not leave a
+    // half-applied complexity/locale or a pending surrogate in the streaming buffer.
+    const nextComplexity = scalarChanged
+      ? normalizeTransformComplexity(normalized.complexity as number)
+      : this.complexityValue;
+    const nextLocale = localeChanged ? normalizeTransformRemapLocale(normalized.remapLocale) : this.localeValue;
+    if (deltaText.length > 0
+      && this.contentUtf16Length + deltaText.length > TRANSFORM_INTERLAYER_MAX_CONTENT_CHARS) {
+      throw new RangeError('transform chunk exceeds the bounded content buffer: ' + TRANSFORM_INTERLAYER_MAX_CONTENT_CHARS + ' UTF-16 units');
+    }
+    if (scalarChanged) this.complexityValue = nextComplexity;
     if (localeChanged) {
-      this.localeValue = normalizeTransformRemapLocale(normalized.remapLocale);
-      this.localeProfileValue = resolveTransformLocaleProfile(this.localeValue);
+      this.localeValue = nextLocale;
+      this.localeProfileValue = resolveTransformLocaleProfile(nextLocale);
     }
     if (deltaText.length === 0) return this.emitProjectionUpdate();
     const wasSkeleton = this.phaseValue === 'skeleton';
@@ -1425,13 +1465,16 @@ export class TransformInterlayerSession {
   rollback(): readonly PaintOp[] {
     this.assertUsable('rollback');
     if (this.phaseValue === 'idle' || this.phaseValue === 'rolled_back') return [];
-    const startedAt = this.clock();
+    const startedAt = this.readFiniteClock();
+    if (startedAt === null) {
+      throw new RangeError('transform interlayer rollback clock returned a non-finite timestamp');
+    }
     if (!this.store.rollbackTo(this.originalVersion)) {
       throw new Error('transform interlayer original snapshot is no longer retained: ' + this.elementId);
     }
     this.phaseValue = 'rolled_back';
     this.resetBuffer();
-    this.lastRollbackMsValue = Math.max(0, this.clock() - startedAt);
+    this.lastRollbackMsValue = Math.max(0, (this.readFiniteClock() ?? startedAt) - startedAt);
     return [{ op: 'remove', id: this.streamId }];
   }
 }
