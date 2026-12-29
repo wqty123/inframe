@@ -76,3 +76,7 @@ export * from './developer-annotation-bundle.js';
  * #237: EyeTrax gaze sidecar lifecycle and bounded stdout line scanning.
  */
 export * from './gaze-sidecar.js';
+/**
+ * #237: blank-desktop ambient typing launcher state machine and generic intent trigger.
+ */
+export * from './ambient-desktop-launcher.js';
