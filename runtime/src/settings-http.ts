@@ -47,6 +47,67 @@ export const INFRAME_SETTINGS_MCP_PRIMITIVES = Object.freeze([
   'inframe.recall',
 ] as const);
 
+/** #237: the four runtime input switches managed through the local settings page. */
+export const INFRAME_RUNTIME_TOGGLE_KEYS = Object.freeze([
+  'gazeEnabled',
+  'gazeSidecarEnabled',
+  'reflexInkEnabled',
+  'ambientTyping',
+ ] as const);
+export type InframeRuntimeToggleKey = (typeof INFRAME_RUNTIME_TOGGLE_KEYS)[number];
+
+export interface InframeRuntimeToggleSnapshot {
+  readonly settings: Readonly<Record<InframeRuntimeToggleKey, boolean>>;
+  readonly appliedLive: readonly InframeRuntimeToggleKey[];
+  readonly restartRequired: readonly InframeRuntimeToggleKey[];
+}
+
+/**
+ * #237: fail-closed normalization for the four runtime input toggles. Only a strict
+ * boolean true is enabled (anything else normalizes to false); the live/restart
+ * lists are restricted to these keys in canonical order and are never overlapping
+ * (a field in restartRequired is removed from appliedLive).
+ */
+export function normalizeRuntimeToggleSnapshot(snapshot: InframeSettingsSnapshot): InframeRuntimeToggleSnapshot {
+  const settings = {} as Record<InframeRuntimeToggleKey, boolean>;
+  for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) settings[key] = snapshot.settings[key] === true;
+  const appliedLive = new Set<InframeRuntimeToggleKey>();
+  for (const key of snapshot.appliedLiveFields) {
+    if ((INFRAME_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) appliedLive.add(key as InframeRuntimeToggleKey);
+  }
+  for (const key of snapshot.restartRequiredFields) {
+    if ((INFRAME_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) {
+      appliedLive.delete(key as InframeRuntimeToggleKey);
+    }
+  }
+  return {
+    settings: Object.freeze(settings),
+    appliedLive: Object.freeze(INFRAME_RUNTIME_TOGGLE_KEYS.filter((key) => appliedLive.has(key))),
+    restartRequired: Object.freeze(INFRAME_RUNTIME_TOGGLE_KEYS.filter((key) =>
+      snapshot.restartRequiredFields.includes(key) && !appliedLive.has(key))),
+  };
+}
+
+/**
+ * #237 consistency guard for the API live/restart lists: dedupe, guarantee
+ * disjointness and derive restartRequired from the guarded list (never both).
+ */
+export function consistentSettingsLiveFields(snapshot: InframeSettingsSnapshot): {
+  readonly appliedLive: readonly InframeSettingKey[];
+  readonly restartRequiredFields: readonly InframeSettingKey[];
+  readonly restartRequired: boolean;
+} {
+  const restartSet = new Set<InframeSettingKey>(snapshot.restartRequiredFields);
+  const appliedLive = [...new Set(snapshot.appliedLiveFields)].filter((key) => !restartSet.has(key));
+  const appliedSet = new Set(appliedLive);
+  const restartRequiredFields = [...new Set(snapshot.restartRequiredFields)].filter((key) => !appliedSet.has(key));
+  return {
+    appliedLive: Object.freeze(appliedLive),
+    restartRequiredFields: Object.freeze(restartRequiredFields),
+    restartRequired: restartRequiredFields.length > 0,
+  };
+}
+
 /**
  * Fold a CLI `--permission-mode` into the environment snapshot handed to
  * InframeSettingsStore, making it a startup-locked override (CLI wins over env).
@@ -177,6 +238,7 @@ async function buildSettingsApiResponse(
     : [...INFRAME_SETTINGS_MCP_PRIMITIVES];
   const universalOnly = primitiveNames.length === INFRAME_SETTINGS_MCP_PRIMITIVES.length
     && INFRAME_SETTINGS_MCP_PRIMITIVES.every((name, index) => primitiveNames[index] === name);
+  const liveFields = consistentSettingsLiveFields(snapshot);
   return {
     ok: true,
     settings: { ...snapshot.settings, httpPort: port },
@@ -188,9 +250,9 @@ async function buildSettingsApiResponse(
     loadStatus: snapshot.loadStatus,
     loadError: snapshot.loadError,
     filePath: snapshot.filePath,
-    restartRequired: snapshot.restartRequired,
-    restartRequiredFields: snapshot.restartRequiredFields,
-    appliedLive: snapshot.appliedLiveFields,
+    restartRequired: liveFields.restartRequired,
+    restartRequiredFields: liveFields.restartRequiredFields,
+    appliedLive: liveFields.appliedLive,
     envLockedFields: snapshot.envOverrides,
     readOnly: {
       httpPort: {
