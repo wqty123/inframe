@@ -78,8 +78,11 @@ class ManualClock implements SlaClock {
 test('round73 semanticPipe is production-owned, cleared on stop, and remains non-DI', async () => {
   const bare = new InframeRuntime();
   assert.equal(Object.hasOwn(bare, 'semanticPipe'), true);
-  assert.equal(Object.hasOwn(bare, 'transformSessions'), false);
-  assert.equal(Object.hasOwn(bare, 'consistencyLens'), false);
+  // #237: promoted production wiring — the transform registry is owned; the
+  // consistency lens is an owned member but null unless explicitly opted in.
+  assert.equal(Object.hasOwn(bare, 'transformSessions'), true);
+  assert.equal(Object.hasOwn(bare, 'consistencyLens'), true);
+  assert.equal(bare.consistencyLens, null);
   const bareKeys = Object.keys(bare).sort();
   const hasPipeOwner = (rt: InframeRuntime): boolean => Object.values(rt).some((value) => value instanceof SemanticPipeBuffer);
   assert.equal(hasPipeOwner(bare), true);
@@ -99,8 +102,9 @@ test('round73 semanticPipe is production-owned, cleared on stop, and remains non
   await bare.stop();
   assert.equal(owned.size, 0);
   assert.equal(Object.hasOwn(bare, 'semanticPipe'), true);
-  assert.equal(Object.hasOwn(bare, 'transformSessions'), false);
-  assert.equal(Object.hasOwn(bare, 'consistencyLens'), false);
+  assert.equal(Object.hasOwn(bare, 'transformSessions'), true);
+  assert.equal(Object.hasOwn(bare, 'consistencyLens'), true);
+  assert.equal(bare.consistencyLens, null);
   assert.equal(bare.semanticPipe, owned);
   assert.deepEqual(Object.keys(bare).sort(), bareKeys);
 });

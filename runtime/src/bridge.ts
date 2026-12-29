@@ -33,6 +33,20 @@ import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
 import {
+  TransformSessionRegistry,
+  type TransformInterlayerSession,
+  type TransformInterlayerSessionOptions,
+  type TransformInterlayerTarget,
+} from './transform-interlayer.js';
+import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
+import {
+  evaluateGlobalLanguagePolicy,
+  normalizeGlobalLanguagePolicy,
+  type GlobalLanguagePolicy,
+  type GlobalLanguagePolicyInput,
+  type LanguagePolicySurfaceDecision,
+} from './language-policy.js';
+import {
   BackgroundJobTracker,
   InteractiveBudgetGuard,
   type InteractiveBudgetOptions,
@@ -563,6 +577,17 @@ export interface InframeRuntimeOptions {
   readonly observeDigestProbe?: ObserveDigestProbe;
   /** Round61: optional sync read-only child-session state; undefined omits the observe field. */
   readonly childSessionStatus?: () => ChildSessionStatus | undefined;
+  /**
+   * #237: default-safe global EN/JA/ZH language policy. Absent or disabled
+   * (`enabled !== true`) leaves every policy gate closed; the normalized
+   * default exclusions cover code / IDE / terminal / editable / password / math.
+   */
+  readonly languagePolicy?: GlobalLanguagePolicyInput;
+  /**
+   * #237: opt-in consistency lens (`true` = default 0/0 tolerance, or an options
+   * object). Absent leaves runtime.consistencyLens null with no extra state.
+   */
+  readonly consistencyLens?: boolean | ConsistencyLensOptions;
 }
 
 export interface ObserveDigestProbe {
@@ -618,6 +643,12 @@ export class InframeRuntime {
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
+  /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
+  readonly transformSessions = new TransformSessionRegistry();
+  /** #237: opt-in consistency lens; null unless `options.consistencyLens` was set. */
+  readonly consistencyLens: ConsistencyLens | null;
+  /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
+  private languagePolicyValue: GlobalLanguagePolicy | null = null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -698,6 +729,12 @@ export class InframeRuntime {
     this.semanticPipe = new SemanticPipeBuffer({ now: () => this.slaGuard.clock.now() });
     this.observeDigestProbe = options.observeDigestProbe;
     this.childSessionStatusProvider = options.childSessionStatus;
+    this.consistencyLens = options.consistencyLens === true
+      ? new ConsistencyLens()
+      : options.consistencyLens && typeof options.consistencyLens === 'object'
+        ? new ConsistencyLens(options.consistencyLens)
+        : null;
+    this.languagePolicyValue = normalizeGlobalLanguagePolicy(options.languagePolicy);
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -736,6 +773,46 @@ export class InframeRuntime {
   /** Round61: registers (or clears) the sync optional child-session status provider. */
   setChildSessionStatusProvider(provider: (() => ChildSessionStatus | undefined) | null): void {
     this.childSessionStatusProvider = provider ?? undefined;
+  }
+
+  /** #237: current global EN/JA/ZH language policy, or null when inert/unset. */
+  getLanguagePolicy(): GlobalLanguagePolicy | null {
+    return this.languagePolicyValue;
+  }
+
+  /**
+   * #237: replace (or clear with null) the global language policy. The normalizer
+   * keeps policies disabled unless `enabled: true` and always re-injects the
+   * default/hard code/terminal/password exclusions.
+   */
+  setLanguagePolicy(input: GlobalLanguagePolicyInput | null | undefined): GlobalLanguagePolicy | null {
+    this.languagePolicyValue = normalizeGlobalLanguagePolicy(input);
+    return this.languagePolicyValue;
+  }
+
+  /** #237: pure per-surface gating decision for the current global language policy. */
+  evaluateLanguagePolicySurface(surfaceKind: string): LanguagePolicySurfaceDecision {
+    return evaluateGlobalLanguagePolicy(this.languagePolicyValue, surfaceKind);
+  }
+
+  /**
+   * #237: policy-gated transform session creation. Returns null when no enabled
+   * policy applies or the surface kind is excluded (code/terminal/password/...).
+   * Created sessions join `transformSessions` and take the policy target locale
+   * as their remapLocale.
+   */
+  openLanguagePolicyTransformSession(
+    target: TransformInterlayerTarget,
+    options: Omit<TransformInterlayerSessionOptions, 'target' | 'remapLocale' | 'registry'> & { readonly surfaceKind?: string } = {},
+  ): TransformInterlayerSession | null {
+    const { surfaceKind = 'text', ...sessionOptions } = options;
+    const decision = this.evaluateLanguagePolicySurface(surfaceKind);
+    if (!decision.apply || decision.targetLocale === null) return null;
+    return this.transformSessions.create({
+      ...sessionOptions,
+      target,
+      remapLocale: decision.targetLocale,
+    });
   }
 
   /**
@@ -862,6 +939,10 @@ export class InframeRuntime {
     // per-session state; clear them on stop/reset while preserving subscribers.
     this.semanticPipe.clear();
     this.tableEditTracks.clear();
+    // #237: transform sessions and the opt-in consistency lens are per-session
+    // state; dispose/clear them with the rest of the runtime state.
+    this.transformSessions.disposeAll();
+    this.consistencyLens?.clear();
     // InteractionTraceRecorder has no clear API; replace the bounded recorder so
     // latency traces from the finished session are not replayed in the next one.
     (this as unknown as { traces: InteractionTraceRecorder }).traces = new InteractionTraceRecorder();
@@ -899,6 +980,10 @@ export class InframeRuntime {
     if (Number.isInteger(hwnd) && hwnd >= 0) this.semanticPipe.evictHwnd(hwnd);
     if (!Number.isFinite(hwnd) || hwnd <= 0) return;
     const target = Math.trunc(hwnd);
+    // #237: production-wired transform sessions and opt-in consistency lens
+    // follow the same hwnd-scoped teardown as overlays/spatial buckets.
+    this.transformSessions.evictHwnd(target);
+    this.consistencyLens?.evictHwnd(target);
     const hostKeys = new Set<string>([`hwnd:${target}`]);
     for (const [hostKey, mappedHwnd] of this.spatialHwndByHostKey) {
       if (mappedHwnd === target) hostKeys.add(hostKey);
