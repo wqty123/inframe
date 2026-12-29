@@ -1146,13 +1146,14 @@
     }
     const merged = mergeDefined(existing, incoming);
     if (typeof incoming.contentDelta === 'string') {
-      // The transform stream's first delta after begin sends content:'' with
-      // contentDelta. Do not prefix the old skeleton label ('⋯'/'⋯ 0%') or it
-      // would linger as residue after the skeleton is removed.
-      const replacingSkeleton = existing.__l1StreamSkeleton === true
-        && typeof incoming.content === 'string' && incoming.content === '';
+      // The first body delta after begin must never prefix the old skeleton
+      // label ('⋯'/'⋯ 0%'). Transform streams send content:'' + contentDelta,
+      // but a delta may omit content or carry a body prefix: replace the stale
+      // skeleton label in every skeleton->body transition.
+      const replacingSkeleton = existing.__l1StreamSkeleton === true;
+      const incomingPrefix = typeof incoming.content === 'string' ? incoming.content : '';
       merged.content = replacingSkeleton
-        ? incoming.contentDelta
+        ? incomingPrefix + incoming.contentDelta
         : `${existing.content ?? ''}${incoming.contentDelta}`;
     }
     if (isPlainObject(incoming.diagram) && typeof incoming.diagram.contentDelta === 'string') {
@@ -2673,7 +2674,25 @@
     } else if (content) {
       imageError = 'figure image reference is not directly renderable by the offline host; provide SVG/data-image content or extend the daemon bridge';
     }
-    if (spec.opticalBlend !== false) img.classList.add(componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply');
+    // #237/#257 edge: image blend must obey explicit host tokens. A valid
+    // screen/multiply token selects the class; normal/invalid/forced-colors/
+    // reduced-motion tokens fail open (no class) rather than applying the
+    // legacy hard-coded polarity blend. No token keeps legacy polarity blend.
+    const chooseImageBlendClass = () => {
+      const hostRecord = component && component.host && typeof component.host === 'object' && !Array.isArray(component.host)
+        ? component.host : {};
+      const pick = (key) => hostRecord[key] !== undefined ? hostRecord[key] : (component ? component[key] : undefined);
+      if (pick('hostForcedColors') === true || pick('hostMotion') === 'none') return '';
+      const mode = pick('hostOpticalBlendMode');
+      if (mode === undefined) return componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply';
+      if (mode === 'screen') return 'blend-invert';
+      if (mode === 'multiply') return 'blend-multiply';
+      return '';
+    };
+    if (spec.opticalBlend !== false) {
+      const blendClass = chooseImageBlendClass();
+      if (blendClass) img.classList.add(blendClass);
+    }
     img.addEventListener('load', queueHitReport);
     if (img.src) wrap.appendChild(img);
     if (imageError) wrap.appendChild(el('div', 'l1-error', imageError));
@@ -2712,16 +2731,38 @@
     return text.length > maxLength ? '' : text;
   }
 
+  function visualCitationBase64Value(code) {
+    if (code >= 65 && code <= 90) return code - 65; // A-Z
+    if (code >= 97 && code <= 122) return code - 97 + 26; // a-z
+    if (code >= 48 && code <= 57) return code - 48 + 52; // 0-9
+    if (code === 43) return 62; // +
+    if (code === 47) return 63; // /
+    return -1;
+  }
+
   function visualCitationImage(value) {
-    if (!value || typeof value !== 'object') return null;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const dataUrl = value.dataUrl;
     if (typeof dataUrl !== 'string' || dataUrl.length > VISUAL_CITATION_MAX_DATA_URL_CHARS) return null;
-    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/i.exec(dataUrl);
+    // #237 edge: split at the first comma instead of capturing the whole
+    // (up to ~5.6 MB) base64 payload with a regex group; only the tiny header is
+    // matched. The payload must still be canonical standard base64.
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) return null;
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64$/i.exec(dataUrl.slice(0, comma));
     if (!match) return null;
+    const base64 = dataUrl.slice(comma + 1);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return null;
     const mime = match[1].toLowerCase();
-    const base64 = match[2];
     if (base64.length === 0 || base64.length % 4 !== 0) return null;
     const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+    if (padding > 0) {
+      // O(1) canonical tail-padding-bit check, matching visual-citation-bridge:
+      // unused low bits of the last data character must be zero.
+      const lastValue = visualCitationBase64Value(base64.charCodeAt(base64.length - padding - 1));
+      const unusedMask = padding === 2 ? 0x0f : 0x03;
+      if (lastValue < 0 || (lastValue & unusedMask) !== 0) return null;
+    }
     const byteLength = (base64.length / 4) * 3 - padding;
     if (!Number.isInteger(byteLength) || byteLength < 1 || byteLength > VISUAL_CITATION_MAX_IMAGE_BYTES) return null;
     if (value.mimeType !== undefined && String(value.mimeType).toLowerCase() !== mime) return null;
@@ -2730,7 +2771,7 @@
 
   function visualCitationSource(value) {
     if (value === undefined || value === null) return null;
-    if (typeof value !== 'object') return undefined;
+    if (typeof value !== 'object' || Array.isArray(value)) return undefined;
     const rawUrl = value.url;
     let href = null;
     let host = '';
@@ -2807,12 +2848,18 @@
   }
 
   function visualCitationMeta(payload) {
-    if (!payload || typeof payload !== 'object') return null;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
     if (payload.kind !== 'inline_visual_citation' || payload.version !== 1) return null;
+    // #237 edge: malformed optional scalar/object shapes fail closed before any
+    // DOM. Arrays are not plain records; opticalBlend must be a real boolean.
+    if (payload.opticalBlend !== undefined && typeof payload.opticalBlend !== 'boolean') return null;
     const image = visualCitationImage(payload.image);
     if (!image) return null;
-    const caption = payload.caption && typeof payload.caption === 'object' ? payload.caption : null;
+    const caption = payload.caption && typeof payload.caption === 'object' && !Array.isArray(payload.caption) ? payload.caption : null;
     if (!caption) return null;
+    if (caption.title !== undefined && caption.title !== null && typeof caption.title !== 'string') return null;
+    if (caption.text !== undefined && caption.text !== null && typeof caption.text !== 'string') return null;
+    if (payload.image.alt !== undefined && payload.image.alt !== null && typeof payload.image.alt !== 'string') return null;
     const title = visualCitationText(caption.title, 160);
     const text = visualCitationText(caption.text, 1000);
     const alt = visualCitationText(payload.image.alt, 300) || title || text.slice(0, 300).trim() || VISUAL_CITATION_FALLBACK_ALT;
@@ -2846,8 +2893,24 @@
     img.alt = meta.alt;
     img.src = meta.imageSrc;
     img.decoding = 'async';
+    // #237/#257 edge: image blend must obey explicit host tokens. A valid
+    // screen/multiply token selects the class; normal/invalid/forced-colors/
+    // reduced-motion tokens fail open (no class) rather than applying the
+    // legacy hard-coded polarity blend. No token keeps legacy polarity blend.
+    const chooseImageBlendClass = () => {
+      const hostRecord = component && component.host && typeof component.host === 'object' && !Array.isArray(component.host)
+        ? component.host : {};
+      const pick = (key) => hostRecord[key] !== undefined ? hostRecord[key] : (component ? component[key] : undefined);
+      if (pick('hostForcedColors') === true || pick('hostMotion') === 'none') return '';
+      const mode = pick('hostOpticalBlendMode');
+      if (mode === undefined) return componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply';
+      if (mode === 'screen') return 'blend-invert';
+      if (mode === 'multiply') return 'blend-multiply';
+      return '';
+    };
     if (meta.opticalBlend) {
-      img.classList.add(componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply');
+      const blendClass = chooseImageBlendClass();
+      if (blendClass) img.classList.add(blendClass);
     }
     img.addEventListener('load', queueHitReport);
     wrap.appendChild(img);
@@ -3925,6 +3988,14 @@
     }
     if (op === 'remove' || op === 'cancel' || op === 'cancelled') {
       removeComponent(rawComponent.id ?? rawComponent.streamId);
+      return;
+    }
+    // #237 edge: after remove/clear_all, an in-flight delta/ready for a stream
+    // that no longer exists must not resurrect a host node. A stale skeleton-
+    // phase projection would otherwise create a fresh skeleton with no live
+    // stream; an orphan body delta would create an empty shell. The daemon
+    // layer drops deltas for unknown streams too.
+    if ((op === 'delta' || op === 'ready') && !state.components.has(paintId(rawComponent))) {
       return;
     }
     const merged = mergeStreamingComponent(rawComponent);
