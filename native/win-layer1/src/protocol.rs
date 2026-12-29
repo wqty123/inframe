@@ -6,6 +6,195 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+// ---- Round103: strict finite-float and rectangle deserialization guards ----
+//
+// JSON has no NaN/Infinity literals, but serde_json's default f32 path accepts a
+// finite f64 that narrows to +-infinity (for example 1e39), and programmatic
+// serde deserializers can hand us non-finite floats directly. Every protocol
+// float field therefore goes through these helpers. Missing/wrong-type fields
+// already fail via derive; these only add the finite check and never change
+// the serialized wire shape.
+
+fn deserialize_finite_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f32::deserialize(deserializer)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("non-finite f32 is not allowed"))
+    }
+}
+
+fn deserialize_optional_finite_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<f32>::deserialize(deserializer)? {
+        Some(value) if !value.is_finite() => {
+            Err(serde::de::Error::custom("non-finite f32 is not allowed"))
+        }
+        other => Ok(other),
+    }
+}
+
+fn deserialize_finite_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("non-finite f64 is not allowed"))
+    }
+}
+
+fn deserialize_optional_finite_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<f64>::deserialize(deserializer)? {
+        Some(value) if !value.is_finite() => {
+            Err(serde::de::Error::custom("non-finite f64 is not allowed"))
+        }
+        other => Ok(other),
+    }
+}
+
+fn deserialize_finite_f64_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<f64>::deserialize(deserializer)?;
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(values)
+    } else {
+        Err(serde::de::Error::custom("non-finite f64 value is not allowed"))
+    }
+}
+
+fn deserialize_optional_finite_f64_pair<'de, D>(
+    deserializer: D,
+) -> Result<Option<[f64; 2]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<[f64; 2]>::deserialize(deserializer)? {
+        Some(pair) if !pair.iter().all(|value| value.is_finite()) => {
+            Err(serde::de::Error::custom("non-finite f64 pair is not allowed"))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Integer rectangle bounds: width/height are non-negative and both right/bottom
+/// edges must fit in i32. Coordinates may be negative (multi-monitor virtual
+/// desktop), zero-sized legacy sentinels stay valid, and checked i64 arithmetic
+/// guarantees the downstream `x + width` paths can never overflow.
+fn validate_rect_geometry(x: i32, y: i32, width: i32, height: i32) -> Result<(), &'static str> {
+    if width < 0 || height < 0 {
+        return Err("rectangle width/height must be non-negative");
+    }
+    let right = i64::from(x) + i64::from(width);
+    let bottom = i64::from(y) + i64::from(height);
+    if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
+        return Err("rectangle right/bottom edge overflows i32");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RectWire {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Deserialize)]
+struct AnchoredRectWire {
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    x: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    y: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    width: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    height: f32,
+}
+
+/// Anchored (float) rectangle: all dimensions are finite, width/height are
+/// non-negative and the resolved physical extent must remain within i32's
+/// coordinate range. Normalized anchors use 0..1 fractions (which this accepts);
+/// partially off-screen pixels keep working because negative x/y is allowed.
+fn validate_anchored_rect(rect: &AnchoredRect) -> Result<(), &'static str> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return Err("anchor rectangle contains a non-finite value");
+    }
+    if rect.width < 0.0 || rect.height < 0.0 {
+        return Err("anchor rectangle width/height must be non-negative");
+    }
+    // Use f64 for the range check: (i32::MAX as f32) rounds up to 2^31, so a
+    // float comparison would wrongly accept an extent one past the integer edge.
+    let right = f64::from(rect.x) + f64::from(rect.width);
+    let bottom = f64::from(rect.y) + f64::from(rect.height);
+    let min = f64::from(i32::MIN);
+    let max = f64::from(i32::MAX);
+    for extent in [
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.width),
+        f64::from(rect.height),
+        right,
+        bottom,
+    ] {
+        if !extent.is_finite() || extent < min || extent > max {
+            return Err("anchor rectangle extent is outside the i32 coordinate range");
+        }
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for Rect {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = RectWire::deserialize(deserializer)?;
+        validate_rect_geometry(wire.x, wire.y, wire.width, wire.height)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            x: wire.x,
+            y: wire.y,
+            width: wire.width,
+            height: wire.height,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AnchoredRect {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AnchoredRectWire::deserialize(deserializer)?;
+        let rect = Self {
+            x: wire.x,
+            y: wire.y,
+            width: wire.width,
+            height: wire.height,
+        };
+        validate_anchored_rect(&rect).map_err(serde::de::Error::custom)?;
+        Ok(rect)
+    }
+}
+
 pub const METHOD_OBSERVE: &str = "layer1.observe";
 pub const METHOD_PAINT: &str = "layer1.paint";
 pub const METHOD_ACT_PREPARE: &str = "layer1.act.prepare";
@@ -68,13 +257,36 @@ pub struct RpcRequest {
     pub params: Value,
 }
 
+/// The only JSON-RPC protocol version this control pipe speaks.
+pub const JSONRPC_PROTOCOL_VERSION: &str = "2.0";
+
+/// Round103: protocol-level envelope contract shared by tests and any future
+/// caller that wants to validate a decoded `RpcRequest` before dispatch. The live
+/// NDJSON loop uses the equivalent validation in `ipc.rs` and returns a structured
+/// -32600 error; this helper only classifies the two hard requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcEnvelopeViolation {
+    UnsupportedJsonRpcVersion,
+    MissingId,
+}
+
 impl RpcRequest {
     pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
         Self {
-            jsonrpc: "2.0".into(),
+            jsonrpc: JSONRPC_PROTOCOL_VERSION.into(),
             id: Some(id),
             method: method.into(),
             params,
+        }
+    }
+
+    pub fn envelope_violation(&self) -> Option<RpcEnvelopeViolation> {
+        if self.jsonrpc != JSONRPC_PROTOCOL_VERSION {
+            Some(RpcEnvelopeViolation::UnsupportedJsonRpcVersion)
+        } else if self.id.is_none() {
+            Some(RpcEnvelopeViolation::MissingId)
+        } else {
+            None
         }
     }
 }
@@ -199,7 +411,7 @@ impl RpcResponse {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -207,7 +419,7 @@ pub struct Rect {
     pub height: i32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AnchoredRect {
     pub x: f32,
@@ -271,7 +483,7 @@ pub struct OverlayStyle {
     pub accent_rgb: Option<[u8; 3]>,
     /// Optional patch opacity (0..1) for the premultiplied-alpha compositor. Defaults to
     /// fully opaque shape edges; translucent surfaces (e.g. soft glints) set this lower.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub opacity: Option<f32>,
     /// Optional style-level locale fallback when `semantics.parameters` omits one.
     #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
@@ -284,7 +496,9 @@ pub struct OverlayStyle {
 /// coordinate space as the anchor; unanchored patches use absolute physical screen pixels.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct LeaderPoint {
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub x: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub y: f32,
 }
 
@@ -298,9 +512,9 @@ pub struct PaintAnchor {
     pub rect: AnchoredRect,
     #[serde(default)]
     pub coordinate_space: AnchorCoordinateSpace,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_x_ratio: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_y_ratio: Option<f32>,
 }
 
@@ -340,9 +554,9 @@ pub enum PaintOperation {
         live_surface: Option<LiveSurfacePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_mode: Option<SurfaceMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         opacity: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         font_size: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_weight: Option<u32>,
@@ -384,9 +598,9 @@ pub enum PaintOperation {
         live_surface: Option<LiveSurfacePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_mode: Option<SurfaceMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         opacity: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         font_size: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_weight: Option<u32>,
@@ -431,9 +645,9 @@ pub enum PaintOperation {
         live_surface: Option<LiveSurfacePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_mode: Option<SurfaceMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         opacity: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         font_size: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_weight: Option<u32>,
@@ -480,9 +694,9 @@ pub enum PaintOperation {
         live_surface: Option<LiveSurfacePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         surface_mode: Option<SurfaceMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         opacity: Option<f32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
         font_size: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         font_weight: Option<u32>,
@@ -592,6 +806,7 @@ pub struct ChartPayload {
 pub struct ChartSeries {
     pub label: String,
     /// Numeric values in x order; categories come from `x_categories` when present.
+    #[serde(deserialize_with = "deserialize_finite_f64_vec")]
     pub values: Vec<f64>,
 }
 
@@ -630,13 +845,13 @@ pub struct LiveSurfaceSlider {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f64")]
     pub min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f64")]
     pub max: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f64")]
     pub step: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f64")]
     pub value: Option<f64>,
 }
 
@@ -645,7 +860,9 @@ pub struct LiveSurfaceSlider {
 #[serde(rename_all = "camelCase")]
 pub struct LiveSurfaceNode {
     pub id: String,
+    #[serde(deserialize_with = "deserialize_finite_f64")]
     pub x: f64,
+    #[serde(deserialize_with = "deserialize_finite_f64")]
     pub y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -661,7 +878,7 @@ pub struct LiveSurfacePayload {
     pub sliders: Vec<LiveSurfaceSlider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f64_pair")]
     pub x_range: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<LiveSurfaceNode>,
@@ -728,11 +945,11 @@ pub struct OverlayPatch {
     pub style: Option<OverlayStyle>,
     /// Top-level patch opacity (issue #127): overrides legacy `style.opacity` when
     /// present and is clamped to 0..=1 by the renderer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub opacity: Option<f32>,
     /// Optional per-patch font size in DIPs (96-DPI px). Unset (or a
     /// non-finite/non-positive value) keeps the shared 13.0px default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub font_size: Option<f32>,
     /// Optional DirectWrite font weight (400 normal, 700 bold). Unset keeps 400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,12 +990,29 @@ pub struct OverlayPatch {
     pub ephemeral: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct DirtyRect {
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+}
+
+impl<'de> Deserialize<'de> for DirtyRect {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = RectWire::deserialize(deserializer)?;
+        validate_rect_geometry(wire.x, wire.y, wire.width, wire.height)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            x: wire.x,
+            y: wire.y,
+            width: wire.width,
+            height: wire.height,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -846,8 +1080,10 @@ pub struct VisualSample {
     pub background_rgb: [u8; 3],
     pub margin_rgb: [u8; 3],
     /// Mean absolute luminance spread inside the target rect, 0..255.
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub contrast: f32,
     /// Fraction of surrounding margin pixels close to the dominant margin color.
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub margin_whitespace_ratio: f32,
 }
 
@@ -872,13 +1108,13 @@ pub struct WindowInfo {
     pub document_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_x_ratio: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_y_ratio: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_x_view_percent: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_y_view_percent: Option<f32>,
 }
 
@@ -1009,7 +1245,7 @@ pub struct ObserveResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_fallback: Option<bool>,
     /// Serialized diff bytes divided by serialized full-tree bytes (0.0..=1.0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub diff_occupation: Option<f32>,
     #[serde(default)]
     pub hotkey_events: Vec<HotkeyEvent>,
@@ -1151,9 +1387,11 @@ pub struct ExternalWindowActivity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSegmentRequest {
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub x: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub y: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub threshold: Option<f32>,
     /// Optional 512x512-style local ROI. The returned mask keeps ROI-local pixels
     /// plus an origin offset; no full-screen image is serialized over JSON.
@@ -1202,6 +1440,7 @@ pub struct CaptureRoiResult {
 #[serde(rename_all = "camelCase")]
 pub struct AiSegmentSharedResult {
     pub shared: crate::shared_memory::SharedMemoryDescriptor,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
     pub predicted_iou: f32,
     pub foreground_pixels: u32,
     /// Screen-space bounds derived inside the daemon, so control-plane clients can use
@@ -1830,5 +2069,194 @@ mod tests {
         assert!(first > 0, "QueryPerformanceFrequency must work on Windows");
         #[cfg(not(windows))]
         assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn round103_rect_rejects_negative_dimensions_and_i32_overflow() {
+        let zero: Rect = serde_json::from_value(serde_json::json!({"x": -200, "y": -100, "width": 0, "height": 0})).unwrap();
+        assert_eq!((zero.x, zero.y), (-200, -100));
+        let extreme_min: Rect = serde_json::from_value(serde_json::json!({
+            "x": -2_147_483_648_i64, "y": -2_147_483_648_i64, "width": 10, "height": 20
+        })).unwrap();
+        assert_eq!(extreme_min.width, 10);
+        assert!(serde_json::from_value::<Rect>(serde_json::json!({"x": 2_147_483_640_i64, "y": 2_147_483_640_i64, "width": 7, "height": 7})).is_ok());
+
+        let bad_rects = [
+            serde_json::json!({"x": 0, "y": 0, "width": -1, "height": 1}),
+            serde_json::json!({"x": 0, "y": 0, "width": 1, "height": -1}),
+            serde_json::json!({"x": 0, "y": 0, "width": -2_147_483_648_i64, "height": 1}),
+            serde_json::json!({"x": 2_147_483_647_i64, "y": 0, "width": 1, "height": 1}),
+            serde_json::json!({"x": 0, "y": 2_147_483_647_i64, "width": 1, "height": 1}),
+            serde_json::json!({"x": 0, "y": 0, "width": 1.5, "height": 1}),
+            serde_json::json!({"x": 0, "y": 0, "width": "1", "height": 1}),
+            serde_json::json!({"x": 0, "y": 0, "width": 1}),
+        ];
+        for bad in &bad_rects { assert!(serde_json::from_value::<Rect>(bad.clone()).is_err(), "{bad}"); }
+        // Negative width/height / overflow must also fail when nested in real requests.
+        assert!(serde_json::from_value::<PaintOperation>(serde_json::json!({
+            "op": "upsert", "id": "r", "kind": "text", "content": "x",
+            "rect": {"x": 0, "y": 0, "width": -1, "height": 1}
+        })).is_err());
+        assert!(serde_json::from_value::<CaptureRoiRequest>(serde_json::json!({
+            "roi": {"x": 0, "y": 0, "width": 1, "height": -1}
+        })).is_err());
+        assert!(serde_json::from_value::<ObserveRequest>(serde_json::json!({
+            "roi": {"x": 2_147_483_647_i64, "y": 0, "width": 1, "height": 1}
+        })).is_err());
+        assert!(serde_json::from_value::<ObserveRequest>(serde_json::json!({
+            "visualSamples": [{"rect": {"x": 0, "y": 0, "width": -5, "height": 5}, "marginPx": 2}]
+        })).is_err());
+        assert!(serde_json::from_value::<DirtyRect>(serde_json::json!({
+            "x": 0, "y": 0, "width": 5, "height": -1
+        })).is_err());
+        assert!(serde_json::from_value::<DirtyRect>(serde_json::json!({
+            "x": 0, "y": 0, "width": 5, "height": 1.5
+        })).is_err());
+        assert!(serde_json::from_value::<CaptureRoiRequest>(serde_json::json!({})).is_err());
+        assert!(serde_json::from_value::<CaptureRoiRequest>(serde_json::json!({"roi": null})).is_err());
+    }
+
+    #[test]
+    fn round103_anchored_rect_requires_finite_nonnegative_bounded_values() {
+        let ok: AnchoredRect = serde_json::from_value(serde_json::json!({
+            "x": 0.25, "y": 0.5, "width": 0.25, "height": 0.25
+        })).unwrap();
+        assert_eq!(ok.width, 0.25);
+        let px: AnchoredRect = serde_json::from_value(serde_json::json!({
+            "x": -100.0, "y": -50.0, "width": 300.0, "height": 200.0
+        })).unwrap();
+        assert_eq!((px.x, px.y), (-100.0, -50.0));
+        for bad in [
+            serde_json::json!({"x": 0.0, "y": 0.0, "width": -0.1, "height": 1.0}),
+            serde_json::json!({"x": 0.0, "y": 0.0, "width": 1.0, "height": -0.1}),
+            serde_json::json!({"x": 1e39, "y": 0.0, "width": 1.0, "height": 1.0}),
+            serde_json::json!({"x": 0.0, "y": 0.0, "width": 1e39, "height": 1.0}),
+            serde_json::json!({"x": 1e30, "y": 0.0, "width": 1.0, "height": 1.0}),
+            serde_json::json!({"x": 0.0, "y": 0.0, "width": 1e30, "height": 1.0}),
+            serde_json::json!({"x": 1.0, "y": 0.0, "width": 2_147_483_647.0, "height": 1.0}),
+            serde_json::json!({"x": -2_147_483_648.0, "y": 0.0, "width": 3.0e9, "height": 1.0}),
+        ] {
+            assert!(serde_json::from_value::<AnchoredRect>(bad.clone()).is_err(), "{bad}");
+        }
+        // Valid anchor parses through PaintOperation; negative/overflow anchor rect rejects.
+        let valid_op = serde_json::json!({
+            "op": "upsert", "id": "a", "kind": "text", "content": "x",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "anchor": {"hwnd": 7, "coordinateSpace": "clientNormalized",
+                "rect": {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5}, "scrollXRatio": 0.1}
+        });
+        assert!(serde_json::from_value::<PaintOperation>(valid_op.clone()).is_ok());
+        let mut bad_op = valid_op.clone();
+        bad_op["anchor"]["rect"]["width"] = serde_json::json!(1e39);
+        assert!(serde_json::from_value::<PaintOperation>(bad_op).is_err());
+        let mut bad_group = valid_op;
+        bad_group["anchor"]["coordinateSpace"] = serde_json::json!("screenPixels");
+        assert!(serde_json::from_value::<PaintOperation>(bad_group).is_err());
+    }
+
+    #[test]
+    fn round103_nonfinite_floats_rejected_and_finite_roundtrip_unchanged() {
+        let base = serde_json::json!({
+            "op": "upsert", "id": "f", "kind": "text", "content": "hi",
+            "rect": {"x": 0, "y": 0, "width": 10, "height": 10}, "opacity": 0.5, "fontSize": 18.5
+        });
+        let valid: PaintOperation = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(serde_json::from_value::<PaintOperation>(serde_json::to_value(&valid).unwrap()).unwrap(), valid);
+        let mut with_style = base.clone();
+        with_style["style"] = serde_json::json!({"opacity": 0.75});
+        assert!(serde_json::from_value::<PaintOperation>(with_style).is_ok());
+
+        let mut top_opacity = base.clone();
+        top_opacity["opacity"] = serde_json::json!(1e39);
+        assert!(serde_json::from_value::<PaintOperation>(top_opacity).is_err(), "top opacity f32 overflow");
+        let mut font_size = base.clone();
+        font_size["fontSize"] = serde_json::json!(1e39);
+        assert!(serde_json::from_value::<PaintOperation>(font_size).is_err(), "fontSize f32 overflow");
+        let mut style_opacity = base.clone();
+        style_opacity["style"] = serde_json::json!({"opacity": 1e39});
+        assert!(serde_json::from_value::<PaintOperation>(style_opacity).is_err(), "style opacity f32 overflow");
+        let mut leader = base.clone();
+        leader["leaderTo"] = serde_json::json!({"x": 1e39, "y": 0.0});
+        assert!(serde_json::from_value::<PaintOperation>(leader).is_err(), "leader x f32 overflow");
+        let mut live_node = base.clone();
+        live_node["liveSurface"] = serde_json::json!({"nodes": [{"id": "n", "x": "NaN", "y": 0.0}]});
+        assert!(serde_json::from_value::<PaintOperation>(live_node).is_err(), "live node wrong type");
+        assert!(serde_json::from_value::<ChartSeries>(serde_json::json!({"label": "s", "values": [1e39]})).is_ok());
+        assert!(serde_json::from_str::<ChartSeries>(r#"{"label":"s","values":[1e309]}"#).is_err());
+        // Required f32 fields and f64 helper reject programmatic non-finite inputs too.
+        assert!(serde_json::from_value::<AiSegmentRequest>(serde_json::json!({"x": 1e39, "y": 2.0})).is_err());
+        assert!(serde_json::from_value::<AiSegmentRequest>(serde_json::json!({"x": 1.0, "y": 2.0, "threshold": 1e39})).is_err());
+        use serde::de::value::{Error as ValueError, F64Deserializer};
+        assert!(deserialize_finite_f32(F64Deserializer::<ValueError>::new(f64::NAN)).is_err());
+        assert!(deserialize_finite_f32(F64Deserializer::<ValueError>::new(f64::INFINITY)).is_err());
+        assert!(deserialize_finite_f64(F64Deserializer::<ValueError>::new(f64::NEG_INFINITY)).is_err());
+        assert!(deserialize_finite_f64(F64Deserializer::<ValueError>::new(f64::NAN)).is_err());
+        // Valid finite values survive the added validators (including values the renderer clamps).
+        let mut huge_finite = base.clone(); huge_finite["opacity"] = serde_json::json!(2.0);
+        assert!(serde_json::from_value::<PaintOperation>(huge_finite).is_ok());
+    }
+
+    #[test]
+    fn round103_missing_required_fields_and_invalid_enum_tags_fail_closed() {
+        let base = serde_json::json!({
+            "op": "upsert", "id": "p", "kind": "text", "content": "x",
+            "rect": {"x": 0, "y": 0, "width": 1, "height": 1}
+        });
+        fn missing_field(mut v: Value, field: &str) -> Value {
+            v.as_object_mut().unwrap().remove(field);
+            v
+        }
+        for field in ["op", "id", "kind", "content", "rect"] {
+            let missing = missing_field(base.clone(), field);
+            assert!(serde_json::from_value::<PaintOperation>(missing).is_err(), "missing {field}");
+        }
+        let mut bad_op = base.clone(); bad_op["op"] = serde_json::json!("replace_everything");
+        assert!(serde_json::from_value::<PaintOperation>(bad_op).is_err());
+        let mut bad_kind = base.clone(); bad_kind["kind"] = serde_json::json!("not_a_kind");
+        assert!(serde_json::from_value::<PaintOperation>(bad_kind).is_err());
+        let mut bad_mode = base.clone(); bad_mode["surfaceMode"] = serde_json::json!("bogus");
+        assert!(serde_json::from_value::<PaintOperation>(bad_mode).is_err());
+        let mut bad_null = base.clone(); bad_null["opacity"] = serde_json::json!("NaN");
+        assert!(serde_json::from_value::<PaintOperation>(bad_null).is_err());
+        // Missing / wrong-typed enum payloads deep in events are rejected by serde without panic.
+        assert!(serde_json::from_value::<ObserveResult>(serde_json::json!({
+            "tsMs": 1, "ocrWords": [], "uia": [], "uiaDiff": {"changes": [{"path": "0", "kind": "exploded", "fields": []}], "changeCount": 1, "fullBytes": 1, "diffBytes": 1}
+        })).is_err());
+    }
+
+    #[test]
+    fn round103_rpc_envelope_version_and_mcp_four_primitive_contract() {
+        assert_eq!(JSONRPC_PROTOCOL_VERSION, "2.0");
+        let valid = RpcRequest::new(7, METHOD_OBSERVE, serde_json::json!({}));
+        assert_eq!(valid.envelope_violation(), None);
+        let mut wrong_version = valid.clone();
+        wrong_version.jsonrpc = "1.0".into();
+        assert_eq!(wrong_version.envelope_violation(), Some(RpcEnvelopeViolation::UnsupportedJsonRpcVersion));
+        let mut missing_id = valid;
+        missing_id.id = None;
+        assert_eq!(missing_id.envelope_violation(), Some(RpcEnvelopeViolation::MissingId));
+        let decoded_wrong: RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "1.0", "id": 8, "method": "layer1.observe", "params": {}
+        })).unwrap();
+        assert_eq!(decoded_wrong.envelope_violation(), Some(RpcEnvelopeViolation::UnsupportedJsonRpcVersion));
+        let decoded_missing: RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0", "method": "layer1.observe"
+        })).unwrap();
+        assert_eq!(decoded_missing.envelope_violation(), Some(RpcEnvelopeViolation::MissingId));
+        assert!(serde_json::from_value::<RpcRequest>(serde_json::json!({"id": 1, "method": "x"})).is_err());
+
+        const MCP_SOURCE: &str = include_str!("../../../runtime/src/mcp-transport.ts");
+        let marker = "export const UNIVERSAL_MCP_TOOL_NAMES = [";
+        let start = MCP_SOURCE.find(marker).expect("UNIVERSAL_MCP_TOOL_NAMES declaration") + marker.len();
+        let end = MCP_SOURCE[start..].find("] as const;").expect("UNIVERSAL_MCP_TOOL_NAMES terminator") + start;
+        let names: Vec<&str> = MCP_SOURCE[start..end].lines().filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix('\'')?;
+            line.strip_suffix("',")
+        }).collect();
+        assert_eq!(names, vec!["inframe.observe", "inframe.paint", "inframe.act", "inframe.recall"]);
+        assert_eq!(names.len(), 4);
+        let short: Vec<&str> = names.iter().map(|name| name.strip_prefix("inframe.").unwrap()).collect();
+        assert_eq!(short, vec!["observe", "paint", "act", "recall"]);
     }
 }
