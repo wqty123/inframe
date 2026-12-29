@@ -958,6 +958,228 @@ pub fn initialize_runtime_from_env() -> bool {
 }
 
 
+
+// ---- Round97: pure desktop focus signal classifier -------------------------
+
+/// Longest class name accepted by `normalize_ambient_focus_window_class` (bytes).
+pub const AMBIENT_FOCUS_MAX_CLASS_NAME_BYTES: usize = 256;
+
+/// Normalized window-class identifier used by the pure ambient-focus classifier.
+/// Names are handled case-insensitively; truncations/unknown/empty/control-bearing
+/// strings normalize to `Unknown` so they can never satisfy the blank-desktop gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmbientFocusWindowClass {
+    Unknown,
+    Progman,
+    WorkerW,
+    ShellDllDefView,
+    SysListView32,
+    Edit,
+    RichEdit,
+    TextBox,
+    UwpTextInput,
+    WebViewTextInput,
+    OtherWindow,
+}
+
+impl AmbientFocusWindowClass {
+    /// True for the explicit desktop-shell chain classes.
+    pub const fn is_blank_shell_class(self) -> bool {
+        matches!(self, Self::Progman | Self::WorkerW | Self::ShellDllDefView | Self::SysListView32)
+    }
+
+    /// True when the class itself denotes an editable/text-input surface.
+    pub const fn is_text_input_class(self) -> bool {
+        matches!(self, Self::Edit | Self::RichEdit | Self::TextBox | Self::UwpTextInput | Self::WebViewTextInput)
+    }
+}
+
+impl Default for AmbientFocusWindowClass {
+    fn default() -> Self { Self::Unknown }
+}
+
+fn starts_with_ascii_ignore_case(value: &str, prefix: &[u8]) -> bool {
+    value.len() >= prefix.len() && value.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Normalize a raw Win32 class name into a zero-allocation identifier. Trims
+/// whitespace, rejects empty/overlong/control-bearing strings, is case-insensitive
+/// and only accepts exact known names (RichEdit* accepts the versioned prefix).
+/// Unrecognized or truncated names fail closed to `Unknown`, never `Edit`/`Progman`.
+pub fn normalize_ambient_focus_window_class(raw: &str) -> AmbientFocusWindowClass {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > AMBIENT_FOCUS_MAX_CLASS_NAME_BYTES
+        || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return AmbientFocusWindowClass::Unknown;
+    }
+    if trimmed.eq_ignore_ascii_case("Progman") {
+        return AmbientFocusWindowClass::Progman;
+    }
+    if trimmed.eq_ignore_ascii_case("WorkerW") {
+        return AmbientFocusWindowClass::WorkerW;
+    }
+    if trimmed.eq_ignore_ascii_case("SHELLDLL_DefView") {
+        return AmbientFocusWindowClass::ShellDllDefView;
+    }
+    if trimmed.eq_ignore_ascii_case("SysListView32") {
+        return AmbientFocusWindowClass::SysListView32;
+    }
+    if trimmed.eq_ignore_ascii_case("Edit") {
+        return AmbientFocusWindowClass::Edit;
+    }
+    if starts_with_ascii_ignore_case(trimmed, b"RichEdit") {
+        return AmbientFocusWindowClass::RichEdit;
+    }
+    if trimmed.eq_ignore_ascii_case("TextBox") {
+        return AmbientFocusWindowClass::TextBox;
+    }
+    if trimmed.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+        return AmbientFocusWindowClass::UwpTextInput;
+    }
+    if trimmed.eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        || trimmed.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || trimmed.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
+        || trimmed.eq_ignore_ascii_case("EdgeWebView")
+    {
+        return AmbientFocusWindowClass::WebViewTextInput;
+    }
+    // A small explicit ordinary-window allowlist proves the Window branch without
+    // turning arbitrary unknown strings into a positive Window classification.
+    if trimmed.eq_ignore_ascii_case("Notepad")
+        || trimmed.eq_ignore_ascii_case("ApplicationFrameWindow")
+        || trimmed.eq_ignore_ascii_case("Shell_TrayWnd")
+        || trimmed.eq_ignore_ascii_case("#32770")
+    {
+        return AmbientFocusWindowClass::OtherWindow;
+    }
+    AmbientFocusWindowClass::Unknown
+}
+
+/// Pure focus/security/IME signals gathered by the caller (no Win32 I/O here).
+/// All fields are Copy scalars/enums; no strings, heap, locks or calls are needed
+/// by `classify_ambient_focus_kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmbientFocusSignals {
+    /// Normalized class of the focus window itself.
+    pub window_class: AmbientFocusWindowClass,
+    /// Normalized class of its parent/container (Unknown when absent).
+    pub parent_class: AmbientFocusWindowClass,
+    /// Window style includes ES_PASSWORD (password edit).
+    pub es_password: bool,
+    /// Secure/credential/UAC/other secure-input signal detected.
+    pub secure_input: bool,
+    /// Focused control is an editable control (Edit/RichEdit*/TextBox/...).
+    pub editable_control: bool,
+    /// Focused surface is a UWP/WebView text-input surface.
+    pub uwp_or_webview_text_input: bool,
+    /// Explicitly confirmed blank desktop shell: Progman/WorkerW +
+    /// SHELLDLL_DefView/SysListView32 topology, with no selected editable child.
+    pub blank_desktop_shell: bool,
+    /// A selected/focused editable child exists inside the shell window.
+    pub selected_editable_child: bool,
+    /// IME composition is currently active.
+    pub ime_composing: bool,
+}
+
+impl Default for AmbientFocusSignals {
+    fn default() -> Self {
+        Self {
+            window_class: AmbientFocusWindowClass::Unknown,
+            parent_class: AmbientFocusWindowClass::Unknown,
+            es_password: false,
+            secure_input: false,
+            editable_control: false,
+            uwp_or_webview_text_input: false,
+            blank_desktop_shell: false,
+            selected_editable_child: false,
+            ime_composing: false,
+        }
+    }
+}
+
+impl AmbientFocusSignals {
+    /// Constructor for an explicitly confirmed blank shell pair; all safety flags
+    /// default false, caller must still leave them false to classify BlankDesktop.
+    pub const fn blank_shell(
+        window_class: AmbientFocusWindowClass,
+        parent_class: AmbientFocusWindowClass,
+    ) -> Self {
+        Self {
+            window_class,
+            parent_class,
+            es_password: false,
+            secure_input: false,
+            editable_control: false,
+            uwp_or_webview_text_input: false,
+            blank_desktop_shell: true,
+            selected_editable_child: false,
+            ime_composing: false,
+        }
+    }
+}
+
+/// Pure fail-closed focus classifier. Only an explicitly confirmed blank-desktop
+/// shell (recognized shell class chain + `blank_desktop_shell` + no selected
+/// editable child) with no secure/ES_PASSWORD, no editable/UWP/WebView text input
+/// and no IME composition may return `BlankDesktop`. Everything absent, unknown,
+/// truncated or ambiguous returns a non-blank kind; secure input has highest
+/// priority, then editable/text-input signals, and IME-only/non-blank shell/unknown
+/// returns Unknown.
+pub fn classify_ambient_focus_kind(signals: &AmbientFocusSignals) -> AmbientTypingFocusKind {
+    if signals.secure_input || signals.es_password {
+        return AmbientTypingFocusKind::SecureInput;
+    }
+    let class_is_text = signals.window_class.is_text_input_class()
+        || signals.parent_class.is_text_input_class();
+    if signals.editable_control
+        || signals.uwp_or_webview_text_input
+        || signals.selected_editable_child
+        || class_is_text
+    {
+        return AmbientTypingFocusKind::Editable;
+    }
+    if signals.ime_composing {
+        return AmbientTypingFocusKind::Unknown;
+    }
+    let shell_class = signals.window_class.is_blank_shell_class();
+    let compatible_parent = matches!(
+        signals.parent_class,
+        AmbientFocusWindowClass::Unknown
+            | AmbientFocusWindowClass::Progman
+            | AmbientFocusWindowClass::WorkerW
+            | AmbientFocusWindowClass::ShellDllDefView
+            | AmbientFocusWindowClass::SysListView32
+    );
+    if signals.blank_desktop_shell && shell_class && compatible_parent {
+        return AmbientTypingFocusKind::BlankDesktop;
+    }
+    match signals.window_class {
+        AmbientFocusWindowClass::Unknown => AmbientTypingFocusKind::Unknown,
+        _ => AmbientTypingFocusKind::Window,
+    }
+}
+
+impl AmbientTypingRuntime {
+    /// Feed raw pure focus signals into the live runtime. Reuses the existing
+    /// `set_focus` transition exactly; the IPC wire shape is unchanged. Normalizes
+    /// class identifiers into the focus kind, passes `ime_composing` through and
+    /// keeps the optional focus-key identity for switch detection.
+    pub fn set_focus_from_signals(
+        &self,
+        signals: &AmbientFocusSignals,
+        focus_key: Option<u64>,
+    ) -> AmbientTypingOutcome {
+        let kind = classify_ambient_focus_kind(signals);
+        self.set_focus(Some(AmbientTypingFocus {
+            kind,
+            focus_key,
+            ime_composing: signals.ime_composing,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1493,5 +1715,216 @@ mod runtime_tests {
         assert!(!parse_ambient_typing_enabled_env(Some("0")));
         assert!(parse_ambient_typing_enabled_env(Some("yes")));
         assert!(parse_ambient_typing_enabled_env(Some("ON")));
+    }
+}
+
+#[cfg(test)]
+mod focus_classifier_tests {
+    use super::*;
+
+    const KEY_A: u32 = 0x41;
+
+    fn class(raw: &str) -> AmbientFocusWindowClass {
+        normalize_ambient_focus_window_class(raw)
+    }
+
+    fn blank(window: &str, parent: &str) -> AmbientFocusSignals {
+        AmbientFocusSignals::blank_shell(class(window), class(parent))
+    }
+
+    #[test]
+    fn window_class_normalization_accepts_known_names_and_rejects_truncated_unknown() {
+        assert_eq!(class("Progman"), AmbientFocusWindowClass::Progman);
+        assert_eq!(class("workerW"), AmbientFocusWindowClass::WorkerW);
+        assert_eq!(class("SHELLDLL_DefView"), AmbientFocusWindowClass::ShellDllDefView);
+        assert_eq!(class("SysListView32"), AmbientFocusWindowClass::SysListView32);
+        assert_eq!(class("Edit"), AmbientFocusWindowClass::Edit);
+        assert_eq!(class("RichEdit20W"), AmbientFocusWindowClass::RichEdit);
+        assert_eq!(class("richedit50w"), AmbientFocusWindowClass::RichEdit);
+        assert_eq!(class("RichEditD2DPT"), AmbientFocusWindowClass::RichEdit);
+        assert_eq!(class("TextBox"), AmbientFocusWindowClass::TextBox);
+        assert_eq!(class("Windows.UI.Core.CoreWindow"), AmbientFocusWindowClass::UwpTextInput);
+        assert_eq!(class("Chrome_WidgetWin_1"), AmbientFocusWindowClass::WebViewTextInput);
+        assert_eq!(class("Chrome_RenderWidgetHostHWND"), AmbientFocusWindowClass::WebViewTextInput);
+        assert_eq!(class("Notepad"), AmbientFocusWindowClass::OtherWindow);
+        assert_eq!(class(" ApplicationFrameWindow "), AmbientFocusWindowClass::OtherWindow);
+
+        for raw in [
+            "", "   ", "Progma", "Worker", "SHELLDLL_DefVie", "SysListView3",
+            "Edi", "RichEdi", "TextBo", "UnknownClass", "Prog\u{0}man", "Notepad\u{7}",
+        ] {
+            assert_eq!(class(raw), AmbientFocusWindowClass::Unknown, "{raw:?}");
+        }
+        let long = "A".repeat(AMBIENT_FOCUS_MAX_CLASS_NAME_BYTES + 1);
+        assert_eq!(class(&long), AmbientFocusWindowClass::Unknown);
+        assert_eq!(class(&"A".repeat(AMBIENT_FOCUS_MAX_CLASS_NAME_BYTES)), AmbientFocusWindowClass::Unknown);
+        assert_eq!(AmbientFocusWindowClass::default(), AmbientFocusWindowClass::Unknown);
+    }
+
+    #[test]
+    fn progman_workerw_shellview_and_syslistview_positive_blank_shell_cases() {
+        let cases = [
+            ("Progman", ""),
+            ("Progman", "Unknown"),
+            ("WorkerW", ""),
+            ("WorkerW", "Progman"),
+            ("SHELLDLL_DefView", "Progman"),
+            ("SHELLDLL_DefView", "WorkerW"),
+            ("SysListView32", "SHELLDLL_DefView"),
+        ];
+        for (window, parent) in cases {
+            let signals = blank(window, parent);
+            assert_eq!(signals.blank_desktop_shell, true);
+            assert!(!signals.es_password && !signals.secure_input);
+            assert!(!signals.editable_control && !signals.uwp_or_webview_text_input);
+            assert!(!signals.selected_editable_child && !signals.ime_composing);
+            assert_eq!(
+                classify_ambient_focus_kind(&signals),
+                AmbientTypingFocusKind::BlankDesktop,
+                "{window} / {parent}"
+            );
+        }
+        // The normalized identifiers are enough to re-identify each shell class.
+        assert!(class("Progman").is_blank_shell_class());
+        assert!(class("WorkerW").is_blank_shell_class());
+        assert!(class("SHELLDLL_DefView").is_blank_shell_class());
+        assert!(class("SysListView32").is_blank_shell_class());
+    }
+
+    #[test]
+    fn editable_controls_uwp_webview_and_selected_child_never_blank_desktop() {
+        for window in [
+            "Edit", "RichEdit20W", "RichEdit50W", "RichEditD2DPT", "TextBox",
+            "Windows.UI.Core.CoreWindow", "Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND",
+        ] {
+            let signals = blank(window, "");
+            assert_eq!(signals.blank_desktop_shell, true);
+            assert_eq!(class(window).is_text_input_class(), true);
+            assert_eq!(
+                classify_ambient_focus_kind(&signals),
+                AmbientTypingFocusKind::Editable,
+                "{window}"
+            );
+        }
+        let base = blank("Progman", "");
+        let editable_flag = AmbientFocusSignals { editable_control: true, ..base };
+        assert_eq!(classify_ambient_focus_kind(&editable_flag), AmbientTypingFocusKind::Editable);
+        let uwp_flag = AmbientFocusSignals { uwp_or_webview_text_input: true, ..base };
+        assert_eq!(classify_ambient_focus_kind(&uwp_flag), AmbientTypingFocusKind::Editable);
+        let selected_child = AmbientFocusSignals { selected_editable_child: true, ..base };
+        assert_eq!(classify_ambient_focus_kind(&selected_child), AmbientTypingFocusKind::Editable);
+        // A non-shell parent class (e.g. Edit) must not be silently ignored.
+        let edit_parent = AmbientFocusSignals::blank_shell(
+            AmbientFocusWindowClass::Progman, AmbientFocusWindowClass::Edit,
+        );
+        assert_eq!(classify_ambient_focus_kind(&edit_parent), AmbientTypingFocusKind::Editable);
+    }
+
+    #[test]
+    fn es_password_secure_input_and_ime_composition_block_blank_desktop() {
+        let base = blank("Progman", "");
+        let es_password = AmbientFocusSignals { es_password: true, ..base };
+        assert_eq!(classify_ambient_focus_kind(&es_password), AmbientTypingFocusKind::SecureInput);
+        let secure = AmbientFocusSignals { secure_input: true, ..base };
+        assert_eq!(classify_ambient_focus_kind(&secure), AmbientTypingFocusKind::SecureInput);
+        let secure_and_editable = AmbientFocusSignals {
+            secure_input: true, editable_control: true, ..base
+        };
+        assert_eq!(
+            classify_ambient_focus_kind(&secure_and_editable),
+            AmbientTypingFocusKind::SecureInput,
+            "secure input has priority over editable classification"
+        );
+        let ime = AmbientFocusSignals { ime_composing: true, ..base };
+        assert_ne!(classify_ambient_focus_kind(&ime), AmbientTypingFocusKind::BlankDesktop);
+        assert_eq!(classify_ambient_focus_kind(&ime), AmbientTypingFocusKind::Unknown);
+        let ime_editable = AmbientFocusSignals {
+            ime_composing: true, editable_control: true, ..base
+        };
+        assert_eq!(classify_ambient_focus_kind(&ime_editable), AmbientTypingFocusKind::Editable);
+    }
+
+    #[test]
+    fn missing_unknown_truncated_non_shell_and_unconfirmed_shells_fail_closed() {
+        assert_eq!(classify_ambient_focus_kind(&AmbientFocusSignals::default()), AmbientTypingFocusKind::Unknown);
+        for raw in ["", "Progma", "SHELLDLL_DefVie", "SysListView3", "Edi", "RichEdi", "TextBo", "Nope"] {
+            let signals = blank(raw, "");
+            assert_eq!(signals.window_class, AmbientFocusWindowClass::Unknown);
+            assert_eq!(
+                classify_ambient_focus_kind(&signals),
+                AmbientTypingFocusKind::Unknown,
+                "truncated/unknown class {raw:?} must fail closed"
+            );
+            assert_ne!(classify_ambient_focus_kind(&signals), AmbientTypingFocusKind::BlankDesktop);
+        }
+        // Known ordinary application window => Window (non-blank).
+        let ordinary = AmbientFocusSignals { window_class: AmbientFocusWindowClass::OtherWindow, ..Default::default() };
+        assert_eq!(classify_ambient_focus_kind(&ordinary), AmbientTypingFocusKind::Window);
+        let notepad = AmbientFocusSignals { window_class: class("Notepad"), ..Default::default() };
+        assert_eq!(classify_ambient_focus_kind(&notepad), AmbientTypingFocusKind::Window);
+        // Known shell class without explicit blank confirmation is not enough.
+        let unconfirmed = AmbientFocusSignals {
+            window_class: AmbientFocusWindowClass::Progman, ..Default::default()
+        };
+        assert_eq!(classify_ambient_focus_kind(&unconfirmed), AmbientTypingFocusKind::Window);
+        // Incompatible parent class for a claimed blank shell fails closed to Window.
+        let bad_parent = AmbientFocusSignals::blank_shell(
+            AmbientFocusWindowClass::Progman, AmbientFocusWindowClass::OtherWindow,
+        );
+        assert_eq!(classify_ambient_focus_kind(&bad_parent), AmbientTypingFocusKind::Window);
+        // Claimed blank shell with an unrecognized window class never becomes BlankDesktop.
+        let unknown_blank = AmbientFocusSignals::blank_shell(
+            AmbientFocusWindowClass::Unknown, AmbientFocusWindowClass::Progman,
+        );
+        assert_eq!(classify_ambient_focus_kind(&unknown_blank), AmbientTypingFocusKind::Unknown);
+    }
+
+    #[test]
+    fn runtime_set_focus_from_signals_reuses_set_focus_and_preserves_fail_closed_state() {
+        let runtime = AmbientTypingRuntime::new();
+        runtime.set_enabled(true);
+        let update = runtime.set_focus_from_signals(&blank("Progman", ""), Some(55));
+        assert_eq!(update.route, AmbientTypingRoute::PassThrough);
+        assert_eq!(runtime.status().focus_kind, Some(AmbientTypingFocusKind::BlankDesktop));
+        assert!(runtime.ambient_typing_armed());
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 10).swallow());
+        assert_eq!(runtime.buffered_chars(), 1);
+
+        // Edit control signal: classified Editable, buffer reset by set_focus.
+        let editable = runtime.set_focus_from_signals(&blank("Edit", ""), Some(55));
+        assert_eq!(editable.reset_reason, Some(AmbientTypingResetReason::EditableFocus));
+        assert_eq!(runtime.status().focus_kind, Some(AmbientTypingFocusKind::Editable));
+        assert!(!runtime.ambient_typing_armed());
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 11).swallow());
+
+        // Secure/ES_PASSWORD signal: SecureInput, buffer reset and no arm.
+        runtime.set_focus_from_signals(&blank("SHELLDLL_DefView", "Progman"), Some(55));
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 12).swallow());
+        let secure = runtime.set_focus_from_signals(&AmbientFocusSignals {
+            es_password: true, ..blank("Progman", "")
+            }, Some(55));
+        assert_eq!(secure.reset_reason, Some(AmbientTypingResetReason::SecureInput));
+        assert_eq!(runtime.status().focus_kind, Some(AmbientTypingFocusKind::SecureInput));
+        assert!(!runtime.ambient_typing_armed());
+        assert_eq!(runtime.buffered_chars(), 0);
+
+        // IME composing signal: classifier returns Unknown (non-blank), runtime ime=true.
+        runtime.set_focus_from_signals(&blank("Progman", ""), Some(55));
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 13).swallow());
+        let ime = runtime.set_focus_from_signals(&AmbientFocusSignals {
+            ime_composing: true, ..blank("WorkerW", "")
+            }, Some(55));
+        assert_eq!(ime.reset_reason, Some(AmbientTypingResetReason::ImeComposition));
+        assert_eq!(runtime.status().focus_kind, Some(AmbientTypingFocusKind::Unknown));
+        assert!(runtime.ime_composing());
+        assert!(!runtime.ambient_typing_armed());
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 14).swallow());
+
+        // Missing/unknown signals never arm.
+        runtime.set_focus_from_signals(&AmbientFocusSignals::default(), None);
+        assert_eq!(runtime.status().focus_kind, Some(AmbientTypingFocusKind::Unknown));
+        assert!(!runtime.ambient_typing_armed());
     }
 }
