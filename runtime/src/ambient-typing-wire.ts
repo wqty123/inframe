@@ -79,6 +79,7 @@ export function isAmbientTypingFocusKind(value: unknown): value is AmbientTyping
 }
 
 function isValidFocusKey(value: unknown): value is number {
+  // Valid range: integer 0..=Number.MAX_SAFE_INTEGER inclusive.
   return typeof value === 'number'
     && Number.isSafeInteger(value)
     && value >= 0;
@@ -97,8 +98,9 @@ const REQUIRED_BOOLEAN_FIELDS = ['enabled', 'armed', 'imeComposing', 'capturing'
  * Validate one Rust `layer1.ambientTyping.status` / setter result. Returns a fresh
  * normalized object (known fields only, deterministic field order) or null for any
  * malformed value. `focusKind` accepts exactly the five enum tags or null.
- * `focusKey` is optional, but when present must be a non-negative safe integer;
- * unknown extra fields are ignored like serde. Hostile getters fail closed (null).
+ * `focusKey` is optional; when present it must be an integer in
+ * 0..=Number.MAX_SAFE_INTEGER. Values are read via own() exactly once.
+ * Unknown extra fields are ignored like serde. Hostile getters fail closed (null).
  */
 export function normalizeAmbientTypingStatus(input: unknown): AmbientTypingStatus | null {
   try {
@@ -115,8 +117,8 @@ export function normalizeAmbientTypingStatus(input: unknown): AmbientTypingStatu
     if (!isValidBufferedChars(bufferedChars)) return null;
 
     let focusKey: number | undefined;
-    if (hasOwn(input, 'focusKey') && own(input, 'focusKey') !== undefined) {
-      const focusKeyValue = own(input, 'focusKey');
+    const focusKeyValue = own(input, 'focusKey');
+    if (focusKeyValue !== undefined) {
       if (!isValidFocusKey(focusKeyValue)) return null;
       focusKey = focusKeyValue;
     }
@@ -154,9 +156,10 @@ export function buildSetAmbientTypingEnabledParams(input: unknown): AmbientTypin
 
 /**
  * Build strict `layer1.ambientTyping.setFocus` params from a TS-style focus summary.
- * Requires a non-null known `kind`; optional `focusKey` must be a non-negative safe
- * integer; optional `imeComposing` defaults to false and must be boolean otherwise.
- * Arrays, missing/bad types, unknown enum strings (including any with control chars)
+ * Requires a non-null known `kind`; optional `focusKey` must be an integer in
+ * 0..=Number.MAX_SAFE_INTEGER; optional `imeComposing` defaults to false and must be
+ * a boolean otherwise. Each optional field is read via own() exactly once (no TOCTOU
+ * double read). Arrays, missing/bad types, unknown enum strings (including any with control chars)
  * and negative/fractional/unsafe focus keys all return null and never throw.
  */
 export function buildSetAmbientTypingFocusParams(input: unknown): AmbientTypingSetFocusParams | null {
@@ -166,15 +169,15 @@ export function buildSetAmbientTypingFocusParams(input: unknown): AmbientTypingS
     if (!isAmbientTypingFocusKind(kindValue)) return null;
 
     let focusKey: number | undefined;
-    if (hasOwn(input, 'focusKey') && own(input, 'focusKey') !== undefined) {
-      const focusKeyValue = own(input, 'focusKey');
+    const focusKeyValue = own(input, 'focusKey');
+    if (focusKeyValue !== undefined) {
       if (!isValidFocusKey(focusKeyValue)) return null;
       focusKey = focusKeyValue;
     }
 
     let imeComposing = false;
-    if (hasOwn(input, 'imeComposing') && own(input, 'imeComposing') !== undefined) {
-      const imeValue = own(input, 'imeComposing');
+    const imeValue = own(input, 'imeComposing');
+    if (imeValue !== undefined) {
       if (typeof imeValue !== 'boolean') return null;
       imeComposing = imeValue;
     }

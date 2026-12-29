@@ -326,19 +326,42 @@ interface JobSettlement {
 }
 
 function errorDetails(error: unknown): { error: string; errorCode?: string } {
-  if (error instanceof Error) {
-    const code = (error as { code?: unknown }).code;
-    return { error: error.message, ...(typeof code === 'string' && code ? { errorCode: code } : {}) };
+  try {
+    if (error instanceof Error) {
+      const code = (error as { code?: unknown }).code;
+      return { error: error.message, ...(typeof code === 'string' && code ? { errorCode: code } : {}) };
+    }
+    if (error && typeof error === 'object') {
+      const record = error as { message?: unknown; code?: unknown };
+      let message: string | undefined;
+      if (typeof record.message === 'string') {
+        message = record.message;
+      } else {
+        try {
+          const json: unknown = JSON.stringify(error);
+          if (typeof json === 'string') message = json;
+        } catch {
+          // Circular references, BigInt members or a throwing toJSON must not
+          // escape this rejection handler: settle() below must always run.
+        }
+      }
+      if (message === undefined) {
+        try {
+          message = String(error);
+        } catch {
+          message = '[unserializable rejection]';
+        }
+      }
+      return {
+        error: message,
+        ...(typeof record.code === 'string' && record.code ? { errorCode: record.code } : {}),
+      };
+    }
+    return { error: String(error) };
+  } catch {
+    // Hostile getters / throwing coercion still must never prevent settlement.
+    return { error: '[unserializable rejection]' };
   }
-  if (error && typeof error === 'object') {
-    const record = error as { message?: unknown; code?: unknown };
-    const message = typeof record.message === 'string' ? record.message : JSON.stringify(error);
-    return {
-      error: message ?? String(error),
-      ...(typeof record.code === 'string' && record.code ? { errorCode: record.code } : {}),
-    };
-  }
-  return { error: String(error) };
 }
 
 /**

@@ -88,6 +88,23 @@ function bboxParts(
 }
 
 /**
+ * Read one bbox axis with the documentId/document_id ambiguity rule: the primary
+ * key wins when only it is present, the alias is accepted when it is the only key,
+ * and BOTH being present must agree exactly. A malformed value (including an
+ * explicit undefined/null/NaN alias next to a valid primary) fails closed to null.
+ */
+function readBBoxAxis(record: Record<string, unknown>, primary: string, alias: string): unknown {
+  const hasPrimary = hasOwn(record, primary);
+  const hasAlias = hasOwn(record, alias);
+  if (!hasPrimary && !hasAlias) return undefined;
+  if (!hasPrimary) return own(record, alias);
+  const primaryValue = own(record, primary);
+  if (!hasAlias) return primaryValue;
+  const aliasValue = own(record, alias);
+  return aliasValue === primaryValue ? primaryValue : null;
+}
+
+/**
  * Validates one bbox in any of the accepted L1 host shapes:
  * `{x,y,width,height}`, `{left,top,width,height}`, `{x,y,w,h}` (host alias),
  * or `[x,y,w,h]`. Width/height must be finite and strictly positive; x/y must
@@ -101,10 +118,10 @@ export function normalizeCitationFocusBBox(input: unknown): CitationFocusBBox | 
       return bboxParts(input[0], input[1], input[2], input[3]);
     }
     if (!isRecord(input)) return null;
-    const x = own(input, 'x') ?? own(input, 'left');
-    const y = own(input, 'y') ?? own(input, 'top');
-    const width = own(input, 'width') ?? own(input, 'w');
-    const height = own(input, 'height') ?? own(input, 'h');
+    const x = readBBoxAxis(input, 'x', 'left');
+    const y = readBBoxAxis(input, 'y', 'top');
+    const width = readBBoxAxis(input, 'width', 'w');
+    const height = readBBoxAxis(input, 'height', 'h');
     return bboxParts(x, y, width, height);
   } catch {
     return null;
