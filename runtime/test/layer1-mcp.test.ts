@@ -156,6 +156,10 @@ test('startup failure after gaze sidecar spawn still reaps the sidecar', async (
   const previousScript = process.env.INFRAME_GAZE_SIDECAR_SCRIPT;
   process.env.INFRAME_GAZE_PYTHON = process.execPath;
   process.env.INFRAME_GAZE_SIDECAR_SCRIPT = scriptPath;
+  // This test exercises sidecar spawn/reap, not interpreter probing: the explicit
+  // process.execPath does not import eyetrax, so stub the (cached) availability
+  // probe as true until the startup-failure cleanup path is verified.
+  setEyetraxPythonProbeForTests(async () => true);
   try {
     await assert.rejects(
       startLayer1McpRuntime({
@@ -184,6 +188,7 @@ test('startup failure after gaze sidecar spawn still reaps the sidecar', async (
     else process.env.INFRAME_GAZE_SIDECAR_SCRIPT = previousScript;
     clientSide.destroy();
     serverSide.destroy();
+    setEyetraxPythonProbeForTests(null);
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
@@ -363,6 +368,20 @@ test('EyeTrax async probe distinguishes a runnable python from an eyetrax-capabl
       windowsHide: true,
     }).status === 0;
     assert.equal(await eyetraxPythonAvailableAsync(command), expected);
+  } finally {
+    setEyetraxPythonProbeForTests(null);
+  }
+});
+
+test('EyeTrax async probe requires the package for an existing explicit python path', async () => {
+  setEyetraxPythonProbeForTests(null);
+  try {
+    const explicitExisting = process.execPath;
+    assert.equal(existsSync(explicitExisting), true);
+    // Node exists at this explicit path but cannot import eyetrax. The old
+    // existsSync-only branch returned true here and let startup spawn a sidecar
+    // that immediately crashed; the explicit path must also be probed.
+    assert.equal(await eyetraxPythonAvailableAsync(explicitExisting), false);
   } finally {
     setEyetraxPythonProbeForTests(null);
   }

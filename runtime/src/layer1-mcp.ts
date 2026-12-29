@@ -78,9 +78,13 @@ export function eyetraxPythonAvailableAsync(pythonExe: string): Promise<boolean>
   if (cached) return cached;
   const probe = eyetraxProbeOverride
     ? Promise.resolve().then(() => eyetraxProbeOverride!(pythonExe))
-    : isBareCommand(pythonExe)
+    : isBareCommand(pythonExe) || existsSync(pythonExe)
+      // An explicit existing interpreter (e.g. a venv python path) is only
+      // 'available' when it can actually import eyetrax: otherwise startup would
+      // spawn a sidecar that crashes. A missing explicit path still fails closed
+      // without spawning. Both cases share the single-flight probe cache above.
       ? probeEyetraxPythonCommand(pythonExe)
-      : Promise.resolve(existsSync(pythonExe));
+      : Promise.resolve(false);
   // Cache synchronously (before any await) so concurrent callers share one probe and
   // a failed/timed-out probe is only paid once per interpreter. Probe errors degrade
   // to unavailable rather than rejecting startup.

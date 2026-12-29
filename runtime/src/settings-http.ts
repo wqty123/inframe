@@ -1,5 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { SettingsValidationError, type InframeSettingKey, type InframeSettingsSnapshot, type InframeSettingsStore } from './settings.js';
+import {
+  INFRAME_SETTINGS_ENV_KEYS,
+  SettingsValidationError,
+  type InframeSettingKey,
+  type InframeSettingsSnapshot,
+  type InframeSettingsStore,
+} from './settings.js';
 
 export interface InframeSettingsSlaSample {
   readonly tool: string;
@@ -40,6 +46,20 @@ export const INFRAME_SETTINGS_MCP_PRIMITIVES = Object.freeze([
   'inframe.act',
   'inframe.recall',
 ] as const);
+
+/**
+ * Fold a CLI `--permission-mode` into the environment snapshot handed to
+ * InframeSettingsStore, making it a startup-locked override (CLI wins over env).
+ * Without this the settings page could hot-apply a file-sourced permissionMode
+ * over the value the operator explicitly passed on the command line.
+ */
+export function settingsEnvWithCliPermissionMode(
+  env: NodeJS.ProcessEnv,
+  cliPermissionMode: string | undefined,
+): NodeJS.ProcessEnv {
+  if (cliPermissionMode === undefined) return env;
+  return { ...env, [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: cliPermissionMode };
+}
 
 const SETTINGS_BODY_LIMIT_BYTES = 16 * 1024;
 
@@ -384,6 +404,8 @@ export const SETTINGS_PAGE_HTML = [
   "  var FIELDS=['gazeEnabled','gazeSidecarEnabled','reflexInkEnabled','ambientTyping','ambientMouse','ambientClick'];",
   "  var $=function(id){return document.getElementById(id);};",
   "  var latest=null;",
+  "  var baseline={};",
+  "  function formValues(){var v={}; FIELDS.forEach(function(f){var el=$(f); if(el&&el.type==='checkbox')v[f]=el.checked;}); v.permissionMode=$('permissionMode').value; return v;}",
   "  function setSaveStatus(text,kind){var el=$('save-status'); el.textContent=text||''; el.className='status '+(kind||'');}",
   "  function formatSla(list){if(!list||!list.length)return '—'; return list.map(function(s){return s.tool+'  '+Number(s.elapsedMs).toFixed(1)+'ms  local='+(s.withinLocalSla?'ok':'over')+'  hard='+(s.withinHardSla?'ok':'over');}).join('\\n');}",
   "  function renderStatus(status){status=status||{}; var d=status.daemon||{}; $('daemon-status').textContent=(d.health||'unknown')+' / '+(d.state||'unknown')+(d.detail?' · '+d.detail:''); $('active-overlays').textContent=status.activeOverlays==null?'—':String(status.activeOverlays); $('sla-list').textContent=formatSla(status.recentSla);}",
@@ -404,10 +426,11 @@ export const SETTINGS_PAGE_HTML = [
   "    $('env-note').textContent='环境变量锁定 / Env locked: '+((data.envLockedFields&&data.envLockedFields.length)?data.envLockedFields.join(', '):'无 / none')+' · 覆盖 / overrides: '+((data.envOverrides&&data.envOverrides.length)?data.envOverrides.join(', '):'无 / none')+'（优先级：'+(data.envPriority||'override')+'）';",
   "    $('file-note').textContent='本地配置文件 / File: '+(data.filePath||'—')+'（'+(data.loadStatus||'missing')+'）';",
   "    $('load-pill').textContent='loopback ready';",
+  "    baseline=formValues();",
   "  }",
   "  async function load(){try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); render(d); setSaveStatus('', '');}catch(e){setSaveStatus('读取失败 / Load failed: '+e.message,'err');}}",
   "  async function refreshStatus(){if(document.hidden||!latest)return; try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(r.ok){latest=d; renderStatus(d.status); $('mcp-endpoint').textContent=(d.mcp&&d.mcp.endpoint)||'—'; renderMcpReadOnly(d.mcp);}}catch(_e){}}",
-  "  async function save(ev){ev.preventDefault(); var patch={}; FIELDS.forEach(function(f){var el=$(f); if(el&&el.type==='checkbox')patch[f]=el.checked;}); patch.permissionMode=$('permissionMode').value; setSaveStatus('保存中…/ Saving…','warn'); try{var r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify(patch)}); var d=await r.json(); if(!r.ok){setSaveStatus('保存失败 / Save failed: '+(d.error||('HTTP '+r.status))+(d.issues?': '+d.issues.join('; '):''),'err'); return;} render(d); var live=Array.isArray(d.appliedLive)?d.appliedLive:[]; var restartFields=Array.isArray(d.restartRequiredFields)?d.restartRequiredFields:[]; setSaveStatus('已保存 / Saved'+(live.length?' · 已热生效 / applied live: '+live.join(', '):'')+(restartFields.length?' · 需重启 / restart required: '+restartFields.join(', '):' · 无需重启 / no restart required'),restartFields.length?'warn':'ok');}catch(e){setSaveStatus('保存失败 / Save failed: '+e.message,'err');}}",
+  "  async function save(ev){ev.preventDefault(); var all=formValues(); var patch={}; Object.keys(all).forEach(function(k){if(all[k]!==baseline[k])patch[k]=all[k];}); if(Object.keys(patch).length===0){setSaveStatus('无更改 / No changes',''); return;} setSaveStatus('保存中…/ Saving…','warn'); try{var r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify(patch)}); var d=await r.json(); if(!r.ok){setSaveStatus('保存失败 / Save failed: '+(d.error||('HTTP '+r.status))+(d.issues?': '+d.issues.join('; '):''),'err'); return;} render(d); var live=Array.isArray(d.appliedLive)?d.appliedLive:[]; var restartFields=Array.isArray(d.restartRequiredFields)?d.restartRequiredFields:[]; setSaveStatus('已保存 / Saved'+(live.length?' · 已热生效 / applied live: '+live.join(', '):'')+(restartFields.length?' · 需重启 / restart required: '+restartFields.join(', '):' · 无需重启 / no restart required'),restartFields.length?'warn':'ok');}catch(e){setSaveStatus('保存失败 / Save failed: '+e.message,'err');}}",
   "  async function copyConfig(){var text=$('mcp-config').textContent||''; try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text);}else{var ta=document.createElement('textarea'); ta.value=text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();} setSaveStatus('MCP 配置已复制 / Copied','ok');}catch(e){setSaveStatus('复制失败 / Copy failed: '+e.message,'err');}}",
   "  $('settings-form').addEventListener('submit',save);",
   "  $('reload-btn').addEventListener('click',load);",
