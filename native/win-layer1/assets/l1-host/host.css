@@ -102,6 +102,46 @@ input:focus-visible,
   pointer-events: none;
 }
 
+/* Ambient presence micro-dot (optional): a 2px edge cue that is invisible at
+   idle and breathes only while a state class / data attribute is active.
+   It has no pointer events, no focus target and no border; it cannot affect
+   hit regions or steal attention. */
+#l1-root::after {
+  content: '';
+  position: fixed;
+  top: 6px;
+  right: 6px;
+  width: 2px;
+  height: 2px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(var(--l1-accent-rgb), .78);
+  box-shadow: 0 0 4px rgba(var(--l1-accent-rgb), .20);
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  z-index: 80;
+  transition: opacity .24s ease;
+  will-change: opacity;
+}
+
+#l1-root.l1-presence-active::after,
+#l1-root.l1-presence-listening::after,
+#l1-root.l1-presence-processing::after,
+#l1-root[data-presence="active"]::after,
+#l1-root[data-presence="listening"]::after,
+#l1-root[data-presence="processing"]::after {
+  opacity: .34;
+  animation: l1-presence-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes l1-presence-breathe {
+  0%, 100% { opacity: .16; }
+  50% { opacity: .46; }
+}
+
 .l1-component {
   position: absolute;
   min-width: 120px;

@@ -18,7 +18,6 @@
   };
 
   const interactiveTypes = new Set(['quiz_card', 'chart', 'table', 'live_surface']);
-  let hitReportQueued = false;
   let mermaidSerial = 0;
 
   // Payload ceilings (issue #97): model/content-controlled markup is bounded both
@@ -376,29 +375,67 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  function normalizeRgb(value, fallback) {
-    if (Array.isArray(value) && value.length >= 3) {
-      const rgb = value.slice(0, 3).map((part) => clamp(Math.round(Number(part) || 0), 0, 255));
-      return rgb;
-    }
-    if (typeof value === 'string') {
-      const parts = value.split(',').map((part) => Number(part.trim()));
-      if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
-        return parts.slice(0, 3).map((part) => clamp(Math.round(part), 0, 255));
-      }
-    }
-    if (isPlainObject(value)) {
-      const rgb = [value.r, value.g, value.b].map((part) => Number(part));
-      if (rgb.every(Number.isFinite)) return rgb.map((part) => clamp(Math.round(part), 0, 255));
-    }
-    return [...fallback];
+  // <l1-contrast-pure>
+  // WCAG relative luminance is computed in linear-light sRGB. Comparing raw
+  // gamma-encoded channels against 0.52 misclassified mid-grays (133..185) as
+  // light and flipped ink/optical blending on normal paper backgrounds.
+  function srgbChannelToLinear(channel) {
+    const srgb = Math.max(0, Math.min(255, Number(channel) || 0)) / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
   }
 
   function polarityForRgb(rgb) {
-    const [r, g, b] = rgb.map((part) => part / 255);
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const [r, g, b] = rgb;
+    const luminance =
+      0.2126 * srgbChannelToLinear(r) +
+      0.7152 * srgbChannelToLinear(g) +
+      0.0722 * srgbChannelToLinear(b);
     return luminance > 0.52 ? 'light' : 'dark';
   }
+
+  /** Strict RGB parser: malformed samples return null instead of becoming black. */
+  function parseRgb(value) {
+    let parts = null;
+    if (Array.isArray(value) && value.length >= 3) {
+      parts = value.slice(0, 3);
+    } else if (typeof value === 'string') {
+      const split = value.split(',').map((part) => part.trim());
+      if (split.length >= 3) parts = split.slice(0, 3);
+    } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      parts = [value.r, value.g, value.b];
+    }
+    if (parts === null || parts.length < 3) return null;
+    const channels = [];
+    for (const part of parts) {
+      if (part === null || part === undefined || part === '' || typeof part === 'boolean') return null;
+      const number = Number(part);
+      if (!Number.isFinite(number)) return null;
+      channels.push(Math.max(0, Math.min(255, Math.round(number))));
+    }
+    return channels;
+  }
+
+  function normalizeRgb(value, fallback) {
+    return parseRgb(value) ?? [...fallback];
+  }
+
+  /**
+   * Resolves optional per-patch layout_sync theme fields. A malformed
+   * hostBgRgb is ignored (null) rather than overwriting the valid sampled
+   * paper colour with black. Without an explicit hostPolarity, polarity is
+   * inferred from the linearised background luminance.
+   */
+  function resolveHostThemePatch(patch) {
+    const rgb = patch.hostBgRgb === undefined ? null : parseRgb(patch.hostBgRgb);
+    let polarity = null;
+    if (patch.hostPolarity !== undefined) {
+      polarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
+    } else if (rgb !== null) {
+      polarity = polarityForRgb(rgb);
+    }
+    return { rgb, polarity };
+  }
+  // </l1-contrast-pure>
 
   function hostLanguageTag(value) {
     if (typeof value !== 'string') return undefined;
@@ -477,6 +514,48 @@
     const style = isPlainObject(component?.style) ? component.style : {};
     const host = isPlainObject(component?.host) ? component.host : {};
     return normalizeRgb(host.accentRgb ?? style.accentRgb ?? state.theme.accentRgb, state.theme.accentRgb);
+  }
+
+  // <l1-presence-pure>
+  const PRESENCE_STATE_NAMES = ['idle', 'active', 'listening', 'processing'];
+
+  /** Normalises external presence toggles (state names, booleans, common aliases). */
+  function normalizePresenceState(value) {
+    if (value === true) return 'active';
+    if (value === false || value === null || value === undefined) return 'idle';
+    const state = String(value).trim().toLowerCase();
+    if (state === 'on' || state === 'true') return 'active';
+    if (state === 'off' || state === 'false' || state === 'none') return 'idle';
+    return PRESENCE_STATE_NAMES.includes(state) ? state : 'idle';
+  }
+  // </l1-presence-pure>
+
+  let ambientPresenceState = 'idle';
+  let ambientPresenceEnabled = true;
+
+  /** Applies the ambient presence state to #l1-root's class/data hooks. */
+  function applyAmbientPresence() {
+    const activeState = ambientPresenceEnabled && ambientPresenceState !== 'idle' ? ambientPresenceState : '';
+    for (const state of PRESENCE_STATE_NAMES) {
+      root.classList.toggle('l1-presence-' + state, state === activeState);
+    }
+    if (activeState) root.dataset.presence = activeState;
+    else delete root.dataset.presence;
+    return { enabled: ambientPresenceEnabled, state: ambientPresenceState };
+  }
+
+  /** State hook for /settings: set('listening'), set(false), etc. */
+  function setAmbientPresence(state, options = {}) {
+    ambientPresenceState = normalizePresenceState(state);
+    if (options && options.enabled !== undefined) ambientPresenceEnabled = Boolean(options.enabled);
+    return applyAmbientPresence();
+  }
+
+  /** Config hook for /settings: { enabled?: boolean, state?: presence state }. */
+  function configureAmbientPresence(options = {}) {
+    if (options && options.enabled !== undefined) ambientPresenceEnabled = Boolean(options.enabled);
+    if (options && options.state !== undefined) ambientPresenceState = normalizePresenceState(options.state);
+    return applyAmbientPresence();
   }
 
   function rgbTupleCss(rgb) {
@@ -1940,15 +2019,25 @@
     draw();
     if (typeof ResizeObserver === 'function') {
       let pendingResize = 0;
+      function disposeResizeObserver() {
+        observer.disconnect();
+        if (pendingResize) {
+          cancelAnimationFrame(pendingResize);
+          pendingResize = 0;
+        }
+        if (wrap.__l1Dispose === disposeResizeObserver) wrap.__l1Dispose = null;
+      }
       const observer = new ResizeObserver(() => {
-        if (!wrap.isConnected) { observer.disconnect(); return; }
+        if (!wrap.isConnected) { disposeResizeObserver(); return; }
         if (pendingResize) return;
         pendingResize = requestAnimationFrame(() => {
           pendingResize = 0;
+          if (!wrap.isConnected) return;
           resizeCanvas();
           draw();
         });
       });
+      wrap.__l1Dispose = disposeResizeObserver;
       observer.observe(canvas);
     }
 
@@ -2200,6 +2289,32 @@
     });
   }
 
+  // <l1-observer-cleanup-pure>
+  /**
+   * Disconnects per-component observers before a node leaves the DOM. Without
+   * this, a Live Surface ResizeObserver stays reachable from the observer list
+   * after remove/clear/re-render and can fire stale resize work.
+   */
+  function disposeComponentObservers(scope) {
+    if (!scope) return 0;
+    const nodes = [];
+    if (scope.nodeType === 1) nodes.push(scope);
+    if (typeof scope.querySelectorAll === 'function') {
+      for (const node of scope.querySelectorAll('*')) nodes.push(node);
+    }
+    let disposed = 0;
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      const dispose = node.__l1Dispose;
+      if (typeof dispose !== 'function') continue;
+      try { dispose(); } catch {}
+      node.__l1Dispose = null;
+      disposed += 1;
+    }
+    return disposed;
+  }
+  // </l1-observer-cleanup-pure>
+
   function mountComponent(rawComponent) {
     const component = normalizeComponent(rawComponent);
     if (!component.id) return;
@@ -2208,8 +2323,12 @@
     const node = buildComponent(component);
     const selector = `[data-component-id="${CSS.escape(component.id)}"]`;
     const existing = root.querySelector(selector);
-    if (existing) existing.replaceWith(node);
-    else root.appendChild(node);
+    if (existing) {
+      disposeComponentObservers(existing);
+      existing.replaceWith(node);
+    } else {
+      root.appendChild(node);
+    }
     if (component.type === 'quiz_card') scheduleQuizFit(node);
     syncSpatialChrome();
     queueHitReport();
@@ -2237,7 +2356,10 @@
     state.table.delete(String(id));
     state.chart.delete(String(id));
     const existing = root.querySelector(`[data-component-id="${CSS.escape(String(id))}"]`);
-    if (existing) existing.remove();
+    if (existing) {
+      disposeComponentObservers(existing);
+      existing.remove();
+    }
     if (spatial.selected.delete(String(id))) spatialSelectionChanged();
     queueHitReport();
   }
@@ -2248,6 +2370,7 @@
     state.quiz.clear();
     state.table.clear();
     state.chart.clear();
+    disposeComponentObservers(root);
     root.textContent = '';
     spatial.selected = new Set();
     spatial.baseline.clear();
@@ -2265,6 +2388,7 @@
   function renderAll() {
     const components = [...state.components.values()];
     spatialCloseFeedback();
+    disposeComponentObservers(root);
     root.textContent = '';
     spatialLayerNode = null;
     for (const component of components) {
@@ -2377,6 +2501,39 @@
     return regions;
   }
 
+  // <l1-hit-gate-pure>
+  /**
+   * Coalesces hit-region invalidations into one frame and remembers whether a
+   * report is still owed (hitDirty). An explicit request_hit_regions flush
+   * clears the gate, so an already-queued animation frame skips the now-stale
+   * duplicate send instead of looping over an unchanged hit geometry.
+   */
+  function createHitReportGate(scheduleFrame, send) {
+    let hitDirty = true;
+    let hitReportQueued = false;
+    return {
+      markDirty() {
+        hitDirty = true;
+        if (hitReportQueued) return;
+        hitReportQueued = true;
+        scheduleFrame(() => {
+          hitReportQueued = false;
+          if (!hitDirty) return;
+          hitDirty = false;
+          send();
+        });
+      },
+      sendNow() {
+        hitDirty = false;
+        send();
+      },
+      isDirty() {
+        return hitDirty;
+      },
+    };
+  }
+  // </l1-hit-gate-pure>
+
   function sendHitRegions() {
     const regions = collectHitRegions();
     post({
@@ -2396,13 +2553,10 @@
     });
   }
 
+  const hitReportGate = createHitReportGate(requestAnimationFrame, sendHitRegions);
+
   function queueHitReport() {
-    if (hitReportQueued) return;
-    hitReportQueued = true;
-    requestAnimationFrame(() => {
-      hitReportQueued = false;
-      sendHitRegions();
-    });
+    hitReportGate.markDirty();
   }
 
   // -----------------------------------------------------------------------
@@ -3973,23 +4127,29 @@
       // hostBgRgb/hostPolarity are optional per-patch fields (upgrade B); the page
       // keeps working without them — stored for the theme adapter to consume.
       if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined) {
-        node.dataset.hostPolarity = String(patch.hostPolarity ?? '');
+        const theme = resolveHostThemePatch(patch);
         // Live paper-color tracking (issue #91): replace_in_place surfaces must
         // fuse with the underlying document — push the daemon-sampled ambient
         // color straight onto the component so the opaque backdrop tracks the
-        // paper even as the user scrolls across shaded regions.
-        const rgb = patch.hostBgRgb !== undefined ? normalizeRgb(patch.hostBgRgb, [0, 0, 0]) : null;
-        if (rgb) {
-          node.style.setProperty('--host-bg-rgb', rgb.join(', '));
-          node.dataset.polarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
+        // paper even as the user scrolls across shaded regions. Malformed
+        // hostBgRgb resolves to null and is ignored (never overwritten with black).
+        if (theme.rgb !== null) {
+          node.style.setProperty('--host-bg-rgb', theme.rgb.join(', '));
+        }
+        if (theme.polarity !== null) {
+          // Omitted hostPolarity is inferred from linear-light luminance; pure
+          // white therefore becomes light instead of being forced dark.
+          node.style.setProperty('--host-polarity', theme.polarity);
+          node.dataset.polarity = theme.polarity;
+          node.dataset.hostPolarity = theme.polarity;
         }
         // Persist the sampled theme on the component so an interaction re-render
         // (mountComponent) keeps fusing with the same paper color/polarity.
         if (component) {
           const host = isPlainObject(component.host) ? component.host : {};
-          if (patch.hostBgRgb !== undefined) host.hostBgRgb = rgb ? rgb.join(', ') : patch.hostBgRgb;
-          if (patch.hostPolarity !== undefined) host.hostPolarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
-          component.host = host;
+          if (theme.rgb !== null) host.hostBgRgb = theme.rgb.join(', ');
+          if (theme.polarity !== null) host.hostPolarity = theme.polarity;
+          if (theme.rgb !== null || theme.polarity !== null) component.host = host;
         }
       }
     }
@@ -4081,7 +4241,7 @@
         applyTheme(message.theme ?? message, { rerender: true });
         break;
       case 'request_hit_regions':
-        sendHitRegions();
+        hitReportGate.sendNow();
         break;
       case 'ping':
         post({ kind: 'pong', tsMs: tsMs() });
@@ -4194,6 +4354,11 @@
     }
     window.addEventListener('resize', queueHitReport);
     window.addEventListener('resize', refreshSpatialFrameGeometry);
+    window.addEventListener('inframe-presence', (event) => {
+      const detail = event ? event.detail : undefined;
+      if (detail !== null && typeof detail === 'object') setAmbientPresence(detail.state, detail);
+      else setAmbientPresence(detail);
+    });
     installComponentDragHandlers();
     installSpatialHandlers();
     // Only child-list mutations are observed (issues #92/#113): listening to
@@ -4222,6 +4387,11 @@
     clear: clearComponents,
     hitRegions: collectHitRegions,
     applyTheme,
+    presence: {
+      set: (state, options) => setAmbientPresence(state, options),
+      configure: (options) => configureAmbientPresence(options),
+      get: () => ({ enabled: ambientPresenceEnabled, state: ambientPresenceState }),
+    },
     onSpatialAdjust: onSpatialAdjustListener,
     spatial: {
       activate: (options) => spatialSetActive(true, options || {}),
