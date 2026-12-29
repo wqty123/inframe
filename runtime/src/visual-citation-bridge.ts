@@ -178,6 +178,19 @@ function assertImageSignature(mimeType: VisualCitationMimeType, bytes: Uint8Arra
   }
 }
 
+/**
+ * O(1) tail-only base64 character value used for canonical padding-bit checks.
+ * Returns -1 for characters outside the standard base64 alphabet.
+ */
+function base64CharValue(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65; // A-Z
+  if (code >= 97 && code <= 122) return code - 97 + 26; // a-z
+  if (code >= 48 && code <= 57) return code - 48 + 52; // 0-9
+  if (code === 43) return 62; // +
+  if (code === 47) return 63; // /
+  return -1;
+}
+
 function normalizeVisualCitationImage(
   value: unknown,
   options: VisualCitationNormalizeOptions,
@@ -195,7 +208,12 @@ function normalizeVisualCitationImage(
     );
   }
   const dataUrl = rawDataUrl.trim();
-  const match = /^data:([^;,]+)((?:;[^,]*)?),([\s\S]*)$/.exec(dataUrl);
+  // #237 explorer P1: split the payload at the first comma instead of running a
+  // capturing regex over the whole (up to ~5.6 MB) data URL. Only the small
+  // header is matched; the payload is never captured as a regex group.
+  const comma = dataUrl.indexOf(',');
+  const header = comma >= 0 ? dataUrl.slice(0, comma) : '';
+  const match = /^data:([^;,]+)((?:;[^,]*)?)$/.exec(header);
   if (!match) {
     throw new TypeError(
       'visualCitation.image.dataUrl must be a base64 data URL; raw http/https/javascript/data non-image references are not fetched by the offline host',
@@ -217,7 +235,7 @@ function normalizeVisualCitationImage(
   if (params.length !== 1 || params[0] !== 'base64') {
     throw new RangeError('visualCitation.image.dataUrl must use exactly one ;base64 parameter');
   }
-  const base64 = match[3] ?? '';
+  const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
   if (base64.length === 0) {
     throw new RangeError('visualCitation.image.dataUrl base64 payload must not be empty');
   }
@@ -226,10 +244,31 @@ function normalizeVisualCitationImage(
       'visualCitation.image exceeds the ' + options.maxImageBytes + '-byte cap',
     );
   }
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0) {
-    throw new TypeError('visualCitation.image.dataUrl payload must be canonical base64');
-  }
+  const isCanonicalBase64Error = () =>
+    new TypeError('visualCitation.image.dataUrl payload must be canonical base64');
+  if (base64.length % 4 !== 0) throw isCanonicalBase64Error();
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  // '=' is legal only as the trailing padding; indexOf finds any earlier '='.
+  if (base64.indexOf('=') !== (padding === 0 ? -1 : base64.length - padding)) {
+    throw isCanonicalBase64Error();
+  }
+  // O(1) tail check replacing the previous unconditional base64 re-encode:
+  // unused low bits in the final data character must be zero. With
+  // padding=1 the last char has 2 unused bits; with padding=2 it has 4.
+  if (padding > 0) {
+    const lastValue = base64CharValue(base64.charCodeAt(base64.length - padding - 1));
+    const unusedBitsMask = padding === 2 ? 0x0f : 0x03;
+    if (lastValue < 0 || (lastValue & unusedBitsMask) !== 0) {
+      throw isCanonicalBase64Error();
+    }
+  }
+  // Node's lenient decoder discards non-alphabet characters while also mapping
+  // URL-safe '-'/'_' to standard '+'/'/'. Dropped characters make the decoded
+  // length disagree with byteLength below; URL-safe aliases otherwise preserve
+  // it, so reject them explicitly to keep the accepted alphabet canonical.
+  if (base64.indexOf('-') !== -1 || base64.indexOf('_') !== -1) {
+    throw isCanonicalBase64Error();
+  }
   const byteLength = (base64.length / 4) * 3 - padding;
   if (byteLength <= 0) {
     throw new RangeError('visualCitation.image.dataUrl base64 payload must not be empty');
@@ -241,10 +280,9 @@ function normalizeVisualCitationImage(
   }
   const decoded = Buffer.from(base64, 'base64');
   if (decoded.length !== byteLength) {
-    throw new TypeError('visualCitation.image.dataUrl payload is not valid base64');
+    throw isCanonicalBase64Error();
   }
   assertImageSignature(mimeType, decoded);
-  const canonical = decoded.toString('base64');
   if (record.mimeType !== undefined) {
     if (typeof record.mimeType !== 'string') {
       throw new TypeError('visualCitation.image.mimeType must be a string');
@@ -259,7 +297,9 @@ function normalizeVisualCitationImage(
   }
   return {
     mimeType,
-    dataUrl: 'data:' + mimeType + ';base64,' + canonical,
+    // base64 is already validated canonical standard base64: reuse it
+    // directly instead of allocating a second re-encoded copy.
+    dataUrl: 'data:' + mimeType + ';base64,' + base64,
     byteLength,
   };
 }

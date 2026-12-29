@@ -312,7 +312,17 @@ export class InframeSettingsStore {
     const patch = parseInframeSettingsPatch(input);
     const work = async (): Promise<InframeSettingsSnapshot> => {
       const previous = this.snapshotValue;
-      const next: InframeWritableSettings = Object.freeze({ ...this.persisted, ...patch });
+      // First write with envPriority='default': env values are the effective
+      // startup defaults while no file exists. Materialize that effective
+      // baseline (env defaults + built-in defaults for unset keys) instead of
+      // expanding the hard-coded DEFAULT_INFRAME_SETTINGS and silently wiping
+      // unrelated env defaults such as INFRAME_GAZE=0. Keeping the baseline
+      // equal to the already-applied env-derived values also avoids a false
+      // restartRequired flag for untouched keys.
+      const baseline: InframeWritableSettings = !this.hasFileValues && this.envPriority === 'default'
+        ? this.effectiveWritableSettings()
+        : this.persisted;
+      const next: InframeWritableSettings = Object.freeze({ ...baseline, ...patch });
       await writeSettingsFileAtomically(this.filePath, next);
       this.persisted = next;
       this.hasFileValues = true;
