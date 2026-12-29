@@ -582,6 +582,11 @@ mod platform {
         pub ocr_wake: std::sync::Condvar,
         pub ocr_wake_lock: Mutex<()>,
         pub frame_seq: AtomicU64,
+        /// Round86: wall-clock timestamp of the latest observe demand. The WGC
+        /// callback uses a short idle lease to coalesce all animated-desktop
+        /// frames when no caller is observing, while keeping interactive small
+        /// dirty updates frame-synchronous and heavy frames capped at 10Hz.
+        pub last_observe_ms: AtomicU64,
         /// Virtual-desktop rect of the monitor this WGC session is capturing
         /// (issue #75): sampling APIs must subtract this origin before indexing
         /// frame pixels — frame space is monitor-local, requests are virtual.
@@ -595,6 +600,25 @@ mod platform {
     /// daemon lifetime; small dirty rectangles still copy immediately, while
     /// full-area updates (empty dirty list = full frame per WGC) are coalesced.
     const MONITOR_HEAVY_FRAME_MIN_INTERVAL_MS: u64 = 100;
+    /// Round86: when no observe request has arrived within this lease, coalesce
+    /// every WGC frame (including small animated-desktop dirty rects) to one per
+    /// 1000ms. Active observation keeps the Round81 split (small synchronous,
+    /// heavy 100ms). Cuts idle CPU from ~23% to <5% on an animated wallpaper.
+    const MONITOR_IDLE_FRAME_MIN_INTERVAL_MS: u64 = 1000;
+    const MONITOR_OBSERVE_ACTIVE_LEASE_MS: u64 = 300;
+
+    fn monitor_observe_is_active(now_ms: u64, last_observe_ms: u64) -> bool {
+        last_observe_ms != 0
+            && now_ms.saturating_sub(last_observe_ms) <= MONITOR_OBSERVE_ACTIVE_LEASE_MS
+    }
+
+    /// All-frame idle gate: time supplied for deterministic unit tests.
+    fn monitor_idle_frame_due(now_ms: u64, last_any_ms: Option<u64>) -> bool {
+        match last_any_ms {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= MONITOR_IDLE_FRAME_MIN_INTERVAL_MS,
+        }
+    }
 
     /// Sum of dirty-rect areas clipped to the frame. Pure helper for the idle
     /// frame gate so tests never touch WGC or a real desktop.
@@ -612,6 +636,54 @@ mod platform {
             }
         }
         area
+    }
+
+    /// Clipped bounding box of all dirty rects, in monitor-local pixels.
+    /// Used to map only the changed sub-rectangle from the WGC frame texture
+    /// instead of allocating a full-monitor staging texture per small update.
+    fn monitor_dirty_bounds(
+        width: u32,
+        height: u32,
+        dirty: &[DirtyRect],
+    ) -> Option<(u32, u32, u32, u32)> {
+        let frame_w = i64::from(width);
+        let frame_h = i64::from(height);
+        let mut min_x = frame_w;
+        let mut min_y = frame_h;
+        let mut max_x = 0i64;
+        let mut max_y = 0i64;
+        let mut found = false;
+        for rect in dirty {
+            let x0 = i64::from(rect.x).max(0);
+            let y0 = i64::from(rect.y).max(0);
+            let x1 = (i64::from(rect.x) + i64::from(rect.width)).clamp(0, frame_w);
+            let y1 = (i64::from(rect.y) + i64::from(rect.height)).clamp(0, frame_h);
+            if x1 > x0 && y1 > y0 {
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+                found = true;
+            }
+        }
+        found.then_some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+    }
+
+    /// Small dirty updates with a compact bounding box are mapped via
+    /// `Frame::buffer_crop` (Round86 idle-CPU root cause: `Frame::buffer()`
+    /// allocates a full-monitor staging texture and copies the entire GPU
+    /// texture even when a small animation changes <5% of the desktop).
+    fn monitor_dirty_crop_bounds(
+        width: u32,
+        height: u32,
+        dirty: &[DirtyRect],
+        heavy_update: bool,
+    ) -> Option<(u32, u32, u32, u32)> {
+        if heavy_update || dirty.is_empty() { return None; }
+        let bounds = monitor_dirty_bounds(width, height, dirty)?;
+        let total = u128::from(width) * u128::from(height);
+        let area = u128::from(bounds.2 - bounds.0) * u128::from(bounds.3 - bounds.1);
+        (total > 0 && area.saturating_mul(2) <= total).then_some(bounds)
     }
 
     /// True when applying this frame would copy at least half of the surface
@@ -641,6 +713,57 @@ mod platform {
     struct CaptureHandler {
         shared: Arc<CaptureShared>,
         last_heavy_frame_ms: Option<u64>,
+        last_any_frame_ms: Option<u64>,
+        // Round86 opt-in idle-CPU diagnostics (enabled with INFRAME_WGC_DIAG=1).
+        diag_enabled: bool,
+        diag_since_ms: u64,
+        diag_total: u64,
+        diag_heavy: u64,
+        diag_small: u64,
+        diag_skipped: u64,
+        diag_area_sum: u128,
+        diag_area_max: u128,
+        diag_dirty_count_max: usize,
+    }
+
+    impl CaptureHandler {
+        fn diag_frame(
+            &mut self,
+            width: u32,
+            height: u32,
+            dirty: &[DirtyRect],
+            area: u128,
+            heavy: bool,
+            accepted: bool,
+        ) {
+            if !self.diag_enabled { return; }
+            self.diag_total += 1;
+            if heavy { self.diag_heavy += 1; } else { self.diag_small += 1; }
+            if !accepted { self.diag_skipped += 1; }
+            self.diag_area_sum = self.diag_area_sum.saturating_add(area);
+            self.diag_area_max = self.diag_area_max.max(area);
+            self.diag_dirty_count_max = self.diag_dirty_count_max.max(dirty.len());
+            let now = now_ms();
+            if now.saturating_sub(self.diag_since_ms) >= 2000 {
+                let total_area = (width as u128) * (height as u128);
+                let pct = if total_area > 0 { area as f64 * 100.0 / total_area as f64 } else { 0.0 };
+                tracing::info!(
+                    frames = self.diag_total,
+                    heavy = self.diag_heavy,
+                    small = self.diag_small,
+                    skipped = self.diag_skipped,
+                    dirty_count_max = self.diag_dirty_count_max,
+                    area_sum = self.diag_area_sum as f64,
+                    area_max = self.diag_area_max as f64,
+                    area_max_pct = format!("{pct:.3}"),
+                    width, height,
+                    "wgc idle diagnostics"
+                );
+                self.diag_since_ms = now;
+                self.diag_total = 0; self.diag_heavy = 0; self.diag_small = 0; self.diag_skipped = 0;
+                self.diag_area_sum = 0; self.diag_area_max = 0; self.diag_dirty_count_max = 0;
+            }
+        }
     }
 
     impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -651,6 +774,11 @@ mod platform {
             Ok(Self {
                 shared: ctx.flags,
                 last_heavy_frame_ms: None,
+                last_any_frame_ms: None,
+                diag_enabled: std::env::var_os("INFRAME_WGC_DIAG").is_some(),
+                diag_since_ms: now_ms(),
+                diag_total: 0, diag_heavy: 0, diag_small: 0, diag_skipped: 0,
+                diag_area_sum: 0, diag_area_max: 0, diag_dirty_count_max: 0,
             })
         }
 
@@ -680,10 +808,29 @@ mod platform {
             // frame-synchronous and avoid any additional active-interaction latency.
             // Gate BEFORE frame.buffer() so skipped frames never map/copy GPU memory.
             let now_ms = now_ms();
+            let observe_active = monitor_observe_is_active(
+                now_ms,
+                self.shared.last_observe_ms.load(Ordering::Relaxed),
+            );
             let heavy_update = monitor_frame_is_heavy_update(width, height, &dirty_rects);
-            if heavy_update
-                && !monitor_heavy_frame_due(now_ms, self.last_heavy_frame_ms)
-            {
+            // Active observation: Round81 split (small dirty rects synchronous,
+            // heavy <=10Hz). Idle (no observe within lease): coalesce every frame
+            // including wallpaper/UI small animations to <=1Hz so a live desktop
+            // does not pin one core in SetWindowRgn/dirty-copy paths.
+            let due = if observe_active {
+                !heavy_update || monitor_heavy_frame_due(now_ms, self.last_heavy_frame_ms)
+            } else {
+                monitor_idle_frame_due(now_ms, self.last_any_frame_ms)
+            };
+            self.diag_frame(
+                width,
+                height,
+                &dirty_rects,
+                monitor_dirty_area(width, height, &dirty_rects),
+                heavy_update,
+                due,
+            );
+            if !due {
                 return Ok(());
             }
             let timestamp_qpc_us = frame
@@ -692,12 +839,36 @@ mod platform {
                 .unwrap_or_default();
             let frame_seq = self.shared.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
 
-            let mut buffer = frame.buffer()?;
+            // Round86 idle-CPU root cause: `Frame::buffer()` allocates a full-monitor
+            // staging texture and CopyResource's the entire GPU frame for every callback.
+            // A small idle animation (a few % of pixels at ~20Hz) therefore burned
+            // ~1 core even though PR #231's heavy-frame gate correctly skipped heavy
+            // frames. For non-heavy, compact dirty bounds, map only the changed
+            // sub-rectangle with `buffer_crop()` and patch the existing snapshot.
+            let crop_bounds = monitor_dirty_crop_bounds(
+                width,
+                height,
+                &dirty_rects,
+                heavy_update,
+            );
+            let (origin_x, origin_y, buffer_width, buffer_height) = match crop_bounds {
+                Some((x0, y0, x1, y1)) => (x0, y0, x1 - x0, y1 - y0),
+                None => (0, 0, width, height),
+            };
+            let mut buffer = match crop_bounds {
+                Some(_) => frame.buffer_crop(
+                    origin_x,
+                    origin_y,
+                    origin_x + buffer_width,
+                    origin_y + buffer_height,
+                )?,
+                None => frame.buffer()?,
+            };
             let row_pitch = buffer.row_pitch() as usize;
             let raw = buffer.as_raw_buffer();
-            let bytes_per_row = width as usize * 4;
+            let bytes_per_row = buffer_width as usize * 4;
             let required_raw = row_pitch
-                .saturating_mul(height.saturating_sub(1) as usize)
+                .saturating_mul(buffer_height.saturating_sub(1) as usize)
                 .saturating_add(bytes_per_row);
 
             // Copy dirty rows straight out of the mapped staging texture using the real
@@ -705,7 +876,12 @@ mod platform {
             // the entire padded frame into a temporary Vec (a full 1–2GB/s copy at refresh
             // rate) only for this function to copy the rows again. Now untouched rows are
             // never read and the alpha-free contiguous backing store stays coherent.
-            if width > 0 && height > 0 && raw.len() >= required_raw {
+            if width > 0
+                && height > 0
+                && buffer_width > 0
+                && buffer_height > 0
+                && raw.len() >= required_raw
+            {
                 let required_len = width as usize * height as usize * 4;
                 let current = self.shared.pixels.load_full();
                 let mut frame_pixels = match current {
@@ -749,6 +925,7 @@ mod platform {
                     // WGC contract: an EMPTY dirty-region list means the whole frame is
                     // new (not "nothing changed") — skipping the copy here silently freezes
                     // the snapshot during full-frame updates like video playback (issue #65 P1).
+                    // crop_bounds is None here, so the buffer is the full monitor frame.
                     if row_pitch == bytes_per_row {
                         let copy_len = target.len().min(raw.len());
                         target[..copy_len].copy_from_slice(&raw[..copy_len]);
@@ -771,7 +948,9 @@ mod platform {
                         }
                         let row_bytes = (x1 - x0) as usize * 4;
                         for y in y0..y1 {
-                            let src = y as usize * row_pitch + x0 as usize * 4;
+                            let src_y = (y - origin_y) as usize;
+                            let src_x = (x0 - origin_x) as usize;
+                            let src = src_y * row_pitch + src_x * 4;
                             let dst = (y as usize * width as usize + x0 as usize) * 4;
                             target[dst..dst + row_bytes]
                                 .copy_from_slice(&raw[src..src + row_bytes]);
@@ -781,6 +960,7 @@ mod platform {
                 self.shared.pixels.store(Some(Arc::new(frame_pixels)));
             }
 
+            self.last_any_frame_ms = Some(now_ms);
             if heavy_update {
                 self.last_heavy_frame_ms = Some(now_ms);
             }
@@ -898,6 +1078,7 @@ mod platform {
                 ocr_wake: std::sync::Condvar::new(),
                 ocr_wake_lock: Mutex::new(()),
                 frame_seq: AtomicU64::new(0),
+                last_observe_ms: AtomicU64::new(0),
                 monitor_rect: Mutex::new(None),
                 monitor_handle: std::sync::atomic::AtomicIsize::new(0),
             });
@@ -950,6 +1131,9 @@ mod platform {
         }
 
         pub fn observe(&self, request: &ObserveRequest) -> Result<ObserveResult, String> {
+            // Round86 demand lease: while callers observe, keep small dirty updates
+            // frame-synchronous; after the lease expires, coalesce all idle frames.
+            self.shared.last_observe_ms.store(now_ms(), Ordering::Relaxed);
             let mut result = empty_observe(now_ms());
             // Drain only what the background monitor observed since the previous
             // observe; the target is re-armed against the current foreground below.
@@ -1995,6 +2179,7 @@ mod platform {
                 ocr_wake: std::sync::Condvar::new(),
                 ocr_wake_lock: Mutex::new(()),
                 frame_seq: AtomicU64::new(0),
+                last_observe_ms: AtomicU64::new(0),
                 monitor_rect: Mutex::new(None),
                 monitor_handle: std::sync::atomic::AtomicIsize::new(0),
             };
@@ -2058,6 +2243,48 @@ mod platform {
             // 376 heavy callbacks at 60Hz collapse to <= 61 copies (~10Hz).
             assert!(accepted <= 61, "heavy copies must be coalesced: {accepted}");
             assert!(accepted >= 2, "heavy frame progress must not stall");
+        }
+
+        #[test]
+        fn monitor_dirty_bounds_cover_only_clipped_small_dirty_regions() {
+            let small = DirtyRect { x: 10, y: 20, width: 100, height: 80 };
+            assert_eq!(monitor_dirty_bounds(1920, 1080, &[small]), Some((10, 20, 110, 100)));
+            assert_eq!(monitor_dirty_crop_bounds(1920, 1080, &[small], false), Some((10, 20, 110, 100)));
+            assert_eq!(monitor_dirty_crop_bounds(1920, 1080, &[small], true), None);
+            assert_eq!(monitor_dirty_crop_bounds(1920, 1080, &[], false), None);
+            let clipped = DirtyRect { x: -100, y: -100, width: 150, height: 150 };
+            assert_eq!(monitor_dirty_bounds(1920, 1080, &[clipped]), Some((0, 0, 50, 50)));
+            assert_eq!(monitor_dirty_crop_bounds(1920, 1080, &[clipped], false), Some((0, 0, 50, 50)));
+            let corner_a = DirtyRect { x: 0, y: 0, width: 100, height: 100 };
+            let corner_b = DirtyRect { x: 1820, y: 980, width: 100, height: 100 };
+            assert_eq!(monitor_dirty_crop_bounds(1920, 1080, &[corner_a, corner_b], false), None,
+                "a scattered bounding box over half the frame stays on the full-buffer path");
+            let outside = DirtyRect { x: 3000, y: 3000, width: 100, height: 100 };
+            assert_eq!(monitor_dirty_bounds(1920, 1080, &[outside]), None);
+        }
+
+        #[test]
+        fn monitor_idle_lease_coalesces_all_small_animation_frames_to_one_hz() {
+            assert!(monitor_idle_frame_due(1_000, None));
+            assert!(!monitor_idle_frame_due(1_000, Some(1_000)));
+            assert!(!monitor_idle_frame_due(1_999, Some(1_000)));
+            assert!(monitor_idle_frame_due(2_000, Some(1_000)));
+            assert!(!monitor_idle_frame_due(900, Some(1_000)));
+            assert!(!monitor_observe_is_active(1_000, 0));
+            assert!(monitor_observe_is_active(1_000, 1_000));
+            assert!(monitor_observe_is_active(1_300, 1_000));
+            assert!(!monitor_observe_is_active(1_301, 1_000));
+            let mut last = None;
+            let mut accepted = 0usize;
+            for tick in 0..=375u64 {
+                let now = tick * 16; // 6 seconds of 60Hz idle small dirty callbacks
+                if monitor_idle_frame_due(now, last) {
+                    last = Some(now);
+                    accepted += 1;
+                }
+            }
+            assert!(accepted <= 7, "idle all-frame copies must collapse to <=1Hz: {accepted}");
+            assert!(accepted >= 2, "idle frame progress must not stall");
         }
 
         #[test]

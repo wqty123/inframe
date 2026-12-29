@@ -1898,7 +1898,7 @@ mod tests {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -1933,6 +1933,25 @@ mod platform {
     const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
     const WM_INFRAME_REGION: u32 = WM_APP + 42;
     static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    /// Round86: our own overlay window must never feed its WinEvent stream back
+    /// into WM_INFRAME_REGION. SetWindowRgn emits EVENT_OBJECT_LOCATIONCHANGE for
+    /// that hwnd; accepting it caused an unbounded refresh -> SetWindowRgn loop
+    /// (~800-1500 region rebuilds/sec, ~90% one core on an idle desktop).
+    static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    // Round86 opt-in overlay-repaint diagnostics (INFRAME_OVERLAY_DIAG=1).
+    static DIAG_EVENT_FOREGROUND: AtomicU64 = AtomicU64::new(0);
+    static DIAG_EVENT_LOCATION: AtomicU64 = AtomicU64::new(0);
+    static DIAG_EVENT_MINIMIZE: AtomicU64 = AtomicU64::new(0);
+    static DIAG_EVENT_OTHER: AtomicU64 = AtomicU64::new(0);
+    static DIAG_REPAINT_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static DIAG_REGION_REFRESHES: AtomicU64 = AtomicU64::new(0);
+    static DIAG_EVENT_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static DIAG_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn overlay_diag_enabled() -> bool {
+        std::env::var_os("INFRAME_OVERLAY_DIAG").is_some()
+    }
 
     struct OverlayWindowState {
         patches: Mutex<Vec<OverlayPatch>>,
@@ -3723,6 +3742,7 @@ mod platform {
         let current_thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         thread_id.store(current_thread_id, Ordering::SeqCst);
         OVERLAY_THREAD_ID.store(current_thread_id, Ordering::SeqCst);
+        OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         let event_hooks = unsafe {
             [
                 SetWinEventHook(
@@ -3844,6 +3864,23 @@ mod platform {
                 break;
             }
             if region_dirty {
+                if overlay_diag_enabled() {
+                    let now = now_ms();
+                    let last = DIAG_LAST_LOG_MS.load(Ordering::Relaxed);
+                    if last == 0 { DIAG_LAST_LOG_MS.store(now, Ordering::Relaxed); }
+                    else if now.saturating_sub(last) >= 1000 {
+                        tracing::info!(
+                            location = DIAG_EVENT_LOCATION.swap(0, Ordering::Relaxed),
+                            foreground = DIAG_EVENT_FOREGROUND.swap(0, Ordering::Relaxed),
+                            minimize = DIAG_EVENT_MINIMIZE.swap(0, Ordering::Relaxed),
+                            other = DIAG_EVENT_OTHER.swap(0, Ordering::Relaxed),
+                            repaint_requests = DIAG_REPAINT_REQUESTS.swap(0, Ordering::Relaxed),
+                            region_refreshes = DIAG_REGION_REFRESHES.swap(0, Ordering::Relaxed),
+                            "overlay repaint diagnostics"
+                        );
+                        DIAG_LAST_LOG_MS.store(now, Ordering::Relaxed);
+                    }
+                }
                 // Collapse bursts: every queued WM_INFRAME_REGION only marks dirty state,
                 // and the recompute below rebuilds the region from live window geometry,
                 // so draining the backlog here turns an N-event burst into one recompute
@@ -3858,6 +3895,7 @@ mod platform {
                     }
                 }
                 refresh_overlay_region(hwnd, state_ptr);
+                DIAG_REGION_REFRESHES.fetch_add(1, Ordering::Relaxed);
                 region_dirty = false;
             }
             // Forward queued L1 component JSON into the WebView2 host page — overlay
@@ -3875,14 +3913,29 @@ mod platform {
             drop(Box::from_raw(state_ptr));
         }
         thread_id.store(0, Ordering::SeqCst);
+        OVERLAY_HWND.store(0, Ordering::SeqCst);
         OVERLAY_THREAD_ID.store(0, Ordering::SeqCst);
         Ok(())
     }
 
+    /// Pure filter for overlay WinEvent -> WM_INFRAME_REGION forwarding. Own-window
+    /// location events are a self-feedback loop: SetWindowRgn() emits them, so
+    /// re-posting them rebuilds the region synchronously forever (Round86).
+    fn overlay_event_is_relevant_for(
+        event_hwnd: isize,
+        id_object: i32,
+        id_child: i32,
+        overlay_hwnd: isize,
+    ) -> bool {
+        id_object == 0 // OBJID_WINDOW
+            && id_child == 0
+            && (overlay_hwnd == 0 || event_hwnd != overlay_hwnd)
+    }
+
     unsafe extern "system" fn overlay_win_event_proc(
         _hook: HWINEVENTHOOK,
-        _event: u32,
-        _hwnd: HWND,
+        event: u32,
+        hwnd: HWND,
         id_object: i32,
         id_child: i32,
         _event_thread: u32,
@@ -3890,9 +3943,25 @@ mod platform {
     ) {
         // Only whole-window geometry/foreground changes matter for anchoring. Caret,
         // cursor and child-object events are the overwhelming majority of the storm.
-        const OBJID_WINDOW: i32 = 0;
-        if id_object != OBJID_WINDOW || id_child != 0 {
+        if !overlay_event_is_relevant_for(
+            hwnd.0 as isize,
+            id_object,
+            id_child,
+            OVERLAY_HWND.load(Ordering::SeqCst),
+        ) {
             return;
+        }
+        if overlay_diag_enabled() {
+            if event == EVENT_SYSTEM_FOREGROUND { DIAG_EVENT_FOREGROUND.fetch_add(1, Ordering::Relaxed); }
+            else if event == EVENT_OBJECT_LOCATIONCHANGE { DIAG_EVENT_LOCATION.fetch_add(1, Ordering::Relaxed); }
+            else if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND { DIAG_EVENT_MINIMIZE.fetch_add(1, Ordering::Relaxed); }
+            else { DIAG_EVENT_OTHER.fetch_add(1, Ordering::Relaxed); }
+            let n = DIAG_EVENT_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            if n < 24 {
+                let mut class = [0u16; 128];
+                let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) } as usize;
+                tracing::info!(event, hwnd = hwnd.0 as isize, class = %String::from_utf16_lossy(&class[..len]), "overlay winevent sample");
+            }
         }
         let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
@@ -3907,6 +3976,7 @@ mod platform {
     }
 
     pub fn platform_request_repaint() {
+        if overlay_diag_enabled() { DIAG_REPAINT_REQUESTS.fetch_add(1, Ordering::Relaxed); }
         let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -4656,6 +4726,16 @@ mod platform {
     mod round53_shadow_route_tests {
         use super::*;
         use crate::overlay_dcomp::{VirtualTileRoutePlanner, VirtualTileShadowMode};
+
+        #[test]
+        fn round86_overlay_winevent_filter_ignores_own_window_feedback() {
+            // SetWindowRgn on the overlay emits EVENT_OBJECT_LOCATIONCHANGE for
+            // the overlay's own hwnd; forwarding it re-enters refresh forever.
+            assert!(!overlay_event_is_relevant_for(0x1234, 0, 0, 0x1234));
+            assert!(overlay_event_is_relevant_for(0x5678, 0, 0, 0x1234));
+            assert!(!overlay_event_is_relevant_for(0x5678, 1, 0, 0x1234));
+            assert!(!overlay_event_is_relevant_for(0x5678, 0, 7, 0x1234));
+        }
 
         fn round53_patch(id: &str) -> OverlayPatch {
             patch_from_upsert(

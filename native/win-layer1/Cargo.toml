@@ -96,6 +96,11 @@ global-hotkey = "0.11.0"
 cpal = "0.18.2"
 ringbuf = "0.4"
 
+[build-dependencies]
+# Round86: make webview2-com-sys' build script run before our build.rs deploy
+# step on the GNU target (the loader is linked dynamically there).
+webview2-com-sys = "0.39"
+
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
