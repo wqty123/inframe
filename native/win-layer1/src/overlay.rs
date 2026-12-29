@@ -2634,8 +2634,23 @@ mod platform {
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
+                // Round90: frameless L0 ink gets an APCA-compliant color and, only
+                // when the sampled background needs it, a faint optical scrim from
+                // the existing WGC snapshot cache (no new capture, no border/panel).
+                let l0_plan = if patch.content.is_empty() {
+                    None
+                } else {
+                    l0_frameless_text_plan(patch)
+                };
+                let ink = l0_plan.map(|plan| plan.ink_rgb).unwrap_or(text_color);
+                if let Some(plan) = l0_plan {
+                    if plan.alpha > 0.0 {
+                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        painter.rounded_fill(rect, radius, plan.scrim_rgb, opacity * plan.alpha);
+                    }
+                }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -2892,8 +2907,23 @@ mod platform {
                     let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
+                // Round90: frameless L0 ink gets an APCA-compliant color and, only
+                // when the sampled background needs it, a faint optical scrim from
+                // the existing WGC snapshot cache (no new capture, no border/panel).
+                let l0_plan = if patch.content.is_empty() {
+                    None
+                } else {
+                    l0_frameless_text_plan(patch)
+                };
+                let ink = l0_plan.map(|plan| plan.ink_rgb).unwrap_or(text_color);
+                if let Some(plan) = l0_plan {
+                    if plan.alpha > 0.0 {
+                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        painter.rounded_fill(rect, radius, plan.scrim_rgb, opacity * plan.alpha);
+                    }
+                }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    painter.text_with_streaming_style_locale(&patch.content, rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -4501,6 +4531,61 @@ mod platform {
         ComponentTheme { background_rgb: rgb, polarity, plan }
     }
 
+    /// Sample the average background from the existing lock-free WGC frame
+    /// snapshot (the same cache used by the L1 theme path) — no new capture.
+    fn sample_patch_background_rgb(rect: crate::protocol::Rect) -> Option<[u8; 3]> {
+        let shared = crate::sense::global_capture_shared()?;
+        let pixels = shared.pixels.load();
+        let frame = pixels.as_ref()?;
+        let sample = crate::sense::sample_visual_region_bgra(
+            frame.width,
+            frame.height,
+            frame.bgra.as_slice(),
+            crate::protocol::VisualSampleRequest { rect, margin_px: 0 },
+        )?;
+        Some(sample.background_rgb)
+    }
+
+    /// Only frameless L0 text/callout ink uses the APCA suggestion. Explicit
+    /// styled cards (background_rgb set) keep their existing painted surface.
+    fn l0_frameless_theme_eligible(patch: &OverlayPatch) -> bool {
+        matches!(patch.kind, OverlayPatchKind::Text | OverlayPatchKind::Callout)
+            && patch.style.as_ref().and_then(|style| style.background_rgb).is_none()
+    }
+
+    /// APCA-compliant ink plus minimal translucent scrim for a frameless L0
+    /// text patch. An explicit ink is honoured when a capped scrim makes it
+    /// reach the body target; otherwise the black/white suggestion is used as
+    /// the accessible ink fallback.
+    fn l0_text_scrim_plan(
+        background_rgb: [u8; 3],
+        requested_ink: Option<[u8; 3]>,
+    ) -> crate::bg_sampler::ScrimPlan {
+        if let Some(ink) = requested_ink {
+            let requested = crate::bg_sampler::scrim_plan(
+                background_rgb,
+                ink,
+                crate::bg_sampler::APCA_BODY_TEXT_TARGET_LC,
+            );
+            if requested.meets_target {
+                return requested;
+            }
+        }
+        crate::bg_sampler::suggest_ink_and_scrim(
+            background_rgb,
+            crate::bg_sampler::APCA_BODY_TEXT_TARGET_LC,
+        )
+    }
+
+    fn l0_frameless_text_plan(patch: &OverlayPatch) -> Option<crate::bg_sampler::ScrimPlan> {
+        if !l0_frameless_theme_eligible(patch) {
+            return None;
+        }
+        let background_rgb = sample_patch_background_rgb(resolved_patch_rect(patch))?;
+        let requested_ink = patch.style.as_ref().and_then(|style| style.text_rgb);
+        Some(l0_text_scrim_plan(background_rgb, requested_ink))
+    }
+
     /// Build one layout_sync patch. hostBgRgb/hostPolarity and hostInkRgb are
     /// emitted for every sampled theme; the scrim trio is omitted when alpha == 0
     /// so a readable background pays no extra serialized fields.
@@ -4587,11 +4672,6 @@ mod platform {
     /// discipline.
     #[cfg(windows)]
     fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<ComponentTheme> {
-        let shared = crate::sense::global_capture_shared()?;
-        // Lock-free hot snapshot (issue #108): theme sampling never contends with the
-        // WGC capture callback's dirty-row patching.
-        let pixels = shared.pixels.load();
-        let frame = pixels.as_ref()?;
         // The WGC frame is primary-monitor space (origin 0,0); page-space rects
         // are virtual-origin-subtracted, so map back to screen coordinates first.
         // Components on secondary monitors simply won't sample (rect off-frame).
@@ -4601,21 +4681,13 @@ mod platform {
                 GetSystemMetrics(SM_YVIRTUALSCREEN),
             )
         };
-        let sample = crate::sense::sample_visual_region_bgra(
-            frame.width,
-            frame.height,
-            frame.bgra.as_slice(),
-            crate::protocol::VisualSampleRequest {
-                rect: crate::protocol::Rect {
-                    x: x + vx,
-                    y: y + vy,
-                    width: w,
-                    height: h,
-                },
-                margin_px: 0,
-            },
-        )?;
-        Some(component_theme_from_rgb(sample.background_rgb))
+        let background_rgb = sample_patch_background_rgb(crate::protocol::Rect {
+            x: x + vx,
+            y: y + vy,
+            width: w,
+            height: h,
+        })?;
+        Some(component_theme_from_rgb(background_rgb))
     }
 
     fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
@@ -4842,6 +4914,64 @@ mod platform {
             for key in ["hostBgRgb", "hostPolarity", "hostInkRgb", "hostScrimRgb", "hostScrimAlpha", "hostContrastLc"] {
                 assert!(bare.get(key).is_none(), "unexpected {key} on unthemed patch");
             }
+        }
+
+        #[test]
+        fn round90_l0_frameless_theme_uses_apca_ink_and_minimal_scrim() {
+            let white = l0_text_scrim_plan([255; 3], None);
+            assert_eq!(white.ink_rgb, [0, 0, 0]);
+            assert_eq!(white.alpha, 0.0);
+            assert!(white.meets_target);
+            let black = l0_text_scrim_plan([0; 3], None);
+            assert_eq!(black.ink_rgb, [255, 255, 255]);
+            assert_eq!(black.alpha, 0.0);
+            assert!(black.meets_target);
+            let gray = l0_text_scrim_plan([128; 3], None);
+            assert!(gray.alpha > 0.0 && gray.alpha <= 0.55);
+            assert!(gray.meets_target);
+            assert!(gray.contrast_lc.abs() >= 75.0);
+            let red = l0_text_scrim_plan([255, 0, 0], None);
+            assert_eq!(red.ink_rgb, [255, 255, 255]);
+            assert!(red.alpha > 0.0 && red.meets_target);
+
+            // Explicit ink is honoured when the capped scrim reaches the target.
+            let requested = l0_text_scrim_plan([0; 3], Some([242, 247, 255]));
+            assert_eq!(requested.ink_rgb, [242, 247, 255]);
+            assert_eq!(requested.alpha, 0.0);
+            assert!(requested.meets_target);
+            // White ink on white is retained with a translucent dark scrim when
+            // that capped scrim still reaches the APCA target.
+            let white_on_white = l0_text_scrim_plan([255; 3], Some([255, 255, 255]));
+            assert_eq!(white_on_white.ink_rgb, [255, 255, 255]);
+            assert!(white_on_white.alpha > 0.0 && white_on_white.alpha <= 0.55);
+            assert!(white_on_white.meets_target);
+            // A requested mid-gray ink on mid-gray cannot meet the target within
+            // the translucent cap and fails over to the accessible APCA suggestion.
+            let fallback = l0_text_scrim_plan([128; 3], Some([128, 128, 128]));
+            assert_eq!(fallback.ink_rgb, [255, 255, 255]);
+            assert!(fallback.alpha > 0.0);
+            assert!(fallback.meets_target);
+        }
+
+        #[test]
+        fn round90_l0_theme_scope_is_frameless_text_only() {
+            let mut text = round53_patch("round90-theme-text");
+            assert_eq!(text.kind, OverlayPatchKind::Text);
+            assert!(text.style.is_none());
+            assert!(l0_frameless_theme_eligible(&text));
+            text.kind = OverlayPatchKind::Callout;
+            assert!(l0_frameless_theme_eligible(&text));
+            // Explicitly styled card keeps its existing painted surface.
+            text.style = Some(crate::protocol::OverlayStyle {
+                background_rgb: Some([16, 16, 16]),
+                ..Default::default()
+            });
+            assert!(!l0_frameless_theme_eligible(&text));
+            text.style = None;
+            text.kind = OverlayPatchKind::Outline;
+            assert!(!l0_frameless_theme_eligible(&text));
+            text.kind = OverlayPatchKind::Quiz;
+            assert!(!l0_frameless_theme_eligible(&text));
         }
 
         #[test]

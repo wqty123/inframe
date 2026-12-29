@@ -81,6 +81,7 @@ pub(crate) const DEFAULT_FAMILY_NAME: &str = "Segoe UI";
 pub(crate) const DEFAULT_TEXT_LOCALE: &str = "en-US";
 pub(crate) const DEFAULT_LOCALE_ID: u16 = 0;
 
+#[cfg(test)]
 const EN_US_FONT_FALLBACKS: &[&str] = &[
     "Segoe UI",
     "Yu Gothic UI",
@@ -88,6 +89,7 @@ const EN_US_FONT_FALLBACKS: &[&str] = &[
     "Microsoft YaHei UI",
     "Microsoft JhengHei UI",
 ];
+#[cfg(test)]
 const JA_JP_FONT_FALLBACKS: &[&str] = &[
     "Yu Gothic UI",
     "Meiryo",
@@ -95,6 +97,7 @@ const JA_JP_FONT_FALLBACKS: &[&str] = &[
     "Microsoft YaHei UI",
     "Microsoft JhengHei UI",
 ];
+#[cfg(test)]
 const ZH_CN_FONT_FALLBACKS: &[&str] = &[
     "Microsoft YaHei UI",
     "Microsoft YaHei",
@@ -103,6 +106,7 @@ const ZH_CN_FONT_FALLBACKS: &[&str] = &[
     "Meiryo",
     "Microsoft JhengHei UI",
 ];
+#[cfg(test)]
 const ZH_TW_FONT_FALLBACKS: &[&str] = &[
     "Microsoft JhengHei UI",
     "Microsoft JhengHei",
@@ -191,6 +195,7 @@ impl TextLocale {
     }
 
     /// Ordered Windows-native offline font fallback stack; primary is first.
+    #[cfg(test)]
     pub(crate) const fn font_fallbacks(self) -> &'static [&'static str] {
         match self {
             Self::EnUs => EN_US_FONT_FALLBACKS,
@@ -211,6 +216,7 @@ impl TextLocale {
 }
 
 /// Canonical BCP-47 locale string for cache/format metadata.
+#[cfg(test)]
 pub(crate) fn normalize_text_locale(tag: Option<&str>) -> &'static str {
     TextLocale::from_tag(tag).bcp47()
 }
@@ -227,6 +233,7 @@ pub(crate) fn canonical_text_locale(tag: Option<&str>) -> Option<&'static str> {
 }
 
 /// Ordered offline fallback stack for a target locale.
+#[cfg(test)]
 pub(crate) fn text_locale_font_fallbacks(tag: Option<&str>) -> &'static [&'static str] {
     TextLocale::from_tag(tag).font_fallbacks()
 }
@@ -323,6 +330,7 @@ impl TextFormatKey {
     }
 
     /// Default typography for a float DPI (e.g. GetDpiForWindow).
+    #[cfg(test)]
     pub(crate) fn for_dpi_f32(dpi: f32) -> Self {
         Self::for_dpi(dpi_key(dpi))
     }
@@ -704,11 +712,13 @@ impl TextFormatCache {
 
     /// Cached format for a normalized DPI key, created on first use.
     /// Delegates to the default (13.0px Segoe UI normal) style key.
+    #[cfg(test)]
     pub(crate) fn format_for_key(&self, dpi_key: u32) -> Option<IDWriteTextFormat> {
         self.format(TextFormatKey::for_dpi(dpi_key))
     }
 
     /// Cached format for a float DPI (e.g. GetDpiForWindow).
+    #[cfg(test)]
     pub(crate) fn format_for_dpi(&self, dpi: f32) -> Option<IDWriteTextFormat> {
         self.format(TextFormatKey::for_dpi_f32(dpi))
     }
