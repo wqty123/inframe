@@ -291,6 +291,26 @@ input:focus-visible,
   white-space: pre-wrap;
 }
 
+/* #73/#237 rejected quiz/table payload notice: plain text only, no opaque
+   panel, border, shadow or backdrop; the APCA ink fallback stays frameless. */
+.l1-error.l1-payload-rejected {
+  margin: 0;
+  padding: 8px 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  font-size: .86em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35), 0 0 12px var(--l1-apca-scrim);
+  user-select: text;
+}
+
 /* Quiz */
 .l1-quiz {
   width: 100%;
@@ -1761,4 +1781,6 @@ input:focus-visible,
   .l1-table-search { border-bottom-color: GrayText !important; }
   .l1-live-fallback-text,
   .l1-math-fallback { color: CanvasText !important; text-shadow: none !important; }
+  .l1-ink-block { color: CanvasText !important; }
+  .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
 }
