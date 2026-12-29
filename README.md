@@ -1,22 +1,16 @@
 # Newtype (inframe)
 
-**通用 OS 层语义介入层与全桌面多模态空间伴侣。**  
-当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，放在最后执行）。本文档基于主线分支 `devin/1797608155-post-merge-continuation` @ `474e4de` 的实际源码与 PR 状态整理，严格区分**已实现**、**在途 / 实验性**与**未实现 / 待真机验收**。
+**面向 PA（Personal Agent）的通用 OS 层语义介入基底（universal OS-level semantic interposition substrate）与全桌面环境式多模态接口（ambient multimodal interface）。**
+
+Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏幕/文档上下文、指针与眼动、语音、输入法/随手落字与空间墨迹等环境式（ambient）多模态信号，统一成可观察、可介入、可回滚的语义状态。它不是命令框、固定快捷键，也不是为某个 App 写插件的外挂；对 Agent 只暴露一组稳定、极简的通用 MCP 原语，因此同一套能力可以作用于任意应用、任意窗口与任意输入模态。
+
+文档阅读、图解、表格、测验、原地翻译、游戏辅助等场景只作为验证通用原语的 **testbeds**，不是产品边界；不同场景必须从同一组原语自然涌现，不新增场景特化 hack。
+
+当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，放在最后执行）。
 
 ---
 
-## 核心愿景：随意的打字、眼动、鼠标点击等一切行为都是输入
-
-Newtype 不是「命令框 + 固定快捷键 + 针对某个 App 写插件」的外挂。它的出发点是把用户在操作系统里的**全部无约束、环境式（ambient）多模态行为**都视为一等输入流，在 OS 层统一采集并对齐，而不是强迫用户记住僵硬的 slash 命令：
-
-- **随意的打字与输入法过程**：任意位置随手落字（Space 空间落墨）、IME 候选词与组合态（TSF）、无框标注与批注。
-- **眼动（Gaze）**：注视停留（dwell）预热局部上下文、回归扫视（cognitive blockage）提示、近期注视轨迹 `$1/$2/$3` 指代栈。
-- **鼠标与指针信号**：移动、悬停、点击、拖拽、滚轮犹豫（scroll hesitation）以及物理输入抢占（`input.nack`）。
-- **语音与指示时机（EVS）**：流式 ASR + Silero VAD，按 ~200ms Eye-Voice Span（眼声跨度）对齐「看哪里 + 说这个」。
-- **空间墨迹与批注**：直接框选、删除、拖拽微调、多点批注，统一打包为结构化 patch。
-- **光标 / 窗口 / 文档上下文**：前台 HWND、Z-order 遮挡、DPI 与滚动位置、UIA 控件树、OCR 与共享内存帧。
-
-所有这些输入流都**收敛到同一个通用的 OS 层语义介入架构**，通过严格限定的 **4 个通用 MCP 原语**暴露给任意 Agent（Claude Code、Codex、Gemini CLI、DSH 或任何 MCP/ACP 客户端）：
+## 四个通用 MCP 原语
 
 | MCP 原语 | 职责 |
 |---|---|
@@ -31,12 +25,12 @@ Newtype 不是「命令框 + 固定快捷键 + 针对某个 App 写插件」的�
 2. **Model-Bound Only 零额外延迟**：确定性本地操作不等待云端大模型；非必要序列化、拷贝与锁竞争持续压缩。
 3. **无边框视觉融合与自由拖拽**：通过 DirectComposition/Direct2D 与 WebView2 透明合成层融入宿主桌面。
 4. **全栈开源优先（[#63](https://github.com/wqty123/inframe/issues/63)）**：复用成熟开源底座与 OS 原生 API，完整第三方清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
-5. **零场景特化 Hack**：不针对单个演示（PDF、游戏、聊天软件）写死专用工具，所有场景从 4 个通用原语自然涌现。
+5. **零场景特化 Hack**：不为单个演示或单个应用增加专用工具；四个通用原语是唯一出口，场景只作为 testbed 验证。
 6. **10s E2E 交互延迟 SLA**：交互命令目标 `<10s` E2E，本地确定性/空间操作目标 `<50ms`，首帧反馈目标 `<300ms`；超预算任务可见降级或转后台。
 
 ---
 
-## 实现状态盘点（基线 `devin/1797608155-post-merge-continuation` @ `474e4de`）
+## 实现状态盘点（当前主线 `devin/1797608155-post-merge-continuation`）
 
 > 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未实现 / 待真机验收」。
 
@@ -72,12 +66,7 @@ Newtype 不是「命令框 + 固定快捷键 + 针对某个 App 写插件」的�
 
 ---
 
-### B. 在途 Draft PR / 实验性或默认关闭的能力
-
-#### 在途 Draft PR（尚未合并至 `474e4de`）
-- **PR [#215](https://github.com/wqty123/inframe/pull/215)** (`feat/round66-ll-hook-latency-watchdog`)：在 `native/win-layer1/src/input_preemption.rs` 中新增无锁原子 `LlHookLatencyWatchdog` / `LlHookLatencyGuard`，在钩子回调过慢时 fail-open 退避至 `CallNextHookEx`。
-- **PR [#216](https://github.com/wqty123/inframe/pull/216)** (`feat/round67-observe-json-tail`)：纯测试 PR，审计确认 `mcp-transport.ts` `observe` 的 `jsonToolResult` 单次序列化路径已最优，新增契约测试锁定行为。
-- **PR [#217](https://github.com/wqty123/inframe/pull/217)** (`feat/round68-paint-active-count`)：在 `runtime/src/overlay.ts` 新增 `activeCount(nowTs)` 供 `paintFast` ack 使用，避免 `listActive().length` 的复制与排序。
+### B. 实验性与默认关闭的能力
 
 #### 实验性独立模块（源码已导出，但无默认生产接线）
 在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`InframeRuntime` 默认不构造也不托管其生命周期：
