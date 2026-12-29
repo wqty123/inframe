@@ -10,6 +10,13 @@ import {
   type ApcaInkTokens,
 } from './optical-blend-policy.js';
 import { INTERACTIVE_SOFT_DEGRADE_MS, type BackgroundJobSnapshot } from './sla-budget.js';
+import {
+  AMBIENT_TYPING_IPC_METHODS,
+  buildSetAmbientTypingEnabledParams,
+  buildSetAmbientTypingFocusParams,
+  normalizeAmbientTypingStatus,
+  type AmbientTypingStatus,
+} from './ambient-typing-wire.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
@@ -606,6 +613,55 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   /** Ground-truth monitor topology for multi-monitor coordinate clipping (issue #106/#116). */
   async monitors(): Promise<NativeMonitorTopology> {
     return (await this.call('layer1.monitors', {})) as NativeMonitorTopology;
+  }
+
+  /**
+   * #237/#268: read the native ambient typing control-plane status over the existing
+   * NDJSON pipe. Returns null when the daemon is unreachable or the response is
+   * malformed (fail-closed, never rejects with an uncaught error).
+   */
+  async getAmbientTypingStatus(): Promise<AmbientTypingStatus | null> {
+    try {
+      return normalizeAmbientTypingStatus(
+        await this.call(AMBIENT_TYPING_IPC_METHODS.status, {}),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * #237/#268: enable/disable the native ambient typing gate. Invalid arguments
+   * fail closed to null without issuing an RPC; transport/parse failures also
+   * resolve null instead of throwing.
+   */
+  async setAmbientTypingEnabled(enabled: unknown): Promise<AmbientTypingStatus | null> {
+    const params = buildSetAmbientTypingEnabledParams(enabled);
+    if (params === null) return null;
+    try {
+      return normalizeAmbientTypingStatus(
+        await this.call(AMBIENT_TYPING_IPC_METHODS.setEnabled, params),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * #237/#268: report the latest focus summary to the native ambient typing gate.
+   * Malformed focus input fails closed to null before any RPC; unreachable or
+   * malformed responses resolve null.
+   */
+  async setAmbientTypingFocus(focus: unknown): Promise<AmbientTypingStatus | null> {
+    const params = buildSetAmbientTypingFocusParams(focus);
+    if (params === null) return null;
+    try {
+      return normalizeAmbientTypingStatus(
+        await this.call(AMBIENT_TYPING_IPC_METHODS.setFocus, params),
+      );
+    } catch {
+      return null;
+    }
   }
 
 

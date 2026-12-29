@@ -80,3 +80,7 @@ export * from './gaze-sidecar.js';
  * #237: blank-desktop ambient typing launcher state machine and generic intent trigger.
  */
 export * from './ambient-desktop-launcher.js';
+/**
+ * #268/#237: pure ambient typing control-plane NDJSON wire contract (requests + parsers).
+ */
+export * from './ambient-typing-wire.js';

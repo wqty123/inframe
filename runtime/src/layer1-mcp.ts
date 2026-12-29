@@ -464,6 +464,8 @@ export async function startLayer1McpRuntime(
         ...serverOptions,
         manageRuntime: false,
         settingsStore,
+        // #237: settings page ambientTyping toggles mirror live to the native control plane.
+        ambientTypingClient: client,
         getSettingsRuntimeStatus: () => {
           const state = runtime.getState();
           return {

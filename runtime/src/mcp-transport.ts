@@ -18,7 +18,11 @@ import {
 } from './bridge.js';
 import type { ObserveProfileTimings } from './bridge.js';
 import { InframeSettingsStore } from './settings.js';
-import { handleInframeSettingsRequest, type InframeSettingsStatusProvider } from './settings-http.js';
+import {
+  handleInframeSettingsRequest,
+  type InframeAmbientTypingControlClient,
+  type InframeSettingsStatusProvider,
+} from './settings-http.js';
 import type {
   ActionOp,
   ChildSessionControlResult,
@@ -2436,6 +2440,10 @@ export interface InframeMcpHttpServerOptions extends InframeMcpServerOptions {
   readonly settingsStore?: InframeSettingsStore;
   /** Round70: in-memory status snapshot for the settings page (no hot-path RPC). */
   readonly getSettingsRuntimeStatus?: InframeSettingsStatusProvider;
+  /** #237: optional native ambient typing client mirrored when the settings page toggles ambientTyping. */
+  readonly ambientTypingClient?: InframeAmbientTypingControlClient;
+  /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
+  readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
 }
 
 export interface InframeMcpHttpServerHandle {
@@ -2529,6 +2537,8 @@ export async function startInframeMcpHttpServer(
               return `http://${host}:${boundPort}${path}`;
             },
             getRuntimeStatus: getSettingsRuntimeStatus,
+            ...(options.ambientTypingClient !== undefined ? { ambientTypingClient: options.ambientTypingClient } : {}),
+            ...(options.onAmbientTypingChanged !== undefined ? { onAmbientTypingChanged: options.onAmbientTypingChanged } : {}),
           });
           return;
         }

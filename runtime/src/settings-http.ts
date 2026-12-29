@@ -28,6 +28,11 @@ export interface InframeSettingsRuntimeStatus {
 
 export type InframeSettingsStatusProvider = () => InframeSettingsRuntimeStatus | Promise<InframeSettingsRuntimeStatus>;
 
+/** #237: minimal structural control-plane client needed to mirror ambientTyping toggles. */
+export interface InframeAmbientTypingControlClient {
+  setAmbientTypingEnabled(enabled: boolean): unknown;
+}
+
 export interface InframeSettingsHttpContext {
   readonly store: InframeSettingsStore;
   readonly mcpPath: string;
@@ -37,6 +42,14 @@ export interface InframeSettingsHttpContext {
   readonly mcpHost?: string;
   /** Round76: actual registered MCP primitive names (defaults to the four universal names). */
   readonly mcpToolNames?: readonly string[];
+  /**
+   * #237: optional native ambient typing client; when supplied, an effective
+   * ambientTyping toggle saved from the page is mirrored via
+   * setAmbientTypingEnabled(enabled). Absent = fully inert (zero work).
+   */
+  readonly ambientTypingClient?: InframeAmbientTypingControlClient;
+  /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
+  readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
 }
 
 /** Read-only summary contract: the top-level MCP surface stays exactly four primitives. */
@@ -324,6 +337,27 @@ function writeSettingsHtml(res: ServerResponse): void {
 }
 
 /**
+ * #237: best-effort mirror of an effective ambientTyping change to the native control
+ * plane. Callback takes precedence; otherwise the optional client is used. Missing
+ * hooks are completely inert and any failure is swallowed (persistence succeeded).
+ */
+async function syncAmbientTypingControl(context: InframeSettingsHttpContext, enabled: boolean): Promise<void> {
+  try {
+    if (typeof context.onAmbientTypingChanged === 'function') {
+      await context.onAmbientTypingChanged(enabled);
+      return;
+    }
+    if (context.ambientTypingClient !== undefined
+      && typeof context.ambientTypingClient.setAmbientTypingEnabled === 'function') {
+      await context.ambientTypingClient.setAmbientTypingEnabled(enabled);
+    }
+  } catch {
+    // Persistence already succeeded; a missing/misbehaving native control client must
+    // never turn a successful settings save into an HTTP error.
+  }
+}
+
+/**
  * Handles GET /settings, GET /api/settings and POST /api/settings. The caller (MCP HTTP
  * server) enforces strict IPv4 loopback bind/Host and same-origin Origin checks before
  * dispatching here. The hot MCP tool path never imports or reads the settings file.
@@ -378,6 +412,7 @@ export async function handleInframeSettingsRequest(
     return;
   }
   let updatedSnapshot: InframeSettingsSnapshot;
+  const ambientTypingBefore = context.store.snapshot().settings.ambientTyping;
   try {
     updatedSnapshot = await context.store.update(parsed);
   } catch (error) {
@@ -387,6 +422,11 @@ export async function handleInframeSettingsRequest(
     }
     writeSettingsJson(res, 500, { error: 'settings_write_failed', message: error instanceof Error ? error.message : String(error) });
     return;
+  }
+  // #237: mirror an effective ambientTyping change to the native control plane.
+  // Absent client/hook: no call and no allocation. Sync failure stays best-effort.
+  if (updatedSnapshot.settings.ambientTyping !== ambientTypingBefore) {
+    await syncAmbientTypingControl(context, updatedSnapshot.settings.ambientTyping);
   }
   writeSettingsJson(res, 200, await buildSettingsApiResponse(context, updatedSnapshot));
 }
