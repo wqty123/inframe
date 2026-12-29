@@ -11,7 +11,8 @@ export type ExecutorErrorCode =
   | 'CONFIRMATION_REQUIRED'
   | 'CONFIRMATION_REJECTED'
   | 'PREEMPTED'
-  | 'ROLLBACK_PARTIAL';
+  | 'ROLLBACK_PARTIAL'
+  | 'INVALID_ACTION';
 
 export class ExecutorError extends Error {
   constructor(
@@ -73,6 +74,99 @@ interface QueuedExecution {
 
 /** Per-lane rollback bound (previously the bound of the single global stack). */
 const MAX_COMMITTED_PER_LANE = 64;
+/** Bounds for untrusted ReversibleAction descriptors (fail-closed guard). */
+export const MAX_ACTION_ID_CHARS = 256;
+export const MAX_ACTION_KIND_CHARS = 128;
+export const MAX_ACTION_SUMMARY_CHARS = 2048;
+export const MAX_ACTION_PAYLOAD_CHARS = 65_536;
+const MAX_ACTION_PAYLOAD_VALUES = 4096;
+const MAX_ACTION_PAYLOAD_DEPTH = 32;
+
+function invalidAction(message: string): ExecutorError {
+  return new ExecutorError('INVALID_ACTION', 'Invalid action: ' + message);
+}
+
+function isPermissionMode(value: unknown): value is PermissionMode {
+  return value === 'read_only' || value === 'confirm_writes' || value === 'full_access';
+}
+
+function assertValidActionPayload(payload: unknown): void {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw invalidAction('op.payload must be a plain object');
+  }
+  const ancestors = new Set<object>();
+  let seenValues = 0;
+  let chars = 2;
+  const walk = (value: unknown, depth: number): void => {
+    seenValues += 1;
+    if (seenValues > MAX_ACTION_PAYLOAD_VALUES) throw invalidAction('op.payload exceeds the bounded value count');
+    if (value === null || typeof value === 'boolean') { chars += 4; return; }
+    if (typeof value === 'string') { chars += value.length + 2; }
+    else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) throw invalidAction('op.payload contains a non-finite number');
+      chars += String(value).length;
+    } else if (typeof value === 'undefined') return;
+    else if (typeof value === 'object') {
+      if (depth > MAX_ACTION_PAYLOAD_DEPTH) throw invalidAction('op.payload exceeds the bounded depth');
+      if (ancestors.has(value as object)) throw invalidAction('op.payload must not be circular');
+      ancestors.add(value as object);
+      if (Array.isArray(value)) {
+        for (const nested of value) walk(nested, depth + 1);
+      } else {
+        const prototype = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) {
+          throw invalidAction('op.payload must contain plain JSON values');
+        }
+        for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+          chars += key.length + 4;
+          walk(nested, depth + 1);
+        }
+      }
+      ancestors.delete(value as object);
+    } else {
+      throw invalidAction('op.payload contains an unsupported value type');
+    }
+    if (chars > MAX_ACTION_PAYLOAD_CHARS) throw invalidAction('op.payload exceeds the bounded size');
+  };
+  for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
+    chars += key.length + 4;
+    walk(value, 1);
+  }
+  if (chars > MAX_ACTION_PAYLOAD_CHARS) throw invalidAction('op.payload exceeds the bounded size');
+}
+
+function assertValidReversibleAction(action: ReversibleAction): void {
+  if (action === null || typeof action !== 'object' || Array.isArray(action)) {
+    throw invalidAction('action must be an object');
+  }
+  const actionRecord = action as unknown as Record<string, unknown>;
+  const op = actionRecord.op;
+  if (op === null || typeof op !== 'object' || Array.isArray(op)) throw invalidAction('action.op must be an object');
+  const record = op as Record<string, unknown>;
+  if (typeof record.id !== 'string' || record.id.trim().length === 0 || record.id.length > MAX_ACTION_ID_CHARS) {
+    throw invalidAction('action.op.id must be a non-empty bounded string');
+  }
+  if (typeof record.kind !== 'string' || record.kind.trim().length === 0 || record.kind.length > MAX_ACTION_KIND_CHARS) {
+    throw invalidAction('action.op.kind must be a non-empty bounded string');
+  }
+  if (typeof record.summary !== 'string' || record.summary.length > MAX_ACTION_SUMMARY_CHARS) {
+    throw invalidAction('action.op.summary must be a bounded string');
+  }
+  if (record.targetKind !== undefined
+    && (typeof record.targetKind !== 'string' || record.targetKind.length > MAX_ACTION_KIND_CHARS)) {
+    throw invalidAction('action.op.targetKind must be a bounded string');
+  }
+  if (record.irreversible !== undefined && typeof record.irreversible !== 'boolean') {
+    throw invalidAction('action.op.irreversible must be a boolean');
+  }
+  if (record.payload !== undefined) assertValidActionPayload(record.payload);
+  for (const method of ['prepare', 'commit', 'rollback'] as const) {
+    if (typeof actionRecord[method] !== 'function') throw invalidAction('action.' + method + ' must be a function');
+  }
+  if (actionRecord.preview !== undefined && typeof actionRecord.preview !== 'function') {
+    throw invalidAction('action.preview must be a function when present');
+  }
+}
 
 function normalizeLaneId(laneId: LaneId | undefined | null): string {
   if (typeof laneId === 'number') return Number.isFinite(laneId) ? String(laneId) : DEFAULT_LANE_ID;
@@ -116,7 +210,12 @@ export class ReversibleExecutor {
   private commitSeq = 0;
 
   constructor(options: ReversibleExecutorOptions = {}) {
-    this.permissionMode = options.permissionMode ?? 'confirm_writes';
+    const permissionMode = options.permissionMode ?? 'confirm_writes';
+    if (!isPermissionMode(permissionMode)) throw new TypeError('invalid permission mode: ' + String(permissionMode));
+    if (options.onConfirmWrite !== undefined && typeof options.onConfirmWrite !== 'function') {
+      throw new TypeError('onConfirmWrite must be a function when provided');
+    }
+    this.permissionMode = permissionMode;
     this.onConfirmWrite = options.onConfirmWrite;
   }
 
@@ -125,6 +224,7 @@ export class ReversibleExecutor {
   }
 
   setPermissionMode(mode: PermissionMode): void {
+    if (!isPermissionMode(mode)) throw new TypeError('invalid permission mode: ' + String(mode));
     this.permissionMode = mode;
   }
 
@@ -203,7 +303,10 @@ export class ReversibleExecutor {
   ): Promise<void> {
     const { withPreview, laneId } = resolveExecuteSelection(withPreviewOrOptions, lane);
 
-    if (action.op.targetKind && HARD_PROTECTED_TARGETS.has(action.op.targetKind)) {
+    // Validate the whole descriptor before touching a lane or invoking any action hook.
+    assertValidReversibleAction(action);
+    const protectedTargetKind = action.op.targetKind?.trim().toLowerCase();
+    if (protectedTargetKind && HARD_PROTECTED_TARGETS.has(protectedTargetKind)) {
       throw new ExecutorError(
         'PROTECTED_TARGET_BLOCKED',
         `Refusing to mutate hard-protected target kind "${action.op.targetKind}"`,
@@ -312,7 +415,8 @@ export class ReversibleExecutor {
           op: action.op,
           reason: action.op.irreversible ? 'irreversible_action' : 'confirm_writes',
         });
-        if (!approved) {
+        // Confirmation is a strict gate: only boolean `true` approves the write.
+        if (approved !== true) {
           throw new ExecutorError('CONFIRMATION_REJECTED', `User rejected action "${action.op.id}"`);
         }
       }
