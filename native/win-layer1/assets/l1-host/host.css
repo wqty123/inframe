@@ -1735,6 +1735,10 @@ input:focus-visible,
   .l1-math,
   .l1-math-inline,
   .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+  /* #237/#257 edge: the legacy polarity image classes hard-code screen/
+     multiply + filter, so the variable reset alone cannot fail them open. */
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
 }
 #l1-root.l1-reduced-motion,
 #l1-root.l1-reduced-motion .l1-component,
@@ -1743,6 +1747,8 @@ input:focus-visible,
 #l1-root.l1-reduced-motion .l1-math,
 #l1-root.l1-reduced-motion .l1-math-inline,
 #l1-root.l1-reduced-motion .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+#l1-root.l1-reduced-motion .l1-figure img.blend-invert,
+#l1-root.l1-reduced-motion .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
 
 /* #237: forced-colors wins over the APCA custom properties, including inline
    values, so system CanvasText/Highlight colors and focus outlines remain. */
@@ -1783,4 +1789,6 @@ input:focus-visible,
   .l1-math-fallback { color: CanvasText !important; text-shadow: none !important; }
   .l1-ink-block { color: CanvasText !important; }
   .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
 }
