@@ -61,8 +61,20 @@ export type InteractiveBudgetResult<T> =
   | InteractiveBudgetCompleted<T>
   | InteractiveBudgetBackgrounded<T>;
 
-function budgetValue(value: number | undefined, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+function budgetValue(value: number | undefined, fallback: number, max: number): number {
+  // Non-finite, non-positive or out-of-range budgets fail safe to the canonical
+  // budget (the 8s soft / 10s hard interactive SLA ceiling).
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(value, max);
+}
+
+function finiteClockNow(clock: SlaClock): number | null {
+  try {
+    const value = clock.now();
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -78,17 +90,26 @@ export class InteractiveBudgetGuard {
   readonly clock: SlaClock;
 
   constructor(options: InteractiveBudgetOptions = {}) {
-    this.softDegradeMs = budgetValue(options.softDegradeMs, INTERACTIVE_SOFT_DEGRADE_MS);
-    this.hardSlaMs = budgetValue(options.hardSlaMs, INTERACTIVE_HARD_SLA_MS);
+    const hardSlaMs = budgetValue(options.hardSlaMs, INTERACTIVE_HARD_SLA_MS, INTERACTIVE_HARD_SLA_MS);
+    this.hardSlaMs = hardSlaMs;
+    this.softDegradeMs = Math.min(
+      budgetValue(options.softDegradeMs, INTERACTIVE_SOFT_DEGRADE_MS, INTERACTIVE_SOFT_DEGRADE_MS),
+      hardSlaMs,
+    );
     this.clock = options.clock ?? DEFAULT_SLA_CLOCK;
   }
 
   now(): number {
-    return this.clock.now();
+    return finiteClockNow(this.clock) ?? 0;
   }
 
   elapsedSince(startedAt: number): number {
-    return Math.max(0, this.now() - startedAt);
+    if (typeof startedAt !== 'number' || !Number.isFinite(startedAt)) return Number.POSITIVE_INFINITY;
+    const now = finiteClockNow(this.clock);
+    if (now === null) return Number.POSITIVE_INFINITY;
+    if (now < startedAt) return 0;
+    const elapsed = now - startedAt;
+    return Number.isFinite(elapsed) ? elapsed : Number.POSITIVE_INFINITY;
   }
 
   /** Alias used by callers that think in elapsed duration. */
@@ -98,17 +119,20 @@ export class InteractiveBudgetGuard {
 
   /** True when an elapsed duration fits the local-operation fast-path budget. */
   withinLocalSla(elapsedMs: number): boolean {
-    return elapsedMs <= LOCAL_OP_SLA_MS;
+    return typeof elapsedMs === 'number' && Number.isFinite(elapsedMs)
+      && elapsedMs >= 0 && elapsedMs <= LOCAL_OP_SLA_MS;
   }
 
   /** True while an interactive request is still inside its soft-degrade budget. */
   withinSoftDegrade(elapsedMs: number): boolean {
-    return elapsedMs < this.softDegradeMs;
+    return typeof elapsedMs === 'number' && Number.isFinite(elapsedMs)
+      && elapsedMs >= 0 && elapsedMs < this.softDegradeMs;
   }
 
   /** True once elapsed time reaches the hard interactive SLA. */
   exceedsHardSla(elapsedMs: number): boolean {
-    return elapsedMs >= this.hardSlaMs;
+    return typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs)
+      || elapsedMs < 0 || elapsedMs >= this.hardSlaMs;
   }
 
   remainingSoftMs(startedAt: number): number {
@@ -137,30 +161,43 @@ export class InteractiveBudgetGuard {
    * rejection.
    */
   race<T>(operation: Promise<T>, startedAt = this.now()): Promise<InteractiveBudgetResult<T>> {
-    const elapsedNow = this.elapsedSince(startedAt);
+    // Non-finite input timestamps fail safe to the current clock; a missing/NaN
+    // clock reading is treated as already at the soft-degrade boundary (no hang).
+    const safeStartedAt = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : this.now();
+    const rawElapsed = this.elapsedSince(safeStartedAt);
+    const elapsedNow = Number.isFinite(rawElapsed) ? rawElapsed : this.softDegradeMs;
     if (elapsedNow >= this.softDegradeMs) {
       // Attach a no-op rejection handler until the caller adopts the pending promise.
       void operation.then(() => undefined, () => undefined);
-      return Promise.resolve({ status: 'backgrounded', pending: operation, startedAt, elapsedMs: elapsedNow });
+      return Promise.resolve({ status: 'backgrounded', pending: operation, startedAt: safeStartedAt, elapsedMs: elapsedNow });
     }
     return new Promise<InteractiveBudgetResult<T>>((resolve, reject) => {
       let settled = false;
-      const timer = this.clock.setTimeout(() => {
+      let timer: unknown;
+      try {
+        timer = this.clock.setTimeout(() => {
         if (settled) return;
         settled = true;
         resolve({
           status: 'backgrounded',
           pending: operation,
-          startedAt,
-          elapsedMs: this.elapsedSince(startedAt),
+          startedAt: safeStartedAt,
+          elapsedMs: this.safeRaceElapsed(safeStartedAt),
         });
-      }, this.softDegradeMs - elapsedNow);
+        }, this.softDegradeMs - elapsedNow);
+      } catch (error) {
+        // A broken timer seam rejects the race instead of leaving it pending forever.
+        settled = true;
+        void operation.then(() => undefined, () => undefined);
+        reject(error);
+        return;
+      }
       operation.then(
         (value) => {
           if (settled) return;
           settled = true;
           this.clock.clearTimeout(timer);
-          resolve({ status: 'completed', value, startedAt, elapsedMs: this.elapsedSince(startedAt) });
+          resolve({ status: 'completed', value, startedAt: safeStartedAt, elapsedMs: this.safeRaceElapsed(safeStartedAt) });
         },
         (error) => {
           if (settled) return;
@@ -170,6 +207,11 @@ export class InteractiveBudgetGuard {
         },
       );
     });
+  }
+
+  private safeRaceElapsed(startedAt: number): number {
+    const elapsed = this.elapsedSince(startedAt);
+    return Number.isFinite(elapsed) ? elapsed : this.softDegradeMs;
   }
 }
 
@@ -213,7 +255,9 @@ export function withDeadline<T>(
   }
   return new Promise<WithDeadlineOutcome<T>>((resolve, reject) => {
     let settled = false;
-    const timer = clock.setTimeout(() => {
+    let timer: unknown;
+    try {
+      timer = clock.setTimeout(() => {
       if (settled) return;
       settled = true;
       clock.clearTimeout(timer);
@@ -221,7 +265,15 @@ export function withDeadline<T>(
       // the timeout are swallowed instead of becoming unhandled rejections.
       void pending.then(() => undefined, () => undefined);
       resolve({ status: 'timed_out' });
-    }, budget);
+      }, budget);
+    } catch (error) {
+      // A throwing timer seam must reject (with the pending rejection observed)
+      // rather than leave this promise pending forever.
+      settled = true;
+      void pending.then(() => undefined, () => undefined);
+      reject(error);
+      return;
+    }
     pending.then(
       (value) => {
         if (settled) return;
@@ -381,7 +433,7 @@ export class BackgroundJobTracker {
 
   constructor(options: BackgroundJobTrackerOptions = {}) {
     this.clock = options.clock ?? DEFAULT_SLA_CLOCK;
-    this.hardSlaMs = budgetValue(options.hardSlaMs, INTERACTIVE_HARD_SLA_MS);
+    this.hardSlaMs = budgetValue(options.hardSlaMs, INTERACTIVE_HARD_SLA_MS, INTERACTIVE_HARD_SLA_MS);
     this.idPrefix = options.idPrefix ?? 'bg';
     const maxRetainedJobs = options.maxRetainedJobs;
     this.maxRetainedJobs = typeof maxRetainedJobs === 'number' && Number.isFinite(maxRetainedJobs) && maxRetainedJobs >= 0
@@ -399,7 +451,7 @@ export class BackgroundJobTracker {
   }
 
   now(): number {
-    return this.clock.now();
+    return finiteClockNow(this.clock) ?? 0;
   }
 
   /**
@@ -407,8 +459,14 @@ export class BackgroundJobTracker {
    * what the act response reports; the same id later appears in observe snapshots.
    */
   adopt<T>(operation: Promise<T>, options: BackgroundJobAdoptOptions = {}): string {
-    const startedTs = options.startedAt ?? this.clock.now();
-    const elapsedAtAdopt = options.elapsedMs ?? Math.max(0, this.clock.now() - startedTs);
+    const nowMs = this.now();
+    const rawStartedTs = options.startedAt ?? nowMs;
+    const startedTs = typeof rawStartedTs === 'number' && Number.isFinite(rawStartedTs) ? rawStartedTs : nowMs;
+    const computedElapsed = Math.max(0, nowMs - startedTs);
+    const rawElapsed = options.elapsedMs;
+    const elapsedAtAdopt = typeof rawElapsed === 'number' && Number.isFinite(rawElapsed) && rawElapsed >= 0
+      ? rawElapsed
+      : computedElapsed;
     const jobId = `${this.idPrefix}-${++this.nextId}`;
     const job: TrackedJob = {
       jobId,
@@ -427,8 +485,25 @@ export class BackgroundJobTracker {
     this.jobs.set(jobId, job);
     const timeoutMs = options.timeoutMs === undefined
       ? Math.max(0, this.hardSlaMs - elapsedAtAdopt)
-      : options.timeoutMs;
-    if (timeoutMs !== null) this.armTimeout(job, timeoutMs);
+      : options.timeoutMs === null
+        ? null
+        : typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+          ? options.timeoutMs
+          : Math.max(0, this.hardSlaMs - elapsedAtAdopt);
+    if (timeoutMs !== null) {
+      try {
+        this.armTimeout(job, timeoutMs);
+      } catch (error) {
+        // A throwing timer seam must never leave an un-timed, un-settled job behind.
+        this.settle(jobId, {
+          status: 'timed_out',
+          error: 'timer scheduling failed: ' + (error instanceof Error ? error.message : String(error)),
+          errorCode: 'SLA_TIMEOUT',
+        });
+        this.abortJob(job, 'SLA_TIMEOUT');
+        this.notifyCancel(job);
+      }
+    }
     // Always observe the operation: even after a bare adoption the tracker holds a
     // rejection handler, so a late failure never becomes an unhandled rejection.
     Promise.resolve(operation).then(
@@ -476,6 +551,7 @@ export class BackgroundJobTracker {
   setProgress(jobId: string, patch: BackgroundJobProgress): boolean {
     const job = this.jobs.get(jobId);
     if (!job || job.status !== 'running') return false;
+    if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return false;
     Object.assign(job.progress, patch);
     return true;
   }
@@ -545,9 +621,10 @@ export class BackgroundJobTracker {
   }
 
   private armTimeout(job: TrackedJob, timeoutMs: number): void {
+    const delay = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
     job.timer = this.clock.setTimeout(() => {
       if (job.status !== 'running') return;
-      const elapsedMs = Math.max(0, this.clock.now() - job.startedTs);
+      const elapsedMs = Math.max(0, this.now() - job.startedTs);
       this.settle(job.jobId, {
         status: 'timed_out',
         error: `interactive hard SLA exceeded after ${elapsedMs}ms`,
@@ -556,7 +633,7 @@ export class BackgroundJobTracker {
       // Cooperative cancellation: signal the operation before running its cleanup hook.
       this.abortJob(job, 'SLA_TIMEOUT');
       this.notifyCancel(job);
-    }, Math.max(0, timeoutMs));
+    }, delay);
     job.timerArmed = true;
   }
 
@@ -570,7 +647,7 @@ export class BackgroundJobTracker {
     }
     if (patch.error !== undefined) job.error = patch.error;
     if (patch.errorCode !== undefined) job.errorCode = patch.errorCode;
-    job.elapsedMs = Math.max(0, this.clock.now() - job.startedTs);
+    job.elapsedMs = Math.max(0, this.now() - job.startedTs);
     this.clearJobTimer(job);
     job.terminalSequence = ++this.nextTerminalSequence;
     this.enforceRetention();
@@ -632,13 +709,14 @@ export class BackgroundJobTracker {
   /** Copy progress, omitting an explicitly-undefined etaMs so snapshots stay stable. */
   private progressSnapshot(progress: BackgroundJobProgress): BackgroundJobProgress {
     const copy = { ...progress };
-    if (copy.etaMs === undefined) delete copy.etaMs;
+    // Non-finite or negative eta values are dropped fail-closed from snapshots.
+    if (typeof copy.etaMs !== 'number' || !Number.isFinite(copy.etaMs) || copy.etaMs < 0) delete copy.etaMs;
     return copy;
   }
 
   private toSnapshot(job: TrackedJob): BackgroundJobSnapshot {
     const elapsedMs = job.status === 'running'
-      ? Math.max(0, this.clock.now() - job.startedTs)
+      ? Math.max(0, this.now() - job.startedTs)
       : job.elapsedMs;
     return {
       jobId: job.jobId,
