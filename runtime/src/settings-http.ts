@@ -425,7 +425,10 @@ export async function handleInframeSettingsRequest(
   }
   // #237: mirror an effective ambientTyping change to the native control plane.
   // Absent client/hook: no call and no allocation. Sync failure stays best-effort.
-  if (updatedSnapshot.settings.ambientTyping !== ambientTypingBefore) {
+  // #237: when the store live applier already acknowledged ambientTyping (the
+  // layer1-mcp path), do not issue a second control-plane call from this fallback.
+  if (updatedSnapshot.settings.ambientTyping !== ambientTypingBefore
+    && !updatedSnapshot.appliedLiveFields.includes('ambientTyping')) {
     await syncAmbientTypingControl(context, updatedSnapshot.settings.ambientTyping);
   }
   writeSettingsJson(res, 200, await buildSettingsApiResponse(context, updatedSnapshot));
