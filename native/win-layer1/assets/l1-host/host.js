@@ -14,6 +14,8 @@
       accentRgb: [112, 196, 255],
       fontScale: 1,
       lang: 'en',
+      // #237/#251/#255: optional APCA optical theme, resolved per host/component.
+      apca: { inkRgb: null, scrimRgb: null, scrimAlpha: 0, contrastLc: null, blendMode: null },
     },
   };
 
@@ -435,6 +437,129 @@
     }
     return { rgb, polarity };
   }
+  // #237/#251/#255: optional APCA host ink/scrim theme fields. They are
+  // advisory (a malformed value is ignored, never a black overwrite) and a
+  // patch carrying any APCA field replaces the whole APCA snapshot; omitted
+  // scrim fields mean "no scrim" as in the Rust layout_sync payload.
+  const APCA_BLEND_MODES = ['multiply', 'screen', 'normal'];
+  const APCA_SCRIM_MAX_ALPHA = 0.55;
+  const HOST_APCA_CSS_KEYS = [
+    '--l1-apca-ink-rgb',
+    '--l1-apca-scrim',
+    '--l1-apca-scrim-rgb',
+    '--l1-apca-scrim-alpha',
+    '--l1-optical-blend-mode',
+    '--l1-apca-contrast-lc',
+  ];
+
+  function parseApcaRgb(value) {
+    let parts = null;
+    if (Array.isArray(value) && value.length >= 3) parts = value.slice(0, 3);
+    else if (typeof value === 'string') {
+      const split = value.split(',').map((part) => part.trim());
+      if (split.length === 3) parts = split;
+    } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      parts = [value.r, value.g, value.b];
+    }
+    if (parts === null || parts.length < 3) return null;
+    const channels = [];
+    for (const part of parts) {
+      const number = typeof part === 'number' ? part : (typeof part === 'string' && part.trim() !== '' ? Number(part) : Number.NaN);
+      if (!Number.isFinite(number) || number < 0 || number > 255) return null;
+      channels.push(Math.round(number));
+    }
+    return channels;
+  }
+
+  function parseApcaAlpha(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+    return Math.min(APCA_SCRIM_MAX_ALPHA, value);
+  }
+
+  function hostApcaPatchPresent(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return false;
+    return patch.hostInkRgb !== undefined
+      || patch.hostScrimRgb !== undefined
+      || patch.hostScrimAlpha !== undefined
+      || patch.hostScrim !== undefined
+      || patch.hostContrastLc !== undefined
+      || patch.hostOpticalBlendMode !== undefined;
+  }
+
+  function resolveHostApcaThemePatch(patch) {
+    const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    const inkRgb = source.hostInkRgb === undefined ? null : parseApcaRgb(source.hostInkRgb);
+    let scrimRgb = source.hostScrimRgb === undefined ? null : parseApcaRgb(source.hostScrimRgb);
+    let scrimAlpha = source.hostScrimAlpha === undefined ? null : parseApcaAlpha(source.hostScrimAlpha);
+    // Accept the compact token (#255 map) as well as the flattened #251 fields.
+    if (source.hostScrim !== undefined && source.hostScrim !== null) {
+      const raw = source.hostScrim;
+      let candidateRgb = null;
+      let candidateAlpha = null;
+      if (Array.isArray(raw) && raw.length >= 4) {
+        candidateRgb = parseApcaRgb(raw.slice(0, 3));
+        candidateAlpha = parseApcaAlpha(raw[3]);
+      } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        candidateRgb = parseApcaRgb(raw.rgb ?? raw.color ?? raw);
+        candidateAlpha = parseApcaAlpha(raw.alpha ?? raw.opacity);
+      }
+      if (scrimRgb === null) scrimRgb = candidateRgb;
+      if (scrimAlpha === null) scrimAlpha = candidateAlpha;
+    }
+    const scrim = scrimRgb !== null && scrimAlpha !== null && scrimAlpha > 0
+      ? { rgb: scrimRgb, alpha: scrimAlpha }
+      : null;
+    const contrastLc = typeof source.hostContrastLc === 'number' && Number.isFinite(source.hostContrastLc)
+      ? source.hostContrastLc
+      : null;
+    let blendMode = APCA_BLEND_MODES.includes(source.hostOpticalBlendMode) ? source.hostOpticalBlendMode : null;
+    if (blendMode === null && inkRgb !== null) {
+      if (contrastLc !== null && contrastLc !== 0) {
+        blendMode = contrastLc > 0 ? 'multiply' : 'screen';
+      } else {
+        let polarity = source.hostPolarity === 'light' || source.hostPolarity === 'dark' ? source.hostPolarity : null;
+        if (polarity === null && source.hostBgRgb !== undefined) {
+          const background = parseRgb(source.hostBgRgb);
+          if (background !== null) polarity = polarityForRgb(background);
+        }
+        if (polarity === 'light') blendMode = 'multiply';
+        else if (polarity === 'dark') blendMode = 'screen';
+      }
+    }
+    return {
+      inkRgb: inkRgb,
+      contrastLc: contrastLc,
+      scrimRgb: scrim ? scrim.rgb : null,
+      scrimAlpha: scrim ? scrim.alpha : 0,
+      blendMode: blendMode,
+    };
+  }
+
+  function hostApcaCssVariables(apca) {
+    const vars = {};
+    if (!apca) return vars;
+    if (apca.inkRgb) vars['--l1-apca-ink-rgb'] = apca.inkRgb.join(', ');
+    if (apca.scrimRgb && apca.scrimAlpha > 0) {
+      vars['--l1-apca-scrim'] = 'rgba(' + apca.scrimRgb.join(', ') + ', ' + apca.scrimAlpha + ')';
+      vars['--l1-apca-scrim-rgb'] = apca.scrimRgb.join(', ');
+      vars['--l1-apca-scrim-alpha'] = String(apca.scrimAlpha);
+    }
+    if (apca.blendMode) vars['--l1-optical-blend-mode'] = apca.blendMode;
+    if (apca.contrastLc !== null && apca.contrastLc !== undefined) {
+      vars['--l1-apca-contrast-lc'] = String(apca.contrastLc);
+    }
+    return vars;
+  }
+
+  function applyHostApcaThemeVars(style, apca) {
+    if (!style || typeof style.setProperty !== 'function') return;
+    const vars = hostApcaCssVariables(apca);
+    for (const key of HOST_APCA_CSS_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(vars, key)) style.setProperty(key, vars[key]);
+      else if (typeof style.removeProperty === 'function') style.removeProperty(key);
+      else style.setProperty(key, '');
+    }
+  }
   // </l1-contrast-pure>
 
   function hostLanguageTag(value) {
@@ -452,13 +577,41 @@
     const accentRgb = normalizeRgb(theme.accentRgb ?? styleTheme.accentRgb ?? state.theme.accentRgb, state.theme.accentRgb);
     const fontScale = clamp(Number(theme.fontScale ?? state.theme.fontScale) || 1, 0.75, 1.5);
     const language = hostLanguageTag(theme.lang ?? theme.language ?? theme.locale) ?? state.theme.lang;
-    state.theme = { hostBgRgb, polarity: polarity === 'light' ? 'light' : 'dark', accentRgb, fontScale, lang: language };
+    // #237/#251/#255: a theme with APCA fields replaces the APCA snapshot; a
+    // new sampled background without them must not keep a stale ink/scrim.
+    const apcaSource = [theme, styleTheme, isPlainObject(theme.tokens) ? theme.tokens : null]
+      .find((candidate) => candidate && hostApcaPatchPresent(candidate));
+    const backgroundThemeChanged = theme.hostBgRgb !== undefined || theme.hostBackgroundRgb !== undefined
+      || theme.backgroundRgb !== undefined || styleTheme.backgroundRgb !== undefined
+      || theme.hostPolarity !== undefined || theme.polarity !== undefined;
+    let apca = state.theme.apca;
+    if (apcaSource) {
+      const resolvedApca = resolveHostApcaThemePatch(apcaSource);
+      apca = {
+        inkRgb: resolvedApca.inkRgb,
+        scrimRgb: resolvedApca.scrimRgb,
+        scrimAlpha: resolvedApca.scrimAlpha,
+        contrastLc: resolvedApca.contrastLc,
+        blendMode: resolvedApca.blendMode,
+      };
+    } else if (backgroundThemeChanged) {
+      apca = { inkRgb: null, scrimRgb: null, scrimAlpha: 0, contrastLc: null, blendMode: null };
+    }
+    state.theme = {
+      hostBgRgb,
+      polarity: polarity === 'light' ? 'light' : 'dark',
+      accentRgb,
+      fontScale,
+      lang: language,
+      apca,
+    };
     const rootEl = document.documentElement;
     if (language) rootEl.lang = language;
     rootEl.style.setProperty('--host-bg-rgb', hostBgRgb.join(', '));
     rootEl.style.setProperty('--host-polarity', state.theme.polarity);
     rootEl.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
     rootEl.style.setProperty('--l1-font-scale', String(fontScale));
+    applyHostApcaThemeVars(rootEl.style, state.theme.apca);
     rootEl.dataset.polarity = state.theme.polarity;
     if (options.rerender) renderAll();
   }
@@ -491,6 +644,10 @@
     if (style.textRgb !== undefined) {
       element.style.setProperty('--l1-ink-rgb', normalizeRgb(style.textRgb, state.theme.polarity === 'light' ? [22, 28, 38] : [242, 247, 255]).join(', '));
     }
+    // #237/#251/#255: re-render keeps the per-component APCA snapshot persisted
+    // by layout_sync. The CSS variables stay independent of --l1-ink-rgb, so
+    // explicit style.textRgb still wins where it was supplied.
+    applyHostApcaThemeVars(element.style, resolveHostApcaThemePatch(host));
     const fontScale = Number(host.fontScale ?? component.fontScale);
     if (Number.isFinite(fontScale)) element.style.setProperty('--l1-font-scale', String(clamp(fontScale, 0.75, 1.5)));
   }
@@ -2179,6 +2336,52 @@
     return { label: label, domain: domain, url: href };
   }
 
+  function visualCitationDocumentId(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    if (!text || text.length > 200 || /[\u0000-\u001f\u007f]/.test(text)) return '';
+    return text;
+  }
+
+  function visualCitationBbox(value) {
+    let x;
+    let y;
+    let width;
+    let height;
+    if (Array.isArray(value) && value.length === 4) {
+      x = value[0]; y = value[1]; width = value[2]; height = value[3];
+    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+      x = value.x ?? value.left;
+      y = value.y ?? value.top;
+      width = value.width ?? value.w;
+      height = value.height ?? value.h;
+    }
+    if (![x, y, width, height].every((part) => typeof part === 'number' && Number.isFinite(part))) return null;
+    if (width <= 0 || height <= 0) return null;
+    return { x: x, y: y, width: width, height: height };
+  }
+
+  /**
+   * Optional #247 citation target, carried either at the payload top level
+   * (documentId/page/bbox) or under the optional "anchor" member. All three
+   * fields are required before an inline focus marker is rendered; malformed
+   * targets fail closed and simply leave the existing figure without a marker.
+   */
+  function visualCitationAnchor(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const candidates = [];
+    if (payload.anchor && typeof payload.anchor === 'object' && !Array.isArray(payload.anchor)) candidates.push(payload.anchor);
+    if (payload.citationAnchor && typeof payload.citationAnchor === 'object' && !Array.isArray(payload.citationAnchor)) candidates.push(payload.citationAnchor);
+    candidates.push(payload);
+    for (const candidate of candidates) {
+      const documentId = visualCitationDocumentId(candidate.documentId ?? candidate.document_id);
+      const page = Number.isSafeInteger(candidate.page) && candidate.page > 0 ? candidate.page : null;
+      const bbox = visualCitationBbox(candidate.bbox);
+      if (documentId && page !== null && bbox) return { documentId: documentId, page: page, bbox: bbox };
+    }
+    return null;
+  }
+
   function visualCitationMeta(payload) {
     if (!payload || typeof payload !== 'object') return null;
     if (payload.kind !== 'inline_visual_citation' || payload.version !== 1) return null;
@@ -2191,7 +2394,8 @@
     const alt = visualCitationText(payload.image.alt, 300) || title || text.slice(0, 300).trim() || VISUAL_CITATION_FALLBACK_ALT;
     const source = visualCitationSource(payload.source);
     if (source === undefined) return null;
-    return {
+    const anchor = visualCitationAnchor(payload);
+    const meta = {
       imageSrc: image.dataUrl,
       imageMimeType: image.mimeType,
       imageBytes: image.byteLength,
@@ -2204,6 +2408,10 @@
       sourceUrl: source && source.url ? source.url : '',
       opticalBlend: payload.opticalBlend !== false,
     };
+    // Keep the legacy meta shape byte-for-byte for payloads without a target;
+    // the optional anchor appears only when all three locator fields validate.
+    if (anchor) meta.anchor = anchor;
+    return meta;
   }
   // </l1-visual-citation-pure>
 
@@ -2246,8 +2454,42 @@
       }
       caption.appendChild(attribution);
     }
+    if (meta.anchor) {
+      const anchorButton = el('button', 'l1-citation-anchor', '↗');
+      anchorButton.type = 'button';
+      anchorButton.dataset.citationAnchor = '1';
+      anchorButton.setAttribute('aria-label', '定位引用：第 ' + meta.anchor.page + ' 页');
+      const focusCitation = () => sendCitationFocusEvent(component, meta.anchor);
+      anchorButton.addEventListener('click', (event) => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        focusCitation();
+      });
+      anchorButton.addEventListener('pointerenter', focusCitation);
+      anchorButton.addEventListener('pointerdown', (event) => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      });
+      caption.appendChild(anchorButton);
+    }
     if (caption.childNodes.length) wrap.appendChild(caption);
     return wrap;
+  }
+
+  // #247 citation anchor: one structured interaction on the existing IPC
+  // channel. No document fetch, no popup and no programmatic focus move.
+  function sendCitationFocusEvent(component, anchor) {
+    if (!anchor || typeof anchor !== 'object') return false;
+    const bbox = anchor.bbox;
+    if (!bbox || typeof bbox !== 'object') return false;
+    const payload = {
+      event: 'citation_focus',
+      documentId: String(anchor.documentId),
+      page: anchor.page,
+      bbox: { x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height },
+    };
+    const cardId = component && typeof component.id === 'string' && component.id ? component.id : 'visual-citation';
+    sendUiEvent(cardId, 'citation_focus', { ...payload, data: payload });
+    return true;
   }
 
   function renderMathInto(wrap, tex, displayMode) {
@@ -4833,10 +5075,13 @@
           component.__visibleCssRects = undefined;
         }
       }
-      // hostBgRgb/hostPolarity are optional per-patch fields (upgrade B); the page
-      // keeps working without them — stored for the theme adapter to consume.
-      if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined) {
+      // hostBgRgb/hostPolarity and optional APCA ink/scrim fields (#251/#255)
+      // are per-patch. A patch carrying any theme field is a full snapshot:
+      // omitted APCA fields (e.g. the scrim trio at alpha 0) clear the previous
+      // snapshot rather than leaving stale ink/scrim on the component.
+      if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined || hostApcaPatchPresent(patch)) {
         const theme = resolveHostThemePatch(patch);
+        const apca = resolveHostApcaThemePatch(patch);
         // Live paper-color tracking (issue #91): replace_in_place surfaces must
         // fuse with the underlying document — push the daemon-sampled ambient
         // color straight onto the component so the opaque backdrop tracks the
@@ -4852,13 +5097,29 @@
           node.dataset.polarity = theme.polarity;
           node.dataset.hostPolarity = theme.polarity;
         }
+        applyHostApcaThemeVars(node.style, apca);
         // Persist the sampled theme on the component so an interaction re-render
-        // (mountComponent) keeps fusing with the same paper color/polarity.
+        // (mountComponent) keeps fusing with the same paper color/polarity and
+        // the same #251/#255 APCA ink/scrim/optical blend snapshot.
         if (component) {
           const host = isPlainObject(component.host) ? component.host : {};
           if (theme.rgb !== null) host.hostBgRgb = theme.rgb.join(', ');
           if (theme.polarity !== null) host.hostPolarity = theme.polarity;
-          if (theme.rgb !== null || theme.polarity !== null) component.host = host;
+          if (apca.inkRgb !== null) host.hostInkRgb = apca.inkRgb.slice();
+          else delete host.hostInkRgb;
+          if (apca.scrimRgb !== null && apca.scrimAlpha > 0) {
+            host.hostScrimRgb = apca.scrimRgb.slice();
+            host.hostScrimAlpha = apca.scrimAlpha;
+          } else {
+            delete host.hostScrimRgb;
+            delete host.hostScrimAlpha;
+          }
+          if (apca.contrastLc !== null) host.hostContrastLc = apca.contrastLc;
+          else delete host.hostContrastLc;
+          if (apca.blendMode !== null) host.hostOpticalBlendMode = apca.blendMode;
+          else delete host.hostOpticalBlendMode;
+          delete host.hostScrim;
+          component.host = host;
         }
       }
     }

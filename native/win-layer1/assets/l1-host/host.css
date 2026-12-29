@@ -13,6 +13,12 @@
   --l1-hairline-opacity: .11;
   --l1-surface-opacity: .22;
   --l1-surface-strong-opacity: .34;
+  /* #237/#251/#255: optional APCA optical tokens (JS supplies ink only when present). */
+  --l1-apca-scrim: transparent;
+  --l1-apca-scrim-rgb: 0, 0, 0;
+  --l1-apca-scrim-alpha: 0;
+  --l1-optical-blend-mode: normal;
+  --l1-apca-contrast-lc: 0;
   /* Round75: offline Windows font stacks; zero external URLs/CDN. */
   --l1-font-sans: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --l1-font-mono: "Cascadia Mono", Consolas, "Courier New", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", monospace;
@@ -1418,3 +1424,156 @@ input:focus-visible,
   text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
 }
 .l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
+
+/* #237/#251/#255: APCA adaptive ink. The JS theme adapter writes
+   --l1-apca-ink-rgb / --l1-apca-scrim / --l1-optical-blend-mode on a component
+   when the daemon sends hostInkRgb/hostScrim/hostOpticalBlendMode. Every use
+   falls back to the existing polarity ink, never paints a card box or border,
+   and only changes text, chart and table ink + its soft halo. */
+.l1-component {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+  mix-blend-mode: var(--l1-optical-blend-mode, normal);
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .30), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-body-text,
+.l1-quiz-option,
+.l1-html-fragment {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .88);
+}
+.l1-muted {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), var(--l1-muted-opacity));
+}
+.l1-body-text strong,
+.l1-body-text b,
+.l1-quiz-option:hover,
+.l1-quiz-option.is-selected,
+.l1-quiz-option.is-selected .l1-option-key,
+.l1-nav:hover,
+.l1-submit:hover,
+.l1-hint-toggle:hover,
+.l1-chart-value,
+.l1-table-search,
+.l1-math,
+.l1-math-fallback,
+.l1-math-fallback[data-math-status],
+.l1-ink-block,
+.l1-spatial-feedback input {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+}
+.l1-quiz-count,
+.l1-quiz-score,
+.l1-visual-citation,
+.l1-visual-citation .l1-figure-caption {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .72);
+}
+.l1-quiz-question,
+.l1-table [contenteditable="true"][data-edit-state="invalid"],
+.l1-table [contenteditable="true"][aria-invalid="true"] {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .94);
+}
+.l1-quiz-feedback { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .70); }
+.l1-visual-citation .l1-visual-title { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .92); }
+.l1-visual-citation .l1-visual-caption-text { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .66); }
+.l1-visual-citation .l1-visual-source { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .55); }
+.l1-visual-citation .l1-visual-domain { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .45); }
+.l1-visual-citation .l1-visual-source-link {
+  text-decoration-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .25);
+}
+.l1-figure-caption { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .62); }
+.l1-chart-label { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .64); }
+.l1-table-search { border-bottom-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .14); }
+.l1-table-search::placeholder { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .42); }
+.l1-table th { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .61); }
+.l1-table td {
+  border-top-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .075);
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .84);
+}
+.l1-table-empty { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .52); }
+.l1-chart-grid { stroke: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .075); }
+.l1-chart-axis-label { fill: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .52); }
+.l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))); }
+.l1-quiz-hint { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78); }
+.l1-nav,
+.l1-submit,
+.l1-hint-toggle { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78); }
+.l1-option-state { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .54); }
+.l1-chart-kpi {
+  text-shadow: 0 0 18px rgba(var(--host-bg-rgb), .45), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-table-wrap {
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .34), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-figure-caption {
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .45), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-math { text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .40), 0 0 12px var(--l1-apca-scrim); }
+.l1-math-fallback {
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35), 0 0 12px var(--l1-apca-scrim);
+}
+
+/* #247 inline visual citation anchor: one quiet text-only focus marker. No
+   panel fill, border, shadow or popup; it only emits the existing interaction
+   channel payload. */
+.l1-citation-anchor {
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0 2px;
+  margin-inline-start: 4px;
+  min-width: 18px;
+  background: transparent;
+  box-shadow: none;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  font: inherit;
+  font-size: .86em;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: .01em;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  text-decoration-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .36);
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: .86;
+  transition: opacity .14s ease, color .14s ease;
+}
+.l1-citation-anchor:hover,
+.l1-citation-anchor:focus-visible {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+  opacity: 1;
+}
+
+/* #237: APCA optical blending is static; reduced-motion removes the only new
+   transition and never changes the blend choice. */
+@media (prefers-reduced-motion: reduce) {
+  .l1-citation-anchor { transition: none !important; }
+}
+#l1-root.l1-reduced-motion .l1-citation-anchor { transition: none !important; }
+
+/* #237: forced-colors wins over the APCA custom properties, including inline
+   values, so system CanvasText/Highlight colors and focus outlines remain. */
+@media (forced-colors: active) {
+  :root,
+  .l1-component {
+    --l1-apca-ink-rgb: initial !important;
+    --l1-apca-scrim: transparent !important;
+    --l1-apca-scrim-rgb: 0, 0, 0 !important;
+    --l1-apca-scrim-alpha: 0 !important;
+    --l1-optical-blend-mode: normal !important;
+  }
+  .l1-component {
+    text-shadow: none !important;
+    mix-blend-mode: normal !important;
+  }
+  .l1-citation-anchor {
+    color: ButtonText !important;
+    text-decoration-color: ButtonText !important;
+    text-shadow: none !important;
+  }
+  .l1-chart-axis-label,
+  .l1-chart-tooltip { fill: CanvasText !important; }
+  .l1-chart-grid { stroke: CanvasText !important; }
+  .l1-table td { border-top-color: GrayText !important; }
+  .l1-table-search { border-bottom-color: GrayText !important; }
+}
