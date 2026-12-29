@@ -107,8 +107,11 @@ export class OneEuroFilter2D {
     return 1 / (1 + tau / dtSec);
   }
 
-  filter(x: number, y: number, ts: TimestampMs): Point {
-    if (this.prevX === null || this.prevY === null || this.prevTs === null || ts <= this.prevTs) {
+  filter(x: number, y: number, ts: TimestampMs): Point | null {
+    // Fail closed on non-finite coordinates or timestamps: they must never enter
+    // the filter state (a single NaN would poison every later filtered sample).
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(ts)) return null;
+    if (this.prevX === null || this.prevY === null || this.prevTs === null) {
       this.prevX = x;
       this.prevY = y;
       this.prevDx = 0;
@@ -116,6 +119,9 @@ export class OneEuroFilter2D {
       this.prevTs = ts;
       return { x, y };
     }
+    // Zero/negative dt or a rolled-back timestamp: ignore the sample and keep the
+    // last stable filtered state instead of resetting or dividing by zero.
+    if (ts <= this.prevTs) return null;
     const dtSec = Math.max(1e-4, (ts - this.prevTs) / 1000);
     const ad = this.alpha(this.dCutoff, dtSec);
     const dx = (x - this.prevX) / dtSec;
@@ -268,6 +274,8 @@ export class IdtFixationDetector {
   private sumConf = 0;
   private firstTs: TimestampMs = 0;
   private lastTs: TimestampMs = 0;
+  /** Monotonic high-water timestamp for accepted samples; reset() starts a new epoch. */
+  private lastSeenTs: TimestampMs = Number.NEGATIVE_INFINITY;
   private readonly aci: AdaptiveConformalThreshold | null;
 
   constructor(
@@ -299,6 +307,11 @@ export class IdtFixationDetector {
   }
 
   push(x: number, y: number, conf: number, ts: TimestampMs): Fixation | null {
+    // Fail closed on malformed sample values and out-of-order/duplicate timestamps:
+    // leave the in-progress window and ACI calibration state untouched.
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(conf) || !Number.isFinite(ts)) return null;
+    if (ts <= this.lastSeenTs) return null;
+    this.lastSeenTs = ts;
     if (this.count === 0) {
       this.startWindow(x, y, conf, ts);
       return null;
@@ -339,6 +352,7 @@ export class IdtFixationDetector {
   /** Clear the in-progress window and deterministic adaptive calibration state. */
   reset(): void {
     this.count = 0;
+    this.lastSeenTs = Number.NEGATIVE_INFINITY;
     this.minX = 0;
     this.maxX = 0;
     this.minY = 0;
@@ -533,6 +547,8 @@ const DEFAULT_SCROLL_BLOCKAGE_DWELL_MS = 2_500;
 const SCROLL_EVIDENCE_TTL_MS = 10_000;
 /** Scroll activity within this window suppresses the pointer fallback. */
 const SCROLL_ACTIVE_WINDOW_MS = 750;
+/** Upper bound for a deictic utterance phrase accepted into the deictic ring. */
+export const DEICTIC_PHRASE_MAX_CHARS = 512;
 const POINTER_MICRO_LOOKBACK_MS = 3_000;
 const POINTER_MICRO_MIN_SPAN_MS = 1_500;
 const POINTER_MICRO_MAX_SPREAD_PX = 18;
@@ -584,7 +600,17 @@ export class AttentionEngine {
 
   ingest(signal: AttentionSignalInput): void {
     const ts = signal.kind === 'utterance' ? signal.spokenTs : signal.ts;
-    if (Number.isFinite(ts) && (this.latestObservedTs === null || ts > this.latestObservedTs)) {
+    // Malformed timestamp/coordinate inputs are dropped before they can reach the
+    // rings, the focus resolver or the blocker heuristics (no NaN propagation).
+    if (!Number.isFinite(ts)) return;
+    if (signal.kind === 'pointer' || signal.kind === 'selection') {
+      if (!Number.isFinite(signal.x) || !Number.isFinite(signal.y)) return;
+    } else if (signal.kind === 'gaze') {
+      if (!Number.isFinite(signal.x) || !Number.isFinite(signal.y)
+        || !Number.isFinite(signal.confidence) || !Number.isFinite(signal.sigmaPx)
+        || !Number.isFinite(signal.dwellMs)) return;
+    }
+    if (this.latestObservedTs === null || ts > this.latestObservedTs) {
       this.latestObservedTs = ts;
     }
     if (signal.kind === 'pointer') {
@@ -627,6 +653,8 @@ export class AttentionEngine {
     // Expired utterance validation (issue #103/#116): a queued/late ASR revision must
     // not bind to whatever the user has since looked at or moved the pointer to.
     if (!Number.isFinite(spokenTs)) return null;
+    if (typeof phrase !== 'string') return null;
+    if (phrase.trim().length === 0 || phrase.length > DEICTIC_PHRASE_MAX_CHARS) return null;
     if (this.latestObservedTs !== null && this.latestObservedTs - spokenTs > this.windowMs) return null;
     const targetTs = spokenTs - this.eyeVoiceLeadMs;
     const allFixations = this.fixations.toArray();
@@ -1422,6 +1450,26 @@ interface SpotlightFitters {
 
 const DEFAULT_SPOTLIGHT_FITTERS: SpotlightFitters = { fitFovea, fitParafovea, fitPeriphery };
 
+const SPOTLIGHT_MAX_CANDIDATES = 1024;
+
+/**
+ * Bounded, deterministic candidate intake for the three-ring spotlight: duplicate
+ * handles are last-wins (same rule as the UIA diff) and the scan stops at 1024
+ * unique handles so an oversized node list cannot blow up per-observe work.
+ */
+function dedupeSpotlightCandidates(candidates: readonly SceneCandidate[]): SceneCandidate[] {
+  if (candidates.length === 0) return candidates as SceneCandidate[];
+  const byId = new Map<string, SceneCandidate>();
+  for (const candidate of candidates) {
+    if (byId.size >= SPOTLIGHT_MAX_CANDIDATES) break;
+    if (candidate === null || typeof candidate !== 'object') continue;
+    if (typeof candidate.id !== 'string' || candidate.id.length === 0) continue;
+    if (typeof candidate.kind !== 'string') continue;
+    byId.set(candidate.id, candidate);
+  }
+  return [...byId.values()];
+}
+
 /**
  * `fitters` is an optional test seam only; production callers get the weighted
  * incremental fitFovea/fitParafovea/fitPeriphery implementation by default.
@@ -1432,7 +1480,7 @@ export function buildAttentionSpotlight(
 ): AttentionSpotlight {
   const total = normalizeSpotlightBudget(input.tokenBudget);
   const budget = splitSpotlightBudget(total);
-  const candidates = input.candidates ?? [];
+  const candidates = dedupeSpotlightCandidates(input.candidates ?? []);
   const visualSamples = input.visualSamples ?? [];
   const uiEvents = input.uiEvents ?? [];
   const spatialObjects = input.spatialObjects ?? [];
@@ -1450,7 +1498,7 @@ export function buildAttentionSpotlight(
   }
   const mainGroup = input.hwnd !== undefined ? groups.find((group) => group.hwnd === input.hwnd) : undefined;
   const windowBox = windowCandidate?.box ?? mainGroup?.windowBox;
-  const windowTitle = input.windowTitle ?? windowCandidate?.label ?? mainGroup?.title;
+  const windowTitle = input.windowTitle ?? (windowCandidate ? normalizeUiaLabel(windowCandidate.label) : undefined) ?? mainGroup?.title;
   const windowApp = mainGroup?.app;
   const hwnd = input.hwnd ?? mainGroup?.hwnd;
   const margins = computeFreeMargins(windowBox, windowCandidate?.id, candidates, visualSamples);
@@ -1495,7 +1543,7 @@ export function buildAttentionSpotlight(
         controls.push({
           id: candidate.id,
           role,
-          name: candidate.label,
+          name: normalizeUiaLabel(candidate.label),
           supportedPatterns: patterns,
           box: candidate.box,
           ...untrustedFlag,
@@ -1508,7 +1556,7 @@ export function buildAttentionSpotlight(
         // landmark slots can survive the later slice; skip allocating the rest.
         if (hasFocusPoint || landmarkPool.length < 5) {
           landmarkPool.push({
-            landmark: { id: candidate.id, role, label: candidate.label, box: candidate.box },
+            landmark: { id: candidate.id, role, label: normalizeUiaLabel(candidate.label), box: candidate.box },
             distance,
             prior: candidate.prior ?? 0.5,
           });
@@ -1640,18 +1688,32 @@ export function buildAttentionSpotlight(
 export function buildUiaDiffSnapshot(candidates: readonly SceneCandidate[]): UiaDiffNode[] {
   const nodes: UiaDiffNode[] = [];
   for (const candidate of candidates) {
-    if (!candidate.kind.startsWith('uia.')) continue;
+    // Bounded snapshot: at most 512 UIA nodes (the native observe maxUiaNodes cap).
+    if (nodes.length >= UIA_DIFF_MAX_NODES) break;
+    if (candidate === null || typeof candidate !== 'object') continue;
+    if (typeof candidate.kind !== 'string' || !candidate.kind.startsWith('uia.')) continue;
+    if (typeof candidate.id !== 'string') continue;
     nodes.push({
       handle: candidate.id,
       kind: candidate.kind,
-      label: candidate.label,
+      label: normalizeUiaLabel(candidate.label),
       box: candidate.box,
-      ...(candidate.text !== undefined ? { text: candidate.text } : {}),
+      ...(candidate.text !== undefined ? { text: normalizeUiaLabel(candidate.text) } : {}),
       ...(candidate.prior !== undefined ? { prior: candidate.prior } : {}),
     });
   }
   nodes.sort((a, b) => (a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0));
   return nodes;
+}
+
+/** Bounded UIA snapshot size (mirrors the native observe `maxUiaNodes: 512` cap). */
+export const UIA_DIFF_MAX_NODES = 512;
+
+/** Deterministic label normalization for untrusted/malformed UIA labels. */
+function normalizeUiaLabel(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try { return String(value); } catch { return ''; }
 }
 
 const UI_DIFF_TEXT_ENCODER = new TextEncoder();
@@ -1855,6 +1917,7 @@ export class ExternalGazeStreamAdapter {
     const filtered = this.upstreamProcessed
       ? { x: pxX, y: pxY }
       : this.filter.filter(pxX, pxY, sample.tsMs);
+    if (filtered === null) return false;
 
     if (
       this.dwellAnchor === null ||
