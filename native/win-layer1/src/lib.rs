@@ -15,6 +15,7 @@ pub mod document;
 pub mod document_text;
 pub mod marching_squares;
 pub mod monitors;
+pub mod bg_sampler;
 pub mod bitblt_capture;
 pub mod capture_stream;
 pub mod spatial_ink;
