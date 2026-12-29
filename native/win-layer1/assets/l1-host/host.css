@@ -1139,11 +1139,14 @@ input:focus-visible,
   position: absolute;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
+  gap: 4px;
+  padding: 2px 4px;
   background: transparent;
   border: 0;
   border-radius: 6px;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   white-space: nowrap;
   pointer-events: auto;
 }
@@ -1163,6 +1166,12 @@ input:focus-visible,
 .l1-spatial-toolbar button:hover,
 .l1-spatial-feedback button:hover { background: rgba(var(--l1-accent-rgb), .16); }
 .l1-spatial-toolbar button.is-active { color: rgb(var(--l1-accent-rgb)); }
+
+/* #156: the action bar is text-only optical chrome: no panel fill, no blur.
+   Both actions inherit the host polarity ink; Clear stays quieter at rest. */
+.l1-spatial-toolbar .l1-spatial-delete { font-weight: 600; }
+.l1-spatial-toolbar .l1-spatial-clear { color: rgba(var(--l1-ink-rgb), .72); }
+.l1-spatial-toolbar .l1-spatial-clear:hover { color: rgba(var(--l1-ink-rgb), .95); }
 
 .l1-spatial-hint {
   font-size: 10px;

@@ -2366,6 +2366,7 @@
 
   function clearComponents() {
     if (componentDrag) cancelComponentDrag();
+    spatialCloseFeedback();
     state.components.clear();
     state.quiz.clear();
     state.table.clear();
@@ -2377,7 +2378,6 @@
     spatial.pins = [];
     spatial.annotating = false;
     spatial.pinTargetId = null;
-    spatial.feedback = null;
     spatial.marquee = null;
     spatial.resize = null;
     spatial.adjust = null;
@@ -2985,6 +2985,69 @@
       annotations: (Array.isArray(annotations) ? annotations : []).map((entry, index) => ({ index: index, ...(entry || {}) })),
     };
   }
+
+  // Shared copies of bounds / delete / regenerate payloads. These stay in the
+  // pure block so the event contracts are testable without a DOM.
+  function spatialBoundsCopy(bounds) {
+    return {
+      x: Number(bounds && bounds.x) || 0,
+      y: Number(bounds && bounds.y) || 0,
+      width: Number(bounds && bounds.width) || 0,
+      height: Number(bounds && bounds.height) || 0,
+    };
+  }
+
+  function spatialOverlayDeletedPayload(items) {
+    const normalized = [];
+    for (const item of (Array.isArray(items) ? items : [])) {
+      if (!item) continue;
+      const rawId = item.elementId !== undefined ? item.elementId : item.id;
+      const id = String(rawId === undefined || rawId === null ? '' : rawId);
+      if (!id) continue;
+      normalized.push({
+        id: id,
+        elementId: id,
+        kind: String(item.kind === undefined || item.kind === null ? 'unknown' : item.kind),
+        bounds: spatialBoundsCopy(item.bounds),
+      });
+    }
+    let union = null;
+    for (const item of normalized) {
+      const b = item.bounds;
+      if (!union) { union = { ...b }; continue; }
+      const left = Math.min(union.x, b.x);
+      const top = Math.min(union.y, b.y);
+      const right = Math.max(union.x + union.width, b.x + b.width);
+      const bottom = Math.max(union.y + union.height, b.y + b.height);
+      union = { x: left, y: top, width: right - left, height: bottom - top };
+    }
+    return { ids: normalized.map((item) => item.id), bounds: union, items: normalized };
+  }
+
+  function spatialOverlayRegeneratePayload(id, feedback, bounds) {
+    const elementId = String(id === undefined || id === null ? '' : id);
+    const text = String(feedback === undefined || feedback === null ? '' : feedback).trim();
+    if (!elementId || !text) return null;
+    return { id: elementId, feedback: text, bounds: spatialBoundsCopy(bounds) };
+  }
+
+  function spatialFeedbackKeyAction(key) {
+    const name = String(key || '').toLowerCase();
+    if (name === 'enter' || name === 'return') return 'submit';
+    if (name === 'escape' || name === 'esc') return 'dismiss';
+    return 'none';
+  }
+
+  function spatialFeedbackPlacement(cssBounds, viewportWidth, viewportHeight) {
+    const width = Number(viewportWidth) || 0;
+    const height = Number(viewportHeight) || 0;
+    const left = Number(cssBounds && cssBounds.x) || 0;
+    const top = Number(cssBounds && cssBounds.y) || 0;
+    return {
+      left: Math.max(4, Math.min(Math.max(4, width - 280), left)),
+      top: Math.max(4, Math.min(Math.max(4, height - 32), top)),
+    };
+  }
   // </l1-spatial-pure>
 
   function spatialUnionRect(a, b) {
@@ -3143,7 +3206,9 @@
     }
     const toolbar = el('div', 'l1-spatial-toolbar');
     positionSpatialToolbar(toolbar, union);
-    const deleteButton = el('button', 'l1-spatial-delete', spatial.selected.size > 1 ? 'Delete ' + spatial.selected.size : 'Delete');
+    toolbar.setAttribute('role', 'toolbar');
+    toolbar.setAttribute('aria-label', 'Selection actions');
+    const deleteButton = el('button', 'l1-spatial-delete', spatial.selected.size > 1 ? 'Delete selected (' + spatial.selected.size + ')' : 'Delete selected');
     deleteButton.type = 'button';
     deleteButton.dataset.hitAction = 'spatial_delete';
     deleteButton.addEventListener('click', (event) => {
@@ -3152,6 +3217,15 @@
       spatialDeleteSelection();
     });
     toolbar.appendChild(deleteButton);
+    const clearButton = el('button', 'l1-spatial-clear', 'Clear selection');
+    clearButton.type = 'button';
+    clearButton.dataset.hitAction = 'spatial_clear_selection';
+    clearButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      spatialSetSelection([], 'replace');
+    });
+    toolbar.appendChild(clearButton);
     if (spatial.selected.size === 1) {
       const pinButton = el('button', 'l1-spatial-pin-toggle' + (spatial.annotating ? ' is-active' : ''), spatial.annotating ? 'Done pinning' : 'Pin');
       pinButton.type = 'button';
@@ -3263,6 +3337,7 @@
     if (!spatial.selected.size) return;
     const ids = [...spatial.selected];
     const items = [];
+    let feedbackAnchor = null;
     for (const id of ids) {
       const component = state.components.get(id);
       const bounds = spatialElementBounds(id);
@@ -3271,6 +3346,14 @@
     }
     if (!items.length) return;
     const feedbackItem = items.length === 1 ? items[0] : null;
+    if (feedbackItem) {
+      const node = spatialComponentNode(feedbackItem.elementId);
+      if (node) {
+        const rect = node.getBoundingClientRect();
+        feedbackAnchor = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      }
+    }
+    const overlayDeleted = spatialOverlayDeletedPayload(items);
     spatial.selected = new Set();
     spatial.baseline.clear();
     for (const item of items) removeComponent(item.elementId);
@@ -3279,19 +3362,28 @@
     spatial.annotating = false;
     spatialSelectionChanged();
     sendSpatialEvent('spatial_delete', items[0].elementId, { elementIds: ids, items: items, feedback: '' });
-    if (feedbackItem) spatialShowFeedback(feedbackItem.elementId, feedbackItem.bounds);
+    if (overlayDeleted.ids.length) {
+      sendSpatialEvent('overlay_deleted', items[0].elementId, overlayDeleted);
+    }
+    if (feedbackItem) spatialShowFeedback(feedbackItem.elementId, feedbackItem.bounds, feedbackAnchor);
     queueHitReport();
   }
 
-  function spatialShowFeedback(elementId, bounds) {
+  function spatialShowFeedback(elementId, bounds, cssAnchor) {
     spatialCloseFeedback();
     const layer = spatialLayer();
     const wrap = el('div', 'l1-spatial-feedback');
+    wrap.dataset.spatialFeedbackFor = String(elementId);
     const dpr = window.devicePixelRatio || 1;
-    const cssLeft = bounds.x / dpr;
-    const cssTop = bounds.y / dpr;
-    wrap.style.left = Math.max(4, Math.min(Math.max(4, window.innerWidth - 280), cssLeft)) + 'px';
-    wrap.style.top = Math.max(4, Math.min(Math.max(4, window.innerHeight - 32), cssTop)) + 'px';
+    const anchor = cssAnchor || {
+      x: bounds.x / dpr,
+      y: bounds.y / dpr,
+      width: bounds.width / dpr,
+      height: bounds.height / dpr,
+    };
+    const placement = spatialFeedbackPlacement(anchor, window.innerWidth, window.innerHeight);
+    wrap.style.left = placement.left + 'px';
+    wrap.style.top = placement.top + 'px';
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'l1-spatial-feedback-input';
@@ -3307,11 +3399,12 @@
     dismiss.setAttribute('aria-label', 'Dismiss feedback');
     dismiss.dataset.hitAction = 'spatial_feedback_dismiss';
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
+      const intent = spatialFeedbackKeyAction(event.key);
+      if (intent === 'submit') {
         event.preventDefault();
         event.stopPropagation();
         spatialSubmitFeedback();
-      } else if (event.key === 'Escape') {
+      } else if (intent === 'dismiss') {
         event.preventDefault();
         event.stopPropagation();
         spatialCloseFeedback();
@@ -3331,7 +3424,7 @@
     wrap.appendChild(send);
     wrap.appendChild(dismiss);
     layer.appendChild(wrap);
-    spatial.feedback = { elementId: elementId, bounds: bounds, input: input, node: wrap };
+    spatial.feedback = { elementId: elementId, bounds: bounds, cssAnchor: anchor, input: input, node: wrap };
     queueHitReport();
   }
 
@@ -3350,8 +3443,10 @@
     const elementId = feedback.elementId;
     const bounds = feedback.bounds;
     spatialCloseFeedback();
-    if (!text) return;
-    sendSpatialEvent('targeted_regenerate', elementId, { elementId: elementId, bounds: bounds, feedback: text });
+    const request = spatialOverlayRegeneratePayload(elementId, text, bounds);
+    if (!request) return;
+    sendSpatialEvent('targeted_regenerate', elementId, { elementId: elementId, bounds: bounds, feedback: request.feedback });
+    sendSpatialEvent('overlay_regenerate_requested', elementId, request);
   }
 
   function spatialBeginMarquee(event) {
@@ -3720,6 +3815,11 @@
   function installSpatialHandlers() {
     window.addEventListener('pointerdown', (event) => {
       const target = event.target instanceof Element ? event.target : null;
+      // Clicking anywhere outside the inline prompt dismisses it without adding
+      // a document-level listener or stealing focus from the host.
+      if (spatial.feedback && (!target || !spatial.feedback.node.contains(target))) {
+        spatialCloseFeedback();
+      }
       const handleEl = target ? target.closest('.l1-spatial-handle') : null;
       if (handleEl) {
         beginSpatialHandleGesture(event, handleEl);
