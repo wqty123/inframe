@@ -40,7 +40,84 @@ pub const SHARED_MEMORY_METADATA_RESERVED_OFFSET: usize = 60;
 pub const SHARED_MEMORY_METADATA_BYTES: usize =
     SHARED_MEMORY_HEADER_BYTES - SHARED_MEMORY_METADATA_OFFSET;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+// ---- Round104: descriptor/name/layout validation ----
+
+/// Maximum accepted shared-memory object name length (bytes). Generated names
+/// are normally ~35-50 bytes; 256 stays comfortably below the Win32 object-name
+/// limit while rejecting attacker-sized strings.
+pub const SHARED_MEMORY_MAX_NAME_BYTES: usize = 256;
+/// Maximum accepted channel prefix length before the generated name suffix.
+pub const SHARED_MEMORY_MAX_PREFIX_BYTES: usize = 64;
+const SHARED_MEMORY_NAME_PREFIX: &str = "Local\\inframe-";
+
+fn shared_memory_name_chars_are_safe(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.')
+}
+
+/// Strict shared-memory object-name grammar: the fixed `Local\inframe-`
+/// namespace plus an ASCII identifier-ish suffix. Empty/over-long names,
+/// path separators (including an extra backslash), control characters and
+/// whitespace are rejected without echoing the rejected value.
+///
+/// Note the single namespace backslash in `Local\inframe-` is required by the
+/// mapping name produced by [`SharedMemoryBroker::publish_with_metadata`]; no
+/// other `\`/`/` or `:` is allowed anywhere.
+pub fn validate_shared_memory_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("invalid shared memory name: empty".into());
+    }
+    if name.len() > SHARED_MEMORY_MAX_NAME_BYTES {
+        return Err("invalid shared memory name: exceeds maximum length".into());
+    }
+    let Some(suffix) = name.strip_prefix(SHARED_MEMORY_NAME_PREFIX) else {
+        return Err("invalid shared memory name: must use the Local\\inframe- namespace".into());
+    };
+    if !shared_memory_name_chars_are_safe(suffix) {
+        return Err("invalid shared memory name: forbidden character".into());
+    }
+    Ok(())
+}
+
+fn validate_shared_memory_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() || prefix.len() > SHARED_MEMORY_MAX_PREFIX_BYTES {
+        return Err("invalid shared memory prefix length".into());
+    }
+    if !shared_memory_name_chars_are_safe(prefix) {
+        return Err("invalid shared memory prefix character".into());
+    }
+    Ok(())
+}
+
+/// Bytes per pixel for the two formats this daemon publishes. Unknown formats
+/// fail closed instead of guessing a stride.
+pub fn shared_memory_format_bytes_per_pixel(format: &str) -> Option<u32> {
+    match format {
+        "bgra8" => Some(4),
+        "mask8" => Some(1),
+        _ => None,
+    }
+}
+
+/// Checked row stride (`width * bytes_per_pixel`) for a tight image layout.
+pub fn checked_shared_memory_stride_bytes(width: u32, bytes_per_pixel: u32) -> Option<u64> {
+    u64::from(width).checked_mul(u64::from(bytes_per_pixel))
+}
+
+/// Checked tight payload size (`width * bytes_per_pixel * height`). Uses u64
+/// arithmetic throughout and returns None on any overflow (including the common
+/// `u32::MAX * u32::MAX * 4` overflow of a naive 32-bit multiply).
+pub fn checked_shared_memory_payload_bytes(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+) -> Option<u64> {
+    checked_shared_memory_stride_bytes(width, bytes_per_pixel)?.checked_mul(u64::from(height))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedMemoryDescriptor {
     pub name: String,
@@ -52,6 +129,80 @@ pub struct SharedMemoryDescriptor {
     pub origin_y: i32,
     pub format: String,
     pub frame_seq: u64,
+}
+
+/// Round104: validate a decoded descriptor before any consumer computes a
+/// payload layout from it. Unknown formats fail closed; width/height must be
+/// non-zero; width*bytes_per_pixel*height is checked in u64; size_bytes must
+/// cover the 64-byte header plus that geometry and fit the u32 mapping limit.
+pub fn validate_shared_memory_descriptor(descriptor: &SharedMemoryDescriptor) -> Result<(), String> {
+    validate_shared_memory_name(&descriptor.name)?;
+    if descriptor.header_bytes != SHARED_MEMORY_HEADER_BYTES as u32 {
+        return Err("invalid shared memory descriptor: headerBytes must be 64".into());
+    }
+    if descriptor.width == 0 || descriptor.height == 0 {
+        return Err("invalid shared memory descriptor: zero width or height".into());
+    }
+    let Some(bytes_per_pixel) = shared_memory_format_bytes_per_pixel(&descriptor.format) else {
+        return Err("invalid shared memory descriptor: unsupported format".into());
+    };
+    let Some(payload) = checked_shared_memory_payload_bytes(
+        descriptor.width,
+        descriptor.height,
+        bytes_per_pixel,
+    ) else {
+        return Err("invalid shared memory descriptor: geometry arithmetic overflow".into());
+    };
+    if payload > u32::MAX as u64 {
+        return Err("invalid shared memory descriptor: payload exceeds u32 header field".into());
+    }
+    let required = (SHARED_MEMORY_HEADER_BYTES as u64)
+        .checked_add(payload)
+        .ok_or_else(|| "invalid shared memory descriptor: size arithmetic overflow".to_string())?;
+    if descriptor.size_bytes < required {
+        return Err("invalid shared memory descriptor: sizeBytes is smaller than header + geometry".into());
+    }
+    if descriptor.size_bytes > u32::MAX as u64 {
+        return Err("invalid shared memory descriptor: sizeBytes exceeds the mapping limit".into());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedMemoryDescriptorWire {
+    name: String,
+    size_bytes: u64,
+    header_bytes: u32,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    format: String,
+    frame_seq: u64,
+}
+
+impl<'de> Deserialize<'de> for SharedMemoryDescriptor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = SharedMemoryDescriptorWire::deserialize(deserializer)?;
+        let descriptor = Self {
+            name: wire.name,
+            size_bytes: wire.size_bytes,
+            header_bytes: wire.header_bytes,
+            width: wire.width,
+            height: wire.height,
+            origin_x: wire.origin_x,
+            origin_y: wire.origin_y,
+            format: wire.format,
+            frame_seq: wire.frame_seq,
+        };
+        validate_shared_memory_descriptor(&descriptor)
+            .map_err(serde::de::Error::custom)?;
+        Ok(descriptor)
+    }
 }
 
 /// Generic, producer-optional frame metadata stored in the header tail `[40..64)`.
@@ -215,7 +366,8 @@ mod platform {
 
     impl OwnedSharedMemory {
         pub fn create(name: &str, size: usize) -> Result<Self, String> {
-            if size == 0 || size > u32::MAX as usize {
+            super::validate_shared_memory_name(name)?;
+            if size < super::SHARED_MEMORY_HEADER_BYTES || size > u32::MAX as usize {
                 return Err(format!("invalid shared memory size {size}"));
             }
             let mut wide = name.encode_utf16().collect::<Vec<_>>();
@@ -342,7 +494,14 @@ mod platform {
         }
 
         pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
-            if offset + bytes.len() > self.size {
+            let Some(end) = offset.checked_add(bytes.len()) else {
+                return Err(format!(
+                    "shared memory payload {} at offset {} overflows the address space",
+                    bytes.len(),
+                    offset
+                ));
+            };
+            if end > self.size {
                 return Err(format!(
                     "shared memory payload {} at offset {} exceeds mapping {}",
                     bytes.len(),
@@ -561,6 +720,19 @@ impl SharedMemoryBroker {
         payload: &[u8],
         metadata: SharedMemoryFrameMetadata,
     ) -> Result<SharedMemoryDescriptor, String> {
+        validate_shared_memory_prefix(prefix)?;
+        if width == 0 || height == 0 {
+            return Err("shared memory width and height must be non-zero".into());
+        }
+        let Some(bytes_per_pixel) = shared_memory_format_bytes_per_pixel(format) else {
+            return Err("shared memory format is unsupported".into());
+        };
+        let Some(expected_payload) = checked_shared_memory_payload_bytes(width, height, bytes_per_pixel) else {
+            return Err("shared memory geometry arithmetic overflow".into());
+        };
+        if expected_payload > u32::MAX as u64 {
+            return Err("shared memory geometry exceeds the u32 payload field".into());
+        }
         if payload.len() > u32::MAX as usize - SHARED_MEMORY_HEADER_BYTES {
             return Err("shared memory payload is too large".into());
         }
@@ -671,6 +843,7 @@ impl SharedMemoryBroker {
                             std::process::id(),
                             slots.len()
                         );
+                        validate_shared_memory_name(&name)?;
                         let memory = OwnedSharedMemory::create(&name, size)?;
                         let write_lock = std::sync::Arc::new(Mutex::new(()));
                         let slot = RingSlot {
@@ -772,6 +945,7 @@ impl SharedMemoryBroker {
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
+            validate_shared_memory_name(name)?;
             self.retire_expired();
             // Clone the Arc under the lock, copy outside it (issue #77): multi-megabyte
             // memcpy inside the mutex blocked every concurrent frame publication.
@@ -1659,5 +1833,127 @@ mod tests {
             samples >= names.len(),
             "reader must observe at least one stable snapshot per slot (got {samples})"
         );
+    }
+
+    #[test]
+    fn round104_name_and_checked_layout_helpers_fail_closed() {
+        assert!(validate_shared_memory_name("Local\\inframe-test-123-s0-g1").is_ok());
+        assert!(validate_shared_memory_name(&format!("Local\\inframe-{}-1-s0-g1", "a".repeat(200))).is_ok());
+        assert!(validate_shared_memory_name(&format!("Local\\inframe-{}", "a".repeat(300))).is_err());
+        for bad in [
+            "", "Local\\inframe-", "Local\\inframe-a/b", "Local\\inframe-a\\b",
+            "Local\\inframe-a:b", "Local\\inframe-a b", "Local\\inframe-a\nb",
+            "Local\\inframe-a\u{0000}b", "Local\\inframe-a\u{007f}b", "Global\\inframe-a",
+            "/tmp/a", "a", "Local\\inframe-a/../b",
+        ] {
+            assert!(validate_shared_memory_name(bad).is_err(), "name {bad:?}");
+        }
+        assert!(validate_shared_memory_prefix("test-meta").is_ok());
+        for bad in ["", "a/b", "a\\b", "a:b", "a\nb", "a b", "a\u{0000}b"] {
+            assert!(validate_shared_memory_prefix(bad).is_err(), "prefix {bad:?}");
+        }
+        assert!(validate_shared_memory_prefix(&"a".repeat(65)).is_err());
+        assert_eq!(shared_memory_format_bytes_per_pixel("bgra8"), Some(4));
+        assert_eq!(shared_memory_format_bytes_per_pixel("mask8"), Some(1));
+        assert_eq!(shared_memory_format_bytes_per_pixel("rgba8"), None);
+        assert_eq!(checked_shared_memory_stride_bytes(3840, 4), Some(15_360));
+        assert_eq!(checked_shared_memory_payload_bytes(3840, 2160, 4), Some(33_177_600));
+        assert_eq!(checked_shared_memory_payload_bytes(1, 1, 0), Some(0));
+        assert_eq!(checked_shared_memory_payload_bytes(u32::MAX, u32::MAX, 1), Some(u64::from(u32::MAX) * u64::from(u32::MAX)));
+        assert_eq!(checked_shared_memory_payload_bytes(u32::MAX, u32::MAX, 4), None);
+        assert_eq!(checked_shared_memory_payload_bytes(u32::MAX, 1, 4), Some(u64::from(u32::MAX) * 4));
+    }
+
+    #[test]
+    fn round104_descriptor_deserialization_rejects_malformed_names_sizes_and_geometry() {
+        let good = serde_json::json!({
+            "name": "Local\\inframe-test-123-s0-g1", "sizeBytes": 80, "headerBytes": 64,
+            "width": 2, "height": 2, "originX": -10, "originY": 20, "format": "bgra8", "frameSeq": 9
+        });
+        let descriptor: SharedMemoryDescriptor = serde_json::from_value(good.clone()).unwrap();
+        assert!(validate_shared_memory_descriptor(&descriptor).is_ok());
+        let out = serde_json::to_value(&descriptor).unwrap();
+        assert_eq!(out, good);
+        let out_text = out.to_string();
+        assert!(!out_text.contains("handle") && !out_text.contains("view"), "descriptor wire must not expose handles");
+        let mut mask_ok = good.clone();
+        mask_ok["name"] = serde_json::json!("Local\\inframe-mask8-123-s0-g1");
+        mask_ok["sizeBytes"] = serde_json::json!(128);
+        mask_ok["width"] = serde_json::json!(8);
+        mask_ok["height"] = serde_json::json!(8);
+        mask_ok["format"] = serde_json::json!("mask8");
+        assert!(serde_json::from_value::<SharedMemoryDescriptor>(mask_ok).is_ok());
+        let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
+        let mut v = good.clone(); v["width"] = serde_json::json!(0); cases.push(("zero width", v));
+        let mut v = good.clone(); v["height"] = serde_json::json!(0); cases.push(("zero height", v));
+        let mut v = good.clone(); v["headerBytes"] = serde_json::json!(63); cases.push(("wrong headerBytes", v));
+        let mut v = good.clone(); v["sizeBytes"] = serde_json::json!(79); cases.push(("too-small sizeBytes", v));
+        let mut v = good.clone(); v["sizeBytes"] = serde_json::json!(4_294_967_296u64); cases.push(("sizeBytes beyond u32", v));
+        let mut v = good.clone(); v["format"] = serde_json::json!("rgba8"); cases.push(("unknown format", v));
+        let mut v = good.clone(); v["width"] = serde_json::json!(u32::MAX); v["height"] = serde_json::json!(u32::MAX); cases.push(("geometry multiply overflow", v));
+        let mut v = good.clone(); v["width"] = serde_json::json!(4_000_000u64); v["height"] = serde_json::json!(1000); v["sizeBytes"] = serde_json::json!(u32::MAX as u64); cases.push(("payload beyond u32 field", v));
+        let mut v = good.clone(); v["width"] = serde_json::json!(-1); cases.push(("negative width", v));
+        let mut v = good.clone(); v["sizeBytes"] = serde_json::json!(-1); cases.push(("negative size", v));
+        let mut v = good.clone(); v.as_object_mut().unwrap().remove("format"); cases.push(("missing format", v));
+        for (label, payload) in cases {
+            assert!(serde_json::from_value::<SharedMemoryDescriptor>(payload).is_err(), "{label}");
+        }
+        for name in ["", "../evil", "Local\\inframe-test/evil", "Local\\inframe-test\u{0000}", "Local\\inframe-"] {
+            let mut v = good.clone(); v["name"] = serde_json::json!(name);
+            assert!(serde_json::from_value::<SharedMemoryDescriptor>(v).is_err(), "name {name:?}");
+        }
+        let mut long = good.clone();
+        long["name"] = serde_json::json!(format!("Local\\inframe-{}", "a".repeat(300)));
+        assert!(serde_json::from_value::<SharedMemoryDescriptor>(long).is_err());
+        let mut padded = good;
+        padded["sizeBytes"] = serde_json::json!(128);
+        assert!(serde_json::from_value::<SharedMemoryDescriptor>(padded).is_ok(), "padding beyond tight geometry is tolerated");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn round104_publish_rejects_invalid_names_zero_dims_bad_format_and_overflow_preserving_state() {
+        let broker = SharedMemoryBroker::new();
+        let baseline = broker.publish("test-round104", "mask8", 2, 2, 0, 0, 1, &[1u8, 2, 3, 4]).unwrap();
+        let before_count = broker.retained_count();
+        let before_bytes = broker.retained_bytes();
+        let bad_prefixes = ["", "../escape", "a/b", "a\\b", "a:b", "a\nb", "a b"];
+        for prefix in bad_prefixes {
+            assert!(broker.publish(prefix, "bgra8", 1, 1, 0, 0, 1, &[0u8; 4]).is_err(), "prefix {prefix:?}");
+        }
+        let too_long = "a".repeat(65);
+        assert!(broker.publish(&too_long, "bgra8", 1, 1, 0, 0, 1, &[0u8; 4]).is_err());
+        assert!(broker.publish("test-round104", "bgra8", 0, 1, 0, 0, 1, &[0u8; 4]).is_err());
+        assert!(broker.publish("test-round104", "bgra8", 1, 0, 0, 0, 1, &[0u8; 4]).is_err());
+        assert!(broker.publish("test-round104", "rgba8", 1, 1, 0, 0, 1, &[0u8; 4]).is_err());
+        assert!(broker.publish("test-round104", "bgra8", u32::MAX, u32::MAX, 0, 0, 1, &[0u8; 4]).is_err());
+        assert!(broker.publish("test-round104", "bgra8", 4_000_000, 1000, 0, 0, 1, &[0u8; 4]).is_err());
+        assert_eq!(broker.retained_count(), before_count, "denials must not evict retained slots");
+        assert_eq!(broker.retained_bytes(), before_bytes);
+        assert!(broker.read(&baseline.name).unwrap().is_some());
+        assert!(broker.read("../not-a-name").is_err());
+        assert!(broker.read("").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn round104_owned_mapping_rejects_bad_names_subheader_sizes_and_checked_write_offsets() {
+        let name = format!("Local\\inframe-round104-{}-s0-g0", std::process::id());
+        assert!(OwnedSharedMemory::create("", 64).is_err());
+        assert!(OwnedSharedMemory::create("Local\\inframe-test/evil", 64).is_err());
+        assert!(OwnedSharedMemory::create(&name, 0).is_err());
+        assert!(OwnedSharedMemory::create(&name, 63).is_err());
+        assert!(OwnedSharedMemory::create(&name, u32::MAX as usize + 1).is_err());
+        let memory = OwnedSharedMemory::create(&name, SHARED_MEMORY_HEADER_BYTES).unwrap();
+        assert!(memory.write_at(SHARED_MEMORY_HEADER_BYTES, &[]).is_ok());
+        assert!(memory.write_at(SHARED_MEMORY_HEADER_BYTES + 1, &[]).is_err());
+        assert!(memory.write_at(SHARED_MEMORY_HEADER_BYTES, &[1]).is_err());
+        assert!(memory.write_at(usize::MAX, &[1]).is_err());
+        assert!(memory.write_at(usize::MAX - 1, &[1, 2]).is_err());
+        assert!(memory.write_at(SHARED_MEMORY_HEADER_BYTES - 1, &[1]).is_ok());
+        drop(memory);
+        // After Drop unmaps/closes exactly once, the same valid name can be created again.
+        let again = OwnedSharedMemory::create(&name, SHARED_MEMORY_HEADER_BYTES).unwrap();
+        drop(again);
     }
 }
