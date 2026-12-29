@@ -462,6 +462,10 @@
   // scrim fields mean "no scrim" as in the Rust layout_sync payload.
   const APCA_BLEND_MODES = ['multiply', 'screen', 'normal'];
   const APCA_SCRIM_MAX_ALPHA = 0.55;
+  // APCA Lc is a bounded scale (roughly -108 .. +106). A finite but wildly
+  // out-of-range number is malformed metadata, not a contrast value.
+  const APCA_CONTRAST_MIN_LC = -108;
+  const APCA_CONTRAST_MAX_LC = 106;
   const HOST_APCA_CSS_KEYS = [
     '--l1-apca-ink-rgb',
     '--l1-apca-scrim',
@@ -493,6 +497,12 @@
   function parseApcaAlpha(value) {
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
     return Math.min(APCA_SCRIM_MAX_ALPHA, value);
+  }
+
+  function parseApcaContrastLc(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    if (value < APCA_CONTRAST_MIN_LC || value > APCA_CONTRAST_MAX_LC) return null;
+    return value;
   }
 
   function hostApcaPatchPresent(patch) {
@@ -528,9 +538,7 @@
     const scrim = scrimRgb !== null && scrimAlpha !== null && scrimAlpha > 0
       ? { rgb: scrimRgb, alpha: scrimAlpha }
       : null;
-    const contrastLc = typeof source.hostContrastLc === 'number' && Number.isFinite(source.hostContrastLc)
-      ? source.hostContrastLc
-      : null;
+    const contrastLc = parseApcaContrastLc(source.hostContrastLc);
     let blendMode = APCA_BLEND_MODES.includes(source.hostOpticalBlendMode) ? source.hostOpticalBlendMode : null;
     if (blendMode === null && inkRgb !== null) {
       if (contrastLc !== null && contrastLc !== 0) {
@@ -556,17 +564,22 @@
 
   function hostApcaCssVariables(apca) {
     const vars = {};
-    if (!apca) return vars;
-    if (apca.inkRgb) vars['--l1-apca-ink-rgb'] = apca.inkRgb.join(', ');
-    if (apca.scrimRgb && apca.scrimAlpha > 0) {
-      vars['--l1-apca-scrim'] = 'rgba(' + apca.scrimRgb.join(', ') + ', ' + apca.scrimAlpha + ')';
-      vars['--l1-apca-scrim-rgb'] = apca.scrimRgb.join(', ');
-      vars['--l1-apca-scrim-alpha'] = String(apca.scrimAlpha);
+    // #237 edge: this is the final style-injection gate. Revalidate every
+    // field here (not only when parsing wire input) so malformed/NaN/out-of-range
+    // snapshots fail open to absent vars instead of emitting invalid CSS.
+    if (!apca || typeof apca !== 'object' || Array.isArray(apca)) return vars;
+    const inkRgb = parseApcaRgb(apca.inkRgb);
+    if (inkRgb) vars['--l1-apca-ink-rgb'] = inkRgb.join(', ');
+    const scrimRgb = parseApcaRgb(apca.scrimRgb);
+    const scrimAlpha = parseApcaAlpha(apca.scrimAlpha);
+    if (scrimRgb && scrimAlpha !== null && scrimAlpha > 0) {
+      vars['--l1-apca-scrim'] = 'rgba(' + scrimRgb.join(', ') + ', ' + scrimAlpha + ')';
+      vars['--l1-apca-scrim-rgb'] = scrimRgb.join(', ');
+      vars['--l1-apca-scrim-alpha'] = String(scrimAlpha);
     }
-    if (apca.blendMode) vars['--l1-optical-blend-mode'] = apca.blendMode;
-    if (apca.contrastLc !== null && apca.contrastLc !== undefined) {
-      vars['--l1-apca-contrast-lc'] = String(apca.contrastLc);
-    }
+    if (APCA_BLEND_MODES.includes(apca.blendMode)) vars['--l1-optical-blend-mode'] = apca.blendMode;
+    const contrastLc = parseApcaContrastLc(apca.contrastLc);
+    if (contrastLc !== null) vars['--l1-apca-contrast-lc'] = String(contrastLc);
     return vars;
   }
 
@@ -590,18 +603,20 @@
   ];
 
   function hostApcaStateHasValues(apca) {
-    if (!apca) return false;
-    return Boolean(apca.inkRgb
-      || apca.scrimRgb
-      || (typeof apca.scrimAlpha === 'number' && apca.scrimAlpha > 0)
-      || apca.blendMode
-      || (typeof apca.contrastLc === 'number' && Number.isFinite(apca.contrastLc)));
+    if (!apca || typeof apca !== 'object' || Array.isArray(apca)) return false;
+    return Boolean(parseApcaRgb(apca.inkRgb)
+      || (parseApcaRgb(apca.scrimRgb) && (parseApcaAlpha(apca.scrimAlpha) ?? 0) > 0)
+      || APCA_BLEND_MODES.includes(apca.blendMode)
+      || parseApcaContrastLc(apca.contrastLc) !== null);
   }
 
   /** Validated optical-mode fail-open: invalid token / forcedColors / reduced token -> normal. */
   function effectiveHostOpticalBlendMode(source, fallbackMode) {
     if (!source || typeof source !== 'object' || Array.isArray(source)) return fallbackMode;
     if (source.hostForcedColors === true || source.hostMotion === 'none') return 'normal';
+    // Malformed accessibility flags must fail open too, never leave blending on.
+    if (source.hostForcedColors !== undefined && typeof source.hostForcedColors !== 'boolean') return 'normal';
+    if (source.hostMotion !== undefined && source.hostMotion !== 'full') return 'normal';
     if (source.hostOpticalBlendMode !== undefined) {
       return APCA_BLEND_MODES.includes(source.hostOpticalBlendMode) ? source.hostOpticalBlendMode : 'normal';
     }
@@ -1033,6 +1048,92 @@
 
   function prefersReducedMotion() {
     return Boolean(reducedMotionBinding && reducedMotionBinding.active);
+  }
+
+  // #237 edge: preferences-contrast is a separate media feature from
+  // forced-colors/reduced-motion. Mirror it to a root class + data contrast
+  // hook so the host can raise APCA ink contrast without adding any panel or
+  // border. Like the reduced-motion binding, the query listener is disposable
+  // so re-initialization never leaks a previous MediaQueryList listener.
+  const PREFERS_CONTRAST_MEDIA_QUERY = '(prefers-contrast: more)';
+  let contrastPreferenceBinding = null;
+
+  function createContrastPreferenceBinding(matchMediaFn, hostRoot, htmlRoot) {
+    let query = null;
+    if (typeof matchMediaFn === 'function') {
+      try { query = matchMediaFn(PREFERS_CONTRAST_MEDIA_QUERY); } catch {}
+    }
+    let active = false;
+    let listener = null;
+    let listenerMode = '';
+    let disposed = false;
+    const apply = (matches) => {
+      active = matches === true;
+      if (hostRoot && hostRoot.classList) hostRoot.classList.toggle('l1-contrast-more', active);
+      if (hostRoot && hostRoot.dataset) hostRoot.dataset.contrast = active ? 'more' : 'normal';
+      if (htmlRoot && htmlRoot !== hostRoot && htmlRoot.classList) {
+        htmlRoot.classList.toggle('l1-contrast-more', active);
+      }
+      return active;
+    };
+    const read = (event) => apply(event && typeof event.matches === 'boolean'
+      ? event.matches
+      : Boolean(query && query.matches === true));
+    read(null);
+    if (query) {
+      if (typeof query.addEventListener === 'function') {
+        listener = (event) => read(event);
+        try {
+          query.addEventListener('change', listener);
+          listenerMode = 'event';
+        } catch {
+          listener = null;
+        }
+      }
+      if (!listener && typeof query.addListener === 'function') {
+        listener = (event) => read(event);
+        try {
+          query.addListener(listener);
+          listenerMode = 'legacy';
+        } catch {
+          listener = null;
+        }
+      }
+    }
+    return {
+      get active() { return active; },
+      get mediaQuery() { return query; },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (!listener || !query) return;
+        try {
+          if (listenerMode === 'event' && typeof query.removeEventListener === 'function') {
+            query.removeEventListener('change', listener);
+          } else if (listenerMode === 'legacy' && typeof query.removeListener === 'function') {
+            query.removeListener(listener);
+          }
+        } catch {}
+        listener = null;
+        listenerMode = '';
+      },
+    };
+  }
+
+  function initializeContrastPreference() {
+    if (contrastPreferenceBinding) {
+      try { contrastPreferenceBinding.dispose(); } catch {}
+      contrastPreferenceBinding = null;
+    }
+    const matcher = typeof window.matchMedia === 'function'
+      ? (query) => window.matchMedia(query)
+      : null;
+    contrastPreferenceBinding = createContrastPreferenceBinding(matcher, root, document.documentElement);
+    return contrastPreferenceBinding;
+  }
+
+  function prefersMoreContrast() {
+    return Boolean(contrastPreferenceBinding && contrastPreferenceBinding.active);
   }
   // </l1-motion-pure>
 
@@ -2683,6 +2784,8 @@
         ? component.host : {};
       const pick = (key) => hostRecord[key] !== undefined ? hostRecord[key] : (component ? component[key] : undefined);
       if (pick('hostForcedColors') === true || pick('hostMotion') === 'none') return '';
+      if (pick('hostForcedColors') !== undefined && typeof pick('hostForcedColors') !== 'boolean') return '';
+      if (pick('hostMotion') !== undefined && pick('hostMotion') !== 'full') return '';
       const mode = pick('hostOpticalBlendMode');
       if (mode === undefined) return componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply';
       if (mode === 'screen') return 'blend-invert';
@@ -2902,6 +3005,8 @@
         ? component.host : {};
       const pick = (key) => hostRecord[key] !== undefined ? hostRecord[key] : (component ? component[key] : undefined);
       if (pick('hostForcedColors') === true || pick('hostMotion') === 'none') return '';
+      if (pick('hostForcedColors') !== undefined && typeof pick('hostForcedColors') !== 'boolean') return '';
+      if (pick('hostMotion') !== undefined && pick('hostMotion') !== 'full') return '';
       const mode = pick('hostOpticalBlendMode');
       if (mode === undefined) return componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply';
       if (mode === 'screen') return 'blend-invert';
@@ -3936,6 +4041,45 @@
   }
 
   // <l1-observer-cleanup-pure>
+  // #237 edge: on remove/replace/clear_all, a dispatched component node must
+  // not retain theme custom properties, data attributes or internal per-node
+  // state on a held reference. Theme listeners/observers are owned by
+  // __l1Dispose and are torn down first; this is the final state reset.
+  const COMPONENT_THEME_CSS_KEYS = [
+    '--host-bg-rgb', '--host-polarity', '--l1-accent-rgb', '--l1-font-scale', '--l1-ink-rgb',
+    '--l1-apca-ink-rgb', '--l1-apca-scrim', '--l1-apca-scrim-rgb', '--l1-apca-scrim-alpha',
+    '--l1-optical-blend-mode', '--l1-apca-contrast-lc',
+  ];
+
+  function resetComponentNodeState(node) {
+    if (!node || typeof node !== 'object') return false;
+    const style = node.style;
+    if (style) {
+      for (const key of COMPONENT_THEME_CSS_KEYS) {
+        try {
+          if (typeof style.removeProperty === 'function') style.removeProperty(key);
+          else if (typeof style.setProperty === 'function') style.setProperty(key, '');
+        } catch {}
+      }
+    }
+    if (node.dataset) {
+      for (const key of Object.keys(node.dataset)) {
+        try { delete node.dataset[key]; } catch {}
+      }
+    }
+    if (typeof node.removeAttribute === 'function') {
+      try { node.removeAttribute('lang'); } catch {}
+    }
+    if (Object.prototype.hasOwnProperty.call(node, '__l1ApcaApplied')) node.__l1ApcaApplied = false;
+    for (const key of Object.keys(node)) {
+      if (key !== '__l1Dispose' && key.startsWith('__l1')) {
+        try { delete node[key]; } catch {}
+      }
+    }
+    try { node.__l1Dispose = null; } catch {}
+    return true;
+  }
+
   /**
    * Disconnects per-component observers before a node leaves the DOM. Without
    * this, a Live Surface ResizeObserver stays reachable from the observer list
@@ -3951,11 +4095,17 @@
     let disposed = 0;
     for (const node of nodes) {
       if (!node || typeof node !== 'object') continue;
+      const isComponent = Boolean(node.classList && typeof node.classList.contains === 'function'
+        && node.classList.contains('l1-component'));
       const dispose = node.__l1Dispose;
-      if (typeof dispose !== 'function') continue;
-      try { dispose(); } catch {}
-      node.__l1Dispose = null;
-      disposed += 1;
+      if (typeof dispose === 'function') {
+        try { dispose(); } catch {}
+        node.__l1Dispose = null;
+        disposed += 1;
+      }
+      // Only component roots carry theme variables/data; never reset #l1-root
+      // (global theme/contrast classes must survive clear_all/renderAll).
+      if (isComponent) resetComponentNodeState(node);
     }
     return disposed;
   }
@@ -6228,6 +6378,7 @@
   function start() {
     applyTheme({}, { rerender: false });
     initializeReducedMotionPreference();
+    initializeContrastPreference();
     const target = bridge();
     if (target && typeof target.addEventListener === 'function') {
       target.addEventListener('message', (event) => handleMessage(event.data));
@@ -6299,6 +6450,10 @@
     motion: {
       reduced: () => prefersReducedMotion(),
       reinitialize: () => initializeReducedMotionPreference().active,
+    },
+    contrast: {
+      more: () => prefersMoreContrast(),
+      reinitialize: () => initializeContrastPreference().active,
     },
     spatial: {
       activate: (options) => spatialSetActive(true, options || {}),
