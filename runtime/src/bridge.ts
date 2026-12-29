@@ -33,6 +33,13 @@ import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
 import { normalizePaintOpticalMetadata, selectBackgroundSampleRgb } from './layer1-client.js';
+import {
+  AmbientDesktopTypingLauncher,
+  type AmbientDesktopLauncherEvent,
+  type AmbientDesktopLauncherOptions,
+  type AmbientDesktopLauncherOutcome,
+} from './ambient-desktop-launcher.js';
+import { CITATION_FOCUS_EVENT, normalizeCitationFocusEvent } from './citation-focus-contract.js';
 import type {
   FileAnchorJsonValue,
   FileAnchorRecord,
@@ -518,6 +525,64 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const CITATION_FOCUS_CARRIER_KEYS = ['data', 'anchor', 'citationAnchor'] as const;
+const CITATION_FOCUS_MAX_JSON_CHARS = 64 * 1024;
+
+/**
+ * #237/#259: true when an untrusted event declares itself as a citation_focus
+ * interaction (top-level action/event marker, or a mirrored data/anchor carrier).
+ * Used only to decide whether the strict normalizer gate applies; unrelated
+ * events are never touched by the gate. Any unexpected shape returns false here
+ * and the normalizer itself remains the fail-closed authority.
+ */
+function declaresCitationFocus(event: unknown): boolean {
+  try {
+    if (!isPlainRecord(event)) return false;
+    if (event.action === CITATION_FOCUS_EVENT || event.event === CITATION_FOCUS_EVENT) return true;
+    for (const key of CITATION_FOCUS_CARRIER_KEYS) {
+      const carrier = event[key];
+      if (carrier === null || carrier === undefined) continue;
+      if (typeof carrier === 'string') {
+        if (key !== 'data' || carrier.length === 0 || carrier.length > CITATION_FOCUS_MAX_JSON_CHARS) continue;
+        let parsed: unknown;
+        try { parsed = JSON.parse(carrier); } catch { continue; }
+        if (!isPlainRecord(parsed)) continue;
+        if (parsed.action === CITATION_FOCUS_EVENT || parsed.event === CITATION_FOCUS_EVENT) return true;
+      } else if (typeof carrier === 'object') {
+        const inner = carrier as Record<string, unknown>;
+        if (inner.action === CITATION_FOCUS_EVENT || inner.event === CITATION_FOCUS_EVENT) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #237/#259: gate one incoming UI-event batch. citation_focus envelopes that fail
+ * normalizeCitationFocusEvent are silently dropped (fail-closed); valid ones and
+ * all unrelated events are kept in the original order and object identity.
+ */
+function acceptUiEventsForCitationFocus(events: readonly UiEvent[]): readonly UiEvent[] {
+  let hasCitationCandidate = false;
+  for (const event of events) {
+    if (declaresCitationFocus(event)) { hasCitationCandidate = true; break; }
+  }
+  if (!hasCitationCandidate) return events;
+  const accepted: UiEvent[] = [];
+  for (const event of events) {
+    if (!declaresCitationFocus(event)) { accepted.push(event); continue; }
+    try {
+      if (normalizeCitationFocusEvent(event) !== null) accepted.push(event);
+    } catch {
+      // normalizeCitationFocusEvent already fails closed; keep this belt-and-braces
+      // guard so no malformed citation payload can abort the ingestion batch.
+    }
+  }
+  return accepted;
+}
+
 /**
  * Extracts the structured payload of an L1 host spatial event. The host page posts
  * `data` (CompiledSpatialPatch / SpatialDeletePatch / ...) and native forwards it
@@ -602,6 +667,13 @@ export interface InframeRuntimeOptions {
    * fileAnchor hooks are inert (zero idle overhead).
    */
   readonly fileAnchorStore?: FileAnchorStore;
+  /**
+   * #237: opt-in blank-desktop ambient typing launcher (`true` = default options,
+   * or launcher options). Absent (the default) leaves
+   * runtime.ambientDesktopLauncher null: no launcher state is allocated and
+   * dispatchAmbientDesktopEvent is inert (zero idle overhead).
+   */
+  readonly ambientDesktopLauncher?: boolean | AmbientDesktopLauncherOptions;
 }
 
 export interface ObserveDigestProbe {
@@ -665,6 +737,8 @@ export class InframeRuntime {
   private languagePolicyValue: GlobalLanguagePolicy | null = null;
   /** #237: optional injected file-anchor store; null means the hooks are inert. */
   readonly fileAnchorStore: FileAnchorStore | null;
+  /** #237: opt-in blank-desktop ambient typing launcher; null (inert) by default. */
+  readonly ambientDesktopLauncher: AmbientDesktopTypingLauncher | null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -752,6 +826,12 @@ export class InframeRuntime {
         : null;
     this.languagePolicyValue = normalizeGlobalLanguagePolicy(options.languagePolicy);
     this.fileAnchorStore = options.fileAnchorStore ?? null;
+    this.ambientDesktopLauncher = options.ambientDesktopLauncher === true
+      ? new AmbientDesktopTypingLauncher()
+      : options.ambientDesktopLauncher !== null
+        && typeof options.ambientDesktopLauncher === 'object'
+        ? new AmbientDesktopTypingLauncher(options.ambientDesktopLauncher)
+        : null;
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -998,6 +1078,9 @@ export class InframeRuntime {
     // state; dispose/clear them with the rest of the runtime state.
     this.transformSessions.disposeAll();
     this.consistencyLens?.clear();
+    // #237: reset an opt-in ambient typing capture so a stale half-typed buffer
+    // never survives a runtime stop/reset. Null default is not evaluated.
+    this.ambientDesktopLauncher?.dispatch({ type: 'focus', focus: { kind: 'unknown' } });
     // InteractionTraceRecorder has no clear API; replace the bounded recorder so
     // latency traces from the finished session are not replayed in the next one.
     (this as unknown as { traces: InteractionTraceRecorder }).traces = new InteractionTraceRecorder();
@@ -1616,12 +1699,18 @@ export class InframeRuntime {
   private uiEventSeq = 0;
 
   ingestUiEvents(events: readonly UiEvent[]): void {
-    this.uiEvents.push(...events);
+    // #237/#259: citation_focus is a fail-closed interaction contract. Malformed or
+    // conflicting citation payloads are dropped silently before they can enter the
+    // observe ring, bump the ingestion sequence or notify subscribers. All other
+    // events, and valid citation envelopes, pass through unchanged.
+    const accepted = acceptUiEventsForCitationFocus(events);
+    if (accepted.length === 0) return;
+    this.uiEvents.push(...accepted);
     if (this.uiEvents.length > 128) this.uiEvents.splice(0, this.uiEvents.length - 128);
     // Live Surface persistence (issue #91 gap 4): final interaction state rides the
     // debounced release event — it must survive the 30s in-memory ring so a later
     // recall can rehydrate the exact parametric state the user left behind.
-    for (const event of events) {
+    for (const event of accepted) {
       // Host interaction events are untrusted input: any malformed/throw-prone
       // event fails closed for that event only and must never abort the rest of
       // the observe UI-event batch or break the runtime event loop.
@@ -1650,13 +1739,28 @@ export class InframeRuntime {
         // The event stays in the raw observe ring as untrusted evidence only.
       }
     }
-    if (events.length > 0) {
+    if (accepted.length > 0) {
       // Monotonic ingestion sequence (issue #77): wall-clock tsMs can repeat within the
       // same millisecond or jump backwards on clock adjustments, silently losing events
       // in after-stamp comparisons. The internal wait contract uses this counter instead.
-      this.uiEventSeq += events.length;
+      this.uiEventSeq += accepted.length;
       for (const listener of [...this.uiEventListeners]) listener();
     }
+  }
+
+  /**
+   * #237: drive the opt-in blank-desktop ambient typing launcher. Returns null when
+   * no launcher was injected (the default inert path allocates nothing). When the
+   * state machine emits its generic AmbientTypingIntentEvent this hook forwards it
+   * to ingestUiEvents so observe and existing consumers receive it via the standard
+   * UI-event path — no new MCP primitive is added.
+   */
+  dispatchAmbientDesktopEvent(event: AmbientDesktopLauncherEvent): AmbientDesktopLauncherOutcome | null {
+    const launcher = this.ambientDesktopLauncher;
+    if (launcher === null) return null;
+    const outcome = launcher.dispatch(event);
+    if (outcome.intent !== null) this.ingestUiEvents([outcome.intent]);
+    return outcome;
   }
 
   /** Extract canonical table_edit payload from either the UiEvent data mirror or flattened fields. */
