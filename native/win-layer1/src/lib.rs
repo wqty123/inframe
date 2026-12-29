@@ -4,6 +4,7 @@
 #![allow(clippy::items_after_test_module)]
 
 pub mod act;
+pub mod ambient_typing;
 pub mod ai;
 pub mod ai_service;
 pub mod diagram;
