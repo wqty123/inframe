@@ -1042,8 +1042,143 @@ input:focus-visible,
   *::after {
     scroll-behavior: auto !important;
     transition-duration: .01ms !important;
+    transition-delay: 0ms !important;
     animation-duration: .01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
   }
+  #l1-root::after,
+  .l1-drag-handle,
+  .l1-progress > span,
+  .l1-quiz-option,
+  .l1-nav,
+  .l1-submit,
+  .l1-hint-toggle,
+  .l1-table [contenteditable="true"],
+  .l1-live-canvas,
+  .l1-live-slider,
+  .l1-live-toggle,
+  .l1-chart-crosshair,
+  .l1-chart-tooltip,
+  .l1-chart-range-band,
+  .l1-chart-range-edge {
+    transition: none !important;
+  }
+  #l1-root.l1-presence-active::after,
+  #l1-root.l1-presence-listening::after,
+  #l1-root.l1-presence-processing::after,
+  #l1-root[data-presence="active"]::after,
+  #l1-root[data-presence="listening"]::after,
+  #l1-root[data-presence="processing"]::after {
+    animation: none !important;
+  }
+  .l1-ink-caret { animation: none !important; opacity: 1 !important; }
+  .l1-quiz-option:hover,
+  .l1-nav:hover,
+  .l1-submit:hover,
+  .l1-hint-toggle:hover { transform: none !important; }
+  .l1-chart,
+  .l1-chart *,
+  .l1-quiz,
+  .l1-quiz *,
+  .l1-live-surface,
+  .l1-live-surface * {
+    animation: none !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The JS media-query binding mirrors the same preference into this host class
+   and data-motion="reduced" attribute for state consumers and per-component
+   motion gates. Decorative chart/quiz/live-surface motion stops here too. */
+#l1-root.l1-reduced-motion::after { transition: none !important; }
+#l1-root.l1-reduced-motion.l1-presence-active::after,
+#l1-root.l1-reduced-motion.l1-presence-listening::after,
+#l1-root.l1-reduced-motion.l1-presence-processing::after,
+#l1-root.l1-reduced-motion[data-presence="active"]::after,
+#l1-root.l1-reduced-motion[data-presence="listening"]::after,
+#l1-root.l1-reduced-motion[data-presence="processing"]::after { animation: none !important; }
+#l1-root.l1-reduced-motion .l1-ink-caret { animation: none !important; opacity: 1 !important; }
+#l1-root.l1-reduced-motion .l1-chart,
+#l1-root.l1-reduced-motion .l1-chart *,
+#l1-root.l1-reduced-motion .l1-quiz,
+#l1-root.l1-reduced-motion .l1-quiz *,
+#l1-root.l1-reduced-motion .l1-live-surface,
+#l1-root.l1-reduced-motion .l1-live-surface * {
+  animation: none !important;
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+#l1-root.l1-reduced-motion .l1-quiz-option:hover,
+#l1-root.l1-reduced-motion .l1-nav:hover,
+#l1-root.l1-reduced-motion .l1-submit:hover,
+#l1-root.l1-reduced-motion .l1-hint-toggle:hover { transform: none !important; }
+
+/* #237 forced-colors: keep focus rings, selected states, range cursors and
+   spatial selection marks on system colors instead of low-alpha decorative
+   fills that Windows high-contrast would otherwise wash out. */
+@media (forced-colors: active) {
+  button:focus-visible,
+  input:focus-visible,
+  [contenteditable="true"]:focus-visible,
+  .l1-table [contenteditable="true"]:focus {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
+  }
+  #l1-root::after,
+  .l1-drag-handle,
+  .l1-progress > span { background: Highlight; box-shadow: none; }
+  .l1-quiz-option.is-selected,
+  .l1-quiz-option.is-correct,
+  .l1-quiz-option.is-incorrect,
+  .l1-quiz-option[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    background: transparent !important;
+    color: CanvasText !important;
+    forced-color-adjust: none;
+  }
+  .l1-chart-range-band {
+    fill: Highlight;
+    fill-opacity: .22;
+    stroke: Highlight;
+    forced-color-adjust: none;
+  }
+  .l1-chart-range-edge,
+  .l1-chart-crosshair { stroke: Highlight; forced-color-adjust: none; }
+  .l1-chart-point { fill: Highlight; stroke: Canvas; forced-color-adjust: none; }
+  .l1-chart-line { stroke: Highlight; filter: none; forced-color-adjust: none; }
+  .l1-chart-bar { fill: Highlight; filter: none; forced-color-adjust: none; }
+  .l1-chart-tooltip { fill: CanvasText; stroke: Canvas; forced-color-adjust: none; }
+  .l1-spatial-frame { outline-color: Highlight; }
+  .l1-spatial-marquee { border-color: Highlight; background: transparent; }
+  .l1-spatial-handle,
+  .l1-spatial-curve-handle {
+    background: Highlight;
+    border: 1px solid ButtonText;
+    box-shadow: none;
+    forced-color-adjust: none;
+  }
+  .l1-spatial-pin { background: Highlight; color: HighlightText; box-shadow: none; forced-color-adjust: none; }
+  .l1-spatial-toolbar button,
+  .l1-spatial-feedback button { color: ButtonText; text-shadow: none; }
+  .l1-table [contenteditable="true"][data-edit-state="editing"],
+  .l1-table [contenteditable="true"]:focus {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+    background: transparent;
+  }
+  .l1-table [contenteditable="true"][data-edit-state="invalid"],
+  .l1-table [contenteditable="true"][aria-invalid="true"] {
+    outline: 2px solid Mark;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+  .l1-live-slider input[type="range"] { accent-color: Highlight; }
 }
 
 /* layout_sync §3.3: rect resolved empty (host scrolled out of view) — hide, never remove */

@@ -558,6 +558,94 @@
     return applyAmbientPresence();
   }
 
+  // <l1-motion-pure>
+  // #237 accessibility: one MediaQueryList binding owns the reduced-motion
+  // state. It mirrors the preference to the host root class + data-motion
+  // attribute (used by the CSS motion gates) and is disposable so a new
+  // initialization never leaves the old query listener behind.
+  const REDUCED_MOTION_MEDIA_QUERY = '(prefers-reduced-motion: reduce)';
+
+  let reducedMotionBinding = null;
+
+  function createReducedMotionBinding(matchMediaFn, hostRoot, htmlRoot) {
+    let query = null;
+    if (typeof matchMediaFn === 'function') {
+      try { query = matchMediaFn(REDUCED_MOTION_MEDIA_QUERY); } catch {}
+    }
+    let active = false;
+    let listener = null;
+    let listenerMode = '';
+    let disposed = false;
+    const apply = (matches) => {
+      active = matches === true;
+      if (hostRoot && hostRoot.classList) hostRoot.classList.toggle('l1-reduced-motion', active);
+      if (hostRoot && hostRoot.dataset) hostRoot.dataset.motion = active ? 'reduced' : 'full';
+      if (htmlRoot && htmlRoot !== hostRoot && htmlRoot.classList) {
+        htmlRoot.classList.toggle('l1-reduced-motion', active);
+      }
+      return active;
+    };
+    const read = (event) => apply(event && typeof event.matches === 'boolean'
+      ? event.matches
+      : Boolean(query && query.matches === true));
+    read(null);
+    if (query) {
+      if (typeof query.addEventListener === 'function') {
+        listener = (event) => read(event);
+        try {
+          query.addEventListener('change', listener);
+          listenerMode = 'event';
+        } catch {
+          listener = null;
+        }
+      }
+      if (!listener && typeof query.addListener === 'function') {
+        listener = (event) => read(event);
+        try {
+          query.addListener(listener);
+          listenerMode = 'legacy';
+        } catch {
+          listener = null;
+        }
+      }
+    }
+    return {
+      get active() { return active; },
+      get mediaQuery() { return query; },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (!listener || !query) return;
+        try {
+          if (listenerMode === 'event' && typeof query.removeEventListener === 'function') {
+            query.removeEventListener('change', listener);
+          } else if (listenerMode === 'legacy' && typeof query.removeListener === 'function') {
+            query.removeListener(listener);
+          }
+        } catch {}
+        listener = null;
+        listenerMode = '';
+      },
+    };
+  }
+
+  function initializeReducedMotionPreference() {
+    if (reducedMotionBinding) {
+      try { reducedMotionBinding.dispose(); } catch {}
+      reducedMotionBinding = null;
+    }
+    const matcher = typeof window.matchMedia === 'function'
+      ? (query) => window.matchMedia(query)
+      : null;
+    reducedMotionBinding = createReducedMotionBinding(matcher, root, document.documentElement);
+    return reducedMotionBinding;
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(reducedMotionBinding && reducedMotionBinding.active);
+  }
+  // </l1-motion-pure>
+
   function rgbTupleCss(rgb) {
     return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
   }
@@ -4946,6 +5034,7 @@
 
   function start() {
     applyTheme({}, { rerender: false });
+    initializeReducedMotionPreference();
     const target = bridge();
     if (target && typeof target.addEventListener === 'function') {
       target.addEventListener('message', (event) => handleMessage(event.data));
@@ -5014,6 +5103,10 @@
       get: () => ({ enabled: ambientPresenceEnabled, state: ambientPresenceState }),
     },
     onSpatialAdjust: onSpatialAdjustListener,
+    motion: {
+      reduced: () => prefersReducedMotion(),
+      reinitialize: () => initializeReducedMotionPreference().active,
+    },
     spatial: {
       activate: (options) => spatialSetActive(true, options || {}),
       deactivate: () => spatialSetActive(false),
