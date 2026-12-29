@@ -173,7 +173,13 @@ export class GazeSidecar {
       this.options.onError?.(`gaze sidecar exited with code ${code}${errBuf ? `: ${errBuf.trim().slice(-300)}` : ''}`);
     });
     child.on('error', (err) => {
-      this.child = null;
+      // A stale child's late error must not clobber a replacement child or its
+      // buffered stream state. Only the current child owns lifecycle cleanup.
+      if (this.child === child) {
+        this.clearKillTimer(child);
+        this.child = null;
+        this.resetStreamState();
+      }
       this.options.onError?.(`gaze sidecar spawn failed: ${err.message}`);
     });
   }
@@ -206,7 +212,9 @@ export class GazeSidecar {
     // daemon's connection-scoped Job Object is the kernel-level hard guarantee on
     // Windows, and the delayed kill only covers a noncompliant helper. No legacy
     // synchronous powershell/WMI scan belongs on this latency-sensitive path (#68).
-    child.stdin.end();
+    if (!child.stdin.destroyed && child.stdin.writable && !child.stdin.writableEnded) {
+      child.stdin.end();
+    }
     // Give the stdin-EOF watchdog a realistic startup grace window: on a loaded
     // machine spawn + first event-loop turn can exceed 250ms, and killing sooner
     // masks the graceful exit code with a forced-termination null. The full test
