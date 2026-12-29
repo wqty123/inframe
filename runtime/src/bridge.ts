@@ -32,6 +32,13 @@ import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
+import type {
+  FileAnchorJsonValue,
+  FileAnchorRecord,
+  FileAnchorReference,
+  FileAnchorStateInput,
+  FileAnchorStore,
+} from './file-anchor-store.js';
 import {
   TransformSessionRegistry,
   type TransformInterlayerSession,
@@ -588,6 +595,12 @@ export interface InframeRuntimeOptions {
    * object). Absent leaves runtime.consistencyLens null with no extra state.
    */
   readonly consistencyLens?: boolean | ConsistencyLensOptions;
+  /**
+   * #237: optional injected document-anchored persistence store. Absent (the
+   * default) means no store is constructed, read or written and all
+   * fileAnchor hooks are inert (zero idle overhead).
+   */
+  readonly fileAnchorStore?: FileAnchorStore;
 }
 
 export interface ObserveDigestProbe {
@@ -649,6 +662,8 @@ export class InframeRuntime {
   readonly consistencyLens: ConsistencyLens | null;
   /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
   private languagePolicyValue: GlobalLanguagePolicy | null = null;
+  /** #237: optional injected file-anchor store; null means the hooks are inert. */
+  readonly fileAnchorStore: FileAnchorStore | null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -735,6 +750,7 @@ export class InframeRuntime {
         ? new ConsistencyLens(options.consistencyLens)
         : null;
     this.languagePolicyValue = normalizeGlobalLanguagePolicy(options.languagePolicy);
+    this.fileAnchorStore = options.fileAnchorStore ?? null;
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -812,6 +828,44 @@ export class InframeRuntime {
       ...sessionOptions,
       target,
       remapLocale: decision.targetLocale,
+    });
+  }
+
+  /** #237: load anchored document state; undefined when no store was injected. */
+  loadFileAnchorState(anchor: FileAnchorReference): FileAnchorRecord | undefined {
+    return this.fileAnchorStore?.load(anchor);
+  }
+
+  /** #237: save explicit document-anchored state; undefined when no store was injected. */
+  saveFileAnchorState(anchor: FileAnchorReference, state: FileAnchorStateInput = {}): FileAnchorRecord | undefined {
+    return this.fileAnchorStore?.save(anchor, state);
+  }
+
+  /** #237: rebind anchored state after a rename/move (path match, content-hash fallback). */
+  rebindFileAnchorState(from: FileAnchorReference, to?: FileAnchorReference): FileAnchorRecord | undefined {
+    return this.fileAnchorStore?.rebind(from, to);
+  }
+
+  /**
+   * #237: capture this runtime's active CoW branch ref (name@headVersion) and
+   * annotation snapshot (plus the full overlay object snapshot) into the injected
+   * file-anchor store. Returns undefined without an injected store; never
+   * constructs or consults a store on the default path.
+   */
+  snapshotFileAnchorState(anchor: FileAnchorReference, hostKey = 'screen'): FileAnchorRecord | undefined {
+    const store = this.fileAnchorStore;
+    if (store === null) return undefined;
+    const snapshots = this.spatialSnapshots;
+    const objects = snapshots.objects;
+    const annotationSnapshot = objects
+      .filter((object) => object.annotations !== undefined && object.annotations.length > 0)
+      .map((object) => ({ elementId: object.elementId, bounds: object.bounds, annotations: object.annotations }));
+    const json = (value: unknown): FileAnchorJsonValue[] => JSON.parse(JSON.stringify(value)) as FileAnchorJsonValue[];
+    const branch = snapshots.currentBranch;
+    return store.save(anchor, {
+      overlayPatchRecords: json(objects),
+      spatialNotes: json(annotationSnapshot),
+      activeCowBranchRef: branch === undefined ? null : `${branch.name}@${branch.headVersion}`,
     });
   }
 
