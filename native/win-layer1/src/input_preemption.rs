@@ -539,6 +539,44 @@ enum AmbientTypingHookRoute {
     PassThroughAmbient,
 }
 
+// Round99: wall-clock reading accepted by the ambient hook adapter on this hook
+// thread. Thread-local (const-initialized) keeps the hook hot path lock-free and
+// allocation-free while preventing cross-thread/test leakage. It is only touched
+// after `runtime_enabled == true`, so the default-disabled path is unchanged.
+#[cfg(windows)]
+thread_local! {
+    static AMBIENT_HOOK_LAST_NOW_MS: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Round99 clock-boundary guard for the hook adapter. `u64::MAX` is a sentinel
+/// boundary (not a valid wall-clock reading): never pass it into the capture
+/// state machine, since it would poison last_activity_ms and turn the next key
+/// into a false idle expiry. A reading earlier than the previous accepted one
+/// is a wall-clock rollback; fail open for that event instead of trusting the
+/// stale session. After a rollback the new reading becomes the baseline so the
+/// adapter recovers without remaining permanently pass-through.
+#[cfg(windows)]
+#[inline]
+fn ambient_hook_clock_accept(now_ms: u64) -> bool {
+    if now_ms == u64::MAX {
+        return false;
+    }
+    AMBIENT_HOOK_LAST_NOW_MS.with(|last| {
+        let previous = last.get();
+        last.set(Some(now_ms));
+        match previous {
+            Some(prev) => now_ms >= prev,
+            None => true,
+        }
+    })
+}
+
+#[cfg(all(test, windows))]
+fn reset_ambient_hook_clock_for_test() {
+    AMBIENT_HOOK_LAST_NOW_MS.with(|last| last.set(None));
+}
+
 /// Pure, allocation-free admission adapter for the WH_KEYBOARD_LL callback. This is
 /// a direct atomic load when `runtime_enabled` is false: default-off has no state
 /// mutation and leaves the legacy hook path untouched. It never locks, allocates,
@@ -560,6 +598,14 @@ fn ambient_typing_hook_route(
     if !runtime_enabled {
         return AmbientTypingHookRoute::Legacy;
     }
+    // Round99: reject u64::MAX and historically backwards wall-clock readings
+    // before they reach the capture state machine. This runs for every ambient
+    // key message so a rollback observed on key-up/injected input also clears the
+    // stale buffered session; only armed physical key-down returns hard pass-through.
+    let clock_accepted = ambient_hook_clock_accept(now_ms);
+    if !clock_accepted {
+        let _ = runtime.fail_open_reset();
+    }
     if injected {
         // Synthetic input is never ambient physical typing; clear stale local state.
         let _ = runtime.fail_open_reset();
@@ -578,6 +624,12 @@ fn ambient_typing_hook_route(
         let _ = runtime.fail_open_reset();
         return AmbientTypingHookRoute::Legacy;
     }
+    if !clock_accepted {
+        // The clock boundary invalidated this admission: never swallow and never
+        // let the legacy space/Esc/hit-region branches consume the same key.
+        let _ = runtime.fail_open_reset();
+        return AmbientTypingHookRoute::PassThroughAmbient;
+    }
     let outcome = runtime.handle_key(
         AmbientTypingKeyEvent {
             vk,
@@ -589,7 +641,16 @@ fn ambient_typing_hook_route(
         now_ms,
     );
     if outcome.swallow() {
-        AmbientTypingHookRoute::SwallowAmbient
+        // Round99 narrow a fast-toggle race: the admission decision is atomic but a
+        // disable/focus/IME transition can land between handle_key and the hook
+        // return. Re-check once before consuming the physical event; if ambient is
+        // no longer armed, fail open with a reset instead of swallowing one key.
+        if runtime.ambient_typing_armed() {
+            AmbientTypingHookRoute::SwallowAmbient
+        } else {
+            let _ = runtime.fail_open_reset();
+            AmbientTypingHookRoute::PassThroughAmbient
+        }
     } else if outcome.route == AmbientTypingRoute::PassThrough {
         AmbientTypingHookRoute::PassThroughAmbient
     } else {
@@ -2695,11 +2756,25 @@ mod ambient_typing_hook_tests {
     const KEY_A: u32 = 0x41;
 
     fn armed_runtime() -> AmbientTypingRuntime {
+        reset_ambient_hook_clock_for_test();
         let runtime = AmbientTypingRuntime::new();
         runtime.set_enabled(true);
         runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(4242)));
         assert!(runtime.ambient_typing_armed());
         runtime
+    }
+
+    fn route_at(
+        runtime: &AmbientTypingRuntime,
+        enabled: bool,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        ink_active: bool,
+        modifiers: AmbientTypingModifiers,
+        now_ms: u64,
+    ) -> AmbientTypingHookRoute {
+        ambient_typing_hook_route(runtime, enabled, vk, down, injected, ink_active, modifiers, now_ms)
     }
 
     fn route(
@@ -2711,11 +2786,12 @@ mod ambient_typing_hook_tests {
         ink_active: bool,
         modifiers: AmbientTypingModifiers,
     ) -> AmbientTypingHookRoute {
-        ambient_typing_hook_route(runtime, enabled, vk, down, injected, ink_active, modifiers, 1_000)
+        route_at(runtime, enabled, vk, down, injected, ink_active, modifiers, 1_000)
     }
 
     #[test]
     fn ambient_hook_default_disabled_is_legacy_zero_change() {
+        reset_ambient_hook_clock_for_test();
         let runtime = AmbientTypingRuntime::new();
         assert!(!runtime.ambient_typing_enabled());
         let decision = route(&runtime, false, KEY_A, true, false, false, Default::default());
@@ -2807,6 +2883,149 @@ mod ambient_typing_hook_tests {
         assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
         assert_eq!(route(&runtime, true, KEY_A, false, false, false, Default::default()), AmbientTypingHookRoute::Legacy);
         assert_eq!(runtime.buffered_chars(), 1);
+    }
+
+    #[test]
+    fn round99_vk_process_key_resets_and_passes_through_never_swallows() {
+        const VK_PROCESS: u32 = 0xE5;
+        let runtime = armed_runtime();
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_000), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+        let process = route_at(&runtime, true, VK_PROCESS, true, false, false, Default::default(), 1_001);
+        assert_eq!(process, AmbientTypingHookRoute::PassThroughAmbient);
+        assert_ne!(process, AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        // Even with an empty buffer (nothing to reset) it must never swallow.
+        let empty = armed_runtime();
+        assert_eq!(route_at(&empty, true, VK_PROCESS, true, false, false, Default::default(), 1_000), AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(empty.buffered_chars(), 0);
+        // Held Ctrl keeps it on the shortcut fail-open path, still not swallowed.
+        assert_eq!(route_at(&empty, true, KEY_A, true, false, false, Default::default(), 1_001), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route_at(&empty, true, VK_PROCESS, true, false, false, AmbientTypingModifiers { ctrl: true, ..Default::default() }, 1_002), AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(empty.buffered_chars(), 0);
+    }
+
+    #[test]
+    fn round99_clock_rollback_fails_open_and_never_swallows_the_rollback_key() {
+        let runtime = armed_runtime();
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 5_000), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+        let rollback = route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 4_999);
+        assert_eq!(rollback, AmbientTypingHookRoute::PassThroughAmbient);
+        assert_ne!(rollback, AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        // After the rollback key reset state, a new key on the new clock baseline
+        // starts a fresh session rather than swallowing the stale buffer.
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 4_999), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+    }
+
+    #[test]
+    fn round99_u64_max_clock_boundary_fails_open_without_panic_or_swallow() {
+        let runtime = armed_runtime();
+        let max = route_at(&runtime, true, KEY_A, true, false, false, Default::default(), u64::MAX);
+        assert_eq!(max, AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        // MAX must not poison the stored baseline: a normal reading after it is valid.
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_000), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+        // It also fails open/reset while a buffered session already exists.
+        let buffered = armed_runtime();
+        assert_eq!(route_at(&buffered, true, KEY_A, true, false, false, Default::default(), 7_000), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route_at(&buffered, true, KEY_A, true, false, false, Default::default(), u64::MAX), AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(buffered.buffered_chars(), 0);
+        assert!(!buffered.capturing());
+        assert_eq!(route_at(&buffered, true, KEY_A, true, false, false, Default::default(), 7_001), AmbientTypingHookRoute::SwallowAmbient);
+    }
+
+    #[test]
+    fn round99_ink_active_and_rapid_enable_toggle_edges_never_stale_swallow() {
+        let runtime = armed_runtime();
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_000), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+        // While ink owns the keyboard the ambient gate yields to the legacy path
+        // and clears its buffer; it never returns SwallowAmbient.
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, true, Default::default(), 1_001), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, true, Default::default(), 1_002), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        // Once ink ends, ambient may start only a fresh session (never the stale buffer).
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_003), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+
+        runtime.set_enabled(false);
+        // A stale caller-enabled=true must still fail open because the runtime is off.
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_004), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        runtime.set_enabled(true);
+        // Re-enable clears focus; no fresh focus summary => not armed => no ambient swallow.
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_005), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(4242)));
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_006), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 1);
+
+        // A stale enabled=false short-circuit must not mutate the armed runtime/buffer.
+        assert_eq!(route_at(&runtime, false, KEY_A, true, false, false, Default::default(), 1_007), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 1);
+        assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), 1_008), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 2);
+
+        // Rapid false/true toggles without feeding fresh focus never regain a stale
+        // capture: each path is Legacy/pass-through until explicit focus is fed again.
+        let mut now = 1_009u64;
+        for _ in 0..3 {
+            runtime.set_enabled(false);
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), now), AmbientTypingHookRoute::Legacy);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            runtime.set_enabled(true);
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), now), AmbientTypingHookRoute::Legacy);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(4242)));
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), now), AmbientTypingHookRoute::SwallowAmbient);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 1);
+        }
+    }
+
+    #[test]
+    fn round99_stuck_shortcut_modifiers_and_release_never_stale_swallow() {
+        let runtime = armed_runtime();
+        let mut now = 2_000u64;
+        let cases = [
+            (AmbientTypingModifiers { ctrl: true, ..Default::default() }, 0x11u32),
+            (AmbientTypingModifiers { alt: true, ..Default::default() }, 0x12),
+            (AmbientTypingModifiers { win: true, ..Default::default() }, 0x5B),
+            (AmbientTypingModifiers { ctrl: true, alt: true, win: true, shift: false }, 0x11),
+        ];
+        for (modifiers, modifier_vk) in cases {
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), now), AmbientTypingHookRoute::SwallowAmbient);
+            now += 1;
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, modifiers, now), AmbientTypingHookRoute::PassThroughAmbient);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            // Stuck modifier: repeated normal keys still fail open and reset.
+            assert_eq!(route_at(&runtime, true, 0x42, true, false, false, modifiers, now), AmbientTypingHookRoute::PassThroughAmbient);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            // The modifier VK's own key-down is itself a shortcut modifier class.
+            assert_eq!(route_at(&runtime, true, modifier_vk, true, false, false, Default::default(), now), AmbientTypingHookRoute::PassThroughAmbient);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            // Release is a key-up: Legacy, never an ambient swallow.
+            assert_eq!(route_at(&runtime, true, modifier_vk, false, false, false, Default::default(), now), AmbientTypingHookRoute::Legacy);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 0);
+            // After the shortcut is released a fresh printable starts a clean run.
+            assert_eq!(route_at(&runtime, true, KEY_A, true, false, false, Default::default(), now), AmbientTypingHookRoute::SwallowAmbient);
+            now += 1;
+            assert_eq!(runtime.buffered_chars(), 1);
+        }
     }
 }
 
