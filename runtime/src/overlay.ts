@@ -22,6 +22,41 @@ type StreamExtras = {
 
 /** Bound the TTL-eviction backlog so a long-running layout cannot grow it without limit. */
 const MAX_EVICTED_IDS = 1024;
+/** Hard bound for live overlay layers; new ids beyond this fail closed. */
+export const OVERLAY_MAX_ACTIVE_LAYERS = 4096;
+/** Hard bound for one paint layer's UTF-16 content payload. */
+export const OVERLAY_MAX_CONTENT_CHARS = 1_000_000;
+/** Hard bound for pending streaming chunks per stream and field. */
+export const OVERLAY_MAX_STREAM_CHUNKS = 4096;
+const OVERLAY_MAX_ID_CHARS = 1024;
+
+function isValidOverlayId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= OVERLAY_MAX_ID_CHARS
+    && value.trim().length > 0;
+}
+
+function isValidOverlayRect(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rect = value as Record<string, unknown>;
+  const x = rect.x; const y = rect.y; const width = rect.width; const height = rect.height;
+  return typeof x === 'number' && Number.isFinite(x)
+    && typeof y === 'number' && Number.isFinite(y)
+    && typeof width === 'number' && Number.isFinite(width)
+    && typeof height === 'number' && Number.isFinite(height)
+    && width >= 0 && height >= 0;
+}
+
+function isValidOptionalTtl(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value > 0);
+}
+
+function isValidOptionalFinite(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function isValidBoundedString(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= OVERLAY_MAX_CONTENT_CHARS;
+}
 
 /** Normalized `component_moved` geometry (issue #99): the native overlay applies the
  * physical drag delta to its patch first, then echoes the resolved screen `rect` plus
@@ -134,6 +169,9 @@ export class OverlaySurfaceManager {
   private readonly streamChunks = new Map<string, string[]>();
   /** Streaming diagram deltas not yet joined into `layers[].diagram.content`. */
   private readonly diagramChunks = new Map<string, string[]>();
+  /** Pending content/diagram delta UTF-16 char totals (O(1) content-budget checks). */
+  private readonly streamChunkChars = new Map<string, number>();
+  private readonly diagramChunkChars = new Map<string, number>();
   /** Earliest TTL expiry of any live layer; Infinity when no layer has a TTL. */
   private nextExpiryTs: TimestampMs = Infinity;
   /** TTL-expired surface ids since the last drain — consumers (spatial object
@@ -148,6 +186,7 @@ export class OverlaySurfaceManager {
   }
 
   apply(op: PaintOp, nowTs: TimestampMs = Date.now()): readonly UpsertPaintOp[] {
+    if (typeof nowTs !== 'number' || !Number.isFinite(nowTs)) return [];
     this.applyFast(op, nowTs);
     return this.listActive(nowTs);
   }
@@ -158,27 +197,44 @@ export class OverlaySurfaceManager {
    * returning every active overlay on every token doubled the JSON payload.
    */
   applyFast(op: PaintOp, nowTs: TimestampMs = Date.now()): void {
+    // Malformed ops, non-finite timestamps and out-of-bound payloads fail closed:
+    // they must never mutate layers, pending chunks or TTL deadlines.
+    if (op === null || typeof op !== 'object' || Array.isArray(op)) return;
+    if (typeof nowTs !== 'number' || !Number.isFinite(nowTs)) return;
     switch (op.op) {
       case 'clear_all':
         this.clearAllLayers();
         break;
       case 'remove':
+        if (!isValidOverlayId(op.id)) break;
         this.deleteLayer(op.id);
         break;
       case 'upsert':
+        if (!isValidOverlayId(op.id) || !isValidOverlayRect(op.rect)) break;
+        if (!isValidBoundedString(op.content)) break;
+        if (!isValidOptionalTtl(op.ttlMs) || !isValidOptionalFinite(op.createdAt) || !isValidOptionalFinite(op.zIndex)) break;
+        if (!this.layers.has(op.id) && this.layers.size >= OVERLAY_MAX_ACTIVE_LAYERS) break;
         // A full upsert replaces any pending streaming chunk buffer for this layer.
         this.streamChunks.delete(op.id);
         this.diagramChunks.delete(op.id);
+        this.streamChunkChars.delete(op.id);
+        this.diagramChunkChars.delete(op.id);
         this.setLayer(op.id, {
           ...op,
           createdAt: op.createdAt ?? nowTs,
         });
         break;
       case 'begin': {
+        if (!isValidOverlayId(op.streamId) || !isValidOverlayRect(op.rect)) break;
+        if (!isValidBoundedString(op.content)) break;
+        if (!isValidOptionalTtl(op.ttlMs) || !isValidOptionalFinite(op.zIndex)) break;
+        if (!this.layers.has(op.streamId) && this.layers.size >= OVERLAY_MAX_ACTIVE_LAYERS) break;
         const { streamId, op: _op, ...fields } = op;
         this.streams.set(streamId, 'open');
         this.streamChunks.delete(streamId);
         this.diagramChunks.delete(streamId);
+        this.streamChunkChars.delete(streamId);
+        this.diagramChunkChars.delete(streamId);
         this.setLayer(streamId, {
           op: 'upsert',
           id: streamId,
@@ -189,15 +245,48 @@ export class OverlaySurfaceManager {
       }
       case 'delta':
       case 'ready': {
-        if (this.streams.get(op.streamId) === 'ready') break;
+        if (!isValidOverlayId(op.streamId)) break;
+        if (op.content !== undefined && !isValidBoundedString(op.content)) break;
+        if (op.contentDelta !== undefined && !isValidBoundedString(op.contentDelta)) break;
+        if (op.rect !== undefined && !isValidOverlayRect(op.rect)) break;
+        if (!isValidOptionalFinite(op.zIndex) || !isValidOptionalTtl((op as { ttlMs?: unknown }).ttlMs)) break;
+        if (op.diagram !== undefined) {
+          if (op.diagram === null || typeof op.diagram !== 'object' || Array.isArray(op.diagram)) break;
+          const diagramContent = (op.diagram as { content?: unknown }).content;
+          const diagramDelta = (op.diagram as { contentDelta?: unknown }).contentDelta;
+          if (diagramContent !== undefined && !isValidBoundedString(diagramContent)) break;
+          if (diagramDelta !== undefined && !isValidBoundedString(diagramDelta)) break;
+        }
+        // Streaming ops require an open begin stream; unknown/ready/out-of-order ids fail closed.
+        if (this.streams.get(op.streamId) !== 'open') break;
         const existing = this.layers.get(op.streamId);
         if (!existing) break;
         const extras = op as unknown as StreamExtras;
+        const contentOverwrite = op.content !== undefined;
+        const pendingContentChars = contentOverwrite ? 0 : (this.streamChunkChars.get(op.streamId) ?? 0);
+        const contentBaseChars = contentOverwrite ? op.content!.length : existing.content.length;
+        if (op.contentDelta !== undefined) {
+          if (!contentOverwrite && (this.streamChunks.get(op.streamId)?.length ?? 0) >= OVERLAY_MAX_STREAM_CHUNKS) break;
+          if (contentBaseChars + pendingContentChars + op.contentDelta.length > OVERLAY_MAX_CONTENT_CHARS) break;
+        }
+        const diagramOverwrite = op.diagram?.content !== undefined;
+        const diagramBase = op.diagram !== undefined ? (existing.diagram ?? { format: op.diagram.format }) : undefined;
+        if (op.diagram !== undefined) {
+          const pendingDiagramChars = diagramOverwrite ? 0 : (this.diagramChunkChars.get(op.streamId) ?? 0);
+          const diagramBaseChars = diagramOverwrite
+            ? (op.diagram.content as string).length
+            : (diagramBase?.content?.length ?? 0);
+          if (op.diagram.contentDelta !== undefined) {
+            if (!diagramOverwrite && (this.diagramChunks.get(op.streamId)?.length ?? 0) >= OVERLAY_MAX_STREAM_CHUNKS) break;
+            if (diagramBaseChars + pendingDiagramChars + op.diagram.contentDelta.length > OVERLAY_MAX_CONTENT_CHARS) break;
+          }
+        }
         let content = existing.content;
-        if (op.content !== undefined) {
+        if (contentOverwrite) {
           // Full content overwrite discards every pending delta from the old text.
           this.streamChunks.delete(op.streamId);
-          content = op.content;
+          this.streamChunkChars.delete(op.streamId);
+          content = op.content!;
         }
         if (op.contentDelta !== undefined) {
           let chunks = this.streamChunks.get(op.streamId);
@@ -206,17 +295,19 @@ export class OverlaySurfaceManager {
             this.streamChunks.set(op.streamId, chunks);
           }
           chunks.push(op.contentDelta);
+          this.streamChunkChars.set(op.streamId, pendingContentChars + op.contentDelta.length);
         }
         // Streaming rich payloads (issue #74): quiz/image/leaderTo ride along with
         // delta/ready, and diagram deltas accumulate exactly like the Rust compositor —
         // otherwise spatial commits and workspace remounts restore empty shells.
         let mergedDiagram = existing.diagram;
         if (op.diagram !== undefined) {
-          const base = existing.diagram ?? { format: op.diagram.format };
+          const base = diagramBase!;
           let mergedContent = base.content;
-          if (op.diagram.content !== undefined) {
+          if (diagramOverwrite) {
             // Full diagram overwrite discards every pending diagram delta.
             this.diagramChunks.delete(op.streamId);
+            this.diagramChunkChars.delete(op.streamId);
             mergedContent = op.diagram.content;
           }
           if (op.diagram.contentDelta !== undefined) {
@@ -226,6 +317,8 @@ export class OverlaySurfaceManager {
               this.diagramChunks.set(op.streamId, chunks);
             }
             chunks.push(op.diagram.contentDelta);
+            this.diagramChunkChars.set(op.streamId,
+              (diagramOverwrite ? 0 : (this.diagramChunkChars.get(op.streamId) ?? 0)) + op.diagram.contentDelta.length);
           }
           mergedDiagram = {
             ...base,
@@ -304,6 +397,7 @@ export class OverlaySurfaceManager {
     rect?: Rect,
     anchor?: PaintAnchor | null,
   ): UpsertPaintOp | undefined {
+    if (rect !== undefined && !isValidOverlayRect(rect)) return undefined;
     // Materializes (and clears) any pending streaming chunks before the move so a
     // buffered delta cannot be applied twice or left stranded after the geometry edit.
     const current = this.get(id);
@@ -411,6 +505,8 @@ export class OverlaySurfaceManager {
     this.streams.delete(id);
     this.streamChunks.delete(id);
     this.diagramChunks.delete(id);
+    this.streamChunkChars.delete(id);
+    this.diagramChunkChars.delete(id);
     if (previous !== undefined && this.expiryOf(previous) === this.nextExpiryTs) {
       this.recomputeNextExpiry();
     }
@@ -425,6 +521,7 @@ export class OverlaySurfaceManager {
         joined = { ...joined, content: joined.content + contentChunks.join('') };
       }
       this.streamChunks.delete(id);
+      this.streamChunkChars.delete(id);
     }
     const diagramPending = this.diagramChunks.get(id);
     if (diagramPending !== undefined) {
@@ -435,6 +532,7 @@ export class OverlaySurfaceManager {
         };
       }
       this.diagramChunks.delete(id);
+      this.diagramChunkChars.delete(id);
     }
     return joined;
   }
@@ -448,6 +546,7 @@ export class OverlaySurfaceManager {
   }
 
   private evictExpired(nowTs: TimestampMs): void {
+    if (typeof nowTs !== 'number' || !Number.isFinite(nowTs)) return;
     if (nowTs < this.nextExpiryTs) return;
     let nextExpiry = Infinity;
     for (const [id, item] of this.layers.entries()) {
@@ -458,6 +557,8 @@ export class OverlaySurfaceManager {
         this.streams.delete(id);
         this.streamChunks.delete(id);
         this.diagramChunks.delete(id);
+        this.streamChunkChars.delete(id);
+        this.diagramChunkChars.delete(id);
         this.evictedIds.push(id);
         if (this.evictedIds.length > MAX_EVICTED_IDS) {
           this.evictedIds.splice(0, this.evictedIds.length - MAX_EVICTED_IDS);
@@ -491,6 +592,8 @@ export class OverlaySurfaceManager {
     this.streams.clear();
     this.streamChunks.clear();
     this.diagramChunks.clear();
+    this.streamChunkChars.clear();
+    this.diagramChunkChars.clear();
     this.nextExpiryTs = Infinity;
     this.evictedIds.length = 0;
     for (const id of clearedIds) this.evictionListener?.(id);
