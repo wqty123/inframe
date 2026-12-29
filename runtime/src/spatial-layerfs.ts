@@ -193,6 +193,22 @@ function workspaceKey(hostKey: string, branch: string): string {
   return `${hostKey}\u0000${branch}`;
 }
 
+export const SPATIAL_BRANCH_NAME_MAX_CHARS = 128;
+const SPATIAL_BRANCH_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * #90/#114 fail-closed branch-name predicate. Rejects non-strings, empty or
+ * whitespace-only names, names with surrounding whitespace, over-long names and
+ * control characters (including NUL, the workspaceKey separator, which could
+ * otherwise alias another host's workspace).
+ */
+export function isValidSpatialBranchName(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.length === 0 || value.length > SPATIAL_BRANCH_NAME_MAX_CHARS) return false;
+  if (value !== value.trim()) return false;
+  return !SPATIAL_BRANCH_CONTROL_RE.test(value);
+}
+
 /**
  * Spatial LayerFS: immutable host content + ephemeral overlay workspace + durable
  * content-addressed commits. Ephemeral edits are last-writer-wins per overlay id;
@@ -287,6 +303,9 @@ export class InMemorySpatialLayerFS {
   }
 
   mount(host: SpatialHostRef, branch = 'main', nowTs = Date.now()): SpatialWorkspaceStatus {
+    if (!isValidSpatialBranchName(branch)) {
+      throw new RangeError(`invalid spatial branch name: ${JSON.stringify(branch)}`);
+    }
     this.ensureWorkspace(host.hostKey, branch, nowTs);
     return this.status(host.hostKey, branch)!;
   }
@@ -298,6 +317,7 @@ export class InMemorySpatialLayerFS {
 
   /** Apply an overlay op without cloning the whole workspace status (issue #93/#105). */
   applyFast(host: SpatialHostRef, op: PaintOp, branch = 'main', nowTs = Date.now()): void {
+    if (!isValidSpatialBranchName(branch)) return;
     const workspace = this.ensureWorkspace(host.hostKey, branch, nowTs);
     if (op.op === 'upsert') {
       const existing = workspace.entries.get(op.id);
@@ -411,8 +431,12 @@ export class InMemorySpatialLayerFS {
 
   rewind(hostKey: string, branch = 'main', steps = 1): boolean {
     this.ensureHostLoaded(hostKey);
+    if (!isValidSpatialBranchName(branch)) return false;
+    if (!Number.isSafeInteger(steps) || steps < 1) return false;
     const workspace = this.workspaces.get(workspaceKey(hostKey, branch));
-    if (!workspace || workspace.undoStack.length === 0 || steps <= 0) return false;
+    if (!workspace) return false;
+    // Cursor out of bounds: reject the whole request instead of a partial pop.
+    if (steps > workspace.undoStack.length) return false;
     let rewound = false;
     for (let i = 0; i < steps && workspace.undoStack.length > 0; i += 1) {
       workspace.undoStack.pop()!();
@@ -423,6 +447,9 @@ export class InMemorySpatialLayerFS {
 
   commit(hostKey: string, branch = 'main', label = 'spatial commit', nowTs = Date.now()): SpatialCommitResult {
     this.ensureHostLoaded(hostKey);
+    if (!isValidSpatialBranchName(branch)) {
+      throw new RangeError(`invalid spatial branch name: ${JSON.stringify(branch)}`);
+    }
     const key = workspaceKey(hostKey, branch);
     const workspace = this.workspaces.get(key) ?? {
       hostKey,
@@ -482,12 +509,17 @@ export class InMemorySpatialLayerFS {
   }
 
   branch(hostKey: string, fromBranch: string, toBranch: string): boolean {
-    if (!fromBranch || !toBranch || fromBranch === toBranch) return false;
+    if (!isValidSpatialBranchName(fromBranch) || !isValidSpatialBranchName(toBranch)) return false;
+    if (fromBranch === toBranch) return false;
     this.ensureHostLoaded(hostKey);
     const fromKey = workspaceKey(hostKey, fromBranch);
+    const toKey = workspaceKey(hostKey, toBranch);
+    // Never overwrite an existing branch (main included): clobbering would discard
+    // its workspace or head and would let a fork pollute the parent/main line.
+    if (this.heads.has(toKey) || this.workspaces.has(toKey)) return false;
     const head = this.heads.get(fromKey);
     if (head) {
-      this.heads.set(workspaceKey(hostKey, toBranch), head);
+      this.heads.set(toKey, head);
       // Branch heads must survive restarts even before the branch's first commit
       // (issue #76): without this a branch created and never committed vanishes on
       // process restart.
@@ -496,7 +528,7 @@ export class InMemorySpatialLayerFS {
     const source = this.workspaces.get(fromKey);
     if (!head && !source) return false;
     if (source) {
-      this.workspaces.set(workspaceKey(hostKey, toBranch), {
+      this.workspaces.set(toKey, {
         hostKey,
         branch: toBranch,
         ...(source.baseCommitId ? { baseCommitId: source.baseCommitId } : {}),
@@ -558,6 +590,9 @@ export class InMemorySpatialLayerFS {
    */
   merge(hostKey: string, sourceBranch: string, targetBranch: string, options: SpatialMergeOptions = {}): SpatialMergeResult {
     this.ensureHostLoaded(hostKey);
+    if (!isValidSpatialBranchName(sourceBranch) || !isValidSpatialBranchName(targetBranch)) {
+      return { ok: false, alreadyUpToDate: false, conflicts: [], reason: 'invalid-branch' };
+    }
     const sourceKey = workspaceKey(hostKey, sourceBranch);
     const targetKey = workspaceKey(hostKey, targetBranch);
     const sourceHead = this.heads.get(sourceKey);
@@ -749,6 +784,7 @@ export class InMemorySpatialLayerFS {
 
   status(hostKey: string, branch = 'main'): SpatialWorkspaceStatus | undefined {
     this.ensureHostLoaded(hostKey);
+    if (!isValidSpatialBranchName(branch)) return undefined;
     const workspace = this.workspaces.get(workspaceKey(hostKey, branch));
     if (!workspace) return undefined;
     return {
@@ -790,6 +826,7 @@ export class InMemorySpatialLayerFS {
   }
 
   listCommits(hostKey?: string, branch?: string): readonly SpatialCommit[] {
+    if (branch !== undefined && !isValidSpatialBranchName(branch)) return [];
     if (hostKey) this.ensureHostLoaded(hostKey);
     else this.ensureAllHostsLoaded();
     return [...this.commits.values()]
@@ -809,6 +846,7 @@ export class InMemorySpatialLayerFS {
     expectedVersion: number,
     nowTs = Date.now(),
   ): VersionedSpatialState | null {
+    if (!isValidSpatialBranchName(branch)) return null;
     const key = workspaceKey(hostKey, branch);
     const existing = this.states.get(key);
     const currentVersion = existing?.version ?? 0;
@@ -826,6 +864,7 @@ export class InMemorySpatialLayerFS {
   }
 
   readState<T = unknown>(hostKey: string, branch = 'main'): VersionedSpatialState<T> | undefined {
+    if (!isValidSpatialBranchName(branch)) return undefined;
     const state = this.states.get(workspaceKey(hostKey, branch));
     return state ? ({ ...state } as VersionedSpatialState<T>) : undefined;
   }

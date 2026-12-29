@@ -2072,6 +2072,7 @@ export function registerInframeMcpTools(
         if (op.kind === 'spatial.commit') {
           const label = typeof payload.label === 'string' ? payload.label : 'spatial commit';
           const result = runtime.commitSpatialWorkspace(hostKey, branch, label, nowTs);
+          if (result === null) throw new Error('spatial.commit requires a valid branch name');
           details = { commitId: result.commit.commitId, alreadyExisted: result.alreadyExisted, entriesHash: result.commit.entriesHash };
         } else if (op.kind === 'spatial.rewind') {
           const steps = typeof payload.steps === 'number' ? payload.steps : 1;
@@ -2084,6 +2085,7 @@ export function registerInframeMcpTools(
           details = { branched, branch: toBranch };
         } else if (op.kind === 'spatial.mount') {
           const workspace = runtime.mountSpatialWorkspace({ hostKey }, branch, nowTs);
+          if (workspace === null) throw new Error('spatial.mount requires a valid branch name');
           details = workspace;
         } else if (op.kind === 'spatial.state_update') {
           const expectedVersion = typeof payload.expectedVersion === 'number' ? payload.expectedVersion : 0;
