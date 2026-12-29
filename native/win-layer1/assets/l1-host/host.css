@@ -1243,6 +1243,34 @@ input:focus-visible,
 .l1-dissolved { background: transparent !important; -webkit-mask-image: none !important; mask-image: none !important; }
 .l1-live-canvas, .l1-live-slider { transition: opacity 180ms; }
 
+/* #91/#237 Live Surface invalid-descriptor fallback: a bounded plain-text
+   note only — transparent, no border/shadow/panel and no card chrome. */
+.l1-live-fallback {
+  justify-content: center;
+}
+.l1-live-fallback-text {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: .84em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .88);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35);
+  user-select: text;
+}
+
 /* Spatial ink typing (issue #96): zero-chrome text printed directly onto the host.
    The ink color follows the host polarity's --l1-ink-rgb and the soft halo uses the
    sampled host background instead of the old hardcoded white + three black rings
@@ -1731,4 +1759,6 @@ input:focus-visible,
   .l1-chart-grid { stroke: CanvasText !important; }
   .l1-table td { border-top-color: GrayText !important; }
   .l1-table-search { border-bottom-color: GrayText !important; }
+  .l1-live-fallback-text,
+  .l1-math-fallback { color: CanvasText !important; text-shadow: none !important; }
 }
