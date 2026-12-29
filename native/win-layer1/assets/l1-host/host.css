@@ -1544,12 +1544,41 @@ input:focus-visible,
   opacity: 1;
 }
 
-/* #237: APCA optical blending is static; reduced-motion removes the only new
-   transition and never changes the blend choice. */
+/* #237: reduced-motion removes the anchor transition; the #257 optical blend
+   guard below additionally fails the blend mode open to normal. */
 @media (prefers-reduced-motion: reduce) {
   .l1-citation-anchor { transition: none !important; }
 }
 #l1-root.l1-reduced-motion .l1-citation-anchor { transition: none !important; }
+
+/* #237/#257: consume the validated host optical blend token only on frameless
+   inline figure, formula and annotation ink nodes. All nodes fall back to the
+   CSS initial value normal when the token is absent; no surface/border is added. */
+.l1-figure,
+.l1-visual-citation,
+.l1-math,
+.l1-math-inline,
+.l1-ink-block {
+  mix-blend-mode: var(--l1-optical-blend-mode, normal);
+}
+
+/* #237/#257 fail-open: reduced motion never uses multiply/screen. The media
+   query handles OS preference; the root class handles the #253 JS mirror. */
+@media (prefers-reduced-motion: reduce) {
+  .l1-component,
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+}
+#l1-root.l1-reduced-motion,
+#l1-root.l1-reduced-motion .l1-component,
+#l1-root.l1-reduced-motion .l1-figure,
+#l1-root.l1-reduced-motion .l1-visual-citation,
+#l1-root.l1-reduced-motion .l1-math,
+#l1-root.l1-reduced-motion .l1-math-inline,
+#l1-root.l1-reduced-motion .l1-ink-block { --l1-optical-blend-mode: normal !important; }
 
 /* #237: forced-colors wins over the APCA custom properties, including inline
    values, so system CanvasText/Highlight colors and focus outlines remain. */
@@ -1562,10 +1591,20 @@ input:focus-visible,
     --l1-apca-scrim-alpha: 0 !important;
     --l1-optical-blend-mode: normal !important;
   }
-  .l1-component {
+  .l1-component,
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block {
     text-shadow: none !important;
     mix-blend-mode: normal !important;
   }
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block { --l1-optical-blend-mode: normal !important; }
   .l1-citation-anchor {
     color: ButtonText !important;
     text-decoration-color: ButtonText !important;
