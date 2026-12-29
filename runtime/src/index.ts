@@ -40,3 +40,8 @@ export * from './consistency-lens.js';
  * with explicit code / terminal / password / editable-input / math exclusions.
  */
 export * from './language-policy.js';
+/**
+ * Issue #73/#237: offline inline visual explanation / web image citation
+ * daemon-bridge validation + normalization contract.
+ */
+export * from './visual-citation-bridge.js';

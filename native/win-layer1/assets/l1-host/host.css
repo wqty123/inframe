@@ -859,6 +859,48 @@ input:focus-visible,
   opacity: .72;
 }
 
+/* #237 inline visual citation: text-only optical chrome, never a panel.
+   Strict gate: transparent, no border/shadow/backdrop, host-polarity ink. */
+.l1-visual-citation {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: rgba(var(--l1-ink-rgb), .72);
+}
+
+.l1-visual-citation .l1-figure-caption {
+  color: rgba(var(--l1-ink-rgb), .72);
+}
+.l1-visual-citation .l1-visual-caption-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.l1-visual-citation .l1-visual-title {
+  color: rgba(var(--l1-ink-rgb), .92);
+  font-weight: 600;
+}
+.l1-visual-citation .l1-visual-caption-text {
+  color: rgba(var(--l1-ink-rgb), .66);
+}
+.l1-visual-citation .l1-visual-source {
+  color: rgba(var(--l1-ink-rgb), .55);
+  white-space: nowrap;
+}
+.l1-visual-citation .l1-visual-source-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--l1-ink-rgb), .25);
+  text-underline-offset: 2px;
+}
+.l1-visual-citation .l1-visual-domain {
+  color: rgba(var(--l1-ink-rgb), .45);
+}
+
 .l1-math {
   width: 100%;
   min-height: 100%;

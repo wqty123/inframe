@@ -627,6 +627,7 @@
       if (format === 'html_fragment') return 'html_fragment';
       return 'figure';
     }
+    if (component.visualCitation) return 'figure';
     const diagram = component.diagram;
     if (diagram && diagram.format) {
       const format = String(diagram.format).toLowerCase();
@@ -1606,6 +1607,14 @@
   }
 
   function renderFigure(component) {
+    const citation = visualCitationMeta(component.visualCitation);
+    if (citation) return renderVisualCitationFigure(component, citation);
+    if (component.visualCitation !== undefined && component.visualCitation !== null) {
+      const invalid = el('div', 'l1-figure l1-surface l1-visual-citation');
+      invalid.dataset.visualCitation = 'invalid';
+      invalid.appendChild(el('div', 'l1-error', 'visual citation payload was rejected by the offline host'));
+      return invalid;
+    }
     const spec = isPlainObject(component.figure) ? component.figure : {};
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const format = String(spec.format ?? diagram.format ?? '').toLowerCase();
@@ -1639,6 +1648,151 @@
     caption.appendChild(captionText);
     if (spec.sourceLabel) caption.appendChild(el('span', 'l1-source', `来源: ${spec.sourceLabel}`));
     wrap.appendChild(caption);
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------------
+  // Inline visual explanation / web image citation host gate (#73/#237).
+  // The daemon must resolve the image and send a local base64 data URL; this
+  // page never fetches a network image. visualCitationMeta() is the final
+  // defensive gate for normalized daemon payloads and stays DOM-free so the
+  // same rules can be tested offline. Equal to runtime visual-citation-bridge.
+  // ---------------------------------------------------------------------
+  // <l1-visual-citation-pure>
+  const VISUAL_CITATION_ALLOWED_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  const VISUAL_CITATION_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+  const VISUAL_CITATION_MAX_DATA_URL_CHARS = Math.ceil(VISUAL_CITATION_MAX_IMAGE_BYTES / 3) * 4 + 96;
+  const VISUAL_CITATION_FALLBACK_ALT = 'Visual citation image';
+
+  function visualCitationText(value, maxLength) {
+    if (typeof value !== 'string') return '';
+    let text = value.normalize('NFC');
+    text = text
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u061C\uFEFF]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text.length > maxLength ? '' : text;
+  }
+
+  function visualCitationImage(value) {
+    if (!value || typeof value !== 'object') return null;
+    const dataUrl = value.dataUrl;
+    if (typeof dataUrl !== 'string' || dataUrl.length > VISUAL_CITATION_MAX_DATA_URL_CHARS) return null;
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/i.exec(dataUrl);
+    if (!match) return null;
+    const mime = match[1].toLowerCase();
+    const base64 = match[2];
+    if (base64.length === 0 || base64.length % 4 !== 0) return null;
+    const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+    const byteLength = (base64.length / 4) * 3 - padding;
+    if (!Number.isInteger(byteLength) || byteLength < 1 || byteLength > VISUAL_CITATION_MAX_IMAGE_BYTES) return null;
+    if (value.mimeType !== undefined && String(value.mimeType).toLowerCase() !== mime) return null;
+    return { mimeType: mime, dataUrl: 'data:' + mime + ';base64,' + base64, byteLength: byteLength };
+  }
+
+  function visualCitationSource(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'object') return undefined;
+    const rawUrl = value.url;
+    let href = null;
+    let host = '';
+    if (rawUrl !== undefined && rawUrl !== null) {
+      if (typeof rawUrl !== 'string' || rawUrl.length > 2048) return undefined;
+      let parsed;
+      try { parsed = new URL(rawUrl); } catch { return undefined; }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+      if (parsed.username || parsed.password) return undefined;
+      href = parsed.href;
+      host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    }
+    let domain = typeof value.domain === 'string' ? value.domain.trim().toLowerCase().replace(/\.$/, '') : '';
+    if (!domain) domain = host;
+    if (!domain || domain.length > 253 || /[\s/?#@:\\]/.test(domain)) return undefined;
+    if (!domain.split('.').every(function (label) { return label.length > 0 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label); })) return undefined;
+    if (host) {
+      if (domain.replace(/^www\./, '') !== host.replace(/^www\./, '')) return undefined;
+      domain = host;
+    } else {
+      try {
+        const probe = new URL('https:' + '//' + domain);
+        if (probe.hostname.toLowerCase().replace(/\.$/, '') !== domain) return undefined;
+      } catch { return undefined; }
+    }
+    const label = visualCitationText(value.label, 160) || null;
+    return { label: label, domain: domain, url: href };
+  }
+
+  function visualCitationMeta(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    if (payload.kind !== 'inline_visual_citation' || payload.version !== 1) return null;
+    const image = visualCitationImage(payload.image);
+    if (!image) return null;
+    const caption = payload.caption && typeof payload.caption === 'object' ? payload.caption : null;
+    if (!caption) return null;
+    const title = visualCitationText(caption.title, 160);
+    const text = visualCitationText(caption.text, 1000);
+    const alt = visualCitationText(payload.image.alt, 300) || title || text.slice(0, 300).trim() || VISUAL_CITATION_FALLBACK_ALT;
+    const source = visualCitationSource(payload.source);
+    if (source === undefined) return null;
+    return {
+      imageSrc: image.dataUrl,
+      imageMimeType: image.mimeType,
+      imageBytes: image.byteLength,
+      title: title,
+      caption: text,
+      alt: alt,
+      source: source,
+      sourceLabel: source ? (source.label || source.domain) : '',
+      sourceDomain: source ? source.domain : '',
+      sourceUrl: source && source.url ? source.url : '',
+      opticalBlend: payload.opticalBlend !== false,
+    };
+  }
+  // </l1-visual-citation-pure>
+
+  function renderVisualCitationFigure(component, meta) {
+    const wrap = el('div', 'l1-figure l1-surface l1-visual-citation');
+    wrap.dataset.visualCitation = '1';
+    const img = document.createElement('img');
+    img.alt = meta.alt;
+    img.src = meta.imageSrc;
+    img.decoding = 'async';
+    if (meta.opticalBlend) {
+      img.classList.add(componentPolarity(component) === 'dark' ? 'blend-invert' : 'blend-multiply');
+    }
+    img.addEventListener('load', queueHitReport);
+    wrap.appendChild(img);
+    const caption = el('div', 'l1-figure-caption l1-visual-caption');
+    const copy = el('span', 'l1-visual-caption-copy');
+    if (meta.title) copy.appendChild(el('strong', 'l1-visual-title', meta.title));
+    if (meta.caption) copy.appendChild(el('span', 'l1-visual-caption-text', meta.caption));
+    if (copy.childNodes.length) caption.appendChild(copy);
+    if (meta.source) {
+      const attribution = el('span', 'l1-source l1-visual-source');
+      attribution.textContent = '来源: ';
+      const visible = meta.source.label || meta.source.domain;
+      if (meta.source.url) {
+        const link = document.createElement('a');
+        link.className = 'l1-visual-source-link';
+        link.href = meta.source.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer nofollow';
+        link.referrerPolicy = 'no-referrer';
+        link.textContent = visible;
+        link.addEventListener('click', (event) => event.stopPropagation());
+        attribution.appendChild(link);
+      } else {
+        attribution.appendChild(el('span', 'l1-visual-source-label', visible));
+      }
+      if (meta.source.label && meta.source.label !== meta.source.domain) {
+        attribution.appendChild(el('span', 'l1-visual-domain', ' · ' + meta.source.domain));
+      }
+      caption.appendChild(attribution);
+    }
+    if (caption.childNodes.length) wrap.appendChild(caption);
     return wrap;
   }
 
