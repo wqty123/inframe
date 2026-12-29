@@ -31,6 +31,80 @@ const recallQueryGrams = (text: string): string[] => {
   return Array.from(grams);
 };
 
+export const RECALL_QUERY_DEFAULT_LIMIT = 50;
+export const RECALL_QUERY_MAX_LIMIT = 1000;
+export const RECALL_QUERY_MAX_TEXT_CHARS = 256;
+const RECALL_QUERY_MAX_OFFSET = 1_000_000;
+/** Shared fail-closed result: zero matches never allocates a fresh array. */
+const EMPTY_RECALL_QUERY_RESULT: readonly RecallEntry[] = Object.freeze([]);
+
+export interface NormalizedRecallQuery {
+  readonly text?: string;
+  readonly kind?: string;
+  readonly sinceTs?: number;
+  readonly untilTs?: number;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/**
+ * #114 fail-closed normalization for a RecallQuery. Returns null when the query is
+ * malformed (non-finite/reversed time window, non-numeric/negative limit, blank or
+ * over-long text, non-string/over-long kind, invalid offset) so callers can return
+ * the shared empty result without touching SQLite/indexes. Valid limits are clamped
+ * to the 1..1000 range; negative offsets clamp to 0. Blank kind is treated as a
+ * missing (unfiltered) kind, preserving the old `!q.kind` behavior.
+ */
+export function normalizeRecallQuery(q: RecallQuery): NormalizedRecallQuery | null {
+  if (q === null || typeof q !== 'object' || Array.isArray(q)) return null;
+  const raw = q as unknown as Record<string, unknown>;
+  const since = raw.sinceTs;
+  const until = raw.untilTs;
+  if (since !== undefined && (typeof since !== 'number' || !Number.isFinite(since))) return null;
+  if (until !== undefined && (typeof until !== 'number' || !Number.isFinite(until))) return null;
+  if (since !== undefined && until !== undefined && (since as number) > (until as number)) return null;
+
+  let text: string | undefined;
+  if (raw.text !== undefined) {
+    if (typeof raw.text !== 'string') return null;
+    text = raw.text.trim();
+    if (text.length === 0 || text.length > RECALL_QUERY_MAX_TEXT_CHARS) return null;
+  }
+
+  let kind: string | undefined;
+  if (raw.kind !== undefined) {
+    if (typeof raw.kind !== 'string') return null;
+    const trimmedKind = raw.kind.trim();
+    if (trimmedKind.length > 128) return null;
+    if (trimmedKind.length > 0) kind = trimmedKind;
+  }
+
+  let limit = RECALL_QUERY_DEFAULT_LIMIT;
+  if (raw.limit !== undefined) {
+    if (typeof raw.limit !== 'number' || Number.isNaN(raw.limit)) return null;
+    if (raw.limit === 0) return null;
+    if (raw.limit < 0) return null;
+    limit = Number.isFinite(raw.limit)
+      ? Math.min(RECALL_QUERY_MAX_LIMIT, Math.max(1, Math.floor(raw.limit)))
+      : RECALL_QUERY_MAX_LIMIT;
+  }
+
+  let offset = 0;
+  if (raw.offset !== undefined) {
+    if (typeof raw.offset !== 'number' || !Number.isFinite(raw.offset)) return null;
+    offset = Math.max(0, Math.floor(raw.offset));
+    if (offset > RECALL_QUERY_MAX_OFFSET) return null;
+  }
+  return {
+    ...(text !== undefined ? { text } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(since !== undefined ? { sinceTs: since as number } : {}),
+    ...(until !== undefined ? { untilTs: until as number } : {}),
+    limit,
+    offset,
+  };
+}
+
 /** Fast in-memory RecallLedger for tests and ephemeral sessions. */
 export class InMemoryRecallLedger implements RecallLedger {
   private readonly entries: RecallEntry[] = [];
@@ -69,16 +143,18 @@ export class InMemoryRecallLedger implements RecallLedger {
   }
 
   query(q: RecallQuery): readonly RecallEntry[] {
-    const needle = q.text?.trim().toLowerCase();
-    const limit = q.limit ?? 50;
-    const offset = q.offset ?? 0;
+    const normalized = normalizeRecallQuery(q);
+    if (normalized === null) return EMPTY_RECALL_QUERY_RESULT;
+    const needle = normalized.text?.toLowerCase();
+    const limit = normalized.limit;
+    const offset = normalized.offset;
     const out: RecallEntry[] = [];
     let skipped = 0;
     for (let i = this.entries.length - 1; i >= 0 && out.length < limit; i -= 1) {
       const e = this.entries[i]!;
-      if (q.kind && e.kind !== q.kind) continue;
-      if (q.sinceTs !== undefined && e.ts < q.sinceTs) continue;
-      if (q.untilTs !== undefined && e.ts > q.untilTs) continue;
+      if (normalized.kind !== undefined && e.kind !== normalized.kind) continue;
+      if (normalized.sinceTs !== undefined && e.ts < normalized.sinceTs) continue;
+      if (normalized.untilTs !== undefined && e.ts > normalized.untilTs) continue;
       if (needle && !e.text.toLowerCase().includes(needle)) continue;
       if (skipped < offset) {
         skipped += 1;
@@ -86,7 +162,7 @@ export class InMemoryRecallLedger implements RecallLedger {
       }
       out.push(e);
     }
-    return out;
+    return out.length === 0 ? EMPTY_RECALL_QUERY_RESULT : out;
   }
 
   clear(): void {
@@ -318,11 +394,11 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     hotComplete = false;
   }
 
-  const queryHot = (q: RecallQuery, needle: string | undefined): readonly RecallEntry[] | undefined => {
+  const queryHot = (q: NormalizedRecallQuery, needle: string | undefined): readonly RecallEntry[] | undefined => {
     const limit = q.limit ?? 50;
     const offset = q.offset ?? 0;
     if (limit < 0) return undefined; // preserve SQLite's LIMIT -1 (unbounded) semantics
-    if (limit === 0) return [];
+    if (limit === 0) return EMPTY_RECALL_QUERY_RESULT;
     const lowerNeedle = needle?.toLowerCase();
     const rawNeedle = needle !== undefined && HAN_ONLY_QUERY.test(needle);
     const out: RecallEntry[] = [];
@@ -343,8 +419,10 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       out.push(entry);
       if (out.length >= limit) break;
     }
-    if (hotComplete) return out;
-    if (q.sinceTs !== undefined && hotOldestTs !== Number.NEGATIVE_INFINITY && q.sinceTs >= hotOldestTs) return out;
+    if (hotComplete) return out.length === 0 ? EMPTY_RECALL_QUERY_RESULT : out;
+    if (q.sinceTs !== undefined && hotOldestTs !== Number.NEGATIVE_INFINITY && q.sinceTs >= hotOldestTs) {
+      return out.length === 0 ? EMPTY_RECALL_QUERY_RESULT : out;
+    }
     // The ring is a prefix of the global (ts DESC, id DESC) order. If it filled
     // the whole page, no out-of-ring row can sort ahead of these matches.
     if (out.length === limit) return out;
@@ -400,22 +478,24 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
     },
     query(q) {
       if (closed) throw new Error('SqliteRecallLedger is closed');
+      const normalized = normalizeRecallQuery(q);
+      if (normalized === null) return EMPTY_RECALL_QUERY_RESULT;
       const clauses: string[] = [];
       const params: Array<string | number> = [];
-      if (q.kind) {
+      if (normalized.kind !== undefined) {
         clauses.push('e.kind = ?');
-        params.push(q.kind);
+        params.push(normalized.kind);
       }
-      if (q.sinceTs !== undefined) {
+      if (normalized.sinceTs !== undefined) {
         clauses.push('e.ts >= ?');
-        params.push(q.sinceTs);
+        params.push(normalized.sinceTs);
       }
-      if (q.untilTs !== undefined) {
+      if (normalized.untilTs !== undefined) {
         clauses.push('e.ts <= ?');
-        params.push(q.untilTs);
+        params.push(normalized.untilTs);
       }
-      const needle = q.text?.trim();
-      const hotResult = queryHot(q, needle);
+      const needle = normalized.text;
+      const hotResult = queryHot(normalized, needle);
       if (hotResult) return hotResult;
       let sql: string;
       // trigram requires >= 3 characters (issue #92). Short 1-2 char queries
@@ -450,10 +530,10 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       }
       if (clauses.length > 0) sql += ` WHERE ${clauses.join(' AND ')}`;
       sql += ' ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?';
-      params.push(q.limit ?? 50, q.offset ?? 0);
+      params.push(normalized.limit, normalized.offset);
 
       const rows = prepared(sql).all(...params) as LedgerRow[];
-      return rows.map(rowToEntry);
+      return rows.length === 0 ? EMPTY_RECALL_QUERY_RESULT : rows.map(rowToEntry);
     },
     clear() {
       if (closed) throw new Error('SqliteRecallLedger is closed');
