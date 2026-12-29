@@ -4221,6 +4221,8 @@
   function mountComponent(rawComponent) {
     const component = normalizeComponent(rawComponent);
     if (!component.id) return;
+    if (typeof abortSpatialGestures === 'function'
+      && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     if (componentDrag && componentDrag.component && componentDrag.component.id === component.id) cancelComponentDrag();
     state.components.set(component.id, component);
     const node = buildComponent(component);
@@ -4261,6 +4263,8 @@
 
   function removeComponent(id) {
     if (!id) return;
+    if (typeof abortSpatialGestures === 'function'
+      && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     if (componentDrag && componentDrag.component && String(componentDrag.component.id) === String(id)) cancelComponentDrag();
     state.components.delete(String(id));
     state.quiz.delete(String(id));
@@ -4273,11 +4277,16 @@
     }
     if (spatial.selected.delete(String(id))) spatialSelectionChanged();
     queueHitReport();
+    if (typeof flushHitReportIfHidden === 'function') flushHitReportIfHidden();
   }
 
   function clearComponents() {
     if (componentDrag) cancelComponentDrag();
     if (inkState.blocks.length) inkDeactivate(true);
+    // Release marquee/resize pointer capture and remove transient chrome before
+    // root.textContent removes the nodes that own the capture.
+    if (typeof abortSpatialGestures === 'function'
+      && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     spatialCloseFeedback();
     state.components.clear();
     state.quiz.clear();
@@ -4295,11 +4304,14 @@
     spatial.adjust = null;
     spatialLayerNode = null;
     queueHitReport();
+    if (typeof flushHitReportIfHidden === 'function') flushHitReportIfHidden();
   }
 
   function renderAll() {
     if (componentDrag) cancelComponentDrag();
     if (inkState.blocks.length) inkDeactivate(true);
+    if (typeof abortSpatialGestures === 'function'
+      && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     const components = [...state.components.values()];
     spatialCloseFeedback();
     disposeComponentObservers(root);
@@ -4468,6 +4480,16 @@
   }
 
   const hitReportGate = createHitReportGate(requestAnimationFrame, sendHitRegions);
+
+  function flushHitReportIfHidden() {
+    if (typeof document === 'undefined' || !document) return false;
+    if (document.hidden !== true && document.visibilityState !== 'hidden') return false;
+    if (!hitReportGate.isDirty()) return false;
+    // rAF is paused in a hidden document; send the current (often empty)
+    // hit-region snapshot now instead of stranding the final teardown refresh.
+    hitReportGate.sendNow();
+    return true;
+  }
 
   function queueHitReport() {
     hitReportGate.markDirty();
@@ -4685,6 +4707,12 @@
 
   function beginComponentDrag(event) {
     if (event.button !== 0) return;
+    if (componentDrag) {
+      // Secondary pointers are ignored while the owning pointer drives a drag.
+      if (componentDrag.pointerId !== undefined && event.pointerId !== undefined
+        && componentDrag.pointerId !== event.pointerId) return;
+      cancelComponentDrag();
+    }
     if (event.defaultPrevented) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
@@ -4792,6 +4820,11 @@
     if (componentDrag) cancelComponentDrag();
   }
 
+  function onComponentDragVisibilityChange() {
+    if (!componentDrag) return;
+    if (document && (document.hidden === true || document.visibilityState === 'hidden')) cancelComponentDrag();
+  }
+
   function onComponentDragLostPointerCapture(event) {
     const drag = componentDrag;
     if (!drag) return;
@@ -4811,6 +4844,11 @@
       drag.node.addEventListener('lostpointercapture', onComponentDragLostPointerCapture);
       drag.lostCaptureAttached = true;
     }
+    drag.visibilitychangeAttached = false;
+    if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onComponentDragVisibilityChange);
+      drag.visibilitychangeAttached = true;
+    }
   }
 
   function detachComponentDragWindowListeners(drag) {
@@ -4825,13 +4863,21 @@
       try { drag.node.removeEventListener('lostpointercapture', onComponentDragLostPointerCapture); } catch {}
       drag.lostCaptureAttached = false;
     }
+    if (drag.visibilitychangeAttached) {
+      try { document.removeEventListener('visibilitychange', onComponentDragVisibilityChange); } catch {}
+      drag.visibilitychangeAttached = false;
+    }
   }
 
   function installComponentDragHandlers() {
     root.addEventListener('pointerdown', (event) => {
-      // A release that never arrived (lost UP / disconnected pointer) must not
-      // wedge the next press: drop the stale drag first.
-      if (componentDrag) cancelComponentDrag();
+      if (componentDrag) {
+        // A second finger/pointer must not replace an active drag. A
+        // new pointerdown from the own pointer still recovers a lost UP.
+        if (componentDrag.pointerId !== undefined && event.pointerId !== undefined
+          && componentDrag.pointerId !== event.pointerId) return;
+        cancelComponentDrag();
+      }
       beginComponentDrag(event);
     });
     // Native image/link drags would move a ghost cursor instead of the component;
@@ -5411,6 +5457,12 @@
   }
 
   function spatialBeginMarquee(event) {
+    const activeGesture = spatial.marquee || spatial.resize || spatial.adjust;
+    if (activeGesture && activeGesture.pointerId !== undefined
+      && event.pointerId !== undefined && activeGesture.pointerId !== event.pointerId) return;
+    if (spatial.marquee) finishSpatialMarquee(false);
+    if (spatial.resize) finishSpatialResize(false);
+    if (spatial.adjust) finishSpatialAdjust(false);
     const layer = spatialLayer();
     const node = el('div', 'l1-spatial-marquee');
     node.style.left = event.clientX + 'px';
@@ -5509,6 +5561,12 @@
 
   function beginSpatialHandleGesture(event, handleEl) {
     if (event.button !== 0 || event.defaultPrevented) return;
+    const activeGesture = spatial.marquee || spatial.resize || spatial.adjust;
+    if (activeGesture && activeGesture.pointerId !== undefined
+      && event.pointerId !== undefined && activeGesture.pointerId !== event.pointerId) return;
+    if (spatial.marquee) finishSpatialMarquee(false);
+    if (spatial.resize) finishSpatialResize(false);
+    if (spatial.adjust) finishSpatialAdjust(false);
     const kind = handleEl.dataset.spatialHandle || '';
     if (kind === 'curve') { spatialBeginAdjust(event, handleEl); return; }
     if (!spatial.selected.size) return;
@@ -5722,10 +5780,13 @@
     }
   }
 
-  function onSpatialPointerCancel() {
-    if (spatial.marquee) finishSpatialMarquee(false);
-    if (spatial.resize) finishSpatialResize(false);
-    if (spatial.adjust) finishSpatialAdjust(false);
+  function onSpatialPointerCancel(event) {
+    const pointerId = event ? event.pointerId : undefined;
+    const matches = (gesture) => Boolean(gesture)
+      && (pointerId === undefined || gesture.pointerId === undefined || gesture.pointerId === pointerId);
+    if (matches(spatial.marquee)) finishSpatialMarquee(false);
+    if (matches(spatial.resize)) finishSpatialResize(false);
+    if (matches(spatial.adjust)) finishSpatialAdjust(false);
   }
 
   function spatialHandleKey(key) {
@@ -5774,8 +5835,48 @@
     }
   }
 
+  function abortSpatialGestures() {
+    if (spatial.marquee) finishSpatialMarquee(false);
+    if (spatial.resize) finishSpatialResize(false);
+    if (spatial.adjust) finishSpatialAdjust(false);
+  }
+
+  function abortActiveHostGestures() {
+    if (componentDrag) cancelComponentDrag();
+    abortSpatialGestures();
+  }
+
+  // #99/#156 edge: a global blur/hidden switch/resize is not a pointerup.
+  // Cancel both the free drag and every spatial gesture, releasing pointer
+  // capture and removing the transient marquee node instead of leaving a
+  // ghost selection rectangle or capture handle behind.
+  function onSpatialWindowBlur() {
+    abortActiveHostGestures();
+  }
+
+  function onSpatialVisibilityChange() {
+    if (!document) return;
+    if (document.hidden !== true && document.visibilityState !== 'hidden') return;
+    abortActiveHostGestures();
+    // rAF is commonly paused in a hidden document; flush the dirty (typically
+    // empty) hit-region state now so the daemon never keeps stale regions.
+    flushHitReportIfHidden();
+  }
+
+  function onSpatialWindowResize() {
+    abortActiveHostGestures();
+    queueHitReport();
+  }
+
   function installSpatialHandlers() {
     window.addEventListener('pointerdown', (event) => {
+      // A secondary pointer (a second finger / an unrelated mouse button)
+      // must not replace or alter an active gesture.
+      const activeGesture = spatial.marquee || spatial.resize || spatial.adjust;
+      if (activeGesture && activeGesture.pointerId !== undefined
+        && event.pointerId !== undefined && activeGesture.pointerId !== event.pointerId) {
+        return;
+      }
       const target = event.target instanceof Element ? event.target : null;
       // Clicking anywhere outside the inline prompt dismisses it without adding
       // a document-level listener or stealing focus from the host.
@@ -5812,6 +5913,11 @@
     window.addEventListener('pointerup', onSpatialPointerUp);
     window.addEventListener('pointercancel', onSpatialPointerCancel);
     window.addEventListener('keydown', onSpatialWindowKeyDown, true);
+    if (typeof onSpatialWindowBlur === 'function') window.addEventListener('blur', onSpatialWindowBlur);
+    if (typeof onSpatialWindowResize === 'function') window.addEventListener('resize', onSpatialWindowResize);
+    if (typeof onSpatialVisibilityChange === 'function' && document && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onSpatialVisibilityChange);
+    }
   }
 
   function spatialSetActive(active, options = {}) {
