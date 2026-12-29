@@ -1792,3 +1792,63 @@ input:focus-visible,
   .l1-figure img.blend-invert,
   .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
 }
+
+/* #73/#99/#237 prefers-contrast: more — keep the frameless ink surface
+   (no background, border or card is added), fail optical blending/filter
+   open to normal, and promote translucent APCA text to solid ink. The JS
+   contrast binding mirrors the same state on #l1-root.l1-contrast-more. */
+@media (prefers-contrast: more) {
+  .l1-component {
+    --l1-optical-blend-mode: normal !important;
+    --l1-muted-opacity: 1;
+  }
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+  .l1-body-text,
+  .l1-html-fragment,
+  .l1-quiz-question,
+  .l1-table td,
+  .l1-table-empty,
+  .l1-visual-citation,
+  .l1-visual-citation .l1-visual-title,
+  .l1-visual-citation .l1-visual-caption-text,
+  .l1-visual-citation .l1-visual-source,
+  .l1-visual-citation .l1-visual-domain,
+  .l1-figure-caption,
+  .l1-chart-kpi,
+  .l1-math,
+  .l1-math-fallback,
+  .l1-quiz-hint { color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+  .l1-chart-axis-label,
+  .l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+  .l1-source { opacity: 1; }
+}
+
+#l1-root.l1-contrast-more {
+  --l1-optical-blend-mode: normal !important;
+  --l1-muted-opacity: 1;
+}
+#l1-root.l1-contrast-more .l1-component {
+    --l1-optical-blend-mode: normal !important;
+    --l1-muted-opacity: 1;
+  }
+#l1-root.l1-contrast-more .l1-figure img.blend-invert,
+#l1-root.l1-contrast-more .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+#l1-root.l1-contrast-more .l1-body-text,
+#l1-root.l1-contrast-more .l1-html-fragment,
+#l1-root.l1-contrast-more .l1-quiz-question,
+#l1-root.l1-contrast-more .l1-table td,
+#l1-root.l1-contrast-more .l1-table-empty,
+#l1-root.l1-contrast-more .l1-visual-citation,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-title,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-caption-text,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-source,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-domain,
+#l1-root.l1-contrast-more .l1-figure-caption,
+#l1-root.l1-contrast-more .l1-chart-kpi,
+#l1-root.l1-contrast-more .l1-math,
+#l1-root.l1-contrast-more .l1-math-fallback,
+#l1-root.l1-contrast-more .l1-quiz-hint { color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+#l1-root.l1-contrast-more .l1-chart-axis-label,
+#l1-root.l1-contrast-more .l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+#l1-root.l1-contrast-more .l1-source { opacity: 1; }
