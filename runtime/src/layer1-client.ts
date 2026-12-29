@@ -2,7 +2,8 @@ import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, UiEvent } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, UiEvent } from './types.js';
+import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
@@ -42,6 +43,77 @@ import type {
   DocumentTextResult,
   Layer1Rpc,
 } from './native-layer1.js';
+
+const PAINT_LOCALE_KEYS = ['targetLocale', 'remapLocale'] as const;
+
+/**
+ * Canonicalize an EN/JA/ZH paint locale into the exact BCP 47 profile consumed
+ * by PR #233's L0 DirectWrite cache (`en-US` / `ja-JP` / `zh-CN` / `zh-TW`).
+ * Unknown, unsupported, empty or non-string metadata fails open to undefined
+ * and never throws.
+ */
+export function normalizePaintLocaleTag(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const canonical = normalizeTransformLocaleTag(value);
+  if (canonical === undefined) return undefined;
+  try {
+    const parsed = new Intl.Locale(canonical);
+    const language = parsed.language.toLowerCase();
+    if (language === 'en') return 'en-US';
+    if (language === 'ja') return 'ja-JP';
+    if (language === 'zh') {
+      const script = parsed.script?.toLowerCase();
+      const region = parsed.region?.toUpperCase();
+      return script === 'hant' || region === 'TW' || region === 'HK' || region === 'MO'
+        ? 'zh-TW'
+        : 'zh-CN';
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Normalize only optional paint locale metadata before it reaches native
+ * L0 DirectWrite. Ops without semantics/locale parameters are returned by
+ * reference (zero extra serialization for default/no-translation paints).
+ * Invalid/empty locale keys are removed fail-open while preserving unrelated
+ * semantics parameters; the input op is never mutated or thrown from.
+ */
+export function normalizePaintLocaleMetadata(op: PaintOp): PaintOp {
+  try {
+    const semantics = (op as { semantics?: SpatialPaintSemantics }).semantics;
+    if (!semantics || typeof semantics !== 'object') return op;
+    const parameters = semantics.parameters;
+    if (!parameters || typeof parameters !== 'object') return op;
+    if (!Object.prototype.hasOwnProperty.call(parameters, 'targetLocale')
+      && !Object.prototype.hasOwnProperty.call(parameters, 'remapLocale')) {
+      return op;
+    }
+    const nextParameters: Record<string, number | string | boolean> = { ...parameters };
+    let changed = false;
+    for (const key of PAINT_LOCALE_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(nextParameters, key)) continue;
+      const normalized = normalizePaintLocaleTag(nextParameters[key]);
+      if (normalized === undefined) {
+        delete nextParameters[key];
+        changed = true;
+      } else if (normalized !== nextParameters[key]) {
+        nextParameters[key] = normalized;
+        changed = true;
+      }
+    }
+    if (!changed) return op;
+    const { parameters: _originalParameters, ...restSemantics } = semantics;
+    const nextSemantics = Object.keys(nextParameters).length === 0
+      ? restSemantics
+      : { ...restSemantics, parameters: nextParameters };
+    return { ...op, semantics: nextSemantics } as PaintOp;
+  } catch {
+    return op;
+  }
+}
 
 export class Layer1RpcError extends Error {
   constructor(
@@ -229,7 +301,7 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   }
 
   async paint(op: PaintOp): Promise<void> {
-    await this.call('layer1.paint', op);
+    await this.call('layer1.paint', normalizePaintLocaleMetadata(op));
   }
 
   async prepareAction(action: ActionOp): Promise<string> {
@@ -1697,14 +1769,15 @@ export class Layer1RuntimeConnector {
   async paintNativeOnly(op: PaintOp): Promise<void> {
     const dispatchStart = performance.now();
     const interactionId = this.runtime.traces.currentInteractionId();
-    await this.client.paint(op);
+    await this.client.paint(normalizePaintLocaleMetadata(op));
     this.runtime.traces.recordDispatch(performance.now() - dispatchStart, undefined, interactionId);
     this.pendingAppResponseAt = performance.now();
     this.pendingAppResponseInteractionId = interactionId ?? null;
   }
 
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
-    return this.withStableHostIdentity(this.adaptPaintOp(op));
+    const stable = await this.withStableHostIdentity(this.adaptPaintOp(op));
+    return normalizePaintLocaleMetadata(stable);
   }
 
   async paint(op: PaintOp) {
