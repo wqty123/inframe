@@ -326,7 +326,9 @@ export async function startLayer1McpRuntime(
   let detachLiveSettings: (() => void) | null = null;
   // Round76: persisted POST /api/settings hot-applies the switches that have a
   // real active runtime consumer. Unsupported switches stay restartRequired.
-  const liveSettingsApplier: InframeSettingsLiveApplier = (event) => {
+  // #237: ambientTyping is hot-applied through the Layer 1 control plane and is
+  // acknowledged only when the native gate returns the requested enabled state.
+  const liveSettingsApplier: InframeSettingsLiveApplier = async (event) => {
     const applied: InframeSettingKey[] = [];
     for (const key of event.changedFields) {
       if (key === 'gazeEnabled') {
@@ -335,6 +337,18 @@ export async function startLayer1McpRuntime(
       } else if (key === 'reflexInkEnabled') {
         connector.setReflexInkEnabled(event.next.settings.reflexInkEnabled);
         applied.push(key);
+      } else if (key === 'ambientTyping') {
+        const enabled = event.next.settings.ambientTyping;
+        try {
+          const status = await client.setAmbientTypingEnabled(enabled);
+          if (status !== null && status.enabled === enabled) {
+            applied.push(key);
+          } else {
+            console.warn(`[layer1-mcp] ambientTyping hot-apply failed (enabled=${enabled}); Layer 1 unavailable or rejected the change; restartRequired stays true`);
+          }
+        } catch (error) {
+          console.warn(`[layer1-mcp] ambientTyping hot-apply failed (enabled=${enabled}); ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
+        }
       } else if (key === 'permissionMode') {
         runtime.executor.setPermissionMode(event.next.settings.permissionMode);
         applied.push(key);
@@ -464,8 +478,6 @@ export async function startLayer1McpRuntime(
         ...serverOptions,
         manageRuntime: false,
         settingsStore,
-        // #237: settings page ambientTyping toggles mirror live to the native control plane.
-        ambientTypingClient: client,
         getSettingsRuntimeStatus: () => {
           const state = runtime.getState();
           return {
