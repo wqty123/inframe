@@ -1659,11 +1659,31 @@
   }
 
   function normalizeChart(component) {
-    const spec = isPlainObject(component.chart) ? component.chart : {};
-    const series = (Array.isArray(spec.series) ? spec.series : []).map((entry, index) => ({
-      label: String(entry.label ?? `Series ${index + 1}`),
-      values: (Array.isArray(entry.values) ? entry.values : []).map((value) => Number(value) || 0),
-    })).filter((entry) => entry.values.length);
+    const spec = isPlainObject(component) && isPlainObject(component.chart) ? component.chart : {};
+    const rawSeries = Array.isArray(spec.series) ? spec.series : [];
+    const series = [];
+    for (let index = 0; index < rawSeries.length; index += 1) {
+      const entry = rawSeries[index];
+      // #73/#99 edge: a malformed/null series entry used to throw
+      // "Cannot read properties of null" and fail the whole chart render.
+      if (!isPlainObject(entry)) continue;
+      const values = (Array.isArray(entry.values) ? entry.values : []).map((value) => {
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+        if (typeof value === 'string' && value.trim() !== '') {
+          const parsed = Number(value);
+          return Number.isFinite(parsed) ? parsed : 0;
+        }
+        return 0;
+      });
+      if (!values.length) continue;
+      series.push({ label: String(entry.label ?? `Series ${index + 1}`), values });
+    }
+    const pointCount = series.length ? series[0].values.length : 0;
+    if (pointCount > 0) {
+      for (const entry of series) {
+        if (entry.values.length > pointCount) entry.values = entry.values.slice(0, pointCount);
+      }
+    }
     return {
       chartType: spec.chartType === 'bar' ? 'bar' : 'line',
       series,
@@ -1674,6 +1694,7 @@
   }
 
   function formatChartValue(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
     if (Math.abs(value) >= 10000) return `${(value / 10000).toFixed(value >= 100000 ? 0 : 1)} 万`;
     if (Math.abs(value) >= 100) return value.toFixed(0);
     return value.toFixed(Math.abs(value) < 10 ? 2 : 1).replace(/\.0+$/, '');
@@ -1781,10 +1802,18 @@
     }
     const primary = spec.series[0];
     const count = primary.values.length;
+    // Avoid Math.min/Math.max array spread on large/malformed series and
+    // include the zero baseline only on the min side (preserves the axis scale).
     const allValues = spec.series.flatMap((series) => series.values);
-    let min = Math.min(0, ...allValues);
-    let max = Math.max(...allValues);
-    if (max === min) max = min + 1;
+    let min = 0;
+    let max = -Infinity;
+    for (const value of allValues) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+    if (!Number.isFinite(max)) { min = 0; max = 1; }
+    else if (max === min) max = min + 1;
     const width = 640;
     const height = 320;
     const margin = { left: 46, right: 18, top: 18, bottom: 40 };
@@ -1870,6 +1899,7 @@
     let suppressChartClick = false;
     let lastScrubSignature = '';
     let scrubListenersAttached = false;
+    let chartDisposed = false;
 
     const scrubQueue = createChartScrubCoalescer(
       (payload) => sendUiEvent(component.id, 'chart_scrub', payload),
@@ -1908,6 +1938,13 @@
       rangeBand.setAttribute('visibility', 'hidden');
       rangeEdgeStart.setAttribute('visibility', 'hidden');
       rangeEdgeEnd.setAttribute('visibility', 'hidden');
+    };
+
+    const clearChartHover = () => {
+      hideChartCursor();
+      hideChartRange();
+      tooltip.textContent = '';
+      lastScrubSignature = '';
     };
 
     const showChartRange = (startIndex, endIndex) => {
@@ -1984,6 +2021,7 @@
     };
 
     const inspect = (clientX) => {
+      if (chartDisposed) return null;
       const index = pointIndexAt(clientX);
       if (index === null) return null;
       showChartCursorAt(index);
@@ -2097,7 +2135,7 @@
     };
 
     const beginScrub = (event) => {
-      if (event.button !== 0) return;
+      if (chartDisposed || event.button !== 0) return;
       if (scrubSession) finishScrub('cancel');
       if (activeChartScrubCancel) cancelActiveChartScrub();
       const index = pointIndexAt(event.clientX);
@@ -2131,42 +2169,55 @@
       queueChartScrub(scrubPayload(session.mode, 'start', index, session.anchorIndex));
     };
 
-    const disposeChartScrub = () => {
-      const session = scrubSession;
-      if (session) {
-        scrubSession = null;
-        detachScrubWindowListeners();
-        if (session.captured) {
-          try { plotHit.releasePointerCapture(session.pointerId); } catch {}
-        }
-      }
-      if (activeChartScrubCancel === cancelThisChartScrub) activeChartScrubCancel = null;
-      scrubQueue.dispose();
-      wrap.classList.remove('is-chart-scrubbing', 'is-chart-range-scrubbing');
-      hideChartRange();
-      hideChartCursor();
-    };
-
-    plotHit.addEventListener('pointerdown', beginScrub);
-    plotHit.addEventListener('pointermove', (event) => {
-      if (scrubSession) return;
+    const onPlotPointerMove = (event) => {
+      if (chartDisposed || scrubSession) return;
       inspect(event.clientX);
-    });
-    plotHit.addEventListener('pointerleave', () => {
-      if (scrubSession) return;
-      hideChartCursor();
-      hideChartRange();
-      lastScrubSignature = '';
-    });
-    plotHit.addEventListener('lostpointercapture', onLostPointerCapture);
-    plotHit.addEventListener('click', (event) => {
+    };
+    const onPlotPointerLeave = () => {
+      if (chartDisposed || scrubSession) return;
+      clearChartHover();
+    };
+    const onPlotClick = (event) => {
+      if (chartDisposed) return;
       if (suppressChartClick) {
         suppressChartClick = false;
         return;
       }
       inspect(event.clientX);
       sendUiEvent(component.id, 'chart_click', {});
-    });
+    };
+    const detachPlotListeners = () => {
+      if (typeof plotHit.removeEventListener !== 'function') return;
+      plotHit.removeEventListener('pointerdown', beginScrub);
+      plotHit.removeEventListener('pointermove', onPlotPointerMove);
+      plotHit.removeEventListener('pointerleave', onPlotPointerLeave);
+      plotHit.removeEventListener('lostpointercapture', onLostPointerCapture);
+      plotHit.removeEventListener('click', onPlotClick);
+    };
+
+    const disposeChartScrub = () => {
+      if (chartDisposed) return;
+      chartDisposed = true;
+      const session = scrubSession;
+      scrubSession = null;
+      detachScrubWindowListeners();
+      if (session && session.captured) {
+        try { plotHit.releasePointerCapture(session.pointerId); } catch {}
+      }
+      if (activeChartScrubCancel === cancelThisChartScrub) activeChartScrubCancel = null;
+      detachPlotListeners();
+      scrubQueue.dispose();
+      wrap.classList.remove('is-chart-scrubbing', 'is-chart-range-scrubbing');
+      clearChartHover();
+      suppressChartClick = false;
+      if (wrap.__l1Dispose === disposeChartScrub) wrap.__l1Dispose = null;
+    };
+
+    plotHit.addEventListener('pointerdown', beginScrub);
+    plotHit.addEventListener('pointermove', onPlotPointerMove);
+    plotHit.addEventListener('pointerleave', onPlotPointerLeave);
+    plotHit.addEventListener('lostpointercapture', onLostPointerCapture);
+    plotHit.addEventListener('click', onPlotClick);
     wrap.__l1Dispose = disposeChartScrub;
     return wrap;
   }
@@ -2329,7 +2380,39 @@
   }
   // </l1-table-guard-pure>
 
-  function tableState(id) {
+  // <l1-table-sort-pure>
+  // #73/#99 table sort edge: 'NaN' compares equal to every string under a
+  // numeric localeCompare, which breaks transitivity. Classify the cell first:
+  // finite numeric strings sort numerically, ordinary text uses natural
+  // collation with a lexical tiebreak, and blanks stay last in both directions.
+  function tableSortValue(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return { kind: 'empty', number: null, text: '' };
+    const number = Number(text);
+    if (Number.isFinite(number)) return { kind: 'number', number, text };
+    return { kind: 'text', number: null, text };
+  }
+
+  function compareTableCells(left, right, ascending = true) {
+    const a = tableSortValue(left);
+    const b = tableSortValue(right);
+    const rank = (key) => (key.kind === 'number' ? 0 : key.kind === 'text' ? 1 : 2);
+    const rankDiff = rank(a) - rank(b);
+    if (rankDiff !== 0) return rankDiff < 0 ? -1 : 1;
+    if (a.kind === 'empty') return 0;
+    const direction = ascending === false ? -1 : 1;
+    if (a.kind === 'number') {
+      if (a.number !== b.number) return (a.number < b.number ? -1 : 1) * direction;
+    } else {
+      const collated = a.text.localeCompare(b.text, undefined, { numeric: true, sensitivity: 'base' });
+      if (collated !== 0) return (collated < 0 ? -1 : 1) * direction;
+    }
+    if (a.text === b.text) return 0;
+    return (a.text < b.text ? -1 : 1) * direction;
+  }
+  // </l1-table-sort-pure>
+
+  function tableState(id, columnCount) {
     let current = state.table.get(id);
     if (!current) {
       current = { sortIndex: -1, ascending: true, filter: '', rev: 0, editSeq: 0, lastCommit: null };
@@ -2338,6 +2421,12 @@
     if (!Number.isSafeInteger(current.rev) || current.rev < 0) current.rev = 0;
     if (!Number.isSafeInteger(current.editSeq) || current.editSeq < 0) current.editSeq = 0;
     if (!current.lastCommit || typeof current.lastCommit !== 'object') current.lastCommit = null;
+    // A sort/filter snapshot survives upserts and column-count changes; clamp
+    // stale/corrupt values instead of comparing an out-of-range column.
+    if (!Number.isSafeInteger(current.sortIndex) || current.sortIndex < -1) current.sortIndex = -1;
+    if (Number.isSafeInteger(columnCount) && current.sortIndex >= columnCount) current.sortIndex = -1;
+    if (typeof current.ascending !== 'boolean') current.ascending = true;
+    if (typeof current.filter !== 'string') current.filter = '';
     return current;
   }
 
@@ -2358,7 +2447,7 @@
       wrap.appendChild(rejection);
       return wrap;
     }
-    const ts = tableState(component.id);
+    const ts = tableState(component.id, spec.columns.length);
     syncTableRevision(ts, component);
     wrap.dataset.tableRev = String(ts.rev);
     const toolbar = el('div', 'l1-table-toolbar');
@@ -2378,9 +2467,14 @@
     spec.columns.forEach((column, index) => {
       const th = document.createElement('th');
       if (spec.sortable) {
-        const button = hit(el('button', '', `${column}${ts.sortIndex === index ? (ts.ascending ? ' ↑' : ' ↓') : ''}`), 'table_sort', `column:${index}`, { columnIndex: index });
+        const activeSort = ts.sortIndex === index;
+        // Screen-reader sort state stays text-equivalent without adding chrome.
+        th.setAttribute('aria-sort', activeSort ? (ts.ascending ? 'ascending' : 'descending') : 'none');
+        const button = hit(el('button', '', `${column}${activeSort ? (ts.ascending ? ' ↑' : ' ↓') : ''}`), 'table_sort', `column:${index}`, { columnIndex: index });
         button.type = 'button';
         button.addEventListener('click', () => {
+          // Index identity keeps duplicate column labels independently sortable;
+          // repeated clicks on the same index toggle ascending/descending.
           if (ts.sortIndex === index) ts.ascending = !ts.ascending;
           else {
             ts.sortIndex = index;
@@ -2404,19 +2498,23 @@
     // Each row keeps its source index so edits/sorts/filters stay addressable
     // against the original component.table.rows array.
     const entries = spec.rows.map((values, sourceIndex) => ({ sourceIndex, values: [...values] }));
-    const needle = ts.filter.trim().toLowerCase();
-    const visibleEntries = entries.filter((entry) => !needle || entry.values.some((cell) => cell.toLowerCase().includes(needle)));
-    const rows = [...visibleEntries];
+    // Keep every data row in the DOM, hiding non-matches via the filter pass.
+    // Filtering by removing rows broke clearing/changing the filter after a
+    // sort re-render (the omitted rows could never be shown again and the
+    // empty placeholder never disappeared). Hidden rows still report no hits.
+    const rows = [...entries];
     if (ts.sortIndex >= 0) {
       rows.sort((a, b) => {
-        const cmp = String(a.values[ts.sortIndex] ?? '').localeCompare(String(b.values[ts.sortIndex] ?? ''), undefined, { numeric: true, sensitivity: 'base' });
-        return ts.ascending ? cmp : -cmp;
+        const cmp = compareTableCells(a.values[ts.sortIndex], b.values[ts.sortIndex], ts.ascending);
+        return cmp !== 0 ? cmp : a.sourceIndex - b.sourceIndex;
       });
     }
+    const rowRecords = [];
 
     rows.forEach((entry) => {
       const tr = hit(document.createElement('tr'), 'table_row_click', `row:${entry.sourceIndex}`, { rowIndex: entry.sourceIndex });
       tr.dataset.sourceRowIndex = String(entry.sourceIndex);
+      rowRecords.push({ entry, tr });
       tr.addEventListener('click', () => sendUiEvent(component.id, 'table_row_click', { rowIndex: entry.sourceIndex, values: [...entry.values] }));
       spec.columns.forEach((_column, columnIndex) => {
         const td = document.createElement('td');
@@ -2463,9 +2561,11 @@
           if (composing || event.isComposing) return;
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
             td.blur();
           } else if (event.key === 'Escape') {
             event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
             cancelled = true;
             const cancelledEdit = resolveTableEditCancel(editingBase);
             td.textContent = cancelledEdit.value;
@@ -2538,27 +2638,34 @@
       });
       tbody.appendChild(tr);
     });
-    if (!rows.length) {
-      const tr = document.createElement('tr');
-      const td = el('td', 'l1-table-empty', needle ? 'No matching rows' : 'No rows');
-      td.colSpan = spec.columns.length;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    }
+    const emptyRow = document.createElement('tr');
+    emptyRow.className = 'l1-table-empty-row';
+    const emptyCell = el('td', 'l1-table-empty', '');
+    emptyCell.colSpan = spec.columns.length;
+    emptyRow.appendChild(emptyCell);
+    tbody.appendChild(emptyRow);
     table.appendChild(tbody);
     scroll.appendChild(table);
     wrap.appendChild(scroll);
+    search.setAttribute('aria-label', 'Filter table rows');
+
+    const applyTableFilter = (filterValue) => {
+      const filterNeedle = String(filterValue ?? '').trim().toLowerCase();
+      let visibleCount = 0;
+      for (const record of rowRecords) {
+        const matches = !filterNeedle || record.entry.values.some((cell) => String(cell).toLowerCase().includes(filterNeedle));
+        record.tr.style.display = matches ? '' : 'none';
+        if (matches) visibleCount += 1;
+      }
+      emptyRow.style.display = visibleCount ? 'none' : '';
+      emptyCell.textContent = visibleCount ? '' : (filterNeedle ? 'No matching rows' : 'No rows');
+      return visibleCount;
+    };
+    applyTableFilter(ts.filter);
 
     search.addEventListener('input', () => {
       ts.filter = search.value;
-      const filterNeedle = search.value.trim().toLowerCase();
-      tbody.querySelectorAll('tr').forEach((row) => {
-        if (row.dataset.sourceRowIndex === undefined) return;
-        const sourceIndex = Number(row.dataset.sourceRowIndex);
-        const entry = entries.find((item) => item.sourceIndex === sourceIndex);
-        const matches = !filterNeedle || (entry ? entry.values.some((cell) => cell.toLowerCase().includes(filterNeedle)) : row.textContent.toLowerCase().includes(filterNeedle));
-        row.style.display = matches ? '' : 'none';
-      });
+      applyTableFilter(ts.filter);
       sendUiEvent(component.id, 'table_filter', { value: search.value });
       queueHitReport();
     });
