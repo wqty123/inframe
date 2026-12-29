@@ -526,6 +526,77 @@ fn ll_hook_force_pass_through(kill_switch: bool, watchdog_backoff: bool) -> bool
     kill_switch || watchdog_backoff
 }
 
+/// Round94: result of the ambient typing admission decision inside the keyboard hook.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AmbientTypingHookRoute {
+    /// Not handled by ambient typing: continue the existing keyboard hook logic.
+    Legacy,
+    /// Blank-desktop ambient gate captured this physical key: swallow it.
+    SwallowAmbient,
+    /// Ambient gate was armed but refused (shortcut/IME/unsupported/...): immediately
+    /// pass through with CallNextHookEx, zero swallow and a reset capture buffer.
+    PassThroughAmbient,
+}
+
+/// Pure, allocation-free admission adapter for the WH_KEYBOARD_LL callback. This is
+/// a direct atomic load when `runtime_enabled` is false: default-off has no state
+/// mutation and leaves the legacy hook path untouched. It never locks, allocates,
+/// calls COM/I/O, or blocks. Every non-armed/injected/unsafe path resets and passes
+/// through; only an armed blank-desktop printable/Backspace/Enter capture can swallow.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn ambient_typing_hook_route(
+    runtime: &crate::ambient_typing::AmbientTypingRuntime,
+    runtime_enabled: bool,
+    vk: u32,
+    is_key_down: bool,
+    injected: bool,
+    ink_active: bool,
+    modifiers: crate::ambient_typing::AmbientTypingModifiers,
+    now_ms: u64,
+) -> AmbientTypingHookRoute {
+    use crate::ambient_typing::{AmbientTypingKeyEvent, AmbientTypingRoute};
+    if !runtime_enabled {
+        return AmbientTypingHookRoute::Legacy;
+    }
+    if injected {
+        // Synthetic input is never ambient physical typing; clear stale local state.
+        let _ = runtime.fail_open_reset();
+        return AmbientTypingHookRoute::Legacy;
+    }
+    if !is_key_down {
+        // Key-up never captures, and paired SWALLOWED_KEYS handling stays legacy.
+        return AmbientTypingHookRoute::Legacy;
+    }
+    if ink_active {
+        // Spatial ink already owns the keyboard: fail open to that legacy path.
+        let _ = runtime.fail_open_reset();
+        return AmbientTypingHookRoute::Legacy;
+    }
+    if !runtime.ambient_typing_armed() {
+        let _ = runtime.fail_open_reset();
+        return AmbientTypingHookRoute::Legacy;
+    }
+    let outcome = runtime.handle_key(
+        AmbientTypingKeyEvent {
+            vk,
+            is_key_down: true,
+            modifiers,
+            injected: false,
+            ime_composing: false,
+        },
+        now_ms,
+    );
+    if outcome.swallow() {
+        AmbientTypingHookRoute::SwallowAmbient
+    } else if outcome.route == AmbientTypingRoute::PassThrough {
+        AmbientTypingHookRoute::PassThroughAmbient
+    } else {
+        AmbientTypingHookRoute::Legacy
+    }
+}
+
 /// ADR-2b fail-open gate for L1 hit-region swallowing: a physical event may be
 /// consumed only while the WebView2 host is live and the point is inside a
 /// currently reported hit region. Residual regions cannot eat physical input
@@ -1109,7 +1180,8 @@ fn spawn_hook_thread() -> Result<(), String> {
 unsafe fn hook_thread_main(generation: u64) {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_SPACE,
+        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN,
+        VK_SHIFT, VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW,
@@ -1304,14 +1376,24 @@ unsafe fn hook_thread_main(generation: u64) {
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // Round94: one atomic enabled load per callback; default-off leaves the legacy
+        // keyboard hook byte-for-byte behavior intact even when an ambient session exists.
+        let ambient_runtime = crate::ambient_typing::runtime();
+        let ambient_enabled = ambient_runtime.ambient_typing_enabled();
         // ADR-2b kill-switch: force every physical event through untouched.
         if code >= 0 && ll_hook_force_pass_through(ll_hook_swallow_disabled(), false) {
+            if ambient_enabled {
+                let _ = ambient_runtime.fail_open_reset();
+            }
             return CallNextHookEx(None, code, wparam, lparam);
         }
         if code >= 0 {
             // Latency watchdog: once armed, never swallow until the short window expires.
             let latency_guard = LlHookLatencyGuard::enter();
             if ll_hook_force_pass_through(false, latency_guard.force_pass_through()) {
+                if ambient_enabled {
+                    let _ = ambient_runtime.fail_open_reset();
+                }
                 return CallNextHookEx(None, code, wparam, lparam);
             }
             let hook = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -1331,6 +1413,57 @@ unsafe fn hook_thread_main(generation: u64) {
                 && !hook.flags.contains(LLKHF_INJECTED)
                 && is_key_message
                 && DRIVER_KEY_GATE.consume();
+            // Round94: explicit default-off ambient typing gate in the low-level hook.
+            // Only a physical key-down on an armed non-IME blank-desktop focus can
+            // reach the gate; every fail-open outcome returns CallNextHookEx below.
+            if ambient_enabled && is_key_message {
+                let ambient_is_key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let ambient_injected = is_self_injected
+                    || driver_ours
+                    || hook.flags.contains(LLKHF_INJECTED);
+                let ambient_ink_active = crate::spatial_ink::ink_active();
+                let ambient_modifiers = if ambient_is_key_down
+                    && !ambient_injected
+                    && !ambient_ink_active
+                    && ambient_runtime.ambient_typing_armed()
+                {
+                    crate::ambient_typing::AmbientTypingModifiers {
+                        ctrl: async_key_down(VK_CONTROL.0 as i32),
+                        alt: async_key_down(VK_MENU_CODE),
+                        win: async_key_down(VK_LWIN.0 as i32)
+                            || async_key_down(VK_RWIN.0 as i32),
+                        shift: async_key_down(VK_SHIFT.0 as i32),
+                    }
+                } else {
+                    crate::ambient_typing::AmbientTypingModifiers::default()
+                };
+                match ambient_typing_hook_route(
+                    ambient_runtime,
+                    ambient_enabled,
+                    vk,
+                    ambient_is_key_down,
+                    ambient_injected,
+                    ambient_ink_active,
+                    ambient_modifiers,
+                    now_ms(),
+                ) {
+                    AmbientTypingHookRoute::SwallowAmbient => {
+                        SWALLOWED_KEYS.mark(vk);
+                        return LRESULT(1);
+                    }
+                    AmbientTypingHookRoute::PassThroughAmbient => {
+                        // Armed blank-desktop gate refused this key: zero swallow,
+                        // bypass legacy space/Esc hijacks, immediately go next hook.
+                        if vk == VK_ESCAPE_CODE {
+                            note_physical_input("esc", "physical_escape_key");
+                        } else {
+                            note_physical_input("key", "physical_keyboard_input");
+                        }
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+                    AmbientTypingHookRoute::Legacy => {}
+                }
+            }
             if !is_self_injected && !driver_ours && !hook.flags.contains(LLKHF_INJECTED) {
                 match message {
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -2550,6 +2683,130 @@ mod tests {
         assert_eq!(qpc_ticks_to_us_with_frequency(1, 10_000_000), 0);
         assert_eq!(qpc_ticks_to_us_with_frequency(100, 0), 0);
         assert!(qpc_ticks_to_us_with_frequency(u64::MAX, 10_000_000) >= u64::MAX / 1_000);
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod ambient_typing_hook_tests {
+    use super::*;
+    use crate::ambient_typing::{AmbientTypingFocus, AmbientTypingModifiers, AmbientTypingRuntime};
+
+    const KEY_A: u32 = 0x41;
+
+    fn armed_runtime() -> AmbientTypingRuntime {
+        let runtime = AmbientTypingRuntime::new();
+        runtime.set_enabled(true);
+        runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(4242)));
+        assert!(runtime.ambient_typing_armed());
+        runtime
+    }
+
+    fn route(
+        runtime: &AmbientTypingRuntime,
+        enabled: bool,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        ink_active: bool,
+        modifiers: AmbientTypingModifiers,
+    ) -> AmbientTypingHookRoute {
+        ambient_typing_hook_route(runtime, enabled, vk, down, injected, ink_active, modifiers, 1_000)
+    }
+
+    #[test]
+    fn ambient_hook_default_disabled_is_legacy_zero_change() {
+        let runtime = AmbientTypingRuntime::new();
+        assert!(!runtime.ambient_typing_enabled());
+        let decision = route(&runtime, false, KEY_A, true, false, false, Default::default());
+        assert_eq!(decision, AmbientTypingHookRoute::Legacy, "disabled hook path must be existing behavior");
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        // Even when an explicit enabled flag is passed, runtime_enabled=false is the
+        // short-circuit: the gate must not inspect/mutate state.
+        runtime.set_enabled(true);
+        runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(1)));
+        assert!(route(&runtime, true, KEY_A, true, false, false, Default::default()) == AmbientTypingHookRoute::SwallowAmbient);
+        let held = runtime.buffered_chars();
+        assert!(held > 0);
+        let skipped = route(&runtime, false, 0x42, true, false, false, Default::default());
+        assert_eq!(skipped, AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), held, "runtime_enabled=false must not mutate state");
+    }
+
+    #[test]
+    fn ambient_hook_blank_desktop_physical_printable_swallows_and_captures() {
+        let runtime = armed_runtime();
+        let decision = route(&runtime, true, KEY_A, true, false, false, Default::default());
+        assert_eq!(decision, AmbientTypingHookRoute::SwallowAmbient);
+        assert!(runtime.capturing());
+        assert_eq!(runtime.buffered_chars(), 1);
+        // Key-up route is always legacy: paired SWALLOWED_KEYS logic handles it.
+        let up = route(&runtime, true, KEY_A, false, false, false, Default::default());
+        assert_eq!(up, AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 1);
+    }
+
+    #[test]
+    fn ambient_hook_shortcut_ime_injected_ink_and_edge_focus_are_zero_swallow_and_reset() {
+        let runtime = armed_runtime();
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        // Ctrl/Alt/Win shortcut flag: PassThroughAmbient => caller directly CallNextHookEx.
+        let shortcut = route(&runtime, true, KEY_A, true, false, false, AmbientTypingModifiers { ctrl: true, ..Default::default() });
+        assert_eq!(shortcut, AmbientTypingHookRoute::PassThroughAmbient);
+        assert_ne!(shortcut, AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        for modifiers in [
+            AmbientTypingModifiers { alt: true, ..Default::default() },
+            AmbientTypingModifiers { win: true, ..Default::default() },
+        ] {
+            assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+            assert_eq!(route(&runtime, true, KEY_A, true, false, false, modifiers), AmbientTypingHookRoute::PassThroughAmbient);
+            assert_eq!(runtime.buffered_chars(), 0);
+        }
+        // Injected/synthetic is legacy path (existing code handles it), but buffer resets.
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route(&runtime, true, KEY_A, true, true, false, Default::default()), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        // Spatial ink owns the keyboard: legacy path and ambient buffer reset.
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route(&runtime, true, KEY_A, true, false, true, Default::default()), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        // IME composition state: legacy path, fail open, buffer reset.
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        runtime.set_ime_composition(true);
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 0);
+        runtime.set_ime_composition(false);
+        // Editable/secure/window/unknown/missing focus: legacy, zero swallow, reset.
+        for kind in [
+            crate::ambient_typing::AmbientTypingFocusKind::Editable,
+            crate::ambient_typing::AmbientTypingFocusKind::SecureInput,
+            crate::ambient_typing::AmbientTypingFocusKind::Window,
+            crate::ambient_typing::AmbientTypingFocusKind::Unknown,
+        ] {
+            runtime.set_focus(Some(AmbientTypingFocus { kind, focus_key: Some(1), ime_composing: false }));
+            assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::Legacy);
+            assert_eq!(runtime.buffered_chars(), 0);
+        }
+        runtime.set_focus(None);
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::Legacy);
+    }
+
+    #[test]
+    fn ambient_hook_escape_unsupported_and_keyup_are_never_ambient_swallow() {
+        let runtime = armed_runtime();
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        // Escape / Tab while armed: PassThroughAmbient, not SwallowAmbient (zero swallow).
+        assert_eq!(route(&runtime, true, 0x1B, true, false, false, Default::default()), AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route(&runtime, true, 0x09, true, false, false, Default::default()), AmbientTypingHookRoute::PassThroughAmbient);
+        assert_eq!(runtime.buffered_chars(), 0);
+        // Key-up events are always Legacy and cannot swallow an ambient-buffered key.
+        assert_eq!(route(&runtime, true, KEY_A, true, false, false, Default::default()), AmbientTypingHookRoute::SwallowAmbient);
+        assert_eq!(route(&runtime, true, KEY_A, false, false, false, Default::default()), AmbientTypingHookRoute::Legacy);
+        assert_eq!(runtime.buffered_chars(), 1);
     }
 }
 

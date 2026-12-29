@@ -23,6 +23,9 @@
 //! It stores only a bounded character count; the actual text buffer stays in the
 //! runtime's launcher state machine.
 
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
 /// Default character cap aligned with TS `AMBIENT_DESKTOP_TYPING_DEFAULT_MAX_CHARS`.
 pub const AMBIENT_TYPING_DEFAULT_MAX_BUFFER_CHARS: u32 = 256;
 /// Default idle timeout aligned with TS `AMBIENT_DESKTOP_TYPING_DEFAULT_IDLE_MS`.
@@ -32,7 +35,8 @@ pub const AMBIENT_TYPING_DEFAULT_IDLE_MS: u64 = 2_000;
 const VK_PROCESS_KEY: u32 = 0xE5;
 
 /// Focus classification aligned with the TS `AmbientDesktopFocusKind` union.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AmbientTypingFocusKind {
     BlankDesktop,
     Editable,
@@ -543,6 +547,417 @@ impl AmbientTypingGate {
     }
 }
 
+
+// ---- Round94: lock-free runtime control-plane state -----------------------
+
+const FOCUS_CODE_NONE: u8 = 0;
+const FOCUS_CODE_BLANK: u8 = 1;
+const FOCUS_CODE_EDITABLE: u8 = 2;
+const FOCUS_CODE_SECURE: u8 = 3;
+const FOCUS_CODE_WINDOW: u8 = 4;
+const FOCUS_CODE_UNKNOWN: u8 = 5;
+
+/// Explicit native startup config env. Absent/false/anything-else means the
+/// gate stays disabled; `INFRAME_AMBIENT_TYPING_ENABLED=1|true|yes|on` opts in.
+pub const AMBIENT_TYPING_ENABLED_ENV: &str = "INFRAME_AMBIENT_TYPING_ENABLED";
+
+/// IPC request body for `layer1.ambientTyping.setEnabled`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmbientTypingSetEnabledRequest {
+    pub enabled: bool,
+}
+
+/// IPC focus-summary feed for `layer1.ambientTyping.setFocus`. Mirrors the TS
+/// `AmbientDesktopFocus` shape (`kind`, optional `focusKey`, `imeComposing`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmbientTypingFocusSummary {
+    pub kind: AmbientTypingFocusKind,
+    #[serde(default)]
+    pub focus_key: Option<u64>,
+    #[serde(default)]
+    pub ime_composing: bool,
+}
+
+impl AmbientTypingFocusSummary {
+    pub const fn to_focus(&self) -> AmbientTypingFocus {
+        AmbientTypingFocus {
+            kind: self.kind,
+            focus_key: self.focus_key,
+            ime_composing: self.ime_composing,
+        }
+    }
+}
+
+const fn focus_code(kind: AmbientTypingFocusKind) -> u8 {
+    match kind {
+        AmbientTypingFocusKind::BlankDesktop => FOCUS_CODE_BLANK,
+        AmbientTypingFocusKind::Editable => FOCUS_CODE_EDITABLE,
+        AmbientTypingFocusKind::SecureInput => FOCUS_CODE_SECURE,
+        AmbientTypingFocusKind::Window => FOCUS_CODE_WINDOW,
+        AmbientTypingFocusKind::Unknown => FOCUS_CODE_UNKNOWN,
+    }
+}
+
+const fn focus_kind_from_code(code: u8) -> Option<AmbientTypingFocusKind> {
+    match code {
+        FOCUS_CODE_BLANK => Some(AmbientTypingFocusKind::BlankDesktop),
+        FOCUS_CODE_EDITABLE => Some(AmbientTypingFocusKind::Editable),
+        FOCUS_CODE_SECURE => Some(AmbientTypingFocusKind::SecureInput),
+        FOCUS_CODE_WINDOW => Some(AmbientTypingFocusKind::Window),
+        FOCUS_CODE_UNKNOWN => Some(AmbientTypingFocusKind::Unknown),
+        _ => None,
+    }
+}
+
+/// Parse the explicit `INFRAME_AMBIENT_TYPING_ENABLED` value. Only an explicit
+/// truthy setting opts in; absent, empty or anything else fails closed to false.
+pub fn parse_ambient_typing_enabled_env(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+            || value.eq_ignore_ascii_case("on") => true,
+        _ => false,
+    }
+}
+
+/// Process-wide lock-free gate state used by the IPC control plane and the
+/// low-level keyboard hook. All fields are atomics: reads/writes from the hook
+/// path are allocation-free, lock-free and never block.
+pub struct AmbientTypingRuntime {
+    enabled: AtomicBool,
+    focus_kind: AtomicU8,
+    focus_key_present: AtomicBool,
+    focus_key: AtomicU64,
+    ime_composing: AtomicBool,
+    capturing: AtomicBool,
+    buffered_chars: AtomicU32,
+    last_activity_ms: AtomicU64,
+}
+
+impl AmbientTypingRuntime {
+    pub const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            focus_kind: AtomicU8::new(FOCUS_CODE_NONE),
+            focus_key_present: AtomicBool::new(false),
+            focus_key: AtomicU64::new(0),
+            ime_composing: AtomicBool::new(false),
+            capturing: AtomicBool::new(false),
+            buffered_chars: AtomicU32::new(0),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn ambient_typing_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// True only when enabled AND the latest focus summary is a non-IME
+    /// blank desktop. This is the single fast predicate the hook uses.
+    #[inline]
+    pub fn ambient_typing_armed(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && self.focus_kind.load(Ordering::Acquire) == FOCUS_CODE_BLANK
+            && !self.ime_composing.load(Ordering::Acquire)
+    }
+
+    pub fn ime_composing(&self) -> bool {
+        self.ime_composing.load(Ordering::Acquire)
+    }
+
+    pub fn capturing(&self) -> bool {
+        self.capturing.load(Ordering::Acquire)
+    }
+
+    pub fn buffered_chars(&self) -> u32 {
+        self.buffered_chars.load(Ordering::Acquire)
+    }
+
+    pub fn focus(&self) -> Option<AmbientTypingFocus> {
+        let kind = focus_kind_from_code(self.focus_kind.load(Ordering::Acquire))?;
+        let focus_key = if self.focus_key_present.load(Ordering::Acquire) {
+            Some(self.focus_key.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        Some(AmbientTypingFocus { kind, focus_key, ime_composing: self.ime_composing() })
+    }
+
+    /// Snapshot for `layer1.ambientTyping.status`.
+    pub fn status(&self) -> crate::protocol::AmbientTypingStatus {
+        crate::protocol::AmbientTypingStatus {
+            enabled: self.ambient_typing_enabled(),
+            armed: self.ambient_typing_armed(),
+            focus_kind: focus_kind_from_code(self.focus_kind.load(Ordering::Acquire)),
+            focus_key: if self.focus_key_present.load(Ordering::Acquire) {
+                Some(self.focus_key.load(Ordering::Acquire))
+            } else {
+                None
+            },
+            ime_composing: self.ime_composing(),
+            capturing: self.capturing(),
+            buffered_chars: self.buffered_chars(),
+        }
+    }
+
+    fn clear_focus(&self) {
+        self.focus_kind.store(FOCUS_CODE_NONE, Ordering::SeqCst);
+        self.focus_key_present.store(false, Ordering::SeqCst);
+        self.focus_key.store(0, Ordering::SeqCst);
+    }
+
+    fn pass_through_outcome(&self, reset_reason: Option<AmbientTypingResetReason>) -> AmbientTypingOutcome {
+        AmbientTypingOutcome {
+            route: AmbientTypingRoute::PassThrough,
+            reset_reason,
+            truncated: false,
+            committed_chars: 0,
+            buffered_chars: self.buffered_chars.load(Ordering::SeqCst),
+        }
+    }
+
+    fn capture_outcome(
+        &self,
+        committed_chars: u32,
+        truncated: bool,
+        reset_reason: Option<AmbientTypingResetReason>,
+    ) -> AmbientTypingOutcome {
+        AmbientTypingOutcome {
+            route: AmbientTypingRoute::Capture,
+            reset_reason,
+            truncated,
+            committed_chars,
+            buffered_chars: self.buffered_chars.load(Ordering::SeqCst),
+        }
+    }
+
+    fn reset_session(&self, reason: AmbientTypingResetReason) -> Option<AmbientTypingResetReason> {
+        let was_capturing = self.capturing.swap(false, Ordering::AcqRel);
+        let buffered = self.buffered_chars.swap(0, Ordering::AcqRel);
+        self.last_activity_ms.store(0, Ordering::Release);
+        if was_capturing || buffered > 0 { Some(reason) } else { None }
+    }
+
+    fn expire_idle(&self, now_ms: u64) -> Option<AmbientTypingResetReason> {
+        if self.capturing.load(Ordering::Acquire) {
+            let last = self.last_activity_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last) >= AMBIENT_TYPING_DEFAULT_IDLE_MS {
+                return self.reset_session(AmbientTypingResetReason::IdleTimeout);
+            }
+        }
+        None
+    }
+
+    /// Run selected startup config; always clears focus and buffer, so env
+    /// opt-in still needs a fresh focus summary before any key is admitted.
+    fn reset_configuration(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        self.clear_focus();
+        self.ime_composing.store(false, Ordering::SeqCst);
+        let _ = self.reset_session(AmbientTypingResetReason::Disabled);
+    }
+
+    /// Toggle at runtime without restarting. Disabling resets the buffer; any
+    /// transition clears stale focus so execution requires fresh feed data.
+    pub fn set_enabled(&self, enabled: bool) -> AmbientTypingOutcome {
+        if self.enabled.load(Ordering::SeqCst) == enabled {
+            return self.pass_through_outcome(None);
+        }
+        self.enabled.store(enabled, Ordering::SeqCst);
+        self.clear_focus();
+        self.ime_composing.store(false, Ordering::SeqCst);
+        let reason = self.reset_session(AmbientTypingResetReason::Disabled);
+        self.pass_through_outcome(reason)
+    }
+
+    /// Feed foreground focus summary. Non-blank/unknown/IME/switch resets buffer.
+    pub fn set_focus(&self, focus: Option<AmbientTypingFocus>) -> AmbientTypingOutcome {
+        let previous_kind = self.focus_kind.load(Ordering::SeqCst);
+        let previous_key = self.focus_key.load(Ordering::SeqCst);
+        let previous_has_key = self.focus_key_present.load(Ordering::SeqCst);
+        let new_kind = focus.map(|f| f.kind);
+        let new_key = focus.and_then(|f| f.focus_key);
+        let new_ime = focus.map(|f| f.ime_composing).unwrap_or(false);
+        match new_kind {
+            Some(kind) => {
+                self.focus_kind.store(focus_code(kind), Ordering::SeqCst);
+                self.focus_key.store(new_key.unwrap_or(0), Ordering::SeqCst);
+                self.focus_key_present.store(new_key.is_some(), Ordering::SeqCst);
+            }
+            None => self.clear_focus(),
+        }
+        self.ime_composing.store(new_ime, Ordering::SeqCst);
+        let reason = match new_kind {
+            Some(_) if new_ime => Some(AmbientTypingResetReason::ImeComposition),
+            Some(AmbientTypingFocusKind::BlankDesktop) => {
+                let same_blank = previous_kind == FOCUS_CODE_BLANK
+                    && previous_has_key
+                    && new_key.is_some()
+                    && previous_key == new_key.unwrap_or(u64::MAX);
+                if same_blank { None } else { Some(AmbientTypingResetReason::FocusChange) }
+            }
+            Some(AmbientTypingFocusKind::Editable) => Some(AmbientTypingResetReason::EditableFocus),
+            Some(AmbientTypingFocusKind::SecureInput) => Some(AmbientTypingResetReason::SecureInput),
+            Some(AmbientTypingFocusKind::Window) | Some(AmbientTypingFocusKind::Unknown) => {
+                Some(AmbientTypingResetReason::FocusChange)
+            }
+            None => Some(AmbientTypingResetReason::FocusChange),
+        };
+        let reset = reason.and_then(|why| self.reset_session(why));
+        self.pass_through_outcome(reset)
+    }
+
+    pub fn set_ime_composition(&self, active: bool) -> AmbientTypingOutcome {
+        self.ime_composing.store(active, Ordering::SeqCst);
+        let reason = if active {
+            self.reset_session(AmbientTypingResetReason::ImeComposition)
+        } else {
+            None
+        };
+        self.pass_through_outcome(reason)
+    }
+
+    pub fn expire(&self, now_ms: u64) -> AmbientTypingOutcome {
+        let reason = self.expire_idle(now_ms);
+        self.pass_through_outcome(reason)
+    }
+
+    /// Deliberate fail-open reset for forced pass-through (watchdog/kill-switch).
+    pub fn fail_open_reset(&self) -> AmbientTypingOutcome {
+        let reason = self.reset_session(AmbientTypingResetReason::InvalidInput);
+        self.pass_through_outcome(reason)
+    }
+
+    /// Malformed config/RPC fail-closed: disable, forget focus, clear buffer.
+    pub fn fail_closed_configuration(&self) -> AmbientTypingOutcome {
+        self.enabled.store(false, Ordering::SeqCst);
+        self.clear_focus();
+        self.ime_composing.store(false, Ordering::SeqCst);
+        let reason = self.reset_session(AmbientTypingResetReason::InvalidInput);
+        self.pass_through_outcome(reason)
+    }
+
+    /// Lock-free hook-decision path. Mirrors `AmbientTypingGate::on_key`; all
+    /// unsafe paths return PassThrough and reset the buffered session immediately.
+    pub fn handle_key(&self, event: AmbientTypingKeyEvent, now_ms: u64) -> AmbientTypingOutcome {
+        let prior = self.expire_idle(now_ms);
+        if !self.enabled.load(Ordering::Acquire) {
+            let reset = self.reset_session(AmbientTypingResetReason::Disabled).or(prior);
+            return self.pass_through_outcome(reset);
+        }
+        if !event.is_key_down {
+            return self.pass_through_outcome(prior);
+        }
+        if event.injected {
+            let reset = self.reset_session(AmbientTypingResetReason::InvalidInput).or(prior);
+            return self.pass_through_outcome(reset);
+        }
+        if event.ime_composing {
+            self.ime_composing.store(true, Ordering::SeqCst);
+        }
+        if self.ime_composing.load(Ordering::Acquire) {
+            let reset = self.reset_session(AmbientTypingResetReason::ImeComposition).or(prior);
+            return self.pass_through_outcome(reset);
+        }
+        let focus_code_now = self.focus_kind.load(Ordering::Acquire);
+        if focus_code_now != FOCUS_CODE_BLANK {
+            let reason = match focus_code_now {
+                FOCUS_CODE_EDITABLE => AmbientTypingResetReason::EditableFocus,
+                FOCUS_CODE_SECURE => AmbientTypingResetReason::SecureInput,
+                _ => AmbientTypingResetReason::FocusChange,
+            };
+            let reset = self.reset_session(reason).or(prior);
+            return self.pass_through_outcome(reset);
+        }
+        if event.modifiers.is_shortcut() {
+            let reset = self.reset_session(AmbientTypingResetReason::Shortcut).or(prior);
+            return self.pass_through_outcome(reset);
+        }
+        match classify_ambient_typing_key(event.vk) {
+            AmbientTypingKeyClass::Escape => {
+                let reset = self.reset_session(AmbientTypingResetReason::Escape).or(prior);
+                self.pass_through_outcome(reset)
+            }
+            AmbientTypingKeyClass::Enter => {
+                let capturing = self.capturing.load(Ordering::Acquire);
+                let buffered = self.buffered_chars.load(Ordering::Acquire);
+                if capturing && buffered > 0 {
+                    self.capturing.store(false, Ordering::SeqCst);
+                    self.buffered_chars.store(0, Ordering::SeqCst);
+                    self.last_activity_ms.store(0, Ordering::SeqCst);
+                    self.capture_outcome(buffered, false, Some(AmbientTypingResetReason::Committed))
+                } else {
+                    self.pass_through_outcome(prior)
+                }
+            }
+            AmbientTypingKeyClass::Backspace => {
+                let capturing = self.capturing.load(Ordering::Acquire);
+                let buffered = self.buffered_chars.load(Ordering::Acquire);
+                if capturing && buffered > 0 {
+                    let next = buffered - 1;
+                    self.buffered_chars.store(next, Ordering::SeqCst);
+                    if next == 0 {
+                        self.capturing.store(false, Ordering::SeqCst);
+                    }
+                    self.last_activity_ms.store(now_ms, Ordering::SeqCst);
+                    self.capture_outcome(0, false, prior)
+                } else {
+                    self.pass_through_outcome(prior)
+                }
+            }
+            AmbientTypingKeyClass::TypingModifier => self.pass_through_outcome(prior),
+            AmbientTypingKeyClass::ShortcutModifier => {
+                let reset = self.reset_session(AmbientTypingResetReason::Shortcut).or(prior);
+                self.pass_through_outcome(reset)
+            }
+            AmbientTypingKeyClass::Printable => {
+                self.capturing.store(true, Ordering::SeqCst);
+                let buffered = self.buffered_chars.load(Ordering::Acquire);
+                let truncated = buffered >= AMBIENT_TYPING_DEFAULT_MAX_BUFFER_CHARS;
+                if !truncated {
+                    self.buffered_chars.store(buffered.saturating_add(1), Ordering::SeqCst);
+                }
+                self.last_activity_ms.store(now_ms, Ordering::SeqCst);
+                self.capture_outcome(0, truncated, prior)
+            }
+            AmbientTypingKeyClass::Other => {
+                let reason = if event.vk == VK_PROCESS_KEY {
+                    AmbientTypingResetReason::ImeComposition
+                } else {
+                    AmbientTypingResetReason::UnsupportedKey
+                };
+                let reset = self.reset_session(reason).or(prior);
+                self.pass_through_outcome(reset)
+            }
+        }
+    }
+}
+
+impl Default for AmbientTypingRuntime {
+    fn default() -> Self { Self::new() }
+}
+
+static GLOBAL_AMBIENT_TYPING_RUNTIME: AmbientTypingRuntime = AmbientTypingRuntime::new();
+
+/// Process-wide control-plane state shared by IPC handlers and the WH_KEYBOARD_LL hook.
+pub fn runtime() -> &'static AmbientTypingRuntime {
+    &GLOBAL_AMBIENT_TYPING_RUNTIME
+}
+
+/// Read the startup env exactly once at daemon start and reset runtime state.
+/// Returns the parsed explicit enable flag. Default (unset/anything else) is false.
+pub fn initialize_runtime_from_env() -> bool {
+    let raw = std::env::var(AMBIENT_TYPING_ENABLED_ENV).ok();
+    let enabled = parse_ambient_typing_enabled_env(raw.as_deref());
+    runtime().reset_configuration(enabled);
+    enabled
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +1332,166 @@ mod tests {
             assert_ne!(classify_ambient_typing_key(vk), AmbientTypingKeyClass::Printable, "{vk:#x}");
             assert!(matches!(classify_ambient_typing_key(vk), AmbientTypingKeyClass::Other));
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    const A: u32 = 0x41;
+    const TAB: u32 = 0x09;
+    const ESC: u32 = 0x1B;
+
+    fn enabled_blank_runtime() -> AmbientTypingRuntime {
+        let runtime = AmbientTypingRuntime::new();
+        let _ = runtime.set_enabled(true);
+        let update = runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(9)));
+        assert!(!update.swallow());
+        assert!(runtime.ambient_typing_armed());
+        runtime
+    }
+
+    #[test]
+    fn runtime_default_disabled_is_zero_swallow_and_toggle_clears_stale_focus() {
+        let runtime = AmbientTypingRuntime::new();
+        let s = runtime.status();
+        assert!(!s.enabled && !s.armed && s.buffered_chars == 0);
+        let out = runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 1);
+        assert!(!out.swallow());
+        assert!(out.call_next_hook_ex());
+        assert_eq!(runtime.buffered_chars(), 0);
+
+        let on = runtime.set_enabled(true);
+        assert!(!on.swallow());
+        assert_eq!(on.reset_reason, None);
+        assert!(!runtime.ambient_typing_armed(), "enabled alone must not arm");
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 2).swallow());
+        runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(9)));
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 3).swallow());
+        assert_eq!(runtime.buffered_chars(), 1);
+        let off = runtime.set_enabled(false);
+        assert_eq!(off.reset_reason, Some(AmbientTypingResetReason::Disabled));
+        assert!(!off.swallow());
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        assert!(runtime.focus().is_none());
+        assert!(!runtime.ambient_typing_armed());
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 4).swallow());
+        // re-enable requires a fresh focus summary
+        runtime.set_enabled(true);
+        assert!(!runtime.ambient_typing_armed());
+        runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(10)));
+        assert!(runtime.ambient_typing_armed());
+    }
+
+    #[test]
+    fn runtime_shortcuts_ime_injected_and_unsupported_keys_fail_open_and_reset() {
+        let runtime = enabled_blank_runtime();
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 1).swallow());
+        let shortcut = runtime.handle_key(AmbientTypingKeyEvent {
+            vk: A, is_key_down: true,
+            modifiers: AmbientTypingModifiers { ctrl: true, ..Default::default() },
+            injected: false, ime_composing: false,
+        }, 2);
+        assert!(!shortcut.swallow());
+        assert!(shortcut.call_next_hook_ex());
+        assert_eq!(shortcut.reset_reason, Some(AmbientTypingResetReason::Shortcut));
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(runtime.ambient_typing_armed(), "shortcut is not a permanent focus change");
+
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 3).swallow());
+        let ime_event = AmbientTypingKeyEvent { ime_composing: true, ..AmbientTypingKeyEvent::key_down(A) };
+        let ime = runtime.handle_key(ime_event, 4);
+        assert!(!ime.swallow());
+        assert_eq!(ime.reset_reason, Some(AmbientTypingResetReason::ImeComposition));
+        assert!(runtime.ime_composing());
+        assert!(!runtime.ambient_typing_armed());
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 5).swallow());
+        runtime.set_ime_composition(false);
+        assert!(runtime.ambient_typing_armed());
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 6).swallow());
+
+        let injected = runtime.handle_key(AmbientTypingKeyEvent {
+            injected: true, ..AmbientTypingKeyEvent::key_down(A)
+        }, 7);
+        assert!(!injected.swallow());
+        assert_eq!(injected.reset_reason, Some(AmbientTypingResetReason::InvalidInput));
+        assert_eq!(runtime.buffered_chars(), 0);
+
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 8).swallow());
+        let tab = runtime.handle_key(AmbientTypingKeyEvent::key_down(TAB), 9);
+        assert!(!tab.swallow());
+        assert_eq!(tab.reset_reason, Some(AmbientTypingResetReason::UnsupportedKey));
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 10).swallow());
+        let esc = runtime.handle_key(AmbientTypingKeyEvent::key_down(ESC), 11);
+        assert!(!esc.swallow());
+        assert_eq!(esc.reset_reason, Some(AmbientTypingResetReason::Escape));
+        assert_eq!(runtime.buffered_chars(), 0);
+
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 12).swallow());
+        let watchdog_reset = runtime.fail_open_reset();
+        assert!(!watchdog_reset.swallow());
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert_eq!(runtime.capturing(), false);
+    }
+
+    #[test]
+    fn runtime_focus_summary_changes_and_ime_state_drive_arm_predicate() {
+        let runtime = enabled_blank_runtime();
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 1).swallow());
+        let same = runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(9)));
+        assert_eq!(same.reset_reason, None);
+        assert_eq!(runtime.buffered_chars(), 1);
+        let switched = runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(10)));
+        assert_eq!(switched.reset_reason, Some(AmbientTypingResetReason::FocusChange));
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert_eq!(runtime.focus().and_then(|f| f.focus_key), Some(10));
+        let ime = runtime.set_ime_composition(true);
+        assert_eq!(ime.reset_reason, None, "idle session has nothing to reset");
+        assert!(!runtime.ambient_typing_armed());
+        runtime.set_ime_composition(false);
+        assert!(runtime.ambient_typing_armed());
+        for kind in [AmbientTypingFocusKind::Editable, AmbientTypingFocusKind::SecureInput,
+            AmbientTypingFocusKind::Window, AmbientTypingFocusKind::Unknown] {
+            runtime.set_focus(Some(AmbientTypingFocus::blank_desktop(10)));
+            assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 2).swallow());
+            let focus = AmbientTypingFocus { kind, focus_key: Some(3), ime_composing: false };
+            let update = runtime.set_focus(Some(focus));
+            assert!(!update.swallow());
+            assert!(update.reset_reason.is_some());
+            assert!(!runtime.ambient_typing_armed());
+            assert_eq!(runtime.buffered_chars(), 0);
+            assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 3).swallow());
+        }
+        let cleared = runtime.set_focus(None);
+        assert_eq!(cleared.reset_reason, None);
+        assert_eq!(runtime.focus(), None);
+        assert!(!runtime.ambient_typing_armed());
+    }
+
+    #[test]
+    fn runtime_idle_expiry_resets_and_malformed_config_fails_closed() {
+        let runtime = enabled_blank_runtime();
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(A), 1_000).swallow());
+        let still = runtime.expire(2_999);
+        assert_eq!(still.reset_reason, None);
+        assert_eq!(runtime.buffered_chars(), 1);
+        let expired = runtime.expire(3_000);
+        assert_eq!(expired.reset_reason, Some(AmbientTypingResetReason::IdleTimeout));
+        assert_eq!(runtime.buffered_chars(), 0);
+        assert!(!runtime.capturing());
+        let backwards = runtime.expire(0);
+        assert_eq!(backwards.reset_reason, None);
+        let failed = runtime.fail_closed_configuration();
+        assert!(!failed.swallow());
+        let s = runtime.status();
+        assert!(!s.enabled && !s.armed && s.focus_kind.is_none() && s.buffered_chars == 0);
+        assert!(!parse_ambient_typing_enabled_env(None));
+        assert!(!parse_ambient_typing_enabled_env(Some("0")));
+        assert!(parse_ambient_typing_enabled_env(Some("yes")));
+        assert!(parse_ambient_typing_enabled_env(Some("ON")));
     }
 }

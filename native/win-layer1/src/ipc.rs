@@ -18,6 +18,8 @@ use crate::protocol::{
     METHOD_AI_SEGMENT, METHOD_AI_SEGMENT_SHARED, METHOD_AI_STATUS,
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
     METHOD_CHILD_SESSION_BACKEND_STATUS, METHOD_CHILD_SESSION_REQUEST_LAUNCH, METHOD_CHILD_SESSION_STOP,
+    AmbientTypingStatus, METHOD_AMBIENT_TYPING_STATUS, METHOD_AMBIENT_TYPING_SET_ENABLED,
+    METHOD_AMBIENT_TYPING_SET_FOCUS,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
 use crate::child_session_backend::{BackendGateError, ChildSessionLaunchOptIn, LaunchGateCode};
@@ -969,8 +971,47 @@ fn child_session_gate_error_response(id: u64, error: BackendGateError) -> RpcRes
     response
 }
 
+/// Round94: strict control-plane handler for the default-off ambient typing gate.
+/// Used by the daemon RPC dispatcher and exercised directly by unit tests.
+fn ambient_typing_rpc_result(
+    method: &str,
+    params: &Value,
+    runtime: &crate::ambient_typing::AmbientTypingRuntime,
+) -> Result<AmbientTypingStatus, String> {
+    match method {
+        METHOD_AMBIENT_TYPING_STATUS => Ok(runtime.status()),
+        METHOD_AMBIENT_TYPING_SET_ENABLED => {
+            match serde_json::from_value::<crate::ambient_typing::AmbientTypingSetEnabledRequest>(params.clone()) {
+                Ok(request) => {
+                    let _ = runtime.set_enabled(request.enabled);
+                    Ok(runtime.status())
+                }
+                Err(err) => {
+                    let _ = runtime.fail_closed_configuration();
+                    Err(format!("invalid layer1.ambientTyping.setEnabled params: {err}"))
+                }
+            }
+        }
+        METHOD_AMBIENT_TYPING_SET_FOCUS => {
+            match serde_json::from_value::<crate::ambient_typing::AmbientTypingFocusSummary>(params.clone()) {
+                Ok(request) => {
+                    let _ = runtime.set_focus(Some(request.to_focus()));
+                    Ok(runtime.status())
+                }
+                Err(err) => {
+                    let _ = runtime.fail_closed_configuration();
+                    Err(format!("invalid layer1.ambientTyping.setFocus params: {err}"))
+                }
+            }
+        }
+        other => Err(format!("unknown ambient typing method: {other}")),
+    }
+}
+
 impl Layer1Daemon {
     pub fn start() -> Result<Self, String> {
+        // Round94: explicit opt-in env config (default false); IPC can toggle later.
+        let _ = crate::ambient_typing::initialize_runtime_from_env();
         let overlay = crate::overlay::OverlayHandle::spawn()?;
         let sense = match crate::sense::SenseHandle::start() {
             Ok(sense) => sense,
@@ -1099,6 +1140,19 @@ impl Layer1Daemon {
         #[cfg(not(windows))]
         let _ = client_id;
         let id = request.id.unwrap_or(0);
+        if matches!(
+            request.method.as_str(),
+            METHOD_AMBIENT_TYPING_STATUS | METHOD_AMBIENT_TYPING_SET_ENABLED | METHOD_AMBIENT_TYPING_SET_FOCUS
+        ) {
+            return match ambient_typing_rpc_result(
+                &request.method,
+                &request.params,
+                crate::ambient_typing::runtime(),
+            ) {
+                Ok(status) => RpcResponse::ok_serialized(id, &status),
+                Err(message) => RpcResponse::err(id, -32602, message),
+            };
+        }
         match request.method.as_str() {
             METHOD_OBSERVE => {
                 match serde_json::from_value::<ObserveRequest>(request.params.clone()) {
@@ -4462,6 +4516,189 @@ mod platform {
             assert_eq!(data["route"], "main_session_uia");
             assert_eq!(data["message"], "loopback listener unavailable");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod ambient_typing_ipc_tests {
+    use super::*;
+    use crate::ambient_typing::{AmbientTypingFocusKind, AmbientTypingKeyEvent, AmbientTypingRuntime};
+
+    const KEY_A: u32 = 0x41;
+
+    fn status(runtime: &AmbientTypingRuntime) -> AmbientTypingStatus {
+        ambient_typing_rpc_result(METHOD_AMBIENT_TYPING_STATUS, &serde_json::json!({}), runtime)
+            .expect("status RPC")
+    }
+
+    fn set_enabled(runtime: &AmbientTypingRuntime, enabled: bool) -> Result<AmbientTypingStatus, String> {
+        ambient_typing_rpc_result(
+            METHOD_AMBIENT_TYPING_SET_ENABLED,
+            &serde_json::json!({"enabled": enabled}),
+            runtime,
+        )
+    }
+
+    fn set_blank(runtime: &AmbientTypingRuntime, key: u64) -> Result<AmbientTypingStatus, String> {
+        ambient_typing_rpc_result(
+            METHOD_AMBIENT_TYPING_SET_FOCUS,
+            &serde_json::json!({"kind": "blank_desktop", "focusKey": key}),
+            runtime,
+        )
+    }
+
+    #[test]
+    fn ambient_typing_ipc_default_is_disabled_and_toggle_is_live_without_restart() {
+        let runtime = AmbientTypingRuntime::new();
+        let initial = status(&runtime);
+        assert!(!initial.enabled);
+        assert!(!initial.armed);
+        assert_eq!(initial.focus_kind, None);
+        assert_eq!(initial.buffered_chars, 0);
+        // Default disabled: an ordinary printable key is zero-swallow and no buffer.
+        let pass = runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 1);
+        assert!(!pass.swallow());
+        assert!(pass.call_next_hook_ex());
+        assert_eq!(runtime.buffered_chars(), 0);
+
+        // Live IPC enable without restart; but no focus summary yet => not armed.
+        let enabled = set_enabled(&runtime, true).expect("enable");
+        assert!(enabled.enabled);
+        assert!(!enabled.armed);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 2).swallow());
+
+        // Feed blank-desktop focus summary and capture one physical printable key.
+        let focused = set_blank(&runtime, 77).expect("focus");
+        assert!(focused.enabled && focused.armed);
+        assert_eq!(focused.focus_kind, Some(AmbientTypingFocusKind::BlankDesktop));
+        assert_eq!(focused.focus_key, Some(77));
+        assert_eq!(focused.ime_composing, false);
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 3).swallow());
+        let captured = status(&runtime);
+        assert!(captured.capturing);
+        assert_eq!(captured.buffered_chars, 1);
+        assert_eq!(captured.armed, true);
+        let wire = serde_json::to_value(&captured).expect("status serializes");
+        assert_eq!(wire["focusKind"], serde_json::json!("blank_desktop"));
+        assert_eq!(wire["focusKey"], serde_json::json!(77));
+        assert_eq!(wire["bufferedChars"], serde_json::json!(1));
+
+        // Disable via IPC without restart: buffer clears and the next key fails open.
+        let disabled = set_enabled(&runtime, false).expect("disable");
+        assert!(!disabled.enabled);
+        assert!(!disabled.armed);
+        assert_eq!(disabled.focus_kind, None, "toggle clears stale focus");
+        assert_eq!(disabled.buffered_chars, 0);
+        assert!(!disabled.capturing);
+        let after_disable = runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 4);
+        assert!(!after_disable.swallow());
+        assert!(after_disable.call_next_hook_ex());
+
+        // Re-enable requires fresh focus; no stale admission from before disable.
+        let reenabled = set_enabled(&runtime, true).expect("re-enable");
+        assert!(reenabled.enabled);
+        assert!(!reenabled.armed);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 5).swallow());
+        assert!(set_blank(&runtime, 78).expect("fresh focus").armed);
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 6).swallow());
+    }
+
+    #[test]
+    fn ambient_typing_ipc_focus_summaries_fail_closed_on_unsafe_ime_and_bad_params() {
+        let runtime = AmbientTypingRuntime::new();
+        set_enabled(&runtime, true).unwrap();
+        set_blank(&runtime, 1).unwrap();
+        assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 1).swallow());
+        assert_eq!(runtime.buffered_chars(), 1);
+        for (kind, expected) in [
+            ("editable", AmbientTypingFocusKind::Editable),
+            ("secure_input", AmbientTypingFocusKind::SecureInput),
+            ("window", AmbientTypingFocusKind::Window),
+            ("unknown", AmbientTypingFocusKind::Unknown),
+        ] {
+            let s = set_blank(&runtime, 1).unwrap();
+            assert!(s.armed);
+            assert!(runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 2).swallow());
+            let updated = ambient_typing_rpc_result(
+                METHOD_AMBIENT_TYPING_SET_FOCUS,
+                &serde_json::json!({"kind": kind, "focusKey": 2}),
+                &runtime,
+            )
+            .unwrap();
+            assert_eq!(updated.focus_kind, Some(expected));
+            assert!(!updated.armed, "{kind} must fail closed");
+            assert_eq!(updated.buffered_chars, 0, "{kind} resets buffer");
+            assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 3).swallow());
+        }
+        // IME-composing focus is never armed; clearing it requires a fresh blank focus.
+        set_blank(&runtime, 1).unwrap();
+        let ime = ambient_typing_rpc_result(
+            METHOD_AMBIENT_TYPING_SET_FOCUS,
+            &serde_json::json!({"kind": "blank_desktop", "focusKey": 1, "imeComposing": true}),
+            &runtime,
+        )
+        .unwrap();
+        assert!(ime.ime_composing);
+        assert!(!ime.armed);
+        assert!(!runtime.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 4).swallow());
+        let still_ime = ambient_typing_rpc_result(
+            METHOD_AMBIENT_TYPING_SET_ENABLED,
+            &serde_json::json!({"enabled": true}),
+            &runtime,
+        )
+        .unwrap();
+        assert!(!still_ime.armed, "same enable value must not clear IME state");
+
+        // Malformed setFocus (unknown kind or wrong focusKey type) disables fail-closed.
+        for bad in [
+            serde_json::json!({"kind": "not_a_kind"}),
+            serde_json::json!({"kind": "blank_desktop", "focusKey": "nope"}),
+            serde_json::json!({}),
+            serde_json::json!({"kind": "blank_desktop", "focusKey": -1}),
+        ] {
+            let rt = AmbientTypingRuntime::new();
+            set_enabled(&rt, true).unwrap();
+            set_blank(&rt, 5).unwrap();
+            assert!(rt.handle_key(AmbientTypingKeyEvent::key_down(KEY_A), 1).swallow());
+            let err = ambient_typing_rpc_result(METHOD_AMBIENT_TYPING_SET_FOCUS, &bad, &rt);
+            assert!(err.is_err(), "malformed focus params must error: {bad}");
+            let s = status(&rt);
+            assert!(!s.enabled, "malformed focus RPC disables gate");
+            assert!(!s.armed);
+            assert_eq!(s.focus_kind, None);
+            assert_eq!(s.buffered_chars, 0);
+        }
+        // Malformed setEnabled params also fail closed (not fail-open).
+        let rt = AmbientTypingRuntime::new();
+        set_enabled(&rt, true).unwrap();
+        set_blank(&rt, 5).unwrap();
+        let err = ambient_typing_rpc_result(
+            METHOD_AMBIENT_TYPING_SET_ENABLED,
+            &serde_json::json!({"enabled": "yes"}),
+            &rt,
+        );
+        assert!(err.is_err());
+        let s = status(&rt);
+        assert!(!s.enabled && !s.armed && s.focus_kind.is_none());
+    }
+
+    #[test]
+    fn ambient_typing_readonly_status_is_detached_from_global_control_plane() {
+        let runtime = AmbientTypingRuntime::new();
+        let s = status(&runtime);
+        assert!(!s.enabled && !s.capturing && s.buffered_chars == 0);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"enabled\":false"));
+        // Explicitly verify method strings and default env parse never opt in silently.
+        assert_eq!(METHOD_AMBIENT_TYPING_STATUS, "layer1.ambientTyping.status");
+        assert_eq!(METHOD_AMBIENT_TYPING_SET_ENABLED, "layer1.ambientTyping.setEnabled");
+        assert_eq!(METHOD_AMBIENT_TYPING_SET_FOCUS, "layer1.ambientTyping.setFocus");
+        assert!(!crate::ambient_typing::parse_ambient_typing_enabled_env(None));
+        assert!(!crate::ambient_typing::parse_ambient_typing_enabled_env(Some("")));
+        assert!(!crate::ambient_typing::parse_ambient_typing_enabled_env(Some("false")));
+        assert!(crate::ambient_typing::parse_ambient_typing_enabled_env(Some(" TRUE ")));
+        assert!(crate::ambient_typing::parse_ambient_typing_enabled_env(Some("1")));
     }
 }
 
