@@ -975,6 +975,99 @@
     return value.toFixed(Math.abs(value) < 10 ? 2 : 1).replace(/\.0+$/, '');
   }
 
+  // <l1-chart-scrub-pure>
+  // #237 frameless chart pointer scrubbing: pure index/range math and a single
+  // rAF coalescer. The emitter holds at most one pending payload per frame so
+  // pointermove storms never translate into one IPC message per event.
+  function chartScrubIndexFromRatio(ratio, count) {
+    const total = Math.max(0, Math.floor(Number(count) || 0));
+    if (total <= 1) return 0;
+    const r = Number(ratio);
+    if (!Number.isFinite(r)) return 0;
+    return Math.max(0, Math.min(total - 1, Math.round(r * (total - 1))));
+  }
+
+  function chartScrubRange(startIndex, endIndex, count) {
+    const total = Math.max(0, Math.floor(Number(count) || 0));
+    if (total < 1) return { startIndex: 0, endIndex: 0 };
+    const a = Math.max(0, Math.min(total - 1, Math.round(Number(startIndex) || 0)));
+    const b = Math.max(0, Math.min(total - 1, Math.round(Number(endIndex) || 0)));
+    return a <= b ? { startIndex: a, endIndex: b } : { startIndex: b, endIndex: a };
+  }
+
+  function chartScrubSelection(mode, anchorIndex, currentIndex, count) {
+    if (mode !== 'range') return { mode: 'scrub', rangeStart: null, rangeEnd: null };
+    const range = chartScrubRange(anchorIndex, currentIndex, count);
+    return { mode: 'range', rangeStart: range.startIndex, rangeEnd: range.endIndex };
+  }
+
+  function chartScrubIsEscape(key) {
+    const name = String(key || '').toLowerCase();
+    return name === 'escape' || name === 'esc';
+  }
+
+  function createChartScrubCoalescer(send, scheduleFrame, cancelFrame) {
+    let pending = null;
+    let frame = 0;
+    let closed = false;
+    const flush = () => {
+      frame = 0;
+      if (closed || pending === null) return false;
+      const payload = pending;
+      pending = null;
+      send(payload);
+      return true;
+    };
+    return {
+      queue(payload) {
+        if (closed) return false;
+        pending = payload;
+        if (!frame) {
+          frame = scheduleFrame(() => {
+            frame = 0;
+            flush();
+          });
+          if (!frame) flush();
+        }
+        return true;
+      },
+      flush() {
+        if (closed) return false;
+        if (frame) {
+          cancelFrame(frame);
+          frame = 0;
+        }
+        return flush();
+      },
+      dispose() {
+        closed = true;
+        pending = null;
+        if (frame) {
+          cancelFrame(frame);
+          frame = 0;
+        }
+      },
+      getPending() { return pending; },
+      isScheduled() { return frame !== 0; },
+    };
+  }
+  // </l1-chart-scrub-pure>
+
+  // Exactly one chart scrub gesture may be active at a time. The cancel hook is
+  // installed only while a chart pointer is captured; it is cleared by
+  // finish/pointercancel/Esc/dispose and lets the global spatial Escape guard
+  // yield instead of clearing selection underneath the chart.
+  let activeChartScrubCancel = null;
+
+  function cancelActiveChartScrub() {
+    const cancel = activeChartScrubCancel;
+    activeChartScrubCancel = null;
+    if (!cancel) return false;
+    try { cancel(); } catch {}
+    return true;
+  }
+
+
   function renderChart(component) {
     const spec = normalizeChart(component);
     const wrap = el('div', 'l1-chart l1-surface l1-interactive');
@@ -1051,6 +1144,9 @@
       });
     }
 
+    const rangeBand = svgNode('rect', { class: 'l1-chart-range-band', x: margin.left, y: margin.top, width: 0, height: plotH, visibility: 'hidden' });
+    const rangeEdgeStart = svgNode('line', { class: 'l1-chart-range-edge is-start', y1: margin.top, y2: height - margin.bottom, visibility: 'hidden' });
+    const rangeEdgeEnd = svgNode('line', { class: 'l1-chart-range-edge is-end', y1: margin.top, y2: height - margin.bottom, visibility: 'hidden' });
     const crosshair = svgNode('line', { class: 'l1-chart-crosshair', y1: margin.top, y2: height - margin.bottom, visibility: 'hidden' });
     const tooltip = svgNode('text', { class: 'l1-chart-tooltip', visibility: 'hidden' });
     const plotHit = svgNode('rect', {
@@ -1062,16 +1158,30 @@
       'data-hit-action': 'chart_inspect',
       'data-hit-id': 'plot',
     });
-    svg.append(crosshair, tooltip, plotHit);
+    svg.append(rangeBand, rangeEdgeStart, rangeEdgeEnd, crosshair, tooltip, plotHit);
     wrap.appendChild(svg);
 
     let lastInspectSent = 0;
-    const inspect = (clientX) => {
+    let scrubSession = null;
+    let suppressChartClick = false;
+    let lastScrubSignature = '';
+    let scrubListenersAttached = false;
+
+    const scrubQueue = createChartScrubCoalescer(
+      (payload) => sendUiEvent(component.id, 'chart_scrub', payload),
+      (callback) => requestAnimationFrame(callback),
+      (frameId) => cancelAnimationFrame(frameId),
+    );
+
+    const labelForIndex = (index) => spec.xCategories[index] ?? String(index + 1);
+    const pointIndexAt = (clientX) => {
       const bounds = svg.getBoundingClientRect();
-      if (!bounds.width) return;
+      if (!bounds.width) return null;
       const svgX = ((clientX - bounds.left) / bounds.width) * width;
-      const ratio = (svgX - margin.left) / plotW;
-      const index = clamp(Math.round(ratio * (count - 1)), 0, count - 1);
+      return chartScrubIndexFromRatio((svgX - margin.left) / plotW, count);
+    };
+
+    const showChartCursorAt = (index) => {
       const value = primary.values[index];
       const x = xAt(index);
       crosshair.setAttribute('x1', String(x));
@@ -1080,24 +1190,280 @@
       tooltip.setAttribute('x', String(clamp(x + 8, margin.left, width - 120)));
       tooltip.setAttribute('y', String(clamp(yAt(value) - 10, 14, height - 20)));
       tooltip.setAttribute('visibility', 'visible');
-      tooltip.textContent = `${spec.xCategories[index] ?? index + 1}: ${formatChartValue(value)}`;
+      tooltip.textContent = labelForIndex(index) + ': ' + formatChartValue(value);
       kpiValue.textContent = formatChartValue(value);
-      kpiLabel.textContent = `${primary.label} · ${spec.xCategories[index] ?? index + 1}`;
-      const now = tsMs();
-      if (now - lastInspectSent > 160) {
-        lastInspectSent = now;
-        sendUiEvent(component.id, 'chart_inspect', { pointIndex: index, value, label: spec.xCategories[index] ?? String(index + 1) });
-      }
+      kpiLabel.textContent = primary.label + ' · ' + labelForIndex(index);
     };
-    plotHit.addEventListener('pointermove', (event) => inspect(event.clientX));
-    plotHit.addEventListener('pointerleave', () => {
+
+    const hideChartCursor = () => {
       crosshair.setAttribute('visibility', 'hidden');
       tooltip.setAttribute('visibility', 'hidden');
+    };
+
+    const hideChartRange = () => {
+      rangeBand.setAttribute('visibility', 'hidden');
+      rangeEdgeStart.setAttribute('visibility', 'hidden');
+      rangeEdgeEnd.setAttribute('visibility', 'hidden');
+    };
+
+    const showChartRange = (startIndex, endIndex) => {
+      const a = xAt(startIndex);
+      const b = xAt(endIndex);
+      rangeBand.setAttribute('x', String(Math.min(a, b)));
+      rangeBand.setAttribute('width', String(Math.max(1, Math.abs(b - a))));
+      rangeBand.setAttribute('visibility', 'visible');
+      rangeEdgeStart.setAttribute('x1', String(a));
+      rangeEdgeStart.setAttribute('x2', String(a));
+      rangeEdgeStart.setAttribute('visibility', 'visible');
+      rangeEdgeEnd.setAttribute('x1', String(b));
+      rangeEdgeEnd.setAttribute('x2', String(b));
+      rangeEdgeEnd.setAttribute('visibility', 'visible');
+    };
+
+    const showScrubState = (mode, index, anchorIndex) => {
+      showChartCursorAt(index);
+      if (mode !== 'range') {
+        hideChartRange();
+        return;
+      }
+      const range = chartScrubRange(anchorIndex, index, count);
+      showChartRange(range.startIndex, range.endIndex);
+      const startValue = primary.values[range.startIndex];
+      const endValue = primary.values[range.endIndex];
+      tooltip.textContent = range.startIndex === range.endIndex
+        ? labelForIndex(range.startIndex) + ': ' + formatChartValue(startValue)
+        : labelForIndex(range.startIndex) + ' – ' + labelForIndex(range.endIndex) + ' · '
+          + formatChartValue(startValue) + ' → ' + formatChartValue(endValue);
+    };
+
+    const scrubPayload = (mode, phase, index, anchorIndex) => {
+      const selection = chartScrubSelection(mode, anchorIndex, index, count);
+      const rangeValues = selection.rangeStart === null
+        ? []
+        : primary.values.slice(selection.rangeStart, selection.rangeEnd + 1);
+      const rangeLabels = selection.rangeStart === null
+        ? []
+        : rangeValues.map((_, offset) => labelForIndex(selection.rangeStart + offset));
+      return {
+        event: 'chart_scrub',
+        chartType: spec.chartType,
+        mode: selection.mode,
+        phase: phase,
+        pointIndex: index,
+        value: primary.values[index],
+        label: labelForIndex(index),
+        seriesLabel: primary.label,
+        rangeStart: selection.rangeStart,
+        rangeEnd: selection.rangeEnd,
+        rangeValues: rangeValues,
+        rangeLabels: rangeLabels,
+      };
+    };
+
+    const queueChartScrub = (payload) => {
+      const signature = payload.mode + '|' + payload.phase + '|' + payload.pointIndex
+        + '|' + payload.rangeStart + '|' + payload.rangeEnd;
+      if (signature === lastScrubSignature) return false;
+      lastScrubSignature = signature;
+      return scrubQueue.queue(payload);
+    };
+
+    const sendChartInspectAt = (index) => {
+      const now = tsMs();
+      if (now - lastInspectSent <= 160) return;
+      lastInspectSent = now;
+      sendUiEvent(component.id, 'chart_inspect', {
+        pointIndex: index,
+        value: primary.values[index],
+        label: labelForIndex(index),
+      });
+    };
+
+    const inspect = (clientX) => {
+      const index = pointIndexAt(clientX);
+      if (index === null) return null;
+      showChartCursorAt(index);
+      hideChartRange();
+      sendChartInspectAt(index);
+      queueChartScrub(scrubPayload('scrub', 'hover', index, index));
+      return index;
+    };
+
+    const onScrubKeyDown = (event) => {
+      if (!scrubSession || !chartScrubIsEscape(event.key)) return;
+      if (event.cancelable) event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      finishScrub('cancel');
+    };
+
+    const onScrubPointerMove = (event) => {
+      const session = scrubSession;
+      if (!session) return;
+      if (session.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== session.pointerId) return;
+      const index = pointIndexAt(event.clientX);
+      if (index === null) return;
+      if (event.cancelable) event.preventDefault();
+      if (!session.moved && Math.hypot(event.clientX - session.startX, event.clientY - session.startY) >= 2) session.moved = true;
+      session.currentIndex = index;
+      showScrubState(session.mode, index, session.anchorIndex);
+      sendChartInspectAt(index);
+      queueChartScrub(scrubPayload(session.mode, 'move', index, session.anchorIndex));
+    };
+
+    const onScrubPointerUp = (event) => {
+      const session = scrubSession;
+      if (!session) return;
+      if (session.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== session.pointerId) return;
+      if (event.cancelable) event.preventDefault();
+      const index = pointIndexAt(event.clientX);
+      if (index !== null) {
+        session.currentIndex = index;
+        showScrubState(session.mode, index, session.anchorIndex);
+      }
+      finishScrub('commit');
+    };
+
+    const onScrubPointerCancel = (event) => {
+      const session = scrubSession;
+      if (!session) return;
+      if (session.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== session.pointerId) return;
+      finishScrub('cancel');
+    };
+
+    const onScrubWindowBlur = () => {
+      if (scrubSession) finishScrub('cancel');
+    };
+
+    const onLostPointerCapture = (event) => {
+      const session = scrubSession;
+      if (!session) return;
+      if (session.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== session.pointerId) return;
+      finishScrub('cancel');
+    };
+
+    const attachScrubWindowListeners = () => {
+      if (scrubListenersAttached) return;
+      scrubListenersAttached = true;
+      window.addEventListener('pointermove', onScrubPointerMove, { passive: false });
+      window.addEventListener('pointerup', onScrubPointerUp, true);
+      window.addEventListener('pointercancel', onScrubPointerCancel, true);
+      window.addEventListener('keydown', onScrubKeyDown, true);
+      window.addEventListener('blur', onScrubWindowBlur);
+    };
+
+    const detachScrubWindowListeners = () => {
+      if (!scrubListenersAttached) return;
+      scrubListenersAttached = false;
+      window.removeEventListener('pointermove', onScrubPointerMove);
+      window.removeEventListener('pointerup', onScrubPointerUp, true);
+      window.removeEventListener('pointercancel', onScrubPointerCancel, true);
+      window.removeEventListener('keydown', onScrubKeyDown, true);
+      window.removeEventListener('blur', onScrubWindowBlur);
+    };
+
+    const finishScrub = (phase) => {
+      const session = scrubSession;
+      if (!session) return false;
+      scrubSession = null;
+      detachScrubWindowListeners();
+      if (session.captured) {
+        try { plotHit.releasePointerCapture(session.pointerId); } catch {}
+      }
+      wrap.classList.remove('is-chart-scrubbing', 'is-chart-range-scrubbing');
+      if (phase === 'commit') {
+        if (session.moved || session.mode === 'range') suppressChartClick = true;
+        queueChartScrub(scrubPayload(session.mode, 'commit', session.currentIndex, session.anchorIndex));
+        scrubQueue.flush();
+      } else {
+        suppressChartClick = true;
+        hideChartRange();
+        hideChartCursor();
+        kpiValue.textContent = session.priorKpiValue;
+        kpiLabel.textContent = session.priorKpiLabel;
+        lastScrubSignature = '';
+        queueChartScrub(scrubPayload(session.mode, 'cancel', session.currentIndex, session.anchorIndex));
+        scrubQueue.flush();
+      }
+      if (activeChartScrubCancel === cancelThisChartScrub) activeChartScrubCancel = null;
+      return true;
+    };
+
+    const cancelThisChartScrub = () => {
+      finishScrub('cancel');
+    };
+
+    const beginScrub = (event) => {
+      if (event.button !== 0) return;
+      if (scrubSession) finishScrub('cancel');
+      if (activeChartScrubCancel) cancelActiveChartScrub();
+      const index = pointIndexAt(event.clientX);
+      if (index === null) return;
+      if (event.cancelable) event.preventDefault();
+      suppressChartClick = false;
+      const session = {
+        pointerId: event.pointerId,
+        mode: event.shiftKey ? 'range' : 'scrub',
+        anchorIndex: index,
+        currentIndex: index,
+        startX: Number(event.clientX) || 0,
+        startY: Number(event.clientY) || 0,
+        moved: false,
+        captured: false,
+        priorKpiValue: kpiValue.textContent,
+        priorKpiLabel: kpiLabel.textContent,
+      };
+      scrubSession = session;
+      try {
+        if (event.pointerId !== undefined && typeof plotHit.setPointerCapture === 'function') {
+          plotHit.setPointerCapture(event.pointerId);
+          session.captured = true;
+        }
+      } catch {}
+      attachScrubWindowListeners();
+      activeChartScrubCancel = cancelThisChartScrub;
+      lastScrubSignature = '';
+      wrap.classList.add(session.mode === 'range' ? 'is-chart-range-scrubbing' : 'is-chart-scrubbing');
+      showScrubState(session.mode, index, session.anchorIndex);
+      queueChartScrub(scrubPayload(session.mode, 'start', index, session.anchorIndex));
+    };
+
+    const disposeChartScrub = () => {
+      const session = scrubSession;
+      if (session) {
+        scrubSession = null;
+        detachScrubWindowListeners();
+        if (session.captured) {
+          try { plotHit.releasePointerCapture(session.pointerId); } catch {}
+        }
+      }
+      if (activeChartScrubCancel === cancelThisChartScrub) activeChartScrubCancel = null;
+      scrubQueue.dispose();
+      wrap.classList.remove('is-chart-scrubbing', 'is-chart-range-scrubbing');
+      hideChartRange();
+      hideChartCursor();
+    };
+
+    plotHit.addEventListener('pointerdown', beginScrub);
+    plotHit.addEventListener('pointermove', (event) => {
+      if (scrubSession) return;
+      inspect(event.clientX);
     });
+    plotHit.addEventListener('pointerleave', () => {
+      if (scrubSession) return;
+      hideChartCursor();
+      hideChartRange();
+      lastScrubSignature = '';
+    });
+    plotHit.addEventListener('lostpointercapture', onLostPointerCapture);
     plotHit.addEventListener('click', (event) => {
+      if (suppressChartClick) {
+        suppressChartClick = false;
+        return;
+      }
       inspect(event.clientX);
       sendUiEvent(component.id, 'chart_click', {});
     });
+    wrap.__l1Dispose = disposeChartScrub;
     return wrap;
   }
 
@@ -3948,6 +4314,7 @@
 
   function onSpatialWindowKeyDown(event) {
     if (componentDrag) return;
+    if (activeChartScrubCancel) return;
     const target = event.target instanceof Element ? event.target : null;
     if (target && target.closest('input, textarea, [contenteditable="true"]')) return;
     const key = String(event.key || '').toLowerCase();
