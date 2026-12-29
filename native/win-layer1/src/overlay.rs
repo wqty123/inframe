@@ -28,23 +28,44 @@ pub const OVERLAY_WM_SETCURSOR: u32 = 0x0020;
 pub const OVERLAY_HTTRANSPARENT: isize = -1; // HTTRANSPARENT
 pub const OVERLAY_SETCURSOR_HANDLED: isize = 1; // TRUE: WM_SETCURSOR handled
 pub const OVERLAY_ARROW_CURSOR_ID: usize = 32512; // IDC_ARROW
+/// WS_EX_LAYERED bit removed by the DirectComposition presentation path.
+pub const OVERLAY_WS_EX_LAYERED: u32 = 0x0008_0000;
 
 /// True when the overlay's extended style still carries WS_EX_TRANSPARENT.
 pub fn overlay_ex_style_is_click_through(ex_style: u32) -> bool {
     (ex_style & (CLICK_THROUGH_EX_STYLE & 0x0000_0020)) != 0
 }
 
+/// Round98: compute the extended style of the stripped DirectComposition overlay.
+/// Removing WS_EX_LAYERED must also re-assert the click-through/cursor-inert
+/// style bits (`WS_EX_TRANSPARENT`, `WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`,
+/// `WS_EX_NOREDIRECTIONBITMAP`, `WS_EX_TOPMOST`). A transient style loss that
+/// silently dropped `WS_EX_TRANSPARENT` would otherwise turn the full-screen
+/// overlay into a normal hit target and let DefWindowProc show a busy cursor.
+/// The operation is idempotent and preserves any unrelated bits already set.
+pub fn overlay_ex_style_after_layered_strip(ex_style: u32) -> u32 {
+    (ex_style & !OVERLAY_WS_EX_LAYERED)
+        | (CLICK_THROUGH_EX_STYLE & !OVERLAY_WS_EX_LAYERED)
+}
+
 /// Pure dispatch for the two overlay_wndproc messages that must never reach
 /// DefWindowProc with default busy-cursor/hit-test behavior. `None` means the
-/// caller should fall back to DefWindowProc (e.g. a future non-click-through
-/// interactive mode or a failed arrow-cursor load).
+/// caller should fall back to DefWindowProc (for example a failed arrow-cursor
+/// load).
+///
+/// Round98: `_click_through` is retained for source compatibility with the
+/// Round71 contract but no longer gates WM_NCHITTEST. After DirectComposition
+/// strips WS_EX_LAYERED the live style bit is a transient implementation detail:
+/// the full-screen overlay has no interactive client mode of its own, so EVERY
+/// WM_NCHITTEST must answer HTTRANSPARENT. Letting DefWindowProc answer when the
+/// bit was momentarily absent is exactly what causes the spinning/busy cursor.
 pub fn overlay_wndproc_pure_result(
     msg: u32,
-    click_through: bool,
+    _click_through: bool,
     cursor_applied: bool,
 ) -> Option<isize> {
     match msg {
-        OVERLAY_WM_NCHITTEST if click_through => Some(OVERLAY_HTTRANSPARENT),
+        OVERLAY_WM_NCHITTEST => Some(OVERLAY_HTTRANSPARENT),
         OVERLAY_WM_SETCURSOR if cursor_applied => Some(OVERLAY_SETCURSOR_HANDLED),
         _ => None,
     }
@@ -1002,8 +1023,67 @@ mod tests {
             overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, true, false),
             Some(OVERLAY_HTTRANSPARENT)
         );
-        // A future non-click-through interactive mode falls back to DefWindowProc.
-        assert_eq!(overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, false, false), None);
+        // Round98: the hit-test answer is unconditional; the old transient
+        // ex-style boolean no longer gates WM_NCHITTEST.
+        assert_eq!(
+            overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, false, false),
+            Some(OVERLAY_HTTRANSPARENT)
+        );
+    }
+
+    #[test]
+    fn round98_layered_strip_reasserts_clickthrough_bits_and_drops_layered() {
+        assert_ne!(CLICK_THROUGH_EX_STYLE & OVERLAY_WS_EX_LAYERED, 0);
+        let after = overlay_ex_style_after_layered_strip(CLICK_THROUGH_EX_STYLE);
+        assert_eq!(after & OVERLAY_WS_EX_LAYERED, 0, "DComp overlay must not stay layered");
+        for bit in [0x0000_0020u32, 0x0000_0080, 0x0020_0000, 0x0800_0000, 0x0000_0008] {
+            assert_ne!(after & bit, 0, "click-through/inert/bitmap bit 0x{bit:X} lost");
+        }
+        assert!(overlay_ex_style_is_click_through(after));
+        assert_eq!(overlay_ex_style_after_layered_strip(after), after, "normalization is idempotent");
+
+        // A transient style loss (missing WS_EX_TRANSPARENT and/or WS_EX_LAYERED)
+        // must be repaired by the same transition, and unrelated bits survive.
+        let transient = 0x0800_0000u32 | 0x0000_0080 | 0x0000_0001;
+        assert!(!overlay_ex_style_is_click_through(transient));
+        let repaired = overlay_ex_style_after_layered_strip(transient);
+        assert_eq!(repaired & OVERLAY_WS_EX_LAYERED, 0);
+        assert!(overlay_ex_style_is_click_through(repaired));
+        assert_ne!(repaired & 0x0000_0001, 0, "unrelated ex-style bits are preserved");
+        for bit in [0x0000_0080u32, 0x0020_0000, 0x0800_0000, 0x0000_0008] {
+            assert_ne!(repaired & bit, 0);
+        }
+    }
+
+    #[test]
+    fn round98_nchittest_and_setcursor_survive_missing_transient_transparent_bit() {
+        let after = overlay_ex_style_after_layered_strip(CLICK_THROUGH_EX_STYLE);
+        assert!(overlay_ex_style_is_click_through(after));
+        // Before Round98, a false click_through flag fell back to DefWindowProc,
+        // which is the default-cursor hit-test path that showed the spinning cursor.
+        for click_through in [true, false] {
+            assert_eq!(
+                overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, click_through, false),
+                Some(OVERLAY_HTTRANSPARENT),
+                "WM_NCHITTEST must always answer HTTRANSPARENT for the full-screen overlay"
+            );
+        }
+        let missing_bit = after & !0x0000_0020;
+        assert!(!overlay_ex_style_is_click_through(missing_bit));
+        assert_eq!(
+            overlay_wndproc_pure_result(OVERLAY_WM_NCHITTEST, false, false),
+            Some(OVERLAY_HTTRANSPARENT),
+            "missing WS_EX_TRANSPARENT cannot re-enable DefWindowProc hit-testing"
+        );
+        // Cursor handling stays arrow-only: applied -> TRUE; failed load -> fallback.
+        for click_through in [true, false] {
+            assert_eq!(
+                overlay_wndproc_pure_result(OVERLAY_WM_SETCURSOR, click_through, true),
+                Some(OVERLAY_SETCURSOR_HANDLED)
+            );
+            assert_eq!(overlay_wndproc_pure_result(OVERLAY_WM_SETCURSOR, click_through, false), None);
+        }
+        assert_eq!(overlay_wndproc_pure_result(0x000F, false, true), None);
     }
 
     #[test]
@@ -1025,11 +1105,13 @@ mod tests {
     fn round71_win32_constants_match_wndproc_and_capture_exclusion_contracts() {
         use windows::Win32::UI::WindowsAndMessaging::{
             HTTRANSPARENT, IDC_ARROW, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WM_SETCURSOR,
+            WS_EX_LAYERED,
         };
         assert_eq!(OVERLAY_WM_NCHITTEST, WM_NCHITTEST);
         assert_eq!(OVERLAY_WM_SETCURSOR, WM_SETCURSOR);
         assert_eq!(OVERLAY_HTTRANSPARENT, HTTRANSPARENT as isize);
         assert_eq!(OVERLAY_ARROW_CURSOR_ID, IDC_ARROW.0 as usize);
+        assert_eq!(OVERLAY_WS_EX_LAYERED, WS_EX_LAYERED.0);
         // WDA_EXCLUDEFROMCAPTURE is an intentional fail-closed guard; never relax it.
         assert_eq!(WDA_EXCLUDEFROMCAPTURE.0, 0x11);
     }
@@ -3056,13 +3138,31 @@ mod platform {
     /// Strip WS_EX_LAYERED once the DirectComposition pipeline owns presentation:
     /// UpdateLayeredWindow and DComp are mutually exclusive on one window (MSDN),
     /// and the swapchain supplies per-pixel alpha without the layered style.
+    ///
+    /// Round98: re-assert the click-through/inert style bits in the same atomic
+    /// style transition (never let the non-layered overlay lose
+    /// WS_EX_TRANSPARENT) and reset the cursor to IDC_ARROW. Without these the
+    /// non-layered full-screen window falls into DefWindowProc's hit-test/cursor
+    /// path and Windows keeps showing the busy/spinning cursor after colour
+    /// promotion. `overlay_wndproc_pure_result` now answers WM_NCHITTEST
+    /// unconditionally; this style write keeps the intrinsic overlay flags true
+    /// and the cursor reset clears any busy handle already installed by the
+    /// previous layered frame. The path is still presentation-frequency only
+    /// (style is already normalized after the first frame, so it is a no-op).
     unsafe fn strip_layered_style(hwnd: HWND) {
-        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if style & (WS_EX_LAYERED.0 as isize) != 0 {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE};
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = overlay_ex_style_after_layered_strip(style);
+        if desired != style {
+            let had_layered = (style & OVERLAY_WS_EX_LAYERED) != 0;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
             use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE};
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if had_layered {
+                // Reset the cursor right at the style transition, not only on a
+                // later mouse move. A failed load falls back to the class arrow.
+                let _ = apply_overlay_arrow_cursor();
+            }
         }
     }
 
@@ -4096,11 +4196,6 @@ mod platform {
         }
     }
 
-    fn overlay_click_through_enabled(hwnd: HWND) -> bool {
-        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-        overlay_ex_style_is_click_through(ex_style)
-    }
-
     fn apply_overlay_arrow_cursor() -> bool {
         match unsafe { LoadCursorW(None, IDC_ARROW) } {
             Ok(cursor) => {
@@ -4120,18 +4215,25 @@ mod platform {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            // Round71: explicit HTTRANSPARENT keeps the DirectComposition overlay
-            // click-through even after WS_EX_LAYERED is stripped and prevents the
-            // full-screen window from hijacking hover/clicks from the app beneath.
+            // Round71/98: explicit HTTRANSPARENT keeps the DirectComposition overlay
+            // click-through after WS_EX_LAYERED is stripped. This is UNCONDITIONAL:
+            // never gate the hit-test answer on the transient live ex-style bit
+            // (WS_EX_TRANSPARENT can be cleared during the layered -> DComp style
+            // transition, letting DefWindowProc turn the full-screen overlay into a
+            // hit target and install the busy/spinning cursor). The overlay has no
+            // interactive client mode; without this every hover gets the wrong
+            // cursor. Never fall back to DefWindowProc for WM_NCHITTEST.
             WM_NCHITTEST => {
-                let click_through = overlay_click_through_enabled(hwnd);
-                match overlay_wndproc_pure_result(msg, click_through, false) {
+                match overlay_wndproc_pure_result(msg, false, false) {
                     Some(result) => LRESULT(result),
                     None => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
-            // Round71: never let DefWindowProc choose a busy/spinning cursor for the
-            // overlay. Set IDC_ARROW and return TRUE so hover stays neutral.
+            // Round71/98: never let DefWindowProc choose a busy/spinning cursor for
+            // the overlay. Set IDC_ARROW and return TRUE so hover stays neutral even
+            // when the non-layered window briefly loses WS_EX_TRANSPARENT. If the
+            // arrow load itself fails, fall back to the class cursor (WNDCLASSW
+            // already has IDC_ARROW) instead of falsely claiming it was handled.
             WM_SETCURSOR => {
                 let cursor_applied = apply_overlay_arrow_cursor();
                 match overlay_wndproc_pure_result(msg, false, cursor_applied) {
