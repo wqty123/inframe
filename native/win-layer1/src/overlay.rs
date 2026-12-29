@@ -4481,6 +4481,57 @@ mod platform {
         }
     }
 
+    /// Sampled ambient theme for one L1 component. `polarity` uses linear-light
+    /// relative luminance with the same 0.52 threshold as host.js `polarityForRgb`;
+    /// `plan` carries borderless ink/scrim suggestions only (never a box/border).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct ComponentTheme {
+        background_rgb: [u8; 3],
+        polarity: &'static str,
+        plan: crate::bg_sampler::ScrimPlan,
+    }
+
+    fn component_theme_from_rgb(rgb: [u8; 3]) -> ComponentTheme {
+        let luminance = crate::bg_sampler::relative_luminance(rgb);
+        let polarity = if luminance > 0.52 { "light" } else { "dark" };
+        let plan = crate::bg_sampler::suggest_ink_and_scrim(
+            rgb,
+            crate::bg_sampler::APCA_BODY_TEXT_TARGET_LC,
+        );
+        ComponentTheme { background_rgb: rgb, polarity, plan }
+    }
+
+    /// Build one layout_sync patch. hostBgRgb/hostPolarity and hostInkRgb are
+    /// emitted for every sampled theme; the scrim trio is omitted when alpha == 0
+    /// so a readable background pays no extra serialized fields.
+    fn layout_sync_patch_json(
+        id: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        visible: Vec<serde_json::Value>,
+        theme: Option<ComponentTheme>,
+    ) -> serde_json::Value {
+        let mut patch = serde_json::json!({
+            "id": id, "x": x, "y": y, "width": width, "height": height,
+            "visibleRects": visible,
+        });
+        if let Some(theme) = theme {
+            if let Some(object) = patch.as_object_mut() {
+                object.insert("hostBgRgb".to_string(), serde_json::json!(theme.background_rgb));
+                object.insert("hostPolarity".to_string(), serde_json::json!(theme.polarity));
+                object.insert("hostInkRgb".to_string(), serde_json::json!(theme.plan.ink_rgb));
+                if theme.plan.alpha > 0.0 {
+                    object.insert("hostScrimRgb".to_string(), serde_json::json!(theme.plan.scrim_rgb));
+                    object.insert("hostScrimAlpha".to_string(), serde_json::json!(theme.plan.alpha));
+                    object.insert("hostContrastLc".to_string(), serde_json::json!(theme.plan.contrast_lc));
+                }
+            }
+        }
+        patch
+    }
+
     /// Diff-and-push L1 component geometry to the host page (issue #83). Runs on
     /// the overlay thread; queue_json is cheap and the last-sent map is small.
     fn push_l1_layout_sync(layout: &[(String, i32, i32, i32, i32, Vec<(i32, i32, i32, i32)>)]) {
@@ -4509,7 +4560,8 @@ mod platform {
         }
         // Theme push (issue #83 upgrade B): sample ambient pixels under each
         // component from the latest WGC frame so the page can adapt glass tint —
-        // hostBgRgb + dark/light polarity ride the same layout_sync envelope.
+        // hostBgRgb + linear-light polarity plus optional Round88 ink/scrim
+        // suggestions ride the same layout_sync envelope (no box/border fields).
         let patches: Vec<serde_json::Value> = layout
             .iter()
             .map(|(id, x, y, w, h, fragments)| {
@@ -4520,17 +4572,7 @@ mod platform {
                         serde_json::json!({"x": fx, "y": fy, "width": fw, "height": fh})
                     })
                     .collect();
-                match theme {
-                    Some((rgb, polarity)) => serde_json::json!({
-                        "id": id, "x": x, "y": y, "width": w, "height": h,
-                        "hostBgRgb": rgb, "hostPolarity": polarity,
-                        "visibleRects": visible,
-                    }),
-                    None => serde_json::json!({
-                        "id": id, "x": x, "y": y, "width": w, "height": h,
-                        "visibleRects": visible,
-                    }),
-                }
+                layout_sync_patch_json(id, *x, *y, *w, *h, visible, theme)
             })
             .collect();
         crate::webview2_layer::queue_json(
@@ -4539,11 +4581,12 @@ mod platform {
     }
 
     /// Average ambient colour under a page-space rect, sampled from the latest
-    /// WGC frame. Returns ([r,g,b], "dark"|"light") or None when no frame is
-    /// available yet. Runs on the overlay thread — pixel reads stay inside the
-    /// shared lock per the zero-copy Arc discipline.
+    /// WGC frame. Returns the linear-light polarity theme plus APCA ink/scrim
+    /// suggestion, or None when no frame is available yet. Runs on the overlay
+    /// thread — pixel reads stay inside the shared lock per the zero-copy Arc
+    /// discipline.
     #[cfg(windows)]
-    fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<([u8; 3], &'static str)> {
+    fn sample_component_theme(x: i32, y: i32, w: i32, h: i32) -> Option<ComponentTheme> {
         let shared = crate::sense::global_capture_shared()?;
         // Lock-free hot snapshot (issue #108): theme sampling never contends with the
         // WGC capture callback's dirty-row patching.
@@ -4572,9 +4615,7 @@ mod platform {
                 margin_px: 0,
             },
         )?;
-        let [r, g, b] = sample.background_rgb;
-        let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-        Some(([r, g, b], if luminance < 128.0 { "dark" } else { "light" }))
+        Some(component_theme_from_rgb(sample.background_rgb))
     }
 
     fn refresh_overlay_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
@@ -4726,6 +4767,82 @@ mod platform {
     mod round53_shadow_route_tests {
         use super::*;
         use crate::overlay_dcomp::{VirtualTileRoutePlanner, VirtualTileShadowMode};
+
+        #[test]
+        fn round88_component_theme_uses_linear_luminance_and_apca_ink_scrim() {
+            // 190/255 is above the old raw-sRGB 128 midpoint but below the
+            // linear-light 0.52 polarity threshold: the old approximation would
+            // have called this light. The new theme must use the linear value.
+            let dark_side = component_theme_from_rgb([190; 3]);
+            assert!(crate::bg_sampler::relative_luminance([190; 3]) <= 0.52);
+            assert_eq!(dark_side.polarity, "dark");
+            assert_eq!(dark_side.background_rgb, [190; 3]);
+            assert_eq!(dark_side.plan.ink_rgb, [0, 0, 0]);
+            assert!(dark_side.plan.alpha > 0.0 && dark_side.plan.alpha <= 0.55);
+            assert!(dark_side.plan.meets_target);
+            let light_side = component_theme_from_rgb([191; 3]);
+            assert!(crate::bg_sampler::relative_luminance([191; 3]) > 0.52);
+            assert_eq!(light_side.polarity, "light");
+
+            let white = component_theme_from_rgb([255; 3]);
+            assert_eq!(white.polarity, "light");
+            assert_eq!(white.plan.ink_rgb, [0, 0, 0]);
+            assert_eq!(white.plan.alpha, 0.0);
+            assert_eq!(white.plan.polarity(), Some(crate::bg_sampler::InkPolarity::DarkOnLight));
+            let black = component_theme_from_rgb([0; 3]);
+            assert_eq!(black.polarity, "dark");
+            assert_eq!(black.plan.ink_rgb, [255, 255, 255]);
+            assert_eq!(black.plan.alpha, 0.0);
+            assert_eq!(black.plan.polarity(), Some(crate::bg_sampler::InkPolarity::LightOnDark));
+
+            let red = component_theme_from_rgb([255, 0, 0]);
+            assert_eq!(red.polarity, "dark");
+            assert_eq!(red.plan.ink_rgb, [255, 255, 255]);
+            assert!(red.plan.alpha > 0.0);
+            assert!(red.plan.contrast_lc.abs() >= 75.0);
+            let green = component_theme_from_rgb([0, 255, 0]);
+            assert_eq!(green.polarity, "light");
+            assert_eq!(green.plan.ink_rgb, [0, 0, 0]);
+            assert_eq!(green.plan.alpha, 0.0);
+        }
+
+        #[test]
+        fn round88_layout_sync_payload_emits_optional_ink_scrim_fields() {
+            let theme = component_theme_from_rgb([128; 3]);
+            assert_eq!(theme.polarity, "dark");
+            assert!(theme.plan.alpha > 0.0);
+            let visible = vec![serde_json::json!({"x": 1, "y": 2, "width": 30, "height": 40})];
+            let patch = layout_sync_patch_json("card-1", 10, 20, 300, 120, visible, Some(theme));
+            assert_eq!(patch["id"], serde_json::json!("card-1"));
+            assert_eq!(patch["hostBgRgb"], serde_json::json!([128, 128, 128]));
+            assert_eq!(patch["hostPolarity"], serde_json::json!("dark"));
+            assert_eq!(patch["hostInkRgb"], serde_json::json!(theme.plan.ink_rgb));
+            assert_eq!(patch["hostScrimRgb"], serde_json::json!(theme.plan.scrim_rgb));
+            let alpha = patch["hostScrimAlpha"].as_f64().expect("alpha number");
+            assert!((alpha - f64::from(theme.plan.alpha)).abs() < 1e-5);
+            assert!(alpha > 0.0 && alpha <= 0.55);
+            let lc = patch["hostContrastLc"].as_f64().expect("contrast number");
+            assert!((lc - f64::from(theme.plan.contrast_lc)).abs() < 1e-3);
+            assert!(lc.abs() >= 75.0);
+            assert_eq!(patch["visibleRects"][0]["width"], serde_json::json!(30));
+
+            // Already-readable white background: ink is still suggested, but the
+            // scrim trio must be omitted because no scrim alpha is needed.
+            let no_scrim_theme = component_theme_from_rgb([255; 3]);
+            assert_eq!(no_scrim_theme.plan.alpha, 0.0);
+            let no_scrim = layout_sync_patch_json("card-2", 1, 2, 3, 4, vec![], Some(no_scrim_theme));
+            assert_eq!(no_scrim["hostInkRgb"], serde_json::json!([0, 0, 0]));
+            assert!(no_scrim.get("hostScrimRgb").is_none());
+            assert!(no_scrim.get("hostScrimAlpha").is_none());
+            assert!(no_scrim.get("hostContrastLc").is_none());
+            assert_eq!(no_scrim["hostBgRgb"], serde_json::json!([255, 255, 255]));
+            assert_eq!(no_scrim["hostPolarity"], serde_json::json!("light"));
+
+            let bare = layout_sync_patch_json("card-3", 1, 2, 3, 4, vec![], None);
+            for key in ["hostBgRgb", "hostPolarity", "hostInkRgb", "hostScrimRgb", "hostScrimAlpha", "hostContrastLc"] {
+                assert!(bare.get(key).is_none(), "unexpected {key} on unthemed patch");
+            }
+        }
 
         #[test]
         fn round86_overlay_winevent_filter_ignores_own_window_feedback() {
