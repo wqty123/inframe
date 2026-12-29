@@ -1,4 +1,5 @@
 import type { BackgroundJobProgress, BackgroundJobSnapshot } from './sla-budget.js';
+import type { ApcaInkTokens } from './optical-blend-policy.js';
 
 export type TimestampMs = number;
 
@@ -611,7 +612,7 @@ export interface SpatialPaintSemantics {
   readonly parameters?: Readonly<Record<string, number | string | boolean>>;
 }
 
-interface PaintUpsertFields {
+interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly rect: Rect;
   readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz';
   readonly content: string;

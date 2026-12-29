@@ -4,6 +4,10 @@ import { computePosition, offset, shift, type Placement, type Platform } from '.
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, UiEvent } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
+import {
+  selectOpticalBlendPolicy,
+  type ApcaInkTokens,
+} from './optical-blend-policy.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
@@ -113,6 +117,85 @@ export function normalizePaintLocaleMetadata(op: PaintOp): PaintOp {
   } catch {
     return op;
   }
+}
+
+/** Optional background sample plus policy overrides for optical token derivation. */
+export interface PaintOpticalContext {
+  readonly backgroundRgb?: unknown;
+  readonly inkRgb?: unknown;
+  readonly targetLc?: number;
+  readonly maxScrimAlpha?: number;
+  readonly reducedMotion?: boolean;
+  readonly forcedColors?: boolean;
+}
+
+export type PaintOpWithOpticalTokens = PaintOp & Partial<ApcaInkTokens>;
+
+/**
+ * Derive the APCA host optical tokens from one explicit background sample.
+ * Missing or invalid samples return null so callers can keep the exact original
+ * payload reference without allocating anything.
+ */
+export function deriveHostOpticalTheme(
+  backgroundRgb: unknown,
+  options: Omit<PaintOpticalContext, 'backgroundRgb'> = {},
+): ApcaInkTokens | null {
+  if (backgroundRgb === undefined || backgroundRgb === null) return null;
+  const policy = selectOpticalBlendPolicy({ ...options, backgroundRgb });
+  return policy.ok ? policy.tokens : null;
+}
+
+/**
+ * Normalize optional optical tokens on a paint payload. A caller background can
+ * ride `style.backgroundRgb` (the documented host-background input) or an
+ * explicit `hostBgRgb`; an observation context may supply `backgroundRgb`.
+ * With no valid background the exact input reference is returned (zero work).
+ */
+export function normalizePaintOpticalMetadata(
+  op: PaintOp,
+  context?: PaintOpticalContext,
+): PaintOpWithOpticalTokens {
+  const candidate = op as PaintOp & Partial<ApcaInkTokens> & {
+    readonly hostBgRgb?: unknown;
+    readonly style?: { readonly backgroundRgb?: unknown };
+  };
+  if (candidate.hostOpticalBlendMode !== undefined) return op;
+  const backgroundRgb = candidate.hostBgRgb ?? candidate.style?.backgroundRgb ?? context?.backgroundRgb;
+  if (backgroundRgb === undefined || backgroundRgb === null) return op;
+  const { backgroundRgb: _contextBackground, ...options } = context ?? {};
+  const tokens = deriveHostOpticalTheme(backgroundRgb, options);
+  if (tokens === null) return op;
+  return { ...op, ...tokens };
+}
+
+/**
+ * Normalize one layout_sync theme patch: only a patch carrying a valid background
+ * gains the derived APCA tokens; absent/invalid samples return the original.
+ */
+export function normalizeLayoutSyncOpticalPatch<T>(patch: T, context?: PaintOpticalContext): T {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch;
+  const raw = patch as Record<string, unknown>;
+  if (raw.hostOpticalBlendMode !== undefined) return patch;
+  const backgroundRgb = raw.hostBgRgb ?? context?.backgroundRgb;
+  if (backgroundRgb === undefined || backgroundRgb === null) return patch;
+  const { backgroundRgb: _contextBackground, ...options } = context ?? {};
+  const tokens = deriveHostOpticalTheme(backgroundRgb, options);
+  if (tokens === null) return patch;
+  return { ...raw, ...tokens } as T;
+}
+
+/** Normalize every patch in a layout_sync envelope; no background leaves it untouched by reference. */
+export function normalizeLayoutSyncOpticalPayload<T>(payload: T, context?: PaintOpticalContext): T {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const raw = payload as Record<string, unknown>;
+  if (!Array.isArray(raw.patches)) return payload;
+  let changed = false;
+  const patches = raw.patches.map((patch) => {
+    const next = normalizeLayoutSyncOpticalPatch(patch, context);
+    if (next !== patch) changed = true;
+    return next;
+  });
+  return changed ? ({ ...raw, patches } as T) : payload;
 }
 
 export class Layer1RpcError extends Error {
@@ -301,7 +384,10 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   }
 
   async paint(op: PaintOp): Promise<void> {
-    await this.call('layer1.paint', normalizePaintLocaleMetadata(op));
+    await this.call(
+      'layer1.paint',
+      normalizePaintOpticalMetadata(normalizePaintLocaleMetadata(op)),
+    );
   }
 
   async prepareAction(action: ActionOp): Promise<string> {
@@ -875,6 +961,40 @@ export function adaptiveOverlayStyle(paperRgb: RgbTuple): {
     const textRgb = contrastRatio(backgroundRgb, darkInk) >= contrastRatio(backgroundRgb, lightInk) ? darkInk : lightInk;
     const accentRgb: [number, number, number] = lightSurface ? [38, 96, 164] : [118, 184, 255];
     return { backgroundRgb, textRgb, accentRgb };
+}
+
+export interface VisualBackgroundSample {
+  readonly rect: Rect;
+  readonly backgroundRgb: readonly [number, number, number];
+  readonly marginRgb: readonly [number, number, number];
+  readonly marginWhitespaceRatio: number;
+}
+
+/**
+ * Select the nearest centre-overlapping visual sample (within 512px) and return
+ * the paper colour it measured: whitespace-margin dominant uses marginRgb, else
+ * backgroundRgb. Absent samples return undefined without allocating.
+ */
+export function selectBackgroundSampleRgb(
+  rect: Rect,
+  samples: readonly VisualBackgroundSample[],
+): RgbTuple | undefined {
+  if (samples.length === 0) return undefined;
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  let best: VisualBackgroundSample | undefined;
+  let bestDistance = Infinity;
+  for (const sample of samples) {
+    const sx = sample.rect.x + sample.rect.width / 2;
+    const sy = sample.rect.y + sample.rect.height / 2;
+    const distance = Math.hypot(cx - sx, cy - sy);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = sample;
+    }
+  }
+  if (!best || bestDistance > 512) return undefined;
+  return best.marginWhitespaceRatio > 0.35 ? best.marginRgb : best.backgroundRgb;
 }
 
 function roiAroundPoint(
@@ -1744,22 +1864,9 @@ export class Layer1RuntimeConnector {
   }
 
   adaptPaintOp(op: PaintOp): PaintOp {
-    if ((op.op !== 'upsert' && op.op !== 'begin') || op.style || this.latestVisualSamples.length === 0) return op;
-    const cx = op.rect.x + op.rect.width / 2;
-    const cy = op.rect.y + op.rect.height / 2;
-    let best: NativeVisualSample | undefined;
-    let bestDistance = Infinity;
-    for (const sample of this.latestVisualSamples) {
-      const sx = sample.rect.x + sample.rect.width / 2;
-      const sy = sample.rect.y + sample.rect.height / 2;
-      const distance = Math.hypot(cx - sx, cy - sy);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = sample;
-      }
-    }
-    if (!best || bestDistance > 512) return op;
-    const paper = best.marginWhitespaceRatio > 0.35 ? best.marginRgb : best.backgroundRgb;
+    if ((op.op !== 'upsert' && op.op !== 'begin') || op.style) return op;
+    const paper = selectBackgroundSampleRgb(op.rect, this.latestVisualSamples);
+    if (paper === undefined) return op;
     return {
       ...op,
       style: adaptiveOverlayStyle(paper),
@@ -1777,7 +1884,16 @@ export class Layer1RuntimeConnector {
 
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
     const stable = await this.withStableHostIdentity(this.adaptPaintOp(op));
-    return normalizePaintLocaleMetadata(stable);
+    const localized = normalizePaintLocaleMetadata(stable);
+    return normalizePaintOpticalMetadata(localized, this.opticalPaintContext(localized));
+  }
+
+  /** Observation-context background only when the payload itself did not supply one. */
+  private opticalPaintContext(op: PaintOp): PaintOpticalContext | undefined {
+    if (op.op !== 'upsert' && op.op !== 'begin') return undefined;
+    if (op.style?.backgroundRgb !== undefined && op.style.backgroundRgb !== null) return undefined;
+    const backgroundRgb = selectBackgroundSampleRgb(op.rect, this.latestVisualSamples);
+    return backgroundRgb === undefined ? undefined : { backgroundRgb };
   }
 
   async paint(op: PaintOp) {

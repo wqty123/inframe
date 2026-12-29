@@ -45,3 +45,34 @@ export * from './language-policy.js';
  * daemon-bridge validation + normalization contract.
  */
 export * from './visual-citation-bridge.js';
+/**
+ * #237: APCA optical blend policy and host ink/scrim token derivation.
+ * RgbTuple is intentionally not re-exported here because native-layer1 already
+ * exposes the identical readonly-tuple alias (via layer1-client).
+ */
+export {
+  APCA_VERSION, APCA_BODY_TEXT_TARGET_LC, APCA_LARGE_TEXT_TARGET_LC,
+  DEFAULT_SCRIM_MAX_ALPHA, SRGB_LINEAR_THRESHOLD, HOST_POLARITY_THRESHOLD,
+  HIGH_SATURATION_THRESHOLD, OPTICAL_BLEND_MODES,
+  isValidSrgbRgb, srgbChannelToLinear, relativeLuminance, polarityForSrgb,
+  rgbSaturation, apcaSrgbY, apcaContrastFromLuminance, apcaContrast,
+  blendSrgb, tryAdaptiveScrimAlpha, adaptiveScrimAlpha, scrimPlanForInk,
+  suggestInkRgb, suggestInkAndScrim, chooseOpticalBlendMode,
+  mapApcaInkTokens, selectOpticalBlendPolicy,
+} from './optical-blend-policy.js';
+export type {
+  OpticalBlendMode, HostPolarity, ScrimPlan, OpticalBlendInput, ScrimReason,
+  OpticalBlendPolicy, ApcaInkTokens,
+} from './optical-blend-policy.js';
+/**
+ * #237/#248: standalone file/document-anchored persistence store and canonical keys.
+ */
+export * from './file-anchor-store.js';
+/**
+ * #243: offline developer annotation bundle builder and validator.
+ */
+export * from './developer-annotation-bundle.js';
+/**
+ * #237: EyeTrax gaze sidecar lifecycle and bounded stdout line scanning.
+ */
+export * from './gaze-sidecar.js';

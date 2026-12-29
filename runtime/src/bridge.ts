@@ -32,6 +32,7 @@ import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
+import { normalizePaintOpticalMetadata, selectBackgroundSampleRgb } from './layer1-client.js';
 import type {
   FileAnchorJsonValue,
   FileAnchorRecord,
@@ -2510,6 +2511,7 @@ export class InframeRuntime {
 
   private applyPaint(op: PaintOp, nowTs: number): string | undefined {
     this.assertActive();
+    op = this.withObservedOpticalTheme(op);
     // Capture the initial Live Surface spec before any state event mutates sliders/nodes.
     if (op.op === 'clear_all') {
       this.liveSurfaceBaselines.clear();
@@ -2546,6 +2548,23 @@ export class InframeRuntime {
     // Issue #114 Phase 1: every applied paint advances the monotonic state revision.
     this.stateRev += 1;
     return targetId;
+  }
+
+  /**
+   * #237: attach APCA host optical tokens when the paint payload or the latest
+   * observation context supplies a background sample. No sample -> the exact
+   * input reference is returned, so the default/legacy path allocates nothing
+   * and serializes identically.
+   */
+  private withObservedOpticalTheme(op: PaintOp): PaintOp {
+    if (op.op !== 'upsert' && op.op !== 'begin' && op.op !== 'delta' && op.op !== 'ready') return op;
+    if (this.visualSamples.length === 0) return normalizePaintOpticalMetadata(op);
+    const rect = 'rect' in op ? op.rect : undefined;
+    if (rect === undefined) return normalizePaintOpticalMetadata(op);
+    const backgroundRgb = selectBackgroundSampleRgb(rect, this.visualSamples);
+    return backgroundRgb === undefined
+      ? normalizePaintOpticalMetadata(op)
+      : normalizePaintOpticalMetadata(op, { backgroundRgb });
   }
 
   private tableRevFromPatch(patch: PaintUpsertOp | undefined): number | undefined {
