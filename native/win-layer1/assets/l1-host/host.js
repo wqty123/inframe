@@ -560,6 +560,52 @@
       else style.setProperty(key, '');
     }
   }
+
+  // #237/#257: normalized paint/layout_sync optical tokens arrive top-level on
+  // a component (hostOpticalBlendMode/hostMotion/hostForcedColors and the APCA
+  // host fields). Merge them without mutating the incoming host object.
+  const HOST_OPTICAL_COMPONENT_KEYS = [
+    'hostBgRgb', 'hostPolarity', 'hostInkRgb', 'hostContrastLc', 'hostContrastTargetLc',
+    'hostScrimRgb', 'hostScrimAlpha', 'hostScrim', 'hostOpticalBlendMode',
+    'hostGlow', 'hostMotion', 'hostForcedColors',
+  ];
+
+  function hostApcaStateHasValues(apca) {
+    if (!apca) return false;
+    return Boolean(apca.inkRgb
+      || apca.scrimRgb
+      || (typeof apca.scrimAlpha === 'number' && apca.scrimAlpha > 0)
+      || apca.blendMode
+      || (typeof apca.contrastLc === 'number' && Number.isFinite(apca.contrastLc)));
+  }
+
+  /** Validated optical-mode fail-open: invalid token / forcedColors / reduced token -> normal. */
+  function effectiveHostOpticalBlendMode(source, fallbackMode) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return fallbackMode;
+    if (source.hostForcedColors === true || source.hostMotion === 'none') return 'normal';
+    if (source.hostOpticalBlendMode !== undefined) {
+      return APCA_BLEND_MODES.includes(source.hostOpticalBlendMode) ? source.hostOpticalBlendMode : 'normal';
+    }
+    return fallbackMode;
+  }
+
+  /**
+   * Build the host theme source for a component from its persisted host object
+   * (layout_sync snapshot wins) plus normalized #257 top-level optical tokens.
+   * Invalid modes and token-declared forced-colors/reduced-motion fail open to
+   * the single allowed 'normal' value instead of deriving a blend.
+   */
+  function hostThemeSource(component) {
+    const record = component && typeof component === 'object' && !Array.isArray(component) ? component : {};
+    const base = record.host && typeof record.host === 'object' && !Array.isArray(record.host) ? record.host : {};
+    const source = { ...base };
+    for (const key of HOST_OPTICAL_COMPONENT_KEYS) {
+      if (source[key] === undefined && record[key] !== undefined) source[key] = record[key];
+    }
+    const mode = effectiveHostOpticalBlendMode(source, source.hostOpticalBlendMode === undefined ? null : source.hostOpticalBlendMode);
+    if (mode === 'normal') source.hostOpticalBlendMode = 'normal';
+    return source;
+  }
   // </l1-contrast-pure>
 
   function hostLanguageTag(value) {
@@ -585,8 +631,10 @@
       || theme.backgroundRgb !== undefined || styleTheme.backgroundRgb !== undefined
       || theme.hostPolarity !== undefined || theme.polarity !== undefined;
     let apca = state.theme.apca;
+    const previousApcaHadValues = hostApcaStateHasValues(apca);
     if (apcaSource) {
       const resolvedApca = resolveHostApcaThemePatch(apcaSource);
+      resolvedApca.blendMode = effectiveHostOpticalBlendMode(apcaSource, resolvedApca.blendMode);
       apca = {
         inkRgb: resolvedApca.inkRgb,
         scrimRgb: resolvedApca.scrimRgb,
@@ -611,7 +659,10 @@
     rootEl.style.setProperty('--host-polarity', state.theme.polarity);
     rootEl.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
     rootEl.style.setProperty('--l1-font-scale', String(fontScale));
-    applyHostApcaThemeVars(rootEl.style, state.theme.apca);
+    // #257 zero-DOM change: no APCA/optical tokens before or after means never touch the style.
+    if (previousApcaHadValues || hostApcaStateHasValues(state.theme.apca)) {
+      applyHostApcaThemeVars(rootEl.style, state.theme.apca);
+    }
     rootEl.dataset.polarity = state.theme.polarity;
     if (options.rerender) renderAll();
   }
@@ -622,7 +673,7 @@
     if (componentLang) element.lang = componentLang;
     else element.removeAttribute('lang');
     const style = isPlainObject(component.style) ? component.style : {};
-    const host = isPlainObject(component.host) ? component.host : {};
+    const host = hostThemeSource(component);
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
     if (rgbInput !== undefined) {
       const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
@@ -644,10 +695,15 @@
     if (style.textRgb !== undefined) {
       element.style.setProperty('--l1-ink-rgb', normalizeRgb(style.textRgb, state.theme.polarity === 'light' ? [22, 28, 38] : [242, 247, 255]).join(', '));
     }
-    // #237/#251/#255: re-render keeps the per-component APCA snapshot persisted
-    // by layout_sync. The CSS variables stay independent of --l1-ink-rgb, so
-    // explicit style.textRgb still wins where it was supplied.
-    applyHostApcaThemeVars(element.style, resolveHostApcaThemePatch(host));
+    // #237/#251/#255/#257: re-render keeps the per-component APCA snapshot
+    // persisted by layout_sync and consumes top-level normalized #257 optical
+    // tokens via hostThemeSource(). Zero optical/APCA tokens means zero style
+    // writes; a previous snapshot is explicitly cleared when tokens disappear.
+    const hostApca = resolveHostApcaThemePatch(host);
+    if (hostApcaStateHasValues(hostApca) || element.__l1ApcaApplied === true) {
+      applyHostApcaThemeVars(element.style, resolveHostApcaThemePatch(host));
+      element.__l1ApcaApplied = hostApcaStateHasValues(hostApca);
+    }
     const fontScale = Number(host.fontScale ?? component.fontScale);
     if (Number.isFinite(fontScale)) element.style.setProperty('--l1-font-scale', String(clamp(fontScale, 0.75, 1.5)));
   }
@@ -5082,6 +5138,8 @@
       if (patch.hostBgRgb !== undefined || patch.hostPolarity !== undefined || hostApcaPatchPresent(patch)) {
         const theme = resolveHostThemePatch(patch);
         const apca = resolveHostApcaThemePatch(patch);
+        apca.blendMode = effectiveHostOpticalBlendMode(patch, apca.blendMode);
+        const hadLayoutApca = node.__l1ApcaApplied === true;
         // Live paper-color tracking (issue #91): replace_in_place surfaces must
         // fuse with the underlying document — push the daemon-sampled ambient
         // color straight onto the component so the opaque backdrop tracks the
@@ -5097,7 +5155,11 @@
           node.dataset.polarity = theme.polarity;
           node.dataset.hostPolarity = theme.polarity;
         }
-        applyHostApcaThemeVars(node.style, apca);
+        const hasLayoutApca = hostApcaStateHasValues(apca);
+        if (hasLayoutApca || hadLayoutApca) {
+          applyHostApcaThemeVars(node.style, apca);
+          node.__l1ApcaApplied = hasLayoutApca;
+        }
         // Persist the sampled theme on the component so an interaction re-render
         // (mountComponent) keeps fusing with the same paper color/polarity and
         // the same #251/#255 APCA ink/scrim/optical blend snapshot.
