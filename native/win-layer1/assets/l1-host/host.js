@@ -56,6 +56,7 @@
   const KATEX_CACHE_MAX = 128;
   const KATEX_CACHE_MAX_HTML_CHARS = 64 * 1024;
   const KATEX_FALLBACK_CLASS = 'l1-math-fallback';
+  const KATEX_FALLBACK_MAX_CHARS = 512;
   // Strict pre-render deny list: trust:false already blocks these in KaTeX, but
   // blocking them before render keeps fallback plain text deterministic and
   // prevents any future option regression from reaching raw HTML/CSS sinks.
@@ -300,6 +301,24 @@
     const inline = /^\$([^$\n]*)\$$/.exec(trimmed) || /^\\\(([\s\S]*)\\\)$/.exec(trimmed);
     if (inline) return { tex: inline[1].trim(), displayMode: requested === null ? false : requested };
     return { tex: text, displayMode: requested === null ? true : requested };
+  }
+
+  /**
+   * Bounded plain-text fallback for malformed / oversized / unsafe TeX. It only
+   * ever returns a string for textContent (never HTML), caps memory to
+   * KATEX_FALLBACK_MAX_CHARS code units and marks control/bidi characters.
+   */
+  function katexFallbackText(raw) {
+    const source = String(raw ?? '');
+    let end = Math.min(source.length, KATEX_FALLBACK_MAX_CHARS);
+    if (end < source.length && end > 0) {
+      const last = source.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    }
+    let text = source.slice(0, end)
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, '\uFFFD');
+    if (source.length > end) text += '…';
+    return text;
   }
 
   function katexPurifyConfig() {
@@ -1178,9 +1197,10 @@
         span.innerHTML = rendered.html;
         span.dataset.mathStatus = 'rendered';
       } else {
-        // Fail-open: malformed, unclosed, unsafe or unavailable math stays monospace text.
+        // Fail-closed: malformed, oversized, unsafe or unavailable math stays
+        // bounded monospace plain text (textContent, never HTML).
         span.classList.add(KATEX_FALLBACK_CLASS);
-        span.textContent = segment.raw;
+        span.textContent = katexFallbackText(segment.raw);
         span.dataset.mathStatus = rendered.reason ?? 'fallback';
       }
       target.appendChild(span);
@@ -2306,7 +2326,10 @@
   // deltas naturally miss and old revisions age out through the bounded LRU.
   function renderKatexSanitized(tex, displayMode) {
     const source = String(tex ?? '');
-    if (isUnsafeKatexSource(source)) return { ok: false, reason: 'unsafe' };
+    const rejectReason = katexSourceRejectReason(source);
+    if (rejectReason !== null) {
+      return { ok: false, reason: rejectReason === 'forbidden' ? 'unsafe' : rejectReason };
+    }
     const key = katexCacheKey(source, displayMode === true);
     const cached = katexCacheGet(key);
     if (cached !== undefined) return cached;
@@ -2732,7 +2755,8 @@
       return;
     }
     const fallback = el('code', `${KATEX_FALLBACK_CLASS}${displayMode === true ? ' l1-math-block' : ''}`);
-    fallback.textContent = String(tex ?? '');
+    fallback.textContent = katexFallbackText(tex);
+    fallback.dataset.mathStatus = rendered.reason ?? 'fallback';
     wrap.appendChild(fallback);
     wrap.dataset.mathStatus = rendered.reason ?? 'fallback';
   }
@@ -2744,7 +2768,8 @@
     const wrap = el('div', 'l1-math l1-surface');
     if (!parsed.tex.trim()) {
       const fallback = el('code', `${KATEX_FALLBACK_CLASS} l1-math-block`);
-      fallback.textContent = rawTex;
+      fallback.textContent = katexFallbackText(rawTex);
+      fallback.dataset.mathStatus = 'empty';
       wrap.appendChild(fallback);
       wrap.dataset.mathStatus = 'empty';
       return wrap;
@@ -3008,8 +3033,294 @@
     };
   }
 
+  // <l1-live-surface-guard-pure>
+  // #91/#237 Live Surface boundary: the descriptor comes from model/runtime
+  // payloads, so size, type and finiteness are validated before any canvas,
+  // slider or node DOM is created. Any invalid descriptor fails closed to a
+  // bounded plain-text note (never innerHTML, never a box).
+  const LIVE_SURFACE_MAX_SLIDERS = 24;
+  const LIVE_SURFACE_MAX_NODES = 128;
+  const LIVE_SURFACE_MAX_EXPRESSION_CHARS = 400;
+  const LIVE_SURFACE_MAX_ID_CHARS = 64;
+  const LIVE_SURFACE_MAX_LABEL_CHARS = 160;
+  const LIVE_SURFACE_FALLBACK_MAX_CHARS = 400;
+
+  function liveSurfaceIsRecord(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function liveSurfaceNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+
+  function liveSurfaceIdentifier(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    if (!text || text.length > LIVE_SURFACE_MAX_ID_CHARS) return '';
+    if (/[\u0000-\u001f\u007f]/.test(text)) return '';
+    return text;
+  }
+
+  function liveSurfaceLabel(value) {
+    if (value === undefined || value === null) return '';
+    if (typeof value !== 'string' || value.length > LIVE_SURFACE_MAX_LABEL_CHARS) return null;
+    return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ').trim();
+  }
+
+  function normalizeLiveSurfaceSpec(raw) {
+    if (!liveSurfaceIsRecord(raw)) return { ok: false, reason: 'descriptor', spec: null };
+
+    let expression = raw.expression ?? raw.fn ?? '';
+    if (typeof expression !== 'string' || expression.length > LIVE_SURFACE_MAX_EXPRESSION_CHARS) {
+      return { ok: false, reason: 'expression', spec: null };
+    }
+
+    if (raw.dissolved !== undefined && typeof raw.dissolved !== 'boolean') {
+      return { ok: false, reason: 'dissolved', spec: null };
+    }
+    const dissolved = raw.dissolved === true;
+
+    if (raw.xRange !== undefined && !Array.isArray(raw.xRange)) {
+      return { ok: false, reason: 'xRange', spec: null };
+    }
+    let xRange = [0, 10];
+    if (Array.isArray(raw.xRange)) {
+      if (raw.xRange.length !== 2) return { ok: false, reason: 'xRange', spec: null };
+      const lo = liveSurfaceNumber(raw.xRange[0]);
+      const hi = liveSurfaceNumber(raw.xRange[1]);
+      if (lo === null || hi === null || lo === hi) return { ok: false, reason: 'xRange', spec: null };
+      xRange = [lo, hi];
+    }
+
+    if (raw.sliders !== undefined && !Array.isArray(raw.sliders)) {
+      return { ok: false, reason: 'sliders', spec: null };
+    }
+    const rawSliders = Array.isArray(raw.sliders) ? raw.sliders : [];
+    if (rawSliders.length > LIVE_SURFACE_MAX_SLIDERS) return { ok: false, reason: 'sliders', spec: null };
+    const sliders = [];
+    const seenSliders = new Set();
+    for (const slider of rawSliders) {
+      if (!liveSurfaceIsRecord(slider)) return { ok: false, reason: 'slider', spec: null };
+      const id = liveSurfaceIdentifier(slider.id !== undefined ? slider.id : slider.label);
+      if (!id || seenSliders.has(id)) return { ok: false, reason: 'slider-id', spec: null };
+      seenSliders.add(id);
+      const label = liveSurfaceLabel(slider.label);
+      if (label === null) return { ok: false, reason: 'label', spec: null };
+      const readNumber = (value, fallback) => {
+        if (value === undefined || value === null) return fallback;
+        const parsed = liveSurfaceNumber(value);
+        return parsed === null ? null : parsed;
+      };
+      const min = readNumber(slider.min, 0);
+      const max = readNumber(slider.max, 1);
+      const step = readNumber(slider.step, 0.01);
+      const value = readNumber(slider.value ?? slider.default, min === null ? 0 : min);
+      if (min === null || max === null || step === null || value === null) return { ok: false, reason: 'slider-range', spec: null };
+      if (!(max > min) || !(step > 0)) return { ok: false, reason: 'slider-range', spec: null };
+      sliders.push({
+        id,
+        label: label || id,
+        min,
+        max,
+        step,
+        value: Math.min(max, Math.max(min, value)),
+      });
+    }
+
+    if (raw.nodes !== undefined && raw.nodes !== null && !Array.isArray(raw.nodes)) {
+      return { ok: false, reason: 'nodes', spec: null };
+    }
+    let nodes = null;
+    if (Array.isArray(raw.nodes)) {
+      if (raw.nodes.length > LIVE_SURFACE_MAX_NODES) return { ok: false, reason: 'nodes', spec: null };
+      nodes = [];
+      const seenNodes = new Set();
+      for (const node of raw.nodes) {
+        if (!liveSurfaceIsRecord(node)) return { ok: false, reason: 'node', spec: null };
+        const id = liveSurfaceIdentifier(node.id);
+        if (!id || seenNodes.has(id)) return { ok: false, reason: 'node-id', spec: null };
+        seenNodes.add(id);
+        const x = liveSurfaceNumber(node.x);
+        const y = liveSurfaceNumber(node.y);
+        if (x === null || y === null) return { ok: false, reason: 'node-coordinate', spec: null };
+        const label = liveSurfaceLabel(node.label);
+        if (label === null) return { ok: false, reason: 'label', spec: null };
+        nodes.push({ id, x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), label });
+      }
+    }
+
+    return {
+      ok: true,
+      reason: '',
+      spec: { expression, xRange, sliders, nodes, dissolved },
+    };
+  }
+
+  function liveSurfaceFallbackText(raw, reason) {
+    const safeReason = typeof reason === 'string' && /^[a-z0-9_-]+$/i.test(reason) ? reason : 'invalid';
+    let excerpt = '';
+    if (typeof raw === 'string') {
+      excerpt = raw;
+    } else if (liveSurfaceIsRecord(raw)) {
+      const candidate = raw.expression ?? raw.fn;
+      if (typeof candidate === 'string') excerpt = candidate;
+    }
+    excerpt = excerpt
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, '\uFFFD')
+      .slice(0, LIVE_SURFACE_FALLBACK_MAX_CHARS);
+    return 'Live Surface unavailable (' + safeReason + ')' + (excerpt ? ': ' + excerpt : '');
+  }
+  // </l1-live-surface-guard-pure>
+
+  // #237/#250 discipline: each Live Surface node drag owns a temporary window
+  // listener set (move/up/cancel/keydown/blur) plus one lostpointercapture
+  // listener. Every exit path (pointerup, pointercancel, lostpointercapture,
+  // window blur, Escape and component unmount) removes all of them before
+  // releasing the capture; no drag leaves idle listeners behind.
+  function installLiveSurfaceNodeDrag(canvas, nodes, draw, reportFinal) {
+    let drag = null;
+    let listenersAttached = false;
+
+    function matchesPointer(event) {
+      return Boolean(drag)
+        && (drag.pointerId === undefined || event.pointerId === undefined || event.pointerId === drag.pointerId);
+    }
+
+    function detachWindowListeners() {
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onWindowBlur);
+    }
+
+    function finish(report) {
+      const current = drag;
+      if (!current) return;
+      drag = null;
+      detachWindowListeners();
+      if (current.lostCaptureAttached) {
+        try { canvas.removeEventListener('lostpointercapture', onLostPointerCapture); } catch {}
+        current.lostCaptureAttached = false;
+      }
+      if (current.captured) {
+        try { canvas.releasePointerCapture(current.pointerId); } catch {}
+      }
+      if (report) reportFinal();
+    }
+
+    function onPointerMove(event) {
+      if (!matchesPointer(event)) return;
+      const current = drag;
+      if (!current) return;
+      const bounds = current.bounds;
+      if (!bounds || !bounds.width || !bounds.height) return;
+      nodes[current.index].x = clamp((event.clientX - bounds.left) / bounds.width, 0, 1);
+      nodes[current.index].y = clamp((event.clientY - bounds.top) / bounds.height, 0, 1);
+      draw();
+    }
+
+    function onPointerUp(event) {
+      if (!matchesPointer(event)) return;
+      finish(true);
+    }
+
+    function onPointerCancel(event) {
+      if (!matchesPointer(event)) return;
+      finish(true);
+    }
+
+    function onKeyDown(event) {
+      if (!drag || event.key !== 'Escape') return;
+      if (event.cancelable) event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      finish(true);
+    }
+
+    function onWindowBlur() {
+      if (drag) finish(true);
+    }
+
+    function onLostPointerCapture(event) {
+      if (!matchesPointer(event)) return;
+      finish(true);
+    }
+
+    function onPointerDown(ev) {
+      const bounds = canvas.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      const mx = ev.clientX - bounds.left;
+      const my = ev.clientY - bounds.top;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const nx = (Number(nodes[i].x) || 0) * bounds.width;
+        const ny = (Number(nodes[i].y) || 0) * bounds.height;
+        if ((mx - nx) ** 2 + (my - ny) ** 2 < 14 ** 2) {
+          if (drag) finish(true);
+          drag = {
+            index: i,
+            bounds,
+            pointerId: ev.pointerId,
+            captured: false,
+            lostCaptureAttached: false,
+          };
+          try {
+            if (ev.pointerId !== undefined && typeof canvas.setPointerCapture === 'function') {
+              canvas.setPointerCapture(ev.pointerId);
+              drag.captured = true;
+            }
+          } catch {}
+          if (!listenersAttached) {
+            listenersAttached = true;
+            window.addEventListener('pointermove', onPointerMove, { passive: false });
+            window.addEventListener('pointerup', onPointerUp, true);
+            window.addEventListener('pointercancel', onPointerCancel, true);
+            window.addEventListener('keydown', onKeyDown, true);
+            window.addEventListener('blur', onWindowBlur);
+          }
+          if (typeof canvas.addEventListener === 'function') {
+            canvas.addEventListener('lostpointercapture', onLostPointerCapture);
+            drag.lostCaptureAttached = true;
+          }
+          ev.preventDefault();
+          // Issue #99: a live-surface node drag must never also start a
+          // whole-component drag; stop the pointerdown before the panel
+          // drag handler on the component root sees it.
+          ev.stopPropagation();
+          break;
+        }
+      }
+    }
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    return function disposeLiveSurfaceNodeDrag() {
+      try { canvas.removeEventListener('pointerdown', onPointerDown); } catch {}
+      if (drag) finish(false);
+      else detachWindowListeners();
+    };
+  }
+
+  function renderLiveSurfaceFallback(component, rawSpec, reason) {
+    const wrap = el('div', 'l1-live-surface l1-live-fallback l1-surface');
+    wrap.dataset.liveSurfaceStatus = reason || 'invalid';
+    const text = el('code', 'l1-live-fallback-text');
+    text.textContent = liveSurfaceFallbackText(rawSpec, reason);
+    wrap.appendChild(text);
+    return wrap;
+  }
+
   function renderLiveSurface(component) {
-    const spec = isPlainObject(component.liveSurface) ? component.liveSurface : isPlainObject(component.live_surface) ? component.live_surface : {};
+    const rawSpec = isPlainObject(component.liveSurface)
+      ? component.liveSurface
+      : isPlainObject(component.live_surface)
+        ? component.live_surface
+        : (component.liveSurface ?? component.live_surface);
+    const normalized = normalizeLiveSurfaceSpec(rawSpec);
+    if (!normalized.ok) return renderLiveSurfaceFallback(component, rawSpec, normalized.reason);
+    const spec = normalized.spec;
+    const exprFn = compileExpression(spec.expression);
+    if (spec.expression && !exprFn) return renderLiveSurfaceFallback(component, rawSpec, 'expression');
     const wrap = el('div', 'l1-live-surface l1-interactive l1-surface');
     const canvas = el('canvas', 'l1-live-canvas');
     // Unified geometry (issue #113): reuse rectFor()/cssRect() so the canvas CSS
@@ -3041,13 +3352,12 @@
     wrap.appendChild(canvas);
 
     const params = {};
-    const sliders = Array.isArray(spec.sliders) ? spec.sliders : [];
+    const sliders = spec.sliders;
     for (const slider of sliders) {
-      params[String(slider.id ?? slider.label ?? 'p')] = Number(slider.value ?? slider.default ?? slider.min ?? 0) || 0;
+      params[slider.id] = slider.value;
     }
-    const xRange = Array.isArray(spec.xRange) && spec.xRange.length >= 2 ? spec.xRange : [0, 10];
-    const exprFn = compileExpression(spec.expression ?? spec.fn ?? '');
-    const nodes = Array.isArray(spec.nodes) ? spec.nodes.map((n) => ({ ...n })) : null;
+    const xRange = spec.xRange;
+    const nodes = spec.nodes ? spec.nodes.map((n) => ({ ...n })) : null;
 
     function draw() {
       const ctx = canvas.getContext('2d');
@@ -3162,45 +3472,20 @@
       wrap.appendChild(row);
     }
 
-    // Draggable nodes — pointer capture keeps the drag alive even off-node.
+    // Draggable nodes — pointer capture keeps the drag alive even off-node and
+    // the temporary window listener set is detached on every exit path.
     if (nodes) {
       canvas.classList.add('l1-interactive');
-      let dragIndex = -1;
-      let dragRect = null;
-      canvas.addEventListener('pointerdown', (ev) => {
-        const bounds = canvas.getBoundingClientRect();
-        if (!bounds.width || !bounds.height) return;
-        const mx = ev.clientX - bounds.left;
-        const my = ev.clientY - bounds.top;
-        for (let i = 0; i < nodes.length; i += 1) {
-          const nx = (Number(nodes[i].x) || 0) * bounds.width;
-          const ny = (Number(nodes[i].y) || 0) * bounds.height;
-          if ((mx - nx) ** 2 + (my - ny) ** 2 < 14 ** 2) {
-            dragIndex = i;
-            dragRect = bounds;
-            try { canvas.setPointerCapture(ev.pointerId); } catch {}
-            ev.preventDefault();
-            // Issue #99: a live-surface node drag must never also start a
-            // whole-component drag; stop the pointerdown before the panel
-            // drag handler on the component root sees it.
-            ev.stopPropagation();
-            break;
-          }
+      const disposeLiveNodeDrag = installLiveSurfaceNodeDrag(canvas, nodes, draw, reportFinal);
+      const previousDispose = wrap.__l1Dispose;
+      const disposeLiveNodeDragAndObserver = () => {
+        if (typeof previousDispose === 'function') {
+          try { previousDispose(); } catch {}
         }
-      });
-      canvas.addEventListener('pointermove', (ev) => {
-        if (dragIndex < 0) return;
-        if (!dragRect) dragRect = canvas.getBoundingClientRect();
-        if (!dragRect.width || !dragRect.height) return;
-        nodes[dragIndex].x = clamp((ev.clientX - dragRect.left) / dragRect.width, 0, 1);
-        nodes[dragIndex].y = clamp((ev.clientY - dragRect.top) / dragRect.height, 0, 1);
-        draw();
-      });
-      const endDrag = () => {
-        if (dragIndex >= 0) { dragIndex = -1; dragRect = null; reportFinal(); }
+        disposeLiveNodeDrag();
+        if (wrap.__l1Dispose === disposeLiveNodeDragAndObserver) wrap.__l1Dispose = null;
       };
-      canvas.addEventListener('pointerup', endDrag);
-      canvas.addEventListener('pointercancel', endDrag);
+      wrap.__l1Dispose = disposeLiveNodeDragAndObserver;
     }
 
     // Dissolve toggle (issue #91 gap 4): one-click live↔original switching —
@@ -3513,6 +3798,7 @@
   }
 
   function renderAll() {
+    if (componentDrag) cancelComponentDrag();
     const components = [...state.components.values()];
     spatialCloseFeedback();
     disposeComponentObservers(root);
@@ -3808,6 +4094,7 @@
     const drag = componentDrag;
     if (!drag) return;
     componentDrag = null;
+    detachComponentDragWindowListeners(drag);
     if (drag.raf) cancelAnimationFrame(drag.raf);
     if (drag.captured) {
       try { drag.node.releasePointerCapture(drag.pointerId); } catch {}
@@ -3881,6 +4168,7 @@
     const drag = componentDrag;
     if (!drag) return;
     componentDrag = null;
+    detachComponentDragWindowListeners(drag);
     clearPendingDrop(drag.node, drag.component);
     if (drag.raf) cancelAnimationFrame(drag.raf);
     if (drag.captured) {
@@ -3926,6 +4214,8 @@
       moved: false,
       raf: 0,
       captured: false,
+      listenersAttached: false,
+      lostCaptureAttached: false,
     };
     node.__l1DragDx = 0;
     node.__l1DragDy = 0;
@@ -3943,6 +4233,10 @@
         componentDrag.captured = true;
       }
     } catch {}
+    // Issue #237/#250 discipline: attach the temporary window listeners only
+    // for this gesture. They are removed in finish/cancel (including blur,
+    // Escape, lostpointercapture and component unmount).
+    attachComponentDragWindowListeners(componentDrag);
   }
 
   function onComponentDragPointerMove(event) {
@@ -3987,6 +4281,51 @@
     finishComponentDrag(false);
   }
 
+  function onComponentDragKeyDown(event) {
+    if (!componentDrag || event.key !== 'Escape') return;
+    if (event.cancelable) event.preventDefault();
+    cancelComponentDrag();
+  }
+
+  function onComponentDragWindowBlur() {
+    if (componentDrag) cancelComponentDrag();
+  }
+
+  function onComponentDragLostPointerCapture(event) {
+    const drag = componentDrag;
+    if (!drag) return;
+    if (drag.pointerId !== undefined && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+    cancelComponentDrag();
+  }
+
+  function attachComponentDragWindowListeners(drag) {
+    if (!drag || drag.listenersAttached) return;
+    drag.listenersAttached = true;
+    window.addEventListener('pointermove', onComponentDragPointerMove, { passive: false });
+    window.addEventListener('pointerup', onComponentDragPointerUp, true);
+    window.addEventListener('pointercancel', onComponentDragPointerCancel, true);
+    window.addEventListener('keydown', onComponentDragKeyDown, true);
+    window.addEventListener('blur', onComponentDragWindowBlur);
+    if (drag.node && typeof drag.node.addEventListener === 'function') {
+      drag.node.addEventListener('lostpointercapture', onComponentDragLostPointerCapture);
+      drag.lostCaptureAttached = true;
+    }
+  }
+
+  function detachComponentDragWindowListeners(drag) {
+    if (!drag || !drag.listenersAttached) return;
+    drag.listenersAttached = false;
+    window.removeEventListener('pointermove', onComponentDragPointerMove);
+    window.removeEventListener('pointerup', onComponentDragPointerUp, true);
+    window.removeEventListener('pointercancel', onComponentDragPointerCancel, true);
+    window.removeEventListener('keydown', onComponentDragKeyDown, true);
+    window.removeEventListener('blur', onComponentDragWindowBlur);
+    if (drag.lostCaptureAttached) {
+      try { drag.node.removeEventListener('lostpointercapture', onComponentDragLostPointerCapture); } catch {}
+      drag.lostCaptureAttached = false;
+    }
+  }
+
   function installComponentDragHandlers() {
     root.addEventListener('pointerdown', (event) => {
       // A release that never arrived (lost UP / disconnected pointer) must not
@@ -3994,19 +4333,13 @@
       if (componentDrag) cancelComponentDrag();
       beginComponentDrag(event);
     });
-    window.addEventListener('pointermove', onComponentDragPointerMove, { passive: false });
-    window.addEventListener('pointerup', onComponentDragPointerUp);
-    window.addEventListener('pointercancel', onComponentDragPointerCancel);
     // Native image/link drags would move a ghost cursor instead of the component;
     // the pointer-capture drag above owns the whole gesture (issue #99).
     root.addEventListener('dragstart', (event) => {
       if (event.target instanceof Element && event.target.closest('.l1-component')) event.preventDefault();
     });
-    window.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || !componentDrag) return;
-      if (event.cancelable) event.preventDefault();
-      cancelComponentDrag();
-    });
+    // Do not attach window pointer/key/blur listeners here: drag start attaches
+    // the per-gesture set and every exit path detaches it (zero idle listeners).
   }
 
 
