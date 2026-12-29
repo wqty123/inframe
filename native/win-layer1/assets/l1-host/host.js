@@ -607,6 +607,164 @@
     return source;
   }
   // </l1-contrast-pure>
+  // <l1-stream-status-pure>
+  // #237 hard gate 6: a begin/skeleton word may paint a frameless ink-only
+  // first frame (<300ms) before any body delta/ready arrives. The skeleton is
+  // purely decorative rows driven by --l1-apca-ink-rgb. After the first body
+  // delta (or ready) it is replaced by the real content with no residual node.
+  const STREAM_SKELETON_ROWS = 3;
+  const STREAM_STATUS_LABEL_MAX_CHARS = 80;
+  const STREAM_STATUS_SOURCES = ['degraded', 'backgroundJob', 'background_job'];
+
+  function streamPhaseOf(component) {
+    if (!component || typeof component !== 'object') return '';
+    const semantics = component.semantics;
+    if (!semantics || typeof semantics !== 'object') return '';
+    const parameters = semantics.parameters;
+    if (!parameters || typeof parameters !== 'object') return '';
+    const raw = parameters.phase ?? parameters.streamPhase ?? parameters.stream_phase;
+    return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  }
+
+  function streamFlagActive(component) {
+    if (!component || typeof component !== 'object') return false;
+    if (component.streaming === true || component.pending === true) return true;
+    const state = String(component.streamState ?? component.stream_state ?? '').trim().toLowerCase();
+    return state === 'streaming' || state === 'pending' || state === 'skeleton';
+  }
+
+  /**
+   * Returns true while the component is the pre-body streaming skeleton.
+   * Precedence: explicit internal mirror -> semantics phase -> op code ->
+   * streaming/pending flags. delta/ready always end the skeleton unless the
+   * incoming semantics explicitly still say skeleton (a projection update).
+   */
+  function streamSkeletonActive(component) {
+    if (!component || typeof component !== 'object') return false;
+    if (component.__l1StreamSkeleton === true) return true;
+    if (component.__l1StreamSkeleton === false) return false;
+    const phase = streamPhaseOf(component);
+    if (phase === 'skeleton' || phase === 'pending') return true;
+    if (phase === 'streaming' || phase === 'ready') return false;
+    const op = String(component.op ?? '').trim().toLowerCase();
+    if (op === 'begin') return true;
+    if (op === 'delta' || op === 'ready') return false;
+    return streamFlagActive(component);
+  }
+
+  /** Pure state transition for one incoming render/layout message. */
+  function streamSkeletonNext(previous, incoming) {
+    const op = String(incoming && typeof incoming === 'object' ? incoming.op ?? 'upsert' : '').trim().toLowerCase();
+    if (op === 'begin') return true;
+    if (op === 'ready') return false;
+    if (op === 'delta') {
+      const phase = streamPhaseOf(incoming);
+      if (phase === 'skeleton' || phase === 'pending') return true;
+      return false;
+    }
+    if (op === 'upsert') {
+      const phase = streamPhaseOf(incoming);
+      if (phase === 'skeleton' || phase === 'pending') return true;
+      if (phase === 'streaming' || phase === 'ready') return false;
+      return streamFlagActive(incoming);
+    }
+    return streamSkeletonActive(previous);
+  }
+
+  function streamStatusState(value) {
+    if (typeof value !== 'string') return '';
+    const state = value.trim().toLowerCase();
+    return state === 'background' || state === 'degraded' ? state : '';
+  }
+
+  function streamStatusLabel(value) {
+    if (typeof value !== 'string') return '';
+    let text = value;
+    if (typeof text.normalize === 'function') text = text.normalize('NFC');
+    text = text
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) return '';
+    return text.length > STREAM_STATUS_LABEL_MAX_CHARS
+      ? text.slice(0, STREAM_STATUS_LABEL_MAX_CHARS - 1) + '…'
+      : text;
+  }
+
+  function streamStatusEtaMs(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+    return value;
+  }
+
+  function streamStatusEtaText(etaMs) {
+    if (typeof etaMs !== 'number' || !Number.isFinite(etaMs) || etaMs <= 0) return '';
+    const seconds = Math.ceil(etaMs / 1000);
+    if (seconds < 60) return '~' + seconds + 's';
+    const minutes = Math.ceil(seconds / 60);
+    if (minutes < 60) return '~' + minutes + 'm';
+    const hours = Math.ceil(minutes / 60);
+    if (hours <= 24) return '~' + hours + 'h';
+    return '>24h';
+  }
+
+  /**
+   * Normalizes degraded / backgroundJob metadata into one lightweight hint.
+   * Missing/false/invalid metadata returns null (callers must write no DOM).
+   * Shape: { state: 'background' | 'degraded', label?, etaMs? }.
+   */
+  function normalizeBackgroundStatus(component) {
+    if (!component || typeof component !== 'object') return null;
+    let source = null;
+    let state = '';
+    let labelValue;
+    let etaValue;
+    for (const key of STREAM_STATUS_SOURCES) {
+      const candidate = component[key];
+      if (candidate === undefined || candidate === null || candidate === false) continue;
+      if (candidate === true) {
+        state = key === 'degraded' ? 'degraded' : 'background';
+        source = key;
+        break;
+      }
+      if (typeof candidate === 'string') {
+        state = streamStatusState(candidate);
+        if (state) { source = key; break; }
+        continue;
+      }
+      if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const rawState = candidate.state ?? candidate.status;
+        if (rawState !== undefined) {
+          state = streamStatusState(rawState);
+          if (!state) continue; // invalid explicit state -> ignore this metadata source
+        } else {
+          state = key === 'degraded' ? 'degraded' : 'background';
+        }
+        source = key;
+        labelValue = candidate.label ?? candidate.message ?? candidate.title;
+        etaValue = candidate.etaMs ?? candidate.eta_ms;
+        break;
+      }
+    }
+    if (!source || !state) return null;
+    // A label/eta on backgroundJob may still be useful when degraded is the
+    // boolean fallback; only fill blanks from later metadata sources.
+    if (labelValue === undefined || etaValue === undefined) {
+      for (const key of STREAM_STATUS_SOURCES) {
+        const candidate = component[key];
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+        if (labelValue === undefined) labelValue = candidate.label ?? candidate.message ?? candidate.title;
+        if (etaValue === undefined) etaValue = candidate.etaMs ?? candidate.eta_ms;
+      }
+    }
+    const label = streamStatusLabel(labelValue);
+    const etaMs = streamStatusEtaMs(etaValue);
+    const prefix = state === 'degraded' ? 'Degraded mode' : 'Background';
+    const text = [prefix, label, streamStatusEtaText(etaMs)].filter(Boolean).join(' · ');
+    return { state, label, etaMs, text };
+  }
+
+  // </l1-stream-status-pure>
+
 
   function hostLanguageTag(value) {
     if (typeof value !== 'string') return undefined;
@@ -962,10 +1120,21 @@
     const id = paintId(incoming);
     const op = String(incoming.op ?? 'upsert');
     const existing = state.components.get(id);
-    if (!existing || (op !== 'delta' && op !== 'ready')) return normalizeComponent(incoming);
+    if (!existing || (op !== 'delta' && op !== 'ready')) {
+      const fresh = normalizeComponent(incoming);
+      fresh.__l1StreamSkeleton = streamSkeletonNext(existing, incoming);
+      return fresh;
+    }
     const merged = mergeDefined(existing, incoming);
     if (typeof incoming.contentDelta === 'string') {
-      merged.content = `${existing.content ?? ''}${incoming.contentDelta}`;
+      // The transform stream's first delta after begin sends content:'' with
+      // contentDelta. Do not prefix the old skeleton label ('⋯'/'⋯ 0%') or it
+      // would linger as residue after the skeleton is removed.
+      const replacingSkeleton = existing.__l1StreamSkeleton === true
+        && typeof incoming.content === 'string' && incoming.content === '';
+      merged.content = replacingSkeleton
+        ? incoming.contentDelta
+        : `${existing.content ?? ''}${incoming.contentDelta}`;
     }
     if (isPlainObject(incoming.diagram) && typeof incoming.diagram.contentDelta === 'string') {
       merged.diagram = {
@@ -974,7 +1143,12 @@
         content: `${existing.diagram?.content ?? ''}${incoming.diagram.contentDelta}`,
       };
     }
-    return normalizeComponent(merged);
+    const next = normalizeComponent(merged);
+    // #237 hard gate 6: begin/skeleton stays pending until the first body
+    // delta/ready. This internal mirror makes a stale begin semantics pointer
+    // harmless after a plain delta (which may omit semantics entirely).
+    next.__l1StreamSkeleton = streamSkeletonNext(existing, incoming);
+    return next;
   }
 
   function appendRichText(target, text) {
@@ -3146,6 +3320,37 @@
     }
   }
 
+  // #237 gate 6: frameless ink-only first frame. Three low-alpha rows follow
+  // --l1-apca-ink-rgb, animate only for full motion, and are replaced (never
+  // left behind) when the first body delta/ready rebuilds the component.
+  function buildStreamSkeleton(component) {
+    const wrap = el('div', 'l1-stream-skeleton');
+    wrap.dataset.streamSkeleton = '1';
+    wrap.setAttribute('role', 'status');
+    wrap.setAttribute('aria-live', 'polite');
+    wrap.setAttribute('aria-label', 'Generating content');
+    for (let row = 0; row < STREAM_SKELETON_ROWS; row += 1) {
+      const line = el('span', 'l1-stream-skeleton-line');
+      line.setAttribute('aria-hidden', 'true');
+      wrap.appendChild(line);
+    }
+    return wrap;
+  }
+
+  // #237 gate 6: >8s heavy work becomes a visible single-line hint. Text only,
+  // no popup, no focusable node, no listener; missing metadata returns null so
+  // the host writes zero status DOM for ordinary components.
+  function buildBackgroundStatus(component) {
+    const status = normalizeBackgroundStatus(component);
+    if (!status) return null;
+    const node = el('div', 'l1-background-status l1-background-status--' + status.state);
+    node.dataset.backgroundState = status.state;
+    node.setAttribute('role', 'status');
+    node.setAttribute('aria-live', 'polite');
+    node.textContent = status.text;
+    return node;
+  }
+
   function buildComponent(component) {
     const section = el('section', `l1-component l1-type-${component.type}`);
     section.dataset.componentId = component.id;
@@ -3159,10 +3364,26 @@
     applyComponentTheme(section, component);
     applyPosition(section, component);
     try {
-      section.appendChild(buildContent(component));
+      if (streamSkeletonActive(component)) {
+        // First frame (<300ms): skeleton rows instead of empty placeholder text.
+        component.__l1StreamSkeletonShown = true;
+        section.dataset.streamState = 'skeleton';
+        section.appendChild(buildStreamSkeleton(component));
+      } else {
+        const content = buildContent(component);
+        // First body delta/ready immediately replaces the skeleton (no timers,
+        // no leftover nodes) and settles in with a static-safe short fade.
+        if (component.__l1StreamSkeletonShown === true) {
+          content.classList.add('l1-stream-settled');
+          component.__l1StreamSkeletonShown = false;
+        }
+        section.appendChild(content);
+      }
     } catch (error) {
       section.appendChild(el('div', 'l1-error', `L1 render failed: ${error?.message ?? error}`));
     }
+    const statusHint = buildBackgroundStatus(component);
+    if (statusHint) section.appendChild(statusHint);
     applyStoredLayoutState(section, component);
     // Issue #99: restrained top grip, visible only on hover. It is the reliable
     // drag affordance for components whose whole surface is an interactive hit
