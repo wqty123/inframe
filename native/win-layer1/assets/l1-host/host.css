@@ -696,9 +696,30 @@ input:focus-visible,
   pointer-events: none;
 }
 
+/* #237 pointer scrub / range selection cursors: translucent marks only, no
+   panel or border. Range bands sit above data and below the crosshair. */
+.l1-chart-range-band {
+  fill: rgba(var(--l1-accent-rgb), .12);
+  stroke: none;
+  pointer-events: none;
+}
+.l1-chart-range-edge {
+  stroke: rgba(var(--l1-accent-rgb), .82);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 3;
+  filter: drop-shadow(0 0 4px rgba(var(--l1-accent-rgb), .62));
+  pointer-events: none;
+}
+.l1-chart.is-chart-range-scrubbing .l1-chart-range-band {
+  fill: rgba(var(--l1-accent-rgb), .16);
+}
+.l1-chart.is-chart-scrubbing .l1-chart-hit,
+.l1-chart.is-chart-range-scrubbing .l1-chart-hit { cursor: ew-resize; }
+
 .l1-chart-hit {
   fill: transparent;
   pointer-events: all;
+  touch-action: none;
 }
 
 /* Tables */
