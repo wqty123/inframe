@@ -258,16 +258,19 @@ export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
  * publisher should use `readSharedMemoryFrameMetadata(view)` so the tail is
  * sampled inside the seqlock-stable window.
  */
-export function parseSharedMemoryFrameMetadata(memory: ArrayBuffer): SharedMemoryFrameMetadata {
-  if (memory.byteLength < SHARED_MEMORY_HEADER_BYTES) {
-    throw new Error(`shared memory view is too small: ${memory.byteLength}`);
+function parseSharedMemoryFrameMetadataFromView(view: DataView): SharedMemoryFrameMetadata {
+  if (view.byteLength < SHARED_MEMORY_HEADER_BYTES) {
+    throw new Error(`shared memory view is too small: ${view.byteLength}`);
   }
-  const view = new DataView(memory);
   return {
     qpcTick: view.getBigUint64(SHARED_MEMORY_QPC_TICK_OFFSET, true),
     sourceHwnd: view.getBigUint64(SHARED_MEMORY_SOURCE_HWND_OFFSET, true),
     kindAndFlags: view.getUint32(SHARED_MEMORY_KIND_AND_FLAGS_OFFSET, true),
   };
+}
+
+export function parseSharedMemoryFrameMetadata(memory: ArrayBuffer): SharedMemoryFrameMetadata {
+  return parseSharedMemoryFrameMetadataFromView(new DataView(memory));
 }
 
 function descriptorFrameSeq(descriptor: NativeSharedMemoryDescriptor): bigint {
@@ -392,7 +395,12 @@ function assertSharedMemoryHeaderMatches(
   }
 }
 
-export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader {
+interface SharedMemoryHeaderSnapshot {
+  readonly header: SharedMemoryHeader;
+  readonly metadata: SharedMemoryFrameMetadata;
+}
+
+function parseSharedMemoryHeaderSnapshot(memory: ArrayBuffer): SharedMemoryHeaderSnapshot {
   if (memory.byteLength < SHARED_MEMORY_HEADER_BYTES) {
     throw new Error(`shared memory view is too small: ${memory.byteLength}`);
   }
@@ -401,10 +409,11 @@ export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader
   const version = view.getUint32(4, true);
   if (magic !== SHARED_MEMORY_MAGIC) throw new Error(`invalid shared memory magic 0x${magic.toString(16)}`);
   if (version !== SHARED_MEMORY_VERSION) throw new Error(`unsupported shared memory version ${version}`);
-  const metadata = parseSharedMemoryFrameMetadata(memory);
+  // Parse geometry and the metadata tail from this one DataView exactly once.
+  const metadata = parseSharedMemoryFrameMetadataFromView(view);
   const hasMetadata =
     metadata.qpcTick !== 0n || metadata.sourceHwnd !== 0n || metadata.kindAndFlags !== 0;
-  return {
+  const header: SharedMemoryHeader = {
     width: view.getUint32(8, true),
     height: view.getUint32(12, true),
     originX: view.getInt32(16, true),
@@ -413,6 +422,11 @@ export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader
     frameSeq: view.getBigUint64(28, true),
     ...(hasMetadata ? metadata : {}),
   };
+  return { header, metadata };
+}
+
+export function parseSharedMemoryHeader(memory: ArrayBuffer): SharedMemoryHeader {
+  return parseSharedMemoryHeaderSnapshot(memory).header;
 }
 
 /**
@@ -479,8 +493,7 @@ function readStableSharedMemoryHeader(memory: ArrayBuffer): {
       lastError = new Error('shared memory publish in flight while opening (torn read)');
       continue;
     }
-    const header = parseSharedMemoryHeader(memory);
-    const metadata = parseSharedMemoryFrameMetadata(memory);
+    const { header, metadata } = parseSharedMemoryHeaderSnapshot(memory);
     if (readSharedMemorySeqlock(memory) === before) return { header, metadata };
     lastError = new Error('shared memory frame was republished while opening (torn read)');
   }
@@ -530,10 +543,9 @@ function validateSharedMemorySection(
     throw new SharedMemoryInFlightError('shared memory publish in flight while opening (torn read)');
   }
   try {
-    const header = parseSharedMemoryHeader(memory);
-    // The optional [40..64) metadata tail is sampled inside this same
-    // seqlock-even window; the final sequence compare below covers both regions.
-    const metadata = parseSharedMemoryFrameMetadata(memory);
+    // Geometry and the [40..64) metadata tail come from one snapshot inside
+    // this seqlock-even window; the final sequence compare below covers both.
+    const { header, metadata } = parseSharedMemoryHeaderSnapshot(memory);
     // header.frameSeq must equal the descriptor's frameSeq: a reused ring slot can hold
     // a newer (or older) frame. That is a stale descriptor, not a corrupt mapping.
     if (header.frameSeq !== expectedSeq) {
@@ -758,26 +770,39 @@ export function mask8RleFromSharedPayload(view: SharedMemoryView): {
     let run = 0;
     let foregroundPixels = 0;
     const payload = view.payload;
-    const length = payload.length;
+    const width = view.header.width;
+    const height = view.header.height;
+    const pixelCount = width * height;
+    if (width <= 0 || height <= 0 || !Number.isSafeInteger(pixelCount) || payload.length < pixelCount) {
+      throw new Error(`mask8 payload length ${payload.length} is incompatible with ${width}x${height}`);
+    }
+    // Only the declared width*height pixels belong to the mask; ignore trailing bytes.
+    const length = Math.min(payload.length, pixelCount);
     const ALL_ONES_8 = 0x0101_0101_0101_0101n;
+    // Native mask producers may use 0xFF as the foreground byte value.
+    const ALL_0XFF_8 = 0xffff_ffff_ffff_ffffn;
     let words: BigUint64Array | null = null;
     if (payload.byteOffset % 8 === 0 && length >= 8) {
       words = new BigUint64Array(payload.buffer, payload.byteOffset, Math.floor(length / 8));
     }
     for (let index = 0; index < length; index += 1) {
-      if (words && index % 8 === 0 && index + 8 <= length) {
-        const word = words[index / 8]!;
-        if (word === 0n || word === ALL_ONES_8) {
-          const bit = word === ALL_ONES_8;
-          if (bit !== current) {
-            counts.push(run);
-            run = 0;
-            current = bit;
+      if (words !== null && index % 8 === 0 && index + 8 <= length) {
+        const wordIndex = index / 8;
+        if (wordIndex < words.length) {
+          const word = words[wordIndex]!;
+          const allForeground = word === ALL_ONES_8 || word === ALL_0XFF_8;
+          if (word === 0n || allForeground) {
+            const bit = allForeground;
+            if (bit !== current) {
+              counts.push(run);
+              run = 0;
+              current = bit;
+            }
+            run += 8;
+            if (bit) foregroundPixels += 8;
+            index += 7;
+            continue;
           }
-          run += 8;
-          if (bit) foregroundPixels += 8;
-          index += 7;
-          continue;
         }
       }
       const value = payload[index]!;
