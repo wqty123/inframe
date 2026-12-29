@@ -612,6 +612,34 @@ export interface SpatialPaintSemantics {
   readonly parameters?: Readonly<Record<string, number | string | boolean>>;
 }
 
+/** #237/#264: frameless background / degraded hint state consumed by host.js. */
+export type PaintBackgroundState = 'background' | 'degraded';
+
+/** Canonical hint metadata attached to a PaintOp (host.js normalizeBackgroundStatus contract). */
+export interface PaintBackgroundStatus {
+  readonly state: PaintBackgroundState;
+  readonly label?: string;
+  readonly etaMs?: number;
+}
+
+/**
+ * Raw degraded / backgroundJob input shapes accepted at the paint boundary.
+ * Mirrors host.js normalizeBackgroundStatus: boolean, state string, or a
+ * metadata object with state/status plus label/message/title and etaMs/eta_ms.
+ */
+export type PaintBackgroundStatusInput =
+  | boolean
+  | string
+  | {
+      readonly state?: unknown;
+      readonly status?: unknown;
+      readonly label?: unknown;
+      readonly message?: unknown;
+      readonly title?: unknown;
+      readonly etaMs?: unknown;
+      readonly eta_ms?: unknown;
+    };
+
 interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly rect: Rect;
   readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz';
@@ -717,6 +745,11 @@ interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   /** replace_in_place erases dead pixels underneath with a paper-matched opaque
    * backdrop + feathered edges; margin keeps the default glass surface. */
   readonly surfaceMode?: 'margin' | 'replace_in_place';
+  /** #237/#264: optional frameless degraded/background hint metadata (host.js reads these top-level fields). */
+  readonly degraded?: PaintBackgroundStatusInput;
+  readonly backgroundJob?: PaintBackgroundStatusInput;
+  /** Snake-case alias normalized to `backgroundJob` by the layer1-client. */
+  readonly background_job?: PaintBackgroundStatusInput;
 }
 
 export type PaintUpsertOp = {

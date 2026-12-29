@@ -3,11 +3,13 @@ import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, UiEvent } from './types.js';
+import type { PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 import {
   selectOpticalBlendPolicy,
   type ApcaInkTokens,
 } from './optical-blend-policy.js';
+import { INTERACTIVE_SOFT_DEGRADE_MS, type BackgroundJobSnapshot } from './sla-budget.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
@@ -198,6 +200,179 @@ export function normalizeLayoutSyncOpticalPayload<T>(payload: T, context?: Paint
   return changed ? ({ ...raw, patches } as T) : payload;
 }
 
+/** #237/#264: metadata field names accepted by host.js normalizeBackgroundStatus. */
+const PAINT_BACKGROUND_SOURCE_KEYS = ['degraded', 'backgroundJob', 'background_job'] as const;
+const PAINT_BACKGROUND_LABEL_MAX_CHARS = 80;
+const PAINT_BACKGROUND_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+
+function normalizePaintBackgroundState(value: unknown): PaintBackgroundState | '' {
+  if (typeof value !== 'string') return '';
+  const state = value.trim().toLowerCase();
+  return state === 'background' || state === 'degraded' ? state : '';
+}
+
+function normalizePaintBackgroundLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  let text = value;
+  if (typeof text.normalize === 'function') text = text.normalize('NFC');
+  text = text.replace(PAINT_BACKGROUND_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.length > PAINT_BACKGROUND_LABEL_MAX_CHARS
+    ? text.slice(0, PAINT_BACKGROUND_LABEL_MAX_CHARS - 1) + '…'
+    : text;
+}
+
+function normalizePaintBackgroundEtaMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * #237/#264: normalize degraded / backgroundJob / background_job metadata exactly
+ * like host.js normalizeBackgroundStatus. Accepted sources (in precedence order)
+ * are boolean, state string or { state?, status?, label/message/title, etaMs/eta_ms }.
+ * Missing/false/invalid metadata returns null (fail-closed, never throws).
+ */
+export function normalizePaintBackgroundStatus(paint: unknown): PaintBackgroundStatus | null {
+  try {
+    if (paint === null || typeof paint !== 'object' || Array.isArray(paint)) return null;
+    const record = paint as Record<string, unknown>;
+    let state: PaintBackgroundState | '' = '';
+    let source: string | null = null;
+    let labelValue: unknown;
+    let etaValue: unknown;
+    for (const key of PAINT_BACKGROUND_SOURCE_KEYS) {
+      const candidate = record[key];
+      if (candidate === undefined || candidate === null || candidate === false) continue;
+      if (candidate === true) {
+        state = key === 'degraded' ? 'degraded' : 'background';
+        source = key;
+        break;
+      }
+      if (typeof candidate === 'string') {
+        state = normalizePaintBackgroundState(candidate);
+        if (state) { source = key; break; }
+        continue;
+      }
+      if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const obj = candidate as Record<string, unknown>;
+        const rawState = obj.state ?? obj.status;
+        if (rawState !== undefined) {
+          state = normalizePaintBackgroundState(rawState);
+          if (!state) continue;
+        } else {
+          state = key === 'degraded' ? 'degraded' : 'background';
+        }
+        source = key;
+        labelValue = obj.label ?? obj.message ?? obj.title;
+        etaValue = obj.etaMs ?? obj.eta_ms;
+        break;
+      }
+    }
+    if (source === null || state === '') return null;
+    // A later metadata object may still supply label/eta when the winning source
+    // was a boolean or had blanks (host.js parity).
+    if (labelValue === undefined || etaValue === undefined) {
+      for (const key of PAINT_BACKGROUND_SOURCE_KEYS) {
+        const candidate = record[key];
+        if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+        const obj = candidate as Record<string, unknown>;
+        if (labelValue === undefined) labelValue = obj.label ?? obj.message ?? obj.title;
+        if (etaValue === undefined) etaValue = obj.etaMs ?? obj.eta_ms;
+      }
+    }
+    const label = normalizePaintBackgroundLabel(labelValue);
+    const etaMs = normalizePaintBackgroundEtaMs(etaValue);
+    return {
+      state,
+      ...(label !== undefined ? { label } : {}),
+      ...(etaMs !== undefined ? { etaMs } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Context-derived hint inputs: pure helper, never touches runtime state. */
+export interface PaintBackgroundContext {
+  /** Elapsed time of the heavy task; at/after softDegradeMs yields degraded. */
+  readonly elapsedMs?: number;
+  /** slaGuard.softDegradeMs threshold; defaults INTERACTIVE_SOFT_DEGRADE_MS (8000). */
+  readonly softDegradeMs?: number;
+  /** True when the paint is associated with a still-running background job. */
+  readonly backgroundJob?: boolean;
+  /** Optional label supplied by the background job. */
+  readonly label?: string;
+  /** Optional ETA (ms) supplied by the background job. */
+  readonly etaMs?: number;
+}
+
+function isCanonicalPaintBackgroundStatus(value: unknown, status: PaintBackgroundStatus): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'state' && key !== 'label' && key !== 'etaMs') return false;
+  }
+  return record.state === status.state
+    && record.label === status.label
+    && record.etaMs === status.etaMs;
+}
+
+/**
+ * #237/#264: normalize optional degraded/backgroundJob metadata on a paint payload.
+ * - No metadata and no qualifying context (<softDegradeMs, no background job):
+ *   returns the exact input reference without allocating.
+ * - Explicit metadata is normalized (alias background_job -> canonical field);
+ *   invalid metadata is stripped fail-closed without throwing.
+ * - Context with elapsedMs >= softDegradeMs or backgroundJob=true attaches the
+ *   canonical hint shape host.js consumes: { state, label?, etaMs? }.
+ */
+export function normalizePaintBackgroundMetadata(
+  op: PaintOp,
+  context?: PaintBackgroundContext,
+): PaintOp {
+  if (op === null || typeof op !== 'object') return op;
+  const record = op as unknown as Record<string, unknown>;
+  let hasMeaningfulMetadata = false;
+  for (const key of PAINT_BACKGROUND_SOURCE_KEYS) {
+    const value = record[key];
+    if (value !== undefined && value !== null && value !== false) { hasMeaningfulMetadata = true; break; }
+  }
+  if (hasMeaningfulMetadata) {
+    const status = normalizePaintBackgroundStatus(record);
+    const rest: Record<string, unknown> = { ...record };
+    delete rest.degraded;
+    delete rest.backgroundJob;
+    delete rest.background_job;
+    if (status === null) return rest as unknown as PaintOp;
+    const canonicalField = status.state === 'degraded' ? 'degraded' : 'backgroundJob';
+    if (rest[canonicalField] === undefined) {
+      const otherPresent = PAINT_BACKGROUND_SOURCE_KEYS.some((key) => key !== canonicalField && record[key] !== undefined);
+      if (!otherPresent && isCanonicalPaintBackgroundStatus(record[canonicalField], status)) return op;
+    }
+    return { ...rest, [canonicalField]: status } as unknown as PaintOp;
+  }
+  if (context === undefined) return op;
+  const threshold = typeof context.softDegradeMs === 'number'
+    && Number.isFinite(context.softDegradeMs) && context.softDegradeMs >= 0
+    ? context.softDegradeMs
+    : INTERACTIVE_SOFT_DEGRADE_MS;
+  const elapsed = typeof context.elapsedMs === 'number' && Number.isFinite(context.elapsedMs)
+    ? context.elapsedMs
+    : undefined;
+  const degraded = elapsed !== undefined && elapsed >= threshold;
+  const hasBackgroundJob = context.backgroundJob === true;
+  if (!degraded && !hasBackgroundJob) return op;
+  const state: PaintBackgroundState = degraded ? 'degraded' : 'background';
+  const label = normalizePaintBackgroundLabel(context.label);
+  const etaMs = normalizePaintBackgroundEtaMs(context.etaMs);
+  const status: PaintBackgroundStatus = {
+    state,
+    ...(label !== undefined ? { label } : {}),
+    ...(etaMs !== undefined ? { etaMs } : {}),
+  };
+  return { ...op, [degraded ? 'degraded' : 'backgroundJob']: status } as PaintOp;
+}
+
 export class Layer1RpcError extends Error {
   constructor(
     readonly code: number,
@@ -386,7 +561,7 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   async paint(op: PaintOp): Promise<void> {
     await this.call(
       'layer1.paint',
-      normalizePaintOpticalMetadata(normalizePaintLocaleMetadata(op)),
+      normalizePaintBackgroundMetadata(normalizePaintOpticalMetadata(normalizePaintLocaleMetadata(op))),
     );
   }
 
@@ -1885,7 +2060,8 @@ export class Layer1RuntimeConnector {
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
     const stable = await this.withStableHostIdentity(this.adaptPaintOp(op));
     const localized = normalizePaintLocaleMetadata(stable);
-    return normalizePaintOpticalMetadata(localized, this.opticalPaintContext(localized));
+    const optical = normalizePaintOpticalMetadata(localized, this.opticalPaintContext(localized));
+    return normalizePaintBackgroundMetadata(optical, this.paintBackgroundContext(optical));
   }
 
   /** Observation-context background only when the payload itself did not supply one. */
@@ -1894,6 +2070,32 @@ export class Layer1RuntimeConnector {
     if (op.style?.backgroundRgb !== undefined && op.style.backgroundRgb !== null) return undefined;
     const backgroundRgb = selectBackgroundSampleRgb(op.rect, this.latestVisualSamples);
     return backgroundRgb === undefined ? undefined : { backgroundRgb };
+  }
+
+  /**
+   * #237/#264: derive degraded/backgroundJob hint context from the runtime's
+   * still-running background jobs. Fast path: no outstanding job -> hasOutstanding()
+   * is a Map-size check and this returns undefined without allocating a snapshot.
+   */
+  private paintBackgroundContext(op: PaintOp): PaintBackgroundContext | undefined {
+    if (op.op !== 'upsert' && op.op !== 'begin' && op.op !== 'delta' && op.op !== 'ready') return undefined;
+    const tracker = this.runtime.backgroundJobs;
+    if (!tracker.hasOutstanding()) return undefined;
+    const jobs = tracker.snapshot();
+    let running: BackgroundJobSnapshot | undefined;
+    for (const job of jobs) {
+      if (job.status !== 'running') continue;
+      if (running === undefined || job.elapsedMs > running.elapsedMs) running = job;
+    }
+    if (running === undefined) return undefined;
+    const etaMs = running.progress.etaMs;
+    return {
+      elapsedMs: running.elapsedMs,
+      softDegradeMs: this.runtime.slaGuard.softDegradeMs,
+      backgroundJob: true,
+      ...(running.label !== undefined ? { label: running.label } : {}),
+      ...(typeof etaMs === 'number' ? { etaMs } : {}),
+    };
   }
 
   async paint(op: PaintOp) {

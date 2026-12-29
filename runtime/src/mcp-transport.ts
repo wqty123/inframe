@@ -558,6 +558,21 @@ const paintFigureSchema = z.object({
   opticalBlend: z.boolean().optional(),
 }).strict();
 
+/** #237/#264: host.js compatible background/degraded hint shapes (boolean, state string, metadata object). */
+const paintBackgroundStatusSchema = z.union([
+  z.boolean(),
+  z.string().max(256),
+  z.object({
+    state: z.string().max(32).optional(),
+    status: z.string().max(32).optional(),
+    label: z.string().max(1024).optional(),
+    message: z.string().max(1024).optional(),
+    title: z.string().max(1024).optional(),
+    etaMs: z.number().optional(),
+    eta_ms: z.number().optional(),
+  }).strict(),
+]);
+
 const paintQuizDeckSchema = z.object({
   questions: z.array(z.object({
     question: z.string(),
@@ -595,6 +610,10 @@ const upsertPaintOpSchema = z.object({
   liveSurface: paintLiveSurfaceSchema.optional(),
   surfaceMode: paintSurfaceModeSchema.optional(),
   leaderTo: paintPointSchema.optional(),
+  /** #237/#264: optional frameless degraded/background hint metadata. */
+  degraded: paintBackgroundStatusSchema.optional(),
+  backgroundJob: paintBackgroundStatusSchema.optional(),
+  background_job: paintBackgroundStatusSchema.optional(),
 }).strict();
 
 const streamPaintMutationShape = {
