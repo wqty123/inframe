@@ -321,6 +321,14 @@ export class ReversibleExecutor {
         throw new ExecutorError('PREEMPTED', `Action "${action.op.id}" preempted before commit`);
       }
 
+      // Hot-switch race guard: the read_only check in execute() ran before
+      // prepare/preview/confirm awaits. Re-check right before commit so flipping
+      // the permission mode to read_only during those awaits still blocks the
+      // write and rolls the prepared token back through the normal catch path.
+      if (this.permissionMode === 'read_only') {
+        throw new ExecutorError('PERMISSION_DENIED', 'Write actions are blocked in read_only mode');
+      }
+
       await action.commit();
       committed = true;
       if (laneState.preemptGeneration !== gen) {
@@ -378,7 +386,9 @@ export class ReversibleExecutor {
    * committed stack LIFO. Every other lane is left untouched.
    */
   async preemptLane(laneId: LaneId = DEFAULT_LANE_ID): Promise<number> {
-    const lane = this.getOrCreateLane(normalizeLaneId(laneId));
+    const lane = this.lanes.get(normalizeLaneId(laneId));
+    // Unknown lane: nothing to preempt — do not allocate an empty lane entry.
+    if (!lane) return 0;
     lane.preemptGeneration += 1;
     this.cancelQueuedLaneExecutions(lane);
     return this.rollbackEntries(lane.committed.splice(0).reverse());
@@ -456,10 +466,14 @@ export class ReversibleExecutor {
       }
     }
     if (failures.length > 0) {
-      throw new ExecutorError(
+      const partial = new ExecutorError(
         'ROLLBACK_PARTIAL',
         `${failures.length} rollback step(s) failed after ${count} succeeded`,
       );
+      // Preserve the first rollback failure for diagnosis (the message alone loses
+      // the original error object and stack).
+      (partial as { cause?: unknown }).cause = failures[0];
+      throw partial;
     }
     return count;
   }

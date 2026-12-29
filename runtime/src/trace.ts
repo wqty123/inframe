@@ -43,8 +43,29 @@ export interface ModelTimingHint {
   readonly cached_prefill_tokens?: number;
 }
 
+/** Descriptive stats for one QPC stage over the recent trace window. */
+export interface QpcStageSampleSummary {
+  readonly count: number;
+  readonly min: number;
+  readonly median: number;
+  readonly p95: number;
+  readonly max: number;
+}
+
+/** Result of `InteractionTraceRecorder.summarizeRecent(limit)` (read-only). */
+export interface RecentQpcSummary {
+  /** Traces inspected: newest min(limit, MAX_TRACES). */
+  readonly traceCount: number;
+  /** Traces that supplied at least one finite `qpcStageSpansMs` stage. */
+  readonly qpcTraceCount: number;
+  readonly completeCount: number;
+  /** Per-stage aggregates; `null` when no trace in the window supplied that stage. */
+  readonly stages: Readonly<Record<keyof QpcStageSpansMs, QpcStageSampleSummary | null>>;
+}
+
 const MAX_TRACES = 128;
 const MAX_PINNED_INTERACTIONS = 128;
+const QPC_STAGE_KEYS = ['grabCopy', 'copyEncode', 'encodeDiff', 'diffPublish', 'total'] as const;
 
 /** Async-local interaction binding for concurrent tool calls (issue #105/#121). */
 interface InteractionContext {
@@ -66,6 +87,24 @@ const MONOTONIC_EPOCH_OFFSET_MS = Date.now() - rawMonotonicNow();
 
 export function monotonicNowMs(): number {
   return MONOTONIC_EPOCH_OFFSET_MS + rawMonotonicNow();
+}
+
+function summarizeQpcStage(values: readonly number[]): QpcStageSampleSummary | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 0
+    ? (sorted[middle - 1]! + sorted[middle]!) / 2
+    : sorted[middle]!;
+  // Nearest-rank p95: index ceil(0.95 * n) - 1 (same convention as attention's quantile).
+  const p95Index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+  return {
+    count: sorted.length,
+    min: sorted[0]!,
+    median,
+    p95: sorted[p95Index]!,
+    max: sorted[sorted.length - 1]!,
+  };
 }
 
 /**
@@ -238,5 +277,46 @@ export class InteractionTraceRecorder {
 
   listRecent(limit = 32): readonly LatencyTrace[] {
     return this.traces.slice(-limit).map((trace) => ({ ...trace }));
+  }
+
+  /**
+   * Read-only, on-demand QPC stage aggregator over the newest `limit` traces.
+   * Never mutates the ring / pins / updatedTs and never evicts. Traces without a
+   * finite stage value are skipped for that stage (not coerced to zero).
+   */
+  summarizeRecent(limit = 32): RecentQpcSummary {
+    const requested = Number.isFinite(limit) ? Math.floor(limit) : 32;
+    const window = requested > 0 ? this.traces.slice(-Math.min(requested, this.traces.length)) : [];
+    const valuesByStage: Record<keyof QpcStageSpansMs, number[]> = {
+      grabCopy: [], copyEncode: [], encodeDiff: [], diffPublish: [], total: [],
+    };
+    let qpcTraceCount = 0;
+    let completeCount = 0;
+    for (const trace of window) {
+      if (trace.complete) completeCount += 1;
+      const spans = trace.qpcStageSpansMs;
+      if (spans === undefined) continue;
+      let contributed = false;
+      for (const key of QPC_STAGE_KEYS) {
+        const value = spans[key];
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          valuesByStage[key].push(value);
+          contributed = true;
+        }
+      }
+      if (contributed) qpcTraceCount += 1;
+    }
+    const stages = {} as Record<keyof QpcStageSpansMs, QpcStageSampleSummary | null>;
+    for (const key of QPC_STAGE_KEYS) stages[key] = summarizeQpcStage(valuesByStage[key]);
+    return { traceCount: window.length, qpcTraceCount, completeCount, stages };
+  }
+
+  /**
+   * Drop the explicit interaction pin for `interactionId` without touching the
+   * bounded trace history (e.g. a call ended early / was preempted). Returns true
+   * when a pin existed.
+   */
+  clearInteraction(interactionId: string): boolean {
+    return this.interactionTraceIds.delete(interactionId);
   }
 }
