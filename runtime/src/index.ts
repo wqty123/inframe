@@ -24,14 +24,19 @@ export * from './sla-budget.js';
  */
 export * from './semantic-pipe.js';
 /**
- * @experimental Standalone module export: there is no default production
- * wiring. InframeRuntime does not construct or accept a transform session
- * registry; direct importers own its lifecycle (evictHwnd/disposeAll).
+ * Production-wired (issue #237): InframeRuntime owns `transformSessions`
+ * (TransformSessionRegistry) with hwnd eviction and reset disposal, and the
+ * default-safe global EN/JA/ZH language policy gates policy-created sessions.
  */
 export * from './transform-interlayer.js';
 /**
- * @experimental Standalone module export: there is no default production
- * wiring. InframeRuntime does not construct or accept a consistency lens;
- * direct importers own its lifecycle (evictHwnd/clear).
+ * Production-wired (issue #237): InframeRuntime accepts opt-in
+ * `consistencyLens` options and clears/evicts the lens with runtime/window
+ * lifecycle.
  */
 export * from './consistency-lens.js';
+/**
+ * Production-wired (issue #237): default-safe EN/JA/ZH global language policy
+ * with explicit code / terminal / password / editable-input / math exclusions.
+ */
+export * from './language-policy.js';

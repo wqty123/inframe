@@ -48,24 +48,26 @@ function hasLifecycleOwner(rt: InframeRuntime): boolean {
 test('round34 options stay scoped and round73 semanticPipe is production-wired', async () => {
   // Compile-time: re-adding a removed option would turn its @ts-expect-error
   // into an unused directive and fail the build.
-  // @ts-expect-error transformSessions DI was removed from InframeRuntimeOptions
+  // @ts-expect-error transformSessions DI stays removed from InframeRuntimeOptions
   const rejectedTransformSessions: InframeRuntimeOptions = { transformSessions: new TransformSessionRegistry() };
-  // @ts-expect-error consistencyLens DI was removed from InframeRuntimeOptions
-  const rejectedConsistencyLens: InframeRuntimeOptions = { consistencyLens: new ConsistencyLens() };
+  // #237: consistencyLens is an opt-in policy option, not a lens-instance DI.
+  const optedInConsistencyLens: InframeRuntimeOptions = { consistencyLens: true };
   // @ts-expect-error semanticPipe DI was removed from InframeRuntimeOptions
   const rejectedSemanticPipe: InframeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer() };
   void rejectedTransformSessions;
-  void rejectedConsistencyLens;
+  void optedInConsistencyLens;
   void rejectedSemanticPipe;
 
   const bare = new InframeRuntime();
   const bareKeys = Object.keys(bare).sort();
-  for (const key of ['transformSessions', 'consistencyLens']) {
-    assert.equal(key in bare, false, key + ' is no longer an InframeRuntime member');
-  }
+  // #237: the transform registry is production-wired on every runtime; the
+  // consistency lens is an opt-in member (null on the default runtime).
+  assert.equal(bare.transformSessions instanceof TransformSessionRegistry, true);
+  assert.equal('consistencyLens' in bare, true);
+  assert.equal(bare.consistencyLens, null);
   // Round73: the semantic pipe is now owned by the production runtime.
   assert.equal(bare.semanticPipe instanceof SemanticPipeBuffer, true);
-  assert.equal(hasLifecycleOwner(bare), false);
+  assert.equal(hasLifecycleOwner(bare), true);
 
   // Closing a window, starting and stopping keeps the owned buffer stable.
   closeWindow(bare, A_HWND);
@@ -73,7 +75,7 @@ test('round34 options stay scoped and round73 semanticPipe is production-wired',
   await bare.stop();
   await bare.stop();
   assert.deepEqual(Object.keys(bare).sort(), bareKeys);
-  assert.equal(hasLifecycleOwner(bare), false);
+  assert.equal(hasLifecycleOwner(bare), true);
   assert.equal(bare.semanticPipe instanceof SemanticPipeBuffer, true);
 });
 
