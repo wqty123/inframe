@@ -1,4 +1,5 @@
 use crate::ai::AsrWordEvent;
+use crate::ambient_typing::AmbientTypingFocusKind;
 use crate::ai_service::{AiStatus, SegmentationMaskRle};
 use crate::document_text::PdfBackendStatus;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ pub const METHOD_WINDOW_INFO: &str = "layer1.windowInfo";
 pub const METHOD_CHILD_SESSION_BACKEND_STATUS: &str = "layer1.childSession.backendStatus";
 pub const METHOD_CHILD_SESSION_REQUEST_LAUNCH: &str = "layer1.childSession.requestLaunch";
 pub const METHOD_CHILD_SESSION_STOP: &str = "layer1.childSession.stop";
+/// Round94: runtime control plane for the default-off ambient typing gate.
+pub const METHOD_AMBIENT_TYPING_STATUS: &str = "layer1.ambientTyping.status";
+pub const METHOD_AMBIENT_TYPING_SET_ENABLED: &str = "layer1.ambientTyping.setEnabled";
+pub const METHOD_AMBIENT_TYPING_SET_FOCUS: &str = "layer1.ambientTyping.setFocus";
+
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
@@ -1243,6 +1249,23 @@ pub struct ActTokenRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ActPrepareResult {
     pub token: String,
+}
+
+
+/// Wire snapshot returned by `layer1.ambientTyping.status` and by the setter RPCs.
+/// `focusKind` is null before any focus summary has been fed; `armed` is true only
+/// when enable is true, focus is a non-IME blank desktop and shortcut gates allow it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AmbientTypingStatus {
+    pub enabled: bool,
+    pub armed: bool,
+    pub focus_kind: Option<AmbientTypingFocusKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_key: Option<u64>,
+    pub ime_composing: bool,
+    pub capturing: bool,
+    pub buffered_chars: u32,
 }
 
 #[cfg(test)]
