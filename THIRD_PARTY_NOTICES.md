@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This file is the repository's factual inventory of third-party code that is vendored or loaded dynamically by inFrame. It records only components that actually exist in this checkout and the provenance files that currently ship with them. It is not a replacement for the project's root license, and it deliberately does not assert a root-license copyright holder or year (that decision is still pending).
+This file is the repository's factual inventory of third-party code that is vendored or loaded dynamically by inFrame. It records only components that actually exist in this checkout and the provenance files that currently ship with them. It is not a replacement for the project's root [MIT `LICENSE`](LICENSE), which is Copyright (c) 2026 wqty123.
 
 ## Vendored components
 
@@ -27,4 +27,4 @@ This file is the repository's factual inventory of third-party code that is vend
 
 - Dynamic entries above are not redistributed as source in this repository. Their upstream license terms apply when the corresponding pip package or PDFium library is installed/deployed; no version is invented where the checkout has no pin or lock file.
 - DOMPurify is dual-licensed **Apache-2.0 OR MPL-2.0**, not MIT. Its complete dual-license text is in `native/win-layer1/assets/l1-host/vendor/dompurify/LICENSE`.
-- The repository's root `LICENSE` holder/year is intentionally not written or inferred by this notice file; it remains a user decision.
+- The repository's root [`LICENSE`](LICENSE) is MIT, Copyright (c) 2026 wqty123. This notice file does not alter any third-party license above.
