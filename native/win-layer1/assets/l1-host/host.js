@@ -1233,28 +1233,127 @@
     return node;
   }
 
-  function normalizeQuizQuestions(component) {
-    const deck = isPlainObject(component.quizDeck) ? component.quizDeck : null;
-    const single = isPlainObject(component.quiz) ? component.quiz : null;
-    const rawQuestions = Array.isArray(deck?.questions) ? deck.questions : single ? [single] : [];
-    const questions = rawQuestions.map((question, index) => ({
-      id: String(question.id ?? `q${index + 1}`),
-      question: String(question.question ?? question.prompt ?? ''),
-      options: (Array.isArray(question.options) ? question.options : []).map((option, optionIndex) => ({
-        id: String(option.id ?? `o${optionIndex + 1}`),
-        label: String(option.label ?? option.text ?? ''),
-      })).filter((option) => option.id && option.label),
-      multiSelect: question.multiSelect === true,
-      instantFeedback: question.instantFeedback === true,
-      correctIds: Array.isArray(question.correctIds) ? question.correctIds.map(String) : Array.isArray(question.correctId) ? [String(question.correctId)] : null,
-      hint: typeof question.hint === 'string' ? question.hint : '',
-      explanation: typeof question.explanation === 'string' ? question.explanation : '',
-    })).filter((question) => question.question && question.options.length >= 2);
-    return {
-      questions,
-      currentIndex: clamp(Number(deck?.currentIndex ?? component.currentIndex ?? 0) || 0, 0, Math.max(0, questions.length - 1)),
-    };
+  // <l1-quiz-guard-pure>
+  // #73/#237 quiz boundary: model payloads are validated before any button or
+  // question DOM exists. Malformed, duplicated or oversized questions/options
+  // fail closed to one plain-text rejection notice (no opaque panel/border);
+  // no raw option/child text ever reaches innerHTML.
+  const QUIZ_MAX_QUESTIONS = 64;
+  const QUIZ_MAX_OPTIONS = 12;
+  const QUIZ_MAX_QUESTION_CHARS = 2000;
+  const QUIZ_MAX_OPTION_LABEL_CHARS = 500;
+  const QUIZ_MAX_HINT_CHARS = 1000;
+  const QUIZ_MAX_EXPLANATION_CHARS = 2000;
+  const QUIZ_MAX_ID_CHARS = 128;
+
+  function quizIsRecord(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   }
+
+  function quizInvalid(reason) {
+    return { ok: false, reason, questions: [], currentIndex: 0 };
+  }
+
+  function quizNormalizeId(value, fallback) {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!text || text.length > QUIZ_MAX_ID_CHARS || /[\u0000-\u001f\u007f]/.test(text)) return null;
+    return text;
+  }
+
+  function quizProgressPercent(index, total) {
+    const count = Number(total);
+    if (!Number.isFinite(count) || count <= 0) return 0;
+    const value = Number(index);
+    if (!Number.isFinite(value)) return 0;
+    const clipped = Math.max(0, Math.min(count - 1, Math.trunc(value)));
+    return ((clipped + 1) / count) * 100;
+  }
+
+  function normalizeQuizQuestions(component) {
+    const rootComponent = quizIsRecord(component) ? component : null;
+    if (!rootComponent) return quizInvalid('payload');
+    const rawDeck = rootComponent.quizDeck;
+    const rawSingle = rootComponent.quiz;
+    if (rawDeck !== undefined && rawDeck !== null && !quizIsRecord(rawDeck)) return quizInvalid('payload');
+    if (rawSingle !== undefined && rawSingle !== null && !quizIsRecord(rawSingle)) return quizInvalid('payload');
+    let rawQuestions;
+    if (quizIsRecord(rawDeck) && Array.isArray(rawDeck.questions)) rawQuestions = rawDeck.questions;
+    else if (quizIsRecord(rawSingle)) rawQuestions = [rawSingle];
+    else if (quizIsRecord(rawDeck)) return quizInvalid('questions');
+    else return quizInvalid('empty');
+    if (!Array.isArray(rawQuestions)) return quizInvalid('questions');
+    if (rawQuestions.length === 0) return quizInvalid('empty');
+    if (rawQuestions.length > QUIZ_MAX_QUESTIONS) return quizInvalid('questions');
+    const questions = [];
+    const seenQuestionIds = new Set();
+    for (let questionIndex = 0; questionIndex < rawQuestions.length; questionIndex += 1) {
+      const question = rawQuestions[questionIndex];
+      if (!quizIsRecord(question)) return quizInvalid('question');
+      const id = quizNormalizeId(question.id, 'q' + (questionIndex + 1));
+      if (!id || seenQuestionIds.has(id)) return quizInvalid('question-id');
+      seenQuestionIds.add(id);
+      const rawQuestionText = question.question !== undefined ? question.question : question.prompt;
+      if (typeof rawQuestionText !== 'string') return quizInvalid('question');
+      if (rawQuestionText.length > QUIZ_MAX_QUESTION_CHARS) return quizInvalid('question-length');
+      const questionText = rawQuestionText.trim();
+      if (!questionText) return quizInvalid('question-empty');
+      if (question.multiSelect !== undefined && typeof question.multiSelect !== 'boolean') return quizInvalid('flags');
+      if (question.instantFeedback !== undefined && typeof question.instantFeedback !== 'boolean') return quizInvalid('flags');
+      if (!Array.isArray(question.options)) return quizInvalid('options');
+      if (question.options.length < 2 || question.options.length > QUIZ_MAX_OPTIONS) return quizInvalid('options');
+      const options = [];
+      const seenOptionIds = new Set();
+      for (let optionIndex = 0; optionIndex < question.options.length; optionIndex += 1) {
+        const option = question.options[optionIndex];
+        if (!quizIsRecord(option)) return quizInvalid('option');
+        const optionId = quizNormalizeId(option.id, 'o' + (optionIndex + 1));
+        if (!optionId || seenOptionIds.has(optionId)) return quizInvalid('option-id');
+        seenOptionIds.add(optionId);
+        const rawLabel = option.label !== undefined ? option.label : option.text;
+        if (typeof rawLabel !== 'string') return quizInvalid('option-label');
+        if (rawLabel.length > QUIZ_MAX_OPTION_LABEL_CHARS) return quizInvalid('option-label-length');
+        const label = rawLabel.trim();
+        if (!label) return quizInvalid('option-label-empty');
+        options.push({ id: optionId, label });
+      }
+      let correctIds = null;
+      if (question.correctIds !== undefined || question.correctId !== undefined) {
+        const rawCorrect = question.correctIds !== undefined ? question.correctIds : [question.correctId];
+        if (!Array.isArray(rawCorrect) || rawCorrect.length > QUIZ_MAX_OPTIONS) return quizInvalid('correct-ids');
+        const valid = [];
+        for (const rawId of rawCorrect) {
+          if (typeof rawId !== 'string' || !rawId.trim() || rawId.length > QUIZ_MAX_ID_CHARS) return quizInvalid('correct-ids');
+          if (seenOptionIds.has(rawId.trim()) && !valid.includes(rawId.trim())) valid.push(rawId.trim());
+        }
+        correctIds = valid.length ? valid : null;
+      }
+      if (question.hint !== undefined && typeof question.hint !== 'string') return quizInvalid('hint');
+      if (question.hint !== undefined && question.hint.length > QUIZ_MAX_HINT_CHARS) return quizInvalid('hint-length');
+      if (question.explanation !== undefined && typeof question.explanation !== 'string') return quizInvalid('explanation');
+      if (question.explanation !== undefined && question.explanation.length > QUIZ_MAX_EXPLANATION_CHARS) return quizInvalid('explanation-length');
+      questions.push({
+        id,
+        question: questionText,
+        options,
+        multiSelect: question.multiSelect === true,
+        instantFeedback: question.instantFeedback === true,
+        correctIds,
+        hint: question.hint !== undefined ? question.hint : '',
+        explanation: question.explanation !== undefined ? question.explanation : '',
+      });
+    }
+
+    const rawIndex = quizIsRecord(rawDeck) ? rawDeck.currentIndex : rootComponent.currentIndex;
+    let currentIndex = 0;
+    if (rawIndex !== undefined && rawIndex !== null) {
+      if (typeof rawIndex !== 'number' || !Number.isFinite(rawIndex)) return quizInvalid('index');
+      currentIndex = Math.max(0, Math.min(questions.length - 1, Math.trunc(rawIndex)));
+    }
+    return { ok: true, reason: '', questions, currentIndex };
+  }
+  // </l1-quiz-guard-pure>
 
   function quizState(id, questionCount, initialIndex) {
     let current = state.quiz.get(id);
@@ -1268,7 +1367,11 @@
       };
       state.quiz.set(id, current);
     }
-    current.index = clamp(current.index, 0, Math.max(0, questionCount - 1));
+    if (!Number.isFinite(Number(current.index))) current.index = initialIndex;
+    current.index = clamp(Math.trunc(Number(current.index) || 0), 0, Math.max(0, questionCount - 1));
+    const rawScore = isPlainObject(current.score) ? current.score : {};
+    const safeCount = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    current.score = { good: safeCount(rawScore.good), bad: safeCount(rawScore.bad) };
     return current;
   }
 
@@ -1305,12 +1408,16 @@
   }
 
   function renderQuiz(component) {
-    const { questions, currentIndex } = normalizeQuizQuestions(component);
+    const normalized = normalizeQuizQuestions(component);
     const surface = el('div', 'l1-quiz l1-surface l1-interactive');
-    if (!questions.length) {
-      surface.appendChild(el('div', 'l1-error', 'quiz payload contains no questions'));
+    if (!normalized.ok) {
+      surface.dataset.quizStatus = 'invalid';
+      const rejection = el('div', 'l1-error l1-payload-rejected', 'quiz payload was rejected: ' + normalized.reason);
+      rejection.dataset.quizReason = normalized.reason;
+      surface.appendChild(rejection);
       return surface;
     }
+    const { questions, currentIndex } = normalized;
     const qs = quizState(component.id, questions.length, currentIndex);
     if (component.quizDeck && Number.isInteger(component.quizDeck.currentIndex)) {
       qs.index = clamp(component.quizDeck.currentIndex, 0, questions.length - 1);
@@ -1322,7 +1429,7 @@
     const top = el('div', 'l1-quiz-topline');
     const progress = el('div', 'l1-progress');
     const progressBar = el('span');
-    progressBar.style.width = `${((qs.index + 1) / questions.length) * 100}%`;
+    progressBar.style.width = `${quizProgressPercent(qs.index, questions.length)}%`;
     progress.appendChild(progressBar);
     top.appendChild(progress);
     top.appendChild(el('div', 'l1-quiz-count', `${qs.index + 1} / ${questions.length}`));
@@ -2048,16 +2155,77 @@
   }
   // </l1-table-edit-pure>
 
+  // <l1-table-guard-pure>
+  // #73/#237 table boundary: validate columns, rows, cell types/lengths and
+  // count caps before any toolbar/table DOM is built. Invalid payloads fail
+  // closed to one plain-text rejection notice (transparent, no panel/border).
+  const TABLE_MAX_COLUMNS = 32;
+  const TABLE_MAX_ROWS = 500;
+  const TABLE_MAX_CELLS = 4000;
+  const TABLE_MAX_CELL_CHARS = 4096;
+  const TABLE_MAX_COLUMN_CHARS = 512;
+  const TABLE_MAX_TITLE_CHARS = 160;
+
+  function tableIsRecord(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function tableInvalid(reason) {
+    return { ok: false, reason, columns: [], rows: [], sortable: true, editable: true, title: '' };
+  }
+
   function normalizeTable(component) {
-    const spec = isPlainObject(component.table) ? component.table : {};
+    const rootComponent = tableIsRecord(component) ? component : null;
+    if (!rootComponent) return tableInvalid('payload');
+    const raw = rootComponent.table;
+    if (raw === undefined || raw === null) return tableInvalid('payload');
+    if (!tableIsRecord(raw)) return tableInvalid('payload');
+    if (!Array.isArray(raw.columns)) return tableInvalid('columns');
+    if (raw.columns.length === 0 || raw.columns.length > TABLE_MAX_COLUMNS) return tableInvalid('columns');
+    const columns = [];
+    for (const column of raw.columns) {
+      if (typeof column !== 'string') return tableInvalid('column');
+      if (column.length > TABLE_MAX_COLUMN_CHARS) return tableInvalid('column-length');
+      columns.push(column);
+    }
+    if (raw.rows !== undefined && !Array.isArray(raw.rows)) return tableInvalid('rows');
+    const rawRows = Array.isArray(raw.rows) ? raw.rows : [];
+    if (rawRows.length > TABLE_MAX_ROWS) return tableInvalid('rows');
+    if (rawRows.length * columns.length > TABLE_MAX_CELLS) return tableInvalid('rows');
+    const rows = [];
+    for (const rawRow of rawRows) {
+      if (!Array.isArray(rawRow)) return tableInvalid('row');
+      if (rawRow.length > columns.length) return tableInvalid('row-width');
+      const row = [];
+      for (let index = 0; index < columns.length; index += 1) {
+        if (index >= rawRow.length) {
+          row.push('');
+          continue;
+        }
+        const cell = rawRow[index];
+        if (typeof cell !== 'string') return tableInvalid('cell');
+        if (cell.length > TABLE_MAX_CELL_CHARS) return tableInvalid('cell-length');
+        row.push(cell);
+      }
+      rows.push(row);
+    }
+    if (raw.sortable !== undefined && typeof raw.sortable !== 'boolean') return tableInvalid('flags');
+    if (raw.editable !== undefined && typeof raw.editable !== 'boolean') return tableInvalid('flags');
+    const rawTitle = raw.title !== undefined && raw.title !== null ? raw.title : rootComponent.content;
+    if (rawTitle !== undefined && rawTitle !== null && typeof rawTitle !== 'string') return tableInvalid('title');
+    const title = typeof rawTitle === 'string' ? rawTitle : '';
+    if (title.length > TABLE_MAX_TITLE_CHARS) return tableInvalid('title-length');
     return {
-      columns: (Array.isArray(spec.columns) ? spec.columns : []).map(String),
-      rows: (Array.isArray(spec.rows) ? spec.rows : []).map((row) => Array.isArray(row) ? row.map(String) : [String(row)]),
-      sortable: spec.sortable !== false,
-      editable: spec.editable !== false,
-      title: String(spec.title ?? component.content ?? ''),
+      ok: true,
+      reason: '',
+      columns,
+      rows,
+      sortable: raw.sortable !== false,
+      editable: raw.editable !== false,
+      title,
     };
   }
+  // </l1-table-guard-pure>
 
   function tableState(id) {
     let current = state.table.get(id);
@@ -2081,8 +2249,11 @@
   function renderTable(component) {
     const spec = normalizeTable(component);
     const wrap = el('div', 'l1-table-wrap l1-interactive l1-surface');
-    if (!spec.columns.length) {
-      wrap.appendChild(el('div', 'l1-error', 'table payload contains no columns'));
+    if (!spec.ok) {
+      wrap.dataset.tableStatus = 'invalid';
+      const rejection = el('div', 'l1-error l1-payload-rejected', 'table payload was rejected: ' + spec.reason);
+      rejection.dataset.tableReason = spec.reason;
+      wrap.appendChild(rejection);
       return wrap;
     }
     const ts = tableState(component.id);
@@ -3778,6 +3949,7 @@
 
   function clearComponents() {
     if (componentDrag) cancelComponentDrag();
+    if (inkState.blocks.length) inkDeactivate(true);
     spatialCloseFeedback();
     state.components.clear();
     state.quiz.clear();
@@ -3799,6 +3971,7 @@
 
   function renderAll() {
     if (componentDrag) cancelComponentDrag();
+    if (inkState.blocks.length) inkDeactivate(true);
     const components = [...state.components.values()];
     spatialCloseFeedback();
     disposeComponentObservers(root);
@@ -5349,14 +5522,78 @@
   // inserts a newline). Submit sends every uncommitted block as one
   // spatialInkPrompt; Esc removes the newest block.
   // -----------------------------------------------------------------------
+  const INK_MAX_TEXT_CHARS = 500;
   const inkState = {
     blocks: [], // {id, x, y, text, node, tsMs, hostHwnd}
     shift: false,
     ctrl: false,
+    composing: false,
+    listenersAttached: false,
     submitKey: 'enter', // issue #96: 'enter' (default) | 'ctrl_enter'
     hostHwnd: null,
     seq: 0,
   };
+
+  // #96/#237: while at least one ink block is live, a temporary window
+  // listener set covers Escape, window blur and an abnormal IME composition
+  // end. Every exit path (last undo, blur, IME interrupt, ink_deactivate,
+  // submit, clear_all, renderAll/unmount) removes all of them. No handler
+  // focuses, selects or captures pointer/keyboard events on a target node.
+  function inkOnWindowKeyDown(event) {
+    if (!inkState.blocks.length || event.key !== 'Escape') return;
+    if (event.cancelable) event.preventDefault();
+    if (typeof event.stopPropagation === 'function') event.stopPropagation();
+    inkUndoLast();
+  }
+
+  function inkOnWindowBlur() {
+    if (inkState.blocks.length) inkDeactivate(true);
+  }
+
+  function inkOnCompositionStart() {
+    if (inkState.blocks.length) inkState.composing = true;
+  }
+
+  function inkOnCompositionEnd() {
+    inkState.composing = false;
+    // An active spatial ink has no DOM editor: a composition ending here is an
+    // interrupted IME session. Fail closed instead of leaving a stale caret.
+    if (inkState.blocks.length) inkDeactivate(true);
+  }
+
+  function inkOnCompositionCancel() {
+    inkState.composing = false;
+    if (inkState.blocks.length) inkDeactivate(true);
+  }
+
+  function inkAttachWindowListeners() {
+    if (inkState.listenersAttached) return;
+    inkState.listenersAttached = true;
+    window.addEventListener('keydown', inkOnWindowKeyDown, true);
+    window.addEventListener('blur', inkOnWindowBlur);
+    window.addEventListener('compositionstart', inkOnCompositionStart, true);
+    window.addEventListener('compositionend', inkOnCompositionEnd, true);
+    window.addEventListener('compositioncancel', inkOnCompositionCancel, true);
+    root.dataset.inkActive = '1';
+  }
+
+  function inkDetachWindowListeners() {
+    if (!inkState.listenersAttached) return;
+    inkState.listenersAttached = false;
+    window.removeEventListener('keydown', inkOnWindowKeyDown, true);
+    window.removeEventListener('blur', inkOnWindowBlur);
+    window.removeEventListener('compositionstart', inkOnCompositionStart, true);
+    window.removeEventListener('compositionend', inkOnCompositionEnd, true);
+    window.removeEventListener('compositioncancel', inkOnCompositionCancel, true);
+    delete root.dataset.inkActive;
+  }
+
+  function inkResetTransientState() {
+    inkState.shift = false;
+    inkState.ctrl = false;
+    inkState.composing = false;
+    inkState.hostHwnd = null;
+  }
 
   const VK_CHAR_MAP = {
     186: [';', ':'], 187: ['=', '+'], 188: [',', '<'], 189: ['-', '_'], 190: ['.', '>'],
@@ -5430,6 +5667,7 @@
       hostHwnd,
     };
     inkState.blocks.push(block);
+    inkAttachWindowListeners();
     // Issue #96: announce block creation on the generic interaction channel so
     // the runtime can prewarm this anchor's 512x512 ROI before submit. Payload
     // fields are top-level (never nested under data), like component_moved.
@@ -5447,6 +5685,8 @@
       block.node.remove();
     }
     inkState.blocks = [];
+    inkDetachWindowListeners();
+    inkResetTransientState();
     if (notify) {
       post({ kind: 'ink_state', active: false });
     }
@@ -5488,7 +5728,12 @@
     }
     block.node.remove();
     if (inkState.blocks.length === 0) {
+      inkDetachWindowListeners();
+      inkResetTransientState();
       post({ kind: 'ink_state', active: false });
+    } else {
+      // The block uncovered by the undo becomes the active caret again.
+      inkState.blocks[inkState.blocks.length - 1].node.classList.remove('is-pending');
     }
   }
 
@@ -5517,7 +5762,7 @@
         // Ctrl+Enter submits; plain Enter is an intra-block newline (pre-wrap).
         const block = inkState.blocks[inkState.blocks.length - 1];
         if (!block) return;
-        if (block.text.length < 500) {
+        if (block.text.length < INK_MAX_TEXT_CHARS) {
           block.text += '\n';
           inkRenderBlock(block);
         }
@@ -5535,7 +5780,7 @@
       return;
     }
     const ch = vkToChar(vk, inkState.shift);
-    if (ch !== null && block.text.length < 500) {
+    if (ch !== null && block.text.length < INK_MAX_TEXT_CHARS) {
       block.text += ch;
       inkRenderBlock(block);
     }
@@ -5548,8 +5793,8 @@
     const text = typeof message.text === 'string' ? message.text : '';
     if (!text) return;
     const block = inkState.blocks[inkState.blocks.length - 1];
-    if (!block || block.text.length >= 500) return;
-    block.text += text.slice(0, 500 - block.text.length);
+    if (!block || block.text.length >= INK_MAX_TEXT_CHARS) return;
+    block.text += text.slice(0, INK_MAX_TEXT_CHARS - block.text.length);
     inkRenderBlock(block);
   }
 
