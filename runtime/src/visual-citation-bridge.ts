@@ -399,3 +399,6 @@ export function normalizeVisualCitationPayload(
     opticalBlend: record.opticalBlend === undefined ? true : record.opticalBlend,
   };
 }
+
+// Round91: pure L1 citation_focus interaction validation/normalization contract.
+export * from './citation-focus-contract.js';
