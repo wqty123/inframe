@@ -160,11 +160,7 @@ export class OverlaySurfaceManager {
   applyFast(op: PaintOp, nowTs: TimestampMs = Date.now()): void {
     switch (op.op) {
       case 'clear_all':
-        this.layers.clear();
-        this.streams.clear();
-        this.streamChunks.clear();
-        this.diagramChunks.clear();
-        this.nextExpiryTs = Infinity;
+        this.clearAllLayers();
         break;
       case 'remove':
         this.deleteLayer(op.id);
@@ -480,10 +476,23 @@ export class OverlaySurfaceManager {
   }
 
   clear(): void {
+    this.clearAllLayers();
+  }
+
+  /**
+   * Shared wholesale-removal path for `clear_all` / `clear()`. Pending TTL
+   * eviction ids are stale after a clear, so drop them; every layer removed here
+   * is reported through the eviction listener so derived graphs (spatial
+   * objects, table tracks) cannot keep ghosts after a clear.
+   */
+  private clearAllLayers(): void {
+    const clearedIds = [...this.layers.keys()];
     this.layers.clear();
     this.streams.clear();
     this.streamChunks.clear();
     this.diagramChunks.clear();
     this.nextExpiryTs = Infinity;
+    this.evictedIds.length = 0;
+    for (const id of clearedIds) this.evictionListener?.(id);
   }
 }
