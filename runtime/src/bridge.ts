@@ -68,6 +68,8 @@ import {
 } from './sla-budget.js';
 import {
   InMemorySpatialLayerFS,
+  isValidSpatialBranchName,
+  type SpatialCommitResult,
   type SpatialHostRef,
   type SpatialWorkspaceStatus,
 } from './spatial-layerfs.js';
@@ -1404,9 +1406,12 @@ export class InframeRuntime {
     }
   }
 
-  mountSpatialWorkspace(host: SpatialHostRef, branch?: string, nowTs = Date.now()): SpatialWorkspaceStatus {
+  mountSpatialWorkspace(host: SpatialHostRef, branch?: string, nowTs = Date.now()): SpatialWorkspaceStatus | null {
     const currentBranch = this.spatialBranch(host.hostKey);
     const selectedBranch = branch ?? currentBranch;
+    // #90/#114: reject an invalid/empty branch before clearing visible overlays or
+    // changing the active-branch pointer, so a malformed request cannot pollute main.
+    if (!isValidSpatialBranchName(selectedBranch)) return null;
     if (selectedBranch !== currentBranch) {
       const previous = this.spatialLayerFS.status(host.hostKey, currentBranch);
       for (const entry of previous?.entries ?? []) {
@@ -1420,8 +1425,10 @@ export class InframeRuntime {
     return status;
   }
 
-  commitSpatialWorkspace(hostKey = 'screen', branch?: string, label = 'spatial commit', nowTs = Date.now()) {
+  commitSpatialWorkspace(hostKey = 'screen', branch?: string, label = 'spatial commit', nowTs = Date.now()): SpatialCommitResult | null {
     const selectedBranch = branch ?? this.spatialBranch(hostKey);
+    // #90/#114: malformed branch names are rejected before a workspace can be allocated.
+    if (!isValidSpatialBranchName(selectedBranch)) return null;
     return this.spatialLayerFS.commit(hostKey, selectedBranch, label, nowTs);
   }
 
