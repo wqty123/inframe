@@ -106,7 +106,11 @@ pub fn route_tier_for_phase(phase: ChildSessionBackendPhase) -> ChildSessionRout
 /// Explicit opt-in flags for a child-session launch. `Default` is all false:
 /// nothing in this module ever opts in on the user's behalf.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// Round100: explicit opt-in is a closed wire shape. Missing/wrong-type fields are
+// already rejected by the derive; unknown fields must not be silently ignored by
+// the strict deserializer either (callers parse opt-ins via this type or via the
+// canonical camelCase fields).
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChildSessionLaunchOptIn {
     /// The user explicitly opted into launching a child session (and, when it is
     /// still off, into calling the separate `WTSEnableChildSessions` switch).
@@ -2388,4 +2392,204 @@ mod tests {
         assert!(!backend.shutdown("again"));
     }
 
+
+    #[test]
+    fn round100_opt_in_serde_is_strict_and_rejects_malformed_payloads() {
+        let good: ChildSessionLaunchOptIn = serde_json::from_value(serde_json::json!({
+            "childSession": true, "acceptUnverifiedSku": true
+        })).unwrap();
+        assert_eq!(good, ChildSessionLaunchOptIn { child_session: true, accept_unverified_sku: true });
+        let roundtrip: ChildSessionLaunchOptIn = serde_json::from_str(&serde_json::to_string(&good).unwrap()).unwrap();
+        assert_eq!(roundtrip, good);
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"childSession": true}),
+            serde_json::json!({"acceptUnverifiedSku": true}),
+            serde_json::json!({"childSession": 1, "acceptUnverifiedSku": true}),
+            serde_json::json!({"childSession": "true", "acceptUnverifiedSku": true}),
+            serde_json::json!({"childSession": true, "acceptUnverifiedSku": null}),
+            serde_json::json!({"childSession": true, "acceptUnverifiedSku": true, "extra": true}),
+            serde_json::json!({"child_session": true, "accept_unverified_sku": true}),
+            serde_json::json!({"childSession": true, "acceptUnverifiedSku": true, "force": 1}),
+        ] {
+            assert!(serde_json::from_value::<ChildSessionLaunchOptIn>(bad).is_err());
+        }
+        assert_eq!(ChildSessionLaunchOptIn::default(), ChildSessionLaunchOptIn { child_session: false, accept_unverified_sku: false });
+    }
+
+    #[test]
+    fn round100_stop_without_active_session_is_idempotent_and_never_touches_host_resources() {
+        let mut lifecycle = lifecycle_ready();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Ready);
+        assert_eq!(lifecycle.session_id(), None);
+        assert!(!lifecycle.host_resources_open());
+        let attempts = lifecycle.launch_attempts();
+        assert!(lifecycle.shutdown("stop before any launch"));
+        let stopped = lifecycle.status();
+        assert_eq!(stopped.phase, ChildSessionBackendPhase::Stopped);
+        assert_eq!(stopped.session_id, None);
+        assert!(!stopped.session_attached);
+        assert!(!stopped.transport_reachable);
+        assert_eq!(stopped.route, ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(stopped.launch_attempts, attempts);
+        assert!(!lifecycle.host_resources_open());
+        assert!(lifecycle.port().events.is_empty(), "no launch meant no host shutdown call");
+        assert!(!lifecycle.shutdown("duplicate stop"));
+        assert_eq!(lifecycle.status(), stopped, "duplicate stop is a state-free no-op");
+        assert!(lifecycle.port().events.is_empty());
+        assert_eq!(
+            lifecycle.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(lifecycle.status(), stopped);
+
+        // Pure backend with no active session: stop is a terminal transition once,
+        // then repeated stop/shutdown are false and byte-for-byte state-free.
+        let mut backend = ChildSessionBackend::from_classification(&classification(ChildSessionCapability::ProbeOnly));
+        assert_eq!(backend.phase(), ChildSessionBackendPhase::Disabled);
+        let before = backend.status();
+        assert_eq!(before.session_attached, false);
+        assert!(backend.stop("stop with no active child session"));
+        let stopped = backend.status();
+        assert_eq!(stopped.phase, ChildSessionBackendPhase::Stopped);
+        assert_eq!(stopped.session_id, None);
+        assert_eq!(stopped.route, ChildSessionRouteTier::MainSessionUia);
+        assert_eq!(stopped.launch_attempts, before.launch_attempts);
+        assert_eq!(stopped.child_sessions_enabled, before.child_sessions_enabled);
+        assert!(!backend.stop("repeat stop"));
+        assert_eq!(backend.status(), stopped);
+        assert!(!backend.shutdown("repeat shutdown"));
+        assert_eq!(backend.status(), stopped);
+        assert_eq!(
+            backend.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(backend.status(), stopped);
+    }
+
+    #[test]
+    fn round100_duplicate_request_launch_and_rejected_attach_preserve_exact_state() {
+        let mut backend = ready_backend();
+        let ready = backend.status();
+        assert_eq!(
+            backend.request_launch(ChildSessionLaunchOptIn::default()).unwrap_err().code,
+            LaunchGateCode::OptInRequired
+        );
+        assert_eq!(backend.status(), ready, "denied opt-in mutates nothing");
+        backend.request_launch(launch_opt_in()).unwrap();
+        let launching = backend.status();
+        assert_eq!(launching.phase, ChildSessionBackendPhase::Launching);
+        assert_eq!(launching.launch_attempts, 1);
+        for opt_in in [
+            launch_opt_in(),
+            ChildSessionLaunchOptIn::default(),
+            ChildSessionLaunchOptIn { child_session: false, accept_unverified_sku: true },
+            ChildSessionLaunchOptIn { child_session: true, accept_unverified_sku: true },
+        ] {
+            assert_eq!(backend.request_launch(opt_in).unwrap_err().code, LaunchGateCode::InvalidPhase);
+            assert_eq!(backend.status(), launching, "duplicate launch leaves state/attempts untouched");
+        }
+        let rejected_id = 0xDEAD_BEEF;
+        let error = backend.on_session_attached(SessionAttachEvidence {
+            session_id: rejected_id, active: false, new_since_launch: true,
+        }).unwrap_err();
+        assert_eq!(error.code, LaunchGateCode::InvalidAttachEvidence);
+        assert_eq!(backend.status(), launching);
+        assert_eq!(backend.session_id(), None);
+        assert!(!serde_json::to_string(&error).unwrap().contains(&rejected_id.to_string()),
+            "rejection must not echo/leak the rejected session identifier");
+        assert_eq!(
+            backend.on_session_attached(SessionAttachEvidence { session_id: 0, active: true, new_since_launch: true })
+                .unwrap_err().code,
+            LaunchGateCode::InvalidSessionId
+        );
+        assert_eq!(backend.status(), launching);
+        // A valid attach still succeeds after rejected evidence (not left half-init'd),
+        // and duplicate launch in Active is still rejected without mutation.
+        backend.on_session_attached(attach_evidence(7)).unwrap();
+        let active = backend.status();
+        assert_eq!(active.phase, ChildSessionBackendPhase::Active);
+        assert_eq!(active.session_id, Some(7));
+        assert_eq!(
+            backend.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::InvalidPhase
+        );
+        assert_eq!(backend.status(), active);
+        let wire = serde_json::to_value(&active).unwrap();
+        assert!(wire.get("handle").is_none() && wire.get("rawHandle").is_none());
+    }
+
+    #[test]
+    fn round100_lifecycle_rejected_attach_keeps_launch_clean_and_recoverable() {
+        let mut lifecycle = lifecycle_ready();
+        lifecycle.record_transport_probe(true).unwrap();
+        lifecycle.request_launch(launch_opt_in()).unwrap();
+        let launching = lifecycle.status();
+        assert!(lifecycle.host_resources_open());
+        assert_eq!(lifecycle.port().events, vec!["launch"]);
+        assert_eq!(
+            lifecycle.on_session_attached(SessionAttachEvidence { session_id: 0, active: true, new_since_launch: true })
+                .unwrap_err().code,
+            LaunchGateCode::InvalidSessionId
+        );
+        assert_eq!(lifecycle.status(), launching);
+        assert!(lifecycle.host_resources_open());
+        assert_eq!(lifecycle.port().events, vec!["launch"], "rejected evidence must not clean the in-flight host behind the caller's back");
+        assert_eq!(lifecycle.port().count("shutdown"), 0);
+        assert_eq!(
+            lifecycle.on_session_attached(SessionAttachEvidence { session_id: 44, active: false, new_since_launch: true })
+                .unwrap_err().code,
+            LaunchGateCode::InvalidAttachEvidence
+        );
+        assert_eq!(lifecycle.status(), launching);
+        lifecycle.on_session_attached(attach_evidence(7)).unwrap();
+        assert_eq!(lifecycle.phase(), ChildSessionBackendPhase::Active);
+        assert_eq!(lifecycle.port().events, vec!["launch"]);
+        assert!(lifecycle.host_resources_open());
+    }
+
+    #[test]
+    fn round100_failed_reprobe_and_still_disabled_are_closed_consistent_states() {
+        let mut unsupported = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::ProbeOnly),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::Unsupported)),
+        );
+        assert_eq!(
+            unsupported.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::UnsupportedHost
+        );
+        assert_eq!(unsupported.phase(), ChildSessionBackendPhase::Unsupported);
+        assert!(!unsupported.host_resources_open());
+        assert_eq!(unsupported.port().events, vec!["enable", "reprobe"]);
+        // The failed reprobe result stays terminal/fail-closed: retries never call
+        // the port again and never reach launch or cleanup.
+        assert_eq!(
+            unsupported.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::UnsupportedHost
+        );
+        assert_eq!(
+            unsupported.request_launch(ChildSessionLaunchOptIn { child_session: true, accept_unverified_sku: true })
+                .unwrap_err().code,
+            LaunchGateCode::UnsupportedHost
+        );
+        assert_eq!(unsupported.port().events, vec!["enable", "reprobe"]);
+        assert!(!unsupported.host_resources_open());
+
+        let mut still_disabled = ChildSessionLifecycle::new(
+            &classification(ChildSessionCapability::ProbeOnly),
+            RecordingLifecyclePort::new(classification(ChildSessionCapability::ProbeOnly)),
+        );
+        assert_eq!(
+            still_disabled.enable_with_opt_in(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::ChildSessionsDisabled
+        );
+        assert_eq!(still_disabled.phase(), ChildSessionBackendPhase::Disabled);
+        assert_eq!(still_disabled.port().events, vec!["enable", "reprobe"]);
+        assert_eq!(
+            still_disabled.request_launch(launch_opt_in()).unwrap_err().code,
+            LaunchGateCode::ChildSessionsDisabled
+        );
+        assert_eq!(still_disabled.port().events, vec!["enable", "reprobe"]);
+        assert!(!still_disabled.host_resources_open());
+    }
 }
