@@ -1139,6 +1139,12 @@ impl Layer1Daemon {
     ) -> RpcResponse {
         #[cfg(not(windows))]
         let _ = client_id;
+        // Round101: fail closed before every method handler/side effect when the
+        // envelope is not JSON-RPC 2.0 or has no numeric id. The pipe loop also
+        // checks this before its special routes; direct callers get the same gate.
+        if let Some(rejection) = request_envelope_rejection(request) {
+            return rejection;
+        }
         let id = request.id.unwrap_or(0);
         if matches!(
             request.method.as_str(),
@@ -2094,7 +2100,7 @@ impl Layer1Daemon {
                 let _ = shutdown.send(true);
                 RpcResponse::ok(id, serde_json::json!({"ok": true}))
             }
-            method => RpcResponse::err(id, -32601, format!("method not found: {method}")),
+            method => method_not_found_response(id, method),
         }
     }
 
@@ -2112,6 +2118,9 @@ impl Layer1Daemon {
         shutdown: &tokio::sync::watch::Sender<bool>,
         client_id: u64,
     ) -> RpcResponse {
+        if let Some(rejection) = request_envelope_rejection(request) {
+            return rejection;
+        }
         if request.method == "layer1.documentText" {
             return handle_document_text_async(request).await;
         }
@@ -2512,6 +2521,59 @@ pub fn parse_request(line: &str) -> Result<RpcRequest, serde_json::Error> {
     serde_json::from_str(line)
 }
 
+/// Round101: envelope validation that happens BEFORE any method dispatch or
+/// side effect. Syntactic JSON is not enough: this control pipe correlates every
+/// reply by numeric id and only speaks JSON-RPC 2.0. A missing id (a JSON-RPC
+/// notification) or any other `jsonrpc` version must never reach a handler or
+/// one of the dispatcher's special routes (trackProcess/act.commit/documentText).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestEnvelopeViolation {
+    UnsupportedJsonRpcVersion,
+    MissingId,
+}
+
+impl RequestEnvelopeViolation {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedJsonRpcVersion => {
+                "invalid request: jsonrpc must be exactly \"2.0\""
+            }
+            Self::MissingId => {
+                "invalid request: an explicit numeric id is required (notifications are not accepted on the control pipe)"
+            }
+        }
+    }
+}
+
+fn request_envelope_violation(request: &RpcRequest) -> Option<RequestEnvelopeViolation> {
+    if request.jsonrpc != "2.0" {
+        Some(RequestEnvelopeViolation::UnsupportedJsonRpcVersion)
+    } else if request.id.is_none() {
+        Some(RequestEnvelopeViolation::MissingId)
+    } else {
+        None
+    }
+}
+
+/// Structured JSON-RPC `Invalid Request` (-32600) rejection for an envelope that
+/// failed validation. Valid requests return None without allocating. Error
+/// responses use only fixed text and, when it was explicitly supplied, the
+/// request's own id; no untrusted payload is reflected.
+fn request_envelope_rejection(request: &RpcRequest) -> Option<RpcResponse> {
+    let violation = request_envelope_violation(request)?;
+    Some(RpcResponse::err(
+        request.id.unwrap_or(0),
+        -32600,
+        violation.message(),
+    ))
+}
+
+/// Round101: one structured error shape for unknown methods. Kept separate from
+/// the big dispatch match so pure tests can prove the code/id without a daemon.
+fn method_not_found_response(id: u64, method: &str) -> RpcResponse {
+    RpcResponse::err(id, -32601, format!("method not found: {method}"))
+}
+
 /// Shared async implementation of `layer1.documentText`: resolves the local PDF path
 /// from `path` or a document `uri`, then runs cached extraction on the blocking pool.
 async fn handle_document_text_async(request: &RpcRequest) -> RpcResponse {
@@ -2577,6 +2639,107 @@ mod tests {
         assert_eq!(decoded.method, METHOD_PAINT);
         let response = RpcResponse::ok(3, serde_json::json!({"ok":true}));
         assert!(encode_response(&response).unwrap().contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn round101_request_envelope_requires_jsonrpc_2_0_and_numeric_id_before_dispatch() {
+        let valid = RpcRequest::new(19, METHOD_PAINT, serde_json::json!({"op": "clear_all"}));
+        assert_eq!(request_envelope_violation(&valid), None);
+        assert!(request_envelope_rejection(&valid).is_none());
+
+        // Syntactically valid JSON without an id is a notification-shaped packet;
+        // this control pipe requires an explicit numeric id and must reject it
+        // before any dispatch (including act.commit/documentText/trackProcess).
+        let missing_id = parse_request(
+            r#"{"jsonrpc":"2.0","method":"layer1.paint","params":{"op":"clear_all"}}"#,
+        ).unwrap();
+        assert_eq!(missing_id.id, None);
+        assert_eq!(request_envelope_violation(&missing_id), Some(RequestEnvelopeViolation::MissingId));
+        let rejection = request_envelope_rejection(&missing_id).expect("missing id is rejected");
+        let wire = response_wire_json(&rejection);
+        assert_eq!(wire["id"], 0);
+        assert_eq!(wire["error"]["code"], -32600);
+        assert!(wire["error"]["message"].as_str().unwrap().contains("id"));
+        assert!(wire.get("result").is_none());
+
+        // JSON null id is deserialized as absent and is rejected the same way.
+        let null_id = parse_request(
+            r#"{"jsonrpc":"2.0","id":null,"method":"layer1.paint","params":{"op":"clear_all"}}"#,
+        ).unwrap();
+        assert_eq!(null_id.id, None);
+        assert_eq!(request_envelope_violation(&null_id), Some(RequestEnvelopeViolation::MissingId));
+
+        // Wrong jsonrpc versions and empty/other strings are invalid requests,
+        // not a reason to dispatch a side-effectful method with a matching id.
+        let mut wrong_version = valid.clone();
+        wrong_version.jsonrpc = "1.0".into();
+        assert_eq!(request_envelope_violation(&wrong_version), Some(RequestEnvelopeViolation::UnsupportedJsonRpcVersion));
+        let rejection = request_envelope_rejection(&wrong_version).unwrap();
+        let wire = response_wire_json(&rejection);
+        assert_eq!(wire["id"], 19);
+        assert_eq!(wire["error"]["code"], -32600);
+        assert!(!wire["error"]["message"].as_str().unwrap().contains("1.0"));
+        wrong_version.jsonrpc = String::new();
+        assert_eq!(request_envelope_violation(&wrong_version), Some(RequestEnvelopeViolation::UnsupportedJsonRpcVersion));
+
+        // The same envelope rejection applies before every early special branch:
+        // a missing id / wrong version cannot reach trackProcess, act.commit,
+        // documentText or the shutdown RPC side effects.
+        for method in ["layer1.trackProcess", "layer1.act.commit", "layer1.documentText", METHOD_SHUTDOWN] {
+            let raw = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}");
+            let request = parse_request(&raw).unwrap();
+            assert!(request.id.is_none());
+            let rejection = request_envelope_rejection(&request).expect("special method without id must be rejected");
+            assert_eq!(rejection.error.expect("invalid request error").code, -32600);
+            let wrong_version_request = RpcRequest { jsonrpc: "1.0".into(), id: Some(33), method: method.into(), params: serde_json::json!({}) };
+            assert!(request_envelope_rejection(&wrong_version_request).is_some());
+        }
+
+        // Non-numeric/missing-type ids fail at JSON deserialization; both that and
+        // the explicit envelope errors are structured non-result responses.
+        assert!(parse_request(r#"{"jsonrpc":"2.0","id":"abc","method":"layer1.paint"}"#).is_err());
+        assert!(parse_request(r#"{"jsonrpc":"2.0","id":false,"method":"layer1.paint"}"#).is_err());
+        assert!(parse_request(r#"{"id":1,"method":"layer1.paint"}"#).is_err());
+        assert!(parse_request(r#"{"jsonrpc":2.0,"id":1,"method":"layer1.paint"}"#).is_err());
+    }
+
+    #[test]
+    fn round101_parse_errors_are_structured_and_do_not_echo_untrusted_payload() {
+        let marker = "round101-secret-marker-do-not-reflect";
+        let truncated = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"layer1.paint\",\"params\":{{\"content\":\"{marker}\"}}"
+        );
+        let error = parse_request(&truncated).unwrap_err();
+        let response = RpcResponse::err(0, -32700, format!("parse error: {error}"));
+        let wire = response_wire_json(&response);
+        assert_eq!(wire["id"], 0);
+        assert_eq!(wire["error"]["code"], -32700);
+        assert!(wire.get("result").is_none());
+        let encoded = encode_response(&response).unwrap();
+        assert!(!encoded.contains(marker), "parse diagnostics must not echo the raw payload");
+        assert!(!encoded.contains("layer1.paint"));
+
+        // An unescaped control byte inside a JSON string is rejected by the JSON
+        // lexer; an escaped NUL remains an ordinary unknown method string (escaped
+        // again on serialization), never a panic.
+        let raw_control = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bad{}method\"}}", '\u{0001}');
+        assert!(parse_request(&raw_control).is_err());
+        let escaped_control = parse_request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"bad\u0000method"}"#,
+        ).unwrap();
+        assert!(escaped_control.method.contains('\u{0}'));
+        let response = method_not_found_response(escaped_control.id.unwrap(), &escaped_control.method);
+        let encoded = encode_response(&response).unwrap();
+        assert!(encoded.contains("\\u0000"), "control chars are JSON-escaped on the wire");
+        assert!(serde_json::from_str::<Value>(&encoded).is_ok());
+
+        let unknown = method_not_found_response(77, "layer1.notARealMethod");
+        let wire = response_wire_json(&unknown);
+        assert_eq!(wire["id"], 77);
+        assert_eq!(wire["error"]["code"], -32601);
+        assert!(wire["error"]["message"].as_str().unwrap().contains("layer1.notARealMethod"));
+        assert!(wire.get("result").is_none());
+        assert!(wire.get("error").unwrap().get("data").is_none());
     }
 
     fn assert_ok_serialized_matches_legacy<T: Serialize + ?Sized>(
@@ -4155,6 +4318,12 @@ mod platform {
         InvalidUtf8,
     }
 
+    /// Round101: fixed structured response for a frame that is not valid UTF-8.
+    /// It carries no id and never reflects or logs the malformed bytes.
+    fn invalid_utf8_frame_response() -> RpcResponse {
+        RpcResponse::err(0, -32700, "parse error: IPC request frame is not valid UTF-8")
+    }
+
     /// Reads one `\n`-terminated line with a hard byte cap (issue #112). Unlike
     /// `Lines::next_line`, an endless line can never grow the buffer past
     /// [`MAX_IPC_LINE_BYTES`]: once the cap would be exceeded the caller gets
@@ -4304,6 +4473,12 @@ mod platform {
                     ));
                 }
                 BoundedLine::InvalidUtf8 => {
+                    // Round101: report a structured parse error before dropping, using
+                    // fixed text and no id (the invalid frame cannot provide one). Never
+                    // echo the malformed bytes into the response or any log payload.
+                    let response = invalid_utf8_frame_response();
+                    let mut writer = write_half.lock().await;
+                    let _ = write_response_line(&mut writer, &response, Duration::from_secs(1)).await;
                     return Err("IPC request line is not valid UTF-8; dropped client".into());
                 }
                 BoundedLine::Line(line) => line,
@@ -4319,7 +4494,12 @@ mod platform {
                 .map_err(|err| format!("IPC parser join failed: {err}"))?;
             let response = match parsed {
                 Ok(request) => {
-                    if request.method == TRACK_PROCESS_METHOD {
+                    if let Some(rejection) = request_envelope_rejection(&request) {
+                        // Round101: reject a missing/non-numeric id or wrong jsonrpc
+                        // version before TRACK_PROCESS/act.commit/documentText special
+                        // routes or any other dispatch can run a side effect.
+                        rejection
+                    } else if request.method == TRACK_PROCESS_METHOD {
                         track_process_response(&request, child_job.as_deref())
                     } else if request.method == METHOD_ACT_COMMIT {
                         // Long text injection runs inside commit for seconds at a time.
@@ -4427,6 +4607,57 @@ mod platform {
                 read_line_bounded(&mut reader).await.unwrap(),
                 BoundedLine::InvalidUtf8
             ));
+        }
+
+        #[tokio::test]
+        async fn round101_bounded_reader_handles_blank_crlf_eof_truncated_json_and_invalid_utf8() {
+            let data: &[u8] = b"\n\r\n  \t\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}";
+            let mut reader = BufReader::new(data);
+            for _ in 0..3 {
+                match read_line_bounded(&mut reader).await.unwrap() {
+                    BoundedLine::Line(line) => assert!(line.trim().is_empty()),
+                    _ => panic!("expected a blank frame"),
+                }
+            }
+            // EOF terminates a final unterminated line and returns it as a frame;
+            // the next read is a clean Eof (no retained partial buffer).
+            match read_line_bounded(&mut reader).await.unwrap() {
+                BoundedLine::Line(line) => {
+                    assert_eq!(line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}");
+                    assert!(parse_request(&line).is_ok());
+                }
+                _ => panic!("expected final unterminated line before EOF"),
+            }
+            assert!(matches!(read_line_bounded(&mut reader).await.unwrap(), BoundedLine::Eof));
+
+            // Truncated JSON at EOF is delivered to the parser, which rejects it as
+            // a structured parse error rather than waiting forever or panicking.
+            let mut reader = BufReader::new(&b"{\"jsonrpc\":\"2.0\""[..]);
+            match read_line_bounded(&mut reader).await.unwrap() {
+                BoundedLine::Line(line) => assert!(parse_request(&line).is_err()),
+                _ => panic!("expected truncated final frame"),
+            }
+            assert!(matches!(read_line_bounded(&mut reader).await.unwrap(), BoundedLine::Eof));
+
+            // Invalid UTF-8 is classified before String/JSON construction, both
+            // terminated and as an unterminated final read; it must never panic.
+            let terminated: &[u8] = &[b'{', 0xff, b'}', b'\n'];
+            let mut reader = BufReader::new(terminated);
+            assert!(matches!(read_line_bounded(&mut reader).await.unwrap(), BoundedLine::InvalidUtf8));
+            let unterminated: &[u8] = &[0xc3];
+            let mut reader = BufReader::new(unterminated);
+            assert!(matches!(read_line_bounded(&mut reader).await.unwrap(), BoundedLine::InvalidUtf8));
+            let mut empty = BufReader::new(&b""[..]);
+            assert!(matches!(read_line_bounded(&mut empty).await.unwrap(), BoundedLine::Eof));
+
+            // The invalid-UTF-8 path gets a fixed structured JSON-RPC parse error
+            // with id 0 and never echoes the malformed bytes.
+            let response = invalid_utf8_frame_response();
+            let wire = serde_json::to_value(&response).unwrap();
+            assert_eq!(wire["id"], 0);
+            assert_eq!(wire["error"]["code"], -32700);
+            assert!(wire["error"]["message"].as_str().unwrap().contains("UTF-8"));
+            assert!(wire.get("result").is_none());
         }
 
         #[test]
