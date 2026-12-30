@@ -1542,11 +1542,49 @@
     }
     return { ok: true, reason: '', questions, currentIndex };
   }
+  function quizKeyboardOptionIndex(key, optionCount) {
+    if (typeof key !== 'string' || key.length !== 1) return -1;
+    const count = Number(optionCount);
+    if (!Number.isFinite(count) || count <= 0) return -1;
+    let index = -1;
+    if (key >= '1' && key <= '9') index = key.charCodeAt(0) - 49;
+    else if (key === '0') index = 9;
+    else if (/^[a-z]$/i.test(key)) index = key.toLowerCase().charCodeAt(0) - 97;
+    return index >= 0 && index < Math.floor(count) ? index : -1;
+  }
+
+  // Selection ids are option-id references, never numeric or array indices. Drop
+  // stale/forged/duplicate ids before the state is used for rendering or scoring.
+  function pruneQuizSelectionState(qs, question) {
+    if (!qs || !quizIsRecord(question) || !Array.isArray(question.options)) return [];
+    if (!qs.selections || typeof qs.selections.get !== 'function' || typeof qs.selections.set !== 'function') return [];
+    const valid = new Set();
+    for (const option of question.options) {
+      if (quizIsRecord(option) && typeof option.id === 'string' && option.id) valid.add(option.id);
+    }
+    const raw = qs.selections.get(question.id);
+    if (raw === undefined) return [];
+    const cleaned = [];
+    const seen = new Set();
+    if (Array.isArray(raw)) {
+      for (const id of raw) {
+        if (typeof id === 'string' && valid.has(id) && !seen.has(id)) {
+          seen.add(id);
+          cleaned.push(id);
+        }
+      }
+    }
+    if (!Array.isArray(raw) || cleaned.length !== raw.length
+      || cleaned.some((value, index) => value !== raw[index])) {
+      qs.selections.set(question.id, cleaned);
+    }
+    return cleaned;
+  }
   // </l1-quiz-guard-pure>
 
   function quizState(id, questionCount, initialIndex) {
     let current = state.quiz.get(id);
-    if (!current) {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
       current = {
         index: initialIndex,
         selections: new Map(),
@@ -1555,6 +1593,21 @@
         score: { good: 0, bad: 0 },
       };
       state.quiz.set(id, current);
+    }
+    if (!current.selections || typeof current.selections.get !== 'function'
+      || typeof current.selections.set !== 'function' || typeof current.selections.delete !== 'function') {
+      current.selections = new Map();
+    }
+    if (!current.submitted || typeof current.submitted.get !== 'function'
+      || typeof current.submitted.set !== 'function' || typeof current.submitted.delete !== 'function') {
+      current.submitted = new Map();
+    }
+    if (!current.hints || typeof current.hints.has !== 'function'
+      || typeof current.hints.add !== 'function' || typeof current.hints.delete !== 'function') {
+      current.hints = new Set();
+    }
+    for (const [key, value] of [...current.submitted]) {
+      if (!quizIsRecord(value)) current.submitted.delete(key);
     }
     if (!Number.isFinite(Number(current.index))) current.index = initialIndex;
     current.index = clamp(Math.trunc(Number(current.index) || 0), 0, Math.max(0, questionCount - 1));
@@ -1577,9 +1630,12 @@
   }
 
   function submitQuiz(component, question, questionIndex) {
-    const qs = quizState(component.id, 1, 0);
-    if (qs.submitted.get(question.id)) return;
-    const selected = qs.selections.get(question.id) ?? [];
+    // Keep the deck's clamped current question; using a synthetic count of 1
+    // here used to snap every multi-question submit back to the first question.
+    const submittedIndex = Number.isFinite(Number(questionIndex)) ? Math.max(0, Math.trunc(Number(questionIndex))) : 0;
+    const qs = quizState(component.id, Math.max(1, submittedIndex + 1), submittedIndex);
+    if (qs.submitted.has(question.id)) return;
+    const selected = pruneQuizSelectionState(qs, question);
     let correct;
     if (question.correctIds) {
       correct = sameSelection(selected, question.correctIds);
@@ -1601,6 +1657,10 @@
     const surface = el('div', 'l1-quiz l1-surface l1-interactive');
     if (!normalized.ok) {
       surface.dataset.quizStatus = 'invalid';
+      if (typeof state !== 'undefined' && state && state.quiz && typeof state.quiz.delete === 'function'
+        && component && component.id !== undefined) {
+        state.quiz.delete(String(component.id));
+      }
       const rejection = el('div', 'l1-error l1-payload-rejected', 'quiz payload was rejected: ' + normalized.reason);
       rejection.dataset.quizReason = normalized.reason;
       surface.appendChild(rejection);
@@ -1608,12 +1668,70 @@
     }
     const { questions, currentIndex } = normalized;
     const qs = quizState(component.id, questions.length, currentIndex);
+    const questionIds = new Set(questions.map((item) => item.id));
+    for (const key of [...qs.selections.keys()]) if (!questionIds.has(key)) qs.selections.delete(key);
+    for (const key of [...qs.submitted.keys()]) if (!questionIds.has(key)) qs.submitted.delete(key);
+    for (const key of [...qs.hints]) if (!questionIds.has(key)) qs.hints.delete(key);
     if (component.quizDeck && Number.isInteger(component.quizDeck.currentIndex)) {
-      qs.index = clamp(component.quizDeck.currentIndex, 0, questions.length - 1);
+      const incomingDeckIndex = component.quizDeck.currentIndex;
+      if (qs.deckIndex !== incomingDeckIndex) {
+        qs.index = clamp(incomingDeckIndex, 0, questions.length - 1);
+        qs.deckIndex = incomingDeckIndex;
+      }
+    } else if (component.quizDeck) {
+      qs.deckIndex = undefined;
     }
     const question = questions[qs.index];
+    for (const item of questions) pruneQuizSelectionState(qs, item);
     const submitted = qs.submitted.get(question.id);
-    const selected = new Set(qs.selections.get(question.id) ?? []);
+    const selected = new Set(pruneQuizSelectionState(qs, question));
+
+    const quizListeners = [];
+    const listen = (node, type, handler) => {
+      if (!node || typeof node.addEventListener !== 'function') return;
+      node.addEventListener(type, handler);
+      quizListeners.push({ node, type, handler });
+    };
+    const disposeQuizListeners = () => {
+      for (const entry of quizListeners) {
+        try {
+          if (typeof entry.node.removeEventListener === 'function') entry.node.removeEventListener(entry.type, entry.handler);
+        } catch {}
+      }
+      quizListeners.length = 0;
+      if (surface.__l1Dispose === disposeQuizListeners) surface.__l1Dispose = null;
+    };
+    surface.__l1Dispose = disposeQuizListeners;
+
+    const chooseOption = (option) => {
+      if (!option || qs.submitted.has(question.id)) return;
+      const current = new Set(pruneQuizSelectionState(qs, question));
+      if (question.multiSelect) {
+        if (current.has(option.id)) current.delete(option.id);
+        else current.add(option.id);
+      } else {
+        current.clear();
+        current.add(option.id);
+      }
+      qs.selections.set(question.id, [...current]);
+      sendUiEvent(component.id, question.multiSelect ? 'quiz_toggle_option' : 'quiz_select_option', {
+        selectedIds: [...current],
+        questionId: question.id,
+        questionIndex: qs.index,
+        optionId: option.id,
+      });
+      if (question.instantFeedback && !question.multiSelect) submitQuiz(component, question, qs.index);
+      refreshComponent(component.id);
+    };
+
+    const goToQuestion = (targetIndex, action) => {
+      const requested = Number.isFinite(Number(targetIndex)) ? Math.trunc(Number(targetIndex)) : qs.index;
+      const bounded = clamp(requested, 0, questions.length - 1);
+      if (bounded === qs.index) return;
+      qs.index = bounded;
+      sendUiEvent(component.id, action, { questionIndex: qs.index });
+      refreshComponent(component.id);
+    };
 
     const top = el('div', 'l1-quiz-topline');
     const progress = el('div', 'l1-progress');
@@ -1648,25 +1766,12 @@
         if (question.correctIds.includes(option.id)) optionButton.classList.add('is-correct');
         else if (selected.has(option.id)) optionButton.classList.add('is-incorrect');
       }
-      optionButton.addEventListener('click', () => {
-        const current = new Set(qs.selections.get(question.id) ?? []);
-        if (question.multiSelect) {
-          if (current.has(option.id)) current.delete(option.id);
-          else current.add(option.id);
-        } else {
-          current.clear();
-          current.add(option.id);
-        }
-        qs.selections.set(question.id, [...current]);
-        sendUiEvent(component.id, question.multiSelect ? 'quiz_toggle_option' : 'quiz_select_option', {
-          selectedIds: [...current],
-          questionId: question.id,
-          questionIndex: qs.index,
-          optionId: option.id,
-        });
-        if (question.instantFeedback && !question.multiSelect) submitQuiz(component, question, qs.index);
-        refreshComponent(component.id);
-      });
+      optionButton.setAttribute('aria-pressed', selected.has(option.id) ? 'true' : 'false');
+      if (submitted) {
+        optionButton.disabled = true;
+      } else {
+        listen(optionButton, 'click', () => chooseOption(option));
+      }
       optionsNode.appendChild(optionButton);
     });
     main.appendChild(optionsNode);
@@ -1679,6 +1784,7 @@
     }
 
     const feedback = el('div', 'l1-quiz-feedback');
+    feedback.setAttribute('aria-live', 'polite');
     if (submitted) {
       if (submitted.correct === true) {
         feedback.classList.add('good');
@@ -1699,16 +1805,8 @@
     prev.type = next.type = 'button';
     prev.disabled = qs.index === 0;
     next.disabled = qs.index >= questions.length - 1;
-    prev.addEventListener('click', () => {
-      qs.index = Math.max(0, qs.index - 1);
-      sendUiEvent(component.id, 'quiz_previous', { questionIndex: qs.index });
-      refreshComponent(component.id);
-    });
-    next.addEventListener('click', () => {
-      qs.index = Math.min(questions.length - 1, qs.index + 1);
-      sendUiEvent(component.id, 'quiz_next', { questionIndex: qs.index });
-      refreshComponent(component.id);
-    });
+    listen(prev, 'click', () => goToQuestion(qs.index - 1, 'quiz_previous'));
+    listen(next, 'click', () => goToQuestion(qs.index + 1, 'quiz_next'));
     nav.append(prev, next);
     actions.appendChild(nav);
 
@@ -1716,7 +1814,7 @@
     if (question.hint) {
       const hintButton = hit(el('button', 'l1-hint-toggle', qs.hints.has(question.id) ? '提示 ∧' : '提示 ∨'), 'quiz_toggle_hint', `${question.id}:hint`);
       hintButton.type = 'button';
-      hintButton.addEventListener('click', () => {
+      listen(hintButton, 'click', () => {
         if (qs.hints.has(question.id)) qs.hints.delete(question.id);
         else qs.hints.add(question.id);
         sendUiEvent(component.id, 'quiz_toggle_hint', { questionId: question.id, expanded: qs.hints.has(question.id) });
@@ -1728,7 +1826,8 @@
       const submit = hit(el('button', 'l1-submit', submitted ? '已提交' : '提交'), 'quiz_submit', `${question.id}:submit`);
       submit.type = 'button';
       submit.disabled = Boolean(submitted) || selected.size === 0;
-      submit.addEventListener('click', () => {
+      listen(submit, 'click', () => {
+        if (submitted || qs.submitted.has(question.id)) return;
         submitQuiz(component, question, qs.index);
         refreshComponent(component.id);
       });
@@ -1736,6 +1835,25 @@
     }
     actions.appendChild(right);
     surface.appendChild(actions);
+
+    // Keyboard shortcuts are scoped to the quiz surface (never a window/global
+    // listener and never a focus() call). Letter/digit selection is bounded by
+    // the current option count; arrows use the same clamped nav path as clicks.
+    listen(surface, 'keydown', (event) => {
+      if (!event || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        const target = qs.index + (event.key === 'ArrowLeft' ? -1 : 1);
+        if (target < 0 || target >= questions.length) return;
+        event.preventDefault();
+        goToQuestion(target, event.key === 'ArrowLeft' ? 'quiz_previous' : 'quiz_next');
+        return;
+      }
+      if (event.repeat || qs.submitted.has(question.id)) return;
+      const shortcut = quizKeyboardOptionIndex(event.key, question.options.length);
+      if (shortcut < 0) return;
+      event.preventDefault();
+      chooseOption(question.options[shortcut]);
+    });
     return surface;
   }
 
