@@ -14,6 +14,26 @@ use std::sync::Arc;
 /// boundary exact (no floating-point rounding).
 pub const DIRTY_COPY_THRESHOLD_PERCENT: u128 = 40;
 
+/// Round106: reject impossible/oversized window frames before the pool tries
+/// to allocate `width * height * 4` bytes. 512 MiB covers 8K and multi-4K
+/// windows while closing the debug-overflow/OOM path for malformed sizes.
+pub const MAX_CAPTURE_FRAME_BYTES: usize = 512 * 1024 * 1024;
+
+/// Checked compact BGRA frame byte length (non-zero dimensions, checked u64
+/// multiply, usable on 64-bit and 32-bit targets, bounded before allocation).
+pub fn checked_capture_frame_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    if bytes > MAX_CAPTURE_FRAME_BYTES as u64 {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
 /// A dirty rectangle reported by Windows Graphics Capture, in pixels.
 ///
 /// The OS can report rectangles that extend past the frame bounds (and, on
@@ -100,11 +120,10 @@ pub fn decide_copy_plan(
         return CopyPlan::Skip;
     }
     let total = width as u128 * height as u128;
-    let dirty_area: u128 = clipped
-        .iter()
-        .map(|r| r.width as u128 * r.height as u128)
-        .sum();
-    if dirty_area * 100 >= total * DIRTY_COPY_THRESHOLD_PERCENT {
+    let dirty_area: u128 = clipped.iter().fold(0u128, |acc, r| {
+        acc.saturating_add(u128::from(r.width) * u128::from(r.height))
+    });
+    if dirty_area.saturating_mul(100) >= total.saturating_mul(DIRTY_COPY_THRESHOLD_PERCENT) {
         CopyPlan::Full
     } else {
         CopyPlan::Rects(clipped)
@@ -266,7 +285,18 @@ impl FrameBufferPool {
             self.current = None;
             self.has_frame = false;
         }
-        let expected = width as usize * height as usize * 4;
+        let Some(expected) = checked_capture_frame_bytes(width, height) else {
+            // Fail closed without panicking or attempting an oversized allocation.
+            // No valid caller reaches `copy_full_frame` with this zero-length
+            // sentinel: both copy helpers reject it because dst.len() < dst_len.
+            self.width = width;
+            self.height = height;
+            self.slots = [Some(Arc::new(Vec::new())), None];
+            self.next_slot = 1;
+            self.current = None;
+            self.has_frame = false;
+            return 0;
+        };
         for step in 0..2 {
             let index = (self.next_slot + step) % 2;
             let available = match &self.slots[index] {
@@ -299,9 +329,11 @@ impl FrameBufferPool {
     /// with `copy_from_slice`, then let the caller apply `copy_rect_rows`; a
     /// reader holding the previous `Arc` therefore sees an unchanged snapshot.
     pub fn acquire_for_rects(&mut self, width: u32, height: u32) -> usize {
+        let Some(expected) = checked_capture_frame_bytes(width, height) else {
+            return self.acquire(width, height);
+        };
         if self.previous_size() == Some((width, height)) {
             if let Some(current) = self.current {
-                let expected = width as usize * height as usize * 4;
                 let slot = self.slots[current].as_ref();
                 if slot.is_some_and(|slot| slot.len() == expected && Arc::strong_count(slot) == 1) {
                     self.next_slot = 1 - current;
@@ -414,6 +446,11 @@ mod platform {
             let width = frame.width();
             let height = frame.height();
             if width == 0 || height == 0 {
+                return Ok(());
+            }
+            if super::checked_capture_frame_bytes(width, height).is_none() {
+                // Malformed/oversized WGC frames must not reach the pool.
+                self.pool.invalidate();
                 return Ok(());
             }
 
@@ -963,5 +1000,56 @@ mod tests {
         assert_eq!(next[(1 * 4 + 1) * 4], 0x55);
         assert_eq!(next[(3 * 4 + 3) * 4], 0xAA);
         assert_ne!(Arc::as_ptr(&held), Arc::as_ptr(&next));
+    }
+
+    #[test]
+    fn round106_frame_bytes_are_checked_capped_and_zero_dimensions_rejected() {
+        assert_eq!(checked_capture_frame_bytes(0, 1), None);
+        assert_eq!(checked_capture_frame_bytes(1, 0), None);
+        assert_eq!(checked_capture_frame_bytes(1, 1), Some(4));
+        assert_eq!(checked_capture_frame_bytes(3840, 2160), Some(33_177_600));
+        assert_eq!(checked_capture_frame_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_capture_frame_bytes(131_072, 1024), Some(MAX_CAPTURE_FRAME_BYTES));
+        assert_eq!(checked_capture_frame_bytes(131_073, 1024), None);
+        assert_eq!(checked_capture_frame_bytes(16_384, 16_384), None);
+
+        let mut pool = FrameBufferPool::new();
+        let slot = pool.acquire(u32::MAX, u32::MAX);
+        assert!(pool.writable(slot).is_empty(), "overflowing geometry must not allocate");
+        assert!(pool.previous_size().is_none());
+        let slot = pool.acquire_for_rects(u32::MAX, u32::MAX);
+        assert!(pool.writable(slot).is_empty());
+        let slot = pool.acquire(16_384, 16_384);
+        assert!(pool.writable(slot).is_empty());
+        // A later valid frame recovers normally from the fail-closed state.
+        let slot = pool.acquire(2, 2);
+        assert_eq!(pool.writable(slot).len(), 16);
+        pool.writable(slot).fill(7);
+        let published = pool.publish(slot);
+        assert_eq!(published.len(), 16);
+        assert_eq!(pool.previous_size(), Some((2, 2)));
+    }
+
+    #[test]
+    fn round106_copy_helpers_reject_short_pitch_and_geometry_overflow_without_writes() {
+        let mut dst = vec![0xAAu8; 4 * 2 * 4];
+        let snapshot = dst.clone();
+        let src = vec![0x11u8; 32];
+        assert!(!copy_full_frame(&mut dst, 4, 2, &src, 15));
+        assert!(!copy_full_frame(&mut dst, 4, 2, &src[..16], 16));
+        assert!(!copy_full_frame(&mut dst, u32::MAX, u32::MAX, &[], 4));
+        assert!(!copy_rect_rows(&mut dst, 4, 2, cr(1, 1, 2, 1), &src[..7], 8));
+        assert!(!copy_rect_rows(&mut dst, 4, 2, cr(u32::MAX, 0, 1, 1), &src, 8));
+        assert!(!copy_rect_rows(&mut dst, 4, 2, cr(1, 0, u32::MAX, 1), &src, 8));
+        assert_eq!(dst, snapshot, "failed copies must not modify the destination");
+        assert!(copy_full_frame(&mut dst, 4, 2, &src, 16));
+        assert!(dst.iter().all(|&byte| byte == 0x11));
+
+        let extreme = [dr(i32::MIN, i32::MIN, i32::MAX, i32::MAX)];
+        assert!(clip_dirty_rects(100, 100, &extreme).is_empty());
+        let giant = [dr(-100, -100, i32::MAX, i32::MAX)];
+        assert_eq!(clip_dirty_rects(100, 100, &giant), vec![cr(0, 0, 100, 100)]);
+        assert_eq!(decide_copy_plan(Some((100, 100)), 100, 100, &giant), CopyPlan::Full);
+        assert_eq!(decide_copy_plan(Some((0, 0)), 0, 0, &giant), CopyPlan::Skip);
     }
 }
