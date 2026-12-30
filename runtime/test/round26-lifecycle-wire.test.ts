@@ -50,7 +50,7 @@ test('round34 options stay scoped and round73 semanticPipe is production-wired',
   // into an unused directive and fail the build.
   // @ts-expect-error transformSessions DI stays removed from InframeRuntimeOptions
   const rejectedTransformSessions: InframeRuntimeOptions = { transformSessions: new TransformSessionRegistry() };
-  // #237: consistencyLens is an opt-in policy option, not a lens-instance DI.
+  // #237: consistencyLens is a policy option (default-on), not a lens-instance DI.
   const optedInConsistencyLens: InframeRuntimeOptions = { consistencyLens: true };
   // @ts-expect-error semanticPipe DI was removed from InframeRuntimeOptions
   const rejectedSemanticPipe: InframeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer() };
@@ -60,11 +60,10 @@ test('round34 options stay scoped and round73 semanticPipe is production-wired',
 
   const bare = new InframeRuntime();
   const bareKeys = Object.keys(bare).sort();
-  // #237: the transform registry is production-wired on every runtime; the
-  // consistency lens is an opt-in member (null on the default runtime).
+  // #237: the transform registry and default-on consistency lens are production-wired.
   assert.equal(bare.transformSessions instanceof TransformSessionRegistry, true);
   assert.equal('consistencyLens' in bare, true);
-  assert.equal(bare.consistencyLens, null);
+  assert.equal(bare.consistencyLens instanceof ConsistencyLens, true);
   // Round73: the semantic pipe is now owned by the production runtime.
   assert.equal(bare.semanticPipe instanceof SemanticPipeBuffer, true);
   assert.equal(hasLifecycleOwner(bare), true);

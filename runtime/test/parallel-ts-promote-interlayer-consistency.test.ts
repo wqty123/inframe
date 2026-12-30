@@ -37,7 +37,8 @@ function enabledPolicy(targetLanguage: string, extra: Partial<GlobalLanguagePoli
 test('promoted production exports are wired into InframeRuntime', () => {
   const runtime = new InframeRuntime();
   assert.ok(runtime.transformSessions instanceof TransformSessionRegistry);
-  assert.equal(runtime.consistencyLens, null, 'consistency lens is opt-in');
+  assert.ok(runtime.consistencyLens instanceof ConsistencyLens, 'consistency lens is default-on production wiring');
+  assert.equal(new InframeRuntime({ consistencyLens: false }).consistencyLens, null, 'explicit false still opts out');
   assert.equal(runtime.getLanguagePolicy(), null, 'global language policy is opt-in');
   assert.equal(typeof ConsistencyLens, 'function');
   assert.equal(typeof evaluateGlobalLanguagePolicy, 'function');

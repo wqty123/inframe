@@ -97,6 +97,8 @@ export interface SceneCandidate {
   readonly box: Rect;
   readonly text?: string;
   readonly prior?: number;
+  /** Optional issue #237 language-policy surface classification hint (text/code_block/terminal/password_field/...). */
+  readonly surfaceKind?: string;
 }
 
 export interface FocusFrame {
@@ -362,6 +364,59 @@ export interface AttentionSpotlight {
   readonly periphery: SpotlightPeriphery;
   /** Present only when the budget forced at least one item to be dropped. */
   readonly truncated?: boolean;
+  /**
+   * Issue #237 production language policy: present only in the default spotlight view
+   * when an enabled EN/JA/ZH policy is active. MCP-visible through the existing
+   * spotlight envelope (no new top-level primitive or field).
+   */
+  readonly languagePolicy?: ObserveLanguagePolicyContext;
+  /** Issue #237 consistency lens: present only when generic conflict detection found discrepancies. */
+  readonly consistency?: ConsistencyObservation;
+}
+
+/** Per-candidate language policy decision summary (generic surface classification). */
+export interface LanguagePolicySurfaceSummary {
+  readonly candidateId: string;
+  readonly surfaceKind: string;
+  readonly apply: boolean;
+  readonly reason: 'apply' | 'disabled' | 'excluded' | 'unknown_surface';
+}
+
+export interface ObserveLanguagePolicyContext {
+  readonly targetLanguage: 'en' | 'ja' | 'zh';
+  readonly targetLocale: 'en' | 'ja' | 'zh-CN' | 'zh-TW';
+  readonly candidateCount: number;
+  readonly applicableCount: number;
+  readonly excludedCount: number;
+  readonly unknownCount: number;
+  /** Bounded newest-independent candidate decisions; capped at LANGUAGE_POLICY_OBSERVE_MAX_DECISIONS. */
+  readonly decisions: readonly LanguagePolicySurfaceSummary[];
+  readonly decisionsTruncated?: true;
+}
+
+export interface ConsistencyConflictSummary {
+  readonly discrepancyId: string;
+  readonly kind: 'numeric-deviation' | 'unit-conflict' | 'value-conflict';
+  readonly subjectKey: string;
+  readonly claimIds: readonly string[];
+  readonly normalizedTexts: readonly string[];
+  readonly numericValues: readonly number[];
+  readonly units: readonly string[];
+  readonly message: string;
+  readonly baselineClaimId?: string;
+  readonly baselineValue?: number;
+  readonly maxAbsoluteDeviation?: number;
+  readonly maxRelativeDeviation?: number;
+  readonly languages?: readonly string[];
+}
+
+export interface ConsistencyObservation {
+  readonly conflictCount: number;
+  readonly conflicts: readonly ConsistencyConflictSummary[];
+  /** Ready-to-project frameless underline/hover evidence PaintUpsertOps for the reported conflicts. */
+  readonly annotations: readonly PaintUpsertOp[];
+  readonly truncated?: true;
+  readonly annotationsTruncated?: true;
 }
 
 export type ChildSessionBackendPhase =

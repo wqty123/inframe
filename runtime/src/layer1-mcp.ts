@@ -6,6 +6,7 @@ import type {
 } from './bridge.js';
 import {
   InframeRuntime,
+  compileLanguagePolicyPrompt,
   startInframeMcpHttpServer,
   startInframeMcpStdioServer,
   type InframeMcpServerOptions,
@@ -354,8 +355,16 @@ export async function startLayer1McpRuntime(
   const gazeEnabled = options.gaze ?? initialSettings.gazeEnabled;
   const reflexInkEnabled = options.reflexInk ?? initialSettings.reflexInkEnabled;
   const sidecarEnabled = options.gazeSidecarEnabled ?? initialSettings.gazeSidecarEnabled;
+  const envLanguagePolicyPrompt = options.runtime?.languagePolicy === undefined
+    && options.runtime?.languagePolicyPrompt === undefined
+    ? process.env.INFRAME_LANGUAGE_POLICY
+    : undefined;
+  const envLanguagePolicy = envLanguagePolicyPrompt !== undefined && envLanguagePolicyPrompt.trim().length > 0
+    ? compileLanguagePolicyPrompt(envLanguagePolicyPrompt)
+    : null;
   const runtime = new InframeRuntime({
     ...options.runtime,
+    ...(envLanguagePolicy !== null ? { languagePolicy: envLanguagePolicy } : {}),
     permissionMode: options.runtime?.permissionMode ?? initialSettings.permissionMode,
   });
   await runtime.start();
