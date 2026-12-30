@@ -124,15 +124,28 @@ function probeEyetraxPythonCommand(pythonExe: string): Promise<boolean> {
 }
 
 function eyetraxVenvCandidates(cwd: string): string[] {
-  return process.platform === 'win32'
-    ? [
-      join(cwd, '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
-      join(cwd, '..', '..', 'eyetrax-venv', 'Scripts', 'python.exe'),
-    ]
-    : [
-      join(cwd, '..', 'eyetrax-venv', 'bin', 'python'),
-      join(cwd, '..', '..', 'eyetrax-venv', 'bin', 'python'),
-    ];
+  // A checkout can keep its interpreter in a local/project .venv (or plain
+  // venv) at any level between the installed module and the repo root, in
+  // addition to the legacy repo-adjacent eyetrax-venv. The list is fixed and
+  // bounded; existence is checked before any (async, one-shot) probe spawn.
+  const roots = [cwd, join(cwd, '..'), join(cwd, '..', '..'), join(cwd, '..', '..', '..')];
+  const envNames = ['.venv', 'venv', 'eyetrax-venv'];
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    for (const envName of envNames) {
+      const envDir = join(root, envName);
+      const paths = process.platform === 'win32'
+        ? [join(envDir, 'Scripts', 'python.exe')]
+        : [join(envDir, 'bin', 'python'), join(envDir, 'bin', 'python3')];
+      for (const candidate of paths) {
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        candidates.push(candidate);
+      }
+    }
+  }
+  return candidates;
 }
 
 /** Locate a python interpreter with EyeTrax installed without hardcoding any machine
@@ -149,14 +162,61 @@ export function probeEyetraxPython(cwd = process.cwd()): string {
 }
 
 export async function probeEyetraxPythonAsync(cwd = process.cwd()): Promise<string> {
-  for (const candidate of eyetraxVenvCandidates(cwd)) {
-    if (existsSync(candidate)) return candidate;
-  }
+  // Startup probe order: a PATH python that actually imports EyeTrax is the
+  // default, and a local/project virtualenv is the fallback when the default is
+  // missing (or runnable but not EyeTrax-capable). Every probe is the async,
+  // single-flight, 1s-timeout path and only existing explicit candidates are
+  // spawned: a fixed, bounded list (no unbounded child-process fan-out and no
+  // spawnSync/blocking syscall on the startup path).
   const commands = process.platform === 'win32' ? ['python.exe', 'python', 'py'] : ['python3', 'python'];
   for (const command of commands) {
     if (await eyetraxPythonAvailableAsync(command)) return command;
   }
+  for (const candidate of eyetraxVenvCandidates(cwd)) {
+    if (!existsSync(candidate)) continue;
+    if (await eyetraxPythonAvailableAsync(candidate)) return candidate;
+  }
   return process.platform === 'win32' ? 'python.exe' : 'python3';
+}
+
+export interface EyetraxScreenSize {
+  readonly width: number;
+  readonly height: number;
+  readonly originX: number;
+  readonly originY: number;
+}
+
+/** Validate an EyeTrax status payload's screen fields before they touch gaze
+ * coordinate scaling. Both dimensions are required finite numbers > 0; malformed
+ * origin fields fall back to 0 independently. Returns null to mean ignore the
+ * whole screen update (never partially replace an already-valid screen size). */
+export function eyetraxScreenSizeFromStatus(detail: unknown): EyetraxScreenSize | null {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null;
+  const record = detail as Record<string, unknown>;
+  const width = record.screenWidth;
+  const height = record.screenHeight;
+  if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return null;
+  if (typeof height !== 'number' || !Number.isFinite(height) || height <= 0) return null;
+  const rawOriginX = record.screenOriginX;
+  const rawOriginY = record.screenOriginY;
+  return {
+    width,
+    height,
+    originX: typeof rawOriginX === 'number' && Number.isFinite(rawOriginX) ? rawOriginX : 0,
+    originY: typeof rawOriginY === 'number' && Number.isFinite(rawOriginY) ? rawOriginY : 0,
+  };
+}
+
+/** Apply a validated status screen size to the connector (false = ignored). */
+export function applyEyetraxScreenSizeStatus(
+  connector: { setGazeScreenSize(width: number, height: number, originX: number, originY: number): void } | null | undefined,
+  detail: unknown,
+): boolean {
+  if (!connector || typeof connector.setGazeScreenSize !== 'function') return false;
+  const size = eyetraxScreenSizeFromStatus(detail);
+  if (!size) return false;
+  connector.setGazeScreenSize(size.width, size.height, size.originX, size.originY);
+  return true;
 }
 import {
   Layer1ChildSessionBridge,
@@ -406,18 +466,10 @@ export async function startLayer1McpRuntime(
           onSample: (sample) => connector.pushExternalGazeSample(sample),
           onFixation: (fixation) => connector.pushSidecarFixation(fixation),
           onStatus: (_state, detail) => {
-            const w = detail?.screenWidth;
-            const h = detail?.screenHeight;
-            const ox = detail?.screenOriginX;
-            const oy = detail?.screenOriginY;
-            if (typeof w === 'number' && typeof h === 'number') {
-              connector.setGazeScreenSize(
-                w,
-                h,
-                typeof ox === 'number' ? ox : 0,
-                typeof oy === 'number' ? oy : 0,
-              );
-            }
+            // Ignore malformed/zero/negative/non-finite screen dimensions so a
+            // status packet cannot overwrite a valid screen size or poison gaze
+            // coordinate scaling (see eyetraxScreenSizeFromStatus).
+            applyEyetraxScreenSizeStatus(connector, detail);
           },
         });
         try {
