@@ -174,7 +174,7 @@ try {
   const recallP95 = p95(recallSamples);
   const checks = {
     observeP95Within10ms: observeP95 <= THRESHOLDS_MS.observe,
-    paintP95Within5ms: paintP95.begin <= THRESHOLDS_MS.paint && paintP95.delta <= THRESHOLDS_MS.paint && paintP95.ready <= THRESHOLDS_MS.paint,
+    paintP95Within5ms: paintP95.begin <= THRESHOLDS_MS.paint && paintP95.delta <= THRESHOLDS_MS.paint && paintP95.ready <= THRESHOLDS_MS.paint && paintP95.clear <= THRESHOLDS_MS.paint,
     recallP95Within5ms: recallP95 <= THRESHOLDS_MS.recall,
   };
   output = {
