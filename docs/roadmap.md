@@ -1,14 +1,16 @@
 # Inframe v2 Roadmap
 
+> **Audit note — 2026-12-31, `main @ 06a549f`, Issue #323 §二/§三:** `[x]` below means the code path exists and is covered by offline/unit/source contract tests **only**. It is not evidence of physical Windows-desktop acceptance, real webcam/microphone/model accuracy, or shipped model weights. Open `[ ]` items and the remaining list in Issue #323 are the authoritative acceptance gates. Three model claims that previously carried `[x]` were downgraded because their dependency/model or live path was never verified.
+
 ## P1 — Full-Desktop Universal Loop (Zero-Interference MVP)
 - [x] **P1-1 (`runtime/`)**: Unified single-package TypeScript core with `RingBuffer` attention bus, `ExternalGazeStreamAdapter`, `OverlaySurfaceManager`, `ReversibleExecutor` (fail-closed `confirm_writes`, preview-safe rollback, hard-protected target guard), `SqliteRecallLedger` (`EXCLUSIVE` lock + WAL + FTS5), and 4 universal MCP tools (`observe`, `paint`, `act`, `recall`).
 - [x] **P1-2 (`runtime/bridge.ts`)**: Mount `InframeRuntime`'s 4 universal tools onto the official `@modelcontextprotocol/server` + `@modelcontextprotocol/node` SDK (stdio + strict dotted-quad IPv4 loopback Streamable HTTP), preserving fail-closed `confirm_writes` semantics.
 - [x] **P1-3 (`native/win-layer1`)**: Implement real Windows click-through transparent overlay (`overlay.rs`), WGC capture + UIA tree + `global-hotkey` + `Windows.Media.Ocr` (`sense.rs`), and `enigo` + Win32 `IDesktopWallpaper`/Shell reversible primitives (`act.rs`) connected to `runtime/` over local IPC.
 
 ## P2 — Multimodal Gaze + Voice Fusion (Fovea & Skydive)
-- [x] **P2-1 (`native/win-layer1/src/ai/onnx.rs`, `ai_service.rs`)**: Embed **OpenSeeFace** ONNX (DirectML) inference producing calibrated normalized gaze samples for `ExternalGazeStreamAdapter`; webcam capture/zero-copy D3D tensor wiring remains native integration work.
-- [x] **P2-2 (`native/win-layer1/src/ai/asr.rs`, `ai_service.rs`)**: Embed **sherpa-onnx** streaming ASR + Silero VAD with word-level timestamps feeding `DeicticTimeline` (~200ms Eye-Voice Span).
-- [x] **P2-3 (`native/win-layer1/src/ai/vision.rs`, `ai_service.rs`)**: Add **MobileSAM / OmniParser v2** ONNX for point-prompt segmentation masks (enabling arbitrary wallpaper/screen-object selection without app-specific hooks).
+- [ ] **P2-1 (`native/win-layer1/src/ai/onnx.rs`, `ai_service.rs`)**: ONNX/DirectML gaze inference scaffolding exists, but calibrated normalized gaze for `ExternalGazeStreamAdapter` is **not live-verified**: webcam capture/zero-copy D3D tensor wiring is still integration work and no model weights are bundled. The production EyeTrax sidecar path is separate and also has no physical acceptance sign-off. **Evidence:** source adapter + offline helper tests only; see Issue #323 P0 physical acceptance.
+- [ ] **P2-2 (`native/win-layer1/src/ai/asr.rs`, `ai_service.rs`)**: sherpa-onnx/Silero dynamic-loading and deictic event code exist, with offline unit coverage, but **not live-verified**: model/DLL files are not bundled and no microphone/real-time Eye-Voice Span run is recorded. **Evidence:** code + unit tests only; Issue #323 P4-6/physical acceptance remains open.
+- [ ] **P2-3 (`native/win-layer1/src/ai/vision.rs`, `ai_service.rs`)**: MobileSAM/OmniParser v2 adapter code exists, but model weights are not bundled and real point-prompt segmentation accuracy/latency is **not live-verified**. **Evidence:** source/unit tests only; arbitrary wallpaper/screen-object selection remains a physical acceptance item in Issue #323.
 
 ## P3 — Spatial Surface Anchoring & Immersive Fusion
 - [x] **P3-1 (`inframe.paint` surface anchors)**: Overlay patches can bind to a host `hwnd` using client-pixel or client-normalized coordinates, with optional scroll ratios reserved for document-level anchoring.
@@ -30,3 +32,11 @@
 - [x] **P5-3 (QPC + five-phase traces)**: capture frame sequence and `capture_qpc_ms` flow into `runtime/src/trace.ts`; traces carry `t_capture`, `t_prefill`, `t_decode`, `t_dispatch`, `t_app`, plus fresh/cached prefill token splits, and are exported through observe for Amdahl-based analysis.
 - [x] **P5-4 (Optimistic state + on-demand history)**: Spatial LayerFS adds optimistic-versioned host state and content-deduplicated `history_blobs` with offset pagination; `inframe.recall` exposes `spatial_history` / `spatial_history_blob` so models pull artifacts on demand instead of receiving quadratic full-history context.
 - [ ] **P5-5 (Physical acceptance)**: Measure first-delta frame latency, physical mouse/Esc preemption latency, and export complete real interaction traces on the physical Windows desktop.
+
+## Roadmap audit evidence (main @ 06a549f)
+
+- The checked implementation items P1-1..P1-3, P3-1..P3-4, P4-1..P4-5 and P5-1..P5-4 have code and offline tests/source checks in the repository; **none of those checkmarks is a substitute for the Issue #323 §二 P0 live-desktop acceptance list** (focus/click-through, IME, multi-DPI, tray/settings, live-surface visual blending, PDF visual probes, etc.).
+- **P2-1, P2-2, P2-3 were downgraded from `[x]` to `[ ]`** during this audit: they require unbundled models/DLLs or webcam/microphone hardware and no physical/live accuracy run exists. Their statements were narrowed to describe available adapters only.
+- **P3-5, P4-6 and P5-5** remain unchecked exactly as before; they are the roadmap-level physical acceptance gates.
+- The Issue #323 P0 item "5 arXiv PDF double-column formula/table accuracy measurement" is still unfulfilled as an acceptance result. `eval/arxiv-pdf-benchmark/` now provides the runnable, fail-loud five-paper harness, schema and real PDF baseline; it deliberately reports a failing score until the benchmark is run against all five downloaded PDFs with the declared thresholds met. Sample PDFs are not vendored.
+- The P0 desktop menu / English-Japanese in-place translation / multi-DPI / IME / L1 visual items in Issue #323 remain outside offline test claims and are not marked done here.
