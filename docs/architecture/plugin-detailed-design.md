@@ -1,5 +1,7 @@
 # inframe 插件详细工程设计（v0.2）
 
+> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\inframe-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
+
 **定位**：以独立、Agent 无关的全新插件形态实现 `inframe`（OS 屏幕层之上的 Layer 1 伴生交互层），支持通过统一适配器接入 DSH、Codex、本地模型等任意 BYOK Agent。
 
 ## 1. 仓库与模块拓扑
@@ -17,7 +19,7 @@
 | `packages/ledger-store/` | 本地 SQLite Append-Only 台账、内容寻址翻译缓存与空间/时间召回索引 | P1 | 
 | `packages/policy-router/` | 自然语言 Policy 编译器、`exclude` 保护集、显式 `fallbackChain` 与快慢双通道调度 | P3 | 
 | `native/win-layer1/` | Rust/C++ Windows 原生守护进程：WGC 显存零拷贝、GPU 脏矩形与 NCC 跟随、DirectComposition 透明穿透窗体 | P2 | 
-| `native/win-hook-driver/` | 白名单 L3/L4 驱动：DXGI `Present`、DirectWrite/GDI Hook、Unity/Unreal 文本钩子与反作弊/PPL 安全探测器 | P3 | 
+| `native/win-hook-driver/` | 白名单 L3/L4 驱动（**`规划中 / 待接线`**：目前仅为头文件 / CMake 骨架）：DXGI `Present`、DirectWrite/GDI Hook、Unity/Unreal 文本钩子与反作弊/PPL 安全探测器 | P3 | 
 
 ## 2. 插件清单与生命周期契约
 
@@ -69,7 +71,7 @@
 
 ## 3. 进程间通信（IPC）与协议设计
 
-Layer 1 插件主体（TypeScript/Node）与 Windows 原生守护进程（`inframe-daemon`）之间采用 **本地 Named Pipe（`\\.\pipe\inframe-v1-<pid>`）+ 长度前缀 JSON-RPC / 二进制帧头** 通信；显存纹理只传共享句柄（`HANDLE` / `LUID`），禁止跨进程拷贝原始像素帧。
+Layer 1 插件主体（TypeScript/Node）与 Windows 原生守护进程（`inframe-daemon`）之间当前主线使用 **本地 Named Pipe `\\.\pipe\inframe-layer1-v2`**（由 `runtime/src/native-layer1.ts` 连接，取代历史草稿 `\\.\pipe\inframe-v1-<pid>`）+ 长度前缀 JSON-RPC / 二进制帧头通信；`native/protocol/ipc-v1.schema.json` 仍保留作为参考契约。显存纹理只传共享句柄（`HANDLE` / `LUID`），禁止跨进程拷贝原始像素帧。
 
 | 通道方向 | 消息类型 | 频率 | 延迟预算 | 
 | ----- | ----- | ----- | ----- | 
@@ -78,7 +80,7 @@ Layer 1 插件主体（TypeScript/Node）与 Windows 原生守护进程（`infra
 | `Daemon → Core` | `dirty_tiles.batch`（变更区块文本/OCR 增量） | 事件驱动 + 150ms 去抖 | < 15ms | 
 | `Core → Daemon` | `anchor.create` / `anchor.release` | 按 Frame 创建/销毁 | < 5ms | 
 | `Core → Daemon` | `surface.render_frame` / `surface.patch_text` | 流式增量 | < 8ms | 
-| `Core → Daemon` | `hook.attach` / `hook.detach` | 仅白名单进程显式授权时 | < 20ms | 
+| `Core → Daemon` | `hook.attach` / `hook.detach` | 仅白名单进程显式授权时（`规划中 / 待接线`） | < 20ms | 
 
 ## 4. 核心子系统详细设计
 
@@ -125,6 +127,8 @@ $$
 4. **默认 `exclude` 保护集**：Policy 编译器强制注入不可被口语意外覆盖的安全排除项（`password_field`、`editable_input` 默认硬排除；`code_block`、`ide_editor`、`terminal`、`math_formula` 默认排除，仅在用户显式说出“连代码一起翻”时放开）。
 
 ### 4.4 进程级 Hook（L3/L4）与反作弊/PPL 安全围栏
+
+> 当前 `native/win-hook-driver/` 为头文件 / CMake 骨架，状态：**`规划中 / 待接线`**。
 
 1. **安全探测器（Hard Safety Gate）**：在尝试任何进程级接入前，`SafetyInspector` 执行三项强制检查：
 

@@ -27,12 +27,12 @@ Single cohesive Node 22+ package containing:
 Single lightweight Windows daemon spawned and managed by the Agent plugin:
 - **Overlay (`overlay.rs`)**: Full-desktop click-through transparent composition surface with acknowledged streaming incremental repaint, optional host-window anchors, WinEvent-driven tracking, asynchronous scroll-anchor lookup, and Z-order aware visible-region clipping.
 - **Sensing (`sense.rs`)**: `windows-capture` (WGC 60fps capture), `uiautomation` (Windows UIA tree), `global-hotkey` (reserved trigger keys), `Windows.Media.Ocr` (zero-dep OS OCR).
-- **Local AI (`ai.rs`)**: Unified ONNX Runtime DirectML host running open-source models in-process with zero video-frame copies:
-  - Gaze: **OpenSeeFace** (BSD-2-Clause ONNX) or external **EyeTrax** / **EyeGestures** stream.
-  - Voice + word-level timestamps: **sherpa-onnx** (streaming ASR + Silero VAD).
-  - Visual segmentation: **MobileSAM / SAM 2** (ONNX) + **OmniParser v2** for point-prompt masks and UI icon detection.
+- **Local AI (`src/ai/` + `ai_service.rs`)**: Split into `src/ai/mod.rs` (module wiring & shared types), `src/ai/onnx.rs` (ONNX Runtime DirectML host & OpenSeeFace gaze inference), `src/ai/asr.rs` (**sherpa-onnx** streaming ASR + Silero VAD with word-level timestamps), `src/ai/vision.rs` (**MobileSAM / SAM 2** + **OmniParser v2** point-prompt masks and UI icon detection), and `ai_service.rs` (daemon service lifecycle, scheduling, and IPC bridge) running open-source models in-process with zero video-frame copies.
+- **System Tray (`tray.rs`)**: Lightweight Windows notification-area tray icon providing daemon status visibility, quick pause/resume toggles, and clean exit controls without stealing window focus.
+- **Background Sampling (`bg_sampler.rs`)**: Samples host window background color, luminance, contrast, and surrounding whitespace so `runtime/` can adapt overlay ink and paper-like light/dark styles before painting.
+- **Ambient Typing (`ambient_typing.rs`)**: Coordinates ambient typing capture, idle TTL safety cutoffs, and non-intrusive routing alongside `spatial_ink.rs`, `ime_candidate.rs`, and `tsf_host.rs`.
 - **Actions (`act.rs`)**: `enigo` (pointer/keyboard injection) + Win32 Shell / `IDesktopWallpaper` reversible primitives. Low-level physical mouse/keyboard hooks distinguish real input from injected automation and return `input.nack` before conflicting commits.
-- **Surface-aware rendering**: OCR/UIA visual samples expose host background, contrast, and whitespace so `runtime/` can choose paper-like light or dark overlay styles before painting.
+- **Surface-aware rendering**: OCR/UIA visual samples (`bg_sampler.rs`) expose host background, contrast, and whitespace so `runtime/` can choose paper-like light or dark overlay styles before painting.
 - **ROI-first inference and zero-copy data plane**: local MobileSAM/OmniParser work can crop the `t_word - 200ms` gaze-centered 512×512 ROI before encoder inference. Large BGRA frames and mask bytes are published through named Windows `CreateFileMapping` shared memory (`layer1.capture.roi`, `layer1.ai.segmentShared`); NDJSON remains the control plane and carries only descriptors/bounds.
 
 ## 3. Security & Safety Invariants

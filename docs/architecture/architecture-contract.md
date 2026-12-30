@@ -1,5 +1,7 @@
 # inframe 总体架构契约与接口规范（Architecture Contract v1）
 
+> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\inframe-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
+
 本规范冻结 `inframe` 的全局分层边界、依赖方向（DAG）、错误码体系、能力协商与跨进程 IPC 契约。后续 P1–P5 所有 TypeScript 包与 Rust/C++ 原生驱动必须严格遵守本契约，**不允许跨层反向依赖或绕过接口的静默降级**。
 
 ## 1. 六边形分层与依赖 DAG
@@ -21,7 +23,7 @@ Layer C: Orchestration         （@inframe/plugin-entry：生命周期状态机�
 Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义的 Port）
          ├── DSH / Chromium Host Adapter（P1）
          ├── native/win-layer1（WGC · GPU 脏矩形/NCC · DirectComposition，P2）
-         └── native/win-hook-driver（DXGI · DirectWrite/GDI · 引擎 Hook · 安全探测器，P3）
+         └── native/win-hook-driver（规划中 / 待接线：头文件与 CMake 骨架，P3）
 ```
 
 **三条硬规则**：
@@ -51,6 +53,6 @@ Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义�
 
 ## 4. TypeScript Core ↔ Native Daemon IPC 规范
 
-- **传输层**：Windows Named Pipe `\\.\pipe\inframe-v1-<pid>`，每帧采用 4 字节大端长度前缀 + UTF-8 JSON-RPC 2.0 载荷。
+- **传输层**：当前主线 `runtime/src/native-layer1.ts` 使用 Windows Named Pipe **`\\.\pipe\inframe-layer1-v2`**（取代历史草稿 `\\.\pipe\inframe-v1-<pid>`），每帧采用 4 字节大端长度前缀 + UTF-8 JSON-RPC 2.0 载荷。
 - **显存零拷贝**：WGC 画面帧严禁跨进程传像素字节，仅通过 `GpuTextureRef` 传递共享句柄与 `LUID`。
-- **Schema 文件**：`native/protocol/ipc-v1.schema.json` 为 Rust/C++ 与 TypeScript 的双端共享契约。
+- **Schema 文件**：`native/protocol/ipc-v1.schema.json` 仍保留在仓库中作为历史/参考契约。

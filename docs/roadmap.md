@@ -6,9 +6,9 @@
 - [x] **P1-3 (`native/win-layer1`)**: Implement real Windows click-through transparent overlay (`overlay.rs`), WGC capture + UIA tree + `global-hotkey` + `Windows.Media.Ocr` (`sense.rs`), and `enigo` + Win32 `IDesktopWallpaper`/Shell reversible primitives (`act.rs`) connected to `runtime/` over local IPC.
 
 ## P2 — Multimodal Gaze + Voice Fusion (Fovea & Skydive)
-- [x] **P2-1 (`native/win-layer1/src/ai.rs`)**: Embed **OpenSeeFace** ONNX (DirectML) inference producing calibrated normalized gaze samples for `ExternalGazeStreamAdapter`; webcam capture/zero-copy D3D tensor wiring remains native integration work.
-- [x] **P2-2 (`native/win-layer1/src/ai.rs`)**: Embed **sherpa-onnx** streaming ASR + Silero VAD with word-level timestamps feeding `DeicticTimeline` (~200ms Eye-Voice Span).
-- [x] **P2-3 (`native/win-layer1/src/ai.rs`)**: Add **MobileSAM / OmniParser v2** ONNX for point-prompt segmentation masks (enabling arbitrary wallpaper/screen-object selection without app-specific hooks).
+- [x] **P2-1 (`native/win-layer1/src/ai/onnx.rs`, `ai_service.rs`)**: Embed **OpenSeeFace** ONNX (DirectML) inference producing calibrated normalized gaze samples for `ExternalGazeStreamAdapter`; webcam capture/zero-copy D3D tensor wiring remains native integration work.
+- [x] **P2-2 (`native/win-layer1/src/ai/asr.rs`, `ai_service.rs`)**: Embed **sherpa-onnx** streaming ASR + Silero VAD with word-level timestamps feeding `DeicticTimeline` (~200ms Eye-Voice Span).
+- [x] **P2-3 (`native/win-layer1/src/ai/vision.rs`, `ai_service.rs`)**: Add **MobileSAM / OmniParser v2** ONNX for point-prompt segmentation masks (enabling arbitrary wallpaper/screen-object selection without app-specific hooks).
 
 ## P3 — Spatial Surface Anchoring & Immersive Fusion
 - [x] **P3-1 (`inframe.paint` surface anchors)**: Overlay patches can bind to a host `hwnd` using client-pixel or client-normalized coordinates, with optional scroll ratios reserved for document-level anchoring.
@@ -30,4 +30,3 @@
 - [x] **P5-3 (QPC + five-phase traces)**: capture frame sequence and `capture_qpc_ms` flow into `runtime/src/trace.ts`; traces carry `t_capture`, `t_prefill`, `t_decode`, `t_dispatch`, `t_app`, plus fresh/cached prefill token splits, and are exported through observe for Amdahl-based analysis.
 - [x] **P5-4 (Optimistic state + on-demand history)**: Spatial LayerFS adds optimistic-versioned host state and content-deduplicated `history_blobs` with offset pagination; `inframe.recall` exposes `spatial_history` / `spatial_history_blob` so models pull artifacts on demand instead of receiving quadratic full-history context.
 - [ ] **P5-5 (Physical acceptance)**: Measure first-delta frame latency, physical mouse/Esc preemption latency, and export complete real interaction traces on the physical Windows desktop.
-

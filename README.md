@@ -46,17 +46,19 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 #### 2. 多模态输入底座（随手打字、眼动、鼠标点击、语音、墨迹、上下文）
 - **注意力融合与三圈层预算**：`runtime/src/attention.ts` 实现多模态注意力总线、200ms EVS 时间线、注视停留预热、`focus`/`parafovea`/`periphery` 增量 token 权重预算（PR `#207`/`#213`）、UIA diff（PR `#190`）与滚动犹豫信号（测试：`attention-aci.test.ts`、`attention-scroll-aci-fusion-132.test.ts`、`round60-observe-spotlight-fastpath.test.ts`、`round64-spotlight-incremental-tokens.test.ts`）。
 - **眼动 Sidecar**：`runtime/src/gaze-sidecar.ts` + `native/win-layer1/scripts/eyetrax_sidecar.py`、`eyetrax_calibrate.py`（基于 MIT 开源 `eyetrax` 与 vendored `third_party/eyetracklib`，无眼动环境自动降级；测试：`gaze-sidecar.test.ts`、`gaze-sidecar-round30.test.ts`）。
-- **流式语音与视觉推理**：`native/win-layer1/src/ai/onnx.rs`、`asr.rs`、`vision.rs`、`native/win-layer1/src/ai_service.rs` 集成 `ort`（`load-dynamic` + DirectML）、`cpal` + `ringbuf`、`sherpa-onnx`/VAD 与分割/检测服务。
-- **空间墨迹、IME 候选与 TSF 宿主边界**：`native/win-layer1/src/spatial_ink.rs`、`ime_candidate.rs`、`tsf_host.rs` 实现空间落字键盘接管（带空闲 TTL 熔断）、`INK_DESYNC` 故障开放与 ADR-2a TSF 线程管理器边界（PR `#195`/`#196`/`#198`/`#201`；测试：`runtime/test/round52-tsf-observe-schema.test.ts` 及对应 Rust 单元测试）。
+- **流式语音与视觉推理**：`native/win-layer1/src/ai/mod.rs`、`onnx.rs`、`asr.rs`、`vision.rs`、`native/win-layer1/src/ai_service.rs` 集成 `ort`（`load-dynamic` + DirectML）、`cpal` + `ringbuf`、`sherpa-onnx`/VAD 与分割/检测服务。
+- **空间墨迹、环境随手打字、IME 候选与 TSF 宿主边界**：`native/win-layer1/src/spatial_ink.rs`、`ambient_typing.rs`、`ime_candidate.rs`、`tsf_host.rs` 实现空间落字键盘接管（带空闲 TTL 熔断）、`INK_DESYNC` 故障开放与 ADR-2a TSF 线程管理器边界（PR `#195`/`#196`/`#198`/`#201`；测试：`runtime/test/round52-tsf-observe-schema.test.ts` 及对应 Rust 单元测试）。
 - **统一输入认领与物理抢占**：`native/win-layer1/src/claims.rs` 使用 `arc-swap` 无锁 RCU 快照与原子拖拽心跳（`renew_drag` 零分配），统一管理 hit region、配对 swallow/UP、拖拽与 ink 租约 TTL；`native/win-layer1/src/input_preemption.rs` 与 `input_backends.rs` 实现低级键鼠钩子物理输入检测与 `input.nack` 抢占。
-- **窗口与采集基础设施**：`native/win-layer1/src/window_monitor.rs`（PR `#212` 过滤 `EVENT_OBJECT_DESTROY` 为顶层 `OBJID_WINDOW`/`CHILDID_SELF`）、`window_capture.rs`（PR `#201` 脏矩形保留上一帧像素）、`capture_stream.rs`、`bitblt_capture.rs`、`scroll.rs`、`selection.rs`、`monitors.rs`、`sense.rs`、`shared_memory.rs`（`CreateFileMapping` 零拷贝传输）。
+- **窗口、托盘与采集基础设施**：`native/win-layer1/src/window_monitor.rs`（PR `#212` 过滤 `EVENT_OBJECT_DESTROY` 为顶层 `OBJID_WINDOW`/`CHILDID_SELF`）、`window_capture.rs`（PR `#201` 脏矩形保留上一帧像素）、`bg_sampler.rs`（宿主背景与对比度采样）、`tray.rs`（系统托盘控制与状态反馈）、`capture_stream.rs`、`bitblt_capture.rs`、`scroll.rs`、`selection.rs`、`monitors.rs`、`sense.rs`、`shared_memory.rs`（`CreateFileMapping` 零拷贝传输）。
 
 #### 3. 合成覆盖层、文档解析与执行/记忆闭环
 - **Win32 覆盖层与合成管线**：`native/win-layer1/src/overlay.rs`、`overlay_d2d.rs`、`overlay_dcomp.rs`、`text_format_cache.rs`、`webview2_layer.rs`、`native/win-layer1/assets/l1-host/`（vendored DOMPurify 3.2.4 / KaTeX 0.16.47 / mermaid 11.17.2），包含预分类 outbox 与关键消息 Treiber 无锁回退栈（PR `#191`）、DComp VirtualSurface Shadow 观察（PR `#193`/`#199`）及显式 opt-in 的 VirtualTile Active fail-open 接缝（PR `#202`）。
 - **PDF 文本提取**：`native/win-layer1/src/document.rs`、`document_text.rs` 默认启用 `pdfium` feature（运行时动态加载 `pdfium.dll` / `INFRAME_PDFIUM_LIBRARY`），缺失或打开失败时自动回退至纯 Rust `lopdf`，可通过 `INFRAME_PDF_ENGINE=lopdf` 显式切换（PR `#194`）。
 - **流式绘制与状态去重**：`runtime/src/bridge.ts`、`overlay.ts`、`trace.ts`、`sla-budget.ts` 实现 `observe` 流式规范化摘要（PR `#185`）、字段变更预过滤与 profile（PR `#201`/`#206`）、overlay 哈希去重与惰性句柄构建（PR `#214`）及可复现基准脚本 `runtime/scripts/bench-observe-tail.mjs`（PR `#204`）。
+- **生产接线模块（PR `#311`–`#314`）**：`runtime/src/semantic-pipe.ts`（Round73 正式接线）、`runtime/src/transform-interlayer.ts`、`runtime/src/consistency-lens.ts` 与 `runtime/src/language-policy.ts` 均已在 `runtime/src/index.ts` 与主运行时完成生产接线（不再标记为 `@experimental`）。顶层 MCP 仍仅暴露 4 个通用原语。
 - **可执行回滚与时空记忆**：`runtime/src/executor.ts`（`confirm_writes` + `input.nack` 拒提 + 车道空闲回收）、`ledger.ts`（SQLite WAL + FTS5 + `EXCLUSIVE` 锁）、`spatial.ts`、`spatial-layerfs.ts`（内容寻址分支/历史 blob）、`spatial-patch.ts`、`live-surface-state.ts`、`sqlite-startup.ts`。
 - **Child Session 最小运行时接线（`#90`）**：`native/win-layer1/src/child_session.rs`、`child_session_backend.rs`、`child_session_runtime.rs` 及 `runtime/src/native-layer1.ts`/`layer1-mcp.ts` 已落地显式 opt-in 门控、WTS 监督与 `childSession.launch/stop` Act 分支（PR `#186`/`#203`/`#208`；测试：`runtime/test/round61-child-session-runtime.test.ts`）。**注：真实 Windows Pro/Enterprise 回环 RDP 仍待真机验证。**
+- **近期主线修复（PR `#316`–`#318`）**：PR `#316`–`#318` 已合入 `main`（含 WebView2 进程树 Windows Job Object 收敛与覆盖层 `IDC_WAIT` 光标清理等），**当前待物理 Windows 桌面真机复验**。
 
 #### 4. CI 与验证门禁
 - `.github/workflows/ci.yml`：
@@ -66,16 +68,8 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-### B. 实验性与默认关闭的能力
+### B. 需显式开启（opt-in）的能力
 
-#### 实验性独立模块（源码已导出，但无默认生产接线）
-在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`InframeRuntime` 默认不构造也不托管其生命周期：
-- `runtime/src/transform-interlayer.ts`：流式变换中间层与骨架标签缓存（PR `#210` 已补齐 `resetBuffer` 与 32 项 FIFO 缓存）。
-- `runtime/src/consistency-lens.ts`：一致性透镜与 `hoverEvidence` JSON 复用（PR `#209` 已合入，含 `round24`/`round28`/`proposal67` 单测）。
-
-> `runtime/src/semantic-pipe.ts` 已在 Round73 正式接线到生产 `InframeRuntime`（构造/窗口与 stop 生命周期、`paintSemanticPipe` 经 `inframe.paint` 投影、`table_edit` 回调校验；顶层 MCP 仍仅 4 个原语）。
-
-#### 需显式开启（opt-in）的能力
 - `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
 - `ChildSessionBackend`（WTS 需显式 opt-in；Windows Home 需额外 `accept_unverified_sku`，且尚未完成真实 RDP 验收）。
 - `INFRAME_ACP_AGENT_COMMAND` 驱动的 ACP Agent 托管。
@@ -83,8 +77,11 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-### C. 未实现 / 待真机验收（已知缺口）
+### C. 未实现 / 规划中 / 待真机验收（已知缺口）
 
+- **Scenario B — `native/win-hook-driver/` 白名单 L4 游戏渲染 Hook（`规划中 / 待接线`）**：目前仅为头文件 / CMake 骨架，尚未实现真实 MinHook/Detours 绑定、PPL/反作弊检测运行接线或与 `win-layer1` 的 IPC 集成。
+- **Scenario G — 壁纸局部重绘（wallpaper inpainting worker）（`规划中 / 待接线`）**：设计规范已保留，端到端 inpainting worker 尚未接线。
+- **PR `#316`–`#318` 物理 Windows 桌面复验**：主线已合入，待在真实 Windows 桌面验证 WebView2 进程树回收、`0x800700AA` 目录锁预防与覆盖层等待光标清理效果。
 - **`#90` Windows Pro/Enterprise 物理机回环 RDP 验收**：尚未在真实 Windows Pro/Enterprise 宿主完成 WTS 子会话登录、attach、DWM 保活与会内键鼠通道实测。
 - **输入法与空间交互真机验收（`#96` / `#99` / `#132` / `#73`）**：微软拼音 IME 真实组合态、`SpaceOnNonEditable`、无框墨迹自由拖拽、融墨视觉融合仍缺物理桌面回归证据。
 - **多显示器 4K / 高刷 / HDR / Occlusion 验收（`#129`）**：Alt+Tab 隐藏/恢复、部分遮挡裁剪、文档滚动补偿、多 DPI 缩放与 VirtualTile Active 真机表现待测。
@@ -118,8 +115,9 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 │   │   ├── gaze-sidecar.ts       # EyeTrax 眼动 sidecar 进程封装
 │   │   ├── acp.ts                # ACP 客户端与 Job Object 托管
 │   │   ├── semantic-pipe.ts      # 语义管道缓冲（Round73 生产接线）
-│   │   ├── transform-interlayer.ts # [@experimental] 流式变换中间层
-│   │   └── consistency-lens.ts   # [@experimental] 一致性透镜
+│   │   ├── transform-interlayer.ts # 流式变换中间层（生产接线，PR #311–#314）
+│   │   ├── consistency-lens.ts   # 一致性透镜（生产接线，PR #311–#314）
+│   │   └── language-policy.ts    # 语言策略与翻译路由（生产接线，PR #311–#314）
 │   ├── scripts/bench-observe-tail.mjs # observe 尾延迟离线基准
 │   └── test/                     # node:test 单元测试套件
 ├── native/win-layer1/            # Windows Layer 1 守护进程 (Rust)
@@ -129,17 +127,21 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 │   │   ├── claims.rs             # 无锁 RCU 输入认领快照与原子心跳
 │   │   ├── input_preemption.rs   # 低级键鼠钩子与物理输入抢占
 │   │   ├── spatial_ink.rs        # 空间落墨键盘接管与 fail-open 保护
+│   │   ├── ambient_typing.rs     # 环境式随手打字状态与路由
 │   │   ├── ime_candidate.rs      # IME 候选窗口追踪
 │   │   ├── tsf_host.rs           # TSF 线程管理器边界（Windows）
+│   │   ├── bg_sampler.rs         # 宿主背景与对比度采样
+│   │   ├── tray.rs               # 系统托盘图标与交互控制
 │   │   ├── sense.rs / capture_stream.rs / window_capture.rs / bitblt_capture.rs
 │   │   ├── document.rs / document_text.rs # PDFium (默认动态加载) / lopdf 回退
-│   │   ├── ai/ (onnx.rs, asr.rs, vision.rs) & ai_service.rs
+│   │   ├── ai/ (mod.rs, onnx.rs, asr.rs, vision.rs) & ai_service.rs
 │   │   ├── child_session*.rs     # WTS Child Session 后端与监督
 │   │   ├── act.rs / ipc.rs / protocol.rs / shared_memory.rs / window_monitor.rs
 │   ├── assets/l1-host/           # WebView2 宿主页面与 vendored DOMPurify/KaTeX/mermaid
 │   └── scripts/                  # 眼动 sidecar、离线校验与真机验收脚本
+├── native/win-hook-driver/       # [规划中 / 待接线] Scenario B 白名单 L4 Hook 头文件与 CMake 骨架
 ├── third_party/                  # 上游开源隔离目录（eyetracklib, floating-ui 等）
-└── docs/                         # 架构规范、设计稿、路线图（部分历史文件待清理）
+└── docs/                         # 架构规范、设计稿、路线图
 ```
 
 ---
