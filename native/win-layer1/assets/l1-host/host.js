@@ -944,14 +944,22 @@
     const style = isPlainObject(component.style) ? component.style : {};
     const host = hostThemeSource(component);
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
+    const explicitPolarity = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity)
+      ?? validHostPolarity(style.polarity);
     if (rgbInput !== undefined) {
       const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
-      const polarity = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity) ?? polarityForRgb(hostBgRgb);
+      const polarity = (explicitPolarity ?? polarityForRgb(hostBgRgb)) === 'light' ? 'light' : 'dark';
       element.style.setProperty('--host-bg-rgb', hostBgRgb.join(', '));
-      element.style.setProperty('--host-polarity', polarity === 'light' ? 'light' : 'dark');
-      element.dataset.polarity = polarity === 'light' ? 'light' : 'dark';
+      element.style.setProperty('--host-polarity', polarity);
+      element.dataset.polarity = polarity;
     } else {
-      element.dataset.polarity = state.theme.polarity;
+      const polarity = explicitPolarity ?? state.theme.polarity;
+      element.dataset.polarity = polarity;
+      // Tokenless components keep zero style writes; an explicit per-component
+      // polarity token still mirrors the root CSS-variable contract.
+      if (explicitPolarity && element.style && typeof element.style.setProperty === 'function') {
+        element.style.setProperty('--host-polarity', explicitPolarity);
+      }
     }
     if (style.accentRgb !== undefined || host.accentRgb !== undefined) {
       const accentRgb = normalizeRgb(host.accentRgb ?? style.accentRgb, state.theme.accentRgb);
@@ -982,15 +990,19 @@
   // colors and selected states read the owning component's sampled theme.
   function componentPolarity(component) {
     const style = isPlainObject(component?.style) ? component.style : {};
-    const host = isPlainObject(component?.host) ? component.host : {};
+    // #237/#257: normalized top-level host tokens are a valid per-component
+    // theme source (hostThemeSource also merges them). Reading only
+    // component.host here made figure/Mermaid themes fall back to the global
+    // polarity, flipping the ink/images on a light/dark mixed desktop.
+    const host = hostThemeSource(component);
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
+    const explicit = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity)
+      ?? validHostPolarity(style.polarity);
     if (rgbInput !== undefined) {
       const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
-      const polarity = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity)
-        ?? validHostPolarity(style.polarity) ?? polarityForRgb(hostBgRgb);
-      return polarity === 'light' ? 'light' : 'dark';
+      return (explicit ?? polarityForRgb(hostBgRgb)) === 'light' ? 'light' : 'dark';
     }
-    return state.theme.polarity;
+    return explicit ?? state.theme.polarity;
   }
 
   function componentAccentRgb(component) {
@@ -5215,6 +5227,9 @@
         if (componentDrag !== drag) return;
         applyComponentTransform(drag.node);
         if (spatial.selected.size) refreshSpatialFrameGeometry();
+        // The live translate3d moves both the component frame and its control
+        // hit regions; coalesce a hit report in this same rAF before drop.
+        queueHitReport();
       });
     }
     if (event.cancelable) event.preventDefault();
@@ -5582,13 +5597,17 @@
     const toolbar = layer.querySelector('.l1-spatial-toolbar');
     if (toolbar) positionSpatialToolbar(toolbar, union);
     positionSpatialPins();
+    queueHitReport();
   }
 
   function syncSpatialChrome() {
     if (!spatial.selected.size) {
       if (spatialLayerNode && spatialLayerNode.isConnected) {
         const stale = spatialLayerNode.querySelector('.l1-spatial-selection');
-        if (stale) stale.textContent = '';
+        if (stale) {
+          stale.textContent = '';
+          queueHitReport();
+        }
       }
       return;
     }
@@ -5672,6 +5691,7 @@
       }
     }
     selection.appendChild(toolbar);
+    queueHitReport();
   }
 
   function spatialSelectionChanged() {
