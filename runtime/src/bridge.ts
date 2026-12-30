@@ -65,10 +65,19 @@ import type {
 } from './file-anchor-store.js';
 import {
   TransformSessionRegistry,
+  resolveTransformLocaleProfile,
+  normalizeTransformLocaleTag,
   type TransformInterlayerSession,
   type TransformInterlayerSessionOptions,
   type TransformInterlayerTarget,
 } from './transform-interlayer.js';
+import {
+  TransformTranslationError,
+  TransformTranslationPipeline,
+  type TransformOverlayTranslationRequest,
+  type TransformOverlayTranslationResult,
+  type TransformTranslationPipelineOptions,
+} from './transform-translation.js';
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
 import {
   evaluateGlobalLanguagePolicy,
@@ -790,6 +799,8 @@ export interface InframeRuntimeOptions {
   readonly ambientDesktopLauncher?: boolean | AmbientDesktopLauncherOptions;
   /** #323 Scenario G: optional desktop wallpaper inpainting worker coordinator configuration. */
   readonly wallpaperInpainting?: WallpaperInpaintCoordinatorOptions | null;
+  /** #323 Scenario B/C: optional local NMT provider/cache configuration for EN/JA overlay translation. */
+  readonly transformTranslation?: TransformTranslationPipelineOptions;
 }
 
 export interface ObserveDigestProbe {
@@ -847,6 +858,8 @@ export class InframeRuntime {
   readonly traces = new InteractionTraceRecorder();
   /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
   readonly transformSessions = new TransformSessionRegistry();
+  /** #323: EN/JA overlay translation pipeline; provider absence fails loudly on cache miss. */
+  readonly transformTranslation: TransformTranslationPipeline;
   /** #237: default-on consistency lens; remains null only when `options.consistencyLens === false`. */
   readonly consistencyLens: ConsistencyLens | null;
   /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
@@ -965,6 +978,7 @@ export class InframeRuntime {
     this.wallpaperInpainting = options.wallpaperInpainting === undefined || options.wallpaperInpainting === null
       ? null
       : new WallpaperInpaintCoordinator(options.wallpaperInpainting);
+    this.transformTranslation = new TransformTranslationPipeline(options.transformTranslation ?? {});
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -1166,6 +1180,107 @@ export class InframeRuntime {
       target,
       remapLocale: decision.targetLocale,
     });
+  }
+
+  /**
+   * #323 Scenario B/C: end-to-end EN/JA overlay translation through a configured
+   * NMT/translation provider and transform_cache. Applies the transform session's
+   * begin(skeleton) -> delta(translation) -> ready ops through the normal paint
+   * path. A cache miss without a provider throws TransformTranslationError and
+   * rolls the skeleton back — source text is never substituted as a fake fallback.
+   */
+  async translateTransformOverlay(
+    request: TransformOverlayTranslationRequest,
+    nowTs = Date.now(),
+  ): Promise<TransformOverlayTranslationResult> {
+    this.assertActive();
+    if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'transform overlay translation request must be an object');
+    }
+    if (request.target === null || request.target === undefined || typeof request.target !== 'object' || Array.isArray(request.target)) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'transform overlay translation requires a target object');
+    }
+    const surfaceKind = request.surfaceKind ?? 'text';
+    const policy = this.languagePolicyValue;
+    let targetLocale: string | undefined = request.targetLocale;
+    if (policy !== null && policy.enabled) {
+      const decision = this.evaluateLanguagePolicySurface(surfaceKind);
+      if (!decision.apply || decision.targetLocale === null) {
+        throw new TransformTranslationError(
+          'TRANSFORM_TRANSLATION_SURFACE_EXCLUDED',
+          'global language policy excludes translation for surface "' + surfaceKind + '" (' + decision.reason + ')',
+        );
+      }
+      if (targetLocale !== undefined) {
+        const explicitProfile = resolveTransformLocaleProfile(targetLocale);
+        if (explicitProfile.fallback || explicitProfile.locale !== decision.targetLocale) {
+          throw new TransformTranslationError(
+            'TRANSFORM_TRANSLATION_INVALID_REQUEST',
+            'targetLocale does not match the enabled global language policy target',
+          );
+        }
+      }
+      targetLocale = decision.targetLocale;
+    }
+    if (targetLocale === undefined) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'targetLocale is required when the global language policy is disabled');
+    }
+    const targetProfile = resolveTransformLocaleProfile(targetLocale);
+    if (targetProfile.fallback) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'targetLocale is not a supported EN/JA/ZH locale: ' + targetLocale);
+    }
+    const resolvedTargetLocale = targetProfile.locale;
+    const canonicalTargetLocale = normalizeTransformLocaleTag(targetLocale) ?? resolvedTargetLocale;
+    const session = this.transformSessions.create({
+      ...(request.sessionOptions ?? {}),
+      target: request.target,
+      remapLocale: canonicalTargetLocale,
+    });
+    const ops: PaintOp[] = [];
+    const apply = (generated: readonly PaintOp[]): void => {
+      for (const op of generated) {
+        ops.push(op);
+        this.applyPaint(op, nowTs);
+      }
+    };
+    try {
+      apply(session.enter());
+      const result = await this.transformTranslation.translate({
+        text: request.text,
+        sourceLocale: request.sourceLocale,
+        targetLocale: resolvedTargetLocale,
+        policyId: request.policyId ?? (policy?.id ?? 'default'),
+        ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+        ...(request.signal !== undefined ? { signal: request.signal } : {}),
+      });
+      apply(session.pushChunk(result.translatedText));
+      apply(session.ready());
+      this.ledger.append({
+        ts: nowTs,
+        kind: 'observe',
+        text: `transform.translate: ${request.target.elementId} ${result.sourceLocale}->${result.targetLocale}`,
+        metadata: {
+          elementId: request.target.elementId,
+          sourceHwnd: request.target.sourceHwnd,
+          streamId: session.streamId,
+          sourceLocale: result.sourceLocale,
+          targetLocale: result.targetLocale,
+          policyId: result.policyId,
+          cacheKey: result.cacheKey,
+          cacheHit: result.cacheHit,
+          providerCalled: result.providerCalled,
+          cacheLookupLatencyMs: result.cacheLookupLatencyMs,
+          providerLatencyMs: result.providerLatencyMs,
+          totalLatencyMs: result.totalLatencyMs,
+          ...(result.providerModel !== undefined ? { providerModel: result.providerModel } : {}),
+        },
+      });
+      return { ...result, session, ops };
+    } catch (error) {
+      try { apply(session.rollback()); } catch { /* preserve the primary translation failure */ }
+      try { session.dispose(); } catch { /* preserve the primary translation failure */ }
+      throw error;
+    }
   }
 
   /** #237: load anchored document state; undefined when no store was injected. */
