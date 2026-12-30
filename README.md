@@ -70,6 +70,8 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ### B. 需显式开启（opt-in）的能力
 
+> #237/#156 生产接线：`ambient-desktop-launcher.ts`（`ambientTyping` 设置按需构造/热切换；启动和热生效经 `ambient-typing-wire.ts` 的校验控制面 RPC 同步原生 gate）、`file-anchor-store.ts`（`startLayer1McpRuntime` 默认在 settings 同目录创建 `file-anchors.json`；`inframe.act` 本地 `fileAnchor.*` 操作与 `observe.fileAnchor` 查询）、`developer-annotation-bundle.ts`（`InframeRuntime.developerAnnotationBuilder` + `inframe.act` 本地 `developerAnnotation.*` 操作；`commit`/`commitOnEnter` 校验后进入现有 uiEvents/ledger）。不新增 MCP 原语。
+
 - `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
 - `ChildSessionBackend`（WTS 需显式 opt-in；Windows Home 需额外 `accept_unverified_sku`，且尚未完成真实 RDP 验收）。
 - `INFRAME_ACP_AGENT_COMMAND` 驱动的 ACP Agent 托管。

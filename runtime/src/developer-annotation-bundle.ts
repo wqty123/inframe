@@ -10,9 +10,11 @@
  *   - curve tension handle edits
  *   - multi-point spatial notes (normalized + target-local + page-space)
  *
- * The module is standalone and deliberately not re-exported from index.ts yet.
- * It reuses only the pure geometry helpers from spatial-patch.ts so its wire
- * numbers match the existing spatial patch protocol.
+ * Production wiring: InframeRuntime owns a builder (developerAnnotationBuilder)
+ * and the existing inframe.act local developerAnnotation.* operations plus the
+ * developerAnnotation.commit Enter path validate and publish the bundle through
+ * the existing uiEvents/ledger channels (no fifth MCP primitive). It reuses only
+ * the pure geometry helpers from spatial-patch.ts so wire numbers match.
  */
 
 import type { Rect } from './types.js';
