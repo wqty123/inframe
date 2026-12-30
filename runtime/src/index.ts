@@ -25,19 +25,23 @@ export * from './sla-budget.js';
 export * from './semantic-pipe.js';
 /**
  * Production-wired (issue #237): InframeRuntime owns `transformSessions`
- * (TransformSessionRegistry) with hwnd eviction and reset disposal, and the
- * default-safe global EN/JA/ZH language policy gates policy-created sessions.
+ * (TransformSessionRegistry) with hwnd eviction and reset disposal. The global
+ * EN/JA/ZH language policy is applied automatically on the production paint
+ * locale-metadata path and reflected in the default observe spotlight;
+ * policy-created sessions remain policy-gated with code/terminal/password/math
+ * exclusions.
  */
 export * from './transform-interlayer.js';
 /**
- * Production-wired (issue #237): InframeRuntime accepts opt-in
- * `consistencyLens` options and clears/evicts the lens with runtime/window
- * lifecycle.
+ * Production-wired (issue #237): the default-on ConsistencyLens runs in the
+ * production observe validation path and surfaces generic conflicts plus
+ * ready-to-paint annotations through the existing spotlight envelope.
  */
 export * from './consistency-lens.js';
 /**
  * Production-wired (issue #237): default-safe EN/JA/ZH global language policy
  * with explicit code / terminal / password / editable-input / math exclusions.
+ * Natural-language prompts compile deterministically in bridge.ts.
  */
 export * from './language-policy.js';
 /**

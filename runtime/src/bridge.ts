@@ -32,7 +32,7 @@ import { ReversibleExecutor } from './executor.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
-import { normalizePaintOpticalMetadata, selectBackgroundSampleRgb } from './layer1-client.js';
+import { normalizePaintLocaleTag, normalizePaintOpticalMetadata, selectBackgroundSampleRgb } from './layer1-client.js';
 import {
   AmbientDesktopTypingLauncher,
   type AmbientDesktopLauncherEvent,
@@ -56,7 +56,10 @@ import {
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
 import {
   evaluateGlobalLanguagePolicy,
+  LANGUAGE_POLICY_DEFAULT_EXCLUDES,
   normalizeGlobalLanguagePolicy,
+  normalizeGlobalLanguageTarget,
+  normalizeLanguagePolicySurfaceKind,
   type GlobalLanguagePolicy,
   type GlobalLanguagePolicyInput,
   type LanguagePolicySurfaceDecision,
@@ -75,11 +78,14 @@ import {
 } from './spatial-layerfs.js';
 import type {
   ActionOp,
+  AttentionSpotlight,
   ChildSessionStatus,
+  ConsistencyObservation,
   ConfirmWriteHandler,
   InputNackEvent,
   ObserveRequest,
   ObserveResult,
+  ObserveLanguagePolicyContext,
   ObserveViewMode,
   OverlayHandle,
   PaintOp,
@@ -92,8 +98,10 @@ import type {
   RecallQuery,
   ReversibleAction,
   SceneCandidate,
+  SpatialPaintSemantics,
   TimestampMs,
   UiEvent,
+  LanguagePolicySurfaceSummary,
   VoiceEvent,
   GazePronounBinding,
   SpeculativeLocalContext,
@@ -101,6 +109,93 @@ import type {
   ExternalWindowActivity,
   UiaStructuralDiff,
 } from './types.js';
+
+
+/** Issue #237: deterministic natural-language global language policy compiler (no model call). */
+const LANGUAGE_POLICY_PROMPT_MAX_CHARS = 2_048;
+const LANGUAGE_POLICY_OBSERVE_MAX_DECISIONS = 32;
+const LANGUAGE_POLICY_OBSERVE_MAX_CONFLICTS = 8;
+const LANGUAGE_POLICY_OBSERVE_MAX_ANNOTATION_OPS = 24;
+const LANGUAGE_POLICY_PROMPT_MENTION = /traditional\s+chinese|chinese\s+traditional|繁體中文|繁体中文|繁體|繁体|simplified\s+chinese|chinese\s+simplified|简体中文|简体|中文|汉语|漢語|chinese|mandarin|japanese|日本語|日文|日语|日語|english|英語|英文|英语|(?<![A-Za-z0-9])(?:zh|ja|en)(?:[-_][A-Za-z0-9]+)*/gi;
+
+function languagePolicyPromptTarget(mention: string): string | undefined {
+  const lower = mention.toLowerCase();
+  if (/traditional\s+chinese|chinese\s+traditional|繁體中文|繁体中文|繁體|繁体/.test(lower)
+    || /^zh[-_](?:hant|tw|hk|mo)/.test(lower)) return 'zh-TW';
+  if (/^zh(?:$|[-_])/.test(lower)) return mention;
+  if (/simplified\s+chinese|chinese\s+simplified|简体中文|简体/.test(lower)) return 'zh-CN';
+  if (/chinese|mandarin|中文|汉语|漢語/.test(lower)) return 'zh';
+  if (/japanese|日本語|日文|日语|日語/.test(lower) || /^ja(?:$|[-_])/.test(lower)) {
+    return /^ja(?:$|[-_])/.test(lower) ? mention : 'ja';
+  }
+  if (/english|英語|英文|英语/.test(lower) || /^en(?:$|[-_])/.test(lower)) {
+    return /^en(?:$|[-_])/.test(lower) ? mention : 'en';
+  }
+  return undefined;
+}
+
+function languagePolicyPromptCue(text: string, start: number, end: number): boolean {
+  const before = text.slice(Math.max(0, start - 24), start).toLowerCase();
+  const after = text.slice(end, end + 16).toLowerCase();
+  return /(?:\b(?:to|into|as|toward|towards)\s+(?:the\s+)?)$/.test(before)
+    || /(?:[成至到为為]|[にへ])\s*$/.test(before)
+    || /^\s*(?:に|へ)?\s*(?:翻訳|変換|translate)/.test(after);
+}
+
+/**
+ * Compile a user's natural-language EN/JA/ZH policy request into the canonical
+ * GlobalLanguagePolicyInput consumed by normalizeGlobalLanguagePolicy(). Pure,
+ * local, deterministic (<5ms), no model call. Returns null when no supported
+ * target language is mentioned (callers keep the policy inert/cleared).
+ *
+ * Examples: "Translate all text to Japanese; code/terminal/passwords/formulas
+ * are excluded", "把界面翻译成繁体中文，代码和终端不要翻译", "日本語に翻訳".
+ * The default exclusion protection is always carried on the compiled input.
+ */
+export function compileLanguagePolicyPrompt(prompt: string): GlobalLanguagePolicyInput | null {
+  if (typeof prompt !== 'string') return null;
+  const text = prompt.slice(0, LANGUAGE_POLICY_PROMPT_MAX_CHARS).trim();
+  if (text.length === 0) return null;
+  const mentions: Array<{ start: number; end: number; target: string }> = [];
+  LANGUAGE_POLICY_PROMPT_MENTION.lastIndex = 0;
+  for (let match = LANGUAGE_POLICY_PROMPT_MENTION.exec(text); match !== null; match = LANGUAGE_POLICY_PROMPT_MENTION.exec(text)) {
+    const target = languagePolicyPromptTarget(match[0]);
+    if (target === undefined || normalizeGlobalLanguageTarget(target) === undefined) continue;
+    mentions.push({ start: match.index, end: match.index + match[0].length, target });
+  }
+  if (mentions.length === 0) return null;
+  const cued = mentions.filter((mention) => languagePolicyPromptCue(text, mention.start, mention.end));
+  const chosen = cued.length > 0 ? cued[cued.length - 1]! : mentions[mentions.length - 1]!;
+  return {
+    id: 'language-policy:natural-language',
+    targetLanguage: chosen.target,
+    enabled: true,
+    exclude: [...LANGUAGE_POLICY_DEFAULT_EXCLUDES],
+  };
+}
+
+export const compileGlobalLanguagePolicyPrompt = compileLanguagePolicyPrompt;
+export const compileNaturalLanguageLanguagePolicy = compileLanguagePolicyPrompt;
+/** Generic OS/control-kind classification hint for the global language policy (never app-specific). */
+function candidateLanguageSurfaceKind(candidate: SceneCandidate): string {
+  const explicit = (candidate as { surfaceKind?: unknown }).surfaceKind;
+  if (typeof explicit === 'string' && explicit.trim().length > 0) return explicit;
+  const kind = typeof candidate.kind === 'string' ? candidate.kind.toLowerCase() : '';
+  if (/(password|secure)/.test(kind)) return 'password_field';
+  if (/(terminal|console)/.test(kind)) return 'terminal';
+  if (/(math|formula|equation)/.test(kind)) return 'math_formula';
+  if (/(code|editor)/.test(kind)) return 'code_block';
+  if (/(edit|textbox|textfield|combobox|input)/.test(kind)) return 'editable_input';
+  return 'text';
+}
+
+/** Paint surface kind hint: explicit semantics.parameters.surfaceKind, otherwise text. */
+function paintLanguageSurfaceKind(op: PaintOp): string {
+  const parameters = (op as PaintOp & { semantics?: SpatialPaintSemantics }).semantics?.parameters;
+  const explicit = parameters?.surfaceKind;
+  return typeof explicit === 'string' && explicit.trim().length > 0 ? explicit : 'text';
+}
+
 
 /**
  * Issue #114 whole-envelope closure: buildAttentionSpotlight already enforces its
@@ -657,10 +752,12 @@ export interface InframeRuntimeOptions {
    * (`enabled !== true`) leaves every policy gate closed; the normalized
    * default exclusions cover code / IDE / terminal / editable / password / math.
    */
-  readonly languagePolicy?: GlobalLanguagePolicyInput;
+  readonly languagePolicy?: GlobalLanguagePolicyInput | string;
+  /** #237: natural-language policy prompt compiled locally (deterministic, no model call). */
+  readonly languagePolicyPrompt?: string;
   /**
-   * #237: opt-in consistency lens (`true` = default 0/0 tolerance, or an options
-   * object). Absent leaves runtime.consistencyLens null with no extra state.
+   * #237: production consistency lens. Defaults on with 0/0 tolerance; pass an
+   * options object for custom tolerance or `false` to explicitly disable it.
    */
   readonly consistencyLens?: boolean | ConsistencyLensOptions;
   /**
@@ -733,7 +830,7 @@ export class InframeRuntime {
   readonly traces = new InteractionTraceRecorder();
   /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
   readonly transformSessions = new TransformSessionRegistry();
-  /** #237: opt-in consistency lens; null unless `options.consistencyLens` was set. */
+  /** #237: default-on consistency lens; remains null only when `options.consistencyLens === false`. */
   readonly consistencyLens: ConsistencyLens | null;
   /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
   private languagePolicyValue: GlobalLanguagePolicy | null = null;
@@ -821,12 +918,19 @@ export class InframeRuntime {
     this.semanticPipe = new SemanticPipeBuffer({ now: () => this.slaGuard.clock.now() });
     this.observeDigestProbe = options.observeDigestProbe;
     this.childSessionStatusProvider = options.childSessionStatus;
-    this.consistencyLens = options.consistencyLens === true
-      ? new ConsistencyLens()
-      : options.consistencyLens && typeof options.consistencyLens === 'object'
+    this.consistencyLens = options.consistencyLens === false
+      ? null
+      : options.consistencyLens !== null && typeof options.consistencyLens === 'object'
         ? new ConsistencyLens(options.consistencyLens)
-        : null;
-    this.languagePolicyValue = normalizeGlobalLanguagePolicy(options.languagePolicy);
+        : new ConsistencyLens();
+    const promptPolicy = options.languagePolicyPrompt !== undefined
+      ? compileLanguagePolicyPrompt(options.languagePolicyPrompt)
+      : undefined;
+    const configuredPolicy: GlobalLanguagePolicyInput | string | undefined =
+      options.languagePolicy !== undefined ? options.languagePolicy : promptPolicy ?? undefined;
+    this.languagePolicyValue = typeof configuredPolicy === 'string'
+      ? normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(configuredPolicy) ?? undefined)
+      : normalizeGlobalLanguagePolicy(configuredPolicy);
     this.fileAnchorStore = options.fileAnchorStore ?? null;
     this.ambientDesktopLauncher = options.ambientDesktopLauncher === true
       ? new AmbientDesktopTypingLauncher()
@@ -885,9 +989,132 @@ export class InframeRuntime {
    * default/hard code/terminal/password exclusions.
    */
   setLanguagePolicy(input: GlobalLanguagePolicyInput | null | undefined): GlobalLanguagePolicy | null {
-    this.languagePolicyValue = normalizeGlobalLanguagePolicy(input);
+    this.languagePolicyValue = normalizeGlobalLanguagePolicy(typeof input === 'string' ? compileLanguagePolicyPrompt(input) ?? undefined : input);
     return this.languagePolicyValue;
   }
+
+  /** #237: compile a natural-language EN/JA/ZH policy prompt and install it atomically. */
+  setLanguagePolicyFromPrompt(prompt: string): GlobalLanguagePolicy | null {
+    this.languagePolicyValue = normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(prompt) ?? undefined);
+    return this.languagePolicyValue;
+  }
+
+  /** #237: compact language-policy decision summary attached to the default spotlight view. */
+  private languagePolicyObservation(candidates: readonly SceneCandidate[]): ObserveLanguagePolicyContext | undefined {
+    const policy = this.languagePolicyValue;
+    if (policy === null || policy.enabled !== true) return undefined;
+    const decisionsAll: LanguagePolicySurfaceSummary[] = [];
+    let applicableCount = 0;
+    let excludedCount = 0;
+    let unknownCount = 0;
+    let decisionOverflow = false;
+    for (const candidate of candidates) {
+      if (candidate === null || typeof candidate !== 'object') continue;
+      const kind = normalizeLanguagePolicySurfaceKind(candidateLanguageSurfaceKind(candidate));
+      const decision = evaluateGlobalLanguagePolicy(policy, kind);
+      if (decision.apply) applicableCount += 1;
+      else if (decision.reason === 'excluded') excludedCount += 1;
+      else if (decision.reason === 'unknown_surface') unknownCount += 1;
+      if (decisionsAll.length < LANGUAGE_POLICY_OBSERVE_MAX_DECISIONS) {
+        decisionsAll.push({
+          candidateId: candidate.id,
+          surfaceKind: decision.surfaceKind,
+          apply: decision.apply,
+          reason: decision.reason,
+        });
+      } else {
+        decisionOverflow = true;
+      }
+    }
+    return {
+      targetLanguage: policy.targetLanguage,
+      targetLocale: policy.targetLocale,
+      candidateCount: candidates.length,
+      applicableCount,
+      excludedCount,
+      unknownCount,
+      decisions: decisionsAll,
+      ...(decisionOverflow ? { decisionsTruncated: true as const } : {}),
+    };
+  }
+
+  /** #237: generic consistency conflicts + ready-to-paint annotation ops (bounded). */
+  private consistencyObservation(): ConsistencyObservation | undefined {
+    const lens = this.consistencyLens;
+    if (lens === null || lens.size === 0) return undefined;
+    const discrepancies = lens.validate();
+    if (discrepancies.length === 0) return undefined;
+    const reported = discrepancies.slice(0, LANGUAGE_POLICY_OBSERVE_MAX_CONFLICTS);
+    const conflicts = reported.map((discrepancy) => ({
+      discrepancyId: discrepancy.discrepancyId,
+      kind: discrepancy.kind,
+      subjectKey: discrepancy.subjectKey,
+      claimIds: [...discrepancy.claimIds],
+      normalizedTexts: [...discrepancy.normalizedTexts],
+      numericValues: [...discrepancy.numericValues],
+      units: [...discrepancy.units],
+      message: discrepancy.message,
+      ...(discrepancy.baselineClaimId !== undefined ? { baselineClaimId: discrepancy.baselineClaimId } : {}),
+      ...(discrepancy.baselineValue !== undefined ? { baselineValue: discrepancy.baselineValue } : {}),
+      ...(discrepancy.maxAbsoluteDeviation !== undefined ? { maxAbsoluteDeviation: discrepancy.maxAbsoluteDeviation } : {}),
+      ...(discrepancy.maxRelativeDeviation !== undefined ? { maxRelativeDeviation: discrepancy.maxRelativeDeviation } : {}),
+      ...(discrepancy.languages !== undefined ? { languages: [...discrepancy.languages] } : {}),
+    }));
+    const annotations: PaintUpsertOp[] = [];
+    let annotationsTruncated = false;
+    for (const discrepancy of reported) {
+      for (const op of lens.paintOps(discrepancy)) {
+        if (annotations.length >= LANGUAGE_POLICY_OBSERVE_MAX_ANNOTATION_OPS) { annotationsTruncated = true; break; }
+        annotations.push(op);
+      }
+      if (annotationsTruncated) break;
+    }
+    return {
+      conflictCount: discrepancies.length,
+      conflicts,
+      annotations,
+      ...((discrepancies.length > reported.length || annotationsTruncated) ? { truncated: true as const } : {}),
+      ...(annotationsTruncated ? { annotationsTruncated: true as const } : {}),
+    };
+  }
+
+  /**
+   * #237: default production paint hook. An enabled global language policy stamps
+   * canonical targetLocale/remapLocale metadata on non-excluded paint surfaces;
+   * excluded surfaces have any locale remap stripped fail-closed. No policy ->
+   * the identical input reference (zero allocation on the legacy path).
+   */
+  private withLanguagePolicyLocale(op: PaintOp): PaintOp {
+    const policy = this.languagePolicyValue;
+    if (policy === null || policy.enabled !== true) return op;
+    if (op.op !== 'upsert' && op.op !== 'begin' && op.op !== 'delta' && op.op !== 'ready') return op;
+    const holder = op as PaintOp & { semantics?: SpatialPaintSemantics };
+    const semantics = holder.semantics;
+    const parameters = semantics?.parameters;
+    const decision = evaluateGlobalLanguagePolicy(policy, paintLanguageSurfaceKind(op));
+    const targetLocale = decision.apply && decision.targetLocale !== null
+      ? normalizePaintLocaleTag(decision.targetLocale)
+      : undefined;
+    if (decision.apply && targetLocale !== undefined) {
+      if (parameters?.targetLocale === targetLocale && parameters?.remapLocale === targetLocale) return op;
+      const nextSemantics: SpatialPaintSemantics = {
+        ...(semantics ?? { role: 'annotation' }),
+        parameters: { ...(parameters ?? {}), targetLocale, remapLocale: targetLocale },
+      };
+      return { ...op, semantics: nextSemantics } as PaintOp;
+    }
+    if (parameters === undefined
+      || (parameters.targetLocale === undefined && parameters.remapLocale === undefined)) return op;
+    const nextParameters: Record<string, number | string | boolean> = { ...parameters };
+    delete nextParameters.targetLocale;
+    delete nextParameters.remapLocale;
+    const { parameters: _removedLocaleParameters, ...restSemantics } = semantics!;
+    const nextSemantics: SpatialPaintSemantics = Object.keys(nextParameters).length === 0
+      ? restSemantics as SpatialPaintSemantics
+      : { ...restSemantics, parameters: nextParameters };
+    return { ...op, semantics: nextSemantics } as PaintOp;
+  }
+
 
   /** #237: pure per-surface gating decision for the current global language policy. */
   evaluateLanguagePolicySurface(surfaceKind: string): LanguagePolicySurfaceDecision {
@@ -1076,7 +1303,7 @@ export class InframeRuntime {
     // per-session state; clear them on stop/reset while preserving subscribers.
     this.semanticPipe.clear();
     this.tableEditTracks.clear();
-    // #237: transform sessions and the opt-in consistency lens are per-session
+    // #237: transform sessions and the default-on consistency lens are per-session
     // state; dispose/clear them with the rest of the runtime state.
     this.transformSessions.disposeAll();
     this.consistencyLens?.clear();
@@ -1120,7 +1347,7 @@ export class InframeRuntime {
     if (Number.isInteger(hwnd) && hwnd >= 0) this.semanticPipe.evictHwnd(hwnd);
     if (!Number.isFinite(hwnd) || hwnd <= 0) return;
     const target = Math.trunc(hwnd);
-    // #237: production-wired transform sessions and opt-in consistency lens
+    // #237: production-wired transform sessions and default-on consistency lens
     // follow the same hwnd-scoped teardown as overlays/spatial buckets.
     this.transformSessions.evictHwnd(target);
     this.consistencyLens?.evictHwnd(target);
@@ -2076,7 +2303,15 @@ export class InframeRuntime {
     });
     // Fovea text/control entries already carry `untrusted: true` from the builder, so
     // the token budget accounts for the boundary field (hard budget, issue #114).
-    const spotlightForObserve = spotlight;
+    const languagePolicyContext = viewMode === 'spotlight' ? this.languagePolicyObservation(candidates) : undefined;
+    const consistencyContext = viewMode === 'spotlight' ? this.consistencyObservation() : undefined;
+    const spotlightForObserve: AttentionSpotlight = (languagePolicyContext !== undefined || consistencyContext !== undefined)
+      ? {
+          ...spotlight,
+          ...(languagePolicyContext !== undefined ? { languagePolicy: languagePolicyContext } : {}),
+          ...(consistencyContext !== undefined ? { consistency: consistencyContext } : {}),
+        }
+      : spotlight;
     const untrustedScreenContent = buildUntrustedScreenContent(candidates);
     const externalWindowActivity = this.externalWindowActivity;
     // Round17: only materialise the field when there are actually jobs, so an idle
@@ -2626,6 +2861,7 @@ export class InframeRuntime {
 
   private applyPaint(op: PaintOp, nowTs: number): string | undefined {
     this.assertActive();
+    op = this.withLanguagePolicyLocale(op);
     op = this.withObservedOpticalTheme(op);
     // Capture the initial Live Surface spec before any state event mutates sliders/nodes.
     if (op.op === 'clear_all') {
