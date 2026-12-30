@@ -28,15 +28,18 @@
 //!
 //! # Honest verification boundary
 //! Implemented and unit-tested: capability/opt-in gating, the phase machine,
-//! loopback endpoint validation, localhost TCP reachability, the DWM keepalive
-//! policy, capture/input routing and the headless FreeRDP launch plan.
+//! loopback endpoint validation, localhost TCP reachability, RDP X.224
+//! Connection Request/Confirm negotiation, config/host/credential validation,
+//! the DWM keepalive policy, capture/input routing and the headless FreeRDP
+//! transport plan/launch.
 //!
-//! Not claimed by this module: an RDP protocol handshake/logon, a created child
-//! session, DWM composition sampling, or in-session capture/input. Those are
+//! Not claimed by this module: a successful NLA/CredSSP logon, a created child
+//! session, DWM composition sampling, or in-session capture/input. Those remain
 //! hardware-gated acceptance items (Windows Pro/Enterprise/Workstation and a
 //! running TermService listener). [`rdp_client::LoopbackRdpClientPoC::connect`]
-//! therefore returns a structured `headless_client_not_configured` error instead
-//! of opening a visible window or pretending a session exists.
+//! reports explicit host/listener/credential/transport errors without a visible
+//! window and never reports Connected from a TCP accept or X.224 reply alone:
+//! only `mark_session_attached` with accepted WTS evidence may do that.
 
 use crate::child_session::{
     ChildSessionCapability, ChildSessionClassification, ChildSessionRouteTier,
@@ -560,6 +563,11 @@ pub trait ChildSessionLifecyclePort {
     /// Best-effort close of the loopback transport / offscreen host. Must be
     /// idempotent and must never bring a window to the foreground.
     fn shutdown_child_session(&mut self);
+
+    /// Called only after real WTS session-attach evidence is accepted by the
+    /// pure lifecycle. Host ports can advance their loopback RDP client from
+    /// AwaitingSessionAttach to Connected here; recording mocks inherit a no-op.
+    fn on_session_attached(&mut self, _session_id: u32) {}
 }
 
 /// Lifecycle seam combining the pure [`ChildSessionBackend`] phase machine with
@@ -712,7 +720,10 @@ impl<P: ChildSessionLifecyclePort> ChildSessionLifecycle<P> {
         &mut self,
         evidence: SessionAttachEvidence,
     ) -> Result<(), BackendGateError> {
-        self.backend.on_session_attached(evidence)
+        let session_id = evidence.session_id;
+        self.backend.on_session_attached(evidence)?;
+        self.port.on_session_attached(session_id);
+        Ok(())
     }
 
     pub fn on_launch_failed(&mut self, reason: impl Into<String>) -> Result<(), BackendGateError> {
@@ -755,7 +766,9 @@ impl<P: ChildSessionLifecyclePort> ChildSessionLifecycle<P> {
 /// A reachable listener is never reported as an established session.
 pub mod rdp_client {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::{IpAddr, SocketAddr, TcpStream};
+    use std::path::Path;
     use std::time::Duration;
 
     /// Windows' default RDP listener port on loopback.
@@ -765,6 +778,12 @@ pub mod rdp_client {
     /// is normally immediate; the bound keeps a misconfigured host from stalling
     /// the caller far below the 10s end-to-end SLA.
     pub const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+    /// Bound for one X.224 Connection Request/Confirm exchange on localhost.
+    pub const LOOPBACK_RDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(750);
+    const RDP_REQUESTED_PROTOCOLS: u32 = 0x0000_0003; // SSL | HYBRID
+    const RDP_X224_CC: u8 = 0xD0;
+    const RDP_NEG_RSP: u8 = 0x02;
+    const RDP_NEG_FAILURE: u8 = 0x03;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -772,8 +791,23 @@ pub mod rdp_client {
         InvalidEndpoint,
         NonLoopbackEndpoint,
         InvalidPlan,
-        HeadlessClientNotConfigured,
         UnsupportedPlatform,
+        /// Child sessions are unsupported, disabled, or not probed on this host.
+        HostFeatureUnavailable,
+        /// No usable loopback RDP listener answered the TCP probe/handshake.
+        HostListenerUnavailable,
+        /// Loopback credentials (or the account environment) are not configured.
+        CredentialsUnavailable,
+        /// The configured FreeRDP executable is missing or not a file.
+        ClientUnavailable,
+        /// The peer answered with an RDP negotiation failure or malformed X.224.
+        HandshakeRejected,
+        /// The peer accepted TCP but did not complete the bounded handshake.
+        HandshakeTimeout,
+        /// The RDP client executable could not be started or failed before setup.
+        TransportLaunchFailed,
+        /// Retained for old serialized callers; no longer returned unconditionally.
+        HeadlessClientNotConfigured,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,11 +959,11 @@ pub mod rdp_client {
 
     /// Live, bounded loopback listener reachability probe.
     ///
-    /// This is the only part of the RDP boundary that performs I/O today. It
-    /// opens and immediately drops a TCP connection; it sends no RDP bytes and
-    /// never creates a session. On Windows Home the TermService listener is
-    /// typically absent, which yields `ConnectionRefused` and keeps the caller on
-    /// the `main_session_uia` fallback.
+    /// A standalone TCP accept check; it sends no RDP bytes and never creates a
+    /// session. `LoopbackRdpClientPoC::connect` additionally performs the X.224
+    /// negotiation before launching the headless FreeRDP transport. On Windows
+    /// Home the TermService listener is typically absent, which yields
+    /// `ConnectionRefused` and keeps the caller on `main_session_uia`.
     pub fn probe_loopback_rdp(
         endpoint: &LoopbackRdpEndpoint,
         timeout: Duration,
@@ -1006,6 +1040,442 @@ pub mod rdp_client {
         })
     }
 
+    /// Configuration for the real headless loopback RDP boundary. Construction
+    /// is explicit; validation never invents a listener, capability or credential.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct LoopbackRdpClientConfig {
+        pub freerdp_path: Option<String>,
+        pub username: Option<String>,
+        /// Never logged/serialized. Only written to the child process stdin.
+        pub password: Option<String>,
+        /// The live child-session classification result; None means "not probed".
+        pub child_session_capability: Option<ChildSessionCapability>,
+        pub listener_timeout: Duration,
+        pub handshake_timeout: Duration,
+    }
+
+    impl std::fmt::Debug for LoopbackRdpClientConfig {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.debug_struct("LoopbackRdpClientConfig")
+                .field("freerdp_path", &self.freerdp_path)
+                .field("username", &self.username)
+                .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+                .field("child_session_capability", &self.child_session_capability)
+                .field("listener_timeout", &self.listener_timeout)
+                .field("handshake_timeout", &self.handshake_timeout)
+                .finish()
+        }
+    }
+
+    impl Default for LoopbackRdpClientConfig {
+        fn default() -> Self {
+            Self {
+                freerdp_path: None,
+                username: None,
+                password: None,
+                child_session_capability: None,
+                listener_timeout: LOOPBACK_PROBE_TIMEOUT,
+                handshake_timeout: LOOPBACK_RDP_HANDSHAKE_TIMEOUT,
+            }
+        }
+    }
+
+    impl LoopbackRdpClientConfig {
+        /// Explicit configuration for tests/embedding. Caller asserts the host
+        /// capability is Ready; production reads the live probe via from_env.
+        pub fn new(
+            freerdp_path: impl Into<String>,
+            username: impl Into<String>,
+            password: impl Into<String>,
+        ) -> Self {
+            Self {
+                freerdp_path: Some(freerdp_path.into()),
+                username: Some(username.into()),
+                password: Some(password.into()),
+                child_session_capability: Some(ChildSessionCapability::Ready),
+                listener_timeout: LOOPBACK_PROBE_TIMEOUT,
+                handshake_timeout: LOOPBACK_RDP_HANDSHAKE_TIMEOUT,
+            }
+        }
+
+        pub fn from_env() -> Self {
+            fn non_empty(name: &str) -> Option<String> {
+                std::env::var(name).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+            }
+            let classification = crate::child_session::probe_child_sessions().classification;
+            Self {
+                freerdp_path: non_empty("INFRAME_FREERDP_PATH")
+                    .or_else(|| non_empty("INFRAME_CHILD_SESSION_FREERDP_PATH")),
+                username: non_empty("INFRAME_CHILD_SESSION_USERNAME")
+                    .or_else(|| non_empty("USERNAME")),
+                // A password may legitimately start/end with spaces; never trim it.
+                password: std::env::var("INFRAME_CHILD_SESSION_PASSWORD")
+                    .ok().filter(|value| !value.is_empty()),
+                child_session_capability: Some(classification.capability),
+                listener_timeout: LOOPBACK_PROBE_TIMEOUT,
+                handshake_timeout: LOOPBACK_RDP_HANDSHAKE_TIMEOUT,
+            }
+        }
+
+        pub fn with_capability(mut self, capability: ChildSessionCapability) -> Self {
+            self.child_session_capability = Some(capability);
+            self
+        }
+
+        pub fn with_timeouts(mut self, listener_timeout: Duration, handshake_timeout: Duration) -> Self {
+            self.listener_timeout = listener_timeout;
+            self.handshake_timeout = handshake_timeout;
+            self
+        }
+
+        fn validated(&self, endpoint: &LoopbackRdpEndpoint) -> Result<ValidatedLoopbackRdpConfig, RdpClientError> {
+            match self.child_session_capability {
+                Some(ChildSessionCapability::Ready) => {}
+                Some(ChildSessionCapability::ProbeOnly) => {
+                    return Err(RdpClientError::new(
+                        RdpClientErrorCode::HostFeatureUnavailable,
+                        "host child-session feature is unavailable: child sessions are disabled; explicit WTSEnableChildSessions opt-in and a ready re-probe are required before loopback RDP",
+                    ));
+                }
+                Some(ChildSessionCapability::Unsupported) => {
+                    return Err(RdpClientError::new(
+                        RdpClientErrorCode::HostFeatureUnavailable,
+                        "host child-session feature is unavailable: this Windows SKU/build is not classified as child-session capable",
+                    ));
+                }
+                None => {
+                    return Err(RdpClientError::new(
+                        RdpClientErrorCode::HostFeatureUnavailable,
+                        "host child-session feature has not been probed; refusing to assume loopback RDP is available",
+                    ));
+                }
+            }
+            let raw_path = self.freerdp_path.as_deref().map(str::trim).filter(|path| !path.is_empty())
+                .ok_or_else(|| RdpClientError::new(
+                    RdpClientErrorCode::ClientUnavailable,
+                    "host FreeRDP executable is unavailable: set INFRAME_FREERDP_PATH (or INFRAME_CHILD_SESSION_FREERDP_PATH) to an installed headless-capable FreeRDP client",
+                ))?;
+            let path = Path::new(raw_path);
+            if !path.is_file() {
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::ClientUnavailable,
+                    format!("host FreeRDP executable is unavailable at {}; loopback RDP will not fall back to a visible mstsc.exe window", path.display()),
+                ));
+            }
+            let username = self.username.as_deref().map(str::trim).filter(|name| !name.is_empty())
+                .ok_or_else(|| RdpClientError::new(
+                    RdpClientErrorCode::CredentialsUnavailable,
+                    "host loopback RDP credentials are unavailable: child-session username is not configured (INFRAME_CHILD_SESSION_USERNAME or USERNAME)",
+                ))?;
+            let password = self.password.as_deref().filter(|value| !value.is_empty())
+                .ok_or_else(|| RdpClientError::new(
+                    RdpClientErrorCode::CredentialsUnavailable,
+                    "host loopback RDP credentials are unavailable: INFRAME_CHILD_SESSION_PASSWORD is not configured",
+                ))?;
+            if password.contains('\r') || password.contains('\n') {
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::CredentialsUnavailable,
+                    "host loopback RDP credentials are unavailable: password must not contain newline characters (it is written as one stdin line)",
+                ));
+            }
+            if self.listener_timeout.is_zero() || self.handshake_timeout.is_zero() {
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::InvalidPlan,
+                    "loopback RDP probe/handshake timeout must be non-zero",
+                ));
+            }
+            let plan = headless_freerdp_launch_plan(endpoint, username)?;
+            if !plan.headless
+                || !plan.stdin_carries_credentials
+                || !plan.arguments.iter().any(|argument| argument == "/disable-output")
+            {
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::InvalidPlan,
+                    "headless FreeRDP plan is missing required stdin/headless flags",
+                ));
+            }
+            Ok(ValidatedLoopbackRdpConfig {
+                executable: raw_path.to_string(),
+                plan,
+                password: password.to_string(),
+                listener_timeout: self.listener_timeout,
+                handshake_timeout: self.handshake_timeout,
+            })
+        }
+
+        /// Validate every host/config precondition without performing any I/O.
+        pub fn validate(&self, endpoint: &LoopbackRdpEndpoint) -> Result<(), RdpClientError> {
+            self.validated(endpoint).map(|_| ())
+        }
+
+        /// Pure derivation of the loopback-only FreeRDP command line.
+        pub fn launch_plan(&self, endpoint: &LoopbackRdpEndpoint) -> Result<HeadlessRdpLaunchPlan, RdpClientError> {
+            self.validated(endpoint).map(|validated| validated.plan)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ValidatedLoopbackRdpConfig {
+        executable: String,
+        plan: HeadlessRdpLaunchPlan,
+        password: String,
+        listener_timeout: Duration,
+        handshake_timeout: Duration,
+    }
+
+    /// Pure phase machine for the loopback RDP connection setup. I/O functions
+    /// only report verified observations into this machine; a TCP accept alone
+    /// never reaches Connected.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RdpHandshakePhase {
+        #[default]
+        Idle,
+        ConfigValidated,
+        HandshakeVerified,
+        TransportStarted,
+        AwaitingSessionAttach,
+        Connected,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RdpHandshakeState {
+        phase: RdpHandshakePhase,
+        last_error: Option<RdpClientError>,
+    }
+
+    impl RdpHandshakeState {
+        pub fn new() -> Self { Self::default() }
+        pub fn phase(&self) -> RdpHandshakePhase { self.phase }
+        pub fn last_error(&self) -> Option<&RdpClientError> { self.last_error.as_ref() }
+
+        fn require(&self, expected: RdpHandshakePhase) -> Result<(), RdpClientError> {
+            if self.phase == expected { return Ok(()); }
+            Err(RdpClientError::new(
+                RdpClientErrorCode::InvalidPlan,
+                format!("invalid RDP handshake transition: at {:?}, expected {:?}", self.phase, expected),
+            ))
+        }
+
+        fn transition(&mut self, expected: RdpHandshakePhase, next: RdpHandshakePhase) -> Result<(), RdpClientError> {
+            self.require(expected)?;
+            self.phase = next;
+            self.last_error = None;
+            Ok(())
+        }
+
+        pub fn reset(&mut self) { self.phase = RdpHandshakePhase::Idle; self.last_error = None; }
+        pub fn on_config_validated(&mut self) -> Result<(), RdpClientError> {
+            self.transition(RdpHandshakePhase::Idle, RdpHandshakePhase::ConfigValidated)
+        }
+        pub fn on_handshake_verified(&mut self) -> Result<(), RdpClientError> {
+            self.transition(RdpHandshakePhase::ConfigValidated, RdpHandshakePhase::HandshakeVerified)
+        }
+        pub fn on_transport_started(&mut self) -> Result<(), RdpClientError> {
+            self.transition(RdpHandshakePhase::HandshakeVerified, RdpHandshakePhase::TransportStarted)
+        }
+        pub fn on_awaiting_session_attach(&mut self) -> Result<(), RdpClientError> {
+            self.transition(RdpHandshakePhase::TransportStarted, RdpHandshakePhase::AwaitingSessionAttach)
+        }
+        pub fn on_session_attached(&mut self) -> Result<(), RdpClientError> {
+            self.transition(RdpHandshakePhase::AwaitingSessionAttach, RdpHandshakePhase::Connected)
+        }
+        pub fn on_failure(&mut self, error: &RdpClientError) {
+            self.phase = RdpHandshakePhase::Failed;
+            self.last_error = Some(error.clone());
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RdpHandshakeConfirmation {
+        pub selected_protocol: Option<u32>,
+        pub response_bytes: usize,
+    }
+
+    /// The 19-byte TPKT + X.224 Connection Request for RDP (no credentials).
+    pub fn rdp_x224_connection_request() -> [u8; 19] {
+        [
+            0x03, 0x00, 0x00, 0x13, // TPKT version/length
+            0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, // X.224 connection request
+            0x01, 0x00, 0x08, 0x00, // RDP_NEG_REQ header (type, flags, length LE)
+            RDP_REQUESTED_PROTOCOLS as u8, 0x00, 0x00, 0x00, // SSL | HYBRID
+        ]
+    }
+
+    fn rdp_protocol_error(message: impl Into<String>) -> RdpClientError {
+        RdpClientError::new(RdpClientErrorCode::HandshakeRejected, message)
+    }
+
+    /// Parse a single TPKT/X.224 Connection Confirm. No token parsing is done;
+    /// this is deliberately just the negotiation handshake before FreeRDP logon.
+    pub fn parse_rdp_connection_confirm(response: &[u8]) -> Result<RdpHandshakeConfirmation, RdpClientError> {
+        if response.len() < 11 || response[0] != 3 || response[1] != 0 {
+            return Err(rdp_protocol_error("invalid TPKT/X.224 response: expected TPKT v3 with at least 11 bytes"));
+        }
+        let declared = u16::from_be_bytes([response[2], response[3]]) as usize;
+        if declared != response.len() || declared > 4096 {
+            return Err(rdp_protocol_error(format!(
+                "invalid TPKT/X.224 response length: declared {declared}, received {}",
+                response.len()
+            )));
+        }
+        if response[4] as usize + 1 > response.len() - 4 || response[5] != RDP_X224_CC {
+            return Err(rdp_protocol_error("invalid X.224 Connection Confirm (expected code 0xD0)"));
+        }
+        let x224_end = 4 + 1 + response[4] as usize;
+        if x224_end < 11 {
+            return Err(rdp_protocol_error("truncated X.224 Connection Confirm header"));
+        }
+        let negotiation = &response[11..x224_end];
+        if negotiation.is_empty() {
+            return Ok(RdpHandshakeConfirmation { selected_protocol: None, response_bytes: response.len() });
+        }
+        if negotiation.len() < 8 {
+            return Err(rdp_protocol_error("truncated RDP negotiation response"));
+        }
+        let kind = negotiation[0];
+        let length = u16::from_le_bytes([negotiation[2], negotiation[3]]) as usize;
+        if length < 8 || length > negotiation.len() {
+            return Err(rdp_protocol_error(format!("invalid RDP negotiation response length: {length}")));
+        }
+        match kind {
+            RDP_NEG_RSP => {
+                let selected = u32::from_le_bytes([negotiation[4], negotiation[5], negotiation[6], negotiation[7]]);
+                Ok(RdpHandshakeConfirmation { selected_protocol: Some(selected), response_bytes: response.len() })
+            }
+            RDP_NEG_FAILURE => {
+                let code = u32::from_le_bytes([negotiation[4], negotiation[5], negotiation[6], negotiation[7]]);
+                Err(rdp_protocol_error(format!("RDP negotiation failed: failureCode={code}; host cannot offer requested SSL/HYBRID protocol")))
+            }
+            other => Err(rdp_protocol_error(format!("unknown RDP negotiation response type 0x{other:02x}"))),
+        }
+    }
+
+    /// Perform a bounded, real RDP X.224 Connection Request/Confirm over the
+    /// loopback socket. This does not transmit credentials and never opens a
+    /// window; FreeRDP owns the actual logon after this transport proof.
+    pub fn perform_rdp_x224_handshake(
+        endpoint: &LoopbackRdpEndpoint,
+        timeout: Duration,
+    ) -> Result<RdpHandshakeConfirmation, RdpClientError> {
+        let mut stream = TcpStream::connect_timeout(&endpoint.socket_addr(), timeout).map_err(|error| {
+            RdpClientError::new(
+                RdpClientErrorCode::HostListenerUnavailable,
+                format!("host loopback RDP listener is unavailable at {}: {error}", endpoint.authority()),
+            )
+        })?;
+        let timeout_error = |error: std::io::Error, stage: &str| {
+            if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                RdpClientError::new(RdpClientErrorCode::HandshakeTimeout, format!("RDP {stage} timed out: {error}"))
+            } else {
+                rdp_protocol_error(format!("RDP {stage} failed: {error}"))
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        stream.write_all(&rdp_x224_connection_request()).map_err(|error| timeout_error(error, "write"))?;
+        stream.flush().map_err(|error| timeout_error(error, "flush"))?;
+        let mut tpkt = [0u8; 4];
+        stream.read_exact(&mut tpkt).map_err(|error| timeout_error(error, "read header"))?;
+        if tpkt[0] != 3 || tpkt[1] != 0 {
+            return Err(rdp_protocol_error("invalid TPKT header from loopback RDP listener"));
+        }
+        let declared = u16::from_be_bytes([tpkt[2], tpkt[3]]) as usize;
+        if !(11..=4096).contains(&declared) {
+            return Err(rdp_protocol_error(format!("invalid TPKT response length {declared}")));
+        }
+        let mut response = vec![0u8; declared];
+        response[..4].copy_from_slice(&tpkt);
+        stream.read_exact(&mut response[4..]).map_err(|error| timeout_error(error, "read body"))?;
+        parse_rdp_connection_confirm(&response)
+    }
+
+    struct HeadlessRdpProcess {
+        child: std::process::Child,
+        job: Option<crate::host::JobGuard>,
+    }
+
+    impl HeadlessRdpProcess {
+        fn stop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.job.take();
+        }
+    }
+
+    impl Drop for HeadlessRdpProcess {
+        fn drop(&mut self) { self.stop(); }
+    }
+
+    #[cfg(windows)]
+    fn launch_headless_rdp_process(validated: &ValidatedLoopbackRdpConfig) -> Result<HeadlessRdpProcess, RdpClientError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let job = crate::host::create_child_job().map_err(|error| {
+            RdpClientError::new(
+                RdpClientErrorCode::TransportLaunchFailed,
+                format!("child-session RDP Job Object creation failed: {error}"),
+            )
+        })?;
+        let mut command = Command::new(&validated.executable);
+        command.args(&validated.plan.arguments);
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                drop(job);
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::TransportLaunchFailed,
+                    format!("headless FreeRDP spawn failed: {error}"),
+                ));
+            }
+        };
+        if let Err(error) = crate::host::assign_pid_to_job(&job, child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Err(RdpClientError::new(
+                RdpClientErrorCode::TransportLaunchFailed,
+                format!("headless FreeRDP Job Object assignment failed: {error}"),
+            ));
+        }
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Err(RdpClientError::new(
+                RdpClientErrorCode::TransportLaunchFailed,
+                "headless FreeRDP stdin pipe unavailable",
+            ));
+        };
+        let write_result = stdin.write_all(validated.password.as_bytes())
+            .and_then(|()| stdin.write_all(b"\r\n"))
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        if let Err(error) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Err(RdpClientError::new(
+                RdpClientErrorCode::TransportLaunchFailed,
+                format!("writing credentials to FreeRDP stdin failed: {error}"),
+            ));
+        }
+        Ok(HeadlessRdpProcess { child, job: Some(job) })
+    }
+
+    #[cfg(not(windows))]
+    fn launch_headless_rdp_process(_validated: &ValidatedLoopbackRdpConfig) -> Result<HeadlessRdpProcess, RdpClientError> {
+        Err(RdpClientError::new(
+            RdpClientErrorCode::UnsupportedPlatform,
+            "headless loopback RDP transport requires Windows",
+        ))
+    }
+
     /// Boundary a future in-process FreeRDP-hosted (or other open-source)
     /// headless client implements. The main desktop must never gain a visible
     /// window, focus change or cursor move from these calls.
@@ -1016,7 +1486,7 @@ pub mod rdp_client {
             timeout: Duration,
         ) -> LoopbackProbeResult;
 
-        /// Open a *headless* loopback RDP connection (the caller has already
+        /// Open a *headless* loopback RDP transport (the caller has already
         /// passed the explicit opt-in gate). Must not fall back to a visible client.
         fn connect(&mut self, endpoint: &LoopbackRdpEndpoint) -> Result<(), RdpClientError>;
 
@@ -1024,18 +1494,80 @@ pub mod rdp_client {
         fn is_connected(&self) -> bool;
     }
 
-    /// PoC boundary implementation: loopback reachability works; establishing a
-    /// real headless RDP session reports a structured error until a headless
-    /// client (e.g. an in-process FreeRDP host built with `/disable-output`
-    /// semantics) is wired and hardware-verified.
-    #[derive(Debug, Default, Clone)]
+    /// Real loopback RDP handshake boundary: config + host-capability validation,
+    /// bounded X.224 negotiation and headless FreeRDP transport ownership. The
+    /// transport launches on connect; Connected is not reported until the
+    /// supervisor has real WTS session-attach evidence via mark_session_attached.
     pub struct LoopbackRdpClientPoC {
-        connected: bool,
+        config: LoopbackRdpClientConfig,
+        handshake: RdpHandshakeState,
+        process: Option<HeadlessRdpProcess>,
+        attached_session_id: Option<u32>,
+    }
+
+    impl std::fmt::Debug for LoopbackRdpClientPoC {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.debug_struct("LoopbackRdpClientPoC")
+                .field("config", &self.config)
+                .field("phase", &self.handshake.phase())
+                .field("last_error", &self.handshake.last_error())
+                .field("attached_session_id", &self.attached_session_id)
+                .finish()
+        }
     }
 
     impl LoopbackRdpClientPoC {
+        /// Production constructor: reads the real environment + read-only probe.
         pub fn new() -> Self {
-            Self::default()
+            Self::from_env()
+        }
+
+        pub fn from_env() -> Self {
+            Self::with_config(LoopbackRdpClientConfig::from_env())
+        }
+
+        pub fn with_config(config: LoopbackRdpClientConfig) -> Self {
+            Self {
+                config,
+                handshake: RdpHandshakeState::new(),
+                process: None,
+                attached_session_id: None,
+            }
+        }
+
+        pub fn config(&self) -> &LoopbackRdpClientConfig { &self.config }
+        pub fn handshake_state(&self) -> &RdpHandshakeState { &self.handshake }
+        pub fn phase(&self) -> RdpHandshakePhase { self.handshake.phase() }
+        pub fn last_error(&self) -> Option<&RdpClientError> { self.handshake.last_error() }
+        pub fn attached_session_id(&self) -> Option<u32> { self.attached_session_id }
+
+        /// Feed actual WTS attach evidence into the one-shot state machine. Only
+        /// this observation may transition AwaitingSessionAttach -> Connected.
+        pub fn mark_session_attached(&mut self, session_id: u32) -> Result<(), RdpClientError> {
+            if self.process.is_none() {
+                return Err(RdpClientError::new(
+                    RdpClientErrorCode::InvalidPlan,
+                    "cannot mark a loopback RDP session attached before a headless transport exists",
+                ));
+            }
+            self.handshake.on_session_attached()?;
+            self.attached_session_id = Some(session_id);
+            Ok(())
+        }
+
+        fn fail<T>(&mut self, error: RdpClientError) -> Result<T, RdpClientError> {
+            self.handshake.on_failure(&error);
+            Err(error)
+        }
+    }
+
+    impl Default for LoopbackRdpClientPoC {
+        fn default() -> Self { Self::new() }
+    }
+
+    impl Drop for LoopbackRdpClientPoC {
+        fn drop(&mut self) {
+            self.disconnect();
         }
     }
 
@@ -1048,19 +1580,62 @@ pub mod rdp_client {
             probe_loopback_rdp(endpoint, timeout)
         }
 
-        fn connect(&mut self, _endpoint: &LoopbackRdpEndpoint) -> Result<(), RdpClientError> {
-            Err(RdpClientError::new(
-                RdpClientErrorCode::HeadlessClientNotConfigured,
-                "no headless loopback RDP client is wired in this PoC build; an explicitly configured open-source FreeRDP host is required (never a visible mstsc.exe window)",
-            ))
+        fn connect(&mut self, endpoint: &LoopbackRdpEndpoint) -> Result<(), RdpClientError> {
+            if matches!(self.handshake.phase(), RdpHandshakePhase::Connected | RdpHandshakePhase::AwaitingSessionAttach) {
+                return Ok(());
+            }
+            if self.process.is_some() { self.disconnect(); }
+            self.handshake.reset();
+            self.attached_session_id = None;
+
+            let validated = match self.config.validated(endpoint) {
+                Ok(validated) => validated,
+                Err(error) => return self.fail(error),
+            };
+            if let Err(error) = self.handshake.on_config_validated() { return self.fail(error); }
+            if validated.listener_timeout.is_zero() || validated.handshake_timeout.is_zero() {
+                return self.fail(RdpClientError::new(RdpClientErrorCode::InvalidPlan, "loopback RDP timeout must be non-zero"));
+            }
+            let probe = self.probe_listener(endpoint, validated.listener_timeout);
+            if probe.outcome != LoopbackProbeOutcome::ListenerReachable {
+                return self.fail(RdpClientError::new(
+                    RdpClientErrorCode::HostListenerUnavailable,
+                    format!("host loopback RDP listener is unavailable at {}: {:?}", endpoint.authority(), probe.outcome),
+                ));
+            }
+            match perform_rdp_x224_handshake(endpoint, validated.handshake_timeout) {
+                Ok(_) => {}
+                Err(error) => return self.fail(error),
+            }
+            if let Err(error) = self.handshake.on_handshake_verified() { return self.fail(error); }
+            let process = match launch_headless_rdp_process(&validated) {
+                Ok(process) => process,
+                Err(error) => return self.fail(error),
+            };
+            if let Err(error) = self.handshake.on_transport_started() {
+                drop(process);
+                return self.fail(error);
+            }
+            if let Err(error) = self.handshake.on_awaiting_session_attach() {
+                drop(process);
+                return self.fail(error);
+            }
+            self.process = Some(process);
+            tracing::info!(
+                endpoint = %endpoint.authority(),
+                "loopback RDP X.224 handshake verified and headless FreeRDP launched; awaiting WTS session attach"
+            );
+            Ok(())
         }
 
         fn disconnect(&mut self) {
-            self.connected = false;
+            if let Some(mut process) = self.process.take() { process.stop(); }
+            self.handshake.reset();
+            self.attached_session_id = None;
         }
 
         fn is_connected(&self) -> bool {
-            self.connected
+            self.handshake.phase() == RdpHandshakePhase::Connected && self.process.is_some()
         }
     }
 }
@@ -1956,16 +2531,183 @@ mod tests {
         assert!(!result.session_established);
     }
 
+    fn test_rdp_config(exe: &std::path::Path) -> LoopbackRdpClientConfig {
+        LoopbackRdpClientConfig::new(
+            exe.to_string_lossy().to_string(),
+            "round90-user",
+            "round90-secret-password",
+        ).with_timeouts(Duration::from_millis(150), Duration::from_millis(500))
+    }
+
     #[test]
-    fn poc_rdp_client_reports_structured_error_and_never_connects_a_visible_client() {
+    fn loopback_rdp_config_validation_reports_missing_feature_credentials_and_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("freerdp-test.exe");
+        std::fs::write(&exe, b"").unwrap();
         let endpoint = LoopbackRdpEndpoint::ipv4_loopback();
-        let mut client = LoopbackRdpClientPoC::new();
-        assert!(!client.is_connected());
+        let base = test_rdp_config(&exe);
+        assert!(base.validate(&endpoint).is_ok());
+        assert!(base.launch_plan(&endpoint).unwrap().headless);
+        let debug = format!("{base:?}");
+        assert!(!debug.contains("round90-secret-password"), "Debug must redact credentials");
+
+        let mut unprobed = base.clone();
+        unprobed.child_session_capability = None;
+        let error = unprobed.validate(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::HostFeatureUnavailable);
+        assert!(error.message.contains("not been probed"));
+        let disabled = base.clone().with_capability(ChildSessionCapability::ProbeOnly);
+        let error = disabled.validate(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::HostFeatureUnavailable);
+        assert!(error.message.contains("disabled"));
+        let unsupported = base.clone().with_capability(ChildSessionCapability::Unsupported);
+        assert_eq!(unsupported.validate(&endpoint).unwrap_err().code, RdpClientErrorCode::HostFeatureUnavailable);
+
+        let mut missing_path = base.clone();
+        missing_path.freerdp_path = None;
+        let error = missing_path.validate(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::ClientUnavailable);
+        assert!(error.message.contains("INFRAME_FREERDP_PATH"));
+        let missing_exe = LoopbackRdpClientConfig::new(
+            dir.path().join("no-such-freerdp.exe").to_string_lossy().to_string(),
+            "round90-user",
+            "round90-secret-password",
+        );
+        assert_eq!(missing_exe.validate(&endpoint).unwrap_err().code, RdpClientErrorCode::ClientUnavailable);
+
+        let mut missing_user = base.clone();
+        missing_user.username = None;
+        let error = missing_user.validate(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::CredentialsUnavailable);
+        let mut missing_password = base.clone();
+        missing_password.password = None;
+        let error = missing_password.validate(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::CredentialsUnavailable);
+        assert!(!error.message.contains("round90-secret-password"));
+        let mut newline_password = base.clone();
+        newline_password.password = Some("bad\npassword".into());
+        assert_eq!(newline_password.validate(&endpoint).unwrap_err().code, RdpClientErrorCode::CredentialsUnavailable);
+        let zero_timeouts = base.clone().with_timeouts(Duration::from_millis(0), Duration::from_millis(500));
+        assert_eq!(zero_timeouts.validate(&endpoint).unwrap_err().code, RdpClientErrorCode::InvalidPlan);
+    }
+
+    #[test]
+    fn loopback_rdp_connect_reports_explicit_host_unavailable_and_never_fakes_connected() {
+        let endpoint = LoopbackRdpEndpoint::ipv4_loopback();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("freerdp-test.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        let mut disabled = LoopbackRdpClientPoC::with_config(
+            test_rdp_config(&exe).with_capability(ChildSessionCapability::ProbeOnly));
+        let error = disabled.connect(&endpoint).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::HostFeatureUnavailable);
+        assert_eq!(disabled.phase(), RdpHandshakePhase::Failed);
+        assert_eq!(disabled.last_error().map(|value| value.code), Some(RdpClientErrorCode::HostFeatureUnavailable));
+        assert!(!disabled.is_connected());
+
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let endpoint = LoopbackRdpEndpoint::new("127.0.0.1", port).unwrap();
+        let mut client = LoopbackRdpClientPoC::with_config(test_rdp_config(&exe));
         let error = client.connect(&endpoint).unwrap_err();
-        assert_eq!(error.code, RdpClientErrorCode::HeadlessClientNotConfigured);
+        assert_eq!(error.code, RdpClientErrorCode::HostListenerUnavailable);
+        assert!(error.message.contains("loopback RDP listener is unavailable"));
+        assert_eq!(client.phase(), RdpHandshakePhase::Failed);
         assert!(!client.is_connected());
+        assert_eq!(client.mark_session_attached(7).unwrap_err().code, RdpClientErrorCode::InvalidPlan);
         client.disconnect();
+        assert_eq!(client.phase(), RdpHandshakePhase::Idle);
         assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn rdp_handshake_state_machine_requires_real_evidence_in_order() {
+        let mut state = RdpHandshakeState::new();
+        assert_eq!(state.phase(), RdpHandshakePhase::Idle);
+        assert_eq!(state.on_handshake_verified().unwrap_err().code, RdpClientErrorCode::InvalidPlan);
+        state.on_config_validated().unwrap();
+        assert_eq!(state.phase(), RdpHandshakePhase::ConfigValidated);
+        state.on_handshake_verified().unwrap();
+        state.on_transport_started().unwrap();
+        assert_eq!(state.phase(), RdpHandshakePhase::TransportStarted);
+        assert!(state.on_config_validated().is_err(), "cannot replay a phase transition");
+        state.on_awaiting_session_attach().unwrap();
+        assert_eq!(state.phase(), RdpHandshakePhase::AwaitingSessionAttach);
+        state.on_session_attached().unwrap();
+        assert_eq!(state.phase(), RdpHandshakePhase::Connected);
+        assert_eq!(state.last_error(), None);
+        let error = RdpClientError { code: RdpClientErrorCode::HandshakeTimeout, message: "test timeout".into() };
+        state.on_failure(&error);
+        assert_eq!(state.phase(), RdpHandshakePhase::Failed);
+        assert_eq!(state.last_error().unwrap().code, RdpClientErrorCode::HandshakeTimeout);
+        state.reset();
+        assert_eq!(state.phase(), RdpHandshakePhase::Idle);
+        assert!(state.last_error().is_none());
+    }
+
+    fn rdp_confirm(negotiation: [u8; 8]) -> [u8; 19] {
+        [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            negotiation[0], negotiation[1], negotiation[2], negotiation[3],
+            negotiation[4], negotiation[5], negotiation[6], negotiation[7],
+        ]
+    }
+
+    #[test]
+    fn loopback_x224_handshake_accepts_connection_confirm_and_rejects_failure_reply() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(rdp_x224_connection_request(), [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = LoopbackRdpEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 19];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, rdp_x224_connection_request());
+            stream.write_all(&rdp_confirm([0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00])).unwrap();
+        });
+        let confirmation = perform_rdp_x224_handshake(&endpoint, Duration::from_millis(500)).unwrap();
+        assert_eq!(confirmation.selected_protocol, Some(2));
+        assert_eq!(confirmation.response_bytes, 19);
+        server.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = LoopbackRdpEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 19];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&rdp_confirm([0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00])).unwrap();
+        });
+        let error = perform_rdp_x224_handshake(&endpoint, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::HandshakeRejected);
+        assert!(error.message.contains("failureCode=5"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_x224_handshake_times_out_when_listener_never_answers() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = LoopbackRdpEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 19];
+            stream.read_exact(&mut request).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        let error = perform_rdp_x224_handshake(&endpoint, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.code, RdpClientErrorCode::HandshakeTimeout);
+        server.join().unwrap();
     }
 
     #[test]

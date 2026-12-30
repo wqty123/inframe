@@ -17,8 +17,9 @@ use crate::child_session::{
 use crate::child_session_backend::{
     dwm_keepalive::{DwmKeepAlive, KeepAliveAction, KeepAlivePolicy},
     rdp_client::{
-        headless_freerdp_launch_plan, probe_loopback_rdp, HeadlessRdpLaunchPlan,
-        LoopbackProbeOutcome, LoopbackRdpEndpoint, LOOPBACK_PROBE_TIMEOUT,
+        probe_loopback_rdp, HeadlessRdpLaunchPlan,
+        LoopbackProbeOutcome, LoopbackRdpClient, LoopbackRdpClientConfig,
+        LoopbackRdpClientPoC, LoopbackRdpEndpoint, LOOPBACK_PROBE_TIMEOUT,
     },
     routing::current_session_id,
     BackendGateError, ChildSessionBackendPhase, ChildSessionBackendStatus,
@@ -279,49 +280,32 @@ pub fn enumerate_wts_sessions() -> Result<Vec<WtsSessionObservation>, String> {
 /// Host implementation of [`ChildSessionLifecyclePort`]. It runs OS operations
 /// only when the lifecycle has already admitted the opt-in gate.
 pub struct HostChildSessionPort {
-    freerdp_path: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-    running: Option<HostChildProcess>,
-}
-
-struct HostChildProcess {
-    child: std::process::Child,
-    job: crate::host::JobGuard,
+    config: LoopbackRdpClientConfig,
+    running: Option<LoopbackRdpClientPoC>,
 }
 
 impl HostChildSessionPort {
-    /// Read deployment credentials/executable from the environment. Nothing is
-    /// launched until the lifecycle calls `launch_child_session` after opt-in.
+    /// Read deployment credentials/executable + live read-only host classification.
+    /// Nothing is launched until the lifecycle calls `launch_child_session` after opt-in.
     pub fn from_env() -> Self {
-        fn non_empty(name: &str) -> Option<String> {
-            std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-        }
-        Self {
-            freerdp_path: non_empty("INFRAME_FREERDP_PATH")
-                .or_else(|| non_empty("INFRAME_CHILD_SESSION_FREERDP_PATH")),
-            username: non_empty("INFRAME_CHILD_SESSION_USERNAME")
-                .or_else(|| non_empty("USERNAME")),
-            // A password may legitimately start/end with spaces; never trim it
-            // and never place it in argv, logs or errors.
-            password: std::env::var("INFRAME_CHILD_SESSION_PASSWORD").ok().filter(|value| !value.is_empty()),
-            running: None,
-        }
+        Self { config: LoopbackRdpClientConfig::from_env(), running: None }
     }
 
-    /// Explicit constructor for tests/embedding. Credentials still travel only
-    /// via the child process stdin, never argv or logs.
+    pub fn from_env_with_classification(classification: &ChildSessionClassification) -> Self {
+        let mut config = LoopbackRdpClientConfig::from_env();
+        config.child_session_capability = Some(classification.capability);
+        Self { config, running: None }
+    }
+
+    /// Explicit constructor for tests/embedding. Credentials still travel only via
+    /// the child process stdin, never argv or logs. The caller is asserting the
+    /// host is child-session Ready (the lifecycle gate remains authoritative).
     pub fn new(
         freerdp_path: impl Into<String>,
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        Self {
-            freerdp_path: Some(freerdp_path.into()),
-            username: Some(username.into()),
-            password: Some(password.into()),
-            running: None,
-        }
+        Self { config: LoopbackRdpClientConfig::new(freerdp_path, username, password), running: None }
     }
 
     pub fn has_running_child(&self) -> bool {
@@ -329,84 +313,8 @@ impl HostChildSessionPort {
     }
 
     fn launch_plan(&self) -> Result<HeadlessRdpLaunchPlan, String> {
-        let executable = self.freerdp_path.as_deref().ok_or_else(|| {
-            "child_session_launch_unavailable: INFRAME_FREERDP_PATH is not configured".to_string()
-        })?;
-        if executable.trim().is_empty() {
-            return Err("child_session_launch_unavailable: empty FreeRDP executable path".into());
-        }
-        let username = self.username.as_deref().ok_or_else(|| {
-            "child_session_launch_unavailable: username is not configured".to_string()
-        })?;
-        if self.password.is_none() {
-            return Err("child_session_launch_unavailable: child-session password is not configured".into());
-        }
         let endpoint = LoopbackRdpEndpoint::ipv4_loopback();
-        let plan = headless_freerdp_launch_plan(&endpoint, username)
-            .map_err(|error| format!("child_session_launch_unavailable: {error}"))?;
-        if !plan.headless
-            || !plan.stdin_carries_credentials
-            || !plan.arguments.iter().any(|argument| argument == "/disable-output")
-        {
-            return Err("child_session_launch_unavailable: headless FreeRDP plan missing required stdin/headless flags".into());
-        }
-        Ok(plan)
-    }
-
-    #[cfg(windows)]
-    fn spawn_headless(&mut self, executable: &str, plan: &HeadlessRdpLaunchPlan) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        // Win32 CREATE_NO_WINDOW: FreeRDP `/disable-output` has no visible window,
-        // and the launcher never hands it a console; this is not a foreground call.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Create the Job Object before spawn so a failed job setup can never leave
-        // an untracked visible/headless client behind.
-        let job = crate::host::create_child_job()
-            .map_err(|error| format!("child_session_launch_unavailable: job object creation failed: {error}"))?;
-        let mut command = Command::new(executable);
-        command.args(&plan.arguments);
-        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                drop(job);
-                return Err(format!("child_session_launch_unavailable: FreeRDP spawn failed: {error}"));
-            }
-        };
-        if let Err(error) = crate::host::assign_pid_to_job(&job, child.id()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job);
-            return Err(format!("child_session_launch_unavailable: job assignment failed: {error}"));
-        }
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job);
-            return Err("child_session_launch_unavailable: FreeRDP stdin pipe unavailable".into());
-        };
-        let password = self.password.as_deref().unwrap_or_default();
-        let write_result = stdin
-            .write_all(password.as_bytes())
-            .and_then(|()| stdin.write_all(b"\r\n"))
-            .and_then(|()| stdin.flush());
-        drop(stdin);
-        if let Err(error) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job);
-            return Err(format!("child_session_launch_unavailable: writing credentials to FreeRDP stdin failed: {error}"));
-        }
-        self.running = Some(HostChildProcess { child, job });
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    fn spawn_headless(&mut self, _executable: &str, _plan: &HeadlessRdpLaunchPlan) -> Result<(), String> {
-        Err("child_session_launch_unavailable: headless FreeRDP launch requires Windows".into())
+        self.config.launch_plan(&endpoint).map_err(|error| format!("child_session_launch_unavailable: {error}"))
     }
 }
 
@@ -419,25 +327,37 @@ impl ChildSessionLifecyclePort for HostChildSessionPort {
     }
 
     fn reprobe_child_sessions(&mut self) -> ChildSessionClassification {
-        probe_child_sessions().classification
+        let classification = probe_child_sessions().classification;
+        self.config.child_session_capability = Some(classification.capability);
+        classification
     }
 
     fn launch_child_session(&mut self) -> Result<(), String> {
         if self.running.is_some() {
             return Err("child_session_launch_unavailable: a headless FreeRDP child is already running".into());
         }
-        let plan = self.launch_plan()?;
-        let executable = self.freerdp_path.clone().unwrap_or_default();
-        self.spawn_headless(&executable, &plan)
+        let endpoint = LoopbackRdpEndpoint::ipv4_loopback();
+        let mut client = LoopbackRdpClientPoC::with_config(self.config.clone());
+        client.connect(&endpoint)
+            .map_err(|error| format!("child_session_launch_unavailable: {error}"))?;
+        self.running = Some(client);
+        Ok(())
     }
 
     fn shutdown_child_session(&mut self) {
-        if let Some(mut running) = self.running.take() {
-            let _ = running.child.kill();
-            let _ = running.child.wait();
-            // Closing the only Job Object handle invokes KILL_ON_JOB_CLOSE for
-            // the whole headless FreeRDP process tree.
-            drop(running.job);
+        if let Some(mut client) = self.running.take() {
+            client.disconnect();
+            // Dropping the client closes its Job Object handle after kill/wait;
+            // KILL_ON_JOB_CLOSE also reaps any FreeRDP process-tree children.
+            drop(client);
+        }
+    }
+
+    fn on_session_attached(&mut self, session_id: u32) {
+        if let Some(client) = self.running.as_mut() {
+            if let Err(error) = client.mark_session_attached(session_id) {
+                tracing::warn!(session_id, error = %error, "loopback RDP attach evidence not accepted by client state machine");
+            }
         }
     }
 }
@@ -505,7 +425,10 @@ impl ChildSessionRuntime<HostChildSessionPort> {
     /// Lazy production constructor: one read-only probe, no enable/launch yet.
     pub fn new() -> Result<Self, String> {
         let classification = probe_child_sessions().classification;
-        let lifecycle = ChildSessionLifecycle::new(&classification, HostChildSessionPort::from_env());
+        let lifecycle = ChildSessionLifecycle::new(
+            &classification,
+            HostChildSessionPort::from_env_with_classification(&classification),
+        );
         Self::with_lifecycle(lifecycle, host_runtime_hooks(), true)
     }
 }
@@ -705,6 +628,7 @@ mod tests {
     #[allow(dead_code)]
     struct RecordingPort {
         events: Arc<Mutex<Vec<String>>>,
+        attached_sessions: Arc<Mutex<Vec<u32>>>,
         enable_result: bool,
         reprobe: ChildSessionClassification,
         launch_result: Result<(), String>,
@@ -715,6 +639,7 @@ mod tests {
         fn new(reprobe: ChildSessionClassification, launch_result: Result<(), String>) -> Self {
             Self {
                 events: Arc::new(Mutex::new(Vec::new())),
+                attached_sessions: Arc::new(Mutex::new(Vec::new())),
                 enable_result: true,
                 reprobe,
                 launch_result,
@@ -741,6 +666,9 @@ mod tests {
         }
         fn shutdown_child_session(&mut self) {
             self.events.lock().unwrap().push("shutdown".into());
+        }
+        fn on_session_attached(&mut self, session_id: u32) {
+            self.attached_sessions.lock().unwrap().push(session_id);
         }
     }
 
@@ -995,6 +923,7 @@ mod tests {
         let kit = HookKit::new(test_config());
         let port = RecordingPort::new(ready_classification(), Ok(()));
         let events = Arc::clone(&port.events);
+        let attached_sessions = Arc::clone(&port.attached_sessions);
         let mut runtime = runtime_with_port(ready_classification(), port, &kit);
         // The actual own session may be Session 0 on CI; seed it as the
         // pre-launch baseline and keep it in every snapshot.
@@ -1006,6 +935,7 @@ mod tests {
             runtime.tick_with_snapshot(10, &[obs(own, true), obs(id, true)]),
             Some(ChildSessionSupervisorEvent::Attach(_)),
         ));
+        assert_eq!(attached_sessions.lock().unwrap().as_slice(), &[id]);
         assert_eq!(runtime.tick_with_snapshot(20, &[obs(own, true), obs(id, false)]), Some(ChildSessionSupervisorEvent::Keepalive(false)));
         assert_eq!(runtime.phase(), ChildSessionBackendPhase::Degraded);
         assert_eq!(runtime.tick_with_snapshot(25, &[obs(own, true), obs(id, true)]), Some(ChildSessionSupervisorEvent::Keepalive(true)));
@@ -1022,7 +952,10 @@ mod tests {
 
     #[test]
     fn host_port_builds_headless_plan_with_stdin_credentials_and_fails_without_configuration() {
-        let port = HostChildSessionPort::new("round61-free-rdp-unused", "round61-user", "s3cret with spaces ");
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("round61-free-rdp.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let port = HostChildSessionPort::new(exe.to_string_lossy().to_string(), "round61-user", "s3cret with spaces ");
         let plan = port.launch_plan().unwrap();
         assert!(plan.headless);
         assert!(plan.stdin_carries_credentials);
@@ -1030,12 +963,11 @@ mod tests {
         assert!(plan.arguments.iter().any(|argument| argument == "/from-stdin:force"));
         assert!(!plan.arguments.iter().any(|argument| argument.contains("s3cret")));
 
-        let mut missing = HostChildSessionPort {
-            freerdp_path: None,
-            username: Some("round61-user".into()),
-            password: Some("round61-password".into()),
-            running: None,
-        };
+        let mut missing = HostChildSessionPort::new(
+            dir.path().join("missing-freerdp.exe").to_string_lossy().to_string(),
+            "round61-user",
+            "round61-password",
+        );
         let error = missing.launch_child_session().unwrap_err();
         assert!(error.contains("child_session_launch_unavailable"));
         assert!(!error.contains("round61-password"));
