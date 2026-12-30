@@ -73,6 +73,18 @@ async fn main() {
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // Notification-area quick settings: optional, hidden, message-driven. It never
+    // creates a taskbar window and failure to add an icon cannot block daemon startup.
+    let tray_shutdown = shutdown_tx.clone();
+    let tray = match win_layer1::tray::TrayController::start(std::sync::Arc::new(move || {
+        let _ = tray_shutdown.send(true);
+    })) {
+        Ok(tray) => tray,
+        Err(err) => {
+            tracing::warn!(error = %err, "system tray quick settings unavailable");
+            None
+        }
+    };
     tracing::info!(pipe = PIPE_NAME, "win-layer1 daemon listening");
     // The accept loop runs on a dedicated thread with its own current-thread runtime.
     // Sharing the process-wide multi-thread runtime with capture/AI workers allowed a
@@ -93,6 +105,9 @@ async fn main() {
         })
         .expect("spawn ipc thread");
     let result = ipc.join().unwrap_or_else(|_| Err("ipc thread panicked".to_string()));
+    if let Some(mut tray) = tray {
+        tray.shutdown();
+    }
     // Unconditional shutdown (issue #89 P0): Arc::try_unwrap fails whenever any
     // background thread still holds a daemon reference — which is the NORMAL
     // case — so the old path silently skipped shutdown and leaked capture/AI
