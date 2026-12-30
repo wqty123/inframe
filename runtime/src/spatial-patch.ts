@@ -1309,13 +1309,22 @@ export interface HostWindowRebase {
 export function deriveHostRectAffine(from: Rect, to: Rect): HostRectAffine {
   const before = normalizeRect(from);
   const after = normalizeRect(to);
-  const scaleX = before.width === 0 ? 1 : after.width / before.width;
-  const scaleY = before.height === 0 ? 1 : after.height / before.height;
+  if (before.width <= 0 || before.height <= 0 || after.width <= 0 || after.height <= 0) {
+    throw new RangeError('spatial host rect affine requires positive-area from/to rects');
+  }
+  const scaleX = after.width / before.width;
+  const scaleY = after.height / before.height;
+  const offsetX = after.x - before.x * scaleX;
+  const offsetY = after.y - before.y * scaleY;
+  if (!Number.isFinite(scaleX) || scaleX <= 0 || !Number.isFinite(scaleY) || scaleY <= 0
+    || !Number.isFinite(offsetX) || !Number.isFinite(offsetY)) {
+    throw new RangeError('spatial host rect affine must be finite and positive');
+  }
   return {
     scaleX,
     scaleY,
-    offsetX: after.x - before.x * scaleX,
-    offsetY: after.y - before.y * scaleY,
+    offsetX,
+    offsetY,
   };
 }
 
@@ -1324,10 +1333,12 @@ export function mapPointThroughHostRect(point: Point, from: Rect, to: Rect): Poi
   finiteNumber(point.x, 'point.x');
   finiteNumber(point.y, 'point.y');
   const affine = deriveHostRectAffine(from, to);
-  return {
-    x: point.x * affine.scaleX + affine.offsetX,
-    y: point.y * affine.scaleY + affine.offsetY,
-  };
+  const x = point.x * affine.scaleX + affine.offsetX;
+  const y = point.y * affine.scaleY + affine.offsetY;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new RangeError('spatial mapped point must be finite');
+  }
+  return { x, y };
 }
 
 /**
@@ -1337,6 +1348,9 @@ export function mapPointThroughHostRect(point: Point, from: Rect, to: Rect): Poi
  */
 export function rebaseAnnotationsToBounds(object: OverlayObjectSnapshot, bounds: Rect): OverlayObjectSnapshot {
   const nextBounds = normalizeRect(bounds);
+  if (nextBounds.width <= 0 || nextBounds.height <= 0) {
+    throw new RangeError('spatial annotation rebase bounds must have positive area');
+  }
   if (!object.annotations || object.annotations.length === 0) return { ...object, bounds: nextBounds };
   const annotations = object.annotations.map((annotation): SpatialAnnotation => {
     const x = annotation.nx * nextBounds.width;

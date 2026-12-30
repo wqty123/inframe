@@ -49,6 +49,28 @@ interface Center {
   y: number;
 }
 
+function finiteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** Fail-closed rectangle gate: finite coordinates, positive area, and finite edges (no overflow). */
+function isBoundedPositiveAreaRect(rect: unknown): rect is Rect {
+  if (rect === null || typeof rect !== 'object' || Array.isArray(rect)) return false;
+  const box = rect as Partial<Rect>;
+  if (!finiteNumber(box.x) || !finiteNumber(box.y) || !finiteNumber(box.width) || !finiteNumber(box.height)) {
+    return false;
+  }
+  if (box.width <= 0 || box.height <= 0) return false;
+  if (!Number.isFinite(box.x + box.width) || !Number.isFinite(box.y + box.height)) return false;
+  const boxArea = box.width * box.height;
+  return Number.isFinite(boxArea) && boxArea > 0;
+}
+
+function hasBoundedSceneCandidateBox(candidate: unknown): candidate is SceneCandidate {
+  return candidate !== null && typeof candidate === 'object'
+    && isBoundedPositiveAreaRect((candidate as { box?: unknown }).box);
+}
+
 function center(rect: Rect): Center {
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
 }
@@ -476,19 +498,33 @@ export class SpatialObjectGraph {
    * nodes without an explicit clock argument (avoids mixing synthetic/test clocks with Date.now). */
   private lastObservedNowTs = 0;
 
-  constructor(private readonly staleAfterMs = 10_000) {}
+  private readonly staleAfterMs: number;
+
+  constructor(staleAfterMs = 10_000) {
+    this.staleAfterMs = finiteNumber(staleAfterMs) && staleAfterMs >= 0 ? staleAfterMs : 10_000;
+  }
+
+  /** Finite non-negative call timestamp, falling back to the last observed clock/default now. */
+  private safeNowTs(nowTs: number): number {
+    if (finiteNumber(nowTs) && nowTs >= 0) return nowTs;
+    return this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now();
+  }
 
   private observeClock(nowTs: number): void {
     if (Number.isFinite(nowTs) && nowTs > this.lastObservedNowTs) this.lastObservedNowTs = nowTs;
   }
 
   updateFromCandidates(candidates: readonly SceneCandidate[], nowTs = Date.now(), hwnd?: number): void {
-    this.observeClock(nowTs);
+    const effectiveNow = this.safeNowTs(nowTs);
+    this.observeClock(effectiveNow);
     // Ghost-node isolation by hwnd (issue #103/#116): when a fresh scene snapshot is
     // attributed to a window, nodes previously seen for that same window but absent
     // from the snapshot are evicted immediately, without touching other windows.
     if (hwnd !== undefined) {
-      const incoming = new Set(candidates.map((candidate) => candidate.id));
+      const incoming = new Set<string>();
+      for (const candidate of candidates) {
+        if (hasBoundedSceneCandidateBox(candidate)) incoming.add(candidate.id);
+      }
       const bucket = this.hwndBuckets.get(bucketKey(hwnd));
       if (bucket) {
         for (const id of [...bucket.ids]) {
@@ -503,6 +539,7 @@ export class SpatialObjectGraph {
       }
     }
     for (const candidate of candidates) {
+      if (!hasBoundedSceneCandidateBox(candidate)) continue;
       const source = candidate.kind.startsWith('uia.') ? 'uia' : candidate.kind.startsWith('ocr.') ? 'ocr' : 'detected_element';
       this.upsert({
         objectId: candidate.id,
@@ -512,15 +549,16 @@ export class SpatialObjectGraph {
         box: candidate.box,
         ...(candidate.text !== undefined ? { text: candidate.text } : {}),
         ...(hwnd !== undefined ? { hwnd } : {}),
-        firstSeenTs: nowTs,
-        lastSeenTs: nowTs,
+        firstSeenTs: effectiveNow,
+        lastSeenTs: effectiveNow,
         relations: {},
-      }, nowTs);
+      }, effectiveNow);
     }
   }
 
   updateFromPaint(op: PaintOp, nowTs = Date.now(), materialized?: PaintUpsertOp): void {
-    this.observeClock(nowTs);
+    const effectiveNow = this.safeNowTs(nowTs);
+    this.observeClock(effectiveNow);
     if (op.op === 'clear_all') {
       const removed: string[] = [];
       for (const [id, object] of this.objects) {
@@ -542,7 +580,7 @@ export class SpatialObjectGraph {
       return;
     }
     const layer = op.op === 'upsert' ? op : materialized;
-    if (!layer) return;
+    if (!layer || !isBoundedPositiveAreaRect(layer.rect)) return;
     this.upsert({
       objectId: 'overlay:' + layer.id,
       source: 'overlay',
@@ -551,10 +589,10 @@ export class SpatialObjectGraph {
       box: layer.rect,
       text: layer.content,
       ...(layer.anchor ? { hwnd: layer.anchor.hwnd } : {}),
-      firstSeenTs: nowTs,
-      lastSeenTs: nowTs,
+      firstSeenTs: effectiveNow,
+      lastSeenTs: effectiveNow,
       relations: {},
-    }, nowTs);
+    }, effectiveNow);
   }
 
   /** Remove an object from its hwnd bucket membership and mark that bucket stale. */
@@ -676,14 +714,15 @@ export class SpatialObjectGraph {
   }
 
   listActive(nowTs = Date.now()): readonly SpatialObject[] {
-    this.observeClock(nowTs);
-    this.pruneExpired(nowTs);
+    const effectiveNow = this.safeNowTs(nowTs);
+    this.observeClock(effectiveNow);
+    this.pruneExpired(effectiveNow);
     this.recomputeIfDirty();
     return [...this.objects.values()].map((object) => ({ ...object }));
   }
 
   get(objectId: string, nowTs?: number): SpatialObject | undefined {
-    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    const effectiveNow = this.safeNowTs(nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now()));
     this.observeClock(effectiveNow);
     // `get()` now honors TTL expiry too (issue #103/#116): a stale object used to
     // remain retrievable forever if nothing called listActive().
@@ -701,7 +740,8 @@ export class SpatialObjectGraph {
    * then insertion order, then objectId.
    */
   queryRegion(region: Rect, hwnd?: number, nowTs?: number): readonly SpatialObject[] {
-    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    if (!isBoundedPositiveAreaRect(region)) return [];
+    const effectiveNow = this.safeNowTs(nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now()));
     this.observeClock(effectiveNow);
     this.pruneExpired(effectiveNow);
     this.recomputeIfDirty();
@@ -713,7 +753,8 @@ export class SpatialObjectGraph {
    * `hwnd` for window-isolated hit testing; omit it to hit-test every bucket.
    */
   hitTest(point: Point, hwnd?: number, nowTs?: number): readonly SpatialObject[] {
-    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    if (point === null || typeof point !== 'object' || !finiteNumber(point.x) || !finiteNumber(point.y)) return [];
+    const effectiveNow = this.safeNowTs(nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now()));
     this.observeClock(effectiveNow);
     this.pruneExpired(effectiveNow);
     this.recomputeIfDirty();
@@ -755,7 +796,7 @@ export class SpatialObjectGraph {
    * are not modified.
    */
   queryCrossWindowRelations(nowTs?: number): readonly CrossWindowSpatialRelation[] {
-    const effectiveNow = nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now());
+    const effectiveNow = this.safeNowTs(nowTs ?? (this.lastObservedNowTs > 0 ? this.lastObservedNowTs : Date.now()));
     this.observeClock(effectiveNow);
     this.pruneExpired(effectiveNow);
     this.recomputeIfDirty();
