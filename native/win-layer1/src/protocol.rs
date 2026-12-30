@@ -215,6 +215,10 @@ pub const METHOD_CHILD_SESSION_STOP: &str = "layer1.childSession.stop";
 pub const METHOD_AMBIENT_TYPING_STATUS: &str = "layer1.ambientTyping.status";
 pub const METHOD_AMBIENT_TYPING_SET_ENABLED: &str = "layer1.ambientTyping.setEnabled";
 pub const METHOD_AMBIENT_TYPING_SET_FOCUS: &str = "layer1.ambientTyping.setFocus";
+/// Scenario B: native L3/L4 hook-driver preflight + local quantized NMT fast path.
+pub const METHOD_SCENARIO_B_STATUS: &str = "layer1.scenarioB.status";
+pub const METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT: &str = "layer1.scenarioB.hookDriver.preflight";
+pub const METHOD_SCENARIO_B_TRANSLATE: &str = "layer1.scenarioB.translate";
 
 
 pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
