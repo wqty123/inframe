@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 1,
+  "benchmark": "arxiv-pdf-5-double-column",
+  "description": "Curated five-paper arXiv sample for double-column reading order, math/LaTeX fidelity and table structure/cell alignment. PDFs are intentionally not vendored; see README download instructions. Ground-truth annotations cover representative, manually chosen anchors/equations/tables (page numbers refer to the arXiv version downloaded on 2026-12-31).",
+  "thresholds": {
+    "readingOrderAccuracy": 0.95,
+    "mathFidelity": 0.8,
+    "tableStructureAccuracy": 0.9,
+    "tableCellAccuracy": 0.8,
+    "p95LatencyMs": 15000
+  },
+  "papers": [
+    {
+      "id": "attention",
+      "arxivId": "1706.03762",
+      "title": "Attention Is All You Need",
+      "pdf": "1706.03762.pdf",
+      "url": "https://arxiv.org/pdf/1706.03762",
+      "readingOrder": [
+        "Attention Is All You Need",
+        "Abstract",
+        "1 Introduction",
+        "2 Background",
+        "3 Model Architecture",
+        "Encoder and Decoder Stacks",
+        "Attention",
+        "Scaled Dot-Product Attention"
+      ],
+      "math": [
+        {
+          "id": "attention-scaled-dot-product",
+          "latex": "\\mathrm{Attention}(Q,K,V)=\\mathrm{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V"
+        }
+      ],
+      "tables": [
+        {
+          "id": "attention-table-1",
+          "page": 6,
+          "columns": [
+            "Layer Type",
+            "Complexity per Layer",
+            "Sequential Operations",
+            "Maximum Path Length"
+          ],
+          "rows": [
+            [
+              "Self-Attention",
+              "O(n^2 · d)",
+              "O(1)",
+              "O(1)"
+            ],
+            [
+              "Recurrent",
+              "O(n · d^2)",
+              "O(n)",
+              "O(n)"
+            ],
+            [
+              "Convolutional",
+              "O(k · n · d^2)",
+              "O(1)",
+              "O(log_k(n))"
+            ],
+            [
+              "Self-Attention (restricted)",
+              "O(r · n · d)",
+              "O(1)",
+              "O(n/r)"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bert",
+      "arxivId": "1810.04805",
+      "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+      "pdf": "1810.04805.pdf",
+      "url": "https://arxiv.org/pdf/1810.04805",
+      "readingOrder": [
+        "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+        "Abstract",
+        "1 Introduction",
+        "2 Related Work",
+        "3 BERT",
+        "3.1 Pre-training BERT",
+        "4 Experiments"
+      ],
+      "math": [
+        {
+          "id": "bert-masked-lm",
+          "latex": "\\mathbb{P}(\\mathbf{w}_i \\mid \\mathbf{w}_{1:i-1}, \\mathbf{w}_{i+1:n})"
+        }
+      ],
+      "tables": [
+        {
+          "id": "bert-table-1",
+          "page": 6,
+          "columns": [
+            "System",
+            "MNLI-m",
+            "MNLI-mm",
+            "QQP",
+            "QNLI",
+            "SST-2",
+            "CoLA",
+            "STS-B",
+            "MRPC",
+            "RTE",
+            "Average"
+          ],
+          "rows": []
+        }
+      ]
+    },
+    {
+      "id": "resnet",
+      "arxivId": "1512.03385",
+      "title": "Deep Residual Learning for Image Recognition",
+      "pdf": "1512.03385.pdf",
+      "url": "https://arxiv.org/pdf/1512.03385",
+      "readingOrder": [
+        "Deep Residual Learning for Image Recognition",
+        "Abstract",
+        "1. Introduction",
+        "2. Related Work",
+        "3. Deep Residual Learning",
+        "3.1. Residual Learning",
+        "4. Experiments"
+      ],
+      "math": [
+        {
+          "id": "resnet-residual",
+          "latex": "y = F(x, \\{W_i\\}) + x"
+        }
+      ],
+      "tables": [
+        {
+          "id": "resnet-table-2",
+          "page": 5,
+          "columns": [
+            "",
+            "plain",
+            "ResNet"
+          ],
+          "rows": [
+            [
+              "18 layers",
+              "27.94",
+              "27.88"
+            ],
+            [
+              "34 layers",
+              "28.54",
+              "25.03"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gan",
+      "arxivId": "1406.2661",
+      "title": "Generative Adversarial Nets",
+      "pdf": "1406.2661.pdf",
+      "url": "https://arxiv.org/pdf/1406.2661",
+      "readingOrder": [
+        "Generative Adversarial Nets",
+        "Abstract",
+        "1 Introduction",
+        "2 Related work",
+        "3 Adversarial nets",
+        "4 Theoretical Results",
+        "4.1 Global Optimality of"
+      ],
+      "math": [
+        {
+          "id": "gan-minimax",
+          "latex": "\\min_G \\max_D V(D,G) = \\mathbb{E}_{x\\sim p_{data}(x)}[\\log D(x)] + \\mathbb{E}_{z\\sim p_z(z)}[\\log(1-D(G(z)))]"
+        }
+      ],
+      "tables": [
+        {
+          "id": "gan-table-1",
+          "page": 6,
+          "columns": [
+            "Model",
+            "MNIST",
+            "TFD"
+          ],
+          "rows": []
+        }
+      ]
+    },
+    {
+      "id": "distilling",
+      "arxivId": "1503.02531",
+      "title": "Distilling the Knowledge in a Neural Network",
+      "pdf": "1503.02531.pdf",
+      "url": "https://arxiv.org/pdf/1503.02531",
+      "readingOrder": [
+        "Distilling the Knowledge in a Neural Network",
+        "Abstract",
+        "1 Introduction",
+        "2 Distillation",
+        "3 Preliminary experiments on MNIST",
+        "4 Experiments on speech recognition"
+      ],
+      "math": [
+        {
+          "id": "distilling-softmax-temperature",
+          "latex": "q_i = \\frac{\\exp(z_i/T)}{\\sum_j \\exp(z_j/T)}"
+        }
+      ],
+      "tables": [
+        {
+          "id": "distilling-table-1",
+          "page": 5,
+          "columns": [
+            "System",
+            "Test Frame Accuracy",
+            "WER"
+          ],
+          "rows": [
+            [
+              "Baseline",
+              "58.9%",
+              "10.9%"
+            ],
+            [
+              "10xEnsemble",
+              "61.1%",
+              "10.7%"
+            ],
+            [
+              "Distilled Single model",
+              "60.8%",
+              "10.7%"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

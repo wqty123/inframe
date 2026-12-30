@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "arXiv five-paper benchmark report",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "benchmark",
+    "generatedAt",
+    "dependencies",
+    "thresholds",
+    "papers",
+    "aggregate",
+    "errors",
+    "failures",
+    "pass"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "benchmark": {
+      "const": "arxiv-pdf-5-double-column"
+    },
+    "generatedAt": {
+      "type": "string"
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "thresholds": {
+      "type": "object"
+    },
+    "papers": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "arxivId",
+          "totalMs"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "arxivId": {
+            "type": "string"
+          },
+          "readingOrderAccuracy": {
+            "type": "number"
+          },
+          "mathFidelity": {
+            "type": "number"
+          },
+          "tableStructureAccuracy": {
+            "type": "number"
+          },
+          "tableCellAccuracy": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "totalMs": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "aggregate": {
+      "type": "object",
+      "required": [
+        "readingOrderAccuracy",
+        "mathFidelity",
+        "tableStructureAccuracy",
+        "tableCellAccuracy",
+        "p50Ms",
+        "p95Ms",
+        "maxMs",
+        "errorCount",
+        "errorRate",
+        "sampleCount"
+      ]
+    },
+    "errors": {
+      "type": "array"
+    },
+    "failures": {
+      "type": "array"
+    },
+    "pass": {
+      "type": "boolean"
+    }
+  }
+}
