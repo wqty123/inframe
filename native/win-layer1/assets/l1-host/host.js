@@ -476,15 +476,21 @@
     return luminance > 0.52 ? 'light' : 'dark';
   }
 
+  /** Only the two known polarity tokens are trusted; malformed metadata is null. */
+  function validHostPolarity(value) {
+    return value === 'light' || value === 'dark' ? value : null;
+  }
+
   /** Strict RGB parser: malformed samples return null instead of becoming black. */
   function parseRgb(value) {
     let parts = null;
-    if (Array.isArray(value) && value.length >= 3) {
-      parts = value.slice(0, 3);
+    if (Array.isArray(value) && value.length === 3) {
+      parts = value;
     } else if (typeof value === 'string') {
       const split = value.split(',').map((part) => part.trim());
-      if (split.length >= 3) parts = split.slice(0, 3);
+      if (split.length === 3) parts = split;
     } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if ('a' in value || 'alpha' in value || 'opacity' in value) return null;
       parts = [value.r, value.g, value.b];
     }
     if (parts === null || parts.length < 3) return null;
@@ -492,8 +498,8 @@
     for (const part of parts) {
       if (part === null || part === undefined || part === '' || typeof part === 'boolean') return null;
       const number = Number(part);
-      if (!Number.isFinite(number)) return null;
-      channels.push(Math.max(0, Math.min(255, Math.round(number))));
+      if (!Number.isFinite(number) || number < 0 || number > 255) return null;
+      channels.push(Math.round(number));
     }
     return channels;
   }
@@ -509,13 +515,10 @@
    * inferred from the linearised background luminance.
    */
   function resolveHostThemePatch(patch) {
-    const rgb = patch.hostBgRgb === undefined ? null : parseRgb(patch.hostBgRgb);
-    let polarity = null;
-    if (patch.hostPolarity !== undefined) {
-      polarity = patch.hostPolarity === 'light' ? 'light' : 'dark';
-    } else if (rgb !== null) {
-      polarity = polarityForRgb(rgb);
-    }
+    const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    const rgb = source.hostBgRgb === undefined ? null : parseRgb(source.hostBgRgb);
+    let polarity = validHostPolarity(source.hostPolarity);
+    if (polarity === null && rgb !== null) polarity = polarityForRgb(rgb);
     return { rgb, polarity };
   }
   // #237/#251/#255: optional APCA host ink/scrim theme fields. They are
@@ -527,7 +530,8 @@
   // APCA Lc is a bounded scale (roughly -108 .. +106). A finite but wildly
   // out-of-range number is malformed metadata, not a contrast value.
   const APCA_CONTRAST_MIN_LC = -108;
-  const APCA_CONTRAST_MAX_LC = 106;
+  // Admit the exact APCA 0.1.9 golden maximum (+106.04067); 107+ is malformed.
+  const APCA_CONTRAST_MAX_LC = 106.05;
   const HOST_APCA_CSS_KEYS = [
     '--l1-apca-ink-rgb',
     '--l1-apca-scrim',
@@ -539,11 +543,12 @@
 
   function parseApcaRgb(value) {
     let parts = null;
-    if (Array.isArray(value) && value.length >= 3) parts = value.slice(0, 3);
+    if (Array.isArray(value) && value.length === 3) parts = value;
     else if (typeof value === 'string') {
       const split = value.split(',').map((part) => part.trim());
       if (split.length === 3) parts = split;
     } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if ('a' in value || 'alpha' in value || 'opacity' in value) return null;
       parts = [value.r, value.g, value.b];
     }
     if (parts === null || parts.length < 3) return null;
@@ -639,9 +644,16 @@
       vars['--l1-apca-scrim-rgb'] = scrimRgb.join(', ');
       vars['--l1-apca-scrim-alpha'] = String(scrimAlpha);
     }
-    if (APCA_BLEND_MODES.includes(apca.blendMode)) vars['--l1-optical-blend-mode'] = apca.blendMode;
     const contrastLc = parseApcaContrastLc(apca.contrastLc);
     if (contrastLc !== null) vars['--l1-apca-contrast-lc'] = String(contrastLc);
+    // A bare blend mode without any sampled ink/scrim/contrast metadata is not
+    // evidence for mixing; omit the mode so CSS falls back to its 'normal'.
+    const hasSampleSignal = Boolean(inkRgb)
+      || Boolean(scrimRgb && scrimAlpha !== null && scrimAlpha > 0)
+      || contrastLc !== null;
+    if (hasSampleSignal && APCA_BLEND_MODES.includes(apca.blendMode)) {
+      vars['--l1-optical-blend-mode'] = apca.blendMode;
+    }
     return vars;
   }
 
@@ -674,7 +686,10 @@
 
   /** Validated optical-mode fail-open: invalid token / forcedColors / reduced token -> normal. */
   function effectiveHostOpticalBlendMode(source, fallbackMode) {
-    if (!source || typeof source !== 'object' || Array.isArray(source)) return fallbackMode;
+    const safeFallback = fallbackMode === null || fallbackMode === undefined
+      ? null
+      : (APCA_BLEND_MODES.includes(fallbackMode) ? fallbackMode : 'normal');
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return safeFallback;
     if (source.hostForcedColors === true || source.hostMotion === 'none') return 'normal';
     // Malformed accessibility flags must fail open too, never leave blending on.
     if (source.hostForcedColors !== undefined && typeof source.hostForcedColors !== 'boolean') return 'normal';
@@ -682,7 +697,7 @@
     if (source.hostOpticalBlendMode !== undefined) {
       return APCA_BLEND_MODES.includes(source.hostOpticalBlendMode) ? source.hostOpticalBlendMode : 'normal';
     }
-    return fallbackMode;
+    return safeFallback;
   }
 
   /**
@@ -873,7 +888,7 @@
     const styleTheme = isPlainObject(theme.style) ? theme.style : {};
     const rgbInput = theme.hostBgRgb ?? theme.hostBackgroundRgb ?? theme.backgroundRgb ?? styleTheme.backgroundRgb ?? state.theme.hostBgRgb;
     const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
-    const polarity = theme.hostPolarity ?? theme.polarity ?? polarityForRgb(hostBgRgb);
+    const polarity = validHostPolarity(theme.hostPolarity) ?? validHostPolarity(theme.polarity) ?? polarityForRgb(hostBgRgb);
     const accentRgb = normalizeRgb(theme.accentRgb ?? styleTheme.accentRgb ?? state.theme.accentRgb, state.theme.accentRgb);
     const fontScale = clamp(Number(theme.fontScale ?? state.theme.fontScale) || 1, 0.75, 1.5);
     const language = hostLanguageTag(theme.lang ?? theme.language ?? theme.locale) ?? state.theme.lang;
@@ -931,7 +946,7 @@
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
     if (rgbInput !== undefined) {
       const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
-      const polarity = host.hostPolarity ?? host.polarity ?? polarityForRgb(hostBgRgb);
+      const polarity = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity) ?? polarityForRgb(hostBgRgb);
       element.style.setProperty('--host-bg-rgb', hostBgRgb.join(', '));
       element.style.setProperty('--host-polarity', polarity === 'light' ? 'light' : 'dark');
       element.dataset.polarity = polarity === 'light' ? 'light' : 'dark';
@@ -971,7 +986,8 @@
     const rgbInput = host.hostBgRgb ?? host.hostBackgroundRgb ?? host.backgroundRgb ?? style.backgroundRgb;
     if (rgbInput !== undefined) {
       const hostBgRgb = normalizeRgb(rgbInput, state.theme.hostBgRgb);
-      const polarity = host.hostPolarity ?? host.polarity ?? style.polarity ?? polarityForRgb(hostBgRgb);
+      const polarity = validHostPolarity(host.hostPolarity) ?? validHostPolarity(host.polarity)
+        ?? validHostPolarity(style.polarity) ?? polarityForRgb(hostBgRgb);
       return polarity === 'light' ? 'light' : 'dark';
     }
     return state.theme.polarity;
