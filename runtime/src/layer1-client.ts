@@ -6,6 +6,7 @@ import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, Chil
 import type { PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 import {
+  isValidSrgbRgb,
   selectOpticalBlendPolicy,
   type ApcaInkTokens,
 } from './optical-blend-policy.js';
@@ -131,6 +132,9 @@ export function normalizePaintLocaleMetadata(op: PaintOp): PaintOp {
 /** Optional background sample plus policy overrides for optical token derivation. */
 export interface PaintOpticalContext {
   readonly backgroundRgb?: unknown;
+  /** Optional background opacity metadata; anything other than explicitly opaque fails closed. */
+  readonly backgroundAlpha?: unknown;
+  readonly backgroundOpacity?: unknown;
   readonly inkRgb?: unknown;
   readonly targetLc?: number;
   readonly maxScrimAlpha?: number;
@@ -166,12 +170,21 @@ export function normalizePaintOpticalMetadata(
 ): PaintOpWithOpticalTokens {
   const candidate = op as PaintOp & Partial<ApcaInkTokens> & {
     readonly hostBgRgb?: unknown;
-    readonly style?: { readonly backgroundRgb?: unknown };
+    readonly backgroundAlpha?: unknown;
+    readonly backgroundOpacity?: unknown;
+    readonly style?: { readonly backgroundRgb?: unknown; readonly backgroundAlpha?: unknown; readonly backgroundOpacity?: unknown };
   };
   if (candidate.hostOpticalBlendMode !== undefined) return op;
   const backgroundRgb = candidate.hostBgRgb ?? candidate.style?.backgroundRgb ?? context?.backgroundRgb;
   if (backgroundRgb === undefined || backgroundRgb === null) return op;
-  const { backgroundRgb: _contextBackground, ...options } = context ?? {};
+  const { backgroundRgb: _contextBackground, ...contextOptions } = context ?? {};
+  const candidateAlpha = candidate.backgroundAlpha ?? candidate.style?.backgroundAlpha;
+  const candidateOpacity = candidate.backgroundOpacity ?? candidate.style?.backgroundOpacity;
+  const options: PaintOpticalContext = {
+    ...contextOptions,
+    ...(candidateAlpha !== undefined ? { backgroundAlpha: candidateAlpha } : {}),
+    ...(candidateOpacity !== undefined ? { backgroundOpacity: candidateOpacity } : {}),
+  };
   const tokens = deriveHostOpticalTheme(backgroundRgb, options);
   if (tokens === null) return op;
   return { ...op, ...tokens };
@@ -187,7 +200,12 @@ export function normalizeLayoutSyncOpticalPatch<T>(patch: T, context?: PaintOpti
   if (raw.hostOpticalBlendMode !== undefined) return patch;
   const backgroundRgb = raw.hostBgRgb ?? context?.backgroundRgb;
   if (backgroundRgb === undefined || backgroundRgb === null) return patch;
-  const { backgroundRgb: _contextBackground, ...options } = context ?? {};
+  const { backgroundRgb: _contextBackground, ...contextOptions } = context ?? {};
+  const options: PaintOpticalContext = {
+    ...contextOptions,
+    ...(raw.backgroundAlpha !== undefined ? { backgroundAlpha: raw.backgroundAlpha } : {}),
+    ...(raw.backgroundOpacity !== undefined ? { backgroundOpacity: raw.backgroundOpacity } : {}),
+  };
   const tokens = deriveHostOpticalTheme(backgroundRgb, options);
   if (tokens === null) return patch;
   return { ...raw, ...tokens } as T;
@@ -1199,6 +1217,9 @@ export interface VisualBackgroundSample {
   readonly backgroundRgb: readonly [number, number, number];
   readonly marginRgb: readonly [number, number, number];
   readonly marginWhitespaceRatio: number;
+  /** Optional opacity metadata; non-opaque samples are not trusted for optical blending. */
+  readonly backgroundAlpha?: number;
+  readonly backgroundOpacity?: number;
 }
 
 /**
@@ -1210,14 +1231,31 @@ export function selectBackgroundSampleRgb(
   rect: Rect,
   samples: readonly VisualBackgroundSample[],
 ): RgbTuple | undefined {
-  if (samples.length === 0) return undefined;
+  if (!Number.isFinite(rect?.x) || !Number.isFinite(rect?.y)
+    || !Number.isFinite(rect?.width) || !Number.isFinite(rect?.height)) return undefined;
+  if (!Array.isArray(samples) || samples.length === 0) return undefined;
   const cx = rect.x + rect.width / 2;
   const cy = rect.y + rect.height / 2;
   let best: VisualBackgroundSample | undefined;
   let bestDistance = Infinity;
   for (const sample of samples) {
-    const sx = sample.rect.x + sample.rect.width / 2;
-    const sy = sample.rect.y + sample.rect.height / 2;
+    // Missing sample metadata must fail closed: skip the sample instead of
+    // throwing or accepting defaulted/RGBA coordinates.
+    if (!sample || typeof sample !== 'object') continue;
+    const box = sample.rect;
+    if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.y)
+      || !Number.isFinite(box.width) || !Number.isFinite(box.height)) continue;
+    const ratio = sample.marginWhitespaceRatio;
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) continue;
+    if (!isValidSrgbRgb(sample.backgroundRgb) || !isValidSrgbRgb(sample.marginRgb)) continue;
+    let opaque = true;
+    for (const key of ['backgroundAlpha', 'backgroundOpacity'] as const) {
+      const alpha = sample[key];
+      if (alpha !== undefined && alpha !== 1) opaque = false;
+    }
+    if (!opaque) continue;
+    const sx = box.x + box.width / 2;
+    const sy = box.y + box.height / 2;
     const distance = Math.hypot(cx - sx, cy - sy);
     if (distance < bestDistance) {
       bestDistance = distance;
@@ -1291,10 +1329,11 @@ function finiteNumberOrNull(value: unknown): number | null {
 }
 
 function normalizedRgb(value: unknown): readonly [number, number, number] | undefined {
-  if (!Array.isArray(value) || value.length < 3) return undefined;
-  const channels = [value[0], value[1], value[2]].map(finiteNumberOrNull);
-  if (channels.some((channel) => channel === null)) return undefined;
-  return channels.map((channel) => Math.max(0, Math.min(255, Math.round(channel as number)))) as [number, number, number];
+  // Only an opaque three-channel sRGB sample is usable. A 4th alpha channel or
+  // out-of-range component must fail closed, never be clamped into an opaque
+  // foreground colour that changes the optical blend decision.
+  if (!isValidSrgbRgb(value)) return undefined;
+  return [Math.round(value[0]), Math.round(value[1]), Math.round(value[2])];
 }
 
 /**

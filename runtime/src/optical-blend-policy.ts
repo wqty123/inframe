@@ -357,7 +357,7 @@ export function chooseOpticalBlendMode(
   inkRgb: unknown,
   options: { readonly forcedColors?: boolean } = {},
 ): OpticalBlendMode {
-  if (options && options.forcedColors === true) return 'normal';
+  if (options && options.forcedColors !== undefined && options.forcedColors !== false) return 'normal';
   if (!isValidSrgbRgb(backgroundRgb) || !isValidSrgbRgb(inkRgb)) return 'normal';
   const lc = apcaContrast(inkRgb, backgroundRgb);
   if (!Number.isFinite(lc) || lc === 0) return 'normal';
@@ -366,6 +366,14 @@ export function chooseOpticalBlendMode(
 
 export interface OpticalBlendInput {
   readonly backgroundRgb: RgbTuple;
+  /**
+   * Optional sampled-background opacity. Only an explicitly opaque sample
+   * (undefined metadata or exactly 1) is trusted; partial/extreme transparency
+   * cannot predict the fused contrast and fails closed.
+   */
+  readonly backgroundAlpha?: number;
+  /** Alias for backgroundAlpha (0..1); non-opaque samples fail closed too. */
+  readonly backgroundOpacity?: number;
   /** Omit to let APCA suggest black or white ink + minimal scrim. */
   readonly inkRgb?: RgbTuple;
   readonly targetLc?: number;
@@ -464,26 +472,58 @@ function fallbackPolicy(
 }
 
 export function mapApcaInkTokens(policy: Omit<OpticalBlendPolicy, 'tokens'>): ApcaInkTokens {
+  // Final runtime-side token gate: even a directly constructed/malformed policy
+  // must never relay NaN/out-of-range RGB, illegal modes or bogus scrim data to
+  // the host. Valid policy output (and the fallbackPolicy result) is unchanged.
+  const source = isRecord(policy) ? policy as unknown as Partial<OpticalBlendPolicy> : {};
+  const backgroundRgb = isValidSrgbRgb(source.backgroundRgb) ? source.backgroundRgb : null;
+  // Once the sampled background is unusable, every derived sample-dependent
+  // field is dropped too (no partial ink/scrim/polarity snapshot from bad data).
+  const sampleValid = backgroundRgb !== null;
+  const inkRgb = sampleValid && isValidSrgbRgb(source.inkRgb) ? source.inkRgb : null;
+  const blendMode: OpticalBlendMode = sampleValid && OPTICAL_BLEND_MODES.includes(source.blendMode as OpticalBlendMode)
+    ? source.blendMode as OpticalBlendMode
+    : 'normal';
+  const contrastLc = sampleValid && typeof source.contrastLc === 'number' && Number.isFinite(source.contrastLc)
+    && source.contrastLc >= -108 && source.contrastLc <= 106.05
+    ? source.contrastLc
+    : 0;
+  const targetLc = normalizedTarget(source.targetLc);
+  const reducedMotion = source.reducedMotion === true
+    || (source.reducedMotion !== undefined && typeof source.reducedMotion !== 'boolean');
+  const forcedColors = source.forcedColors === true
+    || (source.forcedColors !== undefined && typeof source.forcedColors !== 'boolean');
+  const scrimRgb = sampleValid && isValidSrgbRgb(source.scrimRgb) ? source.scrimRgb : null;
+  const scrimAlpha = sampleValid && typeof source.scrimAlpha === 'number'
+    && Number.isFinite(source.scrimAlpha) && source.scrimAlpha > 0
+    ? Math.min(DEFAULT_SCRIM_MAX_ALPHA, source.scrimAlpha)
+    : 0;
+  const polarity = sampleValid
+    ? (source.polarity === 'light' || source.polarity === 'dark'
+      ? source.polarity
+      : polarityForSrgb(backgroundRgb))
+    : null;
+  const glow = sampleValid && source.glow === true && blendMode === 'screen' && !reducedMotion && !forcedColors;
   const tokens: ApcaInkTokens = {
-    hostBgRgb: policy.backgroundRgb,
-    hostPolarity: policy.polarity,
-    hostInkRgb: policy.inkRgb,
-    hostContrastLc: policy.contrastLc,
-    hostContrastTargetLc: policy.targetLc,
-    hostOpticalBlendMode: policy.blendMode,
-    hostGlow: policy.glow,
-    hostMotion: policy.reducedMotion ? 'none' : 'full',
-    hostForcedColors: policy.forcedColors,
+    hostBgRgb: backgroundRgb,
+    hostPolarity: polarity,
+    hostInkRgb: inkRgb,
+    hostContrastLc: contrastLc,
+    hostContrastTargetLc: targetLc,
+    hostOpticalBlendMode: blendMode,
+    hostGlow: glow,
+    hostMotion: reducedMotion ? 'none' : 'full',
+    hostForcedColors: forcedColors,
     frameless: true,
     surface: 'transparent',
     border: 'none',
     boxShadow: 'none',
     backdropFilter: 'none',
-    hostSystemInkColor: policy.forcedColors ? 'CanvasText' : null,
-    hostSystemSurfaceColor: policy.forcedColors ? 'Canvas' : null,
-    hostSystemSelectionColor: policy.forcedColors ? 'Highlight' : null,
-    ...(policy.scrimAlpha > 0 && policy.scrimRgb
-      ? { hostScrimRgb: policy.scrimRgb, hostScrimAlpha: policy.scrimAlpha }
+    hostSystemInkColor: forcedColors ? 'CanvasText' : null,
+    hostSystemSurfaceColor: forcedColors ? 'Canvas' : null,
+    hostSystemSelectionColor: forcedColors ? 'Highlight' : null,
+    ...(scrimAlpha > 0 && scrimRgb
+      ? { hostScrimRgb: scrimRgb, hostScrimAlpha: scrimAlpha }
       : {}),
   };
   return tokens;
@@ -498,8 +538,16 @@ export function mapApcaInkTokens(policy: Omit<OpticalBlendPolicy, 'tokens'>): Ap
 export function selectOpticalBlendPolicy(input: unknown): OpticalBlendPolicy {
   const record = isRecord(input) ? input : {};
   const targetLc = normalizedTarget(record.targetLc);
-  const reducedMotion = record.reducedMotion === true;
-  const forcedColors = record.forcedColors === true;
+  const reducedMotion = record.reducedMotion === true
+    || (record.reducedMotion !== undefined && typeof record.reducedMotion !== 'boolean');
+  const forcedColors = record.forcedColors === true
+    || (record.forcedColors !== undefined && typeof record.forcedColors !== 'boolean');
+  for (const key of ['backgroundAlpha', 'backgroundOpacity'] as const) {
+    const alpha = record[key];
+    if (alpha !== undefined && (typeof alpha !== 'number' || !Number.isFinite(alpha) || alpha !== 1)) {
+      return fallbackPolicy(reducedMotion, forcedColors, targetLc);
+    }
+  }
   const backgroundValid = isValidSrgbRgb(record.backgroundRgb);
   const hasInk = record.inkRgb !== undefined && record.inkRgb !== null;
   const inkValid = !hasInk || isValidSrgbRgb(record.inkRgb);
