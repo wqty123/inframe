@@ -67,6 +67,88 @@ mod imp {
     const MOUSE_WHEEL: u16 = 0x400;
     const MOUSE_HWHEEL: u16 = 0x800;
 
+    // ---- Round105: input-backend parameter boundaries ----
+
+    /// Maximum payload accepted by the ASCII hardware-text backend. Callers
+    /// with longer text must fall back to Unicode SendInput rather than hold the
+    /// hardware path (and its per-character sleeps) for an unbounded run.
+    pub const INTERCEPTION_TEXT_MAX_CHARS: usize = 4096;
+    /// PS/2 set-1 scan codes accepted by the backend; extended keys use the
+    /// separate `e0` flag and keep their base code (max function-key/numpad
+    /// scan in the supported table is below 0x80).
+    pub const INTERCEPTION_MAX_KEY_SCAN: u16 = 0x7F;
+
+    /// Validate a hardware-text payload before availability probing: only a
+    /// bounded, non-empty, printable-ASCII run is admissible. Newlines, tabs,
+    /// DEL/C0-C1 controls and non-ASCII text are rejected (no scan-code
+    /// interpretation of control keys).
+    pub fn validate_interception_text_ascii(text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Err("interception text must not be empty".into());
+        }
+        if text.len() > INTERCEPTION_TEXT_MAX_CHARS {
+            return Err("interception text exceeds the maximum length".into());
+        }
+        if text
+            .chars()
+            .any(|ch| !ch.is_ascii() || ch.is_ascii_control())
+        {
+            return Err("interception text accepts printable ASCII only".into());
+        }
+        Ok(())
+    }
+
+    /// Validate a PS/2 set-1 scan code. Zero and >0x7F are invalid; the caller
+    /// supplies extended-key state separately via `e0`.
+    pub fn validate_interception_key_scan(scan: u16) -> Result<(), String> {
+        if scan == 0 || scan > INTERCEPTION_MAX_KEY_SCAN {
+            return Err("interception key scan code is out of range".into());
+        }
+        Ok(())
+    }
+
+    /// Interception wheel `rolling` is i16; reject out-of-range deltas instead
+    /// of silently clamping them to a surprising maximum.
+    pub fn validate_interception_scroll_delta(delta: i32) -> Result<(), String> {
+        if delta < i16::MIN as i32 || delta > i16::MAX as i32 {
+            return Err("interception scroll delta is out of i16 range".into());
+        }
+        Ok(())
+    }
+
+    /// Translate a virtual-screen pixel coordinate into the 0..=65535 absolute
+    /// mouse space. None covers both an invalid extent and an out-of-screen
+    /// coordinate; uses i64 so `position - origin` and the multiplication can
+    /// never overflow i32 during the mapping.
+    pub fn normalized_interception_absolute_coordinate(
+        position: i32,
+        origin: i32,
+        extent: i32,
+    ) -> Option<i32> {
+        if extent <= 0 {
+            return None;
+        }
+        let offset = i64::from(position) - i64::from(origin);
+        if offset < 0 || offset >= i64::from(extent) {
+            return None;
+        }
+        let span = i64::from(extent) - 1;
+        if span <= 0 {
+            return Some(0);
+        }
+        let normalized = offset.checked_mul(65_535)? / span;
+        (normalized >= 0 && normalized <= 65_535).then_some(normalized as i32)
+    }
+
+    fn mouse_button_edges(button: &str) -> Result<(u16, u16), String> {
+        match button {
+            "left" => Ok((MOUSE_LEFT_DOWN, MOUSE_LEFT_UP)),
+            "right" => Ok((MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP)),
+            "middle" => Ok((MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP)),
+            _ => Err("unsupported mouse button: expected left, right or middle".into()),
+        }
+    }
+
     type CreateContextFn = unsafe extern "system" fn() -> InterceptionContext;
     type DestroyContextFn = unsafe extern "system" fn(InterceptionContext);
     type SendFn = unsafe extern "system" fn(
@@ -205,8 +287,10 @@ mod imp {
         if vw <= 0 || vh <= 0 {
             return Err("virtual screen metrics unavailable".into());
         }
-        let norm_x = ((x - vx) as i64 * 65535 / (vw - 1).max(1) as i64) as i32;
-        let norm_y = ((y - vy) as i64 * 65535 / (vh - 1).max(1) as i64) as i32;
+        let norm_x = normalized_interception_absolute_coordinate(x, vx, vw)
+            .ok_or_else(|| "mouse x coordinate is outside the virtual screen".to_string())?;
+        let norm_y = normalized_interception_absolute_coordinate(y, vy, vh)
+            .ok_or_else(|| "mouse y coordinate is outside the virtual screen".to_string())?;
         send_mouse(InterceptionMouseStroke {
             state: MOUSE_MOVE,
             flags: MOVE_ABSOLUTE,
@@ -260,7 +344,16 @@ mod imp {
     }
 
     fn human_range(rng: &mut u64, lo: u64, hi: u64) -> u64 {
-        lo + human_rng_next(rng) % (hi - lo + 1)
+        if hi < lo {
+            return lo;
+        }
+        let value = human_rng_next(rng);
+        match hi.checked_sub(lo).and_then(|span| span.checked_add(1)) {
+            Some(span) => lo.saturating_add(value % span),
+            // lo=0, hi=u64::MAX: the inclusive span cannot be represented; the
+            // raw 64-bit sample is already a valid value in the full range.
+            None => value,
+        }
     }
 
     /// Human button-hold duration in milliseconds (~35-95ms), pure so tests
@@ -275,7 +368,10 @@ mod imp {
     /// perpendicular control offset, ease-in-out timing and ±1px endpoint
     /// jitter — statistically indistinguishable from a ballistic human gesture.
     pub fn interception_mouse_move_humanized(x: i32, y: i32) -> Result<(), String> {
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
         let mut pt = windows::Win32::Foundation::POINT::default();
         let (sx, sy) = unsafe {
             if GetCursorPos(&mut pt).is_ok() {
@@ -284,7 +380,26 @@ mod imp {
                 (x, y)
             }
         };
-        let (dx, dy) = ((x - sx) as f64, (y - sy) as f64);
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if vw <= 0 || vh <= 0 {
+            return Err("virtual screen metrics unavailable".into());
+        }
+        if normalized_interception_absolute_coordinate(x, vx, vw).is_none()
+            || normalized_interception_absolute_coordinate(y, vy, vh).is_none()
+        {
+            return Err("mouse coordinate is outside the virtual screen".into());
+        }
+        // Widen BEFORE arithmetic: i32 subtraction/addition of opposite-edge
+        // coordinates can overflow even though the resulting f64 distance is fine.
+        let dx = f64::from(x) - f64::from(sx);
+        let dy = f64::from(y) - f64::from(sy);
         let dist = (dx * dx + dy * dy).sqrt();
         if dist < 3.0 {
             return interception_mouse_move(x, y);
@@ -295,8 +410,8 @@ mod imp {
         let bend = dist * (0.08 + human_rng_next(&mut rng) as f64 / u32::MAX as f64 * 0.17);
         let (nx, ny) = (-dy / dist, dx / dist);
         let (cx, cy) = (
-            (sx + x) as f64 / 2.0 + nx * bend * side,
-            (sy + y) as f64 / 2.0 + ny * bend * side,
+            (f64::from(sx) + f64::from(x)) / 2.0 + nx * bend * side,
+            (f64::from(sy) + f64::from(y)) / 2.0 + ny * bend * side,
         );
         let steps = (dist / 10.0).clamp(6.0, 36.0) as u32;
         // Physical-input preemption: any real input mid-flight aborts the remaining
@@ -321,7 +436,13 @@ mod imp {
                     human_rng_next(&mut rng) as i32 % 3 - 1,
                 )
             };
-            interception_mouse_move(qx.round() as i32 + jx, qy.round() as i32 + jy)?;
+            let px = (qx.round() as i32)
+                .saturating_add(jx)
+                .clamp(vx, vx.saturating_add(vw - 1));
+            let py = (qy.round() as i32)
+                .saturating_add(jy)
+                .clamp(vy, vy.saturating_add(vh - 1));
+            interception_mouse_move(px, py)?;
             if crate::input_preemption::physical_input_seq() != preempt_baseline {
                 tracing::info!("humanized mouse move aborted mid-flight: physical input preempted");
                 return Ok(());
@@ -337,11 +458,13 @@ mod imp {
     /// Hardware-level wheel scroll at the current cursor position. `rolling` uses
     /// the WHEEL_DELTA (120) convention — positive is away-from-user.
     pub fn interception_scroll(dy: i32, dx: i32) -> Result<(), String> {
+        validate_interception_scroll_delta(dy)?;
+        validate_interception_scroll_delta(dx)?;
         if dy != 0 {
             send_mouse(InterceptionMouseStroke {
                 state: MOUSE_WHEEL,
                 flags: 0,
-                rolling: dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                rolling: dy as i16,
                 _pad: 0,
                 x: 0,
                 y: 0,
@@ -352,7 +475,7 @@ mod imp {
             send_mouse(InterceptionMouseStroke {
                 state: MOUSE_HWHEEL,
                 flags: 0,
-                rolling: dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                rolling: dx as i16,
                 _pad: 0,
                 x: 0,
                 y: 0,
@@ -364,12 +487,7 @@ mod imp {
 
     /// Hardware-level click at the current cursor position.
     pub fn interception_click(button: &str) -> Result<(), String> {
-        let (down, up) = match button {
-            "left" => (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP),
-            "right" => (MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP),
-            "middle" => (MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP),
-            other => return Err(format!("unsupported mouse button: {other}")),
-        };
+        let (down, up) = mouse_button_edges(button)?;
         let mut rng = human_seed();
         send_mouse(InterceptionMouseStroke {
             state: down,
@@ -399,15 +517,8 @@ mod imp {
 
     /// Hardware-level split button phase for drags: down or up only.
     pub fn interception_button(button: &str, down: bool) -> Result<(), String> {
-        let state = match (button, down) {
-            ("left", true) => MOUSE_LEFT_DOWN,
-            ("left", false) => MOUSE_LEFT_UP,
-            ("right", true) => MOUSE_RIGHT_DOWN,
-            ("right", false) => MOUSE_RIGHT_UP,
-            ("middle", true) => MOUSE_MIDDLE_DOWN,
-            ("middle", false) => MOUSE_MIDDLE_UP,
-            (other, _) => return Err(format!("unsupported mouse button: {other}")),
-        };
+        let (down_state, up_state) = mouse_button_edges(button)?;
+        let state = if down { down_state } else { up_state };
         send_mouse(InterceptionMouseStroke {
             state,
             flags: 0,
@@ -422,6 +533,7 @@ mod imp {
     /// Hardware-level key press (scan code). `scan` is the PS/2 set-1 scan code;
     /// `e0` marks extended keys (arrows, etc.).
     pub fn interception_key(scan: u16, e0: bool, up: bool) -> Result<(), String> {
+        validate_interception_key_scan(scan)?;
         send_key(InterceptionKeyStroke {
             code: scan,
             state: (if up { KEY_UP } else { KEY_DOWN }) | (if e0 { KEY_E0 } else { 0 }),
@@ -449,6 +561,7 @@ mod imp {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             MapVirtualKeyW, VkKeyScanW, MAPVK_VK_TO_VSC,
         };
+        validate_interception_text_ascii(text)?;
         if !interception_available() {
             return Err("interception backend unavailable".into());
         }
@@ -613,6 +726,83 @@ mod imp {
                 .collect();
             assert!(samples.iter().all(|&ms| (35..=95).contains(&ms)));
             assert!(samples.iter().any(|&ms| ms != samples[0]));
+        }
+
+        #[test]
+        fn round105_ascii_text_validation_rejects_empty_long_controls_and_non_ascii() {
+            assert!(validate_interception_text_ascii("hello 123!").is_ok());
+            assert!(validate_interception_text_ascii(&"a".repeat(INTERCEPTION_TEXT_MAX_CHARS)).is_ok());
+            assert!(validate_interception_text_ascii(&"a".repeat(INTERCEPTION_TEXT_MAX_CHARS + 1)).is_err());
+            for bad in ["", "\n", "\t", "abc\n", "abc\r", "abc\u{0000}", "abc\u{007f}", "é", "你好", "\u{001b}[31m"] {
+                assert!(validate_interception_text_ascii(bad).is_err(), "text {bad:?}");
+            }
+            // Invalid payloads fail before the availability probe (never touch the driver).
+            assert!(interception_text_ascii("").unwrap_err().contains("empty"));
+            assert!(interception_text_ascii("a\n").unwrap_err().contains("printable ASCII"));
+            assert!(interception_text_ascii(&"a".repeat(INTERCEPTION_TEXT_MAX_CHARS + 1)).unwrap_err().contains("maximum length"));
+        }
+
+        #[test]
+        fn round105_key_scan_scroll_delta_and_mouse_buttons_fail_closed() {
+            for ok in [1u16, 0x1c, 0x39, 0x7f] { assert!(validate_interception_key_scan(ok).is_ok()); }
+            for bad in [0u16, 0x80, 0xffff] { assert!(validate_interception_key_scan(bad).is_err()); }
+            assert!(interception_key(0, false, false).unwrap_err().contains("scan code"));
+            assert!(interception_key(0xffff, false, false).is_err());
+            for ok in [i16::MIN as i32, -120, 0, 120, i16::MAX as i32] {
+                assert!(validate_interception_scroll_delta(ok).is_ok());
+            }
+            for bad in [i32::MIN, i16::MIN as i32 - 1, i16::MAX as i32 + 1, i32::MAX] {
+                assert!(validate_interception_scroll_delta(bad).is_err());
+            }
+            assert!(interception_scroll(i32::MAX, 0).unwrap_err().contains("scroll delta"));
+            assert!(interception_scroll(0, i32::MIN).is_err());
+            assert_eq!(mouse_button_edges("left").unwrap(), (MOUSE_LEFT_DOWN, MOUSE_LEFT_UP));
+            assert_eq!(mouse_button_edges("right").unwrap(), (MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP));
+            assert_eq!(mouse_button_edges("middle").unwrap(), (MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP));
+            let long = "x".repeat(10_000);
+            for bad in ["", "LEFT", "left ", "middle\n", "side", long.as_str()] {
+                let err = mouse_button_edges(bad).unwrap_err();
+                assert!(err.contains("unsupported mouse button"), "{err}");
+                if !bad.is_empty() { assert!(!err.contains(bad)); }
+            }
+            assert!(interception_click("").is_err());
+            assert!(interception_click("left\n").is_err());
+            assert!(interception_button("side", true).is_err());
+            assert!(interception_button(&long, false).is_err());
+        }
+
+        #[test]
+        fn round105_absolute_mouse_coordinate_normalization_is_checked_and_bounded() {
+            assert_eq!(normalized_interception_absolute_coordinate(0, 0, 1920), Some(0));
+            assert_eq!(normalized_interception_absolute_coordinate(1919, 0, 1920), Some(65_535));
+            assert_eq!(normalized_interception_absolute_coordinate(960, 0, 1920), Some((960i64 * 65_535 / 1919) as i32));
+            assert_eq!(normalized_interception_absolute_coordinate(-1920, -1920, 3840), Some(0));
+            assert_eq!(normalized_interception_absolute_coordinate(0, -1920, 3840), Some((1920i64 * 65_535 / 3839) as i32));
+            assert_eq!(normalized_interception_absolute_coordinate(10, 10, 1), Some(0));
+            for (pos, origin, extent) in [
+                (-1, 0, 1920), (1920, 0, 1920), (0, 0, 0), (0, 0, -1),
+                (i32::MAX, i32::MIN, i32::MAX), (i32::MIN, i32::MAX, 1),
+            ] {
+                assert_eq!(normalized_interception_absolute_coordinate(pos, origin, extent), None, "{pos},{origin},{extent}");
+            }
+            // Extreme i32 opposite edges widen to i64/f64 without overflow/NaN.
+            let span = f64::from(i32::MAX) - f64::from(i32::MIN);
+            assert!(span.is_finite() && (span * span + span * span).sqrt().is_finite());
+            // Out-of-screen targets fail before any driver send (never panic).
+            assert!(interception_mouse_move(i32::MAX, i32::MAX).is_err());
+            assert!(interception_mouse_move(i32::MIN, i32::MIN).is_err());
+            assert!(interception_mouse_move_humanized(i32::MAX, i32::MAX).is_err());
+        }
+
+        #[test]
+        fn round105_human_range_invalid_or_extreme_bounds_never_panics() {
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            assert_eq!(human_range(&mut rng, 10, 5), 10);
+            assert_eq!(human_range(&mut rng, 0, 0), 0);
+            assert_eq!(human_range(&mut rng, u64::MAX, u64::MAX), u64::MAX);
+            assert!(human_range(&mut rng, u64::MAX - 1, u64::MAX) >= u64::MAX - 1);
+            let full = human_range(&mut rng, 0, u64::MAX);
+            assert!(full <= u64::MAX);
         }
     }
 }
