@@ -66,6 +66,64 @@ export interface RecentQpcSummary {
 const MAX_TRACES = 128;
 const MAX_PINNED_INTERACTIONS = 128;
 const QPC_STAGE_KEYS = ['grabCopy', 'copyEncode', 'encodeDiff', 'diffPublish', 'total'] as const;
+const DEFAULT_RECENT_TRACE_LIMIT = 32;
+
+/** Deterministic limit: 0/negative -> empty, NaN -> default, +Infinity -> capped, fractions floor. */
+function normalizeRecentLimit(limit: number): number {
+  if (typeof limit !== 'number' || Number.isNaN(limit)) return DEFAULT_RECENT_TRACE_LIMIT;
+  if (limit <= 0) return 0;
+  return Math.min(Math.floor(limit), MAX_TRACES);
+}
+
+function finiteNonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** Copy only trustworthy QPC stage durations: finite, non-negative numbers. */
+function sanitizeQpcStageSpansMs(spans: unknown): QpcStageSpansMs | undefined {
+  if (spans === null || typeof spans !== 'object' || Array.isArray(spans)) return undefined;
+  const sanitized: Record<string, number> = {};
+  const source = spans as Record<string, unknown>;
+  for (const key of QPC_STAGE_KEYS) {
+    const value = finiteNonNegativeNumber(source[key]);
+    if (value !== undefined) sanitized[key] = value;
+  }
+  return Object.keys(sanitized).length > 0 ? sanitized as QpcStageSpansMs : undefined;
+}
+
+/** Shallow trace copy, also copying the mutable qpcStageSpansMs sub-object. */
+function cloneLatencyTrace(trace: LatencyTrace): LatencyTrace {
+  const qpcStageSpansMs = trace.qpcStageSpansMs;
+  return {
+    ...trace,
+    ...(qpcStageSpansMs !== undefined ? { qpcStageSpansMs: { ...qpcStageSpansMs } } : {}),
+  };
+}
+
+/** Internal backing for qpcStageSpansMs; getters hand out fresh shallow copies only. */
+const qpcStageSpansByTrace = new WeakMap<LatencyTrace, QpcStageSpansMs>();
+
+function attachQpcStageSpansMs(trace: LatencyTrace, spans: QpcStageSpansMs): void {
+  qpcStageSpansByTrace.set(trace, spans);
+  if (Object.prototype.hasOwnProperty.call(trace, 'qpcStageSpansMs')) return;
+  Object.defineProperty(trace, 'qpcStageSpansMs', {
+    enumerable: true,
+    configurable: true,
+    get(): QpcStageSpansMs | undefined {
+      const current = qpcStageSpansByTrace.get(trace);
+      return current === undefined ? undefined : { ...current };
+    },
+    set(value: QpcStageSpansMs | undefined): void {
+      const sanitized = sanitizeQpcStageSpansMs(value);
+      if (sanitized === undefined) {
+        qpcStageSpansByTrace.delete(trace);
+        delete (trace as { qpcStageSpansMs?: QpcStageSpansMs }).qpcStageSpansMs;
+      } else {
+        qpcStageSpansByTrace.set(trace, sanitized);
+      }
+    },
+  });
+}
 
 /** Async-local interaction binding for concurrent tool calls (issue #105/#121). */
 interface InteractionContext {
@@ -151,13 +209,17 @@ export class InteractionTraceRecorder {
     nowTs = monotonicNowMs(),
     qpcStageSpansMs?: QpcStageSpansMs,
   ): LatencyTrace {
+    const safeCaptureMs = finiteNonNegativeNumber(captureMs) ?? 0;
+    const safeNowTs = finiteNonNegativeNumber(nowTs) ?? monotonicNowMs();
+    const safeCaptureQpcMs = finiteNonNegativeNumber(capture_qpc_ms) ?? 0;
+    const safeQpcStageSpansMs = sanitizeQpcStageSpansMs(qpcStageSpansMs);
     if (frameSeq === this.currentFrameSeq) {
       const existingId = this.traceIdByFrame.get(frameSeq);
       const existing = existingId ? this.tracesById.get(existingId) : undefined;
       if (existing) {
-        existing.t_capture = captureMs;
-        if (qpcStageSpansMs !== undefined) existing.qpcStageSpansMs = qpcStageSpansMs;
-        existing.updatedTs = nowTs;
+        existing.t_capture = safeCaptureMs;
+        if (safeQpcStageSpansMs !== undefined) attachQpcStageSpansMs(existing, safeQpcStageSpansMs);
+        existing.updatedTs = safeNowTs;
         return existing;
       }
     }
@@ -165,19 +227,19 @@ export class InteractionTraceRecorder {
     const trace: LatencyTrace = {
       traceId: `trace:${this.nextId++}`,
       frameSeq,
-      capture_qpc_ms,
-      ...(qpcStageSpansMs !== undefined ? { qpcStageSpansMs } : {}),
-      t_capture: captureMs,
+      capture_qpc_ms: safeCaptureQpcMs,
+      t_capture: safeCaptureMs,
       t_prefill: 0,
       t_decode: 0,
       t_dispatch: 0,
       t_app: 0,
       fresh_prefill_tokens: 0,
       cached_prefill_tokens: 0,
-      createdTs: nowTs,
-      updatedTs: nowTs,
+      createdTs: safeNowTs,
+      updatedTs: safeNowTs,
       complete: false,
     };
+    if (safeQpcStageSpansMs !== undefined) attachQpcStageSpansMs(trace, safeQpcStageSpansMs);
     this.traces.push(trace);
     this.tracesById.set(trace.traceId, trace);
     this.traceIdByFrame.set(frameSeq, trace.traceId);
@@ -236,20 +298,27 @@ export class InteractionTraceRecorder {
 
   annotateLatestModelTiming(hint: ModelTimingHint, nowTs = monotonicNowMs(), interactionId?: string): boolean {
     const trace = this.pinnedTrace(interactionId);
-    if (!trace) return false;
-    if (hint.t_prefill !== undefined) trace.t_prefill = hint.t_prefill;
-    if (hint.t_decode !== undefined) trace.t_decode = hint.t_decode;
-    if (hint.fresh_prefill_tokens !== undefined) trace.fresh_prefill_tokens = hint.fresh_prefill_tokens;
-    if (hint.cached_prefill_tokens !== undefined) trace.cached_prefill_tokens = hint.cached_prefill_tokens;
-    trace.updatedTs = nowTs;
+    if (!trace || hint === null || typeof hint !== 'object') return false;
+    const tPrefill = finiteNonNegativeNumber(hint.t_prefill);
+    if (tPrefill !== undefined) trace.t_prefill = tPrefill;
+    const tDecode = finiteNonNegativeNumber(hint.t_decode);
+    if (tDecode !== undefined) trace.t_decode = tDecode;
+    const freshTokens = finiteNonNegativeNumber(hint.fresh_prefill_tokens);
+    if (freshTokens !== undefined) trace.fresh_prefill_tokens = freshTokens;
+    const cachedTokens = finiteNonNegativeNumber(hint.cached_prefill_tokens);
+    if (cachedTokens !== undefined) trace.cached_prefill_tokens = cachedTokens;
+    const safeNowTs = finiteNonNegativeNumber(nowTs);
+    if (safeNowTs !== undefined) trace.updatedTs = safeNowTs;
     return true;
   }
 
   recordDispatch(ms: number, nowTs = monotonicNowMs(), interactionId?: string): boolean {
     const trace = this.pinnedTrace(interactionId);
     if (!trace) return false;
-    trace.t_dispatch = ms;
-    trace.updatedTs = nowTs;
+    const safeMs = finiteNonNegativeNumber(ms);
+    if (safeMs !== undefined) trace.t_dispatch = safeMs;
+    const safeNowTs = finiteNonNegativeNumber(nowTs);
+    if (safeNowTs !== undefined) trace.updatedTs = safeNowTs;
     return true;
   }
 
@@ -257,9 +326,11 @@ export class InteractionTraceRecorder {
     const resolved = this.resolveInteractionId(interactionId);
     const trace = this.pinnedTrace(resolved);
     if (!trace) return false;
-    trace.t_app = ms;
+    const safeMs = finiteNonNegativeNumber(ms);
+    if (safeMs !== undefined) trace.t_app = safeMs;
     trace.complete = true;
-    trace.updatedTs = nowTs;
+    const safeNowTs = finiteNonNegativeNumber(nowTs);
+    if (safeNowTs !== undefined) trace.updatedTs = safeNowTs;
     if (resolved !== undefined) {
       this.interactionTraceIds.delete(resolved);
       if (this.activeInteractionTraceId === trace.traceId && !this.traceStillPinned(trace.traceId)) {
@@ -276,7 +347,9 @@ export class InteractionTraceRecorder {
   }
 
   listRecent(limit = 32): readonly LatencyTrace[] {
-    return this.traces.slice(-limit).map((trace) => ({ ...trace }));
+    const count = normalizeRecentLimit(limit);
+    if (count === 0) return [];
+    return this.traces.slice(-Math.min(count, this.traces.length)).map(cloneLatencyTrace);
   }
 
   /**
@@ -285,7 +358,7 @@ export class InteractionTraceRecorder {
    * finite stage value are skipped for that stage (not coerced to zero).
    */
   summarizeRecent(limit = 32): RecentQpcSummary {
-    const requested = Number.isFinite(limit) ? Math.floor(limit) : 32;
+    const requested = normalizeRecentLimit(limit);
     const window = requested > 0 ? this.traces.slice(-Math.min(requested, this.traces.length)) : [];
     const valuesByStage: Record<keyof QpcStageSpansMs, number[]> = {
       grabCopy: [], copyEncode: [], encodeDiff: [], diffPublish: [], total: [],
@@ -299,7 +372,7 @@ export class InteractionTraceRecorder {
       let contributed = false;
       for (const key of QPC_STAGE_KEYS) {
         const value = spans[key];
-        if (typeof value === 'number' && Number.isFinite(value)) {
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
           valuesByStage[key].push(value);
           contributed = true;
         }
