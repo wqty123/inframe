@@ -41,12 +41,13 @@ import type {
   SceneCandidate,
 } from './types.js';
 
-export const UNIVERSAL_MCP_TOOL_NAMES = Object.freeze([
+export const UNIVERSAL_MCP_TOOL_NAMES = [
   'inframe.observe',
   'inframe.paint',
   'inframe.act',
   'inframe.recall',
-] as const);
+] as const;
+Object.freeze(UNIVERSAL_MCP_TOOL_NAMES);
 
 /** Bound untrusted JSON arguments before any handler logic (avoids deep/oversized inputs). */
 const MCP_INPUT_MAX_STRING_CHARS = 32_768;
