@@ -1035,6 +1035,24 @@ input:focus-visible,
   max-height: 100%;
 }
 
+/* #237 Mermaid fallback: visible bounded source text only, never a card. */
+.l1-mermaid-fallback {
+  margin: 0;
+  padding: 4px 0;
+  max-height: 45%;
+  overflow: auto;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-family: var(--l1-font-mono);
+  font-size: .78em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .l1-html-fragment {
   width: 100%;
   height: 100%;
@@ -1786,7 +1804,8 @@ input:focus-visible,
   .l1-table td { border-top-color: GrayText !important; }
   .l1-table-search { border-bottom-color: GrayText !important; }
   .l1-live-fallback-text,
-  .l1-math-fallback { color: CanvasText !important; text-shadow: none !important; }
+  .l1-math-fallback,
+  .l1-mermaid-fallback { color: CanvasText !important; text-shadow: none !important; }
   .l1-ink-block { color: CanvasText !important; }
   .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
   .l1-figure img.blend-invert,

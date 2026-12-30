@@ -2865,15 +2865,24 @@
     const rawContent = String(spec.content ?? diagram.content ?? component.content ?? '');
     // Figure payloads are size-capped (issue #97): a multi-MB data URL would stall
     // the compositor and is rejected rather than partially decoded.
-    const content = rawContent.length > SANITIZE_LIMITS.imageChars ? '' : rawContent;
+    const oversized = rawContent.length > SANITIZE_LIMITS.imageChars;
+    const content = oversized ? '' : rawContent;
     const wrap = el('div', 'l1-figure l1-surface');
     const img = document.createElement('img');
     img.alt = String(spec.alt ?? spec.caption ?? component.content ?? 'figure');
     let imageError = '';
-    if (format === 'svg' || content.trimStart().startsWith('<svg')) {
+    if (oversized) {
+      imageError = 'figure payload exceeds the 8 MB host limit';
+    } else if (format === 'svg' || content.trimStart().startsWith('<svg')) {
       // Sanitize before encoding (issue #97): svg can carry script/foreignObject —
       // inside an <img> it is inert anyway, but defense in depth costs nothing.
-      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizeSvg(content))}`;
+      let sanitizedSvg = '';
+      try { sanitizedSvg = content.trim() ? sanitizeSvg(content) : ''; } catch { sanitizedSvg = ''; }
+      if (!sanitizedSvg.trim() || !/<svg[\s>]/i.test(sanitizedSvg)) {
+        imageError = 'figure SVG payload was empty or rejected by sanitization';
+      } else {
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizedSvg)}`;
+      }
     } else if (/^data:image\//i.test(content) || /^(\.\/|\/)/.test(content)) {
       img.src = content;
     } else if (/^(png|jpe?g|gif|webp|bmp)$/.test(format) && /^[a-z0-9+/=\r\n]+$/i.test(content) && content.length > 32) {
@@ -2904,8 +2913,15 @@
       if (blendClass) img.classList.add(blendClass);
     }
     img.addEventListener('load', queueHitReport);
+    wrap.__l1Dispose = () => {
+      try { if (typeof img.removeEventListener === 'function') img.removeEventListener('load', queueHitReport); } catch {}
+      wrap.__l1Dispose = null;
+    };
     if (img.src) wrap.appendChild(img);
-    if (imageError) wrap.appendChild(el('div', 'l1-error', imageError));
+    if (imageError) {
+      wrap.dataset.figureStatus = 'invalid';
+      wrap.appendChild(el('div', 'l1-error', imageError));
+    }
     const caption = el('div', 'l1-figure-caption');
     const captionText = el('span');
     appendRichText(captionText, spec.caption ?? component.content ?? '');
@@ -3235,73 +3251,254 @@
     return wrap;
   }
 
-  function runMermaidRender(wrap, code, component) {
-    const serial = ++mermaidSerial;
-    const renderId = `l1-mermaid-${serial}`;
-    // securityLevel strict + no HTML labels (foreignObject is forbidden by the
-    // strict SVG allow-list); bounded text/edges stop render-time blowups.
-    window.mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      maxTextSize: 60000,
-      maxEdges: 500,
-      htmlLabels: false,
-      theme: componentPolarity(component) === 'dark' ? 'dark' : 'neutral',
-      flowchart: { htmlLabels: false, useMaxWidth: true },
-      sequence: { useMaxWidth: true },
-    });
-    window.mermaid.render(renderId, code).then((result) => {
-      if (!wrap.isConnected) return;
-      wrap.textContent = '';
-      const container = document.createElement('div');
-      // Mermaid output is untrusted markup too: sanitize through the same strict
-      // SVG whitelist before it touches the DOM (issue #97).
-      container.innerHTML = sanitizeSvg(result.svg);
-      if (!container.firstChild) {
-        wrap.appendChild(el('div', 'l1-error', 'Mermaid output was rejected by sanitization'));
-        wrap.appendChild(el('pre', 'l1-body-text', code));
-      } else {
-        wrap.appendChild(container);
+  const MERMAID_RENDER_TIMEOUT_MS = 4000;
+  const MERMAID_FALLBACK_MAX_CHARS = 1024;
+  const MERMAID_ERROR_MAX_CHARS = 200;
+
+  function mermaidFallbackExcerpt(value) {
+    let text = String(value ?? '');
+    text = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ');
+    if (!text.trim()) return '';
+    if (text.length > MERMAID_FALLBACK_MAX_CHARS) {
+      let cut = MERMAID_FALLBACK_MAX_CHARS - 1;
+      const code = text.charCodeAt(cut - 1);
+      if (code >= 0xD800 && code <= 0xDBFF) cut -= 1;
+      text = text.slice(0, cut) + '…';
+    }
+    return text;
+  }
+
+  function mermaidErrorSummary(error) {
+    const raw = error && typeof error.message === 'string' ? error.message : String(error ?? 'unknown error');
+    let text = raw.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!text) text = 'unknown error';
+    return text.length > MERMAID_ERROR_MAX_CHARS ? text.slice(0, MERMAID_ERROR_MAX_CHARS - 1) + '…' : text;
+  }
+
+  function removeMermaidTemp(wrap, expectedId) {
+    if (!wrap) return false;
+    if (expectedId !== undefined && wrap.__l1MermaidRenderId !== expectedId) return false;
+    const id = wrap.__l1MermaidRenderId;
+    wrap.__l1MermaidRenderId = null;
+    if (!id) return false;
+    try {
+      if (typeof document !== 'undefined' && document && typeof document.getElementById === 'function') {
+        const temporary = document.getElementById(id);
+        if (temporary && temporary !== wrap && typeof temporary.remove === 'function') temporary.remove();
       }
+    } catch {}
+    return true;
+  }
+
+  function ensureMermaidDispose(wrap) {
+    if (!wrap || (typeof wrap.__l1Dispose === 'function' && wrap.__l1Dispose.__l1MermaidCleanup === true)) return;
+    const dispose = () => {
+      wrap.__l1MermaidDisposed = true;
+      wrap.__l1MermaidGeneration = (Number(wrap.__l1MermaidGeneration) || 0) + 1;
+      if (wrap.__l1MermaidTimer) {
+        try { clearTimeout(wrap.__l1MermaidTimer); } catch {}
+        wrap.__l1MermaidTimer = 0;
+      }
+      removeMermaidTemp(wrap);
+      wrap.textContent = '';
+      if (wrap.dataset) delete wrap.dataset.mermaidStatus;
+      if (wrap.__l1Dispose === dispose) wrap.__l1Dispose = null;
+    };
+    dispose.__l1MermaidCleanup = true;
+    wrap.__l1Dispose = dispose;
+  }
+
+  function mermaidRenderFallback(wrap, status, message, code) {
+    if (!wrap || wrap.__l1MermaidDisposed === true) return;
+    wrap.textContent = '';
+    wrap.dataset.mermaidStatus = status;
+    wrap.appendChild(el('div', 'l1-error', message));
+    const excerpt = mermaidFallbackExcerpt(code);
+    if (excerpt) wrap.appendChild(el('pre', 'l1-body-text l1-mermaid-fallback', excerpt));
+    queueHitReport();
+  }
+
+  function runMermaidRender(wrap, code, component) {
+    if (!wrap) return;
+    ensureMermaidDispose(wrap);
+    if (wrap.__l1MermaidDisposed === true) return;
+    if (wrap.__l1MermaidTimer) {
+      try { clearTimeout(wrap.__l1MermaidTimer); } catch {}
+      wrap.__l1MermaidTimer = 0;
+    }
+    removeMermaidTemp(wrap);
+    const serial = ++mermaidSerial;
+    const renderId = 'l1-mermaid-' + serial;
+    const generation = (Number(wrap.__l1MermaidGeneration) || 0) + 1;
+    wrap.__l1MermaidGeneration = generation;
+    wrap.__l1MermaidRenderId = renderId;
+    wrap.textContent = '';
+    wrap.dataset.mermaidStatus = 'rendering';
+    wrap.appendChild(el('div', 'l1-muted', 'Rendering diagram…'));
+
+    let settled = false;
+    let timerId = 0;
+    const clearMyTimer = () => {
+      if (!timerId) return;
+      const id = timerId;
+      timerId = 0;
+      try { clearTimeout(id); } catch {}
+      if (wrap.__l1MermaidTimer === id) wrap.__l1MermaidTimer = 0;
+    };
+    const stillCurrent = () => wrap.__l1MermaidDisposed !== true
+      && wrap.__l1MermaidGeneration === generation
+      && wrap.isConnected === true;
+    const fail = (status, message) => {
+      if (settled) return;
+      if (!stillCurrent()) { settled = true; clearMyTimer(); removeMermaidTemp(wrap, renderId); return; }
+      settled = true;
+      clearMyTimer();
+      removeMermaidTemp(wrap, renderId);
+      mermaidRenderFallback(wrap, status, message, code);
+    };
+
+    let pending;
+    try {
+      if (!window.mermaid || typeof window.mermaid.initialize !== 'function' || typeof window.mermaid.render !== 'function') {
+        fail('unavailable', 'Mermaid renderer unavailable offline');
+        return;
+      }
+      window.mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        maxTextSize: 60000,
+        maxEdges: 500,
+        htmlLabels: false,
+        theme: componentPolarity(component) === 'dark' ? 'dark' : 'neutral',
+        flowchart: { htmlLabels: false, useMaxWidth: true },
+        sequence: { useMaxWidth: true },
+      });
+      pending = window.mermaid.render(renderId, code);
+    } catch (error) {
+      fail('failed', 'Mermaid render failed: ' + mermaidErrorSummary(error));
+      return;
+    }
+    if (!pending || typeof pending.then !== 'function') {
+      fail('failed', 'Mermaid render failed: renderer returned no result');
+      return;
+    }
+
+    timerId = setTimeout(() => {
+      if (settled) return;
+      fail('timeout', 'Mermaid render timed out');
+    }, MERMAID_RENDER_TIMEOUT_MS);
+    wrap.__l1MermaidTimer = timerId;
+
+    Promise.resolve(pending).then((result) => {
+      if (settled) return;
+      if (!stillCurrent()) { settled = true; clearMyTimer(); removeMermaidTemp(wrap, renderId); return; }
+      let svgSource = '';
+      try {
+        svgSource = result && typeof result.svg === 'string' ? result.svg : '';
+      } catch (error) {
+        fail('failed', 'Mermaid render failed: ' + mermaidErrorSummary(error));
+        return;
+      }
+      if (!svgSource.trim()) {
+        fail('failed', 'Mermaid render failed: renderer returned no SVG');
+        return;
+      }
+      let container;
+      try {
+        const cleanSvg = sanitizeSvg(svgSource);
+        container = document.createElement('div');
+        container.className = 'l1-diagram';
+        container.innerHTML = typeof cleanSvg === 'string' ? cleanSvg : '';
+      } catch (error) {
+        fail('sanitized', 'Mermaid output was rejected by sanitization');
+        return;
+      }
+      if (!container.firstChild) {
+        fail('sanitized', 'Mermaid output was rejected by sanitization');
+        return;
+      }
+      settled = true;
+      clearMyTimer();
+      removeMermaidTemp(wrap, renderId);
+      wrap.textContent = '';
+      wrap.dataset.mermaidStatus = 'rendered';
+      wrap.appendChild(container);
       queueHitReport();
     }).catch((error) => {
-      if (!wrap.isConnected) return;
-      wrap.textContent = '';
-      wrap.appendChild(el('div', 'l1-error', `Mermaid render failed: ${error?.message ?? error}`));
-      wrap.appendChild(el('pre', 'l1-body-text', code));
+      fail('failed', 'Mermaid render failed: ' + mermaidErrorSummary(error));
     });
   }
 
   function renderMermaid(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const rawCode = String(component.mermaid ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
-    const wrap = el('div', 'l1-mermaid l1-surface');
+    const wrap = el('div', 'l1-mermaid l1-surface l1-diagram');
+    ensureMermaidDispose(wrap);
     if (!rawCode.trim()) {
-      wrap.appendChild(el('div', 'l1-error', 'empty Mermaid payload'));
+      mermaidRenderFallback(wrap, 'empty', 'empty Mermaid payload', '');
       return wrap;
     }
     if (rawCode.length > SANITIZE_LIMITS.mermaidChars) {
-      wrap.appendChild(el('div', 'l1-error', 'Mermaid payload exceeds the 64KB host limit'));
+      mermaidRenderFallback(wrap, 'oversized', 'Mermaid payload exceeds the 64KB host limit', rawCode);
       return wrap;
     }
     // Drop control characters that can confuse the Mermaid lexer without changing
     // normal diagram sources.
     const code = rawCode.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+    if (!code.trim()) {
+      mermaidRenderFallback(wrap, 'empty', 'empty Mermaid payload', '');
+      return wrap;
+    }
     if (!window.mermaid) {
+      wrap.dataset.mermaidStatus = 'loading';
       wrap.appendChild(el('div', 'l1-muted', 'Loading diagram renderer…'));
-      ensureMermaid().then((ok) => {
-        if (!wrap.isConnected) return;
-        wrap.textContent = '';
-        if (!ok) {
-          wrap.appendChild(el('div', 'l1-error', 'Mermaid renderer unavailable offline'));
-          wrap.appendChild(el('pre', 'l1-body-text', code));
-          return;
+      const generation = (Number(wrap.__l1MermaidGeneration) || 0) + 1;
+      wrap.__l1MermaidGeneration = generation;
+      let settled = false;
+      let timerId = 0;
+      const clearMyTimer = () => {
+        if (!timerId) return;
+        const id = timerId;
+        timerId = 0;
+        try { clearTimeout(id); } catch {}
+        if (wrap.__l1MermaidTimer === id) wrap.__l1MermaidTimer = 0;
+      };
+      const stillLoading = () => wrap.__l1MermaidDisposed !== true
+        && wrap.__l1MermaidGeneration === generation && wrap.isConnected === true;
+      const fail = (status, message) => {
+        if (settled) return;
+        settled = true;
+        clearMyTimer();
+        if (stillLoading()) mermaidRenderFallback(wrap, status, message, code);
+      };
+      timerId = setTimeout(() => fail('timeout', 'Mermaid render timed out'), MERMAID_RENDER_TIMEOUT_MS);
+      wrap.__l1MermaidTimer = timerId;
+
+      let pending;
+      try { pending = ensureMermaid(); } catch (error) {
+        fail('failed', 'Mermaid render failed: ' + mermaidErrorSummary(error));
+        return wrap;
+      }
+      if (!pending || typeof pending.then !== 'function') {
+        fail('failed', 'Mermaid render failed: renderer returned no result');
+        return wrap;
+      }
+      Promise.resolve(pending).then((ok) => {
+        if (settled) return;
+        if (!stillLoading()) { settled = true; clearMyTimer(); return; }
+        settled = true;
+        clearMyTimer();
+        if (ok && window.mermaid) {
+          runMermaidRender(wrap, code, component);
+        } else {
+          wrap.textContent = '';
+          mermaidRenderFallback(wrap, 'unavailable', 'Mermaid renderer unavailable offline', code);
         }
-        runMermaidRender(wrap, code, component);
+      }).catch((error) => {
+        fail('failed', 'Mermaid render failed: ' + mermaidErrorSummary(error));
       });
       return wrap;
     }
-    wrap.appendChild(el('div', 'l1-muted', 'Rendering diagram…'));
     runMermaidRender(wrap, code, component);
     return wrap;
   }
