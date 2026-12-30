@@ -1,13 +1,14 @@
-//! Release-build deployment of the WebView2 loader beside the daemon executable.
+//! Release-build deployment beside the WebView2 daemon executable.
 //!
-//! `webview2-com-sys` statically links `WebView2LoaderStatic` only for MSVC targets.
-//! On the local x86_64-pc-windows-gnu toolchain it links the import library and
-//! the executable has a load-time dependency on `WebView2Loader.dll`. Cargo's
-//! build script puts that DLL under `target/<profile>/build/.../out/x64/`, not
-//! beside `win-layer1.exe`, so a freshly built release binary exited with
-//! `STATUS_DLL_NOT_FOUND` (0xC0000135) before reaching `Layer1Daemon::start`.
-//! Copy the matching-architecture loader next to the executable so the normal
-//! `cargo build --release` artifact can start directly without manual PATH hacks.
+//! Two artifacts must sit next to `win-layer1.exe`:
+//! - the bundled `assets/l1-host/` WebView2 host page (for both MSVC and GNU),
+//!   otherwise the page never reaches PAGE_READY and every rich component
+//!   (KaTeX/Mermaid/Quiz/interactive cards) fails closed;
+//! - the matching-architecture `WebView2Loader.dll` for the GNU toolchain
+//!   (MSVC links `WebView2LoaderStatic` into the executable).
+//!
+//! Copies are content-compared so unchanged files do not churn the target tree
+//! or invalidate incremental builds.
 
 use std::{env, fs, path::{Path, PathBuf}};
 // Declared as a build-dependency so Cargo runs its build script (which produces
@@ -50,24 +51,103 @@ fn loader_candidates(build_root: &Path, arch: &str) -> Vec<PathBuf> {
     candidates
 }
 
+fn profile_dir_from_out_dir(out_dir: &Path, profile: &str) -> Option<PathBuf> {
+    out_dir.ancestors().find(|path| {
+        path.file_name().and_then(|name| name.to_str()) == Some(profile)
+    }).map(Path::to_path_buf)
+}
+
+fn is_ignored_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || lower.ends_with(".tmp")
+}
+
+/// Recursively copy `source` to `destination`, skipping files whose bytes are
+/// already identical. Returns `(copied, unchanged)`. Only regular files and
+/// directories participate; OS junk is ignored so irrelevant artifacts do not
+/// get deployed beside the executable.
+fn copy_l1_host_dir(source: &Path, destination: &Path) -> Result<(usize, usize), String> {
+    fs::create_dir_all(destination).map_err(|error| {
+        format!("create {}: {error}", destination.display())
+    })?;
+    let entries = fs::read_dir(source).map_err(|error| {
+        format!("read {}: {error}", source.display())
+    })?;
+    let mut copied = 0;
+    let mut unchanged = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("visit {}: {error}", source.display()))?;
+        let name = entry.file_name();
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| {
+            format!("stat {}: {error}", path.display())
+        })?;
+        if file_type.is_dir() {
+            let (child_copied, child_unchanged) = copy_l1_host_dir(&path, &destination.join(&name))?;
+            copied += child_copied;
+            unchanged += child_unchanged;
+            continue;
+        }
+        if !file_type.is_file() { continue; }
+        if is_ignored_asset_name(&name.to_string_lossy()) { continue; }
+        let target = destination.join(&name);
+        let already_current = match (fs::read(&path), fs::read(&target)) {
+            (Ok(source_bytes), Ok(target_bytes)) => source_bytes == target_bytes,
+            _ => false,
+        };
+        if already_current {
+            unchanged += 1;
+            continue;
+        }
+        fs::copy(&path, &target).map_err(|error| {
+            format!("copy {} -> {}: {error}", path.display(), target.display())
+        })?;
+        copied += 1;
+    }
+    Ok((copied, unchanged))
+}
+
+fn deploy_l1_host_assets(profile_dir: &Path) -> Result<(usize, usize), String> {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .ok_or_else(|| "CARGO_MANIFEST_DIR is not set".to_string())?;
+    let source = PathBuf::from(manifest_dir).join("assets").join("l1-host");
+    if !source.is_dir() {
+        return Err(format!("assets/l1-host source directory missing: {}", source.display()));
+    }
+    let destination = profile_dir.join("assets").join("l1-host");
+    copy_l1_host_dir(&source, &destination)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Recursive directory watch: any host page/CSS/JS/vendor change rebuilds the script.
+    println!("cargo:rerun-if-changed=assets/l1-host");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
+    let profile = env::var("PROFILE").expect("PROFILE is set by Cargo");
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        println!("cargo:warning=L1 host assets deploy skipped: OUT_DIR is not set");
+        return;
+    };
+    let out_dir = PathBuf::from(out_dir);
+    // OUT_DIR = target/<profile>/build/win-layer1/<hash>/out (or the older
+    // flattened equivalent); walk up to the profile directory by name.
+    let Some(profile_dir) = profile_dir_from_out_dir(&out_dir, &profile) else {
+        println!("cargo:warning=L1 host assets + WebView2Loader deploy skipped: profile dir not found for {}", out_dir.display());
+        return;
+    };
+    // Deploy the bundled L1 host for BOTH MSVC and GNU Windows builds.
+    match deploy_l1_host_assets(&profile_dir) {
+        Ok((copied, unchanged)) => {
+            if copied > 0 {
+                println!("cargo:warning=deployed assets/l1-host to {} (copied {copied}, unchanged {unchanged})", profile_dir.display());
+            }
+        }
+        Err(error) => println!("cargo:warning=L1 host assets deploy failed: {error}; rich L1 components will report an explicit error instead of silently falling back"),
+    }
     // MSVC links WebView2LoaderStatic; the loader DLL is not required there.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") { return; }
     let Ok(target_arch) = env::var("CARGO_CFG_TARGET_ARCH") else { return; };
     let Some(arch) = arch_dir(&target_arch) else { return; };
-    let Ok(out_dir) = env::var("OUT_DIR") else { return; };
-    let out_dir = PathBuf::from(out_dir);
-    let profile = env::var("PROFILE").expect("PROFILE is set by Cargo");
-    // OUT_DIR = target/<profile>/build/win-layer1/<hash>/out (or the older
-    // flattened equivalent); walk up to the profile directory by name.
-    let Some(profile_dir) = out_dir.ancestors().find(|path| {
-        path.file_name().and_then(|name| name.to_str()) == Some(profile.as_str())
-    }).map(Path::to_path_buf) else {
-        println!("cargo:warning=WebView2Loader deploy skipped: profile dir not found for {}", out_dir.display());
-        return;
-    };
     let candidates = loader_candidates(&profile_dir.join("build"), arch);
     let Some(source) = candidates.last() else {
         println!("cargo:warning=WebView2Loader.dll ({arch}) not found under {}; release executable may fail to start", profile_dir.join("build").display());

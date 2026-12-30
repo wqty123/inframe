@@ -1109,6 +1109,65 @@ fn component_moved_event_data(patch: &OverlayPatch, dx: i32, dy: i32) -> serde_j
     })
 }
 
+
+/// Issue #237: which paint operations carry rich L1-host-only components.
+/// Returns a stable component label for failure diagnostics; None for plain
+/// L0-compatible primitives (text/callout/outline/image_patch/glint/lifecycle).
+pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> {
+    fn from_fields(
+        kind: Option<&OverlayPatchKind>,
+        quiz: bool,
+        diagram: bool,
+        quiz_deck: bool,
+        chart: bool,
+        table: bool,
+        figure: bool,
+        live_surface: bool,
+    ) -> Option<&'static str> {
+        if matches!(kind, Some(OverlayPatchKind::Quiz)) || quiz { return Some("quiz"); }
+        if matches!(kind, Some(OverlayPatchKind::Diagram)) || diagram { return Some("diagram"); }
+        if quiz_deck { return Some("quiz_deck"); }
+        if chart { return Some("chart"); }
+        if table { return Some("table"); }
+        if figure { return Some("figure"); }
+        if live_surface { return Some("live_surface"); }
+        None
+    }
+    match op {
+        PaintOperation::Upsert { kind, quiz, diagram, quiz_deck, chart, table, figure, live_surface, .. }
+        | PaintOperation::Begin { kind, quiz, diagram, quiz_deck, chart, table, figure, live_surface, .. } => from_fields(
+            Some(kind), quiz.is_some(), diagram.is_some(), quiz_deck.is_some(), chart.is_some(),
+            table.is_some(), figure.is_some(), live_surface.is_some(),
+        ),
+        PaintOperation::Delta { kind, quiz, diagram, quiz_deck, chart, table, figure, live_surface, .. }
+        | PaintOperation::Ready { kind, quiz, diagram, quiz_deck, chart, table, figure, live_surface, .. } => from_fields(
+            kind.as_ref(), quiz.is_some(), diagram.is_some(), quiz_deck.is_some(), chart.is_some(),
+            table.is_some(), figure.is_some(), live_surface.is_some(),
+        ),
+        _ => None,
+    }
+}
+
+fn rich_component_label_for_patch(patch: &OverlayPatch) -> Option<&'static str> {
+    if matches!(patch.kind, OverlayPatchKind::Quiz) || patch.quiz.is_some() { return Some("quiz"); }
+    if matches!(patch.kind, OverlayPatchKind::Diagram) || patch.diagram.is_some() { return Some("diagram"); }
+    if patch.quiz_deck.is_some() { return Some("quiz_deck"); }
+    if patch.chart.is_some() { return Some("chart"); }
+    if patch.table.is_some() { return Some("table"); }
+    if patch.figure.is_some() { return Some("figure"); }
+    None
+}
+
+/// Explicit fail-loud gate for rich L1-only components: returns None when the
+/// L1 WebView2 host page is live, otherwise a detailed error incl. lookup path.
+pub fn l1_rich_component_gate_error(op: &PaintOperation) -> Option<String> {
+    let label = l1_required_component_label(op)?;
+    if crate::webview2_layer::is_live() { return None; }
+    let reason = crate::webview2_layer::l1_host_unavailable_reason()
+        .unwrap_or_else(|| "L1 WebView2 host is not ready (PAGE_READY=false)".to_string());
+    Some(format!("L1 host unavailable for rich component '{label}': {reason}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2164,6 +2223,64 @@ mod tests {
         px.rect = AnchoredRect { x: i32::MAX as f32, y: 0.0, width: 1.0, height: 1.0 };
         assert_eq!(resolve_anchor_screen_rect(&px, client, 0.0, 0.0).width, 0);
     }
+
+    #[test]
+    fn rich_components_are_l1_only_and_plain_primitives_remain_l0_compatible() {
+        let plain: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "plain", "rect": {"x": 0, "y": 0, "width": 20, "height": 20},
+            "kind": "text", "content": "hello"
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&plain), None);
+
+        let quiz: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "quiz-1", "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "quiz", "content": "", "quiz": {"question": "Q?", "options": [{"id": "a", "label": "A"}]}
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&quiz), Some("quiz"));
+
+        let diagram: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "diagram-1", "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "diagram", "content": "", "diagram": {"format": "katex", "content": "x^2"}
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&diagram), Some("diagram"));
+
+        let figure: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "figure-1", "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "text", "content": "", "figure": {"format": "katex", "content": "x^2"}
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&figure), Some("figure"));
+
+        let mut patches = Vec::new();
+        apply_patch_operation(&mut patches, quiz);
+        apply_patch_operation(&mut patches, diagram);
+        assert_eq!(rich_component_label_for_patch(&patches[0]), Some("quiz"));
+        assert_eq!(rich_component_label_for_patch(&patches[1]), Some("diagram"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rich_component_gate_reports_host_unavailable_path_and_reason_instead_of_falling_back() {
+        let quiz: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "quiz-gate", "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "quiz", "content": "", "quiz": {"question": "Q?", "options": []}
+        })).unwrap();
+        crate::webview2_layer::debug_set_live(Some(false));
+        let message = l1_rich_component_gate_error(&quiz).expect("not live must fail loudly");
+        assert!(message.contains("quiz"), "{message}");
+        assert!(message.contains("assets") && message.contains("l1-host"), "{message}");
+        assert!(message.contains("missing") || message.contains("PAGE_READY") || message.contains("not ready"), "{message}");
+        crate::webview2_layer::debug_set_live(Some(true));
+        assert_eq!(l1_rich_component_gate_error(&quiz), None, "live host owns rich components");
+        crate::webview2_layer::debug_set_live(None);
+
+        let text: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "plain-gate", "rect": {"x": 0, "y": 0, "width": 20, "height": 20},
+            "kind": "text", "content": "hello"
+        })).unwrap();
+        crate::webview2_layer::debug_set_live(Some(false));
+        assert_eq!(l1_rich_component_gate_error(&text), None, "plain L0 primitives stay allowed");
+        crate::webview2_layer::debug_set_live(None);
+    }
 }
 
 #[cfg(windows)]
@@ -2481,6 +2598,8 @@ mod platform {
         origin_x: i32,
         origin_y: i32,
     ) {
+        // Rich components are L1-only; a host outage must not fake a degraded drawing.
+        if rich_component_label_for_patch(patch).is_some() { return; }
         let patch_rect = resolved_patch_rect(patch);
         let rect = RECT {
             left: patch_rect.x - origin_x,
@@ -2860,6 +2979,8 @@ mod platform {
         origin_y: i32,
         content_key: u64,
     ) {
+        // Rich components are L1-only; a host outage must not fake a degraded drawing.
+        if rich_component_label_for_patch(patch).is_some() { return; }
         use crate::overlay_d2d::rectf_pub;
         // Streaming draft text is reshaped on every delta: keep it on the
         // uncached layout fast path (proposal 34) so it cannot thrash the static LRU.
@@ -2934,76 +3055,9 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
-            OverlayPatchKind::Quiz => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
-                if let Some(quiz) = &patch.quiz {
-                    let card = crate::protocol::Rect {
-                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
-                    };
-                    // Question strip.
-                    let qrect = rectf_pub(
-                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
-                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
-                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
-                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
-                    );
-                    if quiz.question.is_empty() {
-                        painter.text_with_streaming_style_locale(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    } else {
-                        painter.text_with_streaming_style_locale(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    }
-                    let selected = quiz_selection_for(&patch.id);
-                    for (index, option) in quiz.options.iter().enumerate() {
-                        let row = quiz_option_row_rect(&card, index);
-                        let rrect = rectf_pub(
-                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
-                        );
-                        if selected.iter().any(|s| s == &option.id) {
-                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
-                        } else {
-                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
-                        }
-                        painter.text_with_streaming_style_locale(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    }
-                } else if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                }
-            }
-            OverlayPatchKind::Diagram => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
-                let mut drawn = false;
-                if let Some(diagram) = &patch.diagram {
-                    if diagram.format == "svg" {
-                        if let Some(svg) = diagram.content.as_deref() {
-                            let w = (rect.right - rect.left).max(1.0) as u32;
-                            let h = (rect.bottom - rect.top).max(1.0) as u32;
-                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
-                                // Aspect-correct placement (issue #72): the rasterizer already
-                                // fit-preserved the SVG aspect ratio, so the bitmap can be
-                                // narrower/shorter than the card in one dimension — center it
-                                // instead of stretching circles into ellipses.
-                                let cx = (rect.left + rect.right) / 2.0;
-                                let cy = (rect.top + rect.bottom) / 2.0;
-                                let half_w = pixels.width as f32 / 2.0;
-                                let half_h = pixels.height as f32 / 2.0;
-                                let dest = rectf_pub(
-                                    (cx - half_w) as i32,
-                                    (cy - half_h) as i32,
-                                    (cx + half_w) as i32,
-                                    (cy + half_h) as i32,
-                                );
-                                drawn = painter.image_for_patch(&patch.id, content_key, &pixels, dest, opacity);
-                            }
-                        }
-                    }
-                }
-                if !drawn && !patch.content.is_empty() {
-                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
-                    // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                }
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+                // L1-only rich components never render a silent L0 fallback here.
+                // The IPC rich-component gate returns an explicit error when the host is not live.
             }
 
         }
@@ -3123,6 +3177,8 @@ mod platform {
         if l1_owns_patch(patch) {
             return;
         }
+        // Rich components are L1-only; never silently fall back to L0 D2D/DComp drawing.
+        if rich_component_label_for_patch(patch).is_some() { return; }
         use crate::overlay_dcomp::rectf as rectf_pub;
         // Streaming draft text is reshaped on every delta: keep it on the
         // uncached layout fast path (proposal 34) so it cannot thrash the static LRU.
@@ -3207,76 +3263,9 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
-            OverlayPatchKind::Quiz => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
-                if let Some(quiz) = &patch.quiz {
-                    let card = crate::protocol::Rect {
-                        x: patch_rect.x, y: patch_rect.y, width: patch_rect.width, height: patch_rect.height,
-                    };
-                    // Question strip.
-                    let qrect = rectf_pub(
-                        patch_rect.x + QUIZ_PAD as i32 - origin_x,
-                        patch_rect.y + QUIZ_PAD as i32 - origin_y,
-                        patch_rect.x + patch_rect.width - QUIZ_PAD as i32 - origin_x,
-                        patch_rect.y + (QUIZ_PAD + QUIZ_QUESTION_H) as i32 - origin_y,
-                    );
-                    if quiz.question.is_empty() {
-                        painter.text_with_streaming_style_locale(&patch.content, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    } else {
-                        painter.text_with_streaming_style_locale(&quiz.question, qrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    }
-                    let selected = quiz_selection_for(&patch.id);
-                    for (index, option) in quiz.options.iter().enumerate() {
-                        let row = quiz_option_row_rect(&card, index);
-                        let rrect = rectf_pub(
-                            row.x - origin_x, row.y - origin_y, row.x + row.width - origin_x, row.y + row.height - origin_y,
-                        );
-                        if selected.iter().any(|s| s == &option.id) {
-                            painter.rounded_fill(rrect, 6.0, accent, opacity * 0.55);
-                        } else {
-                            painter.frame(rrect, accent, opacity * 0.7, 1.0);
-                        }
-                        painter.text_with_streaming_style_locale(&option.label, rrect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                    }
-                } else if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                }
-            }
-            OverlayPatchKind::Diagram => {
-                let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
-                painter.rounded_fill(rect, radius, background, opacity);
-                let mut drawn = false;
-                if let Some(diagram) = &patch.diagram {
-                    if diagram.format == "svg" {
-                        if let Some(svg) = diagram.content.as_deref() {
-                            let w = (rect.right - rect.left).max(1.0) as u32;
-                            let h = (rect.bottom - rect.top).max(1.0) as u32;
-                            if let Some(pixels) = crate::diagram::rasterize_svg_cached(svg, w, h) {
-                                // Aspect-correct placement (issue #72): the rasterizer already
-                                // fit-preserved the SVG aspect ratio, so the bitmap can be
-                                // narrower/shorter than the card in one dimension — center it
-                                // instead of stretching circles into ellipses.
-                                let cx = (rect.left + rect.right) / 2.0;
-                                let cy = (rect.top + rect.bottom) / 2.0;
-                                let half_w = pixels.width as f32 / 2.0;
-                                let half_h = pixels.height as f32 / 2.0;
-                                let dest = rectf_pub(
-                                    (cx - half_w) as i32,
-                                    (cy - half_h) as i32,
-                                    (cx + half_w) as i32,
-                                    (cy + half_h) as i32,
-                                );
-                                drawn = painter.image(&pixels, dest, opacity);
-                            }
-                        }
-                    }
-                }
-                if !drawn && !patch.content.is_empty() {
-                    // Non-svg formats (mermaid/katex/html_fragment) render as text until
-                    // the WebView2 composition layer hosts their JS layout engines.
-                    painter.text_with_streaming_style_locale(&patch.content, rect, text_color, opacity, streaming, patch_text_style(patch), patch_locale(patch));
-                }
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+                // L1-only rich components never render a silent L0 fallback here.
+                // The IPC rich-component gate returns an explicit error when the host is not live.
             }
 
         }
@@ -3975,6 +3964,12 @@ mod platform {
             op: PaintOperation,
             image_payload: Option<ImagePayload>,
         ) -> Result<(), String> {
+            // Issue #237: rich L1-only components must never silently fall back to a
+            // degraded L0 Direct2D drawing. Fail loudly through the RPC error channel.
+            if let Some(message) = l1_rich_component_gate_error(&op) {
+                tracing::error!("{message}");
+                return Err(message);
+            }
             // Enqueue-and-return (issue #108): the IPC ack must not block the caller on a
             // paint ACK from the overlay thread. Ordering is preserved by the command queue
             // and the overlay thread presents after draining it.

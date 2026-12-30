@@ -153,6 +153,8 @@ mod platform {
 
     /// Pick the L1 host landing page: virtual host (preferred, stable origin),
     /// file URL fallback, or transparent placeholder when assets are missing.
+    /// (Missing assets are never silently tolerated: callers log tracing::error! and
+    ///  rich paint operations are rejected with that path/reason.)
     fn l1_host_landing_url(
         host_dir: Option<&std::path::Path>,
         virtual_host_available: bool,
@@ -169,6 +171,42 @@ mod platform {
         }
     }
 
+
+    /// Resolve the bundled L1 host directory beside the executable.
+    pub fn resolve_l1_host_dir(exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let dir = exe_dir.join("assets").join("l1-host");
+        if dir.join("index.html").is_file() { Some(dir) } else { None }
+    }
+
+    fn l1_host_unavailable_reason_for(exe_dir: Option<&std::path::Path>) -> String {
+        match exe_dir {
+            Some(dir) => {
+                let index = dir.join("assets").join("l1-host").join("index.html");
+                if index.is_file() {
+                    format!(
+                        "L1 WebView2 host is not ready (PAGE_READY=false): host page {} is present but initialization did not complete or failed",
+                        index.display()
+                    )
+                } else {
+                    format!(
+                        "L1 host assets missing: {} not found (expected assets/l1-host beside win-layer1.exe; deploy index.html, host.js, host.css and vendor/*)",
+                        index.display()
+                    )
+                }
+            }
+            None => "L1 WebView2 host is not ready (PAGE_READY=false): current executable directory is unavailable".to_string(),
+        }
+    }
+
+    /// Fail-loudly diagnostic for rich L1 components: None while the host page is live,
+    /// otherwise a concrete reason incl. the actual expected index.html lookup path.
+    pub fn l1_host_unavailable_reason() -> Option<String> {
+        if is_live() { return None; }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+        Some(l1_host_unavailable_reason_for(exe_dir.as_deref()))
+    }
     /// host_ready.capabilities gate for the shared-buffer path.
     fn host_ready_advertises_shared_buffer(value: &serde_json::Value) -> bool {
         value
@@ -1305,10 +1343,18 @@ mod platform {
             // origin for CSP/storage. Fall back to the legacy file:/// URL when the
             // mapping API is unavailable and to a transparent placeholder when assets
             // are absent.
-            let host_dir = std::env::current_exe()
+            let exe_dir = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|p| p.join("assets").join("l1-host")))
-                .filter(|dir| dir.join("index.html").is_file());
+                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+            let host_dir = exe_dir.as_deref().and_then(resolve_l1_host_dir);
+            if host_dir.is_none() {
+                let looked_for = exe_dir.as_deref()
+                    .map(|dir| dir.join("assets").join("l1-host").join("index.html").display().to_string())
+                    .unwrap_or_else(|| "<current_exe unavailable>\\assets\\l1-host\\index.html".to_string());
+                tracing::error!(
+                    "L1 host page missing at {looked_for}; rich components (KaTeX/Quiz/Diagram/interactive cards) will fail loudly instead of falling back to L0",
+                );
+            }
             let mut virtual_host_available = false;
             if let Some(dir) = host_dir.as_deref() {
                 match webview.cast::<ICoreWebView2_3>() {
@@ -2406,11 +2452,39 @@ mod platform {
             let empty = tempfile::tempdir().unwrap();
             assert_eq!(l1_host_landing_url(Some(empty.path()), true), L1_HOST_PLACEHOLDER_URL);
         }
+
+        #[test]
+        fn resolve_l1_host_dir_requires_index_beside_the_executable() {
+            let root = tempfile::tempdir().unwrap();
+            assert!(resolve_l1_host_dir(root.path()).is_none());
+            let host = root.path().join("assets").join("l1-host");
+            std::fs::create_dir_all(&host).unwrap();
+            std::fs::write(host.join("host.js"), "// host").unwrap();
+            assert!(resolve_l1_host_dir(root.path()).is_none(), "index.html is the readiness sentinel");
+            std::fs::write(host.join("host.css"), "").unwrap();
+            std::fs::write(host.join("index.html"), "<html></html>").unwrap();
+            assert_eq!(resolve_l1_host_dir(root.path()), Some(host));
+        }
+
+        #[test]
+        fn l1_host_unavailable_reason_includes_lookup_path_and_distinguishes_missing_vs_not_ready() {
+            let root = tempfile::tempdir().unwrap();
+            let expected_index = root.path().join("assets").join("l1-host").join("index.html");
+            let missing = l1_host_unavailable_reason_for(Some(root.path()));
+            assert!(missing.contains(&expected_index.display().to_string()), "missing path must be explicit: {missing}");
+            assert!(missing.contains("missing"), "{missing}");
+            std::fs::create_dir_all(expected_index.parent().unwrap()).unwrap();
+            std::fs::write(&expected_index, "<html></html>").unwrap();
+            let not_ready = l1_host_unavailable_reason_for(Some(root.path()));
+            assert!(not_ready.contains(&expected_index.display().to_string()), "not-ready path must be explicit: {not_ready}");
+            assert!(not_ready.contains("PAGE_READY"), "{not_ready}");
+            assert!(l1_host_unavailable_reason_for(None).contains("current executable"));
+        }
     }
 }
 
 #[cfg(windows)]
-pub use platform::{critical_fallback_count, hit_test, is_live, l1_clear_owned, l1_owns_id, l1_register, l1_unregister, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
+pub use platform::{critical_fallback_count, hit_test, is_live, l1_clear_owned, l1_host_unavailable_reason, l1_owns_id, l1_register, l1_unregister, resolve_l1_host_dir, mouse_forward_drop_count, outbox_drop_count, pump_outbox, queue_json, queue_json_classified, queue_static_json, queue_static_json_classified, queue_mouse_forward, queue_mouse_forward_wheel, resize_bounds, set_visible, try_create, WebView2Layer};
 
 #[cfg(all(windows, test))]
 pub(crate) use platform::{debug_clear_outbox_for_tests, debug_set_live, debug_take_outbox_json_for_tests, OUTBOX_CAPACITY_FOR_TESTS};
@@ -2454,6 +2528,17 @@ pub fn resize_bounds(_width: i32, _height: i32) {}
 pub fn is_live() -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn resolve_l1_host_dir(_exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn l1_host_unavailable_reason() -> Option<String> {
+    Some("L1 WebView2 host components require Windows; the host page is unavailable".to_string())
+}
+
 
 #[cfg(not(windows))]
 pub fn mouse_forward_drop_count() -> u64 {
