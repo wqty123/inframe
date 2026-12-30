@@ -79,6 +79,7 @@ struct BltScratch {
 #[cfg(windows)]
 impl BltScratch {
     fn create(width: u32, height: u32) -> Result<Self, String> {
+        validate_roi(width, height)?;
         // SAFETY: every handle is checked, and partially created handles are
         // released before an error is returned.
         unsafe {
@@ -147,7 +148,9 @@ impl BltScratch {
         width: u32,
         height: u32,
     ) -> Result<BgraFrame, String> {
-        debug_assert!(width <= self.width && height <= self.height);
+        if width == 0 || height == 0 || width > self.width || height > self.height {
+            return Err("bitblt ROI exceeds the scratch capacity".into());
+        }
         // SAFETY: the DIB section stays selected in `self.mem_dc` for the
         // lifetime of `self`, and `bits` points to its storage. GdiFlush makes
         // the BitBlt writes visible before the CPU reads them.
@@ -175,7 +178,7 @@ impl BltScratch {
             Ok(BgraFrame {
                 width,
                 height,
-                bgra: extract_roi(src, self.width, width, height),
+                bgra: extract_roi(src, self.width, width, height)?,
             })
         }
     }
@@ -199,11 +202,32 @@ impl Drop for BltScratch {
 /// the fourth byte undefined, so alpha is forced opaque just like the old
 /// GetDIBits path did for WGC-compatible bgra8 consumers.
 #[cfg(windows)]
-fn extract_roi(src: &[u8], capacity_width: u32, width: u32, height: u32) -> Vec<u8> {
-    let stride = capacity_width as usize * 4;
-    let row_bytes = width as usize * 4;
-    debug_assert!(src.len() >= stride * height as usize);
-    let mut bgra = vec![0u8; row_bytes * height as usize];
+fn extract_roi(
+    src: &[u8],
+    capacity_width: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    validate_roi(width, height)?;
+    if capacity_width < width || capacity_width > MAX_ROI_DIM {
+        return Err("invalid bitblt capacity width for ROI".into());
+    }
+    let Some(stride) = (capacity_width as usize).checked_mul(4) else {
+        return Err("bitblt stride overflow".into());
+    };
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return Err("bitblt row size overflow".into());
+    };
+    let Some(required_src) = stride.checked_mul(height as usize) else {
+        return Err("bitblt source size overflow".into());
+    };
+    if src.len() < required_src {
+        return Err("bitblt source buffer is too short for its stride/height".into());
+    }
+    let Some(out_len) = row_bytes.checked_mul(height as usize) else {
+        return Err("bitblt output size overflow".into());
+    };
+    let mut bgra = vec![0u8; out_len];
     for row in 0..height as usize {
         let src_start = row * stride;
         let dst_start = row * row_bytes;
@@ -212,7 +236,7 @@ fn extract_roi(src: &[u8], capacity_width: u32, width: u32, height: u32) -> Vec<
     for px in bgra.chunks_exact_mut(4) {
         px[3] = 255;
     }
-    bgra
+    Ok(bgra)
 }
 
 #[cfg(windows)]
@@ -230,6 +254,7 @@ impl BltCache {
     /// or equal ROI reuses the existing DIB; a larger one drops (and thereby
     /// frees) the old DC + DIB section before allocating the new capacity.
     fn prepare(&mut self, width: u32, height: u32) -> Result<&BltScratch, String> {
+        validate_roi(width, height)?;
         let needs_rebuild = match &self.scratch {
             Some(scratch) => width > scratch.width || height > scratch.height,
             None => true,
@@ -257,6 +282,12 @@ fn capture_from_dc(
     width: u32,
     height: u32,
 ) -> Result<BgraFrame, String> {
+    validate_roi(width, height)?;
+    let width_i32 = width as i32;
+    let height_i32 = height as i32;
+    if x.checked_add(width_i32).is_none() || y.checked_add(height_i32).is_none() {
+        return Err("invalid bitblt ROI origin overflow".into());
+    }
     BLT_CACHE.with(|cache| {
         let mut cache = cache
             .try_borrow_mut()
@@ -335,7 +366,7 @@ mod tests {
             }
         }
 
-        let out = extract_roi(&src, cap_w, 3, 2);
+        let out = extract_roi(&src, cap_w, 3, 2).expect("valid ROI crop");
         assert_eq!(out.len(), 3 * 2 * 4);
         for y in 0..2u32 {
             for x in 0..3u32 {
@@ -399,6 +430,10 @@ mod tests {
         };
         fill_pattern(&source);
 
+        assert!(source.capture(source.mem_dc, 0, 0, 9, 1).is_err());
+        assert!(source.capture(source.mem_dc, 0, 0, 0, 1).is_err());
+        assert!(capture_from_dc(source.mem_dc, i32::MAX, 0, 2, 2).is_err());
+        assert!(capture_from_dc(source.mem_dc, 0, 0, 0, 2).is_err());
         let full = capture_from_dc(source.mem_dc, 0, 0, 8, 6).expect("full capture");
         assert_eq!((full.width, full.height), (8, 6));
         assert_eq!(full.bgra.len(), 8 * 6 * 4);
@@ -425,5 +460,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn round106_extract_roi_rejects_short_source_bad_stride_and_invalid_geometry() {
+        let src = vec![0u8; 5 * 3 * 4];
+        for (len, cap, width, height) in [
+            (39, 5, 3, 2), (60, 0, 1, 1), (60, 5, 0, 1), (60, 5, 1, 0),
+            (60, 5, 6, 1), (60, 8193, 1, 1),
+        ] {
+            assert!(
+                extract_roi(&src[..len], cap, width, height).is_err(),
+                "len={len} cap={cap} width={width} height={height}"
+            );
+        }
+        let out = extract_roi(&src, 5, 3, 2).expect("valid crop");
+        assert_eq!(out.len(), 3 * 2 * 4);
+        assert!(out.chunks_exact(4).all(|px| px[3] == 255));
+
+        let mut cache = BltCache::new();
+        assert!(cache.prepare(0, 1).is_err());
+        assert!(cache.prepare(1, 0).is_err());
+        assert!(cache.prepare(8193, 1).is_err());
+        assert!(cache.prepare(1, 8193).is_err());
+        assert!(bitblt_roi(0, 0, 0, 1).is_err());
+        assert!(bitblt_roi(i32::MAX, 0, 2, 2).is_err());
+        assert!(bitblt_roi(0, i32::MAX, 2, 2).is_err());
     }
 }
