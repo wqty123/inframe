@@ -505,7 +505,7 @@ mod platform {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::Duration;
     use uiautomation::{
         types::ElementMode, types::Handle as UiaHandle, types::Point as UiaPoint, types::TreeScope,
@@ -1191,15 +1191,19 @@ mod platform {
             let follow_shared = shared.clone();
             let follow_stop = Arc::new(AtomicBool::new(false));
             let follow_stop_thread = follow_stop.clone();
-            let follow_join = std::thread::spawn(move || {
-                monitor_follow_loop(follow_shared, follow_stop_thread)
-            });
+            let follow_join = std::thread::Builder::new()
+                .name("sense-monitor-follow".into())
+                .spawn(move || monitor_follow_loop(follow_shared, follow_stop_thread))
+                .map_err(|err| format!("monitor follow thread spawn failed: {err}"))?;
             // Background OCR worker (issue #93): recognize on the latest hot snapshot and
             // publish words into an ArcSwap so observe never blocks on WinRT OCR.
             let ocr_stop = Arc::new(AtomicBool::new(false));
             let ocr_stop_thread = ocr_stop.clone();
             let ocr_shared = shared.clone();
-            let ocr_join = std::thread::spawn(move || ocr_worker_loop(ocr_shared, ocr_stop_thread));
+            let ocr_join = std::thread::Builder::new()
+                .name("sense-ocr".into())
+                .spawn(move || ocr_worker_loop(ocr_shared, ocr_stop_thread))
+                .map_err(|err| format!("OCR worker thread spawn failed: {err}"))?;
             let hotkey_events = Arc::new(Mutex::new(Vec::new()));
             let hotkey_stop = Arc::new(AtomicBool::new(false));
             let hotkey_thread_id = Arc::new(AtomicU32::new(0));
@@ -1783,7 +1787,9 @@ mod platform {
         thread_id_out: Arc<AtomicU32>,
     ) -> Result<JoinHandle<()>, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let join = thread::spawn(move || {
+        let join = std::thread::Builder::new()
+            .name("sense-hotkeys".into())
+            .spawn(move || {
             let manager = match GlobalHotKeyManager::new() {
                 Ok(manager) => manager,
                 Err(err) => {
@@ -1859,7 +1865,8 @@ mod platform {
                 }
             }
             thread_id_out.store(0, Ordering::SeqCst);
-        });
+        })
+        .map_err(|err| format!("hotkey thread spawn failed: {err}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(join),
             Ok(Err(err)) => {

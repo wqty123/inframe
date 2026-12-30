@@ -2319,7 +2319,7 @@ mod platform {
     use super::*;
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use std::thread::JoinHandle;
     use std::time::Duration;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -3972,7 +3972,10 @@ mod platform {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
             let thread_id = Arc::new(AtomicU32::new(0));
             let thread_id_clone = thread_id.clone();
-            let join = thread::spawn(move || overlay_thread(rx, ready_tx, thread_id_clone));
+            let join = std::thread::Builder::new()
+                .name("inframe-overlay".into())
+                .spawn(move || overlay_thread(rx, ready_tx, thread_id_clone))
+                .map_err(|err| format!("overlay thread spawn failed: {err}"))?;
             match ready_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(())) => Ok(Self {
                     sender: OverlayCommandSender { tx, thread_id },
