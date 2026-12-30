@@ -211,12 +211,46 @@ pub const QUIZ_ROW_H: f32 = 28.0;
 pub const QUIZ_ROW_GAP: f32 = 4.0;
 
 pub fn quiz_option_row_rect(card: &crate::protocol::Rect, index: usize) -> crate::protocol::Rect {
-    crate::protocol::Rect {
-        x: card.x + QUIZ_PAD as i32,
-        y: card.y + (QUIZ_PAD + QUIZ_QUESTION_H + index as f32 * (QUIZ_ROW_H + QUIZ_ROW_GAP)) as i32,
-        width: card.width - (QUIZ_PAD * 2.0) as i32,
-        height: QUIZ_ROW_H as i32,
+    let empty = crate::protocol::Rect {
+        x: card.x,
+        y: card.y,
+        width: 0,
+        height: 0,
+    };
+    if card.width <= 0 || card.height <= 0 {
+        return empty;
     }
+    let Ok(index) = i64::try_from(index) else {
+        return empty;
+    };
+    // i64/checked: a bad card rect or huge option index must not overflow the
+    // layout math or create a hit region outside i32 coordinates.
+    let Some(offset) = index
+        .checked_mul(i64::from((QUIZ_ROW_H + QUIZ_ROW_GAP) as i32))
+        .and_then(|v| v.checked_add(i64::from((QUIZ_PAD + QUIZ_QUESTION_H) as i32)))
+    else {
+        return empty;
+    };
+    let Some(x) = i64::from(card.x).checked_add(i64::from(QUIZ_PAD as i32)) else {
+        return empty;
+    };
+    let Some(y) = i64::from(card.y).checked_add(offset) else {
+        return empty;
+    };
+    let width = i64::from(card.width) - i64::from((QUIZ_PAD * 2.0) as i32);
+    let height = i64::from(QUIZ_ROW_H as i32);
+    if width <= 0
+        || height <= 0
+        || width > i64::from(i32::MAX)
+        || x.checked_add(width).is_none_or(|right| right > i64::from(i32::MAX))
+        || y.checked_add(height).is_none_or(|bottom| bottom > i64::from(i32::MAX))
+    {
+        return empty;
+    }
+    let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+        return empty;
+    };
+    crate::protocol::Rect { x, y, width: width as i32, height: height as i32 }
 }
 
 /// Refresh the hit regions from the currently rendered quiz patches. Called by the
@@ -229,14 +263,22 @@ pub fn sync_quiz_regions(quiz_patches: &[(String, crate::protocol::Rect, Vec<(St
         for (patch_id, rect, options, _multi) in quiz_patches {
             for (option_id, index) in options {
                 let row = quiz_option_row_rect(rect, *index);
+                if row.width <= 0 || row.height <= 0 {
+                    continue;
+                }
+                let (Some(right), Some(bottom)) =
+                    (row.x.checked_add(row.width), row.y.checked_add(row.height))
+                else {
+                    continue;
+                };
                 reg.regions.push(QuizHitRegion {
                     patch_id: patch_id.clone(),
                     option_id: option_id.clone(),
                     rect: windows::Win32::Foundation::RECT {
                         left: row.x,
                         top: row.y,
-                        right: row.x + row.width,
-                        bottom: row.y + row.height,
+                        right,
+                        bottom,
                     },
                 });
             }
@@ -741,21 +783,40 @@ pub fn prune_expired(patches: &mut Vec<OverlayPatch>, now: u64) {
     });
 }
 
-pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let right = (a.x + a.width).min(b.x + b.width);
-    let bottom = (a.y + a.height).min(b.y + b.height);
-    if right > x && bottom > y {
-        Some(Rect {
-            x,
-            y,
-            width: right - x,
-            height: bottom - y,
-        })
-    } else {
-        None
+fn rect_right_i64(r: Rect) -> i64 {
+    i64::from(r.x) + i64::from(r.width)
+}
+
+fn rect_bottom_i64(r: Rect) -> i64 {
+    i64::from(r.y) + i64::from(r.height)
+}
+
+fn rect_from_i64(x: i64, y: i64, width: i64, height: i64) -> Option<Rect> {
+    if width <= 0 || height <= 0 || width > i64::from(i32::MAX) || height > i64::from(i32::MAX) {
+        return None;
     }
+    Some(Rect {
+        x: i32::try_from(x).ok()?,
+        y: i32::try_from(y).ok()?,
+        width: width as i32,
+        height: height as i32,
+    })
+}
+
+pub fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
+        return None;
+    }
+    // i64 edges: extreme negative origins plus positive extents must not
+    // overflow i32 before the overlap check.
+    let x = i64::from(a.x).max(i64::from(b.x));
+    let y = i64::from(a.y).max(i64::from(b.y));
+    let right = rect_right_i64(a).min(rect_right_i64(b));
+    let bottom = rect_bottom_i64(a).min(rect_bottom_i64(b));
+    if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
+        return None;
+    }
+    rect_from_i64(x, y, right - x, bottom - y)
 }
 
 /// Subtract one rectangle from another, returning up to four non-overlapping rectangles.
@@ -764,41 +825,36 @@ pub fn subtract_rect(base: Rect, cut: Rect) -> Vec<Rect> {
         return vec![base];
     };
     let mut out = Vec::with_capacity(4);
-    let base_right = base.x + base.width;
-    let base_bottom = base.y + base.height;
-    let cut_right = intersection.x + intersection.width;
-    let cut_bottom = intersection.y + intersection.height;
-    if intersection.y > base.y {
-        out.push(Rect {
-            x: base.x,
-            y: base.y,
-            width: base.width,
-            height: intersection.y - base.y,
-        });
+    let base_right = rect_right_i64(base);
+    let base_bottom = rect_bottom_i64(base);
+    let cut_right = rect_right_i64(intersection);
+    let cut_bottom = rect_bottom_i64(intersection);
+    let mut push = |x: i64, y: i64, width: i64, height: i64| {
+        if let Some(piece) = rect_from_i64(x, y, width, height) {
+            out.push(piece);
+        }
+    };
+    if i64::from(intersection.y) > i64::from(base.y) {
+        push(
+            i64::from(base.x),
+            i64::from(base.y),
+            i64::from(base.width),
+            i64::from(intersection.y) - i64::from(base.y),
+        );
     }
     if cut_bottom < base_bottom {
-        out.push(Rect {
-            x: base.x,
-            y: cut_bottom,
-            width: base.width,
-            height: base_bottom - cut_bottom,
-        });
+        push(i64::from(base.x), cut_bottom, i64::from(base.width), base_bottom - cut_bottom);
     }
-    if intersection.x > base.x {
-        out.push(Rect {
-            x: base.x,
-            y: intersection.y,
-            width: intersection.x - base.x,
-            height: intersection.height,
-        });
+    if i64::from(intersection.x) > i64::from(base.x) {
+        push(
+            i64::from(base.x),
+            i64::from(intersection.y),
+            i64::from(intersection.x) - i64::from(base.x),
+            i64::from(intersection.height),
+        );
     }
     if cut_right < base_right {
-        out.push(Rect {
-            x: cut_right,
-            y: intersection.y,
-            width: base_right - cut_right,
-            height: intersection.height,
-        });
+        push(cut_right, i64::from(intersection.y), base_right - cut_right, i64::from(intersection.height));
     }
     out
 }
@@ -823,7 +879,10 @@ pub fn scroll_delta_px(
     let viewport = viewport_px as f32;
     let content_px = viewport * 100.0 / view_size_percent;
     let scrollable_px = (content_px - viewport).max(0.0);
-    (current_ratio - anchor_ratio) * scrollable_px
+    let delta = (current_ratio - anchor_ratio) * scrollable_px;
+    // Tiny positive view percentages can overflow content_px to infinity; a
+    // non-finite travel estimate must degrade to no scroll, never reach a cast.
+    if delta.is_finite() { delta } else { 0.0 }
 }
 
 // ---- Free drag: component_moved (issue #99) ----
@@ -879,51 +938,92 @@ fn take_pending_component_moves() -> Vec<PendingComponentMove> {
         .unwrap_or_default()
 }
 
-/// Convert a `PaintAnchor` into host-client pixel coordinates. Normalized anchors are
+/// Round the float result only if it is finite and representable as i32; the
+/// raw as-i32 cast silently saturated NaN/oversized values.
+fn finite_round_i32(value: f32) -> Option<i32> {
+    if !value.is_finite() {
+        return None;
+    }
+    let rounded = value.round();
+    let widened = f64::from(rounded);
+    if widened < f64::from(i32::MIN) || widened > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(rounded as i32)
+}
+
+fn checked_anchor_client_rect(
+    anchor: &PaintAnchor,
+    client_width: i32,
+    client_height: i32,
+) -> Option<(f32, f32, f32, f32)> {
+    let r = anchor.rect;
+    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+        return None;
+    }
+    if r.width < 0.0 || r.height < 0.0 {
+        return None;
+    }
+    let (x, y, width, height) = match anchor.coordinate_space {
+        crate::protocol::AnchorCoordinateSpace::ClientPixels => (r.x, r.y, r.width, r.height),
+        crate::protocol::AnchorCoordinateSpace::ClientNormalized => {
+            let cw = client_width.max(0) as f32;
+            let ch = client_height.max(0) as f32;
+            (r.x * cw, r.y * ch, r.width * cw, r.height * ch)
+        }
+    };
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite()
+        || width < 0.0 || height < 0.0
+    {
+        return None;
+    }
+    Some((x, y, width, height))
+}
+
+/// Convert a PaintAnchor into host-client pixel coordinates. Normalized anchors are
 /// scaled by the live client size; a zero-sized host degrades to zero instead of
-/// dividing by zero (issue #99).
+/// dividing by zero (issue #99). Malformed/non-finite anchors degrade to zero.
+#[allow(dead_code)] // compatibility wrapper for pure-geometry tests
 fn anchor_client_rect(
     anchor: &PaintAnchor,
     client_width: i32,
     client_height: i32,
 ) -> (f32, f32, f32, f32) {
-    match anchor.coordinate_space {
-        crate::protocol::AnchorCoordinateSpace::ClientPixels => (
-            anchor.rect.x,
-            anchor.rect.y,
-            anchor.rect.width,
-            anchor.rect.height,
-        ),
-        crate::protocol::AnchorCoordinateSpace::ClientNormalized => {
-            let width = client_width.max(0) as f32;
-            let height = client_height.max(0) as f32;
-            (
-                anchor.rect.x * width,
-                anchor.rect.y * height,
-                anchor.rect.width * width,
-                anchor.rect.height * height,
-            )
-        }
-    }
+    checked_anchor_client_rect(anchor, client_width, client_height)
+        .unwrap_or((0.0, 0.0, 0.0, 0.0))
 }
 
-/// Pure anchor → physical screen rect resolution (issue #99). `client` is the host
-/// client area in physical screen pixels and `scroll_dx`/`scroll_dy` are the content
-/// pixels scrolled since the anchor baseline (`scroll_delta_px`). Host-API-free so the
-/// drag/scroll geometry can be unit-tested.
+/// Pure anchor -> physical screen rect resolution (issue #99). client is the host
+/// client area in physical screen pixels and scroll_dx/scroll_dy are the content
+/// pixels scrolled since the anchor baseline (scroll_delta_px). Host-API-free so the
+/// drag/scroll geometry can be unit-tested. Invalid/non-finite geometry returns an
+/// empty rect at the client origin instead of panicking or saturating.
 fn resolve_anchor_screen_rect(
     anchor: &PaintAnchor,
     client: Rect,
     scroll_dx: f32,
     scroll_dy: f32,
 ) -> Rect {
-    let (x, y, width, height) = anchor_client_rect(anchor, client.width, client.height);
-    Rect {
-        x: client.x + (x - scroll_dx).round() as i32,
-        y: client.y + (y - scroll_dy).round() as i32,
-        width: width.round().max(0.0) as i32,
-        height: height.round().max(0.0) as i32,
+    let empty = Rect { x: client.x, y: client.y, width: 0, height: 0 };
+    let Some((x, y, width, height)) =
+        checked_anchor_client_rect(anchor, client.width, client.height)
+    else {
+        return empty;
+    };
+    if !scroll_dx.is_finite() || !scroll_dy.is_finite() {
+        return empty;
     }
+    let (Some(rx), Some(ry)) = (finite_round_i32(x - scroll_dx), finite_round_i32(y - scroll_dy))
+    else {
+        return empty;
+    };
+    let (Some(rw), Some(rh)) = (finite_round_i32(width), finite_round_i32(height)) else {
+        return empty;
+    };
+    let (Some(sx), Some(sy)) = (client.x.checked_add(rx), client.y.checked_add(ry)) else {
+        return empty;
+    };
+    Rect { x: sx, y: sy, width: rw.max(0), height: rh.max(0) }
 }
 
 /// Apply one drag delta to a patch's written geometry (issue #99).
@@ -954,17 +1054,31 @@ fn shift_patch_for_move(
     };
     match anchor.coordinate_space {
         crate::protocol::AnchorCoordinateSpace::ClientPixels => {
-            anchor.rect.x += dx as f32;
-            anchor.rect.y += dy as f32;
-            patch.rect = fallback;
-            true
+            let nx = anchor.rect.x + dx as f32;
+            let ny = anchor.rect.y + dy as f32;
+            if nx.is_finite() && ny.is_finite() {
+                anchor.rect.x = nx;
+                anchor.rect.y = ny;
+                patch.rect = fallback;
+                true
+            } else {
+                patch.rect = fallback;
+                false
+            }
         }
         crate::protocol::AnchorCoordinateSpace::ClientNormalized => match client_size {
             Some((width, height)) if width > 0 && height > 0 => {
-                anchor.rect.x += dx as f32 / width as f32;
-                anchor.rect.y += dy as f32 / height as f32;
-                patch.rect = fallback;
-                true
+                let nx = anchor.rect.x + dx as f32 / width as f32;
+                let ny = anchor.rect.y + dy as f32 / height as f32;
+                if nx.is_finite() && ny.is_finite() {
+                    anchor.rect.x = nx;
+                    anchor.rect.y = ny;
+                    patch.rect = fallback;
+                    true
+                } else {
+                    patch.rect = fallback;
+                    false
+                }
             }
             _ => {
                 // Without a live client size there is no faithful normalized-space
@@ -1975,6 +2089,81 @@ mod tests {
         assert_eq!(patches.iter().find(|p| p.id == "s").unwrap().font_italic, Some(true));
     }
 
+    #[test]
+    fn round108_rect_edge_math_is_i64_checked_no_panic() {
+        let a = Rect { x: i32::MAX - 1, y: 0, width: 1, height: 1 };
+        let b = Rect { x: i32::MAX, y: 0, width: 1, height: 1 };
+        assert_eq!(intersect_rect(a, b), None);
+        let a2 = Rect { x: i32::MAX - 1, y: 0, width: 2, height: 1 };
+        assert_eq!(intersect_rect(a2, b), None, "intersection beyond i32 edge is rejected");
+        let neg = Rect { x: i32::MIN, y: i32::MIN, width: i32::MAX, height: i32::MAX };
+        assert_eq!(intersect_rect(neg, neg), Some(neg));
+        let base = Rect { x: 0, y: 0, width: 10, height: 10 };
+        let far_cut = Rect { x: i32::MAX, y: 0, width: 1, height: 1 };
+        assert_eq!(subtract_rect(base, far_cut), vec![base]);
+        assert_eq!(subtract_rect(far_cut, base), vec![far_cut]);
+        assert_eq!(intersect_rect(Rect { x: 1, y: 1, width: 0, height: 5 }, base), None);
+    }
+
+    #[test]
+    fn round108_quiz_row_and_hit_rect_geometry_reject_invalid_cards_and_overflow() {
+        let card = Rect { x: 100, y: 200, width: 300, height: 400 };
+        assert_eq!(quiz_option_row_rect(&card, 0), Rect { x: 110, y: 236, width: 280, height: 28 });
+        assert_eq!(quiz_option_row_rect(&card, 3), Rect { x: 110, y: 332, width: 280, height: 28 });
+        for bad in [
+            Rect { x: 0, y: 0, width: 20, height: 100 }, Rect { x: 0, y: 0, width: 0, height: 100 },
+            Rect { x: 0, y: 0, width: 100, height: -1 }, Rect { x: i32::MAX, y: 0, width: 100, height: 100 },
+            Rect { x: 0, y: i32::MAX, width: 100, height: 100 },
+        ] {
+            let row = quiz_option_row_rect(&bad, 0);
+            assert!(row.width <= 0 || row.height <= 0, "bad card {bad:?} -> {row:?}");
+        }
+        assert_eq!(quiz_option_row_rect(&card, usize::MAX).width, 0);
+        let zero = quiz_option_row_rect(&(Rect { x: 0, y: 0, width: 0, height: 10 }), 2);
+        assert_eq!((zero.width, zero.height), (0, 0));
+    }
+
+    #[test]
+    fn round108_scroll_and_opacity_reject_nonfinite_and_clamp_rangeless_values() {
+        assert_eq!(scroll_delta_px(f32::NAN, 0.5, 50.0, 600), 0.0);
+        assert_eq!(scroll_delta_px(0.5, f32::INFINITY, 50.0, 600), 0.0);
+        assert_eq!(scroll_delta_px(0.25, 0.75, f32::MIN_POSITIVE, 600), 0.0);
+        assert_eq!(scroll_delta_px(-f32::MAX, f32::MAX, 50.0, 600), 0.0);
+        assert_eq!(scroll_delta_px(0.25, 0.75, 50.0, 600), 300.0);
+
+        let base = patch_from_upsert(
+            "op-bound".into(), Rect { x: 0, y: 0, width: 10, height: 10 },
+            OverlayPatchKind::Text, "x".into(), None, None, None, None, None, None, None, None,
+        );
+        let mut v = base.clone(); v.opacity = Some(0.25); assert_eq!(effective_patch_opacity(&v), 0.25);
+        let mut v = base.clone(); v.opacity = Some(-0.5); assert_eq!(effective_patch_opacity(&v), 0.0);
+        let mut v = base.clone(); v.opacity = Some(1.5); assert_eq!(effective_patch_opacity(&v), 1.0);
+        let mut v = base.clone(); v.opacity = Some(f32::NAN); assert_eq!(effective_patch_opacity(&v), 1.0);
+        let mut v = base.clone(); v.opacity = Some(f32::INFINITY); assert_eq!(effective_patch_opacity(&v), 1.0);
+        let mut v = base; v.opacity = Some(f32::NEG_INFINITY); assert_eq!(effective_patch_opacity(&v), 1.0);
+    }
+
+    #[test]
+    fn round108_anchor_scaling_rejects_nonfinite_and_overflow() {
+        use crate::protocol::{AnchorCoordinateSpace, AnchoredRect};
+        let client = Rect { x: 100, y: 200, width: 1200, height: 800 };
+        let mut anchor = PaintAnchor {
+            hwnd: 42, rect: AnchoredRect { x: 0.5, y: 0.5, width: 0.25, height: 0.25 },
+            coordinate_space: AnchorCoordinateSpace::ClientNormalized,
+            scroll_x_ratio: None, scroll_y_ratio: None,
+        };
+        assert_eq!(resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0), Rect { x: 700, y: 600, width: 300, height: 200 });
+        anchor.rect.x = f32::NAN;
+        assert_eq!(resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0), Rect { x: 100, y: 200, width: 0, height: 0 });
+        anchor.rect.x = 1.0; anchor.rect.y = 1.0; anchor.rect.width = 1e30;
+        assert_eq!(resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0).width, 0);
+        anchor.rect.width = 0.25; anchor.rect.height = 0.25;
+        assert_eq!(resolve_anchor_screen_rect(&anchor, client, f32::INFINITY, 0.0).width, 0);
+        let mut px = anchor;
+        px.coordinate_space = AnchorCoordinateSpace::ClientPixels;
+        px.rect = AnchoredRect { x: i32::MAX as f32, y: 0.0, width: 1.0, height: 1.0 };
+        assert_eq!(resolve_anchor_screen_rect(&px, client, 0.0, 0.0).width, 0);
+    }
 }
 
 #[cfg(windows)]
@@ -4142,6 +4331,9 @@ mod platform {
             let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width <= 0 || height <= 0 {
+                return Err("virtual screen metrics unavailable".into());
+            }
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(CLICK_THROUGH_EX_STYLE),
                 PCWSTR::from_raw(class_name.as_ptr()),
@@ -4311,11 +4503,20 @@ mod platform {
             if !ClientToScreen(hwnd, &mut origin).as_bool() {
                 return None;
             }
+            let width = i64::from(client.right) - i64::from(client.left);
+            let height = i64::from(client.bottom) - i64::from(client.top);
+            if width <= 0
+                || height <= 0
+                || width > i64::from(i32::MAX)
+                || height > i64::from(i32::MAX)
+            {
+                return None;
+            }
             Some(Rect {
                 x: origin.x,
                 y: origin.y,
-                width: client.right - client.left,
-                height: client.bottom - client.top,
+                width: width as i32,
+                height: height as i32,
             })
         }
     }
@@ -4412,7 +4613,7 @@ mod platform {
 
     fn resolved_leader_point(patch: &OverlayPatch, target: LeaderPoint) -> Option<(i32, i32)> {
         let Some(anchor) = patch.anchor else {
-            return Some((target.x.round() as i32, target.y.round() as i32));
+            return Some((super::finite_round_i32(target.x)?, super::finite_round_i32(target.y)?));
         };
         let client = host_client_screen_rect(anchor.hwnd)?;
         let (mut x, mut y) = match anchor.coordinate_space {
@@ -4422,6 +4623,9 @@ mod platform {
                 target.y * client.height as f32,
             ),
         };
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         if let Some(scroll) = live_scroll_state(anchor.hwnd) {
             let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
             if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
@@ -4441,19 +4645,24 @@ mod platform {
                 );
             }
         }
-        Some((client.x + x.round() as i32, client.y + y.round() as i32))
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let rx = super::finite_round_i32(x)?;
+        let ry = super::finite_round_i32(y)?;
+        Some((client.x.checked_add(rx)?, client.y.checked_add(ry)?))
     }
 
     fn union_rect(a: Rect, b: Rect) -> Rect {
-        let left = a.x.min(b.x);
-        let top = a.y.min(b.y);
-        let right = (a.x + a.width).max(b.x + b.width);
-        let bottom = (a.y + a.height).max(b.y + b.height);
+        let left = i64::from(a.x).min(i64::from(b.x));
+        let top = i64::from(a.y).min(i64::from(b.y));
+        let right = rect_right_i64(a).max(rect_right_i64(b));
+        let bottom = rect_bottom_i64(a).max(rect_bottom_i64(b));
         Rect {
-            x: left,
-            y: top,
-            width: right - left,
-            height: bottom - top,
+            x: left as i32,
+            y: top as i32,
+            width: (right - left).clamp(0, i64::from(i32::MAX)) as i32,
+            height: (bottom - top).clamp(0, i64::from(i32::MAX)) as i32,
         }
     }
 
@@ -4467,13 +4676,27 @@ mod platform {
         };
         // A diagonal leader needs its conservative bounding box inside the window region.
         // The empty pixels remain black/color-keyed transparent, while the 1px stroke is visible.
-        let start_x = patch_rect.x + patch_rect.width / 2;
-        let start_y = patch_rect.y + patch_rect.height / 2;
+        // i64: center/extents of extreme patch rects cannot overflow before clamping.
+        let start_x = i64::from(patch_rect.x) + i64::from(patch_rect.width) / 2;
+        let start_y = i64::from(patch_rect.y) + i64::from(patch_rect.height) / 2;
+        let target_x = i64::from(target_x);
+        let target_y = i64::from(target_y);
+        let line_left = start_x.min(target_x);
+        let line_top = start_y.min(target_y);
+        let line_width = (start_x - target_x)
+            .abs()
+            .saturating_add(2)
+            .min(i64::from(i32::MAX));
+        let line_height = (start_y - target_y)
+            .abs()
+            .saturating_add(2)
+            .min(i64::from(i32::MAX));
+        let clamp_i32 = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let line_bounds = Rect {
-            x: start_x.min(target_x),
-            y: start_y.min(target_y),
-            width: (start_x - target_x).abs() + 2,
-            height: (start_y - target_y).abs() + 2,
+            x: clamp_i32(line_left),
+            y: clamp_i32(line_top),
+            width: line_width as i32,
+            height: line_height as i32,
         };
         union_rect(patch_rect, line_bounds)
     }
@@ -4492,13 +4715,21 @@ mod platform {
         if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut raw) }.is_err() {
             return None;
         }
-        let rect = Rect {
+        let width = i64::from(raw.right) - i64::from(raw.left);
+        let height = i64::from(raw.bottom) - i64::from(raw.top);
+        if width <= 0
+            || height <= 0
+            || width > i64::from(i32::MAX)
+            || height > i64::from(i32::MAX)
+        {
+            return None;
+        }
+        Some(Rect {
             x: raw.left,
             y: raw.top,
-            width: raw.right - raw.left,
-            height: raw.bottom - raw.top,
-        };
-        (rect.width > 0 && rect.height > 0).then_some(rect)
+            width: width as i32,
+            height: height as i32,
+        })
     }
 
     fn top_level_occluders(target: HWND, overlay: HWND) -> Vec<Rect> {
@@ -4592,14 +4823,21 @@ mod platform {
         if rect.width <= 0 || rect.height <= 0 {
             return;
         }
-        let part = unsafe {
-            CreateRectRgn(
-                rect.x - origin_x,
-                rect.y - origin_y,
-                rect.x - origin_x + rect.width,
-                rect.y - origin_y + rect.height,
-            )
+        // i64: region coordinates near the i32 limits must not overflow during
+        // origin translation. Unrepresentable/tiny regions are skipped.
+        let left = i64::from(rect.x) - i64::from(origin_x);
+        let top = i64::from(rect.y) - i64::from(origin_y);
+        let right = left + i64::from(rect.width);
+        let bottom = top + i64::from(rect.height);
+        let (Ok(left), Ok(top), Ok(right), Ok(bottom)) = (
+            i32::try_from(left),
+            i32::try_from(top),
+            i32::try_from(right),
+            i32::try_from(bottom),
+        ) else {
+            return;
         };
+        let part = unsafe { CreateRectRgn(left, top, right, bottom) };
         if part.is_invalid() {
             return;
         }
@@ -5198,6 +5436,51 @@ mod platform {
             assert_eq!(totals.retire, 1);
             assert_eq!(totals.passthrough, 3);
             assert_eq!(totals.trim_hidden, 2);
+        }
+    }
+
+    #[cfg(test)]
+    mod round108_geometry_guard_tests {
+        use super::*;
+
+        fn geometry_patch(rect: Rect, leader_to: Option<LeaderPoint>) -> OverlayPatch {
+            let patch = patch_from_upsert(
+                "geometry".into(), rect, OverlayPatchKind::Text, "x".into(),
+                None, None, None, None, None, leader_to, None, None,
+            );
+            patch
+        }
+
+        #[test]
+        fn round108_leader_bounds_extreme_coordinates_are_checked_no_panic() {
+            let mut patch = geometry_patch(
+                Rect { x: i32::MAX - 100, y: i32::MAX - 5, width: 100, height: 10 },
+                Some(LeaderPoint { x: i32::MIN as f32, y: i32::MIN as f32 }),
+            );
+            patch.leader_to = Some(LeaderPoint { x: i32::MIN as f32, y: i32::MIN as f32 });
+            let bounds = leader_aware_patch_bounds(&patch);
+            assert!(bounds.width > 0 && bounds.height > 0);
+            assert!(bounds.width <= i32::MAX && bounds.height <= i32::MAX);
+            assert_eq!(resolved_leader_point(&patch, LeaderPoint { x: f32::NAN, y: 0.0 }), None);
+            assert_eq!(leader_aware_patch_bounds(&geometry_patch(
+                Rect { x: 10, y: 20, width: 30, height: 40 },
+                None,
+            )), Rect { x: 10, y: 20, width: 30, height: 40 });
+        }
+
+        #[test]
+        fn round108_region_translation_skips_overflowing_coordinates() {
+            let mut region = None;
+            combine_rect_into_region(
+                &mut region,
+                Rect { x: i32::MIN, y: 0, width: 10, height: 10 },
+                i32::MAX,
+                0,
+            );
+            assert!(region.is_none());
+            let mut none = None;
+            combine_rect_into_region(&mut none, Rect { x: 0, y: 0, width: 0, height: 5 }, 0, 0);
+            assert!(none.is_none());
         }
     }
 
