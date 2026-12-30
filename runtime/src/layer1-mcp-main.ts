@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import {
@@ -15,6 +16,151 @@ import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 import { openSqliteStoresInParallel } from './sqlite-startup.js';
 
+
+export const SHUTDOWN_CLOSE_TIMEOUT_MS = 3_000;
+export const SHUTDOWN_FORCE_EXIT_MS = 10_000;
+
+export interface ShutdownHandoffLike {
+  close(): Promise<void> | void;
+}
+
+export interface ShutdownControllerOptions {
+  readonly acpHandoff?: ShutdownHandoffLike | null;
+  readonly handle: ShutdownHandoffLike;
+  /** Per-close bounded timeout (default SHUTDOWN_CLOSE_TIMEOUT_MS = 3s). */
+  readonly closeTimeoutMs?: number;
+  /** Optional last-resort process force-exit timer (default 10s). */
+  readonly forceExitMs?: number;
+  readonly exit?: (code: number) => void;
+  readonly reportError?: (error: unknown) => void;
+  readonly setTimer?: (handler: () => void, ms: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
+}
+
+export interface ShutdownController {
+  shutdown(): Promise<void>;
+  readonly promise: Promise<void> | null;
+}
+
+function normalizeShutdownTimeout(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+async function runBoundedShutdownStep(
+  label: string,
+  action: () => Promise<void> | void,
+  timeoutMs: number,
+  setTimer: (handler: () => void, ms: number) => unknown,
+  clearTimer: (handle: unknown) => void,
+  reportError: (error: unknown) => void,
+): Promise<boolean> {
+  let timer: unknown;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimer(() => resolve('timeout'), timeoutMs);
+    const unref = (timer as { unref?: () => void } | null | undefined)?.unref;
+    if (typeof unref === 'function') unref.call(timer);
+  });
+  let actionPromise: Promise<'ok' | 'failed'>;
+  try {
+    actionPromise = Promise.resolve(action()).then(
+      () => 'ok' as const,
+      (error) => { reportError(error); return 'failed' as const; },
+    );
+  } catch (error) {
+    reportError(error);
+    actionPromise = Promise.resolve('failed' as const);
+  }
+  let outcome: 'ok' | 'failed' | 'timeout';
+  try {
+    outcome = await Promise.race([actionPromise, timeout]);
+  } finally {
+    clearTimer(timer);
+  }
+  if (outcome === 'timeout') {
+    reportError(new Error(`inframe shutdown: ${label} timed out after ${timeoutMs}ms`));
+  }
+  return outcome === 'ok';
+}
+
+export function createShutdownController(options: ShutdownControllerOptions): ShutdownController {
+  const closeTimeoutMs = normalizeShutdownTimeout(options.closeTimeoutMs, SHUTDOWN_CLOSE_TIMEOUT_MS);
+  const forceExitMs = normalizeShutdownTimeout(options.forceExitMs, SHUTDOWN_FORCE_EXIT_MS);
+  const exit = options.exit ?? ((code: number): void => { process.exit(code); });
+  const reportError = options.reportError ?? ((error: unknown): void => { console.error(error); });
+  const setTimer = options.setTimer ?? ((handler: () => void, ms: number): unknown => setTimeout(handler, ms));
+  const clearTimer = options.clearTimer ?? ((handle: unknown): void => clearTimeout(handle as Parameters<typeof clearTimeout>[0]));
+  const report = (error: unknown): void => {
+    try { reportError(error); } catch { /* diagnostics must never break shutdown */ }
+  };
+  let shutdownPromise: Promise<void> | null = null;
+  let finalized = false;
+
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    let resolveShutdown!: () => void;
+    const promise = new Promise<void>((resolve) => { resolveShutdown = resolve; });
+    shutdownPromise = promise;
+
+    const finalize = (code: number): void => {
+      if (finalized) return;
+      finalized = true;
+      try { exit(code); } catch (error) { report(error); }
+      resolveShutdown();
+    };
+
+    const run = async (): Promise<void> => {
+      let forceExitTimer: unknown;
+      let exitCode = 0;
+      try {
+        forceExitTimer = setTimer(() => {
+          report(new Error('inframe shutdown timed out; forcing exit'));
+          finalize(1);
+        }, forceExitMs);
+      } catch (error) {
+        report(error);
+        exitCode = 1;
+      }
+      try {
+        if (options.acpHandoff) {
+          const ok = await runBoundedShutdownStep(
+            'acpHandoff.close',
+            () => options.acpHandoff!.close(),
+            closeTimeoutMs, setTimer, clearTimer, report,
+          );
+          if (!ok) exitCode = 1;
+        }
+        const ok = await runBoundedShutdownStep(
+          'handle.close',
+          () => options.handle.close(),
+          closeTimeoutMs, setTimer, clearTimer, report,
+        );
+        if (!ok) exitCode = 1;
+      } catch (error) {
+        report(error);
+        exitCode = 1;
+      } finally {
+        if (forceExitTimer !== undefined) clearTimer(forceExitTimer);
+      }
+      finalize(exitCode);
+    };
+    void run();
+    return promise;
+  };
+
+  return { shutdown, get promise() { return shutdownPromise; } };
+}
+
+function isMainModuleEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+async function main(): Promise<void> {
 function argValue(name: string): string | undefined {
   return readCliOptionValue(process.argv.slice(2), name);
 }
@@ -119,29 +265,12 @@ if (acpCommand) {
 }
 
 // Issue #108/#117: stdin emits both 'end' and 'close' and signals can arrive twice;
-// without an idempotent lock every trigger re-entered close() concurrently. The force
-// timer guarantees the process still exits if a close step wedges (hung socket/agent).
-const SHUTDOWN_FORCE_EXIT_MS = 10_000;
-let shutdownPromise: Promise<void> | null = null;
-const shutdown = (): void => {
-  if (shutdownPromise) return;
-  const forceExit = setTimeout(() => {
-    console.error('inframe shutdown timed out; forcing exit');
-    process.exit(1);
-  }, SHUTDOWN_FORCE_EXIT_MS);
-  shutdownPromise = (acpHandoff ? acpHandoff.close().catch(() => {}) : Promise.resolve())
-    .then(() => handle.close())
-    .then(() => {
-      clearTimeout(forceExit);
-      process.exit(0);
-    }, (error) => {
-      clearTimeout(forceExit);
-      console.error(error);
-      process.exit(1);
-    });
-};
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);
+// all triggers share one shutdown Promise (idempotent) and each close hook is bounded
+// by the 3s race timeout while the force-exit timer remains a last-resort safety net.
+const shutdownController = createShutdownController({ acpHandoff, handle });
+const shutdown = (): void => { void shutdownController.shutdown(); };
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 if (useStdio) {
   // Zombie prevention (issue #89 P0): in stdio mode the host owns our stdin
@@ -151,4 +280,9 @@ if (useStdio) {
   process.stdin.once('end', shutdown);
   process.stdin.once('close', shutdown);
   process.stdin.resume();
+}
+}
+
+if (isMainModuleEntry()) {
+  await main();
 }
