@@ -24,7 +24,14 @@ export const OFF_SCREEN_CONFIDENCE_CAP = 0.15;
 /** Pure confidence policy: only off-screen samples are decayed via a cap; on-screen
  * samples pass through unchanged and the cap is idempotent. */
 export function decayOffScreenConfidence(confidence: number, offScreen: boolean): number {
-  return offScreen ? Math.min(confidence, OFF_SCREEN_CONFIDENCE_CAP) : confidence;
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return 0;
+  const bounded = Math.max(0, confidence);
+  return offScreen ? Math.min(bounded, OFF_SCREEN_CONFIDENCE_CAP) : bounded;
+}
+
+/** Strict numeric parser: only actual finite numbers pass (no Number(null/''/false)=0 coercion). */
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 export interface GazeStdoutScan {
@@ -53,6 +60,9 @@ export function scanGazeStdoutChunk(
   discardingOversizedLine: boolean,
   maxLineBytes = GAZE_MAX_STDOUT_LINE_BYTES,
 ): GazeStdoutScan {
+  const safeMaxLineBytes = typeof maxLineBytes === 'number' && Number.isFinite(maxLineBytes) && maxLineBytes >= 0
+    ? Math.min(Math.floor(maxLineBytes), GAZE_MAX_STDOUT_LINE_BYTES)
+    : GAZE_MAX_STDOUT_LINE_BYTES;
   const text = buffer + chunk;
   let cursor = 0;
   let discarding = discardingOversizedLine;
@@ -68,7 +78,7 @@ export function scanGazeStdoutChunk(
       discarding = false;
       continue;
     }
-    if (newline - start > maxLineBytes) {
+    if (newline - start > safeMaxLineBytes) {
       oversizedLinesDropped += 1;
       continue;
     }
@@ -76,7 +86,7 @@ export function scanGazeStdoutChunk(
     if (line) lines.push(line);
   }
   let remainder = discarding ? '' : text.slice(cursor);
-  if (!discarding && remainder.length > maxLineBytes) {
+  if (!discarding && remainder.length > safeMaxLineBytes) {
     remainder = '';
     discarding = true;
     oversizedLinesDropped += 1;
@@ -148,6 +158,9 @@ export class GazeSidecar {
     this.child = child;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
+      // A stale child that emits buffered stdout after stop()/start() must never
+      // append to the replacement child's partial-line state or emit samples.
+      if (this.child !== child) return;
       const scan = scanGazeStdoutChunk(this.buffer, chunk, this.discardingOversizedLine);
       this.buffer = scan.remainder;
       this.discardingOversizedLine = scan.discardingOversizedLine;
@@ -243,25 +256,31 @@ export class GazeSidecar {
     } catch {
       return;
     }
+    if (event === null || typeof event !== 'object' || Array.isArray(event)) return;
     const type = event.type;
     if (type === 'status') {
-      if (typeof event.screenWidth === 'number' && Number.isFinite(event.screenWidth)) this.screenWidth = event.screenWidth;
-      if (typeof event.screenHeight === 'number' && Number.isFinite(event.screenHeight)) this.screenHeight = event.screenHeight;
-      this.options.onStatus?.(String(event.state ?? 'unknown'), event);
+      const screenWidth = finiteNumber(event.screenWidth);
+      if (screenWidth !== undefined && Number.isInteger(screenWidth) && screenWidth > 0) this.screenWidth = screenWidth;
+      const screenHeight = finiteNumber(event.screenHeight);
+      if (screenHeight !== undefined && Number.isInteger(screenHeight) && screenHeight > 0) this.screenHeight = screenHeight;
+      const state = typeof event.state === 'string' && event.state.length > 0 ? event.state : 'unknown';
+      this.options.onStatus?.(state, event);
       return;
     }
     if (type === 'gaze') {
-      const tsMs = Number(event.tsMs);
-      const xNorm = Number(event.xNorm);
-      const yNorm = Number(event.yNorm);
-      const rawConfidence = Number(event.confidence ?? 1);
-      if (![tsMs, xNorm, yNorm, rawConfidence].every(Number.isFinite)) return;
+      const tsMs = finiteNumber(event.tsMs);
+      const xNorm = finiteNumber(event.xNorm);
+      const yNorm = finiteNumber(event.yNorm);
+      const rawConfidence = event.confidence === undefined ? 1 : finiteNumber(event.confidence);
+      if (tsMs === undefined || tsMs < 0 || xNorm === undefined || xNorm < 0 || xNorm > 1
+        || yNorm === undefined || yNorm < 0 || yNorm > 1
+        || rawConfidence === undefined || rawConfidence < 0 || rawConfidence > 1) return;
       // DPI-adaptive uncertainty + offScreen passthrough (issue #85): the fixed
       // 60px sigma disconnected the error radius from physical pixels on 4K/200%
       // screens, and the offScreen flag was dropped even though the sidecar
       // already computes it honestly.
       const sigmaPx = Math.round(60 * Math.max(1, this.screenHeight / 1080));
-      const offScreen = event.offScreen !== undefined ? Boolean(event.offScreen) : undefined;
+      const offScreen = typeof event.offScreen === 'boolean' ? event.offScreen : undefined;
       // Off-screen (clamped) predictions are calibration drift: decay confidence
       // below the attention quality gate so they never trigger focus (#138).
       const confidence = decayOffScreenConfidence(rawConfidence, offScreen === true);
@@ -276,19 +295,20 @@ export class GazeSidecar {
       return;
     }
     if (type === 'blink') {
-      const tsMs = Number(event.tsMs);
+      const tsMs = finiteNumber(event.tsMs);
       // Reject missing/NaN timestamps instead of leaking them into attention timing (#106/#115).
-      if (!Number.isFinite(tsMs)) return;
+      if (tsMs === undefined || tsMs < 0) return;
       this.options.onBlink?.(tsMs);
       return;
     }
     if (type === 'fixation') {
-      const startMs = Number(event.startMs);
-      const endMs = Number(event.endMs);
-      const cx = Number(event.cx);
-      const cy = Number(event.cy);
-      const durMs = Number(event.durMs);
-      if (![startMs, endMs, cx, cy, durMs].every(Number.isFinite)) return;
+      const startMs = finiteNumber(event.startMs);
+      const endMs = finiteNumber(event.endMs);
+      const cx = finiteNumber(event.cx);
+      const cy = finiteNumber(event.cy);
+      const durMs = finiteNumber(event.durMs);
+      if (startMs === undefined || endMs === undefined || cx === undefined || cy === undefined || durMs === undefined
+        || startMs < 0 || endMs < startMs || cx < 0 || cy < 0 || durMs < 0) return;
       this.options.onFixation?.({ startMs, endMs, cx, cy, durMs });
     }
   }
