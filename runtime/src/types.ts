@@ -1,5 +1,6 @@
 import type { BackgroundJobProgress, BackgroundJobSnapshot } from './sla-budget.js';
 import type { ApcaInkTokens } from './optical-blend-policy.js';
+import type { VisualCitationPayload } from './visual-citation-bridge.js';
 
 export type TimestampMs = number;
 
@@ -763,6 +764,8 @@ interface PaintUpsertFields extends Partial<ApcaInkTokens> {
     readonly caption?: string;
     readonly opticalBlend?: boolean;
   };
+  /** Resolved inline visual citation image payload (#73): daemon-fetched base64 image + attribution. */
+  readonly visualCitation?: VisualCitationPayload;
   /** Live Surface (issue #91): parametric curve + sliders / draggable nodes,
    * recomputed locally in the L1 host at display refresh — zero LLM round trips. */
   readonly liveSurface?: {
@@ -852,6 +855,7 @@ export type PaintOp =
       readonly chart?: PaintUpsertFields['chart'];
       readonly table?: PaintUpsertFields['table'];
       readonly figure?: PaintUpsertFields['figure'];
+      readonly visualCitation?: PaintUpsertFields['visualCitation'];
       readonly liveSurface?: PaintUpsertFields['liveSurface'];
       readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
     }
@@ -881,6 +885,7 @@ export type PaintOp =
       readonly chart?: PaintUpsertFields['chart'];
       readonly table?: PaintUpsertFields['table'];
       readonly figure?: PaintUpsertFields['figure'];
+      readonly visualCitation?: PaintUpsertFields['visualCitation'];
       readonly liveSurface?: PaintUpsertFields['liveSurface'];
       readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
     }

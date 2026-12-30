@@ -19,9 +19,23 @@
  * the visualCitation field of a figure/render component; host.js re-checks it
  * in visualCitationMeta() and renders caption + source attribution without any
  * fetch or focus stealing.
+ *
+ * The daemon-side live pipeline is also here: searchWebImages -> bounded HTTP
+ * fetchVisualCitationImage -> safe VisualCitationCache -> resolveVisualCitation
+ * -> resolveVisualCitationPaintOp/withVisualCitationPayload. Search, redirects,
+ * timeouts, byte caps, Content-Type, magic bytes and private-network targets are
+ * validated explicitly; every failure throws VisualCitationError with a stable
+ * code. There are no placeholder images or silent success fallbacks.
  */
 
 import { Buffer } from 'node:buffer';
+import { createHash, randomBytes } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { promises as fs } from 'node:fs';
+import { isIP } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { PaintOp, PaintUpsertOp } from './types.js';
 
 export const VISUAL_CITATION_KIND = 'inline_visual_citation' as const;
 export const VISUAL_CITATION_VERSION = 1 as const;
@@ -48,6 +62,18 @@ export const VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS = 160;
 export const VISUAL_CITATION_MAX_SOURCE_URL_CHARS = 2048;
 export const VISUAL_CITATION_MAX_SOURCE_DOMAIN_CHARS = 253;
 export const VISUAL_CITATION_FALLBACK_ALT = 'Visual citation image';
+
+export const VISUAL_CITATION_DEFAULT_SEARCH_ENDPOINT = 'https://commons.wikimedia.org/w/api.php';
+export const VISUAL_CITATION_DEFAULT_SEARCH_LIMIT = 8;
+export const VISUAL_CITATION_MAX_SEARCH_QUERY_CHARS = 400;
+export const VISUAL_CITATION_MAX_SEARCH_RESPONSE_BYTES = 1024 * 1024;
+export const VISUAL_CITATION_DEFAULT_TIMEOUT_MS = 15_000;
+export const VISUAL_CITATION_DEFAULT_MAX_REDIRECTS = 5;
+export const VISUAL_CITATION_DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const VISUAL_CITATION_DEFAULT_CACHE_MAX_ENTRIES = 64;
+export const VISUAL_CITATION_CACHE_DIR_ENV = 'INFRAME_VISUAL_CITATION_CACHE_DIR';
+const VISUAL_CITATION_USER_AGENT = 'InframeVisualCitation/1.0 (+https://github.com/wqty123/inframe)';
+const VISUAL_CITATION_BASE64_ENCODING = 'base64' as const;
 
 export interface VisualCitationImageDraft {
   readonly dataUrl: string;
@@ -438,6 +464,924 @@ export function normalizeVisualCitationPayload(
     source,
     opticalBlend: record.opticalBlend === undefined ? true : record.opticalBlend,
   };
+}
+
+
+export type VisualCitationErrorCode =
+  | 'INVALID_REQUEST'
+  | 'UNSAFE_URL'
+  | 'DNS_FAILED'
+  | 'FETCH_UNAVAILABLE'
+  | 'FETCH_FAILED'
+  | 'TIMEOUT'
+  | 'ABORTED'
+  | 'TOO_MANY_REDIRECTS'
+  | 'HTTP_STATUS'
+  | 'CONTENT_TYPE'
+  | 'IMAGE_TOO_LARGE'
+  | 'RESPONSE_TOO_LARGE'
+  | 'INVALID_IMAGE'
+  | 'INVALID_PAYLOAD'
+  | 'SEARCH_FAILED'
+  | 'SEARCH_EMPTY'
+  | 'CACHE_READ_FAILED'
+  | 'CACHE_WRITE_FAILED';
+
+/** Stable failure code for the daemon-side visual citation pipeline. */
+export class VisualCitationError extends Error {
+  readonly code: VisualCitationErrorCode;
+
+  constructor(code: VisualCitationErrorCode, message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'VisualCitationError';
+    this.code = code;
+  }
+}
+
+function visualCitationCauseMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export interface VisualCitationHttpOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly maxRedirects?: number;
+  /** Tests/local daemon endpoints may explicitly opt into loopback/private hosts. */
+  readonly allowPrivateNetwork?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface VisualCitationSearchResult {
+  readonly imageUrl: string;
+  readonly pageUrl?: string;
+  readonly title?: string;
+  readonly caption?: string;
+  readonly sourceLabel?: string;
+  readonly mimeType?: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export interface VisualCitationSearchOptions extends VisualCitationHttpOptions {
+  readonly endpoint?: string;
+  readonly limit?: number;
+}
+
+export type VisualCitationSearchFn = (
+  query: string,
+  options: VisualCitationSearchOptions,
+) => Promise<readonly VisualCitationSearchResult[]>;
+
+export interface VisualCitationFetchOptions extends VisualCitationHttpOptions {
+  readonly maxImageBytes?: number;
+}
+
+export interface VisualCitationRequest {
+  readonly query?: string;
+  readonly imageUrl?: string;
+  readonly pageUrl?: string;
+  readonly title?: string;
+  readonly caption?: string;
+  readonly alt?: string;
+  readonly source?: VisualCitationSourceDraft | null;
+  readonly opticalBlend?: boolean;
+}
+
+export interface VisualCitationCacheOptions {
+  readonly directory?: string;
+  readonly ttlMs?: number;
+  readonly maxEntries?: number;
+  readonly now?: () => number;
+}
+
+export interface VisualCitationResolveOptions extends VisualCitationFetchOptions {
+  readonly search?: VisualCitationSearchFn;
+  readonly searchEndpoint?: string;
+  readonly searchLimit?: number;
+  readonly cache?: VisualCitationCache | null;
+  readonly cacheDirectory?: string;
+  readonly cacheTtlMs?: number;
+  readonly cacheMaxEntries?: number;
+  readonly now?: () => number;
+}
+
+/** The cache stores only validated image bytes, never request-specific metadata. */
+export interface VisualCitationCachedImage {
+  readonly mimeType: VisualCitationMimeType;
+  readonly dataUrl: string;
+  readonly byteLength: number;
+}
+
+export interface FetchedVisualCitationImage {
+  readonly bytes: Buffer;
+  readonly mimeType: VisualCitationMimeType;
+  readonly finalUrl: string;
+}
+
+function visualCitationIsBlockedIpv4(address: string): boolean {
+  const octets = address.split('.').map((part) => Number(part));
+  if (octets.length !== 4) return true;
+  const a = octets[0];
+  const b = octets[1];
+  const c = octets[2];
+  if (a === undefined || b === undefined || c === undefined) return true;
+  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function visualCitationIsBlockedAddress(address: string): boolean {
+  const normalized = address.toLowerCase().split('%')[0] ?? '';
+  const family = isIP(normalized);
+  if (family === 4) return visualCitationIsBlockedIpv4(normalized);
+  if (family !== 6) return true;
+  if (normalized === '::' || normalized === '::1') return true;
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice('::ffff:'.length);
+    if (isIP(mapped) === 4) return visualCitationIsBlockedIpv4(mapped);
+  }
+  if (normalized.startsWith('2001:db8:')) return true;
+  const firstGroup = normalized.split(':')[0];
+  if (firstGroup === undefined) return true;
+  const firstValue = Number.parseInt(firstGroup, 16);
+  if (!Number.isFinite(firstValue)) return true;
+  if ((firstValue & 0xfe00) === 0xfc00) return true;
+  if ((firstValue & 0xffc0) === 0xfe80) return true;
+  if ((firstValue & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+/**
+ * Validate an http(s) image/search URL and, unless explicitly allowed, reject
+ * loopback/private/link-local targets (including DNS answers that resolve there).
+ */
+export async function validateVisualCitationUrl(
+  rawUrl: string,
+  options: { readonly allowPrivateNetwork?: boolean } = {},
+): Promise<URL> {
+  if (typeof rawUrl !== 'string') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation URL must be a string');
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation URL must be non-empty');
+  }
+  if (trimmed.length > VISUAL_CITATION_MAX_SOURCE_URL_CHARS) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation URL exceeds the character cap');
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL must not contain control characters');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL must be an absolute http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL must use only http:// or https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL must not include credentials');
+  }
+  if (options.allowPrivateNetwork === true) return parsed;
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  if (host.length === 0) throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL has no hostname');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === 'localhost.localdomain') {
+    throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL points to a private host: ' + host);
+  }
+  const literalFamily = isIP(host);
+  if (literalFamily !== 0) {
+    if (visualCitationIsBlockedAddress(host)) {
+      throw new VisualCitationError('UNSAFE_URL', 'visualCitation URL points to a private/reserved address: ' + host);
+    }
+    return parsed;
+  }
+  let addresses: readonly { readonly address: string }[];
+  try {
+    addresses = await dnsLookup(host, { all: true, verbatim: true });
+  } catch (error) {
+    throw new VisualCitationError('DNS_FAILED', 'visualCitation DNS lookup failed for ' + host + ': ' + visualCitationCauseMessage(error), error);
+  }
+  if (addresses.length === 0) {
+    throw new VisualCitationError('DNS_FAILED', 'visualCitation DNS lookup returned no addresses for ' + host);
+  }
+  for (const entry of addresses) {
+    if (visualCitationIsBlockedAddress(entry.address)) {
+      throw new VisualCitationError('UNSAFE_URL', 'visualCitation host ' + host + ' resolves to a private address (' + entry.address + ')');
+    }
+  }
+  return parsed;
+}
+
+function visualCitationClipSearchText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.normalize('NFC').trim();
+  if (trimmed.length === 0) return undefined;
+  return Array.from(trimmed).slice(0, max).join('');
+}
+
+function visualCitationHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > VISUAL_CITATION_MAX_SOURCE_URL_CHARS) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function visualCitationNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function parseVisualCitationSearchPayload(
+  payload: unknown,
+  limit: number,
+): VisualCitationSearchResult[] {
+  if (!isRecord(payload)) {
+    throw new VisualCitationError('SEARCH_FAILED', 'web image search response must be a JSON object');
+  }
+  if (payload.error !== undefined) {
+    const detail = isRecord(payload.error)
+      ? [payload.error.code, payload.error.info].filter((part): part is string => typeof part === 'string').join(': ')
+      : String(payload.error);
+    throw new VisualCitationError('SEARCH_FAILED', 'web image search API returned an error' + (detail ? ': ' + detail : ''));
+  }
+  const results: VisualCitationSearchResult[] = [];
+  if (Array.isArray(payload.results)) {
+    for (const item of payload.results) {
+      if (!isRecord(item)) continue;
+      const imageUrl = visualCitationHttpUrl(item.imageUrl);
+      if (!imageUrl) continue;
+      const mimeType = typeof item.mimeType === 'string' ? item.mimeType.trim().toLowerCase() : undefined;
+      if (mimeType !== undefined && normalizeMimeType(mimeType) === null) continue;
+      const pageUrl = visualCitationHttpUrl(item.pageUrl);
+      const title = visualCitationClipSearchText(item.title, VISUAL_CITATION_MAX_TITLE_CHARS);
+      const caption = visualCitationClipSearchText(item.caption, VISUAL_CITATION_MAX_CAPTION_CHARS);
+      const sourceLabel = visualCitationClipSearchText(item.sourceLabel, VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS);
+      const width = visualCitationNumber(item.width);
+      const height = visualCitationNumber(item.height);
+      results.push({
+        imageUrl,
+        ...(pageUrl ? { pageUrl } : {}),
+        ...(title ? { title } : {}),
+        ...(caption ? { caption } : {}),
+        ...(sourceLabel ? { sourceLabel } : {}),
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      });
+      if (results.length >= limit) return results;
+    }
+    return results;
+  }
+  if (isRecord(payload.query) && payload.query.pages !== undefined) {
+    const pages = payload.query.pages;
+    const rawPages: unknown[] = Array.isArray(pages) ? pages : isRecord(pages) ? Object.values(pages) : [];
+    const ranked: { readonly index: number; readonly result: VisualCitationSearchResult }[] = [];
+    for (let order = 0; order < rawPages.length; order += 1) {
+      const page = rawPages[order];
+      if (!isRecord(page) || !Array.isArray(page.imageinfo)) continue;
+      const info = page.imageinfo.find(isRecord);
+      if (!info) continue;
+      const imageUrl = visualCitationHttpUrl(info.thumburl) ?? visualCitationHttpUrl(info.url);
+      if (!imageUrl) continue;
+      const mimeType = typeof info.mime === 'string' ? info.mime.trim().toLowerCase() : undefined;
+      if (mimeType !== undefined && normalizeMimeType(mimeType) === null) continue;
+      const rawTitle = typeof page.title === 'string' ? page.title.replace(/^File:/i, '').replace(/_/g, ' ') : undefined;
+      const title = visualCitationClipSearchText(rawTitle, VISUAL_CITATION_MAX_TITLE_CHARS);
+      const pageUrl = visualCitationHttpUrl(info.descriptionurl) ?? visualCitationHttpUrl(info.descriptionshorturl);
+      const width = visualCitationNumber(info.thumbwidth ?? info.width);
+      const height = visualCitationNumber(info.thumbheight ?? info.height);
+      ranked.push({
+        index: typeof page.index === 'number' && Number.isFinite(page.index) ? page.index : order,
+        result: {
+          imageUrl,
+          ...(pageUrl ? { pageUrl } : {}),
+          ...(title ? { title } : {}),
+          ...(mimeType !== undefined ? { mimeType } : {}),
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+        },
+      });
+    }
+    ranked.sort((a, b) => a.index - b.index);
+    return ranked.slice(0, limit).map((entry) => entry.result);
+  }
+  throw new VisualCitationError('SEARCH_FAILED', 'web image search response has no supported results/pages shape');
+}
+
+/**
+ * Real web-image search. Defaults to the public Wikimedia Commons image search API
+ * (bitmap files only), and supports any endpoint that returns Wikimedia's
+ * query.pages shape or a small { results: [{ imageUrl, pageUrl, title, ... }] } JSON.
+ */
+export async function searchWebImages(
+  query: string,
+  options: VisualCitationSearchOptions = {},
+): Promise<readonly VisualCitationSearchResult[]> {
+  if (typeof query !== 'string') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search query must be a string');
+  }
+  const trimmed = query.normalize('NFC').trim();
+  if (trimmed.length === 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search query must be non-empty');
+  }
+  if (trimmed.length > VISUAL_CITATION_MAX_SEARCH_QUERY_CHARS) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search query exceeds the character cap');
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search query must not contain control characters');
+  }
+  const limit = options.limit ?? VISUAL_CITATION_DEFAULT_SEARCH_LIMIT;
+  if (!Number.isInteger(limit) || limit <= 0 || limit > 30) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search limit must be an integer from 1 to 30');
+  }
+  let url: URL;
+  try {
+    url = new URL(options.endpoint ?? VISUAL_CITATION_DEFAULT_SEARCH_ENDPOINT);
+  } catch {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search endpoint must be an absolute URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation search endpoint must use http(s)');
+  }
+  url.searchParams.set('action', 'query');
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('generator', 'search');
+  url.searchParams.set('gsrsearch', 'filetype:bitmap ' + trimmed);
+  url.searchParams.set('gsrnamespace', '6');
+  url.searchParams.set('gsrlimit', String(limit));
+  url.searchParams.set('prop', 'imageinfo');
+  url.searchParams.set('iiprop', 'url|mime|size');
+  url.searchParams.set('iiurlwidth', '1280');
+  const resource = await fetchVisualCitationResource(url.href, {
+    ...options,
+    maxBytes: VISUAL_CITATION_MAX_SEARCH_RESPONSE_BYTES,
+    accept: 'application/json',
+  });
+  const contentType = (resource.contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  if (contentType !== 'application/json' && !contentType.endsWith('+json')) {
+    throw new VisualCitationError('SEARCH_FAILED', 'web image search returned non-JSON Content-Type: ' + (resource.contentType ?? '<missing>'));
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(resource.bytes.toString('utf8'));
+  } catch (error) {
+    throw new VisualCitationError('SEARCH_FAILED', 'web image search response is not valid JSON', error);
+  }
+  return parseVisualCitationSearchPayload(payload, limit).slice(0, limit);
+}
+
+
+interface VisualCitationResource {
+  readonly finalUrl: URL;
+  readonly contentType: string | null;
+  readonly bytes: Buffer;
+}
+
+interface VisualCitationDeadline {
+  readonly signal: AbortSignal;
+  isTimeout(): boolean;
+  dispose(): void;
+}
+
+function createVisualCitationDeadline(timeoutMs: number, outer?: AbortSignal): VisualCitationDeadline {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation timeoutMs must be a positive number');
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer: unknown = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new VisualCitationError('TIMEOUT', 'visual citation request timed out after ' + timeoutMs + 'ms'));
+  }, timeoutMs);
+  (timer as { readonly unref?: () => void }).unref?.();
+  const onAbort = () => controller.abort(outer?.reason);
+  if (outer) {
+    if (outer.aborted) onAbort();
+    else outer.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    isTimeout: () => timedOut,
+    dispose: () => {
+      clearTimeout(timer as ReturnType<typeof setTimeout>);
+      if (outer) outer.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+function visualCitationFetchFailure(
+  error: unknown,
+  url: URL,
+  deadline: VisualCitationDeadline,
+  outer?: AbortSignal,
+): VisualCitationError {
+  if (error instanceof VisualCitationError) return error;
+  if (deadline.isTimeout()) {
+    return new VisualCitationError('TIMEOUT', 'visual citation request timed out for ' + url.href, error);
+  }
+  if (outer?.aborted) {
+    return new VisualCitationError('ABORTED', 'visual citation request was aborted for ' + url.href, error);
+  }
+  return new VisualCitationError('FETCH_FAILED', 'visual citation fetch failed for ' + url.href + ': ' + visualCitationCauseMessage(error), error);
+}
+
+async function readVisualCitationResponseBody(
+  response: Response,
+  maxBytes: number,
+  url: string,
+): Promise<Buffer> {
+  const body = response.body;
+  if (!body) return Buffer.alloc(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      const value = next.value;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new VisualCitationError('RESPONSE_TOO_LARGE', 'visual citation response exceeds ' + maxBytes + '-byte cap while reading ' + url);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total);
+}
+
+async function fetchVisualCitationResource(
+  rawUrl: string,
+  options: VisualCitationHttpOptions & { readonly maxBytes: number; readonly accept: string },
+): Promise<VisualCitationResource> {
+  if (!Number.isInteger(options.maxBytes) || options.maxBytes <= 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation maxBytes must be a positive integer');
+  }
+  const timeoutMs = options.timeoutMs ?? VISUAL_CITATION_DEFAULT_TIMEOUT_MS;
+  const maxRedirects = options.maxRedirects ?? VISUAL_CITATION_DEFAULT_MAX_REDIRECTS;
+  if (!Number.isInteger(maxRedirects) || maxRedirects < 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation maxRedirects must be a nonnegative integer');
+  }
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new VisualCitationError('FETCH_UNAVAILABLE', 'visualCitation requires a fetch implementation');
+  }
+  const deadline = createVisualCitationDeadline(timeoutMs, options.signal);
+  let currentRaw = rawUrl;
+  try {
+    for (let redirects = 0; ; redirects += 1) {
+      const current = await validateVisualCitationUrl(currentRaw, options);
+      let response: Response;
+      try {
+        response = await fetchImpl(current.href, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: deadline.signal,
+          headers: {
+            accept: options.accept,
+            'user-agent': VISUAL_CITATION_USER_AGENT,
+          },
+        });
+      } catch (error) {
+        throw visualCitationFetchFailure(error, current, deadline, options.signal);
+      }
+      if (response.status === 301 || response.status === 302 || response.status === 303
+        || response.status === 307 || response.status === 308) {
+        const redirectBody = response.body;
+        if (redirectBody) { try { await redirectBody.cancel(); } catch {} }
+        if (redirects >= maxRedirects) {
+          throw new VisualCitationError('TOO_MANY_REDIRECTS', 'visual citation fetch exceeded ' + maxRedirects + ' redirects: ' + current.href);
+        }
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new VisualCitationError('FETCH_FAILED', 'visual citation redirect from ' + current.href + ' has no Location header');
+        }
+        let next: URL;
+        try { next = new URL(location, current); } catch (error) {
+          throw new VisualCitationError('FETCH_FAILED', 'visual citation redirect has an invalid Location from ' + current.href, error);
+        }
+        currentRaw = next.href;
+        continue;
+      }
+      if (response.status !== 200) {
+        const errorBody = response.body;
+        if (errorBody) { try { await errorBody.cancel(); } catch {} }
+        throw new VisualCitationError('HTTP_STATUS', 'visual citation fetch returned HTTP ' + response.status + ' for ' + current.href);
+      }
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader !== null) {
+        const trimmedLength = contentLengthHeader.trim();
+        if (/^\d+$/.test(trimmedLength) && Number(trimmedLength) > options.maxBytes) {
+          const oversizedBody = response.body;
+          if (oversizedBody) { try { await oversizedBody.cancel(); } catch {} }
+          throw new VisualCitationError('RESPONSE_TOO_LARGE', 'visual citation response Content-Length ' + trimmedLength + ' exceeds ' + options.maxBytes + '-byte cap for ' + current.href);
+        }
+      }
+      let bytes: Buffer;
+      try {
+        bytes = await readVisualCitationResponseBody(response, options.maxBytes, current.href);
+      } catch (error) {
+        throw visualCitationFetchFailure(error, current, deadline, options.signal);
+      }
+      return { finalUrl: current, contentType: response.headers.get('content-type'), bytes };
+    }
+  } finally {
+    deadline.dispose();
+  }
+}
+
+function visualCitationMaxImageBytes(value: number | undefined): number {
+  if (value === undefined) return VISUAL_CITATION_MAX_IMAGE_BYTES;
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation maxImageBytes must be a positive integer');
+  }
+  return Math.min(VISUAL_CITATION_MAX_IMAGE_BYTES, value);
+}
+
+/**
+ * Fetch a real raster image over HTTP(S) with redirect following, a bounded
+ * timeout/byte budget, private-network blocking, Content-Type allow-listing and
+ * magic-byte verification. Never returns a placeholder image.
+ */
+export async function fetchVisualCitationImage(
+  imageUrl: string,
+  options: VisualCitationFetchOptions = {},
+): Promise<FetchedVisualCitationImage> {
+  const maxImageBytes = visualCitationMaxImageBytes(options.maxImageBytes);
+  const resource = await fetchVisualCitationResource(imageUrl, {
+    ...options,
+    maxBytes: maxImageBytes,
+    accept: VISUAL_CITATION_ALLOWED_MIME_TYPES.join(', '),
+  });
+  if (resource.bytes.length === 0) {
+    throw new VisualCitationError('INVALID_IMAGE', 'visual citation image is empty: ' + resource.finalUrl.href);
+  }
+  if (resource.bytes.length > maxImageBytes) {
+    throw new VisualCitationError('IMAGE_TOO_LARGE', 'visual citation image exceeds ' + maxImageBytes + '-byte cap: ' + resource.finalUrl.href);
+  }
+  const contentType = resource.contentType;
+  if (contentType === null || contentType.trim().length === 0) {
+    throw new VisualCitationError('CONTENT_TYPE', 'visual citation image response has no Content-Type: ' + resource.finalUrl.href);
+  }
+  const essence = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  const mimeType = normalizeMimeType(essence);
+  if (mimeType === null) {
+    throw new VisualCitationError('CONTENT_TYPE', 'visual citation image has unsupported Content-Type ' + contentType + ': ' + resource.finalUrl.href);
+  }
+  try {
+    assertImageSignature(mimeType, resource.bytes);
+  } catch (error) {
+    throw new VisualCitationError('INVALID_IMAGE', 'visual citation image bytes do not match Content-Type ' + mimeType + ': ' + resource.finalUrl.href, error);
+  }
+  return { bytes: resource.bytes, mimeType, finalUrl: resource.finalUrl.href };
+}
+
+export function defaultVisualCitationCacheDirectory(): string {
+  const configured = process.env[VISUAL_CITATION_CACHE_DIR_ENV]?.trim();
+  if (configured) return configured;
+  return join(homedir(), '.inframe', 'visual-citation-cache');
+}
+
+export function visualCitationCachePath(directory: string, url: string): string {
+  const hash = createHash('sha256').update(url, 'utf8').digest('hex');
+  return join(directory, hash + '.json');
+}
+
+function normalizeVisualCitationCachedImage(value: unknown): VisualCitationCachedImage | null {
+  try {
+    const normalized = normalizeVisualCitationPayload({ image: value });
+    return {
+      mimeType: normalized.image.mimeType,
+      dataUrl: normalized.image.dataUrl,
+      byteLength: normalized.image.byteLength,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Safe local disk cache keyed by SHA-256(URL); writes are atomic and bounded. */
+export class VisualCitationCache {
+  readonly directory: string;
+  readonly ttlMs: number;
+  readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: VisualCitationCacheOptions = {}) {
+    this.directory = options.directory ?? defaultVisualCitationCacheDirectory();
+    this.ttlMs = options.ttlMs ?? VISUAL_CITATION_DEFAULT_CACHE_TTL_MS;
+    this.maxEntries = options.maxEntries ?? VISUAL_CITATION_DEFAULT_CACHE_MAX_ENTRIES;
+    this.now = options.now ?? Date.now;
+    if (typeof this.directory !== 'string' || this.directory.trim().length === 0) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visual citation cache directory must be non-empty');
+    }
+    if (!Number.isFinite(this.ttlMs) || this.ttlMs <= 0) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visual citation cache ttlMs must be positive');
+    }
+    if (!Number.isInteger(this.maxEntries) || this.maxEntries <= 0) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visual citation cache maxEntries must be a positive integer');
+    }
+  }
+
+  private filePath(url: string): string {
+    return visualCitationCachePath(this.directory, url);
+  }
+
+  async get(url: string): Promise<VisualCitationCachedImage | null> {
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visual citation cache URL must be non-empty');
+    }
+    const path = this.filePath(url);
+    let stat;
+    try {
+      stat = await fs.stat(path);
+    } catch (error) {
+      if ((error as { readonly code?: string }).code === 'ENOENT') return null;
+      throw new VisualCitationError('CACHE_READ_FAILED', 'visual citation cache stat failed for ' + path + ': ' + visualCitationCauseMessage(error), error);
+    }
+    if (!stat.isFile()) return null;
+    if (stat.size > VISUAL_CITATION_MAX_DATA_URL_CHARS + 64 * 1024) {
+      await this.delete(url).catch(() => {});
+      return null;
+    }
+    let raw: string;
+    try {
+      raw = await fs.readFile(path, 'utf8');
+    } catch (error) {
+      throw new VisualCitationError('CACHE_READ_FAILED', 'visual citation cache read failed for ' + path + ': ' + visualCitationCauseMessage(error), error);
+    }
+    let record: unknown;
+    try { record = JSON.parse(raw); } catch {
+      await this.delete(url).catch(() => {});
+      return null;
+    }
+    if (!isRecord(record) || record.url !== url || typeof record.fetchedAt !== 'number'
+      || !Number.isFinite(record.fetchedAt) || record.fetchedAt <= 0) {
+      await this.delete(url).catch(() => {});
+      return null;
+    }
+    if (this.now() - record.fetchedAt > this.ttlMs) {
+      await this.delete(url).catch(() => {});
+      return null;
+    }
+    const image = normalizeVisualCitationCachedImage(record.image);
+    if (!image) {
+      await this.delete(url).catch(() => {});
+      return null;
+    }
+    return image;
+  }
+
+  async set(url: string, image: VisualCitationCachedImage): Promise<void> {
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visual citation cache URL must be non-empty');
+    }
+    let normalized: VisualCitationCachedImage;
+    try {
+      const checked = normalizeVisualCitationPayload({ image });
+      normalized = {
+        mimeType: checked.image.mimeType,
+        dataUrl: checked.image.dataUrl,
+        byteLength: checked.image.byteLength,
+      };
+    } catch (error) {
+      throw new VisualCitationError('INVALID_PAYLOAD', 'visual citation cache refused invalid image data: ' + visualCitationCauseMessage(error), error);
+    }
+    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const destination = this.filePath(url);
+    const temp = destination + '.tmp-' + process.pid + '-' + randomBytes(6).toString('hex');
+    const record = { url, fetchedAt: this.now(), image: normalized };
+    try {
+      await fs.writeFile(temp, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(temp, destination);
+    } catch (error) {
+      await fs.unlink(temp).catch(() => {});
+      throw new VisualCitationError('CACHE_WRITE_FAILED', 'visual citation cache write failed for ' + destination + ': ' + visualCitationCauseMessage(error), error);
+    }
+    try { await this.prune(); } catch { /* pruning must not discard a freshly written entry */ }
+  }
+
+  async delete(url: string): Promise<void> {
+    if (typeof url !== 'string' || url.length === 0) return;
+    await fs.unlink(this.filePath(url)).catch(() => {});
+  }
+
+  async prune(): Promise<void> {
+    const entries = await fs.readdir(this.directory, { withFileTypes: true });
+    const files: { readonly path: string; readonly mtimeMs: number }[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const path = join(this.directory, entry.name);
+      try {
+        const stat = await fs.stat(path);
+        files.push({ path, mtimeMs: stat.mtimeMs });
+      } catch { /* a concurrently removed entry is fine */ }
+    }
+    if (files.length <= this.maxEntries) return;
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const entry of files.slice(0, files.length - this.maxEntries)) {
+      await fs.unlink(entry.path).catch(() => {});
+    }
+  }
+}
+
+function resolveVisualCitationCache(options: VisualCitationResolveOptions): VisualCitationCache | null {
+  if (options.cache !== undefined) return options.cache;
+  return new VisualCitationCache({
+    directory: options.cacheDirectory ?? defaultVisualCitationCacheDirectory(),
+    ttlMs: options.cacheTtlMs ?? VISUAL_CITATION_DEFAULT_CACHE_TTL_MS,
+    maxEntries: options.cacheMaxEntries ?? VISUAL_CITATION_DEFAULT_CACHE_MAX_ENTRIES,
+    now: options.now,
+  });
+}
+
+/**
+ * End-to-end daemon-side resolution: search (unless an image URL is supplied),
+ * safely fetch + validate a raster image, use the bounded disk cache, and return
+ * a canonical VisualCitationPayload ready for the L1 overlay bridge. Any search,
+ * network, content-type, size or signature failure throws VisualCitationError.
+ */
+export async function resolveVisualCitation(
+  request: VisualCitationRequest | string,
+  options: VisualCitationResolveOptions = {},
+): Promise<VisualCitationPayload> {
+  const record: Record<string, unknown> = typeof request === 'string'
+    ? { query: request }
+    : isRecord(request) ? request : (() => { throw new VisualCitationError('INVALID_REQUEST', 'visualCitation request must be an object or query string'); })();
+  const query = record.query;
+  const rawImageUrl = record.imageUrl;
+  if (query !== undefined && typeof query !== 'string') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation.query must be a string');
+  }
+  if (rawImageUrl !== undefined && typeof rawImageUrl !== 'string') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation.imageUrl must be a string');
+  }
+  if ((query === undefined || query.trim().length === 0) && (rawImageUrl === undefined || rawImageUrl.trim().length === 0)) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation requires a non-empty query or imageUrl');
+  }
+  if (typeof query === 'string') {
+    if (query.length > VISUAL_CITATION_MAX_SEARCH_QUERY_CHARS) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visualCitation.query exceeds the character cap');
+    }
+    if (/[\u0000-\u001F\u007F]/.test(query)) {
+      throw new VisualCitationError('INVALID_REQUEST', 'visualCitation.query must not contain control characters');
+    }
+  }
+
+  let selected: VisualCitationSearchResult | undefined;
+  if (typeof rawImageUrl === 'string' && rawImageUrl.trim().length > 0) {
+    selected = {
+      imageUrl: rawImageUrl.trim(),
+      ...(typeof record.pageUrl === 'string' && record.pageUrl.trim().length > 0 ? { pageUrl: record.pageUrl.trim() } : {}),
+    };
+  } else {
+    const searchFn = options.search ?? searchWebImages;
+    const searchOptions: VisualCitationSearchOptions = {
+      endpoint: options.searchEndpoint,
+      limit: options.searchLimit,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs,
+      maxRedirects: options.maxRedirects,
+      allowPrivateNetwork: options.allowPrivateNetwork,
+      signal: options.signal,
+    };
+    let results: readonly VisualCitationSearchResult[];
+    try {
+      results = await searchFn(query as string, searchOptions);
+    } catch (error) {
+      if (error instanceof VisualCitationError) throw error;
+      throw new VisualCitationError('SEARCH_FAILED', 'web image search failed for query ' + JSON.stringify(query) + ': ' + visualCitationCauseMessage(error), error);
+    }
+    if (!Array.isArray(results)) {
+      throw new VisualCitationError('SEARCH_FAILED', 'web image search did not return an array');
+    }
+    for (const candidate of results) {
+      const candidateImage = (candidate as unknown as Record<string, unknown> | null)?.imageUrl;
+      if (typeof candidateImage !== 'string' || candidateImage.trim().length === 0) continue;
+      selected = { ...candidate, imageUrl: candidateImage.trim() };
+      break;
+    }
+    if (!selected) {
+      throw new VisualCitationError('SEARCH_EMPTY', 'web image search returned no usable image for query ' + JSON.stringify(query));
+    }
+  }
+
+  const imageUrl = await validateVisualCitationUrl(selected.imageUrl, options);
+  const maxImageBytes = visualCitationMaxImageBytes(options.maxImageBytes);
+  const cache = resolveVisualCitationCache(options);
+  const cached = cache ? await cache.get(imageUrl.href) : null;
+  let image: VisualCitationCachedImage;
+  if (cached && cached.byteLength <= maxImageBytes) {
+    image = cached;
+  } else {
+    const fetched = await fetchVisualCitationImage(imageUrl.href, { ...options, maxImageBytes });
+    image = {
+      mimeType: fetched.mimeType,
+      dataUrl: 'data:' + fetched.mimeType + ';base64,' + fetched.bytes.toString(VISUAL_CITATION_BASE64_ENCODING),
+      byteLength: fetched.bytes.length,
+    };
+    if (cache) await cache.set(imageUrl.href, image);
+  }
+
+  const sourceLabel = visualCitationClipSearchText(selected.sourceLabel ?? selected.title, VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS);
+  const defaultSource: VisualCitationSourceDraft | undefined = selected.pageUrl || selected.imageUrl
+    ? { ...(sourceLabel ? { label: sourceLabel } : {}), url: selected.pageUrl ?? selected.imageUrl }
+    : undefined;
+  const title = record.title !== undefined ? record.title : visualCitationClipSearchText(selected.title, VISUAL_CITATION_MAX_TITLE_CHARS);
+  const caption = record.caption !== undefined ? record.caption : visualCitationClipSearchText(selected.caption, VISUAL_CITATION_MAX_CAPTION_CHARS);
+  const alt = record.alt !== undefined ? record.alt : visualCitationClipSearchText(selected.title, VISUAL_CITATION_MAX_ALT_CHARS);
+  const source = record.source !== undefined ? record.source : defaultSource;
+  const draft: Record<string, unknown> = {
+    image: {
+      dataUrl: image.dataUrl,
+      mimeType: image.mimeType,
+      ...(alt !== undefined ? { alt } : {}),
+    },
+    ...(title !== undefined ? { title } : {}),
+    ...(caption !== undefined ? { caption } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(record.opticalBlend !== undefined ? { opticalBlend: record.opticalBlend } : {}),
+  };
+  try {
+    return normalizeVisualCitationPayload(draft, { maxImageBytes });
+  } catch (error) {
+    throw new VisualCitationError('INVALID_PAYLOAD', 'resolved visualCitation payload was rejected: ' + visualCitationCauseMessage(error), error);
+  }
+}
+
+/**
+ * Attach a normalized visual citation to an upsert paint op. A minimal figure
+ * carrier is required because the native L1 bridge already forwards figure
+ * payloads to the host page (which detects visualCitation first). The host then
+ * renders the caption/source image without any network access.
+ */
+export function withVisualCitationPayload(op: PaintUpsertOp, payload: VisualCitationPayload): PaintUpsertOp {
+  if (op.op !== 'upsert') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation can only be attached to an upsert paint op');
+  }
+  if (op.figure !== undefined) {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation cannot be attached to an upsert that already has a figure payload');
+  }
+  let normalized: VisualCitationPayload;
+  try {
+    if (!isRecord(payload) || !isRecord(payload.caption)) {
+      throw new TypeError('visualCitation payload has no valid caption/image shape');
+    }
+    normalized = normalizeVisualCitationPayload({
+      image: payload.image,
+      title: payload.caption.title,
+      caption: payload.caption.text,
+      source: payload.source,
+      opticalBlend: payload.opticalBlend,
+    });
+  } catch (error) {
+    throw new VisualCitationError('INVALID_PAYLOAD', 'visualCitation payload was rejected: ' + visualCitationCauseMessage(error), error);
+  }
+  const caption = normalized.caption.text || normalized.caption.title || '';
+  return {
+    ...op,
+    figure: {
+      format: 'visual_citation',
+      content: '',
+      ...(caption ? { caption } : {}),
+      opticalBlend: normalized.opticalBlend,
+    },
+    visualCitation: normalized,
+  };
+}
+
+/** Resolve a request and produce the daemon overlay paint op in one production step. */
+export async function resolveVisualCitationPaintOp(
+  op: PaintOp,
+  request: VisualCitationRequest | string,
+  options: VisualCitationResolveOptions = {},
+): Promise<PaintUpsertOp> {
+  if (op.op !== 'upsert') {
+    throw new VisualCitationError('INVALID_REQUEST', 'visualCitation can only be attached to an upsert paint op');
+  }
+  const payload = await resolveVisualCitation(request, options);
+  return withVisualCitationPayload(op, payload);
 }
 
 // Round91: pure L1 citation_focus interaction validation/normalization contract.

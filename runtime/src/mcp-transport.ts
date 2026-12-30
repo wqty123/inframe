@@ -17,6 +17,19 @@ import {
   isAllowedLoopbackOrigin,
 } from './bridge.js';
 import type { ObserveProfileTimings } from './bridge.js';
+import {
+  VISUAL_CITATION_MAX_ALT_CHARS,
+  VISUAL_CITATION_MAX_CAPTION_CHARS,
+  VISUAL_CITATION_MAX_SOURCE_DOMAIN_CHARS,
+  VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS,
+  VISUAL_CITATION_MAX_SOURCE_URL_CHARS,
+  VISUAL_CITATION_MAX_TITLE_CHARS,
+  VISUAL_CITATION_MAX_SEARCH_QUERY_CHARS,
+  VisualCitationError,
+  resolveVisualCitationPaintOp,
+  type VisualCitationRequest,
+  type VisualCitationResolveOptions,
+} from './visual-citation-bridge.js';
 import { InframeSettingsStore } from './settings.js';
 import {
   handleInframeSettingsRequest,
@@ -604,6 +617,27 @@ const paintFigureSchema = z.object({
   opticalBlend: z.boolean().optional(),
 }).strict();
 
+const visualCitationSourceRequestSchema = z.object({
+  label: z.string().max(VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS).optional(),
+  title: z.string().max(VISUAL_CITATION_MAX_SOURCE_LABEL_CHARS).optional(),
+  url: z.string().max(VISUAL_CITATION_MAX_SOURCE_URL_CHARS).optional(),
+  domain: z.string().max(VISUAL_CITATION_MAX_SOURCE_DOMAIN_CHARS).optional(),
+}).strict();
+
+/** #73: optional real web-image search/fetch request resolved by the daemon. */
+const visualCitationRequestSchema = z.object({
+  query: z.string().min(1).max(VISUAL_CITATION_MAX_SEARCH_QUERY_CHARS).optional(),
+  imageUrl: z.string().min(1).max(VISUAL_CITATION_MAX_SOURCE_URL_CHARS).optional(),
+  pageUrl: z.string().min(1).max(VISUAL_CITATION_MAX_SOURCE_URL_CHARS).optional(),
+  title: z.string().max(VISUAL_CITATION_MAX_TITLE_CHARS).optional(),
+  caption: z.string().max(VISUAL_CITATION_MAX_CAPTION_CHARS).optional(),
+  alt: z.string().max(VISUAL_CITATION_MAX_ALT_CHARS).optional(),
+  source: z.union([z.null(), visualCitationSourceRequestSchema]).optional(),
+  opticalBlend: z.boolean().optional(),
+}).strict().refine((value) => value.query !== undefined || value.imageUrl !== undefined, {
+  message: 'visualCitation requires query or imageUrl',
+});
+
 /** #237/#264: host.js compatible background/degraded hint shapes (boolean, state string, metadata object). */
 const paintBackgroundStatusSchema = z.union([
   z.boolean(),
@@ -746,6 +780,8 @@ const paintInputSchema = z.object({
   op: paintOpSchema,
   nowTs: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   trace: modelTimingHintSchema.optional(),
+  /** #73: resolve a cited web image (search/fetch/cache) and inject it into the upsert. */
+  visualCitation: visualCitationRequestSchema.optional(),
 }).strict();
 
 const paintOutputSchema = z.object({
@@ -1001,6 +1037,8 @@ export interface InframeMcpServerOptions {
    * waiting for the daemon round-trip while preserving FIFO order (issue #115).
    */
   readonly preparePaint?: (op: PaintOp) => Promise<PaintOp> | PaintOp;
+  /** #73: optional resolver dependencies (search endpoint/fetch/cache) for inframe.paint.visualCitation. */
+  readonly visualCitation?: VisualCitationResolveOptions;
   /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
   readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
   readonly maxToolInputElements?: number;
@@ -1938,6 +1976,7 @@ export function registerInframeMcpTools(
     async (args) => {
       assertMcpInputBounds(args);
       const { op, nowTs, trace } = args;
+      const visualCitationRequest = (args as { readonly visualCitation?: VisualCitationRequest }).visualCitation;
       // Issue #105/#121: each paint call owns an explicit interaction pin carried through
       // the async continuation (including the fire-and-forget native sink) so concurrent
       // paints cannot attribute dispatch timing to each other's trace.
@@ -1946,7 +1985,16 @@ export function registerInframeMcpTools(
       return runtime.traces.runInInteraction(interactionId, async () => {
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
-      const paintOp = op as PaintOp;
+      let paintOp = op as PaintOp;
+      if (visualCitationRequest !== undefined) {
+        try {
+          paintOp = await resolveVisualCitationPaintOp(paintOp, visualCitationRequest, options.visualCitation);
+        } catch (error) {
+          const code = error instanceof VisualCitationError ? error.code : 'VISUAL_CITATION_FAILED';
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error('visualCitation failed [' + code + ']: ' + message);
+        }
+      }
       const preparePaint = options.preparePaint;
       if (preparePaint) {
         // Round39 ADR-8: preparePaint is the only unbounded async step before the
