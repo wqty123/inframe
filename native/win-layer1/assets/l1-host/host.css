@@ -1003,6 +1003,7 @@ input:focus-visible,
 .l1-math-fallback[data-math-status="unsafe"],
 .l1-math-fallback[data-math-status="oversized"],
 .l1-math-fallback[data-math-status="control"],
+.l1-math-fallback[data-math-status="delimiter"],
 .l1-math-fallback[data-math-status="unavailable"] {
   background: transparent;
   color: rgb(var(--l1-ink-rgb));
@@ -1015,6 +1016,7 @@ input:focus-visible,
 .l1-math-fallback.l1-math-block[data-math-status="unsafe"],
 .l1-math-fallback.l1-math-block[data-math-status="oversized"],
 .l1-math-fallback.l1-math-block[data-math-status="control"],
+.l1-math-fallback.l1-math-block[data-math-status="delimiter"],
 .l1-math-fallback.l1-math-block[data-math-status="unavailable"] {
   padding: 6px 8px;
   box-shadow: inset 0 -1px 0 rgba(var(--l1-bad-rgb), .58);

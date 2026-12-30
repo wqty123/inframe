@@ -60,7 +60,8 @@
   // Strict pre-render deny list: trust:false already blocks these in KaTeX, but
   // blocking them before render keeps fallback plain text deterministic and
   // prevents any future option regression from reaching raw HTML/CSS sinks.
-  const KATEX_FORBIDDEN_COMMAND_RE = /\\(?:htmlClass|htmlData|htmlId|htmlStyle|href|url|includegraphics|style|class|cssId|def|gdef|edef|xdef|newcommand|renewcommand|providecommand|let|futurelet|write|read|openout|closeout|input|include|special|catcode)\b/i;
+  const KATEX_FORBIDDEN_COMMAND_RE = /\\(?:htmlClass|htmlData|htmlId|htmlStyle|html@[A-Za-z]+|href|url|includegraphics|style|class|cssId|def|gdef|edef|xdef|newcommand|renewcommand|providecommand|let|futurelet|write|read|openin|openout|closein|closeout|input|include|includeonly|InputIfFileExists|special|catcode|expandafter|noexpand|csname|endcsname)(?![A-Za-z@])/i;
+  const KATEX_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
   const KATEX_ALLOWED_TAGS = [
     'span', 'math', 'semantics', 'annotation', 'mrow', 'msup', 'msub', 'msubsup',
     'mi', 'mn', 'mo', 'ms', 'mtext', 'mspace', 'mfrac', 'msqrt', 'mroot', 'mtable',
@@ -109,11 +110,34 @@
   ]);
   const katexRenderCache = new Map();
 
+  function katexDelimiterIssue(raw) {
+    const source = String(raw ?? '').trim();
+    if (!source) return null;
+    const pairs = [
+      ['$$', '$$', false],
+      ['\\[', '\\]', false],
+      ['\\(', '\\)', true],
+      ['$', '$', true],
+    ];
+    for (const [open, close, stopAtNewline] of pairs) {
+      if (!source.startsWith(open)) continue;
+      const end = findKatexClosing(source, open.length, close, stopAtNewline);
+      if (end !== source.length - close.length) return 'delimiter';
+      return hasUnescapedSingleDollar(source.slice(open.length, end)) ? 'delimiter' : null;
+    }
+    for (const close of ['$$', '\\]', '\\)', '$']) {
+      if (source.endsWith(close)) return 'delimiter';
+    }
+    if (hasUnescapedSingleDollar(source)) return 'delimiter';
+    return null;
+  }
+
   function katexSourceRejectReason(tex) {
     const source = String(tex ?? '');
     if (source.length > KATEX_MAX_TEX_CHARS) return 'oversized';
-    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(source)) return 'control';
+    if (KATEX_CONTROL_RE.test(source)) return 'control';
     if (KATEX_FORBIDDEN_COMMAND_RE.test(source)) return 'forbidden';
+    if (katexDelimiterIssue(source) !== null) return 'delimiter';
     return null;
   }
 
@@ -279,7 +303,7 @@
     const rejectReason = katexSourceRejectReason(source);
     if (rejectReason === 'oversized') return { ok: false, reason: 'oversized' };
     if (rejectReason === 'control') return { ok: false, reason: 'control' };
-    if (rejectReason !== null) return { ok: false, reason: 'unsafe' };
+    if (rejectReason !== null) return { ok: false, reason: rejectReason === 'forbidden' ? 'unsafe' : rejectReason };
     if (!katex || typeof katex.renderToString !== 'function') return { ok: false, reason: 'unavailable' };
     try {
       const html = katex.renderToString(source, katexRenderOptions(displayMode === true));
@@ -316,7 +340,7 @@
       if (last >= 0xd800 && last <= 0xdbff) end -= 1;
     }
     let text = source.slice(0, end)
-      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, '\uFFFD');
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '\uFFFD');
     if (source.length > end) text += '…';
     return text;
   }
@@ -349,6 +373,44 @@
       kept.push(`${prop}: ${val}`);
     }
     return kept.join('; ');
+  }
+  function clearMathRenderArtifacts(root) {
+    if (!root || typeof root !== 'object') return;
+    const nodes = [root];
+    if (typeof root.querySelectorAll === 'function') {
+      try {
+        const descendants = root.querySelectorAll('*');
+        if (descendants) for (const node of descendants) nodes.push(node);
+      } catch {}
+    }
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.dataset) { try { delete node.dataset.mathStatus; } catch {} }
+      if (typeof node.removeAttribute === 'function') {
+        try { node.removeAttribute('data-math-status'); } catch {}
+        try { node.removeAttribute('style'); } catch {}
+      }
+      if (node.style && typeof node.removeAttribute !== 'function') {
+        try { node.style.cssText = ''; } catch {}
+      }
+      if (node.classList && typeof node.classList.remove === 'function') {
+        try { node.classList.remove('l1-math-fallback'); } catch {}
+      }
+    }
+  }
+
+  function ensureMathDispose(wrap) {
+    if (!wrap || (typeof wrap.__l1Dispose === 'function' && wrap.__l1Dispose.__l1MathCleanup === true)) return;
+    const dispose = () => {
+      wrap.__l1MathDisposed = true;
+      wrap.__l1MathGeneration = (Number(wrap.__l1MathGeneration) || 0) + 1;
+      clearMathRenderArtifacts(wrap);
+      wrap.textContent = '';
+      if (wrap.dataset) { try { delete wrap.dataset.mathStatus; } catch {} }
+      if (wrap.__l1Dispose === dispose) wrap.__l1Dispose = null;
+    };
+    dispose.__l1MathCleanup = true;
+    wrap.__l1Dispose = dispose;
   }
   // </l1-katex-pure>
 
@@ -1274,18 +1336,26 @@
 
   function appendRichText(target, text) {
     const source = String(text ?? '');
+    const mathGeneration = (Number(target.__l1MathGeneration) || 0) + 1;
+    target.__l1MathGeneration = mathGeneration;
     const segments = parseMathSegments(source);
     const hasMath = segments.some((segment) => segment.kind === 'math');
     // KaTeX is lazy-loaded (issue #124): if math tokens are present before the
     // vendor bundle arrives, show the plain fallback now and re-render once it lands.
     if (hasMath && !window.katex) {
-      ensureKatex().then((ok) => {
-        // Do not replace a table cell that the user is actively editing (Round77 raw text contract).
-        if (!ok || !target.isConnected || (target.dataset && target.dataset.editState === 'editing')) return;
-        target.textContent = '';
-        appendRichText(target, source);
-        queueHitReport();
-      });
+      let pending;
+      try { pending = ensureKatex(); } catch { pending = null; }
+      if (pending && typeof pending.then === 'function') {
+        Promise.resolve(pending).then((ok) => {
+          // Do not replace a table cell that the user is actively editing (Round77 raw text contract).
+          if (!ok || !target.isConnected || target.__l1MathDisposed === true
+            || target.__l1MathGeneration !== mathGeneration
+            || (target.dataset && target.dataset.editState === 'editing')) return;
+          target.textContent = '';
+          appendRichText(target, source);
+          queueHitReport();
+        }).catch(() => {});
+      }
     }
     for (const segment of segments) {
       if (segment.kind === 'text') {
@@ -1305,6 +1375,7 @@
         span.textContent = katexFallbackText(segment.raw);
         span.dataset.mathStatus = rendered.reason ?? 'fallback';
       }
+      ensureMathDispose(span);
       target.appendChild(span);
     }
   }
@@ -3208,8 +3279,15 @@
   }
 
   function renderMathInto(wrap, tex, displayMode) {
+    if (wrap.__l1MathDisposed === true) return;
+    ensureMathDispose(wrap);
+    wrap.__l1MathGeneration = (Number(wrap.__l1MathGeneration) || 0) + 1;
+    clearMathRenderArtifacts(wrap);
     wrap.textContent = '';
     wrap.dataset.mathStatus = '';
+    if (typeof wrap.removeAttribute === 'function') {
+      try { wrap.removeAttribute('style'); } catch {}
+    }
     const rendered = renderKatexSanitized(tex, displayMode === true);
     if (rendered.ok) {
       wrap.innerHTML = rendered.html;
@@ -3226,8 +3304,18 @@
   function renderMath(component) {
     const diagram = isPlainObject(component.diagram) ? component.diagram : {};
     const rawTex = String(component.math ?? diagram.content ?? component.figure?.content ?? component.content ?? '');
-    const parsed = normalizeMathPayload(rawTex, component.displayMode);
     const wrap = el('div', 'l1-math l1-surface');
+    ensureMathDispose(wrap);
+    const requestedDisplay = component.displayMode !== false;
+    if (rawTex.length > KATEX_MAX_TEX_CHARS + 32) {
+      const fallback = el('code', `${KATEX_FALLBACK_CLASS}${requestedDisplay ? ' l1-math-block' : ''}`);
+      fallback.textContent = katexFallbackText(rawTex);
+      fallback.dataset.mathStatus = 'oversized';
+      wrap.appendChild(fallback);
+      wrap.dataset.mathStatus = 'oversized';
+      return wrap;
+    }
+    const parsed = normalizeMathPayload(rawTex, component.displayMode);
     if (!parsed.tex.trim()) {
       const fallback = el('code', `${KATEX_FALLBACK_CLASS} l1-math-block`);
       fallback.textContent = katexFallbackText(rawTex);
@@ -3242,11 +3330,16 @@
       // Lazy KaTeX (issue #124): show the source immediately, then swap in the
       // typeset formula once the vendor bundle has loaded.
       renderMathInto(wrap, parsed.tex, parsed.displayMode);
-      ensureKatex().then((ok) => {
-        if (!ok || !wrap.isConnected) return;
-        renderMathInto(wrap, parsed.tex, parsed.displayMode);
-        queueHitReport();
-      });
+      const generation = Number(wrap.__l1MathGeneration) || 0;
+      let pending;
+      try { pending = ensureKatex(); } catch { pending = null; }
+      if (pending && typeof pending.then === 'function') {
+        Promise.resolve(pending).then((ok) => {
+          if (!ok || wrap.__l1MathDisposed === true || wrap.__l1MathGeneration !== generation || !wrap.isConnected) return;
+          renderMathInto(wrap, parsed.tex, parsed.displayMode);
+          queueHitReport();
+        }).catch(() => {});
+      }
     }
     return wrap;
   }
