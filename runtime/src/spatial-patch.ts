@@ -44,6 +44,62 @@ export interface SpatialTransformDelta {
   readonly scaleY: number;
 }
 
+// ---------------------------------------------------------------------------
+// F12 / PPT-style live property edits (issue #156): original -> target.
+// ---------------------------------------------------------------------------
+
+/**
+ * Whitelisted per-element visual fields supported by the F12 in-place style
+ * editor. The list is intentionally closed: only semantic properties travel
+ * in styleDiff; no arbitrary CSS text, selectors, URLs or expressions do.
+ */
+export const SPATIAL_STYLE_FIELDS = [
+  'color',
+  'accent',
+  'fontSize',
+  'padding',
+  'spacing',
+  'width',
+  'height',
+  'radius',
+] as const;
+export type SpatialStyleField = (typeof SPATIAL_STYLE_FIELDS)[number];
+
+/** Bounds for numeric style values (all CSS px). */
+export const SPATIAL_STYLE_LIMITS = {
+  fontSize: { min: 4, max: 512 },
+  padding: { min: 0, max: 512 },
+  spacing: { min: -512, max: 512 },
+  width: { min: 1, max: 8192 },
+  height: { min: 1, max: 8192 },
+  radius: { min: 0, max: 4096 },
+} as const;
+
+/** Canonical color strings are lowercase #rrggbb; numeric fields stay numbers. */
+export type SpatialStyleValue = string | number;
+
+/**
+ * One exact property difference source agents can apply directly:
+ * { field: 'fontSize', original: 14, target: 18 }.
+ * Color values are canonical lowercase '#rrggbb'.
+ */
+export interface SpatialStyleDiffEntry {
+  readonly field: SpatialStyleField;
+  readonly original: SpatialStyleValue;
+  readonly target: SpatialStyleValue;
+}
+
+/** Loose pre-validation draft accepted by compileSpatialPatch.styleDiff. */
+export interface SpatialStyleDiffDraft {
+  readonly field: unknown;
+  readonly original: unknown;
+  readonly target: unknown;
+}
+
+export type SpatialStyleDiff = readonly SpatialStyleDiffEntry[];
+/** Alias for the one-shot Enter patch type used by the host style editor. */
+export type SpatialPatch = CompiledSpatialPatch;
+
 /** One compiled pin: normalized, target-local and page-space coordinates. */
 export interface SpatialAnnotation {
   readonly id: string;
@@ -83,6 +139,8 @@ export interface CompiledSpatialPatch {
   readonly targetBounds: Rect;
   readonly transformDelta: SpatialTransformDelta;
   readonly annotations: readonly SpatialAnnotation[];
+  /** Exact field-level visual differences from the F12 style editor (empty when untouched). */
+  readonly styleDiff: readonly SpatialStyleDiffEntry[];
 }
 
 export interface SpatialPatchDraft {
@@ -93,6 +151,8 @@ export interface SpatialPatchDraft {
   /** When targetBounds is absent, target bounds are derived from this delta. */
   readonly transformDelta?: SpatialTransformDelta;
   readonly annotations?: readonly SpatialAnnotationDraft[];
+  /** F12/PPT-style live field edits compiled with this Enter patch. */
+  readonly styleDiff?: readonly (SpatialStyleDiffEntry | SpatialStyleDiffDraft)[];
 }
 
 export interface DeletedSpatialElement {
@@ -180,6 +240,83 @@ function finiteNumber(value: number, name: string): void {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new RangeError(`spatial ${name} must be a finite number`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Style diff validation
+// ---------------------------------------------------------------------------
+
+function isSpatialStyleField(value: unknown): value is SpatialStyleField {
+  return typeof value === 'string' && (SPATIAL_STYLE_FIELDS as readonly string[]).includes(value);
+}
+
+function normalizeSpatialStyleColor(value: unknown, label: string): string {
+  if (Array.isArray(value)) {
+    if (value.length !== 3) throw new TypeError(`${label} must be a #rrggbb color or RGB triple`);
+    const channels = value.map((channel, index) => {
+      if (typeof channel !== 'number' || !Number.isFinite(channel) || channel < 0 || channel > 255) {
+        throw new RangeError(`${label}[${index}] must be a finite channel in [0, 255]`);
+      }
+      return Math.round(channel);
+    });
+    return '#' + channels.map((channel) => channel.toString(16).padStart(2, '0')).join('');
+  }
+  if (typeof value !== 'string') throw new TypeError(`${label} must be a #rrggbb color string`);
+  const trimmed = value.trim();
+  if (!/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed)) {
+    throw new RangeError(`${label} must be a #rgb or #rrggbb color`);
+  }
+  if (trimmed.length === 4) {
+    return '#' + trimmed.slice(1).split('').map((part) => part + part).join('').toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+function normalizeSpatialStyleValue(field: SpatialStyleField, value: unknown, label: string): SpatialStyleValue {
+  if (field === 'color' || field === 'accent') return normalizeSpatialStyleColor(value, label);
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite number`);
+  }
+  const limit = SPATIAL_STYLE_LIMITS[field];
+  if (value < limit.min || value > limit.max) {
+    throw new RangeError(`${label} must be between ${limit.min} and ${limit.max}`);
+  }
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Validates, canonicalizes and sorts a styleDiff. Unknown fields, duplicate
+ * fields, CSS-text injection and non-finite/out-of-range numbers fail closed.
+ * Entries whose normalized original === target are omitted (they are not a diff).
+ */
+export function normalizeSpatialStyleDiff(value: unknown): SpatialStyleDiffEntry[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new TypeError('spatial styleDiff must be an array');
+  if (value.length > SPATIAL_STYLE_FIELDS.length * 2) {
+    throw new RangeError('spatial styleDiff has too many entries');
+  }
+  const normalized = new Map<SpatialStyleField, SpatialStyleDiffEntry>();
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = value[index];
+    const label = `styleDiff[${index}]`;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TypeError(`${label} must be an object`);
+    }
+    const entry = raw as Record<string, unknown>;
+    if (!isSpatialStyleField(entry.field)) {
+      throw new RangeError(`${label}.field must be one of ${SPATIAL_STYLE_FIELDS.join(', ')}: ${String(entry.field)}`);
+    }
+    if (normalized.has(entry.field)) throw new Error(`duplicate spatial styleDiff field: ${entry.field}`);
+    const field = entry.field;
+    const original = normalizeSpatialStyleValue(field, entry.original, `${label}.original`);
+    const target = normalizeSpatialStyleValue(field, entry.target, `${label}.target`);
+    if (original === target) continue;
+    normalized.set(field, { field, original, target });
+  }
+  // Schema order (not caller insertion order) keeps the agent-facing diff deterministic.
+  return SPATIAL_STYLE_FIELDS
+    .filter((field) => normalized.has(field))
+    .map((field) => normalized.get(field)!);
 }
 
 /** Normalizes a possibly reversed marquee (negative width/height) into a Rect. */
@@ -453,6 +590,7 @@ export function compileSpatialPatch(draft: SpatialPatchDraft): CompiledSpatialPa
     targetBounds,
     transformDelta: deriveTransformDelta(originalBounds, targetBounds),
     annotations: compileAnnotations(draft.annotations ?? [], targetBounds),
+    styleDiff: normalizeSpatialStyleDiff(draft.styleDiff),
   };
 }
 

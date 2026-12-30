@@ -390,6 +390,70 @@ Every L1 component is draggable from its blank/title ink area (a restrained hove
 
 `anchor` is the updated `PaintAnchor` after the shift, or `null` for an unanchored patch; `rect` is the resolved physical screen rect at drop time. Runtime consumers prefer `anchor` (absolute, scroll-ratio preserving) and fall back to `rect` + `dx`/`dy`. The same refresh's `layout_sync` already carries the shifted rect (the page must not apply the local delta twice), and quiz hit regions are re-synced from the new rect.
 
+### 4.4 F12 / PPT-style in-place style micro-adjust (issue #156)
+
+While spatial edit mode is active and exactly one component is selected, the host exposes a compact frameless property strip at the selected element. It can be opened with **F12**, the **Style F12** toolbar button, or the generic `spatial_style` control message; the same actions are available through `window.__inframeL1Host.spatial.style`:
+
+```json
+{ "kind": "spatial_style", "action": "open", "elementId": "chart-1" }
+```
+
+`action` is `open` (default), `set` (with `field`/`value`), `toggle`, `commit`/`apply`, or `cancel`/`close`. The public API mirrors it as `spatial.style.open/toggle/set/commit/cancel/state`. This is still the single universal spatial-edit primitive: the host does not special-case a component kind. Opening the strip never calls `focus()`, never moves the cursor or opens a modal/window; the controls are ordinary in-page range/color inputs sized to fit the selection.
+
+The closed field whitelist is mirrored by `runtime/src/spatial-patch.ts`:
+
+| field | value | bounds |
+| --- | --- | --- |
+| `color`, `accent` | lowercase `#rrggbb` (input may be `#rgb` or an RGB triple; canonicalized) | 0..255 channels |
+| `fontSize` | px number | 4..512 |
+| `padding` | px number | 0..512 |
+| `spacing` | px number (letter spacing) | -512..512 |
+| `width`, `height` | px number | 1..8192 |
+| `radius` | px number | 0..4096 |
+
+Any other field, CSS text, selector, URL/expression, duplicate field, non-finite number or out-of-range value is rejected at both ends. There is no raw `style` text channel.
+
+Every `input` event previews locally on the existing component node only (no re-render/double paint), writing the whitelisted `data-spatial-style-*` marker plus the matching `--l1-style-*` custom property. The strip itself is transparent, borderless, has no shadow/backdrop blur, and uses `var(--l1-apca-ink-rgb, var(--l1-ink-rgb))` for text and `--l1-accent-rgb` for control emphasis, so it follows the sampled host polarity and APCA ink. Each preview change calls `queueHitReport()` so hit regions track the previewed geometry within the same gate coalescing contract.
+
+**One Enter (or Apply click) commits all pending changes once**, leaving the DOM previewed:
+
+```json
+{
+  "kind": "interaction",
+  "protocolVersion": 1,
+  "cardId": "chart-1",
+  "action": "spatial_patch",
+  "event": "spatial_patch",
+  "elementId": "chart-1",
+  "originalBounds": { "x": 80, "y": 380, "width": 520, "height": 300 },
+  "targetBounds": { "x": 80, "y": 380, "width": 560, "height": 300 },
+  "transformDelta": { "dx": 0, "dy": 0, "dw": 40, "dh": 0, "scaleX": 1.076923, "scaleY": 1 },
+  "annotations": [],
+  "styleDiff": [
+    { "field": "fontSize", "original": 14, "target": 18 },
+    { "field": "width", "original": 520, "target": 560 },
+    { "field": "color", "original": "#161c26", "target": "#ff5500" }
+  ],
+  "data": {
+    "elementId": "chart-1",
+    "originalBounds": { "x": 80, "y": 380, "width": 520, "height": 300 },
+    "targetBounds": { "x": 80, "y": 380, "width": 560, "height": 300 },
+    "transformDelta": { "dx": 0, "dy": 0, "dw": 40, "dh": 0, "scaleX": 1.076923, "scaleY": 1 },
+    "annotations": [],
+    "styleDiff": [
+      { "field": "fontSize", "original": 14, "target": 18 },
+      { "field": "width", "original": 520, "target": 560 },
+      { "field": "color", "original": "#161c26", "target": "#ff5500" }
+    ]
+  }
+}
+```
+
+- `styleDiff` is the exact, original → target source-oriented diff: `field`, `original`, `target`, in the whitelist order above (no-op entries are omitted). Color values are canonical lowercase `#rrggbb`; numeric values are px.
+- The same single patch carries the existing geometry delta and compiled normalized annotations; a style-only gesture (no pins) emits `spatial_patch` with `annotations: []`. Width/height edits also update the measured `targetBounds`/`transformDelta` so geometry and style agree.
+- For backward compatibility, patches with no style edits omit `styleDiff` entirely (the legacy keys are unchanged). The compile helper `compileSpatialPatch({ ..., styleDiff })` in `runtime/src/spatial-patch.ts` validates/canonicalizes the same schema and appends `styleDiff`.
+- **Esc** (or Cancel) restores the exact previous per-field attributes/custom-property values captured when the strip opened; selection change, deactivation, component removal, clear_all and re-render also cancel an uncommitted preview. After Enter the preview remains until the next paint/layout_sync replaces the node.
+
 ## 5. Geometry and DPI
 
 `rect` values are the same physical screen pixel coordinates used by `layer1.paint`. The host page converts them to WebView viewport CSS pixels by dividing by `window.devicePixelRatio` before absolute positioning. If a future daemon bridge already performs that conversion it may set:
