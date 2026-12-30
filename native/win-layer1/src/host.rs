@@ -287,3 +287,33 @@ pub fn install_kill_on_close_job() -> Result<JobGuard, String> {
 pub fn spawn_parent_watchdog(_parent_pid: u32) -> Result<(), String> {
     Err("parent watchdog requires Windows".into())
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    #[test]
+    fn child_job_handle_is_configured_to_kill_on_close() {
+        let job = create_child_job().expect("create child job with kill-on-close limit");
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                Some(job.handle),
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                None,
+            )
+            .expect("query Job Object extended limits");
+        }
+        assert_ne!(
+            info.BasicLimitInformation.LimitFlags.0 & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0,
+            0,
+            "WebView2 Job Object must be armed with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"
+        );
+    }
+}

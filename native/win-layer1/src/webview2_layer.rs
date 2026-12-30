@@ -26,8 +26,9 @@ mod platform {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2CompositionController,
         ICoreWebView2Controller2, ICoreWebView2Environment12, ICoreWebView2Environment3,
-        ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_3,
-        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+        ICoreWebView2Environment8, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_3,
+        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_PROCESS_KIND,
+        COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
     };
     use webview2_com::{
         CreateCoreWebView2CompositionControllerCompletedHandler,
@@ -56,6 +57,138 @@ mod platform {
         /// True once asynchronous creation has been dispatched (guards duplicate
         /// try_create calls while the environment/controller callbacks are in flight).
         static WV2_CREATE_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Dedicated kill-on-close Job Object owned by the overlay thread. If
+        /// win-layer1.exe is force-terminated, the kernel closes this last handle
+        /// and kills every WebView2 process assigned to it, so msedgewebview2.exe
+        /// cannot keep EBWebView's user-data files locked (0x800700AA on restart).
+        static WV2_JOB: std::cell::RefCell<Option<crate::host::JobGuard>> =
+            const { std::cell::RefCell::new(None) };
+        /// PIDs already accepted by WV2_JOB (environment pass + browser PID).
+        static WV2_JOB_ASSIGNED: std::cell::RefCell<std::collections::HashSet<u32>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+
+    /// Pure assignment order for the WebView2 process tree: the browser process
+    /// goes first (so future msedgewebview2.exe children inherit the Job), then
+    /// the enumerated child PIDs in stable order. Invalid/duplicate IDs are dropped.
+    fn webview2_job_pid_plan(browser_pid: Option<u32>, enumerated: &[i32]) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if let Some(pid) = browser_pid {
+            if pid > 0 { pids.push(pid); }
+        }
+        let mut rest: Vec<u32> = enumerated.iter().copied().filter(|pid| *pid > 0)
+            .map(|pid| pid as u32).collect();
+        rest.sort_unstable();
+        rest.dedup();
+        for pid in rest {
+            if !pids.contains(&pid) { pids.push(pid); }
+        }
+        pids
+    }
+
+    /// Testable assignment loop: one rejected PID is logged and skipped, never
+    /// aborting the rest of the process tree or the caller's callback.
+    fn assign_webview2_job_candidates<F>(
+        browser_pid: Option<u32>,
+        enumerated: &[i32],
+        mut assign: F,
+    ) -> (usize, usize)
+    where
+        F: FnMut(u32) -> Result<(), String>,
+    {
+        let mut attempted = 0usize;
+        let mut failed = 0usize;
+        for pid in webview2_job_pid_plan(browser_pid, enumerated) {
+            attempted += 1;
+            if let Err(error) = assign(pid) {
+                failed += 1;
+                tracing::warn!(pid, error = %error, "L1 WebView2 Job Object assignment failed; process may outlive daemon");
+            }
+        }
+        (attempted, failed)
+    }
+
+    fn ensure_webview2_job() -> bool {
+        WV2_JOB.with(|slot| {
+            if slot.borrow().is_some() { return true; }
+            match crate::host::create_child_job() {
+                Ok(job) => {
+                    *slot.borrow_mut() = Some(job);
+                    tracing::info!("L1 WebView2 kill-on-close Job Object armed");
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "L1 WebView2 kill-on-close Job Object creation failed; orphan protection unavailable");
+                    false
+                }
+            }
+        })
+    }
+
+    fn webview2_job_assign_pid(pid: u32) -> Result<(), String> {
+        if pid == 0 { return Err("refusing to assign PID 0".into()); }
+        let already = WV2_JOB_ASSIGNED.with(|slot| slot.borrow().contains(&pid));
+        if already { return Ok(()); }
+        let result = WV2_JOB.with(|slot| {
+            let guard = slot.borrow();
+            let Some(job) = guard.as_ref() else {
+                return Err("L1 WebView2 kill-on-close Job Object is not armed".to_string());
+            };
+            crate::host::assign_pid_to_job(job, pid)
+        });
+        if result.is_ok() {
+            WV2_JOB_ASSIGNED.with(|slot| { slot.borrow_mut().insert(pid); });
+        }
+        result
+    }
+
+    /// Snapshot the WebView2 environment's current process list; the browser PID
+    /// is identified by process kind so it can enter the Job first.
+    fn webview2_job_process_snapshot(environment8: &ICoreWebView2Environment8) -> (Option<u32>, Vec<i32>) {
+        unsafe {
+            let infos = match environment8.GetProcessInfos() {
+                Ok(infos) => infos,
+                Err(error) => {
+                    tracing::warn!(error = %error, "L1 WebView2 process enumeration failed; browser-PID fallback remains");
+                    return (None, Vec::new());
+                }
+            };
+            let mut count = 0u32;
+            if let Err(error) = infos.Count(&mut count) {
+                tracing::warn!(error = %error, "L1 WebView2 process count failed");
+                return (None, Vec::new());
+            }
+            let mut pids = Vec::new();
+            let mut browser = None;
+            for index in 0..count {
+                let info = match infos.GetValueAtIndex(index) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        tracing::debug!(index, error = %error, "L1 WebView2 process info read failed");
+                        continue;
+                    }
+                };
+                let mut pid = 0i32;
+                if let Err(error) = info.ProcessId(&mut pid) {
+                    tracing::debug!(index, error = %error, "L1 WebView2 process PID read failed");
+                    continue;
+                }
+                if pid <= 0 { continue; }
+                let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+                if info.Kind(&mut kind).is_ok() && kind == COREWEBVIEW2_PROCESS_KIND_BROWSER {
+                    browser = Some(pid as u32);
+                }
+                pids.push(pid);
+            }
+            (browser, pids)
+        }
+    }
+
+    fn webview2_job_assign_environment(environment8: &ICoreWebView2Environment8) {
+        let (browser, pids) = webview2_job_process_snapshot(environment8);
+        let (attempted, failed) =
+            assign_webview2_job_candidates(browser, &pids, webview2_job_assign_pid);
+        tracing::debug!(attempted, failed, "L1 WebView2 environment process-tree job pass");
     }
 
     /// RAII wrapper for the WebView2 event token returned by add_WebMessageReceived.
@@ -1207,6 +1340,7 @@ mod platform {
         if WV2_CREATE_STARTED.with(|started| started.replace(true)) {
             return Ok(WebView2Layer { _private: () });
         }
+        ensure_webview2_job();
         let visual = unsafe {
             let raw = windows062::core::IUnknown::from_raw(root_visual_raw as *mut _);
             let held = raw.clone();
@@ -1243,6 +1377,11 @@ mod platform {
                     tracing::warn!("webview2 environment creation returned null");
                     return Ok(());
                 };
+                if let Ok(environment8) = environment.cast::<ICoreWebView2Environment8>() {
+                    webview2_job_assign_environment(&environment8);
+                } else {
+                    tracing::debug!("ICoreWebView2Environment8 unavailable; WebView2 process enumeration disabled");
+                }
                 let environment3: ICoreWebView2Environment3 = match environment.cast() {
                     Ok(env) => env,
                     Err(err) => {
@@ -1337,6 +1476,20 @@ mod platform {
             let webview = controller2
                 .CoreWebView2()
                 .map_err(|err| format!("CoreWebView2 accessor failed: {err}"))?;
+
+            // Fallback/primary browser-PID attachment: assigning the browser puts
+            // the WebView2 tree in the same job; later msedgewebview2.exe children
+            // inherit it. The HashSet de-dups the earlier environment pass.
+            let mut browser_pid = 0u32;
+            match webview.BrowserProcessId(&mut browser_pid) {
+                Ok(()) if browser_pid > 0 => {
+                    let (attempted, failed) =
+                        assign_webview2_job_candidates(Some(browser_pid), &[], webview2_job_assign_pid);
+                    tracing::debug!(attempted, failed, "L1 WebView2 browser-PID job pass");
+                }
+                Ok(()) => tracing::warn!("L1 WebView2 BrowserProcessId returned zero"),
+                Err(error) => tracing::warn!(error = %error, "L1 WebView2 BrowserProcessId unavailable"),
+            }
 
             // Prefer the bundled L1 host page (assets/l1-host/index.html, issue #73 rich
             // components) through a virtual-host mapping (issue #141): a stable https
@@ -2479,6 +2632,31 @@ mod platform {
             assert!(not_ready.contains(&expected_index.display().to_string()), "not-ready path must be explicit: {not_ready}");
             assert!(not_ready.contains("PAGE_READY"), "{not_ready}");
             assert!(l1_host_unavailable_reason_for(None).contains("current executable"));
+        }
+
+        #[test]
+        fn webview2_job_pid_plan_prioritizes_browser_dedups_and_drops_invalid_pids() {
+            assert_eq!(
+                webview2_job_pid_plan(Some(42), &[99, 7, 42, 7, 0, -1]),
+                vec![42, 7, 99]
+            );
+            assert_eq!(webview2_job_pid_plan(None, &[9, 3, 9]), vec![3, 9]);
+            assert!(webview2_job_pid_plan(Some(0), &[0, -7]).is_empty());
+        }
+
+        #[test]
+        fn webview2_job_assignment_continues_after_a_rejected_pid_and_reports_the_failure() {
+            let mut seen = Vec::new();
+            let (attempted, failed) = assign_webview2_job_candidates(
+                Some(10),
+                &[0, -4, 11, 11, 12],
+                |pid| {
+                    seen.push(pid);
+                    if pid == 11 { Err("access denied for test".to_string()) } else { Ok(()) }
+                },
+            );
+            assert_eq!(seen, vec![10, 11, 12], "browser first, invalid/duplicate PIDs dropped");
+            assert_eq!((attempted, failed), (3, 1), "one failure is logged/counted without aborting the tree");
         }
     }
 }
