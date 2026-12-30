@@ -87,14 +87,26 @@ fn decode_mask_cropped(
     y0: usize,
     cw: usize,
     ch: usize,
-) -> Vec<bool> {
+) -> Option<Vec<bool>> {
     let w = mask.width as usize;
-    let total = w.saturating_mul(mask.height as usize);
-    let mut grid = vec![false; cw * ch];
+    let h = mask.height as usize;
+    if w == 0 || h == 0 || cw == 0 || ch == 0 {
+        return None;
+    }
+    // checked total: never let a malformed width/height wrap to a small grid.
+    let total = w.checked_mul(h)?;
+    let x1_excl = x0.checked_add(cw)?;
+    let y1_excl = y0.checked_add(ch)?;
+    if x1_excl > w || y1_excl > h {
+        return None;
+    }
+    let Some(cells) = checked_contour_crop_cells(cw, ch) else {
+        return None;
+    };
+    let y_last = y1_excl - 1;
+    let mut grid = vec![false; cells];
     let mut idx = 0usize;
     let mut foreground = false; // counts always start with a background run
-    let x1_excl = x0 + cw;
-    let y_last = y0 + ch - 1;
     for count in &mask.counts {
         let end = idx.saturating_add(*count as usize).min(total);
         if foreground && end > idx {
@@ -121,7 +133,20 @@ fn decode_mask_cropped(
             break;
         }
     }
-    grid
+    Some(grid)
+}
+
+/// Maximum number of bool cells a contour crop may materialise. `16_000_000`
+/// reserves roughly 16 MiB for the crop grid and keeps all subsequent segment
+/// vectors bounded by the same geometry; exceeding it fails closed.
+pub const MAX_CONTOUR_CROP_CELLS: usize = 16_000_000;
+
+/// Checked cell product used by `decode_mask_cropped`. Exposed for boundary tests:
+/// overflow returns None and the explicit cap rejects oversized crops before
+/// any allocation.
+fn checked_contour_crop_cells(cw: usize, ch: usize) -> Option<usize> {
+    let cells = cw.checked_mul(ch)?;
+    (cells > 0 && cells <= MAX_CONTOUR_CROP_CELLS).then_some(cells)
 }
 
 /// Extracts smoothed vector contours for every foreground connected region of the mask.
@@ -145,7 +170,11 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
     let crop_y1 = (bbox.max_y + 1).min(h - 1);
     let cw = crop_x1 - crop_x0 + 1;
     let ch = crop_y1 - crop_y0 + 1;
-    let grid = decode_mask_cropped(mask, crop_x0, crop_y0, cw, ch);
+    let Some(grid) = decode_mask_cropped(mask, crop_x0, crop_y0, cw, ch) else {
+        // Overflow, out-of-range crop or the explicit cell cap: fail closed and
+        // do not allocate or emit partial contours.
+        return Vec::new();
+    };
     // Cell-based marching squares: cells are (w-1)x(h-1); a contour line passes
     // through cells whose corners are mixed. We gather contour segments then chain
     // them into polygons.
@@ -191,23 +220,31 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
     let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut used = vec![false; segments.len()];
     let quantize = |p: (f32, f32)| ((p.0 * 2.0).round() as i64, (p.1 * 2.0).round() as i64);
-    let mut endpoints: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
-    for (idx, seg) in segments.iter().enumerate() {
-        endpoints.entry(quantize(seg.0)).or_default().push(idx);
-        endpoints.entry(quantize(seg.1)).or_default().push(idx);
+    // Round109 hot path: quantize every segment endpoint exactly once and reuse
+    // the keys for the hash index and chain walk. The walk previously called
+    // quantize(tail)/quantize(chain[0])/quantize(a) on each inner iteration.
+    let segment_keys: Vec<((i64, i64), (i64, i64))> = segments
+        .iter()
+        .map(|(a, b)| (quantize(*a), quantize(*b)))
+        .collect();
+    let mut endpoints: std::collections::HashMap<(i64, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, keys) in segment_keys.iter().enumerate() {
+        endpoints.entry(keys.0).or_default().push(idx);
+        endpoints.entry(keys.1).or_default().push(idx);
     }
     for start in 0..segments.len() {
         if used[start] {
             continue;
         }
         used[start] = true;
+        let start_key = segment_keys[start].0;
         let mut chain = vec![segments[start].0, segments[start].1];
+        let mut tail_key = segment_keys[start].1;
         loop {
-            let tail = *chain.last().unwrap();
-            if quantize(tail) == quantize(chain[0]) {
+            if tail_key == start_key {
                 break; // closed
             }
-            let tail_key = quantize(tail);
             let mut found = false;
             if let Some(candidates) = endpoints.get(&tail_key) {
                 for &next in candidates {
@@ -215,10 +252,13 @@ pub fn extract_contours(mask: &SegmentationMaskRle) -> Vec<MaskContour> {
                         continue;
                     }
                     let (a, b) = segments[next];
-                    if quantize(a) == tail_key {
+                    let (a_key, b_key) = segment_keys[next];
+                    if a_key == tail_key {
                         chain.push(b);
+                        tail_key = b_key;
                     } else {
                         chain.push(a);
+                        tail_key = a_key;
                     }
                     used[next] = true;
                     found = true;
@@ -580,7 +620,8 @@ mod tests {
         let cw = (bbox.max_x + 1).min(width - 1) - crop_x0 + 1;
         let ch = (bbox.max_y + 1).min(height - 1) - crop_y0 + 1;
         assert_eq!((cw, ch), (122, 82));
-        let cropped = decode_mask_cropped(&mask, crop_x0, crop_y0, cw, ch);
+        let cropped = decode_mask_cropped(&mask, crop_x0, crop_y0, cw, ch)
+            .expect("valid bounded crop");
         assert_eq!(cropped.len(), 122 * 82);
         assert!(cropped.len() < width * height / 100);
         // Every crop cell matches the former full-grid decoder, including the halo.
@@ -686,5 +727,63 @@ mod tests {
         // Every retained point is one of the input points and includes a peak.
         assert!(simplified.iter().any(|p| p.1 == 1.0));
         assert!(simplified.iter().all(|p| points.contains(p)));
+    }
+
+    fn tiny_bounded_mask() -> SegmentationMaskRle {
+        SegmentationMaskRle {
+            width: 4, height: 4, origin_x: 0, origin_y: 0,
+            threshold: 0.5, predicted_iou: 0.9, counts: vec![0, 16], foreground_pixels: 16,
+        }
+    }
+
+    #[test]
+    fn round109_decode_mask_cropped_checks_cells_cap_and_bounds() {
+        let mask = tiny_bounded_mask();
+        let cropped = decode_mask_cropped(&mask, 0, 0, 4, 4).expect("valid tiny crop");
+        assert_eq!(cropped.iter().filter(|cell| **cell).count(), 16);
+        assert!(decode_mask_cropped(&mask, 0, 0, 0, 1).is_none());
+        assert!(decode_mask_cropped(&mask, 0, 0, 1, 0).is_none());
+        assert!(decode_mask_cropped(&mask, 0, 0, 5, 1).is_none());
+        assert!(decode_mask_cropped(&mask, 4, 0, 1, 1).is_none());
+        assert!(decode_mask_cropped(&mask, 0, 4, 1, 1).is_none());
+        assert!(decode_mask_cropped(&mask, 0, 0, 4, 5).is_none());
+        assert!(decode_mask_cropped(&mask, usize::MAX, 0, 1, 1).is_none());
+        assert!(decode_mask_cropped(&mask, 0, 0, usize::MAX, 1).is_none());
+
+        assert_eq!(checked_contour_crop_cells(usize::MAX, 2), None);
+        assert_eq!(checked_contour_crop_cells(usize::MAX, usize::MAX), None);
+        assert_eq!(checked_contour_crop_cells(MAX_CONTOUR_CROP_CELLS, 1), Some(MAX_CONTOUR_CROP_CELLS));
+        assert_eq!(checked_contour_crop_cells(MAX_CONTOUR_CROP_CELLS + 1, 1), None);
+        assert_eq!(checked_contour_crop_cells(0, 10), None);
+
+        let over = SegmentationMaskRle {
+            width: 4096, height: 4097, origin_x: 0, origin_y: 0,
+            threshold: 0.5, predicted_iou: 0.9,
+            counts: vec![0, 4096 * 4097], foreground_pixels: 4096 * 4097,
+        };
+        assert!(4096u64 * 4097 > MAX_CONTOUR_CROP_CELLS as u64);
+        assert!(decode_mask_cropped(&over, 0, 0, 4096, 4097).is_none());
+        assert!(extract_contours(&over).is_empty(), "over-cap crop must fail closed");
+        let huge = SegmentationMaskRle {
+            width: u32::MAX, height: u32::MAX, origin_x: 0, origin_y: 0,
+            threshold: 0.5, predicted_iou: 0.9, counts: Vec::new(), foreground_pixels: 0,
+        };
+        assert!(decode_mask_cropped(&huge, 0, 0, u32::MAX as usize, u32::MAX as usize).is_none());
+    }
+
+    #[test]
+    fn round109_quantize_hoist_preserves_full_contour_output() {
+        let width = 14u32;
+        let height = 12u32;
+        let mut grid = vec![false; (width * height) as usize];
+        for y in 1..5usize { for x in 1..5usize { grid[y * width as usize + x] = true; } }
+        for y in 6..10usize { for x in 8..12usize { grid[y * width as usize + x] = true; } }
+        let mask = mask_from_grid(width, height, &grid, 0, 0);
+        let first = extract_contours(&mask);
+        let again = extract_contours(&mask);
+        assert_eq!(first, again, "hoisted endpoint keys must be deterministic");
+        assert_eq!(first.len(), 2, "two disjoint blocks must keep two contours");
+        assert!(first.iter().all(|c| c.points.len() >= 8 && c.area_pixels >= 8));
+        assert!(first.iter().flat_map(|c| c.points.chunks_exact(2)).all(|p| p[0] >= 0.0 && p[1] >= 0.0));
     }
 }
