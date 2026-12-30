@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Duplex } from 'node:stream';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
 } from '../src/index.js';
@@ -15,11 +15,11 @@ import type {
 
 const ROI: Rect = { x: 10, y: 20, width: 30, height: 40 };
 const ROI_DESCRIPTOR: NativeSharedMemoryDescriptor = {
-  name: 'Local\\inframe-round36-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
+  name: 'Local\\newtype-round36-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
   originX: 10, originY: 20, format: 'bgra8', frameSeq: 1,
 };
 const MASK_DESCRIPTOR: NativeSharedMemoryDescriptor = {
-  name: 'Local\\inframe-round36-mask', sizeBytes: 128, headerBytes: 64, width: 8, height: 8,
+  name: 'Local\\newtype-round36-mask', sizeBytes: 128, headerBytes: 64, width: 8, height: 8,
   originX: 0, originY: 0, format: 'mask8', frameSeq: 1,
 };
 const MASK_RLE = {
@@ -197,7 +197,7 @@ function flushAsync(): Promise<void> {
 }
 
 test('round36 portal ROI refresh forwards the source spatial object hwnd', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     const captured: Array<{ roi: Rect; sourceHwnd?: number }> = [];
@@ -228,7 +228,7 @@ test('round36 portal ROI refresh forwards the source spatial object hwnd', async
 });
 
 test('round36 portal ROI refresh falls back to the patch anchor hwnd', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     const captured: Array<{ roi: Rect; sourceHwnd?: number }> = [];
@@ -255,7 +255,7 @@ test('round36 portal ROI refresh falls back to the patch anchor hwnd', async () 
 });
 
 test('round36 portal ROI refresh omits sourceHwnd when no source host is known', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     const captured: Array<{ roi: Rect; sourceHwnd?: number }> = [];

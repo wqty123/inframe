@@ -149,9 +149,9 @@ def main():
     rpc('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'spatial-edit-validation','version':'1'}})
     result={'pass':False}
     try:
-        tool('inframe.paint',{'op':{'op':'clear_all'}})
-        tool('inframe.paint',{'op':{'op':'upsert','id':'edit-target','kind':'callout','content':INITIAL_LABEL,'rect':{'x':300,'y':300,'width':150,'height':60},'ttlMs':20000,'style':{'backgroundRgb':[240,240,230],'textRgb':[20,20,20]}}})
-        obs=tool('inframe.observe',{'viewMode':'full'})
+        tool('newtype.paint',{'op':{'op':'clear_all'}})
+        tool('newtype.paint',{'op':{'op':'upsert','id':'edit-target','kind':'callout','content':INITIAL_LABEL,'rect':{'x':300,'y':300,'width':150,'height':60},'ttlMs':20000,'style':{'backgroundRgb':[240,240,230],'textRgb':[20,20,20]}}})
+        obs=tool('newtype.observe',{'viewMode':'full'})
         obj=object_for(obs)
         first_id=(obj or {}).get('objectId')
         actions=[
@@ -161,21 +161,21 @@ def main():
         ]
         rounds=[]
         for index, (kind, payload, summary) in enumerate(actions):
-            tool('inframe.act',{'action':{'id':f'edit-{index}','kind':kind,'summary':summary,'irreversible':False,'payload':payload}})
-            obs=tool('inframe.observe',{'viewMode':'full'})
+            tool('newtype.act',{'action':{'id':f'edit-{index}','kind':kind,'summary':summary,'irreversible':False,'payload':payload}})
+            obs=tool('newtype.observe',{'viewMode':'full'})
             obj=object_for(obs, first_id)
             overlay=next((op for op in obs.get('activeOverlays',[]) if op.get('id')=='edit-target'),None)
             rounds.append({'round':index+1,'kind':kind,'objectId':(obj or {}).get('objectId'),'rect':(overlay or {}).get('rect'),'content':(overlay or {}).get('content'),'style':(overlay or {}).get('style'),'objectBox':(obj or {}).get('box'),'objectLabel':(obj or {}).get('label')})
         checks=spatial_editing_checks(first_id, rounds)
         result={'pass':checks_pass(checks),'checks':checks,'firstObjectId':first_id,'rounds':rounds}
     finally:
-        try: tool('inframe.paint',{'op':{'op':'clear_all'}})
+        try: tool('newtype.paint',{'op':{'op':'clear_all'}})
         except Exception: pass
     print(json.dumps(result,indent=2, ensure_ascii=False))
     return 0 if result.get('pass') else 1
 
 def _cli(argv=None):
-    parser = argparse.ArgumentParser(description='InFrame three-round spatial-editing validation')
+    parser = argparse.ArgumentParser(description='Newtype three-round spatial-editing validation')
     parser.add_argument('--self-test', action='store_true',
                         help='run pure-memory spatial-edit schema/gate checks without MCP')
     args = parser.parse_args(argv)

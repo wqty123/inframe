@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   RECENT_DEICTIC_DEDUP_WINDOW_MS,
   RECENT_DEICTIC_PHRASE_MAX,
@@ -54,7 +54,7 @@ function internals(connector: Layer1RuntimeConnector): ConnectorInternals {
 
 test('round69 recentDeicticEventTsByPhrase is TTL/capacity bounded and keeps in-window duplicate suppression', async () => {
   let nextEvents: NativeAsrWordEvent[] = [];
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   const client = {
     observe: async () => emptyNative(nextEvents),
@@ -138,7 +138,7 @@ test('round69 recentDeicticEventTsByPhrase is TTL/capacity bounded and keeps in-
 });
 
 test('round69 paint-path per-hwnd advisory caches stay bounded', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   const client = {
     observe: async () => emptyNative(),
@@ -170,7 +170,7 @@ test('round69 paint-path per-hwnd advisory caches stay bounded', async () => {
 });
 
 test('round69 slow syncOnce never overlaps and stopPolling during the await never re-arms', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   let observeCalls = 0;
   let active = 0;

@@ -879,7 +879,7 @@ pub mod hidden_desktop {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Prefix for process-unique generated hidden desktop names.
-    pub const HIDDEN_DESKTOP_NAME_PREFIX: &str = "InframeAgentDesktop";
+    pub const HIDDEN_DESKTOP_NAME_PREFIX: &str = "NewtypeAgentDesktop";
 
     /// Maximum accepted desktop-name length in UTF-16 code units.
     pub const MAX_HIDDEN_DESKTOP_NAME_CHARS: usize = 128;
@@ -1478,7 +1478,7 @@ pub mod hidden_desktop {
 
         #[test]
         fn validates_safe_desktop_names() {
-            for name in ["InframeAgentDesktop", "InframeAgentDesktop-123-0", "a b", "桌面-1"] {
+            for name in ["NewtypeAgentDesktop", "NewtypeAgentDesktop-123-0", "a b", "桌面-1"] {
                 assert_eq!(validate_hidden_desktop_name(name), Ok(()), "valid: {name:?}");
             }
             for name in [

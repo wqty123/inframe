@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   buildAttentionSpotlight,
   diffUiaSnapshots,
   estimateTokens,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import type {
   FocusFrame,
@@ -95,7 +95,7 @@ test('UIA structural diff emits only changed nodes + handles and compresses the 
 });
 
 test('runtime showDiff: baseline, changed nodes + handles, count fallback, idle omission', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     const windowCandidate: SceneCandidate = { id: 'win', kind: 'uia.Window', label: 'Doc', box: { x: 0, y: 0, width: 1000, height: 800 } };
@@ -190,7 +190,7 @@ test('hard token budget holds for crowded three-ring spotlight at every normaliz
 });
 
 test('hard token budget holds through the bridge spotlight and idle observe is near-zero tokens', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     const candidates: SceneCandidate[] = [
@@ -245,15 +245,15 @@ test('incremental UIA diff over 512 nodes has median compute time under 5 ms', (
 });
 
 test('MCP observe validates and returns showDiff fields', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
-  const handle = await startInframeMcpHttpServer(rt);
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     const nodes = [{ id: 'win', kind: 'uia.Window', label: 'Doc', box: { x: 0, y: 0, width: 1000, height: 800 } }, ...nodeList(20)];
     rt.ingestSceneCandidates(nodes, HWND);
     const call = (id: number) => postMcp(handle.url, {
       jsonrpc: '2.0', id, method: 'tools/call',
-      params: { name: 'inframe.observe', arguments: { showDiff: true, viewMode: 'full' } },
+      params: { name: 'newtype.observe', arguments: { showDiff: true, viewMode: 'full' } },
     });
     const first = await call(1);
     assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BoundedLocalSlaObservationRing,
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   OBSERVE_RESPONSE_RESERVE_MS,
   SharedMemoryStaleFrameError,
@@ -16,7 +16,7 @@ import {
   clearSharedMemoryMappingCache,
   openValidatedWindowsSharedMemory,
   setSharedMemoryKernel32ApiForTests,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import type {
   Kernel32MemoryApi,
@@ -230,7 +230,7 @@ test('round46 ADR-15d expectedKind validates mask8/capture-roi/window-capture me
 test('round46 ADR-15d captureStreamSummary keeps lastSeq and cumulative kindCounts', async () => {
   let events: NativeCaptureStreamEvent[] = [];
   const rpc = makeStubRpc(() => emptyNative({ streamEvents: events }));
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   try {
@@ -266,7 +266,7 @@ test('round46 ADR-15d capture-roi metadata.sourceHwnd feeds portal host attribut
   const fixture = buildSharedFixture({ name: 'round46-portal-roi', kindAndFlags: 4, sourceHwnd: BigInt(sourceHwnd), format: 'bgra8' });
   installFakeKernel32(fixture.memory);
   const rpc = makeStubRpc(() => emptyNative(), async () => fixture.descriptor);
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   try {
@@ -295,7 +295,7 @@ test('round46 ADR-15d capture-roi metadata.sourceHwnd feeds portal host attribut
 
 test('round46 ADR-15a legacy paint sink deadline falls back to raw paintFast and leaves the sink in background', async () => {
   const clock = new AdvancingClock();
-  const runtime = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 100 } });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 100 } });
   await runtime.start();
   const observations: LocalSlaObservation[] = [];
   const warnings: string[] = [];
@@ -304,7 +304,7 @@ test('round46 ADR-15a legacy paint sink deadline falls back to raw paintFast and
   let sinkCalls = 0;
   let resolveSink: (value: PaintOp | void) => void = () => {};
   const pendingSink = new Promise<PaintOp | void>((resolve) => { resolveSink = resolve; });
-  const handle = await startInframeMcpHttpServer(runtime, {
+  const handle = await startNewtypeMcpHttpServer(runtime, {
     onLocalSlaObservation: (observation) => observations.push(observation),
     paintSink: () => { sinkCalls += 1; return pendingSink; },
   });
@@ -316,7 +316,7 @@ test('round46 ADR-15a legacy paint sink deadline falls back to raw paintFast and
     content: 'raw',
   };
   try {
-    const pendingResponse = callTool(handle.url, 1, 'inframe.paint', { op: rawOp });
+    const pendingResponse = callTool(handle.url, 1, 'newtype.paint', { op: rawOp });
     await waitFor(() => sinkCalls === 1);
     assert.ok(clock.timers.size >= 1, 'the legacy sink deadline timer must be armed');
     clock.advance(100);
@@ -330,7 +330,7 @@ test('round46 ADR-15a legacy paint sink deadline falls back to raw paintFast and
     assert.equal(runtime.overlay.get('round46-legacy-timeout')?.content, 'raw');
     assert.equal(sinkCalls, 1);
     await waitFor(() => observations.length === 1);
-    assert.equal(observations[0]!.tool, 'inframe.paint');
+    assert.equal(observations[0]!.tool, 'newtype.paint');
     assert.equal(observations[0]!.legacyPaintSinkTimedOut, true);
     assert.equal(observations[0]!.elapsedMs, 100);
     assert.equal(observations[0]!.withinHardSla, false);
@@ -353,13 +353,13 @@ test('round46 ADR-15a legacy paint sink deadline falls back to raw paintFast and
 test('round46 ADR-15b observe wait clamps to remaining hard SLA minus OBSERVE_RESPONSE_RESERVE_MS', async () => {
   assert.equal(OBSERVE_RESPONSE_RESERVE_MS, 250);
   const clock = new AdvancingClock();
-  const runtime = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 1000 } });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 1000 } });
   await runtime.start();
   const waits: number[] = [];
   runtime.waitForVoiceEvent = async (_afterSeq, timeoutMs) => { waits.push(timeoutMs); return false; };
-  const handle = await startInframeMcpHttpServer(runtime, {});
+  const handle = await startNewtypeMcpHttpServer(runtime, {});
   try {
-    await callTool(handle.url, 1, 'inframe.observe', { waitForVoiceMs: 5000 });
+    await callTool(handle.url, 1, 'newtype.observe', { waitForVoiceMs: 5000 });
     assert.deepEqual(waits, [1000 - OBSERVE_RESPONSE_RESERVE_MS]);
   } finally {
     await handle.close();
@@ -369,10 +369,10 @@ test('round46 ADR-15b observe wait clamps to remaining hard SLA minus OBSERVE_RE
 
 test('round46 ADR-15c recall is non-preemptible and a timeout still lands in the Round39 ring', async () => {
   const clock = new AdvancingClock();
-  const runtime = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 5 } });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 5 } });
   await runtime.start();
   const ring = new BoundedLocalSlaObservationRing<LocalSlaObservation>(32);
-  const handle = await startInframeMcpHttpServer(runtime, {
+  const handle = await startNewtypeMcpHttpServer(runtime, {
     onLocalSlaObservation: (observation) => ring.push(observation),
   });
   const originalRecall = runtime.recall;
@@ -386,12 +386,12 @@ test('round46 ADR-15c recall is non-preemptible and a timeout still lands in the
       clock.advance(100);
       return entries;
     }) as typeof runtime.recall;
-    const recalled = await callTool(handle.url, 1, 'inframe.recall', { limit: 5 });
+    const recalled = await callTool(handle.url, 1, 'newtype.recall', { limit: 5 });
     assert.deepEqual(Object.keys(recalled), ['entries']);
     assert.equal(timersDuringRecall, 0, 'recall must not install a fake withDeadline/race timer');
     assert.equal(ring.length, 1);
     const observation = ring.snapshot()[0]!;
-    assert.equal(observation.tool, 'inframe.recall');
+    assert.equal(observation.tool, 'newtype.recall');
     assert.equal(observation.elapsedMs, 100);
     assert.equal(observation.hardSlaMs, 5);
     assert.equal(observation.withinHardSla, false);
@@ -403,7 +403,7 @@ test('round46 ADR-15c recall is non-preemptible and a timeout still lands in the
 });
 
 test('round46 ADR-15 observe digest gate: no-sinceRev skips full field hashing while sinceRev baseline stays exact', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     const base = runtime.observe({ viewMode: 'full' }, 1000);

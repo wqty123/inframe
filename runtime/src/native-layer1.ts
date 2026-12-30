@@ -1,13 +1,15 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
-import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
+import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 import { FIRST_VISUAL_FEEDBACK_SLA_MS } from './sla-budget.js';
 import type { QpcStageSpansMs } from './trace.js';
 
-export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
+export const LAYER1_PIPE_NAME = '\\\\.\\pipe\\newtype-layer1-v2';
+/** #126 one-release compatibility alias served by the renamed daemon for old runtime clients. */
+export const LEGACY_LAYER1_PIPE_NAME = '\\\\.\\pipe\\inframe-layer1-v2';
 
 export interface NativeCaptureFrameMeta {
   readonly frameSeq: number;

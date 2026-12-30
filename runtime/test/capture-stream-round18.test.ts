@@ -9,7 +9,7 @@ import {
   CAPTURE_VIEWPORT_FIRST_BUDGET_MS,
   CaptureQpcSampler,
   FIRST_VISUAL_FEEDBACK_SLA_MS,
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
   captureFrameDiffEvent,
@@ -285,7 +285,7 @@ test('round18: capture stream JSON never serialises bitmap bytes', () => {
 
 test('round18: connector exposes viewport-first ordered stream metadata from observe', async () => {
   const events = prioritizedEvents();
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     const native: NativeObserveResult = {

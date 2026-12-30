@@ -5,7 +5,7 @@ import {
   AMBIENT_DESKTOP_TYPING_INTENT,
   AmbientDesktopLauncher,
   AmbientDesktopTypingLauncher,
-  InframeRuntime,
+  NewtypeRuntime,
   UNIVERSAL_MCP_TOOL_NAMES,
   isAmbientDesktopTypingEligible,
   type AmbientDesktopFocus,
@@ -167,13 +167,13 @@ test('Enter emits the generic intent UiEvent, clears state, and leaves the four 
     data: { intent: AMBIENT_DESKTOP_TYPING_INTENT, text: 'hello', source: 'blank_desktop_typing' },
   });
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
   const empty = launcher.dispatch({ type: 'key', key: 'Enter', tsMs: 11 });
   assert.equal(empty.intent, null);
   assert.equal(empty.swallow, false);
 
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   runtime.ingestUiEvents([outcome.intent as AmbientTypingIntentEvent]);
   const observed = runtime.observe({ viewMode: 'full' }, 100);

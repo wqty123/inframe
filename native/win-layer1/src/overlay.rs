@@ -2349,16 +2349,16 @@ mod platform {
         WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
     };
 
-    const WM_INFRAME_COMMAND: u32 = WM_APP + 41;
-    const WM_INFRAME_REGION: u32 = WM_APP + 42;
+    const WM_NEWTYPE_COMMAND: u32 = WM_APP + 41;
+    const WM_NEWTYPE_REGION: u32 = WM_APP + 42;
     static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     /// Round86: our own overlay window must never feed its WinEvent stream back
-    /// into WM_INFRAME_REGION. SetWindowRgn emits EVENT_OBJECT_LOCATIONCHANGE for
+    /// into WM_NEWTYPE_REGION. SetWindowRgn emits EVENT_OBJECT_LOCATIONCHANGE for
     /// that hwnd; accepting it caused an unbounded refresh -> SetWindowRgn loop
     /// (~800-1500 region rebuilds/sec, ~90% one core on an idle desktop).
     static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
-    // Round86 opt-in overlay-repaint diagnostics (INFRAME_OVERLAY_DIAG=1).
+    // Round86 opt-in overlay-repaint diagnostics (NEWTYPE_OVERLAY_DIAG=1).
     static DIAG_EVENT_FOREGROUND: AtomicU64 = AtomicU64::new(0);
     static DIAG_EVENT_LOCATION: AtomicU64 = AtomicU64::new(0);
     static DIAG_EVENT_MINIMIZE: AtomicU64 = AtomicU64::new(0);
@@ -2369,7 +2369,7 @@ mod platform {
     static DIAG_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
     fn overlay_diag_enabled() -> bool {
-        std::env::var_os("INFRAME_OVERLAY_DIAG").is_some()
+        std::env::var_os("NEWTYPE_OVERLAY_DIAG").is_some()
     }
 
     struct OverlayWindowState {
@@ -3955,7 +3955,7 @@ mod platform {
             let tid = self.thread_id.load(Ordering::SeqCst);
             if tid != 0 {
                 unsafe {
-                    let _ = PostThreadMessageW(tid, WM_INFRAME_COMMAND, WPARAM(0), LPARAM(0));
+                    let _ = PostThreadMessageW(tid, WM_NEWTYPE_COMMAND, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -4133,7 +4133,7 @@ mod platform {
             if result <= 0 {
                 break;
             }
-            if message.message == WM_INFRAME_REGION {
+            if message.message == WM_NEWTYPE_REGION {
                 region_dirty = true;
             }
             unsafe {
@@ -4229,14 +4229,14 @@ mod platform {
                         DIAG_LAST_LOG_MS.store(now, Ordering::Relaxed);
                     }
                 }
-                // Collapse bursts: every queued WM_INFRAME_REGION only marks dirty state,
+                // Collapse bursts: every queued WM_NEWTYPE_REGION only marks dirty state,
                 // and the recompute below rebuilds the region from live window geometry,
                 // so draining the backlog here turns an N-event burst into one recompute
                 // instead of N (issue #65 P0 storm fix without dropping the final event).
                 loop {
                     let mut extra = MSG::default();
                     let has_more = unsafe {
-                        PeekMessageW(&mut extra, None, WM_INFRAME_REGION, WM_INFRAME_REGION, PM_REMOVE)
+                        PeekMessageW(&mut extra, None, WM_NEWTYPE_REGION, WM_NEWTYPE_REGION, PM_REMOVE)
                     };
                     if !has_more.as_bool() {
                         break;
@@ -4266,7 +4266,7 @@ mod platform {
         Ok(())
     }
 
-    /// Pure filter for overlay WinEvent -> WM_INFRAME_REGION forwarding. Own-window
+    /// Pure filter for overlay WinEvent -> WM_NEWTYPE_REGION forwarding. Own-window
     /// location events are a self-feedback loop: SetWindowRgn() emits them, so
     /// re-posting them rebuilds the region synchronously forever (Round86).
     fn overlay_event_is_relevant_for(
@@ -4316,9 +4316,9 @@ mod platform {
             // No dropping throttle here (issue #65 P0 follow-up): the final event of a
             // geometry burst must never be lost or anchored patches freeze at stale
             // positions. Burst cost is instead collapsed in the message handler, which
-            // drains queued WM_INFRAME_REGION messages into one recompute.
+            // drains queued WM_NEWTYPE_REGION messages into one recompute.
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(tid, WM_NEWTYPE_REGION, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -4328,14 +4328,14 @@ mod platform {
         let tid = OVERLAY_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_INFRAME_REGION, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(tid, WM_NEWTYPE_REGION, WPARAM(0), LPARAM(0));
             }
         }
     }
 
     fn create_overlay_window(state: *mut OverlayWindowState) -> Result<HWND, String> {
-        let class_name = wide("inframe.layer1.overlay");
-        let window_name = wide("inframe layer1 overlay");
+        let class_name = wide("newtype.layer1.overlay");
+        let window_name = wide("newtype layer1 overlay");
         unsafe {
             let module = GetModuleHandleW(PCWSTR::null()).map_err(|err| err.to_string())?;
             // Round71: GCLP_HCURSOR must be the arrow, never 0. A null class cursor
@@ -4388,7 +4388,7 @@ mod platform {
             // for validation harnesses. In release builds the env var is ignored so a
             // misconfigured host can never silently strip content protection.
             #[cfg(debug_assertions)]
-            let capture_visible = std::env::var("INFRAME_OVERLAY_CAPTURE_VISIBLE")
+            let capture_visible = std::env::var("NEWTYPE_OVERLAY_CAPTURE_VISIBLE")
                 .ok()
                 .is_some_and(|value| {
                     matches!(

@@ -1,4 +1,4 @@
-"""Inframe v2 acceptance orchestrator (Windows, run with py -3).
+"""Newtype v2 acceptance orchestrator (Windows, run with py -3).
 
 Runs every non-interactive validation script against a live daemon + MCP server and
 writes a machine-readable report. Interactive cases (guided gaze calibration, physical
@@ -7,7 +7,7 @@ mouse/Esc preemption, microphone deictic) are listed separately for the human pa
 Prerequisites:
   - win-layer1 built at native/win-layer1/target/debug/win-layer1.exe
   - MCP server on http://127.0.0.1:39271/mcp
-  - for visual-blending only: daemon started with INFRAME_OVERLAY_CAPTURE_VISIBLE=1
+  - for visual-blending only: daemon started with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1
 
 Usage: py -3 native/win-layer1/scripts/run-acceptance.py [--report path/to/acceptance-report.json]
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
-WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
+WORK_ROOT = Path(os.environ.get('NEWTYPE_WORK_ROOT', str(REPO_ROOT.parent)))
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 PYTHON = sys.executable or 'py'
 if str(ROOT) not in sys.path:
@@ -29,7 +29,7 @@ from pipe_client import PipeClient
 # and MCP out from under each other's runs — not to product defects. Because every
 # agent runs THIS SAME SCRIPT, embedding the mutex here is the only coordination
 # mechanism that cannot be bypassed by a messaging permission gap.
-LOCK_PATH = WORK_ROOT / 'inframe-acceptance.lock'
+LOCK_PATH = WORK_ROOT / 'newtype-acceptance.lock'
 LOCK_STALE_S = 15 * 60
 
 
@@ -61,7 +61,7 @@ def user_idle_ms() -> int:
 
 
 def enforce_idle_gate(argv, threshold_ms: int = 5 * 60 * 1000) -> None:
-    if '--ignore-user-presence' in argv or os.environ.get('INFRAME_ACCEPTANCE_UNATTENDED') == '1':
+    if '--ignore-user-presence' in argv or os.environ.get('NEWTYPE_ACCEPTANCE_UNATTENDED') == '1':
         return
     idle = user_idle_ms()
     if idle < threshold_ms:
@@ -199,13 +199,13 @@ def popen_detached(args, **kwargs):
 
 
 def ensure_capture_visible_daemon():
-    """Restart the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
+    """Restart the daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1 so pixel-based
     validations can see the overlay (production startup omits the variable and keeps
     WDA_EXCLUDEFROMCAPTURE). Waits for the pipe before returning."""
     subprocess.run(['taskkill', '/F', '/IM', 'win-layer1.exe'], capture_output=True)
     time.sleep(1.0)
     env = dict(os.environ)
-    env['INFRAME_OVERLAY_CAPTURE_VISIBLE'] = '1'
+    env['NEWTYPE_OVERLAY_CAPTURE_VISIBLE'] = '1'
     exe = REPO_ROOT / 'native' / 'win-layer1' / 'target' / 'debug' / 'win-layer1.exe'
     with open(WORK_ROOT / 'win-layer1-daemon.log', 'ab') as log:
         popen_detached([str(exe)], env=env, stdout=log, stderr=log)
@@ -221,7 +221,7 @@ def ensure_capture_visible_daemon():
 def main():
     # Hard red line: never start focus/cursor-stealing probes while the user is active.
     enforce_idle_gate(sys.argv)
-    report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'inframe-acceptance-report.json'
+    report_path = Path(sys.argv[sys.argv.index('--report') + 1]) if '--report' in sys.argv else WORK_ROOT / 'newtype-acceptance-report.json'
     acquire_suite_lock()
     try:
         return _run_suite(report_path)
@@ -232,7 +232,7 @@ def main():
 def _run_suite(report_path: Path):
     results = {}
     if '--no-daemon-restart' not in sys.argv:
-        print('[setup] restarting daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
+        print('[setup] restarting daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1', flush=True)
         if not ensure_capture_visible_daemon():
             print('[setup] WARNING: daemon pipe did not come up in time', flush=True)
         # MCP holds a pipe handle to the daemon; after a daemon restart the MCP must
@@ -242,7 +242,7 @@ def _run_suite(report_path: Path):
                         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'layer1-mcp' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
                        capture_output=True)
         time.sleep(1.0)
-        with open(WORK_ROOT / 'inframe-mcp.log', 'ab') as mcp_log:
+        with open(WORK_ROOT / 'newtype-mcp.log', 'ab') as mcp_log:
             popen_detached(['node', str(REPO_ROOT / 'runtime' / 'dist' / 'src' / 'layer1-mcp-main.js')],
                            cwd=str(REPO_ROOT / 'runtime'),
                            stdout=mcp_log, stderr=mcp_log)
@@ -275,7 +275,7 @@ def _run_suite(report_path: Path):
     except Exception:
         pass
     fixture_env = dict(os.environ)
-    fixture_env['INFRAME_SCROLL_HWND_FILE'] = str(hwnd_file)
+    fixture_env['NEWTYPE_SCROLL_HWND_FILE'] = str(hwnd_file)
     fixture = subprocess.Popen(
         [PYTHON, str(ROOT / 'scroll-host-fixture.py')],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

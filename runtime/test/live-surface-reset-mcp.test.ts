@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 
 function parseSseJson(text: string): any {
   const dataLine = text.split('\n').find((line) => line.startsWith('data: '));
@@ -25,11 +25,11 @@ function toolCall(name: string, args: unknown) {
 }
 
 test('MCP accepts liveSurface.dissolved and spatial.live_surface_reset restores/ persists initial state', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt, {});
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt, {});
   try {
     assert.equal(rt.getState(), 'ACTIVE');
-    const painted = await postMcp(handle.url, toolCall('inframe.paint', {
+    const painted = await postMcp(handle.url, toolCall('newtype.paint', {
       op: {
         op: 'upsert', id: 'live-mcp', rect: { x: 10, y: 20, width: 400, height: 260 }, kind: 'callout', content: 'live',
         liveSurface: {
@@ -44,7 +44,7 @@ test('MCP accepts liveSurface.dissolved and spatial.live_surface_reset restores/
     assert.equal(rt.overlay.get('live-mcp')?.liveSurface?.sliders?.[0]?.value, 0.5);
 
     // The zod paint schema accepts the persisted dissolve flag and exposes it to host renders.
-    const paintedDissolved = await postMcp(handle.url, toolCall('inframe.paint', {
+    const paintedDissolved = await postMcp(handle.url, toolCall('newtype.paint', {
       op: {
         op: 'upsert', id: 'live-mcp-2', rect: { x: 10, y: 300, width: 400, height: 260 }, kind: 'callout', content: 'dissolved',
         liveSurface: { expression: 'x', dissolved: true },
@@ -60,7 +60,7 @@ test('MCP accepts liveSurface.dissolved and spatial.live_surface_reset restores/
     assert.equal(rt.overlay.get('live-mcp')?.liveSurface?.sliders?.[0]?.value, 0.9);
     assert.equal(rt.overlay.get('live-mcp')?.liveSurface?.dissolved, true);
 
-    const reset = await postMcp(handle.url, toolCall('inframe.act', {
+    const reset = await postMcp(handle.url, toolCall('newtype.act', {
       action: { id: 'reset-live', kind: 'spatial.live_surface_reset', summary: 'reset the live surface', payload: { id: 'live-mcp' } },
     }));
     assert.equal(reset.res.status, 200);

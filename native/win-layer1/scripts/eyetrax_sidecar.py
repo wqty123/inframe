@@ -1,4 +1,4 @@
-"""Inframe gaze sidecar — locked open-source pipeline per issue #65.
+"""Newtype gaze sidecar — locked open-source pipeline per issue #65.
 
 Pipeline (all upstream algorithms, no hand-rolled inference):
   EyeTrax (MIT)   — MediaPipe-iris features, ridge regression to screen pixels,
@@ -24,8 +24,8 @@ from pathlib import Path
 import numpy as np
 
 
-DEFAULT_CAMERA_CONTROL_PIPE = r"\\.\pipe\inframe-eyetrax-camera"
-CAMERA_CONTROL_PIPE_ENV = "INFRAME_EYETRAX_CAMERA_PIPE"
+DEFAULT_CAMERA_CONTROL_PIPE = r"\\.\pipe\newtype-eyetrax-camera"
+CAMERA_CONTROL_PIPE_ENV = "NEWTYPE_EYETRAX_CAMERA_PIPE"
 
 
 _EMIT_LOCK = threading.Lock()
@@ -254,7 +254,7 @@ def main() -> int:
     enable_per_monitor_v2_dpi_awareness()
     _parent_death_watchdog()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default=str(Path.home() / ".inframe" / "eyetrax-model.pkl"))
+    parser.add_argument("--model", default=str(Path.home() / ".newtype" / "eyetrax-model.pkl"))
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)

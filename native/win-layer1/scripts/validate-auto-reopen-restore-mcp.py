@@ -38,7 +38,7 @@ def tool(name,args,timeout=5):
     if isinstance(result,dict) and result.get('isError'): raise RuntimeError(result)
     return (result or {}).get('structuredContent',result)
 
-TITLE='inframe-reopen-acceptance.pdf - TestReader'
+TITLE='newtype-reopen-acceptance.pdf - TestReader'
 HOSTKEY='uia-host:TkTopLevel:'+TITLE
 X,Y,W,H=760,340,360,240
 
@@ -70,14 +70,14 @@ root=None
 result={}
 pipe=PipeClient()
 try:
-    tool('inframe.paint',{'op':{'op':'clear_all'}})
+    tool('newtype.paint',{'op':{'op':'clear_all'}})
     root,old_hwnd=create_host()
-    tool('inframe.paint',{'op':{
+    tool('newtype.paint',{'op':{
         'op':'upsert','id':'reopen-note','kind':'callout','content':'restored','rect':{'x':0,'y':0,'width':120,'height':50},'ttlMs':60000,
         'style':{'backgroundRgb':[250,90,90],'textRgb':[20,20,20]},
         'anchor':{'hwnd':old_hwnd,'rect':{'x':.1,'y':.1,'width':.4,'height':.2},'coordinateSpace':'clientNormalized'}
     }})
-    tool('inframe.act',{'action':{'id':'commit-reopen','kind':'spatial.commit','summary':'commit reopen annotation','irreversible':False,'payload':{'hostKey':HOSTKEY,'label':'base'}}})
+    tool('newtype.act',{'action':{'id':'commit-reopen','kind':'spatial.commit','summary':'commit reopen annotation','irreversible':False,'payload':{'hostKey':HOSTKEY,'label':'base'}}})
     root.destroy(); root=None
     # Clearing the override returns the daemon's view to the real foreground — from the
     # connector's perspective the document host lost foreground to another application.
@@ -88,7 +88,7 @@ try:
     started=time.perf_counter()
     rebound=None; elapsed_ms=None
     while time.perf_counter()-started < .5:
-        obs=tool('inframe.observe',{})
+        obs=tool('newtype.observe',{})
         overlay=find_overlay(obs)
         if overlay and overlay.get('anchor',{}).get('hwnd')==new_hwnd:
             rebound=overlay; elapsed_ms=(time.perf_counter()-started)*1000; break
@@ -110,7 +110,7 @@ try:
 finally:
     try: pipe.rpc('layer1.debugSetForegroundOverride',{},timeout=1.0)
     except Exception: pass
-    try: tool('inframe.paint',{'op':{'op':'clear_all'}})
+    try: tool('newtype.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
     try:
         if root: root.destroy()

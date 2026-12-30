@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { Layer1RuntimeConnector, chooseWhitespaceRect } from '../src/layer1-client.js';
 import type { ActionOp, PaintOp } from '../src/types.js';
 import type { Layer1Rpc } from '../src/native-layer1.js';
@@ -65,7 +65,7 @@ test('heavy perception RPCs ride the background connection and close() closes bo
     };
   };
 
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, control, {}, background);
   await connector.syncOnce();
@@ -83,7 +83,7 @@ test('heavy perception RPCs ride the background connection and close() closes bo
 test('gaze mapping and placement honor a negative-origin virtual desktop (#106/#116)', async () => {
   const calls: string[] = [];
   const rpc = makeRpc('control', calls);
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   connector.setGazeScreenSize(3840, 1080, -1920, 0);

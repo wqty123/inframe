@@ -1,4 +1,4 @@
-name: inframe CI
+name: newtype CI
 
 'on':
   push:

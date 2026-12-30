@@ -5,8 +5,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
-import { startInframeMcpHttpServer } from '../src/mcp-transport.js';
+import { NewtypeRuntime } from '../src/bridge.js';
+import { startNewtypeMcpHttpServer } from '../src/mcp-transport.js';
 import {
   VISUAL_CITATION_KIND,
   VISUAL_CITATION_MAX_IMAGE_BYTES,
@@ -195,7 +195,7 @@ async function postMcp(url: string, body: unknown): Promise<{ status: number; js
 function paintRequest(id: string, visualCitation: unknown, op: unknown = null): unknown {
   return {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: {
         op: op ?? { op: 'upsert', id, rect: { x: 20, y: 30, width: 360, height: 260 }, kind: 'diagram', content: '' },
         visualCitation,
@@ -384,12 +384,12 @@ test('withVisualCitationPayload builds the carrier figure + payload and refuses 
   }
 });
 
-test('inframe.paint.visualCitation searches, fetches, caches and injects the payload into the daemon overlay bridge', async () => {
+test('newtype.paint.visualCitation searches, fetches, caches and injects the payload into the daemon overlay bridge', async () => {
   const site = await startSite();
   const cacheDir = await mkdtemp(join(tmpdir(), 'inframe-citation-mcp-'));
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   const dispatched: PaintOp[] = [];
-  const handle = await startInframeMcpHttpServer(runtime, {
+  const handle = await startNewtypeMcpHttpServer(runtime, {
     paintSink: (op) => { dispatched.push(op); },
     visualCitation: { searchEndpoint: site.base + '/search', cacheDirectory: cacheDir, allowPrivateNetwork: true, searchLimit: 2 },
   });

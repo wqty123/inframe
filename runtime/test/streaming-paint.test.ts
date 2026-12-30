@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/index.js';
+import { NewtypeRuntime } from '../src/index.js';
 
 test('streaming paint renders first delta incrementally and commits only at ready', () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   runtime.start();
   runtime.paint({
     op: 'begin', streamId: 'stream:diagram', rect: { x: 10, y: 10, width: 200, height: 80 },
@@ -23,7 +23,7 @@ test('streaming paint renders first delta incrementally and commits only at read
 });
 
 test('cancelled streaming paint removes the in-progress surface without durable history', () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   runtime.start();
   runtime.paint({
     op: 'begin', streamId: 'stream:cancel', rect: { x: 0, y: 0, width: 10, height: 10 },
@@ -36,7 +36,7 @@ test('cancelled streaming paint removes the in-progress surface without durable 
 });
 
 test('runtime exposes recent input nacks for model-visible preemption feedback', () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   runtime.start();
   runtime.ingestInputNacks([{ seq: 1, tsMs: 1_000, kind: 'esc', reason: 'physical_escape_key' }]);
   assert.equal(runtime.observe({ viewMode: 'full' }, 1_200).inputNacks?.length, 1);
@@ -44,7 +44,7 @@ test('runtime exposes recent input nacks for model-visible preemption feedback',
 });
 
 test('latency trace carries capture_qpc_ms and five structured phases', () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   runtime.start();
   runtime.traces.beginCapture(42, 12345.5, 4, 1_000);
   assert.equal(runtime.traces.beginInteraction(), true);

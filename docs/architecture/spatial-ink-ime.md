@@ -2,7 +2,7 @@
 
 状态：规划（v1 仅支持 ASCII 直接键入与 Unicode 文本注入；本文件固定后续实现边界，避免重新设计）。
 
-ADR-2a 现状（Round 50）：`native/win-layer1/src/tsf_host.rs` 已接到 overlay 线程（present_frame service）：ITfContextOwner / ThreadMgrEventSink / UIElementSink / TextEditSink / KeyEventSink、非阻塞 hook 队列与 TestKeyDown/KeyDown 路由、`ink_text`→`spatialInkPrompt` 缓冲路径均已接线，`INFRAME_TSF_HOST=0` 可紧急回退旧 ASCII/Unicode 路径。真机微软拼音 1 分钟验收仍须运行 `validate-spatial-ink-ime.py`，未通过前不宣称 #96/#132 已完成。
+ADR-2a 现状（Round 50）：`native/win-layer1/src/tsf_host.rs` 已接到 overlay 线程（present_frame service）：ITfContextOwner / ThreadMgrEventSink / UIElementSink / TextEditSink / KeyEventSink、非阻塞 hook 队列与 TestKeyDown/KeyDown 路由、`ink_text`→`spatialInkPrompt` 缓冲路径均已接线，`NEWTYPE_TSF_HOST=0` 可紧急回退旧 ASCII/Unicode 路径。真机微软拼音 1 分钟验收仍须运行 `validate-spatial-ink-ime.py`，未通过前不宣称 #96/#132 已完成。
 
 ## 目标
 

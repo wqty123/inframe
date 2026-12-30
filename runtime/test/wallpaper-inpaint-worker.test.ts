@@ -5,8 +5,8 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
-import { startInframeMcpHttpServer } from '../src/mcp-transport.js';
+import { NewtypeRuntime } from '../src/bridge.js';
+import { startNewtypeMcpHttpServer } from '../src/mcp-transport.js';
 import {
   WallpaperInpaintCommandBackend,
   WallpaperInpaintCoordinator,
@@ -146,7 +146,7 @@ async function postMcp(url: string, body: unknown): Promise<{ status: number; te
 function actRequest(action: unknown): unknown {
   return {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-      name: 'inframe.act', arguments: { action },
+      name: 'newtype.act', arguments: { action },
     },
   };
 }
@@ -564,9 +564,9 @@ test('Scenario G command worker timeout/cancel kills the child and writes no lat
   }
 });
 
-test('Scenario G inframe.act wallpaper.inpaint uses the existing act primitive, records recall metadata and restores via runtime API', async () => {
+test('Scenario G newtype.act wallpaper.inpaint uses the existing act primitive, records recall metadata and restores via runtime API', async () => {
   const fixture = await makeFixture();
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     permissionMode: 'full_access',
     wallpaperInpainting: {
       wallpaper: fakeAdapter(fixture.originalPath),
@@ -574,7 +574,7 @@ test('Scenario G inframe.act wallpaper.inpaint uses the existing act primitive, 
       assetDirectory: fixture.assetDir,
     },
   });
-  const handle = await startInframeMcpHttpServer(runtime);
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     const result = await postMcp(handle.url, actRequest({
       id: 'wallpaper-act-1',
@@ -618,9 +618,9 @@ test('Scenario G inframe.act wallpaper.inpaint uses the existing act primitive, 
   }
 });
 
-test('Scenario G inframe.act wallpaper.inpaint fails loud through MCP when no backend is configured', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
-  const handle = await startInframeMcpHttpServer(runtime);
+test('Scenario G newtype.act wallpaper.inpaint fails loud through MCP when no backend is configured', async () => {
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     const result = await postMcp(handle.url, actRequest({
       id: 'wallpaper-act-unconfigured',

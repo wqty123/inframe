@@ -1,6 +1,6 @@
-# inframe 深度系统工程规范（Deep-Dive Systems Engineering）
+# newtype 深度系统工程规范（Deep-Dive Systems Engineering）
 
-本文档结合 **Agent Client Protocol (ACP) v1**、**Windows DWM / WGC 合成器机制**、**DirectWrite 不可变排版管线** 与 **Horvitz 注意力效用决策理论**，把 `inframe` 最容易在底层踩坑的四个工程关键路径一次写透。
+本文档结合 **Agent Client Protocol (ACP) v1**、**Windows DWM / WGC 合成器机制**、**DirectWrite 不可变排版管线** 与 **Horvitz 注意力效用决策理论**，把 `newtype` 最容易在底层踩坑的四个工程关键路径一次写透。
 
 > **主线对齐说明（Alignment Banner）**：主线已收敛为统一的双层布局：`runtime/`（`@inframe/runtime`）+ `native/win-layer1/`。历史文档中的 `@inframe/attention-bus` 已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，`@inframe/live-copilot` 已收敛至 `inframe.paint`（`runtime/src/overlay.ts`）与 `inframe.act`；`native/win-hook-driver/` 当前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**）。
 
@@ -9,15 +9,15 @@
 参考 [Agent Client Protocol (ACP) v1](https://agentclientprotocol.com/protocol/v1/transports) 与 [ACP & MCP 关系规范](https://agentclientprotocol.com/get-started/related-protocols)：
 
 - **传输层铁律**：本地子进程 Agent 采用 `stdio` 传输 UTF-8 JSON-RPC 2.0 消息，**严格按单个换行符 `\n` 分隔且消息体内禁止包含未转义换行符**；`stdout` 只允许合法 ACP 帧，日志必须走 `stderr`。远程 Agent 走 Streamable HTTP / WebSocket。
-- **一次握手打通双向桥梁**：ACP 规范原生支持 Client 在调用 `session/new` 时把用户配置的 MCP Server 列表传给 Agent。因此 `inframe` 启动任意 ACP Agent（Codex、Claude Code、OpenCode、Gemini CLI、DSH 等）时，直接把自身的 `@inframe/mcp-server` 注入 `session/new.mcpServers`：
+- **一次握手打通双向桥梁**：ACP 规范原生支持 Client 在调用 `session/new` 时把用户配置的 MCP Server 列表传给 Agent。因此 `inframe` 启动任意 ACP Agent（Codex、Claude Code、OpenCode、Gemini CLI、DSH 等）时，直接把自身的 `@newtype/mcp-server` 注入 `session/new.mcpServers`：
   1. `inframe` 通过 ACP 控制面驱动 Agent（发上下文、流式收回复、处理权限请求、热切换 Provider）。
-  2. 该 Agent 自动连回 `@inframe/mcp-server`，主动调用 `inframe.observe` / `inframe.paint` / `inframe.act` / `inframe.recall` 通用 MCP 原语（由 `runtime/src/overlay.ts` 与 `runtime/src/executor.ts` 承接）。
+  2. 该 Agent 自动连回 `@newtype/mcp-server`，主动调用 `inframe.observe` / `inframe.paint` / `inframe.act` / `inframe.recall` 通用 MCP 原语（由 `runtime/src/overlay.ts` 与 `runtime/src/executor.ts` 承接）。
 
 ## 2. Windows Layer 1 捕获自循环防呆（`WDA_EXCLUDEFROMCAPTURE`）
 
-在 Windows 上同时运行 `Windows.Graphics.Capture`（WGC）与透明置顶浮层时，存在一个致命工程陷阱：**如果不做捕获排除，WGC 会把 `inframe` 自己画的中文译文/图示拍进去，再喂给 OCR、脏矩形哈希和 GPU NCC 对齐，导致画面抖动和无限重译死循环。**
+在 Windows 上同时运行 `Windows.Graphics.Capture`（WGC）与透明置顶浮层时，存在一个致命工程陷阱：**如果不做捕获排除，WGC 会把 `newtype` 自己画的中文译文/图示拍进去，再喂给 OCR、脏矩形哈希和 GPU NCC 对齐，导致画面抖动和无限重译死循环。**
 
-- **标准解法**：对 `inframe` 自己的浮层窗口调用 Win32 API：
+- **标准解法**：对 `newtype` 自己的浮层窗口调用 Win32 API：
   ```cpp
   SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); // 0x00000011
   ```
@@ -43,7 +43,7 @@
 
 ## 4. Horvitz 注意力打断效用模型（`NEVA = EVTA - ECA`）
 
-参考 Eric Horvitz《*Attention-Sensitive Alerting*》（UAI 1999），将 System One（P4 主动触发）的决策做成严格可验证的效用计算（主线已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，替代早期规划中的 `@inframe/attention-bus/src/utility.ts`）：
+参考 Eric Horvitz《*Attention-Sensitive Alerting*》（UAI 1999），将 System One（P4 主动触发）的决策做成严格可验证的效用计算（主线已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，替代早期规划中的 `@newtype/attention-bus/src/utility.ts`）：
 
 1. **期望打断成本（Expected Cost of Alerting, ECA）**：
 
@@ -55,4 +55,4 @@ $$\text{ECA}(A_i) = \sum_j C_a(A_i, F_j)\, p(F_j \mid E_a)$$
 $$\text{NEVA} = \text{EVTA} - \text{ECA}(A_i)$$
 
 只有当 $\text{NEVA} > 0$ 时才允许主动呈现。
-3. **与 `inframe` 渲染形态的直接联动**：Horvitz 明确指出，**需要用户手动关闭的模态弹窗打断成本 $C_a$ 极高，而在周边空白处轻柔浮起、移开视线即自动淡出的提示 $C_a$ 极低**。因此 `inframe` 的主动建议默认采用 `ambient_blank_space`（空白区透明淡入淡出）而非弹窗，将打断成本压到最低，并由 Ledger 持续记录用户的接受/忽略反馈来在线校准成本权重。
+3. **与 `newtype` 渲染形态的直接联动**：Horvitz 明确指出，**需要用户手动关闭的模态弹窗打断成本 $C_a$ 极高，而在周边空白处轻柔浮起、移开视线即自动淡出的提示 $C_a$ 极低**。因此 `newtype` 的主动建议默认采用 `ambient_blank_space`（空白区透明淡入淡出）而非弹窗，将打断成本压到最低，并由 Ledger 持续记录用户的接受/忽略反馈来在线校准成本权重。

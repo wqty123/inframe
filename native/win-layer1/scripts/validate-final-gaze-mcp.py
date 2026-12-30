@@ -87,7 +87,7 @@ def tool(name, args, timeout=4):
 
 
 def paint_target(x, y):
-    return tool('inframe.paint', {'op': {
+    return tool('newtype.paint', {'op': {
         'op': 'upsert',
         'id': TARGET_ID,
         'kind': 'glint',
@@ -101,7 +101,7 @@ def paint_target(x, y):
 
 def remove_target():
     try:
-        tool('inframe.paint', {'op': {'op': 'remove', 'id': TARGET_ID}})
+        tool('newtype.paint', {'op': {'op': 'remove', 'id': TARGET_ID}})
     except Exception:
         pass
 
@@ -167,7 +167,7 @@ def main() -> int:
 
     enable_per_monitor_v2_dpi_awareness()
     width, height = screen_size()
-    log_path = Path(args.log) if args.log else Path.home() / '.inframe' / f'final-gaze-validation-{int(time.time())}.jsonl'
+    log_path = Path(args.log) if args.log else Path.home() / '.newtype' / f'final-gaze-validation-{int(time.time())}.jsonl'
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = log_path.open('a', encoding='utf-8')
 
@@ -196,7 +196,7 @@ def main() -> int:
             collect_until = time.monotonic() + args.collect_ms / 1000.0
             while time.monotonic() < collect_until:
                 try:
-                    obs = tool('inframe.observe', {}, timeout=2.5)
+                    obs = tool('newtype.observe', {}, timeout=2.5)
                 except Exception as exc:
                     emit({'type': 'warning', 'target': name, 'reason': 'observe-error', 'error': str(exc)[:200]})
                     time.sleep(args.poll_ms / 1000.0)

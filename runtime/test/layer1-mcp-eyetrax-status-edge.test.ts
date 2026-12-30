@@ -19,7 +19,7 @@ const DEFAULT_COMMANDS = process.platform === 'win32' ? ['python.exe', 'python',
 const FALLBACK_COMMAND = process.platform === 'win32' ? 'python.exe' : 'python3';
 
 function makeProject(): { root: string; cwd: string } {
-  const root = mkdtempSync(join(tmpdir(), 'inframe-eyetrax-venv-edge-'));
+  const root = mkdtempSync(join(tmpdir(), 'newtype-eyetrax-venv-edge-'));
   const cwd = join(root, 'proj', 'runtime', 'dist', 'src');
   mkdirSync(cwd, { recursive: true });
   return { root, cwd };
@@ -218,5 +218,5 @@ test('the EyeTrax onStatus closure uses the strict screen-size helper and no hov
   assert.ok(source.includes('Number.isFinite(width) && width > 0') || source.includes('Number.isFinite(width)'));
   assert.ok(source.includes('Number.isFinite(height)'));
   assert.ok(source.includes('width <= 0'));
-  assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+  assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
 });

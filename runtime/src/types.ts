@@ -242,7 +242,7 @@ export interface SpeculativeLocalContext {
  * deterministic hash over the overlay's paint fields (content, geometry, style,
  * semantics, quiz/liveSurface payloads, ...) excluding `createdAt` and revision
  * bookkeeping; `rev` is the state revision at which this state was first observed.
- * Use `viewMode:'full'` (or `inframe.recall`) when the full PaintOp is needed.
+ * Use `viewMode:'full'` (or `newtype.recall`) when the full PaintOp is needed.
  */
 export interface OverlayHandle {
   readonly id: string;

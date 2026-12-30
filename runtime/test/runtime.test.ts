@@ -4,7 +4,7 @@ import {
   AttentionEngine,
   ExecutorError,
   ExternalGazeStreamAdapter,
-  InframeRuntime,
+  NewtypeRuntime,
   InMemoryRecallLedger,
   RingBuffer,
   isAllowedLoopbackOrigin,
@@ -29,7 +29,7 @@ function makeAction(overrides: Partial<ReversibleAction> & { id?: string; target
   return { action, calls };
 }
 
-describe('Inframe v2 — security & loopback invariants', () => {
+describe('Newtype v2 — security & loopback invariants', () => {
   it('rejects spoofed 127.* domains like 127.evil.com while allowing real loopback hosts', () => {
     assert.equal(isStrictLoopbackHost('127.0.0.1'), true);
     assert.equal(isStrictLoopbackHost('127.10.20.30'), true);
@@ -46,7 +46,7 @@ describe('Inframe v2 — security & loopback invariants', () => {
   });
 });
 
-describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
+describe('Newtype v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
   it('bounds high-frequency 250Hz streams in O(1) without unbounded growth', () => {
     const buf = new RingBuffer<number>(5);
     for (let i = 1; i <= 10; i += 1) buf.push(i);
@@ -97,7 +97,7 @@ describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
 
 
   it('observe sinceTs keeps multi-round model context incremental and constant-size', async () => {
-    const rt = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
+    const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
     await rt.start();
     rt.ingestVoiceEvents([{ text: 'first', kind: 'transcript', startMs: Date.now() - 100, endMs: Date.now() - 90, isFinal: true }]);
     rt.ingestSceneCandidates([{ id: 'old', kind: 'ocr.word', label: 'old', box: { x: 0, y: 0, width: 10, height: 10 } }]);
@@ -125,9 +125,9 @@ describe('Inframe v2 — RingBuffer & ExternalGazeStreamAdapter', () => {
   });
 
 
-describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
+describe('Newtype v2 — ReversibleExecutor & 4 universal primitives', () => {
   it('enforces fail-closed confirm_writes, rolls back failed previews, and blocks password_field', async () => {
-    const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+    const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes' });
     await rt.start();
 
     // 1) Hard-protected target blocked
@@ -150,14 +150,14 @@ describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
 
   it('executes observe, paint, act (with single prepare & LIFO rollback), recall, and clean restart', async () => {
     const ledger = new InMemoryRecallLedger();
-    const rt = new InframeRuntime({
+    const rt = new NewtypeRuntime({
       permissionMode: 'confirm_writes',
       onConfirmWrite: async () => true,
       ledger,
       ownsLedger: false,
     });
     await rt.start();
-    assert.ok(rt.getSessionToken()?.startsWith('inframe_'));
+    assert.ok(rt.getSessionToken()?.startsWith('newtype_'));
 
     // Observe with pointer + candidate
     rt.attention.ingest({ kind: 'pointer', x: 120, y: 120, ts: 2000 });
@@ -202,7 +202,7 @@ describe('Inframe v2 — ReversibleExecutor & 4 universal primitives', () => {
 });
 
 it('regression saccades expose a one-second cognitive blockage state', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     const now = Date.now();
@@ -232,7 +232,7 @@ it('regression saccades expose a one-second cognitive blockage state', async () 
     const { tmpdir } = await import('node:os');
     const path = await import('node:path');
     const { openSqliteRecallLedger } = await import('../src/ledger.js');
-    const dir = mkdtempSync(path.join(tmpdir(), 'inframe-recall-'));
+    const dir = mkdtempSync(path.join(tmpdir(), 'newtype-recall-'));
     try {
       const sqlite = await openSqliteRecallLedger(path.join(dir, 'recall.sqlite'));
       for (let i = 1; i <= 5; i += 1) {

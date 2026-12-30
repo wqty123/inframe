@@ -73,7 +73,7 @@ fn resize_swapchain_flag(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
 
 /// Explicit opt-in for the HDR (16-bit float) main swapchain (issue #129 P2).
 /// The default stays B8G8R8A8_UNORM; only an affirmative value enables HDR.
-const HDR_SWAPCHAIN_ENV: &str = "INFRAME_DCOMP_HDR";
+const HDR_SWAPCHAIN_ENV: &str = "NEWTYPE_DCOMP_HDR";
 /// Documented Direct2D Gaussian blur standard-deviation ceiling (DIPs).
 /// The same D2D Gaussian kernel backs the DComp blur effect, so values outside
 /// this range are rejected before they reach the COM property setter.
@@ -285,7 +285,7 @@ impl VirtualTileGrid {
 /// content key (including the current frame).
 pub const VIRTUAL_TILE_STABLE_FRAMES: u32 = 2;
 /// Opt-in observability switch: absent/unknown values keep shadow mode off.
-pub const DCOMP_VIRTUAL_TILES_ENV: &str = "INFRAME_DCOMP_VIRTUAL_TILES";
+pub const DCOMP_VIRTUAL_TILES_ENV: &str = "NEWTYPE_DCOMP_VIRTUAL_TILES";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VirtualTileShadowMode {
@@ -1818,7 +1818,7 @@ pub struct DcompPipeline {
     visual: IDCompositionVisual,
     swapchain: IDXGISwapChain1,
     /// Main swapchain format: B8G8R8A8_UNORM by default, R16G16B16A16_FLOAT
-    /// only with the explicit `INFRAME_DCOMP_HDR` switch (issue #129 P2).
+    /// only with the explicit `NEWTYPE_DCOMP_HDR` switch (issue #129 P2).
     swapchain_format: DXGI_FORMAT,
     /// Owned waitable handle for the main flip-model swapchain (issue #129 P1).
     main_frame_latency: Option<FrameLatencyWaitable>,
@@ -3577,7 +3577,7 @@ mod tests {
         assert!(VirtualTileShadowMode::Off.is_off() && !VirtualTileShadowMode::Off.is_enabled());
         assert!(VirtualTileShadowMode::Shadow.is_shadow() && !VirtualTileShadowMode::Shadow.is_active());
         assert!(VirtualTileShadowMode::Active.is_active() && !VirtualTileShadowMode::Active.is_shadow());
-        assert_eq!(DCOMP_VIRTUAL_TILES_ENV, "INFRAME_DCOMP_VIRTUAL_TILES");
+        assert_eq!(DCOMP_VIRTUAL_TILES_ENV, "NEWTYPE_DCOMP_VIRTUAL_TILES");
     }
 
     #[test]

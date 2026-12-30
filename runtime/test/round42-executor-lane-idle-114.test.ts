@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ExecutorError, ReversibleExecutor, type ReversibleAction } from '../src/index.js';
-import { InframeRuntime, startInframeMcpHttpServer, type ActionOp, type RuntimeActionDriver } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer, type ActionOp, type RuntimeActionDriver } from '../src/index.js';
 
 function makeAction(calls: string[], id: string, overrides: Partial<ReversibleAction> = {}): ReversibleAction {
   return {
@@ -179,13 +179,13 @@ async function postMcp(url: string, body: unknown): Promise<{ status: number; js
 }
 
 test('#114 windowThousandths act payload passes MCP/runtime to the driver unchanged (single + pipeline)', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   const driver = new PayloadRecorder();
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
     const listed = await postMcp(handle.url, mcpRequest(1, 'tools/list'));
     const names = listed.json.result.tools.map((tool: { name: string }) => tool.name);
-    assert.deepEqual(names, ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+    assert.deepEqual(names, ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
 
     const clickAction = {
       id: 'wt-click-1',
@@ -194,7 +194,7 @@ test('#114 windowThousandths act payload passes MCP/runtime to the driver unchan
       payload: { targetHwnd: 42, coordinateSpace: 'windowThousandths', x: 0, y: 999 },
     };
     const acted = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: { action: clickAction },
     }));
     assert.equal(acted.json.result.isError, undefined);
@@ -217,7 +217,7 @@ test('#114 windowThousandths act payload passes MCP/runtime to the driver unchan
       payload: { targetHwnd: 42, coordinateSpace: 'windowThousandths', fromX: 0, fromY: 500, toX: 999, toY: 500 },
     };
     const piped = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: { pipeline: [{ action: dragAction }] },
     }));
     assert.equal(piped.json.result.isError, undefined);

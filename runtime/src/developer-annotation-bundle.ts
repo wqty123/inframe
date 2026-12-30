@@ -22,7 +22,7 @@ import { deriveTransformDelta } from './spatial-patch.js';
 import type { SpatialTransformDelta } from './spatial-patch.js';
 
 /** Wire discriminator for the already-Entered developer annotation bundle. */
-export const DEVELOPER_ANNOTATION_BUNDLE_KIND = 'inframe.developer-annotation-bundle' as const;
+export const DEVELOPER_ANNOTATION_BUNDLE_KIND = 'newtype.developer-annotation-bundle' as const;
 /** Wire revision for the developer annotation bundle contract. */
 export const DEVELOPER_ANNOTATION_BUNDLE_PROTOCOL_VERSION = 1 as const;
 

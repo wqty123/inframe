@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   InMemoryRecallLedger,
   InMemorySpatialLayerFS,
   Layer1RuntimeConnector,
@@ -41,7 +41,7 @@ interface BridgeInternals {
   spatialSnapshotValue: unknown | null;
 }
 
-function bridgeInternals(rt: InframeRuntime): BridgeInternals {
+function bridgeInternals(rt: NewtypeRuntime): BridgeInternals {
   return rt as unknown as BridgeInternals;
 }
 
@@ -50,7 +50,7 @@ const BOX: Rect = { x: 10, y: 20, width: 80, height: 30 };
 test('round42 ADR-12 stop() -> start() resets bridge transient state, keeps ledger/LayerFS and treats the old sinceRev watermark as a full baseline', async () => {
   const ledger = new InMemoryRecallLedger();
   const layerFS = new InMemorySpatialLayerFS();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     ledger,
     ownsLedger: false,
@@ -190,7 +190,7 @@ test('round42 ADR-12 stop() -> start() resets bridge transient state, keeps ledg
 });
 
 const ROI_DESCRIPTOR: NativeSharedMemoryDescriptor = {
-  name: 'Local\\inframe-round42-adr12-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
+  name: 'Local\\newtype-round42-adr12-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
   originX: 10, originY: 20, format: 'bgra8', frameSeq: 1,
 };
 
@@ -249,7 +249,7 @@ interface ConnectorPortalInternals {
 }
 
 test('round42 ADR-12 portalLastRefreshTs prunes inactive ids, stays <=128, and close() clears both portal maps', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const realWarn = console.warn;
   console.warn = () => {};

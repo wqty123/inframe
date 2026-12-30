@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 import type { ActionOp, PipelineStep, RuntimeActionDriver } from '../src/index.js';
 import {
   actionLaneId,
@@ -28,7 +28,7 @@ const step = (id: string, extra: Omit<PipelineStep, 'action'> = {}, payload?: Re
 const missing = { expect: { uiaNameContains: 'definitely-missing-target', timeoutMs: 0 } };
 
 test('#156 pipeline commits to its explicit lane and expectation abort rolls back only that lane', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const driver = new LaneRecorder();
@@ -57,7 +57,7 @@ test('#156 pipeline commits to its explicit lane and expectation abort rolls bac
 });
 
 test('#156 concurrent pipelines on different lanes roll back independently', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const driver = new LaneRecorder();
@@ -124,7 +124,7 @@ test('#156 lane ids derive from target hwnd, childSessionId and payload laneId',
 });
 
 test('#156 pipeline routes payload target lanes; requests with no lane stay on the default lane', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const driver = new LaneRecorder();
@@ -154,7 +154,7 @@ test('#156 pipeline routes payload target lanes; requests with no lane stay on t
 });
 
 test('#156 expectation abort does not roll back earlier commits already held by the same lane', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const driver = new LaneRecorder();
@@ -186,16 +186,16 @@ function parseSseJson(text: string): any {
   return JSON.parse(dataLine ? dataLine.slice('data: '.length) : text);
 }
 
-test('#156 inframe.act routes single actions to the requested lane', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+test('#156 newtype.act routes single actions to the requested lane', async () => {
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   const driver = new LaneRecorder();
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
     const call = async (id: number, args: unknown) => {
       const res = await fetch(handle.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'inframe.act', arguments: args } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'newtype.act', arguments: args } }),
       });
       const text = await res.text();
       assert.equal(res.status, 200, text.slice(0, 200));

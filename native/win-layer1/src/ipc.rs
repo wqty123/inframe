@@ -513,7 +513,7 @@ fn queue_prewarm_job(job: PrewarmJob) -> bool {
         return true;
     }
     let spawned = std::thread::Builder::new()
-        .name("inframe-prewarm".into())
+        .name("newtype-prewarm".into())
         .spawn(|| prewarm_worker(slot));
     if spawned.is_err() {
         slot.running.store(false, AtomicOrdering::Release);
@@ -2886,7 +2886,7 @@ mod tests {
         );
 
         let shared = crate::shared_memory::SharedMemoryDescriptor {
-            name: "Local\\inframe-round40-test".into(),
+            name: "Local\\newtype-round40-test".into(),
             size_bytes: 1234,
             header_bytes: 64,
             width: 8,
@@ -2956,7 +2956,7 @@ mod tests {
     #[test]
     fn capture_roi_ok_serialized_matches_legacy_shared_plus_capture_stream_value() {
         let shared = crate::shared_memory::SharedMemoryDescriptor {
-            name: "Local\\inframe-round40-capture".into(),
+            name: "Local\\newtype-round40-capture".into(),
             size_bytes: 64 + 64 * 48 * 4,
             header_bytes: 64,
             width: 64,
@@ -3021,7 +3021,7 @@ mod tests {
     #[tokio::test]
     async fn document_text_async_error_branches_remain_unchanged() {
         let missing = std::env::temp_dir().join(format!(
-            "inframe-round40-does-not-exist-{}.pdf",
+            "newtype-round40-does-not-exist-{}.pdf",
             std::process::id()
         ));
         let request = RpcRequest::new(
@@ -3338,7 +3338,7 @@ mod tests {
     #[test]
     fn capture_roi_response_embeds_capture_stream_metadata_additively() {
         let shared = crate::shared_memory::SharedMemoryDescriptor {
-            name: "Local\\inframe-capture-roi-test".into(),
+            name: "Local\\newtype-capture-roi-test".into(),
             size_bytes: 64 + 64 * 48 * 4,
             header_bytes: 64,
             width: 64,
@@ -3364,7 +3364,7 @@ mod tests {
         value["captureStream"] = serde_json::to_value(&frame).unwrap();
 
         // The legacy `shared` descriptor is untouched and the metadata is additive.
-        assert_eq!(value["shared"]["name"], "Local\\inframe-capture-roi-test");
+        assert_eq!(value["shared"]["name"], "Local\\newtype-capture-roi-test");
         assert_eq!(value["shared"]["width"], 64);
         let stream = &value["captureStream"];
         assert_eq!(stream["frameSeq"], 1);
@@ -4218,12 +4218,18 @@ mod platform {
         // the MCP long-lived connection hit this constantly). Four independent accept
         // loops mean four simultaneous connects are served without client-side waiting.
         let mut acceptors = Vec::new();
-        for _ in 0..4 {
-            acceptors.push(tokio::spawn(accept_loop(
-                daemon.clone(),
-                shutdown_tx.clone(),
-                shutdown_rx.clone(),
-            )));
+        for (pool_size, pipe_name) in [
+            (4usize, crate::protocol::PIPE_NAME),
+            (2usize, crate::protocol::LEGACY_PIPE_NAME),
+        ] {
+            for _ in 0..pool_size {
+                acceptors.push(tokio::spawn(accept_loop(
+                    daemon.clone(),
+                    shutdown_tx.clone(),
+                    shutdown_rx.clone(),
+                    pipe_name,
+                )));
+            }
         }
         for acceptor in acceptors {
             if let Err(err) = acceptor.await {
@@ -4237,6 +4243,7 @@ mod platform {
         daemon: Arc<Layer1Daemon>,
         shutdown_tx: watch::Sender<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
+        pipe_name: &'static str,
     ) -> Result<(), String> {
         loop {
             if *shutdown_rx.borrow() {
@@ -4246,7 +4253,7 @@ mod platform {
             // a daemon whose pipe vanishes while the process stays alive is the worst
             // possible failure mode (observed on real hardware — process "Responding"
             // yet clients get ERROR_FILE_NOT_FOUND).
-            let server = match create_restricted_pipe_server() {
+            let server = match create_restricted_pipe_server(pipe_name) {
                 Ok(server) => server,
                 Err(err) => {
                     tracing::warn!(error = %err, "named pipe creation failed; retrying");
@@ -4287,6 +4294,7 @@ mod platform {
     /// an SDDL conversion error aborts creation instead of falling back to the default
     /// named-pipe descriptor (which also grants access to Everyone/anonymous).
     fn create_restricted_pipe_server(
+        pipe_name: &'static str,
     ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::LocalFree;
@@ -4325,7 +4333,7 @@ mod platform {
             // for the duration of this call (guarded above).
             options
                 .create_with_security_attributes_raw(
-                    crate::protocol::PIPE_NAME,
+                    pipe_name,
                     &mut attrs as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
                 )
                 .map_err(|err| format!("CreateNamedPipeW failed: {err}"))

@@ -70,7 +70,7 @@ function writeFakeSidecar(dir: string): string {
 
 describe('Round30 gaze sidecar stream reset across restarts', () => {
   it('drops a newline-less partial NDJSON line on exit so a restarted sidecar parses its first valid line cleanly', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-r30-partial-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-r30-partial-'));
     const scriptPath = writeFakeSidecar(dir);
     writeFileSync(join(dir, 'mode.txt'), 'partial');
     const samples: GazeSidecarSample[] = [];
@@ -113,7 +113,7 @@ describe('Round30 gaze sidecar stream reset across restarts', () => {
   });
 
   it('stop clears partial stdout and oversized-line discard state, and exit clears the pending kill timer', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-r30-stop-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-r30-stop-'));
     const scriptPath = writeFakeSidecar(dir);
     writeFileSync(join(dir, 'mode.txt'), 'oversized');
     const errors: string[] = [];
@@ -148,7 +148,7 @@ describe('Round30 gaze sidecar stream reset across restarts', () => {
   });
 
   it('a stopped child exiting after start() does not clear the restarted child slot or its parsed stream', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-r30-stale-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-r30-stale-'));
     const scriptPath = writeFakeSidecar(dir);
     writeFileSync(join(dir, 'mode.txt'), 'partial');
     const samples: GazeSidecarSample[] = [];

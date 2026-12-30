@@ -26,7 +26,7 @@ async function countZeroArgAllCalls(run: () => Promise<void>): Promise<number> {
 }
 
 test('P1 ledger: 1,000 English + 100 Chinese rows restart skips the gram backfill scan', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-p1-ledger-restart-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-p1-ledger-restart-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     let ledger = await openSqliteRecallLedger(dbPath);
@@ -78,7 +78,7 @@ test('P1 ledger: 1,000 English + 100 Chinese rows restart skips the gram backfil
 });
 
 test('P1 ledger: short Chinese terms still recall after restart', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-p1-ledger-short-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-p1-ledger-short-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     let ledger = await openSqliteRecallLedger(dbPath);
@@ -100,7 +100,7 @@ test('P1 ledger: short Chinese terms still recall after restart', async () => {
 });
 
 test('P1 ledger: shortIndexReady=false fails open to LIKE and skips gram writes', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-p1-ledger-failopen-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-p1-ledger-failopen-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     let ledger = await openSqliteRecallLedger(dbPath);

@@ -151,7 +151,7 @@ test('openSqliteStoresInParallel surfaces a close failure alongside the original
 });
 
 test('openSqliteStoresInParallel opens both real SQLite stores and returns usable handles', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-startup-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-startup-'));
   try {
     const stores = await openSqliteStoresInParallel(
       () => openSqliteRecallLedger(path.join(dir, 'recall.sqlite')),
@@ -171,7 +171,7 @@ test('openSqliteStoresInParallel opens both real SQLite stores and returns usabl
 });
 
 test('openSqliteStoresInParallel closes the real ledger when the spatial DB cannot open', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-startup-fail-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-startup-fail-'));
   try {
     let ledger: RecallLedger | undefined;
     await assert.rejects(
@@ -192,7 +192,7 @@ test('openSqliteStoresInParallel closes the real ledger when the spatial DB cann
 });
 
 test('openSqliteStoresInParallel closes the real spatial LayerFS when the ledger DB cannot open', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-startup-fail-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-startup-fail-'));
   try {
     let spatial: InMemorySpatialLayerFS | undefined;
     await assert.rejects(

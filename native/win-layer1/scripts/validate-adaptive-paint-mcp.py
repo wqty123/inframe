@@ -34,7 +34,7 @@ def lum(rgb):
     return 0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2]
 
 def paint_at(pid,x,y):
-    return tool('inframe.paint',{'op':{'op':'upsert','id':pid,'kind':'callout','content':pid,'rect':{'x':x-60,'y':y-24,'width':120,'height':48},'ttlMs':10000}})
+    return tool('newtype.paint',{'op':{'op':'upsert','id':pid,'kind':'callout','content':pid,'rect':{'x':x-60,'y':y-24,'width':120,'height':48},'ttlMs':10000}})
 
 def style_of(obs,pid):
     return next((op.get('style') for op in obs.get('activeOverlays',[]) if op.get('id')==pid),None)
@@ -46,7 +46,7 @@ def wait_style(pid,timeout=1.8):
     obs={}
     style=None
     while time.time()<deadline:
-        obs=tool('inframe.observe',{})
+        obs=tool('newtype.observe',{})
         style=style_of(obs,pid)
         if style is not None:
             break
@@ -56,7 +56,7 @@ def wait_style(pid,timeout=1.8):
 rpc('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'adaptive-validation','version':'1'}})
 old_pos=win32api.GetCursorPos()
 
-root=tk.Tk(); title='inframe-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white'); root.withdraw()
+root=tk.Tk(); title='newtype-adaptive-host'; root.title(title); root.geometry('500x360+700+300'); root.configure(bg='white'); root.withdraw()
 # Zero-intrusion fixture contract (user red line): visible via topmost, NEVER activated.
 # The adaptive sampler reads physical screen pixels, so z-order visibility is all that
 # matters — foreground focus is not required and must never be taken.
@@ -70,7 +70,7 @@ cx=x0+(client[2]-client[0])//2; cy=y0+(client[3]-client[1])//2
 result={'pass':False}
 pipe=PipeClient()
 try:
-    tool('inframe.paint',{'op':{'op':'clear_all'}})
+    tool('newtype.paint',{'op':{'op':'clear_all'}})
     pipe.rpc('layer1.debugSetCursorOverride',{'x':cx,'y':cy}); root.update(); time.sleep(.55)
     paint_at('adaptive-white',cx,cy)
     _white_obs,white_style=wait_style('adaptive-white')
@@ -92,7 +92,7 @@ try:
     }
     result={'pass':all(checks.values()),'checks':checks,'whiteStyle':white_style,'darkStyle':dark_style,'sepiaStyle':sepia_style,'visualSamples':obs.get('visualSamples',[])[:2]}
 finally:
-    try: tool('inframe.paint',{'op':{'op':'clear_all'}})
+    try: tool('newtype.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
     try: pipe.rpc('layer1.debugSetCursorOverride',{})
     except Exception: pass

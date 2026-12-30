@@ -22,7 +22,7 @@ class RECT(ctypes.Structure):
     _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long), ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
 
 def overlay_hwnd():
-    return win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+    return win32gui.FindWindow('newtype.layer1.overlay', 'newtype layer1 overlay')
 
 def window_rect_tuple(hwnd):
     return win32gui.GetWindowRect(hwnd)
@@ -108,12 +108,12 @@ def region_intersects(hwnd, area, delay=0.16):
     return False
 
 root = tk.Tk()
-title = f'inframe-anchor-host-{int(time.time() * 1000)}'
+title = f'newtype-anchor-host-{int(time.time() * 1000)}'
 root.title(title)
 root.geometry('560x420+240+160')
 root.withdraw()
 root.configure(bg='white')
-label = tk.Label(root, text='Inframe anchor validation host', bg='white', fg='black', font=('Segoe UI', 14))
+label = tk.Label(root, text='Newtype anchor validation host', bg='white', fg='black', font=('Segoe UI', 14))
 label.place(x=40, y=40)
 prepare_zero_focus_window(root, title)
 time.sleep(0.3)

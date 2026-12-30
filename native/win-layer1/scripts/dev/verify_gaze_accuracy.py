@@ -6,14 +6,14 @@ import sys
 import time
 from pathlib import Path
 
-PIPE = r'\\.\pipe\inframe-layer1-v2'
+PIPE = r'\\.\pipe\newtype-layer1-v2'
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SIDECAR_SCRIPT = REPO_ROOT / 'native' / 'win-layer1' / 'scripts' / 'eyetrax_sidecar.py'
 
 
 def eyetrax_python() -> str:
-    if os.environ.get('INFRAME_GAZE_PYTHON'):
-        return os.environ['INFRAME_GAZE_PYTHON']
+    if os.environ.get('NEWTYPE_GAZE_PYTHON'):
+        return os.environ['NEWTYPE_GAZE_PYTHON']
     venv_python = REPO_ROOT.parent / 'eyetrax-venv' / 'Scripts' / 'python.exe'
     return str(venv_python) if venv_python.is_file() else 'python'
 

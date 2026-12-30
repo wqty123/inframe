@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import test from 'node:test';
 import {
-  InframeSettingsStore,
+  NewtypeSettingsStore,
   startLayer1McpRuntime,
 } from '../src/index.js';
 
@@ -13,7 +13,7 @@ interface RpcRequest { readonly id: number; readonly method: string; readonly pa
 type RpcHandler = (method: string, params: any) => unknown;
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'inframe-ambient-live-apply-'));
+  return mkdtempSync(join(tmpdir(), 'newtype-ambient-live-apply-'));
 }
 
 function duplexPair(): [Duplex, Duplex] {
@@ -84,7 +84,7 @@ function layer1Handler(
   };
 }
 
-async function startWithRpc(store: InframeSettingsStore, handler: RpcHandler) {
+async function startWithRpc(store: NewtypeSettingsStore, handler: RpcHandler) {
   const control = rpcPipe(handler);
   const background = rpcPipe(handler);
   const transports: Duplex[] = [control, background];
@@ -112,7 +112,7 @@ async function postSettings(base: string, body: unknown) {
 
 test('layer1-mcp live applier hot-enables and hot-disables ambientTyping through the control plane', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const ambientCalls: boolean[] = [];
   const started = await startWithRpc(store, layer1Handler(ambientCalls));
   try {
@@ -145,7 +145,7 @@ test('layer1-mcp live applier hot-enables and hot-disables ambientTyping through
 
 test('layer1-mcp ambientTyping hot-apply fails open when Layer 1 is offline and keeps restartRequired honest', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const ambientCalls: boolean[] = [];
   const started = await startWithRpc(store, layer1Handler(ambientCalls));
   const originalWarn = console.warn;
@@ -177,7 +177,7 @@ test('layer1-mcp ambientTyping hot-apply fails open when Layer 1 is offline and 
 
 test('layer1-mcp ambientTyping hot-apply fails open on a malformed/error response without acknowledging it', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const ambientCalls: boolean[] = [];
   // Malformed setEnabled result: missing required booleans -> client normalizer returns null.
   const started = await startWithRpc(store, layer1Handler(ambientCalls, () => ({ enabled: 'not-a-boolean' })));
@@ -203,7 +203,7 @@ test('layer1-mcp ambientTyping hot-apply fails open on a malformed/error respons
 
 test('default and unrelated settings updates never call the ambient control plane (zero idle overhead)', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const ambientCalls: boolean[] = [];
   const started = await startWithRpc(store, layer1Handler(ambientCalls));
   try {

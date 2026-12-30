@@ -88,7 +88,7 @@ def main() -> int:
     result = {'pass': False, 'nonce': run_nonce}
     try:
         rpc('initialize', {'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'trace-validation','version':'1'}})
-        tool('inframe.paint', {'op':{
+        tool('newtype.paint', {'op':{
             'op':'upsert','id':op_id,'kind':'glint','content':'',
             'rect':{'x':500,'y':500,'width':40,'height':30},'ttlMs':1000,
         }, 'trace':{'t_prefill':7,'t_decode':11,'fresh_prefill_tokens':fresh_tokens,'cached_prefill_tokens':cached_tokens}})
@@ -98,7 +98,7 @@ def main() -> int:
             # latencyTraces is a full-view field (issue #77): the default spotlight
             # view intentionally omits the raw trace list. Ask for the contract
             # explicitly instead of mistaking the omitted field for a missing trace.
-            observed = tool('inframe.observe', {'viewMode': 'full'})
+            observed = tool('newtype.observe', {'viewMode': 'full'})
             traces = observed.get('latencyTraces') or []
             candidates = [
                 trace for trace in traces
@@ -124,7 +124,7 @@ def main() -> int:
         result = {'pass': False, 'checks': checks, 'nonce': run_nonce, 'error': str(exc)[:400], 'trace': matched}
     finally:
         try:
-            tool('inframe.paint', {'op':{'op':'clear_all'}})
+            tool('newtype.paint', {'op':{'op':'clear_all'}})
         except Exception:
             pass
     print(json.dumps(result, indent=2))
@@ -202,7 +202,7 @@ def self_test() -> int:
 
 
 def _cli(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='InFrame latency-trace MCP validation')
+    parser = argparse.ArgumentParser(description='Newtype latency-trace MCP validation')
     parser.add_argument('--self-test', action='store_true',
                         help='run pure-memory trace schema/unit gate checks without MCP')
     args = parser.parse_args(argv)

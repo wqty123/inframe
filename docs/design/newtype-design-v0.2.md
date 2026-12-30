@@ -1,4 +1,4 @@
-# inframe 设计书
+# newtype 设计书
 
 **版本** v0.2（工程深化版） · **状态** 核心场景与关键架构收敛，准备切入 P1 原型
 
@@ -14,7 +14,7 @@
 
 3. **能力按应用切碎**：同一套能力（翻译、解释、改写）被迫按 N 个应用 × M 个插件重复实现。
 
-由此确立 **inframe** 的定位：**OS 屏幕层（Layer 0）之上的 agent 运行时伴生层（Layer 1）**。用户只需带四样东西——**一个 agent、一个 key、装上插件、启动**；agent 启动时 Layer 1 就位，agent 停止时层、Policy 与所有进程挂钩干净卸载。
+由此确立 **newtype** 的定位：**OS 屏幕层（Layer 0）之上的 agent 运行时伴生层（Layer 1）**。用户只需带四样东西——**一个 agent、一个 key、装上插件、启动**；agent 启动时 Layer 1 就位，agent 停止时层、Policy 与所有进程挂钩干净卸载。
 
 | 不是 | 是 | 
 | ----- | ----- | 
@@ -42,7 +42,7 @@
 ```mermaid
 flowchart TB
   U["用户（仅见实时画面）"]
-  subgraph L1["inframe 层（Layer 1 · 随 Agent 生命周期存在）"]
+  subgraph L1["newtype 层（Layer 1 · 随 Agent 生命周期存在）"]
     direction TB
     TR["Trigger Router（无冲突保留键 + 谓词）"]
     AT["AnchorTracker（DOM/UIA · 输入预判 · GPU 光流）"]
@@ -153,7 +153,7 @@ flowchart TB
 
 ### 场景 F：BYOK 启动与干净卸载
 
-1. 用户在已有 Agent（如 DSH / Codex）中安装 inframe 插件并配置 key。
+1. 用户在已有 Agent（如 DSH / Codex）中安装 newtype 插件并配置 key。
 
 2. 启动 Agent 时自动拉起 Layer 1 与本地快通道服务；停止 Agent 时自动卸载所有浮层、终止 Policy、安全脱钩已挂载的进程 Hook 并刷盘 Ledger。
 
@@ -332,7 +332,7 @@ type AttentionDecision = {
 
 * **工程现实**：`hover dwell` 成本为零但可能只是路过，需时间阈值并与其他信号求交；摄像头 `gaze` 存在 1–3° 视角误差、抖动且需校准，Tobii 级硬件才稳定；坐标需实时归因到 DOM/UIA/OCR 框，对象重排时重算；所有轨迹仅在本地滑动窗口衰减计算，绝不上传。
 
-* **已有工作与差异**：GazeSummary、IFLLM、From Gaze to Guidance、Gaze-to-Context、GazeReader 与 MindEye-OmniAssist 验证了“注意力可作输入”；Horvitz《Attention-Sensitive Alerting》与 Ju & Leifer 隐式交互提供了混合主动与打断效用原语。但**尚未有系统把注意力做成 OS 层的一等输入，并让它持续调制屏幕之上的输出**——这是 inframe 的核心差异点。
+* **已有工作与差异**：GazeSummary、IFLLM、From Gaze to Guidance、Gaze-to-Context、GazeReader 与 MindEye-OmniAssist 验证了“注意力可作输入”；Horvitz《Attention-Sensitive Alerting》与 Ju & Leifer 隐式交互提供了混合主动与打断效用原语。但**尚未有系统把注意力做成 OS 层的一等输入，并让它持续调制屏幕之上的输出**——这是 newtype 的核心差异点。
 
 ## 6. 平台选型与复用基础
 
@@ -383,11 +383,11 @@ type AttentionDecision = {
 | 深度不足策略 | **已定** | 底层严格报错，上层由 `Policy.fallbackChain` 或用户显式授权降级并标示深度 | 
 | 本地与云端路由 | **已定** | 高频视觉变换走本地快通道（0 API 费），深度生成与动作走 BYOK 云端 | 
 | 隐形历史召回 | **已定** | 空间圆点续聊 + 时间自然语言/临时时间条双入口 | 
-| 项目命名 | **待定** | `inframe` 易与 HTML `<iframe>` 混淆，建议在开源发布前评估 `overframe` / `onframe` / `glassframe` 等备选名 | 
+| 项目命名 | **已定** | **Newtype** / `newtype`（#126 代码与配置层改名；GitHub 仓库 slug 的远端改名待用户确认） |
 
 ## 9. 术语表
 
-* **inframe**：OS 屏幕层（Layer 0）之上的 agent 伴生交互层（Layer 1）。
+* **newtype**：OS 屏幕层（Layer 0）之上的 agent 伴生交互层（Layer 1）。
 
 * **AttentionEvent / AttentionState**：描述指针悬停、眼动注视、回视等连续注意力信号及滑动热力状态的数据结构。
 

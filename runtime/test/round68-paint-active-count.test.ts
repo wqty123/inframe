@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime, OverlaySurfaceManager } from '../src/index.js';
+import { NewtypeRuntime, OverlaySurfaceManager } from '../src/index.js';
 import type { PaintOp, Rect } from '../src/index.js';
 
 const RECT: Rect = { x: 10, y: 20, width: 40, height: 20 };
@@ -73,7 +73,7 @@ test('round68 activeCount matches listActive length across insert/update/remove/
 });
 
 test('round68 paintFast ack is field-exact and never uses listActive for the active count', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   const originalListActive = rt.overlay.listActive;
   let listActiveCalls = 0;

@@ -228,7 +228,7 @@ test('local one-click CoW rollback restores the original snapshot object identit
   assert.ok(store.version > 0);
   assert.notEqual(store.getObject('element:alpha'), original);
   assert.equal(store.getObject('element:beta'), neighbour);
-  assert.equal((store.getObject('element:alpha')?.payload as { kind: string }).kind, 'inframe.transform-interlayer');
+  assert.equal((store.getObject('element:alpha')?.payload as { kind: string }).kind, 'newtype.transform-interlayer');
 
   const started = performance.now();
   const ops = session.rollback();

@@ -1,4 +1,4 @@
-//! Local multimodal AI host for Inframe OS Layer 1 — split by domain (issue #62).
+//! Local multimodal AI host for Newtype OS Layer 1 — split by domain (issue #62).
 //!
 //! `onnx` holds the shared ONNX Runtime host and image preprocessing; `gaze`, `asr` and
 //! `vision` are the per-capability domains. Everything is re-exported flat so existing

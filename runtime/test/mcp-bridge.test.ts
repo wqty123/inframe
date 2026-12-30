@@ -2,12 +2,12 @@ import { describe, it, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   isAllowedStrictIPv4LoopbackOrigin,
   isStrictIPv4LoopbackAuthority,
   isStrictIPv4LoopbackHost,
-  startInframeMcpHttpServer,
-  startInframeMcpStdioServer,
+  startNewtypeMcpHttpServer,
+  startNewtypeMcpStdioServer,
   type RuntimeActionDriver,
 } from '../src/index.js';
 
@@ -52,7 +52,7 @@ class RecordingDriver implements RuntimeActionDriver {
   }
 }
 
-describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
+describe('Newtype v2 — official MCP stdio and Streamable HTTP bridge', () => {
   it('enforces exact dotted-quad IPv4 loopback authorities and origins', () => {
     assert.equal(isStrictIPv4LoopbackHost('127.0.0.1'), true);
     assert.equal(isStrictIPv4LoopbackHost('127.10.20.30'), true);
@@ -76,13 +76,13 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
   });
 
   it('exposes all four dotted primitive tools over strict IPv4 Streamable HTTP', async () => {
-    const rt = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: async () => true });
+    const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: async () => true });
     const driver = new RecordingDriver();
     const image = {
-      name: 'Local\\inframe-test-image', sizeBytes: 68, headerBytes: 64,
+      name: 'Local\\newtype-test-image', sizeBytes: 68, headerBytes: 64,
       width: 1, height: 1, originX: 100, originY: 100, format: 'bgra8' as const, frameSeq: 1,
     };
-    const handle = await startInframeMcpHttpServer(rt, {
+    const handle = await startNewtypeMcpHttpServer(rt, {
       actionDriver: driver,
       captureRoi: () => image,
     });
@@ -91,10 +91,10 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       const list = await postMcp(handle.url, mcpRequest(1, 'tools/list'));
       assert.equal(list.res.status, 200);
       const names = list.json.result.tools.map((tool: { name: string }) => tool.name);
-      assert.deepEqual(names, ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+      assert.deepEqual(names, ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
 
       const painted = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-        name: 'inframe.paint',
+        name: 'newtype.paint',
         arguments: {
           op: {
             op: 'upsert',
@@ -112,14 +112,14 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal('activeOverlays' in painted.json.result.structuredContent, false);
 
       const observed = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-        name: 'inframe.observe',
+        name: 'newtype.observe',
         arguments: { intent: '检查这里' },
       }));
       assert.equal(observed.json.result.structuredContent.intent, '检查这里');
       assert.equal(observed.json.result.structuredContent.activeOverlays.length, 1);
 
       const acted = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: { id: 'remote-1', kind: 'test_op', summary: 'remote mutation' },
           withPreview: true,
@@ -129,7 +129,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.deepEqual(driver.calls, ['prepare', 'preview', 'commit']);
 
       const portal = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: {
             id: 'portal-1',
@@ -153,7 +153,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal(portalStatus?.entries.some((entry) => entry.entryId === 'portal-formula'), true);
 
       const undo = await postMcp(handle.url, mcpRequest(7, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: {
             id: 'undo-1',
@@ -167,7 +167,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal(rt.overlay.listActive(Date.now()).some((entry) => entry.op === 'upsert' && entry.id === 'portal-formula'), false);
 
       const recalled = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
-        name: 'inframe.recall',
+        name: 'newtype.recall',
         arguments: { text: 'remote mutation' },
       }));
       assert.equal(recalled.json.result.structuredContent.entries.length, 1);
@@ -179,12 +179,12 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
   });
 
   it('keeps confirm_writes fail-closed over MCP and rolls back previewed remote actions', async () => {
-    const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+    const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes' });
     const driver = new RecordingDriver();
-    const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+    const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
     try {
       const result = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: { id: 'unconfirmed', kind: 'test_op', summary: 'must not commit' },
           withPreview: true,
@@ -199,17 +199,17 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
   });
 
   it('rejects non-IPv4 loopback origins and refuses non-loopback bind hosts', async () => {
-    const rt = new InframeRuntime();
+    const rt = new NewtypeRuntime();
     await assert.rejects(
-      () => startInframeMcpHttpServer(rt, { host: 'localhost' }),
+      () => startNewtypeMcpHttpServer(rt, { host: 'localhost' }),
       /non-IPv4-loopback/,
     );
     await assert.rejects(
-      () => startInframeMcpHttpServer(rt, { host: '0.0.0.0' }),
+      () => startNewtypeMcpHttpServer(rt, { host: '0.0.0.0' }),
       /non-IPv4-loopback/,
     );
 
-    const handle = await startInframeMcpHttpServer(rt);
+    const handle = await startNewtypeMcpHttpServer(rt);
     try {
       const evil = await postMcp(handle.url, mcpRequest(1, 'tools/list'), { origin: 'http://127.evil.com' });
       assert.equal(evil.res.status, 403);
@@ -225,11 +225,11 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
     }
   });
 
-  it('serves initialize and inframe.observe over the official stdio transport', async () => {
-    const rt = new InframeRuntime();
+  it('serves initialize and newtype.observe over the official stdio transport', async () => {
+    const rt = new NewtypeRuntime();
     const input = new PassThrough();
     const output = new PassThrough();
-    const handle = await startInframeMcpStdioServer(rt, { input, output });
+    const handle = await startNewtypeMcpStdioServer(rt, { input, output });
 
     let buffer = '';
     const waiters = new Map<number, (value: any) => void>();
@@ -260,11 +260,11 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
         capabilities: {},
         clientInfo: { name: 'stdio-test', version: '1.0.0' },
       });
-      assert.equal(initialize.result.serverInfo.name, 'inframe-runtime');
+      assert.equal(initialize.result.serverInfo.name, 'newtype-runtime');
       input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
       const observed = await send(2, 'tools/call', {
-        name: 'inframe.observe',
+        name: 'newtype.observe',
         arguments: { intent: 'stdio hello' },
       });
       assert.equal(observed.result.structuredContent.intent, 'stdio hello');
@@ -274,12 +274,12 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
     assert.equal(rt.getState(), 'STOPPED');
   });
   it('accepts streaming paint deltas and model timing hints over MCP', async () => {
-    const rt = new InframeRuntime();
-    const handle = await startInframeMcpHttpServer(rt);
+    const rt = new NewtypeRuntime();
+    const handle = await startNewtypeMcpHttpServer(rt);
     try {
       rt.traces.beginCapture(9, 555.25, 2, 100);
       const begin = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-        name: 'inframe.paint',
+        name: 'newtype.paint',
         arguments: {
           op: {
             op: 'begin', streamId: 'stream:mcp', rect: { x: 5, y: 5, width: 100, height: 40 },
@@ -291,7 +291,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       const beginOverlay = rt.overlay.get('stream:mcp');
       assert.equal(beginOverlay?.op === 'upsert' && beginOverlay.content, 'first');
       const delta = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-        name: 'inframe.paint',
+        name: 'newtype.paint',
         arguments: {
           op: { op: 'delta', streamId: 'stream:mcp', contentDelta: ' token' },
           trace: { t_prefill: 3, t_decode: 4, fresh_prefill_tokens: 10, cached_prefill_tokens: 90 },
@@ -303,7 +303,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal(rt.traces.latest()?.t_prefill, 3);
       assert.equal(rt.traces.latest()?.cached_prefill_tokens, 90);
       const ready = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-        name: 'inframe.paint',
+        name: 'newtype.paint',
         arguments: { op: { op: 'ready', streamId: 'stream:mcp', contentDelta: ' done' } },
       }));
       assert.equal(ready.json.result.structuredContent.ok, true);
@@ -317,11 +317,11 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
 
 
   it('exposes optimistic spatial state and paged history blobs over MCP actions', async () => {
-    const rt = new InframeRuntime();
-    const handle = await startInframeMcpHttpServer(rt);
+    const rt = new NewtypeRuntime();
+    const handle = await startNewtypeMcpHttpServer(rt);
     try {
       const update = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: {
             id: 'state-1', kind: 'spatial.state_update', summary: 'store compact PDF context state',
@@ -331,7 +331,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       }));
       assert.equal(update.json.result.structuredContent.details.version, 1);
       const conflict = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: {
             id: 'state-2', kind: 'spatial.state_update', summary: 'stale state write',
@@ -342,7 +342,7 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       assert.equal(conflict.json.result.isError, true);
 
       const put = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-        name: 'inframe.act',
+        name: 'newtype.act',
         arguments: {
           action: {
             id: 'blob-1', kind: 'spatial.history_put', summary: 'store large derivation artifact',
@@ -353,12 +353,12 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
       const blobHash = put.json.result.structuredContent.details.blobHash;
       assert.ok(blobHash);
       const page = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-        name: 'inframe.recall',
+        name: 'newtype.recall',
         arguments: { kind: 'spatial_history', text: 'segmentation.mask', limit: 1 },
       }));
       assert.equal(page.json.result.structuredContent.entries[0].metadata.blobHash, blobHash);
       const blob = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
-        name: 'inframe.recall',
+        name: 'newtype.recall',
         arguments: { kind: 'spatial_history_blob', text: blobHash },
       }));
       assert.equal(blob.json.result.structuredContent.entries[0].metadata.payload.width, 2);
@@ -371,11 +371,11 @@ describe('Inframe v2 — official MCP stdio and Streamable HTTP bridge', () => {
 });
 
 test('MCP spatial micro-ops accept stable overlay object ids across edit rounds', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'confirm_writes' });
-  const handle = await startInframeMcpHttpServer(runtime);
+  const runtime = new NewtypeRuntime({ permissionMode: 'confirm_writes' });
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     const create = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: {
         op: {
           op: 'upsert', id: 'chart-a', rect: { x: 10, y: 10, width: 80, height: 40 },
@@ -385,14 +385,14 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     }));
     assert.equal(create.json.result.isError, undefined);
     const objects = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.recall',
+      name: 'newtype.recall',
       arguments: { kind: 'spatial_object', text: 'Chart A' },
     }));
     const objectId = objects.json.result.structuredContent.entries[0].metadata.objectId;
     assert.equal(objectId, 'overlay:chart-a');
 
     const moved = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'move-1', kind: 'spatial.move', summary: 'move chart', payload: { id: objectId, dx: 25, dy: 10 } },
       },
@@ -401,7 +401,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(moved.json.result.structuredContent.details.rect.x, 35);
 
     const renamed = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'rename-1', kind: 'spatial.rename', summary: 'rename chart', payload: { id: objectId, content: '图表甲' } },
       },
@@ -410,7 +410,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.content, '图表甲');
 
     const recolored = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'recolor-1', kind: 'spatial.recolor', summary: 'recolor chart', payload: { id: objectId, accentRgb: [255, 255, 255] } },
       },
@@ -420,7 +420,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(restyled?.op === 'upsert' && restyled.style?.accentRgb?.[0], 255);
 
     const dragged = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'drag-1', kind: 'spatial.drag', summary: 'drag live surface', payload: { id: objectId, dx: -5, dy: 4 } },
       },
@@ -429,7 +429,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.rect.x, 30);
 
     const slid = await postMcp(handle.url, mcpRequest(7, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'slider-1', kind: 'spatial.slider', summary: 'set local slider', payload: { id: objectId, value: 1.4 } },
       },
@@ -440,7 +440,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(live?.op === 'upsert' && live.semantics?.parameters?.value, 1);
 
     const reordered = await postMcp(handle.url, mcpRequest(8, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'order-1', kind: 'spatial.reorder', summary: 'bring live surface forward', payload: { id: objectId, direction: 'forward' } },
       },
@@ -449,7 +449,7 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
     assert.equal(runtime.overlay.get('chart-a')?.op === 'upsert' && runtime.overlay.get('chart-a')?.zIndex, 1);
 
     const hidden = await postMcp(handle.url, mcpRequest(9, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: { id: 'hide-1', kind: 'spatial.hide', summary: 'hide chart', payload: { id: objectId } },
       },
@@ -461,13 +461,13 @@ test('MCP spatial micro-ops accept stable overlay object ids across edit rounds'
   }
 });
 
-test('inframe.observe long-polls local voice transcripts without cloud tokens', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt);
+test('newtype.observe long-polls local voice transcripts without cloud tokens', async () => {
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     const started = Date.now();
     const pending = postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.observe',
+      name: 'newtype.observe',
       arguments: { waitForVoiceMs: 500 },
     }));
     // Windows HTTP connection setup can exceed a single 20ms timer delay. Emit the

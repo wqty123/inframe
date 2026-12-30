@@ -52,7 +52,7 @@ def make_noactivate(window):
 
 
 def pin_below_overlay(hwnd):
-    """Place a validation host in the topmost band immediately below inframe's overlay.
+    """Place a validation host in the topmost band immediately below newtype's overlay.
 
     Ordinary user windows otherwise remain above a non-activating fixture and occlude it
     before the test even starts (especially with a maximized browser). Joining the
@@ -61,7 +61,7 @@ def pin_below_overlay(hwnd):
     desktop windows stay below the fixture and cannot invalidate the visibility oracle.
     """
     try:
-        overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+        overlay = win32gui.FindWindow('newtype.layer1.overlay', 'newtype layer1 overlay')
         insert_after = overlay if overlay else win32con.HWND_TOPMOST
         win32gui.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE; also restores a minimized fixture
         win32gui.SetWindowPos(

@@ -223,7 +223,7 @@ def coordinate_space_check():
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix='inframe-eyetrax-gate-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='newtype-eyetrax-gate-') as tmp:
         tmpdir = Path(tmp)
         good = run_case(True, tmpdir)
         corrupt = run_case(False, tmpdir)

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   AcpClient,
-  buildInframeAcpMcpStdioConfig,
+  buildNewtypeAcpMcpStdioConfig,
   createAcpStdioTransport,
 } from '../src/acp.js';
 
@@ -23,9 +23,9 @@ async function startClient(clientOptions: ConstructorParameters<typeof AcpClient
 
 test('ACP v1 initialize + session/new injects MCP servers', async () => {
   const client = await startClient();
-  const mcpConfig = buildInframeAcpMcpStdioConfig({ permissionMode: 'confirm_writes' });
-  assert.equal(mcpConfig.name, 'inframe');
-  assert.equal(mcpConfig.env.some((v) => v.name === 'INFRAME_PERMISSION_MODE' && v.value === 'confirm_writes'), true);
+  const mcpConfig = buildNewtypeAcpMcpStdioConfig({ permissionMode: 'confirm_writes' });
+  assert.equal(mcpConfig.name, 'newtype');
+  assert.equal(mcpConfig.env.some((v) => v.name === 'NEWTYPE_PERMISSION_MODE' && v.value === 'confirm_writes'), true);
   const session = await client.newSession({ cwd: process.cwd(), mcpServers: [mcpConfig] });
   assert.equal(typeof session.sessionId, 'string');
   await client.close();

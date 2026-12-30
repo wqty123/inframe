@@ -51,7 +51,7 @@ async function killChild(child: GazeChild | null | undefined): Promise<void> {
 }
 
 test('gaze-sidecar ignores a stale child error after stop/start and keeps the replacement state', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-guard-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-guard-'));
   const sidecar = new GazeSidecar({
     pythonExe: process.execPath,
     scriptPath: writeSleepScript(dir),
@@ -87,7 +87,7 @@ test('gaze-sidecar ignores a stale child error after stop/start and keeps the re
 });
 
 test('gaze-sidecar current child error clears buffered stream state and its kill timer', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-guard-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-guard-'));
   const errors: string[] = [];
   const sidecar = new GazeSidecar({
     pythonExe: process.execPath,
@@ -125,7 +125,7 @@ test('gaze-sidecar current child error clears buffered stream state and its kill
 });
 
 test('gaze-sidecar stop skips stdin.end for destroyed and non-writable stdin but still arms the kill timer', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-guard-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-guard-'));
   const scriptPath = writeSleepScript(dir);
   let child: GazeChild | null = null;
   const sidecar = new GazeSidecar({ pythonExe: process.execPath, scriptPath, onSample: () => {} });
@@ -147,7 +147,7 @@ test('gaze-sidecar stop skips stdin.end for destroyed and non-writable stdin but
     rmSync(dir, { recursive: true, force: true });
   }
 
-  const dir2 = mkdtempSync(join(tmpdir(), 'inframe-gaze-guard-'));
+  const dir2 = mkdtempSync(join(tmpdir(), 'newtype-gaze-guard-'));
   const second = new GazeSidecar({
     pythonExe: process.execPath,
     scriptPath: writeSleepScript(dir2),
@@ -200,7 +200,7 @@ function makeMaskView(width: number, height: number, payload: number[], options:
   new Uint8Array(memory, payloadOffset).set(payload);
   const header = parseSharedMemoryHeader(memory);
   const descriptor: NativeSharedMemoryDescriptor = {
-    name: 'Local\\inframe-gaze-guard-fixture',
+    name: 'Local\\newtype-gaze-guard-fixture',
     sizeBytes: memory.byteLength,
     headerBytes: SHARED_MEMORY_HEADER_BYTES,
     width,

@@ -211,7 +211,7 @@ test('LayerFS merge base follows merged-source ancestry so a later merge does no
 });
 
 test('SQLite persists merged-source ancestry and reuses it as the next merge base after reopen', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-merge-ancestry-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-merge-ancestry-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   const hostKey = 'sqlite-merge-ancestry-host';
   const host = { hostKey };
@@ -298,7 +298,7 @@ test('history blob LRU enforces the byte budget with exact accounting and repeat
 });
 
 test('SQLite history blob LRU evicts by bytes and reloads evicted payloads within budget', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-blob-bytes-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-blob-bytes-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   const p1 = blobPayload(1, 110);
   const p2 = blobPayload(2, 110);
@@ -358,7 +358,7 @@ test('oversized history blobs bypass the cache without evicting entries and SQLi
   assert.equal(probe.getHistoryBlob(h.blobHash), undefined); // no durable backing in memory
   assert.deepEqual(probe.historyBlobCacheStats(), before);
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-blob-oversize-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-blob-oversize-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   try {
     const store = await openSqliteSpatialLayerFS(dbPath, { maxHistoryBlobCache: 10, maxHistoryBlobBytes: budget });

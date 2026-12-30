@@ -1,6 +1,6 @@
 # Native Windows Layer 1 & Hook Drivers (`native/`)
 
-本目录承载 P2–P3 阶段的 Windows 原生组件，统一通过 `native/protocol/ipc-v1.schema.json` 与 TypeScript Core 经 Named Pipe（`\\.\pipe\inframe-v1-<pid>`）通信：
+本目录承载 P2–P3 阶段的 Windows 原生组件，统一通过 `native/protocol/ipc-v1.schema.json` 与 TypeScript Core 经 Named Pipe（`\\.\pipe\newtype-v1-<pid>`）通信：
 
 - **`native/win-layer1/`**（P2）：
   - `Windows.Graphics.Capture`（WGC）显存零拷贝捕获（`ID3D11Texture2D`）

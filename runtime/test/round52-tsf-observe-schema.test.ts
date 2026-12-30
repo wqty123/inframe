@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime, createInframeMcpServer } from '../src/index.js';
+import { NewtypeRuntime, createNewtypeMcpServer } from '../src/index.js';
 
-// Round52: the merged Round50 `inframe.observe` optional diagnostics contract
+// Round52: the merged Round50 `newtype.observe` optional diagnostics contract
 // must stay strict without adding any fifth MCP primitive or touching the wire
 // shape when TSF is healthy/idle (the field is absent).
 
 function observeOutputSchema() {
-  const runtime = new InframeRuntime();
-  const server = createInframeMcpServer(runtime, {});
-  return (server as any)._registeredTools['inframe.observe'].outputSchema;
+  const runtime = new NewtypeRuntime();
+  const server = createNewtypeMcpServer(runtime, {});
+  return (server as any)._registeredTools['newtype.observe'].outputSchema;
 }
 
 function validObserve(tsfHost?: Record<string, unknown>) {
@@ -34,8 +34,8 @@ test('round52: tsfHost is optional and healthy idle observe stays field-free', (
   const json = schema['~standard'].jsonSchema.output({ target: 'draft-2020-12' });
   assert.equal(json.required?.includes('tsfHost') ?? false, false);
   assert.deepEqual(
-    Object.keys((createInframeMcpServer(new InframeRuntime(), {}) as any)._registeredTools),
-    ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall'],
+    Object.keys((createNewtypeMcpServer(new NewtypeRuntime(), {}) as any)._registeredTools),
+    ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall'],
     'Round52 must not change the four top-level MCP primitives',
   );
 });

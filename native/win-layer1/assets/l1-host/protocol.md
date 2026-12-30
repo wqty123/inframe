@@ -1,4 +1,4 @@
-# Inframe L1 WebView2 Host Protocol
+# Newtype L1 WebView2 Host Protocol
 
 Version: 1
 Audience: `native/win-layer1` daemon maintainers and agent/runtime authors
@@ -246,12 +246,12 @@ points. The daemon activates ink only through `ink_activate_at(x, y)`; it posts 
 - `x`/`y` remain **page-space physical pixels** (virtual-screen origin already
   subtracted, the same space as `layout_sync`); the page must not re-add the origin.
 - `submitKey` is `"enter"` (default) or `"ctrl_enter"`, resolved once by the daemon
-  from `INFRAME_INK_SUBMIT` (accepted spellings include `enter`, `return`,
+  from `NEWTYPE_INK_SUBMIT` (accepted spellings include `enter`, `return`,
   `ctrl_enter`, `ctrl+enter`, `control_enter`, `ctrl-return`; anything unknown keeps
   the Enter default). In `enter` mode Enter submits all uncommitted blocks. In
   `ctrl_enter` mode plain Enter inserts a newline inside the current block and
   Ctrl+Enter is the submit chord.
-- `triggerMode` is the resolved `INFRAME_INK_TRIGGER` policy:
+- `triggerMode` is the resolved `NEWTYPE_INK_TRIGGER` policy:
   `"space_on_non_editable"` (default; `space` is an accepted alias),
   `"double_space"`, `"alt_space"`, or `"off"`.
   - `space_on_non_editable`: bare Space over non-editable content opens ink. The
@@ -396,7 +396,7 @@ Every L1 component is draggable from its blank/title ink area (a restrained hove
 
 ### 4.4 F12 / PPT-style in-place style micro-adjust (issue #156)
 
-While spatial edit mode is active and exactly one component is selected, the host exposes a compact frameless property strip at the selected element. It can be opened with **F12**, the **Style F12** toolbar button, or the generic `spatial_style` control message; the same actions are available through `window.__inframeL1Host.spatial.style`:
+While spatial edit mode is active and exactly one component is selected, the host exposes a compact frameless property strip at the selected element. It can be opened with **F12**, the **Style F12** toolbar button, or the generic `spatial_style` control message; the same actions are available through `window.__newtypeL1Host.spatial.style`:
 
 ```json
 { "kind": "spatial_style", "action": "open", "elementId": "chart-1" }

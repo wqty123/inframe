@@ -8,7 +8,7 @@ and the gate verifies (a) the backdrop inside the callout stays transparent, (b)
 pixels are actually drawn, and (c) their measured relative-luminance contrast against
 the pre-paint backdrop is >= 4.5:1.
 
-Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 for this diagnostic. Production
+Run the daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1 for this diagnostic. Production
 startup omits that variable and still uses WDA_EXCLUDEFROMCAPTURE.
 """
 import ctypes, json, os, sys, time

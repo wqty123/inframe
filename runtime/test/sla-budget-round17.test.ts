@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BackgroundJobTracker,
-  InframeRuntime,
+  NewtypeRuntime,
   InteractiveBudgetGuard,
   FIRST_VISUAL_FEEDBACK_SLA_MS,
   INTERACTIVE_HARD_SLA_MS,
   INTERACTIVE_SOFT_DEGRADE_MS,
   LOCAL_OP_SLA_MS,
   UNIVERSAL_MCP_TOOL_NAMES,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import type {
   RuntimeActionDriver,
@@ -225,7 +225,7 @@ test('round17 tracker surfaces failures with their error and errorCode', async (
 });
 
 test('round17 observe without background jobs keeps the exact pre-SLA idle shape', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const first = rt.observe({});
@@ -241,7 +241,7 @@ test('round17 observe without background jobs keeps the exact pre-SLA idle shape
 
 test('round17 runtime stop cancels tracked jobs and clears hard-SLA timers', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, softDegradeMs: 20, hardSlaMs: 100 } });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, softDegradeMs: 20, hardSlaMs: 100 } });
   await rt.start();
   const jobId = rt.backgroundJobs.adopt(new Promise(() => undefined), { startedAt: 0, timeoutMs: 100 });
   assert.equal(rt.backgroundJobs.size, 1);
@@ -252,9 +252,9 @@ test('round17 runtime stop cancels tracked jobs and clears hard-SLA timers', asy
   assert.equal(clock.pendingTimers, 0);
 });
 
-test('round17 inframe.act soft-degrades a slow single action, observe shows progress/completion, lanes preserved', async () => {
+test('round17 newtype.act soft-degrades a slow single action, observe shows progress/completion, lanes preserved', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 },
   });
@@ -272,17 +272,17 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
     },
     rollback: () => {},
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
     const list = await postMcp(handle.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     assert.deepEqual(
       list.result.tools.map((tool: { name: string }) => tool.name),
-      ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall'],
+      ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall'],
     );
     assert.equal(list.result.tools.length, UNIVERSAL_MCP_TOOL_NAMES.length);
     assert.equal(UNIVERSAL_MCP_TOOL_NAMES.length, 4);
 
-    const pendingResponse = callTool(handle.url, 2, 'inframe.act', {
+    const pendingResponse = callTool(handle.url, 2, 'newtype.act', {
       action: { id: 'slow-1', kind: 'test_op', summary: 'slow action', payload: {} },
       laneId: 'hwnd:7101',
     });
@@ -297,7 +297,7 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
     assert.equal(rt.executor.committedCountFor('hwnd:7101'), 0);
 
     // While the job is pending, observe automatically exposes it.
-    const observedRunning = await callTool(handle.url, 3, 'inframe.observe', {});
+    const observedRunning = await callTool(handle.url, 3, 'newtype.observe', {});
     assert.equal(observedRunning.backgroundJobs.length, 1);
     assert.equal(observedRunning.backgroundJobs[0].jobId, backgrounded.jobId);
     assert.equal(observedRunning.backgroundJobs[0].status, 'running');
@@ -305,7 +305,7 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
     assert.equal(observedRunning.backgroundJobs[0].elapsedMs, 8000);
 
     // Per-lane executor semantics: another lane still executes while this one is in flight.
-    const otherLane = await callTool(handle.url, 4, 'inframe.act', {
+    const otherLane = await callTool(handle.url, 4, 'newtype.act', {
       action: { id: 'fast-2', kind: 'test_op', summary: 'fast other lane', payload: {} },
       laneId: 'hwnd:7202',
     });
@@ -315,7 +315,7 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
 
     release();
     await flush();
-    const observedCompleted = await callTool(handle.url, 5, 'inframe.observe', {});
+    const observedCompleted = await callTool(handle.url, 5, 'newtype.observe', {});
     assert.equal(observedCompleted.backgroundJobs.length, 1);
     const finished = observedCompleted.backgroundJobs[0];
     assert.equal(finished.jobId, backgrounded.jobId);
@@ -326,7 +326,7 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
     assert.equal(rt.executor.committedCountFor('hwnd:7101'), 1);
 
     // Completion was delivered exactly once; the next observe is idle again.
-    const afterAck = await callTool(handle.url, 6, 'inframe.observe', { sinceRev: observedCompleted.rev });
+    const afterAck = await callTool(handle.url, 6, 'newtype.observe', { sinceRev: observedCompleted.rev });
     assert.equal('backgroundJobs' in afterAck, false);
     assert.deepEqual(Object.keys(afterAck).sort(), ['rev', 'ts', 'viewMode']);
   } finally {
@@ -337,7 +337,7 @@ test('round17 inframe.act soft-degrades a slow single action, observe shows prog
 
 test('round17 backgrounded pipeline reports progress and its completion result through observe', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 },
   });
@@ -354,9 +354,9 @@ test('round17 backgrounded pipeline reports progress and its completion result t
     },
     rollback: () => {},
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
-    const pendingResponse = callTool(handle.url, 1, 'inframe.act', {
+    const pendingResponse = callTool(handle.url, 1, 'newtype.act', {
       pipeline: [
         { action: { id: 'p1', kind: 'test_op', summary: 'step 1' } },
         { action: { id: 'p2', kind: 'test_op', summary: 'step 2' } },
@@ -373,14 +373,14 @@ test('round17 backgrounded pipeline reports progress and its completion result t
     assert.equal(backgrounded.progress.percent, 50);
     assert.deepEqual(committed, ['p1']);
 
-    const observedRunning = await callTool(handle.url, 2, 'inframe.observe', {});
+    const observedRunning = await callTool(handle.url, 2, 'newtype.observe', {});
     assert.equal(observedRunning.backgroundJobs.length, 1);
     assert.equal(observedRunning.backgroundJobs[0].label, 'act.pipeline');
     assert.equal(observedRunning.backgroundJobs[0].progress.completedSteps, 1);
 
     release();
     await flush();
-    const observedCompleted = await callTool(handle.url, 3, 'inframe.observe', {});
+    const observedCompleted = await callTool(handle.url, 3, 'newtype.observe', {});
     const finished = observedCompleted.backgroundJobs[0];
     assert.equal(finished.status, 'completed');
     assert.equal(finished.result.ok, true);
@@ -389,7 +389,7 @@ test('round17 backgrounded pipeline reports progress and its completion result t
     assert.deepEqual(committed, ['p1', 'p2']);
     assert.equal(rt.executor.committedCountFor('hwnd:7303'), 2);
 
-    const idle = await callTool(handle.url, 4, 'inframe.observe', {});
+    const idle = await callTool(handle.url, 4, 'newtype.observe', {});
     assert.equal('backgroundJobs' in idle, false);
   } finally {
     release();
@@ -399,7 +399,7 @@ test('round17 backgrounded pipeline reports progress and its completion result t
 
 test('round17 background failure is surfaced once in observe with error code', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 20, hardSlaMs: 100 },
   });
@@ -414,9 +414,9 @@ test('round17 background failure is surfaced once in observe with error code', a
     },
     rollback: () => {},
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
-    const pending = callTool(handle.url, 1, 'inframe.act', {
+    const pending = callTool(handle.url, 1, 'newtype.act', {
       action: { id: 'fail-1', kind: 'test_op', summary: 'fails after backgrounding' },
     });
     await started;
@@ -426,12 +426,12 @@ test('round17 background failure is surfaced once in observe with error code', a
     failCommit(Object.assign(new Error('late failure'), { code: 'ACTION_FAILED' }));
     await flush();
     await flush();
-    const observed = await callTool(handle.url, 2, 'inframe.observe', {});
+    const observed = await callTool(handle.url, 2, 'newtype.observe', {});
     assert.equal(observed.backgroundJobs.length, 1);
     assert.equal(observed.backgroundJobs[0].status, 'failed');
     assert.match(observed.backgroundJobs[0].error, /late failure/);
     assert.equal(observed.backgroundJobs[0].errorCode, 'ACTION_FAILED');
-    const idle = await callTool(handle.url, 3, 'inframe.observe', {});
+    const idle = await callTool(handle.url, 3, 'newtype.observe', {});
     assert.equal('backgroundJobs' in idle, false);
   } finally {
     await handle.close();

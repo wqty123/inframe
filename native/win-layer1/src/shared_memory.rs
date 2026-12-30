@@ -48,7 +48,7 @@ pub const SHARED_MEMORY_METADATA_BYTES: usize =
 pub const SHARED_MEMORY_MAX_NAME_BYTES: usize = 256;
 /// Maximum accepted channel prefix length before the generated name suffix.
 pub const SHARED_MEMORY_MAX_PREFIX_BYTES: usize = 64;
-const SHARED_MEMORY_NAME_PREFIX: &str = "Local\\inframe-";
+const SHARED_MEMORY_NAME_PREFIX: &str = "Local\\newtype-";
 
 fn shared_memory_name_chars_are_safe(suffix: &str) -> bool {
     !suffix.is_empty()
@@ -57,12 +57,12 @@ fn shared_memory_name_chars_are_safe(suffix: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.')
 }
 
-/// Strict shared-memory object-name grammar: the fixed `Local\inframe-`
+/// Strict shared-memory object-name grammar: the fixed `Local\newtype-`
 /// namespace plus an ASCII identifier-ish suffix. Empty/over-long names,
 /// path separators (including an extra backslash), control characters and
 /// whitespace are rejected without echoing the rejected value.
 ///
-/// Note the single namespace backslash in `Local\inframe-` is required by the
+/// Note the single namespace backslash in `Local\newtype-` is required by the
 /// mapping name produced by [`SharedMemoryBroker::publish_with_metadata`]; no
 /// other `\`/`/` or `:` is allowed anywhere.
 pub fn validate_shared_memory_name(name: &str) -> Result<(), String> {
@@ -73,7 +73,7 @@ pub fn validate_shared_memory_name(name: &str) -> Result<(), String> {
         return Err("invalid shared memory name: exceeds maximum length".into());
     }
     let Some(suffix) = name.strip_prefix(SHARED_MEMORY_NAME_PREFIX) else {
-        return Err("invalid shared memory name: must use the Local\\inframe- namespace".into());
+        return Err("invalid shared memory name: must use the Local\\newtype- namespace".into());
     };
     if !shared_memory_name_chars_are_safe(suffix) {
         return Err("invalid shared memory name: forbidden character".into());
@@ -839,7 +839,7 @@ impl SharedMemoryBroker {
                         // previous mapping keeps its (stale but consistent) pages
                         // instead of seeing the object swapped under it.
                         let name = format!(
-                            "Local\\inframe-{prefix}-{}-s{}-g{generation}",
+                            "Local\\newtype-{prefix}-{}-s{}-g{generation}",
                             std::process::id(),
                             slots.len()
                         );
@@ -1348,8 +1348,8 @@ mod tests {
         let roi = broker
             .publish("capture-roi", "bgra8", 256, 512, 10, 20, 1, &roi_payload)
             .expect("roi publication must succeed");
-        assert!(mask.name.starts_with("Local\\inframe-sam-mask-"));
-        assert!(roi.name.starts_with("Local\\inframe-capture-roi-"));
+        assert!(mask.name.starts_with("Local\\newtype-sam-mask-"));
+        assert!(roi.name.starts_with("Local\\newtype-capture-roi-"));
         assert_ne!(mask.name, roi.name);
 
         let frame_payload = vec![0x5bu8; 3840 * 2160 * 4];
@@ -1367,7 +1367,7 @@ mod tests {
                     &frame_payload,
                 )
                 .expect("4K frame publication must succeed");
-            assert!(frame.name.starts_with("Local\\inframe-window-capture-"));
+            assert!(frame.name.starts_with("Local\\newtype-window-capture-"));
             frame_names.push(frame.name);
         }
         assert_ne!(frame_names[0], frame_names[1]);
@@ -1442,7 +1442,7 @@ mod tests {
         let frame = broker
             .publish("frame", "bgra8", 64, 16, 0, 0, 3, &payload)
             .unwrap();
-        assert!(frame.name.starts_with("Local\\inframe-frame-"));
+        assert!(frame.name.starts_with("Local\\newtype-frame-"));
         assert_ne!(frame.name, wc1.name);
         assert_ne!(frame.name, wc2.name);
         // A window-capture publication reuses a window-capture slot if one survived,
@@ -1450,14 +1450,14 @@ mod tests {
         let wc3 = broker
             .publish("window-capture", "bgra8", 64, 16, 0, 0, 4, &payload)
             .unwrap();
-        assert!(wc3.name.starts_with("Local\\inframe-window-capture-"));
+        assert!(wc3.name.starts_with("Local\\newtype-window-capture-"));
         assert!(wc3.name == wc1.name || wc3.name == wc2.name);
 
         // mask8 has its own lane: it never reuses a frame-prefixed mapping name.
         let mask1 = broker
             .publish("mask8", "mask8", 64, 64, 0, 0, 5, &payload)
             .unwrap();
-        assert!(mask1.name.starts_with("Local\\inframe-mask8-"));
+        assert!(mask1.name.starts_with("Local\\newtype-mask8-"));
         assert_ne!(mask1.name, wc3.name);
         assert_ne!(mask1.name, frame.name);
         let mask2 = broker
@@ -1468,7 +1468,7 @@ mod tests {
             .publish("mask8", "mask8", 64, 64, 0, 0, 7, &payload)
             .unwrap();
         assert!(mask3.name == mask1.name || mask3.name == mask2.name);
-        assert!(mask3.name.starts_with("Local\\inframe-mask8-"));
+        assert!(mask3.name.starts_with("Local\\newtype-mask8-"));
         assert!(broker.read(&frame.name).unwrap().is_some());
         assert!(broker.read(&wc3.name).unwrap().is_some());
         assert!(broker.read(&mask3.name).unwrap().is_some());
@@ -1837,14 +1837,14 @@ mod tests {
 
     #[test]
     fn round104_name_and_checked_layout_helpers_fail_closed() {
-        assert!(validate_shared_memory_name("Local\\inframe-test-123-s0-g1").is_ok());
-        assert!(validate_shared_memory_name(&format!("Local\\inframe-{}-1-s0-g1", "a".repeat(200))).is_ok());
-        assert!(validate_shared_memory_name(&format!("Local\\inframe-{}", "a".repeat(300))).is_err());
+        assert!(validate_shared_memory_name("Local\\newtype-test-123-s0-g1").is_ok());
+        assert!(validate_shared_memory_name(&format!("Local\\newtype-{}-1-s0-g1", "a".repeat(200))).is_ok());
+        assert!(validate_shared_memory_name(&format!("Local\\newtype-{}", "a".repeat(300))).is_err());
         for bad in [
-            "", "Local\\inframe-", "Local\\inframe-a/b", "Local\\inframe-a\\b",
-            "Local\\inframe-a:b", "Local\\inframe-a b", "Local\\inframe-a\nb",
-            "Local\\inframe-a\u{0000}b", "Local\\inframe-a\u{007f}b", "Global\\inframe-a",
-            "/tmp/a", "a", "Local\\inframe-a/../b",
+            "", "Local\\newtype-", "Local\\newtype-a/b", "Local\\newtype-a\\b",
+            "Local\\newtype-a:b", "Local\\newtype-a b", "Local\\newtype-a\nb",
+            "Local\\newtype-a\u{0000}b", "Local\\newtype-a\u{007f}b", "Global\\newtype-a",
+            "/tmp/a", "a", "Local\\newtype-a/../b",
         ] {
             assert!(validate_shared_memory_name(bad).is_err(), "name {bad:?}");
         }
@@ -1867,7 +1867,7 @@ mod tests {
     #[test]
     fn round104_descriptor_deserialization_rejects_malformed_names_sizes_and_geometry() {
         let good = serde_json::json!({
-            "name": "Local\\inframe-test-123-s0-g1", "sizeBytes": 80, "headerBytes": 64,
+            "name": "Local\\newtype-test-123-s0-g1", "sizeBytes": 80, "headerBytes": 64,
             "width": 2, "height": 2, "originX": -10, "originY": 20, "format": "bgra8", "frameSeq": 9
         });
         let descriptor: SharedMemoryDescriptor = serde_json::from_value(good.clone()).unwrap();
@@ -1877,7 +1877,7 @@ mod tests {
         let out_text = out.to_string();
         assert!(!out_text.contains("handle") && !out_text.contains("view"), "descriptor wire must not expose handles");
         let mut mask_ok = good.clone();
-        mask_ok["name"] = serde_json::json!("Local\\inframe-mask8-123-s0-g1");
+        mask_ok["name"] = serde_json::json!("Local\\newtype-mask8-123-s0-g1");
         mask_ok["sizeBytes"] = serde_json::json!(128);
         mask_ok["width"] = serde_json::json!(8);
         mask_ok["height"] = serde_json::json!(8);
@@ -1898,12 +1898,12 @@ mod tests {
         for (label, payload) in cases {
             assert!(serde_json::from_value::<SharedMemoryDescriptor>(payload).is_err(), "{label}");
         }
-        for name in ["", "../evil", "Local\\inframe-test/evil", "Local\\inframe-test\u{0000}", "Local\\inframe-"] {
+        for name in ["", "../evil", "Local\\newtype-test/evil", "Local\\newtype-test\u{0000}", "Local\\newtype-"] {
             let mut v = good.clone(); v["name"] = serde_json::json!(name);
             assert!(serde_json::from_value::<SharedMemoryDescriptor>(v).is_err(), "name {name:?}");
         }
         let mut long = good.clone();
-        long["name"] = serde_json::json!(format!("Local\\inframe-{}", "a".repeat(300)));
+        long["name"] = serde_json::json!(format!("Local\\newtype-{}", "a".repeat(300)));
         assert!(serde_json::from_value::<SharedMemoryDescriptor>(long).is_err());
         let mut padded = good;
         padded["sizeBytes"] = serde_json::json!(128);
@@ -1938,9 +1938,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn round104_owned_mapping_rejects_bad_names_subheader_sizes_and_checked_write_offsets() {
-        let name = format!("Local\\inframe-round104-{}-s0-g0", std::process::id());
+        let name = format!("Local\\newtype-round104-{}-s0-g0", std::process::id());
         assert!(OwnedSharedMemory::create("", 64).is_err());
-        assert!(OwnedSharedMemory::create("Local\\inframe-test/evil", 64).is_err());
+        assert!(OwnedSharedMemory::create("Local\\newtype-test/evil", 64).is_err());
         assert!(OwnedSharedMemory::create(&name, 0).is_err());
         assert!(OwnedSharedMemory::create(&name, 63).is_err());
         assert!(OwnedSharedMemory::create(&name, u32::MAX as usize + 1).is_err());

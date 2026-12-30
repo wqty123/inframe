@@ -3,15 +3,15 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  INFRAME_SETTINGS_ENV_KEYS,
+  NEWTYPE_SETTINGS_ENV_KEYS,
   SettingsValidationError,
   markCliPermissionModeEnv,
-  type InframeSettingKey,
-  type InframeSettingsSnapshot,
-  type InframeSettingsStore,
+  type NewtypeSettingKey,
+  type NewtypeSettingsSnapshot,
+  type NewtypeSettingsStore,
 } from './settings.js';
 
-export interface InframeSettingsSlaSample {
+export interface NewtypeSettingsSlaSample {
   readonly tool: string;
   readonly startedAt: number;
   readonly elapsedMs: number;
@@ -19,7 +19,7 @@ export interface InframeSettingsSlaSample {
   readonly withinHardSla: boolean;
 }
 
-export interface InframeSettingsRuntimeStatus {
+export interface NewtypeSettingsRuntimeStatus {
   readonly daemon: {
     readonly state: string;
     readonly health: 'active' | 'inactive' | 'unknown';
@@ -27,21 +27,21 @@ export interface InframeSettingsRuntimeStatus {
   };
   readonly activeOverlays: number | null;
   readonly activeOverlaysSampledAt: number | null;
-  readonly recentSla: readonly InframeSettingsSlaSample[];
+  readonly recentSla: readonly NewtypeSettingsSlaSample[];
 }
 
-export type InframeSettingsStatusProvider = () => InframeSettingsRuntimeStatus | Promise<InframeSettingsRuntimeStatus>;
+export type NewtypeSettingsStatusProvider = () => NewtypeSettingsRuntimeStatus | Promise<NewtypeSettingsRuntimeStatus>;
 
 /** #237: minimal structural control-plane client needed to mirror ambientTyping toggles. */
-export interface InframeAmbientTypingControlClient {
+export interface NewtypeAmbientTypingControlClient {
   setAmbientTypingEnabled(enabled: boolean): unknown;
 }
 
-export interface InframeSettingsHttpContext {
-  readonly store: InframeSettingsStore;
+export interface NewtypeSettingsHttpContext {
+  readonly store: NewtypeSettingsStore;
   readonly mcpPath: string;
   readonly getMcpEndpoint: () => string;
-  readonly getRuntimeStatus?: InframeSettingsStatusProvider;
+  readonly getRuntimeStatus?: NewtypeSettingsStatusProvider;
   /** Round76: read-only loopback bind host used in the MCP status summary. */
   readonly mcpHost?: string;
   /** Round76: actual registered MCP primitive names (defaults to the four universal names). */
@@ -51,32 +51,32 @@ export interface InframeSettingsHttpContext {
    * ambientTyping toggle saved from the page is mirrored via
    * setAmbientTypingEnabled(enabled). Absent = fully inert (zero work).
    */
-  readonly ambientTypingClient?: InframeAmbientTypingControlClient;
+  readonly ambientTypingClient?: NewtypeAmbientTypingControlClient;
   /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
   readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
 }
 
 /** Read-only summary contract: the top-level MCP surface stays exactly four primitives. */
-export const INFRAME_SETTINGS_MCP_PRIMITIVES = Object.freeze([
-  'inframe.observe',
-  'inframe.paint',
-  'inframe.act',
-  'inframe.recall',
+export const NEWTYPE_SETTINGS_MCP_PRIMITIVES = Object.freeze([
+  'newtype.observe',
+  'newtype.paint',
+  'newtype.act',
+  'newtype.recall',
 ] as const);
 
 /** #237: the four runtime input switches managed through the local settings page. */
-export const INFRAME_RUNTIME_TOGGLE_KEYS = Object.freeze([
+export const NEWTYPE_RUNTIME_TOGGLE_KEYS = Object.freeze([
   'gazeEnabled',
   'gazeSidecarEnabled',
   'reflexInkEnabled',
   'ambientTyping',
  ] as const);
-export type InframeRuntimeToggleKey = (typeof INFRAME_RUNTIME_TOGGLE_KEYS)[number];
+export type NewtypeRuntimeToggleKey = (typeof NEWTYPE_RUNTIME_TOGGLE_KEYS)[number];
 
-export interface InframeRuntimeToggleSnapshot {
-  readonly settings: Readonly<Record<InframeRuntimeToggleKey, boolean>>;
-  readonly appliedLive: readonly InframeRuntimeToggleKey[];
-  readonly restartRequired: readonly InframeRuntimeToggleKey[];
+export interface NewtypeRuntimeToggleSnapshot {
+  readonly settings: Readonly<Record<NewtypeRuntimeToggleKey, boolean>>;
+  readonly appliedLive: readonly NewtypeRuntimeToggleKey[];
+  readonly restartRequired: readonly NewtypeRuntimeToggleKey[];
 }
 
 /**
@@ -85,22 +85,22 @@ export interface InframeRuntimeToggleSnapshot {
  * lists are restricted to these keys in canonical order and are never overlapping
  * (a field in restartRequired is removed from appliedLive).
  */
-export function normalizeRuntimeToggleSnapshot(snapshot: InframeSettingsSnapshot): InframeRuntimeToggleSnapshot {
-  const settings = {} as Record<InframeRuntimeToggleKey, boolean>;
-  for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) settings[key] = snapshot.settings[key] === true;
-  const appliedLive = new Set<InframeRuntimeToggleKey>();
+export function normalizeRuntimeToggleSnapshot(snapshot: NewtypeSettingsSnapshot): NewtypeRuntimeToggleSnapshot {
+  const settings = {} as Record<NewtypeRuntimeToggleKey, boolean>;
+  for (const key of NEWTYPE_RUNTIME_TOGGLE_KEYS) settings[key] = snapshot.settings[key] === true;
+  const appliedLive = new Set<NewtypeRuntimeToggleKey>();
   for (const key of snapshot.appliedLiveFields) {
-    if ((INFRAME_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) appliedLive.add(key as InframeRuntimeToggleKey);
+    if ((NEWTYPE_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) appliedLive.add(key as NewtypeRuntimeToggleKey);
   }
   for (const key of snapshot.restartRequiredFields) {
-    if ((INFRAME_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) {
-      appliedLive.delete(key as InframeRuntimeToggleKey);
+    if ((NEWTYPE_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) {
+      appliedLive.delete(key as NewtypeRuntimeToggleKey);
     }
   }
   return {
     settings: Object.freeze(settings),
-    appliedLive: Object.freeze(INFRAME_RUNTIME_TOGGLE_KEYS.filter((key) => appliedLive.has(key))),
-    restartRequired: Object.freeze(INFRAME_RUNTIME_TOGGLE_KEYS.filter((key) =>
+    appliedLive: Object.freeze(NEWTYPE_RUNTIME_TOGGLE_KEYS.filter((key) => appliedLive.has(key))),
+    restartRequired: Object.freeze(NEWTYPE_RUNTIME_TOGGLE_KEYS.filter((key) =>
       snapshot.restartRequiredFields.includes(key) && !appliedLive.has(key))),
   };
 }
@@ -109,12 +109,12 @@ export function normalizeRuntimeToggleSnapshot(snapshot: InframeSettingsSnapshot
  * #237 consistency guard for the API live/restart lists: dedupe, guarantee
  * disjointness and derive restartRequired from the guarded list (never both).
  */
-export function consistentSettingsLiveFields(snapshot: InframeSettingsSnapshot): {
-  readonly appliedLive: readonly InframeSettingKey[];
-  readonly restartRequiredFields: readonly InframeSettingKey[];
+export function consistentSettingsLiveFields(snapshot: NewtypeSettingsSnapshot): {
+  readonly appliedLive: readonly NewtypeSettingKey[];
+  readonly restartRequiredFields: readonly NewtypeSettingKey[];
   readonly restartRequired: boolean;
 } {
-  const restartSet = new Set<InframeSettingKey>(snapshot.restartRequiredFields);
+  const restartSet = new Set<NewtypeSettingKey>(snapshot.restartRequiredFields);
   const appliedLive = [...new Set(snapshot.appliedLiveFields)].filter((key) => !restartSet.has(key));
   const appliedSet = new Set(appliedLive);
   const restartRequiredFields = [...new Set(snapshot.restartRequiredFields)].filter((key) => !appliedSet.has(key));
@@ -127,7 +127,7 @@ export function consistentSettingsLiveFields(snapshot: InframeSettingsSnapshot):
 
 /**
  * Fold a CLI `--permission-mode` into the environment snapshot handed to
- * InframeSettingsStore, making it a startup-locked override (CLI wins over env).
+ * NewtypeSettingsStore, making it a startup-locked override (CLI wins over env).
  * Without this the settings page could hot-apply a file-sourced permissionMode
  * over the value the operator explicitly passed on the command line.
  */
@@ -157,7 +157,7 @@ function methodNotAllowed(res: ServerResponse, allow: string): void {
   writeSettingsJson(res, 405, { error: 'method_not_allowed' }, { allow });
 }
 
-function normalizeStatus(raw: InframeSettingsRuntimeStatus | undefined): InframeSettingsRuntimeStatus {
+function normalizeStatus(raw: NewtypeSettingsRuntimeStatus | undefined): NewtypeSettingsRuntimeStatus {
   if (!raw) {
     return {
       daemon: { state: 'unknown', health: 'unknown', detail: 'status provider unavailable' },
@@ -179,7 +179,7 @@ function normalizeStatus(raw: InframeSettingsRuntimeStatus | undefined): Inframe
   };
 }
 
-async function collectStatus(context: InframeSettingsHttpContext): Promise<InframeSettingsRuntimeStatus> {
+async function collectStatus(context: NewtypeSettingsHttpContext): Promise<NewtypeSettingsRuntimeStatus> {
   if (!context.getRuntimeStatus) return normalizeStatus(undefined);
   try {
     return normalizeStatus(await context.getRuntimeStatus());
@@ -193,25 +193,25 @@ async function collectStatus(context: InframeSettingsHttpContext): Promise<Infra
   }
 }
 
-export interface InframeSettingsApiResponse {
+export interface NewtypeSettingsApiResponse {
   readonly ok: true;
-  readonly settings: InframeSettingsSnapshot['settings'];
-  readonly persisted: InframeSettingsSnapshot['persisted'];
-  readonly sources: InframeSettingsSnapshot['sources'];
-  readonly envOverrides: InframeSettingsSnapshot['envOverrides'];
-  readonly cliLockedFields: InframeSettingsSnapshot['cliLockedFields'];
-  readonly mcpPort: InframeSettingsSnapshot['mcpPort'];
-  readonly httpPortSource: InframeSettingsSnapshot['httpPortSource'];
-  readonly envPriority: InframeSettingsSnapshot['envPriority'];
-  readonly loadStatus: InframeSettingsSnapshot['loadStatus'];
+  readonly settings: NewtypeSettingsSnapshot['settings'];
+  readonly persisted: NewtypeSettingsSnapshot['persisted'];
+  readonly sources: NewtypeSettingsSnapshot['sources'];
+  readonly envOverrides: NewtypeSettingsSnapshot['envOverrides'];
+  readonly cliLockedFields: NewtypeSettingsSnapshot['cliLockedFields'];
+  readonly mcpPort: NewtypeSettingsSnapshot['mcpPort'];
+  readonly httpPortSource: NewtypeSettingsSnapshot['httpPortSource'];
+  readonly envPriority: NewtypeSettingsSnapshot['envPriority'];
+  readonly loadStatus: NewtypeSettingsSnapshot['loadStatus'];
   readonly loadError: string | null;
   readonly filePath: string;
   readonly restartRequired: boolean;
-  readonly restartRequiredFields: readonly InframeSettingKey[];
+  readonly restartRequiredFields: readonly NewtypeSettingKey[];
   /** Fields persisted by this page and applied to the active runtime without restart. */
-  readonly appliedLive: readonly InframeSettingKey[];
+  readonly appliedLive: readonly NewtypeSettingKey[];
   /** Env-sourced fields that cannot be hot-changed by this page. */
-  readonly envLockedFields: readonly InframeSettingKey[];
+  readonly envLockedFields: readonly NewtypeSettingKey[];
   readonly readOnly: { readonly httpPort: { readonly value: number; readonly reason: string } };
   readonly mcp: {
     readonly transport: 'streamable-http';
@@ -235,15 +235,15 @@ export interface InframeSettingsApiResponse {
       };
       readonly tokenExposed: false;
     };
-    readonly clientConfig: { readonly mcpServers: { readonly inframe: { readonly type: 'http'; readonly url: string } } };
+    readonly clientConfig: { readonly mcpServers: { readonly newtype: { readonly type: 'http'; readonly url: string } } };
   };
-  readonly status: InframeSettingsRuntimeStatus & { readonly sampledAt: number };
+  readonly status: NewtypeSettingsRuntimeStatus & { readonly sampledAt: number };
 }
 
 async function buildSettingsApiResponse(
-  context: InframeSettingsHttpContext,
-  snapshotOverride?: InframeSettingsSnapshot,
-): Promise<InframeSettingsApiResponse> {
+  context: NewtypeSettingsHttpContext,
+  snapshotOverride?: NewtypeSettingsSnapshot,
+): Promise<NewtypeSettingsApiResponse> {
   const snapshot = snapshotOverride ?? context.store.snapshot();
   const endpoint = context.getMcpEndpoint();
   let port = snapshot.settings.httpPort;
@@ -254,9 +254,9 @@ async function buildSettingsApiResponse(
   const status = await collectStatus(context);
   const primitiveNames = context.mcpToolNames !== undefined
     ? [...new Set(context.mcpToolNames)]
-    : [...INFRAME_SETTINGS_MCP_PRIMITIVES];
-  const universalOnly = primitiveNames.length === INFRAME_SETTINGS_MCP_PRIMITIVES.length
-    && INFRAME_SETTINGS_MCP_PRIMITIVES.every((name, index) => primitiveNames[index] === name);
+    : [...NEWTYPE_SETTINGS_MCP_PRIMITIVES];
+  const universalOnly = primitiveNames.length === NEWTYPE_SETTINGS_MCP_PRIMITIVES.length
+    && NEWTYPE_SETTINGS_MCP_PRIMITIVES.every((name, index) => primitiveNames[index] === name);
   const liveFields = consistentSettingsLiveFields(snapshot);
   return {
     ok: true,
@@ -278,7 +278,7 @@ async function buildSettingsApiResponse(
     readOnly: {
       httpPort: {
         value: port,
-        reason: '只读展示；由 --port / INFRAME_MCP_PORT 决定，修改需下一次启动生效。',
+        reason: '只读展示；由 --port / NEWTYPE_MCP_PORT 决定，修改需下一次启动生效。',
       },
     },
     mcp: {
@@ -287,7 +287,7 @@ async function buildSettingsApiResponse(
       endpoint,
       httpPort: port,
       httpPortReadOnly: true,
-      httpPortRestartNote: '只读；修改启动端口请使用 --port 或 INFRAME_MCP_PORT，并在下一次启动生效。',
+      httpPortRestartNote: '只读；修改启动端口请使用 --port 或 NEWTYPE_MCP_PORT，并在下一次启动生效。',
       auth: {
         mode: 'loopback-only',
         tokenRequired: false,
@@ -307,7 +307,7 @@ async function buildSettingsApiResponse(
         },
         tokenExposed: false,
       },
-      clientConfig: { mcpServers: { inframe: { type: 'http', url: endpoint } } },
+      clientConfig: { mcpServers: { newtype: { type: 'http', url: endpoint } } },
     },
     status: { ...status, sampledAt: Date.now() },
   };
@@ -349,7 +349,7 @@ function writeSettingsHtml(res: ServerResponse): void {
  * plane. Callback takes precedence; otherwise the optional client is used. Missing
  * hooks are completely inert and any failure is swallowed (persistence succeeded).
  */
-async function syncAmbientTypingControl(context: InframeSettingsHttpContext, enabled: boolean): Promise<void> {
+async function syncAmbientTypingControl(context: NewtypeSettingsHttpContext, enabled: boolean): Promise<void> {
   try {
     if (typeof context.onAmbientTypingChanged === 'function') {
       await context.onAmbientTypingChanged(enabled);
@@ -370,10 +370,10 @@ async function syncAmbientTypingControl(context: InframeSettingsHttpContext, ena
  * server) enforces strict IPv4 loopback bind/Host and same-origin Origin checks before
  * dispatching here. The hot MCP tool path never imports or reads the settings file.
  */
-export async function handleInframeSettingsRequest(
+export async function handleNewtypeSettingsRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  context: InframeSettingsHttpContext,
+  context: NewtypeSettingsHttpContext,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const method = (req.method ?? 'GET').toUpperCase();
@@ -445,7 +445,7 @@ export async function handleInframeSettingsRequest(
     writeSettingsJson(res, 400, { error: 'invalid_json' });
     return;
   }
-  let updatedSnapshot: InframeSettingsSnapshot;
+  let updatedSnapshot: NewtypeSettingsSnapshot;
   const ambientTypingBefore = context.store.snapshot().settings.ambientTyping;
   try {
     updatedSnapshot = await context.store.update(parsed);

@@ -7,7 +7,7 @@ import * as annotationBundle from '../src/developer-annotation-bundle.js';
 import * as gazeSidecar from '../src/gaze-sidecar.js';
 import {
   DEFAULT_SCRIM_MAX_ALPHA,
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   UNIVERSAL_MCP_TOOL_NAMES,
   deriveHostOpticalTheme,
@@ -38,7 +38,7 @@ test('index exports the recent #237 pure-TS primitives and keeps the four MCP pr
   assert.equal(typeof runtimeIndex.DeveloperAnnotationBundleBuilder, 'function');
   assert.equal(typeof runtimeIndex.GazeSidecar, 'function');
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
 });
 
@@ -60,7 +60,7 @@ test('optical metadata normalization stays inert and allocation-free without a b
   assert.equal(normalizeLayoutSyncOpticalPayload(payload), payload);
   assert.equal(normalizeLayoutSyncOpticalPatch(payload.patches[0]), payload.patches[0]);
 
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const active = runtime.paint(plain);
   const stored = active.find((op) => op.op === 'upsert' && op.id === 'plain') as OpticalPaint | undefined;
@@ -129,7 +129,7 @@ test('layout_sync normalization enriches only patches that carry a valid backgro
 });
 
 test('bridge paint derives tokens from the observation visual sample context', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const dark: readonly [number, number, number] = [12, 16, 24];
   runtime.ingestVisualSamples([{
@@ -150,7 +150,7 @@ test('bridge paint derives tokens from the observation visual sample context', a
 test('Layer1RuntimeConnector paint payload carries derived tokens for caller and observed backgrounds', async () => {
   const painted: PaintOp[] = [];
   const rpc = { paint: async (op: PaintOp) => { painted.push(op); } } as unknown as Layer1Rpc;
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   try {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
-import type { InframeRuntimeOptions } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
+import type { NewtypeRuntimeOptions } from '../src/bridge.js';
 import { ConsistencyLens } from '../src/consistency-lens.js';
 import type { ClaimRecord } from '../src/consistency-lens.js';
 import { SemanticPipeBuffer } from '../src/semantic-pipe.js';
@@ -36,11 +36,11 @@ function claim(claimId: string, hwnd: number, subjectKey: string, numericValue: 
   };
 }
 
-function closeWindow(rt: InframeRuntime, hwnd: number, tsMs = 1): void {
+function closeWindow(rt: NewtypeRuntime, hwnd: number, tsMs = 1): void {
   rt.ingestExternalWindowActivity([{ hwnd, reason: 'window_closed', tsMs }]);
 }
 
-function hasLifecycleOwner(rt: InframeRuntime): boolean {
+function hasLifecycleOwner(rt: NewtypeRuntime): boolean {
   return Object.values(rt).some((value) => value instanceof TransformSessionRegistry
     || value instanceof ConsistencyLens);
 }
@@ -48,17 +48,17 @@ function hasLifecycleOwner(rt: InframeRuntime): boolean {
 test('round34 options stay scoped and round73 semanticPipe is production-wired', async () => {
   // Compile-time: re-adding a removed option would turn its @ts-expect-error
   // into an unused directive and fail the build.
-  // @ts-expect-error transformSessions DI stays removed from InframeRuntimeOptions
-  const rejectedTransformSessions: InframeRuntimeOptions = { transformSessions: new TransformSessionRegistry() };
+  // @ts-expect-error transformSessions DI stays removed from NewtypeRuntimeOptions
+  const rejectedTransformSessions: NewtypeRuntimeOptions = { transformSessions: new TransformSessionRegistry() };
   // #237: consistencyLens is a policy option (default-on), not a lens-instance DI.
-  const optedInConsistencyLens: InframeRuntimeOptions = { consistencyLens: true };
-  // @ts-expect-error semanticPipe DI was removed from InframeRuntimeOptions
-  const rejectedSemanticPipe: InframeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer() };
+  const optedInConsistencyLens: NewtypeRuntimeOptions = { consistencyLens: true };
+  // @ts-expect-error semanticPipe DI was removed from NewtypeRuntimeOptions
+  const rejectedSemanticPipe: NewtypeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer() };
   void rejectedTransformSessions;
   void optedInConsistencyLens;
   void rejectedSemanticPipe;
 
-  const bare = new InframeRuntime();
+  const bare = new NewtypeRuntime();
   const bareKeys = Object.keys(bare).sort();
   // #237: the transform registry and default-on consistency lens are production-wired.
   assert.equal(bare.transformSessions instanceof TransformSessionRegistry, true);
@@ -212,7 +212,7 @@ test('round26 window_closed no longer owns the transform registry or consistency
   const lens = new ConsistencyLens({
     claims: [claim('a-total', A_HWND, 'shared.subject', 1), claim('b-total', B_HWND, 'shared.subject', 2)],
   });
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   const a = registry.create({ target: target('a-card', A_HWND) });
   const b = registry.create({ target: target('b-card', B_HWND) });
   assert.equal(a.store.isPinned(a.originalVersion), true);

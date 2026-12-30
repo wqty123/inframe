@@ -4,12 +4,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   InteractionTraceRecorder,
   LOCAL_OP_SLA_MS,
   UNIVERSAL_MCP_TOOL_NAMES,
   qpcTicksToStageSpansMs,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import type { LocalSlaObservation, SlaClock } from '../src/index.js';
 
@@ -140,13 +140,13 @@ test('round29 LatencyTrace keeps capture_qpc_ms and omits qpcStageSpansMs unless
 test('round29 local observe/paint/recall SLA observation is non-blocking diagnostics and keeps the 4-tool contract', async () => {
   const clock = new ManualClock();
   const observations: LocalSlaObservation[] = [];
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10_000 },
   });
   await rt.start();
   let paintAdvanceMs = 60;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
     preparePaint: async (op) => {
       clock.advance(paintAdvanceMs);
@@ -159,7 +159,7 @@ test('round29 local observe/paint/recall SLA observation is non-blocking diagnos
     assert.deepEqual(names, [...UNIVERSAL_MCP_TOOL_NAMES]);
     assert.equal(names.length, 4);
 
-    const observeTool = list.result.tools.find((tool: { name: string }) => tool.name === 'inframe.observe');
+    const observeTool = list.result.tools.find((tool: { name: string }) => tool.name === 'newtype.observe');
     const inputProps = observeTool.inputSchema.properties;
     assert.match(inputProps.waitForVoiceMs.description, /long-poll/i);
     assert.match(inputProps.waitForVoiceMs.description, /10_000/);
@@ -169,11 +169,11 @@ test('round29 local observe/paint/recall SLA observation is non-blocking diagnos
     assert.equal(inputProps.waitForUiEventMs.maximum, 30_000);
 
     // 1. Observe: a local (no long-poll args) request records a timing sample.
-    const observed = await callTool(handle.url, 2, 'inframe.observe', {});
+    const observed = await callTool(handle.url, 2, 'newtype.observe', {});
     assert.equal(typeof observed.ts, 'number');
     assert.equal(typeof observed.rev, 'number');
     assert.equal(observed.viewMode, 'spotlight');
-    assert.deepEqual(observations.map((o) => o.tool), ['inframe.observe']);
+    assert.deepEqual(observations.map((o) => o.tool), ['newtype.observe']);
     assert.equal(observations[0]!.elapsedMs, 0);
     assert.equal(observations[0]!.localSlaMs, LOCAL_OP_SLA_MS);
     assert.equal(observations[0]!.withinLocalSla, true);
@@ -181,30 +181,30 @@ test('round29 local observe/paint/recall SLA observation is non-blocking diagnos
     assert.equal(observations[0]!.withinHardSla, true);
 
     // 2. Paint: the observer sees the simulated 60ms elapse (over the 50ms local budget).
-    const paintResult = await callTool(handle.url, 3, 'inframe.paint', {
+    const paintResult = await callTool(handle.url, 3, 'newtype.paint', {
       op: { op: 'upsert', id: 'round29-sla', kind: 'text', rect: { x: 0, y: 0, width: 10, height: 10 }, content: 'sla' },
     });
     assert.deepEqual(Object.keys(paintResult).sort(), ['activeCount', 'id', 'ok', 'rev']);
     assert.equal(paintResult.ok, true);
     assert.equal(paintResult.id, 'round29-sla');
     assert.equal(paintResult.activeCount, 1);
-    assert.deepEqual(observations.map((o) => o.tool), ['inframe.observe', 'inframe.paint']);
+    assert.deepEqual(observations.map((o) => o.tool), ['newtype.observe', 'newtype.paint']);
     assert.equal(observations[1]!.elapsedMs, 60);
     assert.equal(observations[1]!.withinLocalSla, false);
     assert.equal(observations[1]!.withinHardSla, true);
     clock.advance(50);
     paintAdvanceMs = 50;
-    await callTool(handle.url, 4, 'inframe.paint', {
+    await callTool(handle.url, 4, 'newtype.paint', {
       op: { op: 'upsert', id: 'round29-sla-2', kind: 'text', rect: { x: 0, y: 0, width: 10, height: 10 }, content: 'sla2' },
     });
     assert.equal(observations[2]!.elapsedMs, 50);
     assert.equal(observations[2]!.withinLocalSla, true);
 
     // 3. Recall: response stays exactly {entries}; the observation is out-of-band.
-    const recall = await callTool(handle.url, 5, 'inframe.recall', { limit: 5 });
+    const recall = await callTool(handle.url, 5, 'newtype.recall', { limit: 5 });
     assert.deepEqual(Object.keys(recall), ['entries']);
     assert.ok(Array.isArray(recall.entries));
-    assert.equal(observations[3]!.tool, 'inframe.recall');
+    assert.equal(observations[3]!.tool, 'newtype.recall');
     assert.equal(observations[3]!.elapsedMs, 0);
 
     // The diagnostics never leak into the model-visible structured response.
@@ -222,21 +222,21 @@ test('round29 local observe/paint/recall SLA observation is non-blocking diagnos
 test('round29 observe long-poll waits are excluded from local SLA observation', async () => {
   const clock = new ManualClock();
   const observations: LocalSlaObservation[] = [];
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10_000 },
   });
   await rt.start();
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
   });
   try {
-    const longPolled = await callTool(handle.url, 1, 'inframe.observe', { waitForVoiceMs: 5 });
+    const longPolled = await callTool(handle.url, 1, 'newtype.observe', { waitForVoiceMs: 5 });
     assert.equal(typeof longPolled.ts, 'number');
     assert.equal(typeof longPolled.rev, 'number');
     assert.equal(observations.length, 0);
-    await callTool(handle.url, 2, 'inframe.observe', {});
-    assert.deepEqual(observations.map((o) => o.tool), ['inframe.observe']);
+    await callTool(handle.url, 2, 'newtype.observe', {});
+    assert.deepEqual(observations.map((o) => o.tool), ['newtype.observe']);
   } finally {
     await handle.close();
     await rt.stop();
@@ -244,21 +244,21 @@ test('round29 observe long-poll waits are excluded from local SLA observation', 
 });
 
 test('round29 a throwing local SLA observer never breaks the tool response', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   let calls = 0;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: () => {
       calls += 1;
       throw new Error('observer failed');
     },
   });
   try {
-    const observed = await callTool(handle.url, 1, 'inframe.observe', {});
+    const observed = await callTool(handle.url, 1, 'newtype.observe', {});
     assert.equal(typeof observed.ts, 'number');
     assert.equal(typeof observed.rev, 'number');
     assert.equal(observed.viewMode, 'spotlight');
-    const recall = await callTool(handle.url, 2, 'inframe.recall', { limit: 1 });
+    const recall = await callTool(handle.url, 2, 'newtype.recall', { limit: 1 });
     assert.deepEqual(Object.keys(recall), ['entries']);
     assert.equal(calls, 2);
   } finally {
@@ -284,13 +284,13 @@ test('round29 ipc-v1.schema.json parses and describes the production NDJSON pipe
   assert.deepEqual(schema.required, ['jsonrpc', 'method', 'params']);
   assert.equal(schema.properties.jsonrpc.const, '2.0');
   assert.equal(schema.properties.params.type, 'object');
-  const pipe = String.raw`\\.\pipe\inframe-layer1-v2`;
+  const pipe = String.raw`\\.\pipe\newtype-layer1-v2`;
   assert.ok(schema.description.includes(pipe), 'description names the production pipe');
   assert.ok(schema.$comment.includes(pipe), 'comment names the production pipe');
   assert.match(schema.description.toLowerCase(), /newline-delimited json-rpc 2\.0/);
   assert.match(schema.$comment.toLowerCase(), /newline-delimited json-rpc 2\.0/);
   // The old framing/length-prefix naming must not survive anywhere in the schema text.
-  assert.equal(raw.toLowerCase().includes('inframe-v1'), false);
+  assert.equal(raw.toLowerCase().includes('newtype-v1'), false);
   assert.equal(raw.toLowerCase().includes('length prefix'), false);
   assert.equal(raw.toLowerCase().includes('4-byte'), false);
   // The method enum tracks actual production Layer 1 RPC names, not the pre-v2 draft.

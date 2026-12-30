@@ -3,7 +3,7 @@ _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 from fixtureutil import prepare_zero_focus_window, make_noactivate
 """End-to-end MCP validation that spatial.portal materializes a real zero-copy image slice.
 
-Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1. The script creates a controlled
+Run the daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1. The script creates a controlled
 two-color host surface, captures it through layer1.capture.roi shared memory inside the
 portal action, then verifies that the rendered destination patch contains the same pixels.
 """
@@ -57,7 +57,7 @@ def redish(c): return c[0] > 150 and c[0] > c[1] + 60 and c[0] > c[2] + 60
 def blueish(c): return c[2] > 150 and c[2] > c[0] + 60 and c[2] > c[1] + 60
 
 root = tk.Tk()
-root.title('inframe semantic portal source')
+root.title('newtype semantic portal source')
 root.geometry('220x140+360+260')
 root.withdraw()
 root.attributes('-topmost', True)
@@ -65,13 +65,13 @@ canvas = tk.Canvas(root, width=220, height=140, highlightthickness=0, bd=0)
 canvas.pack(fill='both', expand=True)
 canvas.create_rectangle(0, 0, 110, 140, fill='#ff0000', outline='')
 canvas.create_rectangle(110, 0, 220, 140, fill='#0000ff', outline='')
-prepare_zero_focus_window(root, 'inframe semantic portal source', topmost=True)
+prepare_zero_focus_window(root, 'newtype semantic portal source', topmost=True)
 time.sleep(0.25)
 root.update()
 
 result = None
 try:
-    hwnd = win32gui.FindWindow(None, 'inframe semantic portal source')
+    hwnd = win32gui.FindWindow(None, 'newtype semantic portal source')
     if not hwnd:
         raise RuntimeError('controlled source window not found')
     # Zero-intrusion fixture: visible via topmost, never activated.
@@ -86,8 +86,8 @@ try:
     before_right = region_mean(bbox, (124, 24))
 
     rpc('initialize', {'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'portal-validation','version':'1'}})
-    tool('inframe.paint', {'op':{'op':'clear_all'}})
-    details = tool('inframe.act', {'action':{
+    tool('newtype.paint', {'op':{'op':'clear_all'}})
+    details = tool('newtype.act', {'action':{
         'id':'portal-visual-validation',
         'kind':'spatial.portal',
         'summary':'copy the controlled red-blue reference surface',
@@ -113,7 +113,7 @@ try:
     }
 finally:
     try:
-        tool('inframe.paint', {'op':{'op':'clear_all'}})
+        tool('newtype.paint', {'op':{'op':'clear_all'}})
     except Exception:
         pass
     try:

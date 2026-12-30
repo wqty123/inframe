@@ -1,8 +1,8 @@
-# inframe 插件详细工程设计（v0.2）
+# newtype 插件详细工程设计（v0.2）
 
-> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\inframe-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
+> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\newtype-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
 
-**定位**：以独立、Agent 无关的全新插件形态实现 `inframe`（OS 屏幕层之上的 Layer 1 伴生交互层），支持通过统一适配器接入 DSH、Codex、本地模型等任意 BYOK Agent。
+**定位**：以独立、Agent 无关的全新插件形态实现 `newtype`（OS 屏幕层之上的 Layer 1 伴生交互层），支持通过统一适配器接入 DSH、Codex、本地模型等任意 BYOK Agent。
 
 ## 1. 仓库与模块拓扑
 
@@ -29,13 +29,13 @@
 
 ```json
 {
-  "id": "inframe.screen-layer",
+  "id": "newtype.screen-layer",
   "version": "0.2.0-draft",
-  "displayName": "inframe",
+  "displayName": "newtype",
   "runtime": {
     "lifecycle": "bound_to_agent",
     "entry": "dist/plugin-entry.mjs",
-    "nativeDaemon": "native/win-layer1/inframe-daemon.exe"
+    "nativeDaemon": "native/win-layer1/newtype-daemon.exe"
   },
   "capabilities": {
     "required": [
@@ -71,7 +71,7 @@
 
 ## 3. 进程间通信（IPC）与协议设计
 
-Layer 1 插件主体（TypeScript/Node）与 Windows 原生守护进程（`inframe-daemon`）之间当前主线使用 **本地 Named Pipe `\\.\pipe\inframe-layer1-v2`**（由 `runtime/src/native-layer1.ts` 连接，取代历史草稿 `\\.\pipe\inframe-v1-<pid>`）+ 长度前缀 JSON-RPC / 二进制帧头通信；`native/protocol/ipc-v1.schema.json` 仍保留作为参考契约。显存纹理只传共享句柄（`HANDLE` / `LUID`），禁止跨进程拷贝原始像素帧。
+Layer 1 插件主体（TypeScript/Node）与 Windows 原生守护进程（`newtype-daemon`）之间当前主线使用 **本地 Named Pipe `\\.\pipe\newtype-layer1-v2`**（由 `runtime/src/native-layer1.ts` 连接，取代历史草稿 `\\.\pipe\inframe-v1-<pid>`）+ 长度前缀 JSON-RPC / 二进制帧头通信；`native/protocol/ipc-v1.schema.json` 仍保留作为参考契约。显存纹理只传共享句柄（`HANDLE` / `LUID`），禁止跨进程拷贝原始像素帧。
 
 | 通道方向 | 消息类型 | 频率 | 延迟预算 | 
 | ----- | ----- | ----- | ----- | 
@@ -150,7 +150,7 @@ $$
 
 ### 4.6 Ledger 本地数据库 Schema（SQLite）
 
-所有数据仅存本地 `%LOCALAPPDATA%\inframe\ledger.db`，支持一键清空：
+所有数据仅存本地 `%LOCALAPPDATA%\newtype\ledger.db`，支持一键清空：
 
 ```sql
 CREATE TABLE ledger_events (

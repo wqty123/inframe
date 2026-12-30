@@ -148,9 +148,9 @@ def main():
     baseline = foreground_and_cursor()
     rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "spatial-ink-ime-validation", "version": "1"}})
     try:
-        first = tool("inframe.observe", {"viewMode": "full"})
+        first = tool("newtype.observe", {"viewMode": "full"})
     except Exception as exc:
-        print(json.dumps({"pass": False, "error": f"inframe.observe unavailable: {exc}"[:400]}, ensure_ascii=False), flush=True)
+        print(json.dumps({"pass": False, "error": f"newtype.observe unavailable: {exc}"[:400]}, ensure_ascii=False), flush=True)
         return 1
     base_diag = diag(first)
     base_candidate_seen = int(base_diag.get("candidateSeen", 0) or 0)
@@ -177,7 +177,7 @@ def main():
         if current["x"] != baseline["x"] or current["y"] != baseline["y"]:
             cursor_unchanged = False
         try:
-            obs = tool("inframe.observe", {"viewMode": "full"})
+            obs = tool("newtype.observe", {"viewMode": "full"})
             last_obs = obs
             d = diag(obs)
             if boolish(d.get("candidateVisible")):
@@ -210,7 +210,7 @@ def main():
         time.sleep(max(0.01, args.poll))
     # Final observation before cleanup.
     try:
-        last_obs = tool("inframe.observe", {"viewMode": "full"})
+        last_obs = tool("newtype.observe", {"viewMode": "full"})
     except Exception:
         pass
     final_d = diag(last_obs)
@@ -224,7 +224,7 @@ def main():
         while time.monotonic() < ttl_deadline:
             time.sleep(0.25)
             try:
-                last_obs = tool("inframe.observe", {"viewMode": "full"})
+                last_obs = tool("newtype.observe", {"viewMode": "full"})
             except Exception:
                 continue
             if not boolish(diag(last_obs).get("candidateVisible")):
@@ -238,7 +238,7 @@ def main():
         while time.monotonic() < esc_deadline:
             time.sleep(0.12)
             try:
-                last_obs = tool("inframe.observe", {"viewMode": "full"})
+                last_obs = tool("newtype.observe", {"viewMode": "full"})
             except Exception:
                 continue
             if not boolish(diag(last_obs).get("candidateVisible")):

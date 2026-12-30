@@ -1,23 +1,23 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DEFAULT_INFRAME_SETTINGS,
-  DEFAULT_INFRAME_HTTP_PORT,
-  INFRAME_SETTINGS_FILE_NAME,
-  InframeSettingsStore,
+  DEFAULT_NEWTYPE_SETTINGS,
+  DEFAULT_NEWTYPE_HTTP_PORT,
+  NEWTYPE_SETTINGS_FILE_NAME,
+  NewtypeSettingsStore,
   SettingsValidationError,
-  parseInframeSettingsPatch,
-  type InframePermissionMode,
-  type InframeSettingsPatch,
-  type InframeSettingsSnapshot,
+  parseNewtypeSettingsPatch,
+  type NewtypePermissionMode,
+  type NewtypeSettingsPatch,
+  type NewtypeSettingsSnapshot,
 } from './settings.js';
 
 /** Slice 2: the existing settings.ts store is the one local JSON persistence engine. */
 export const SETTINGS_SCHEMA_VERSION = 1;
-export const SETTINGS_FILE_NAME = INFRAME_SETTINGS_FILE_NAME;
+export const SETTINGS_FILE_NAME = NEWTYPE_SETTINGS_FILE_NAME;
 export const SETTINGS_SERVER_DEFAULT_PORT = 39272;
 export const PERMISSION_MODES = ['read_only', 'confirm_writes', 'full_access'] as const;
-export type PermissionMode = InframePermissionMode;
+export type PermissionMode = NewtypePermissionMode;
 export const SETTINGS_TOGGLE_KEYS = [
   'gaze', 'gazeSidecar', 'reflexInk', 'ambientTyping', 'ambientMouse', 'ambientClick',
 ] as const;
@@ -37,7 +37,7 @@ export interface Settings {
 }
 export type SettingsPatch = Readonly<Partial<Settings>>;
 
-function fromLegacySettings(settings: InframeSettingsSnapshot['settings'], mcpPort: number): Readonly<Settings> {
+function fromLegacySettings(settings: NewtypeSettingsSnapshot['settings'], mcpPort: number): Readonly<Settings> {
   return Object.freeze({
     gaze: settings.gazeEnabled,
     gazeSidecar: settings.gazeSidecarEnabled,
@@ -51,14 +51,14 @@ function fromLegacySettings(settings: InframeSettingsSnapshot['settings'], mcpPo
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
-  gaze: DEFAULT_INFRAME_SETTINGS.gazeEnabled,
-  gazeSidecar: DEFAULT_INFRAME_SETTINGS.gazeSidecarEnabled,
-  reflexInk: DEFAULT_INFRAME_SETTINGS.reflexInkEnabled,
-  ambientTyping: DEFAULT_INFRAME_SETTINGS.ambientTyping,
-  ambientMouse: DEFAULT_INFRAME_SETTINGS.ambientMouse,
-  ambientClick: DEFAULT_INFRAME_SETTINGS.ambientClick,
-  permissionMode: DEFAULT_INFRAME_SETTINGS.permissionMode,
-  mcpPort: DEFAULT_INFRAME_HTTP_PORT,
+  gaze: DEFAULT_NEWTYPE_SETTINGS.gazeEnabled,
+  gazeSidecar: DEFAULT_NEWTYPE_SETTINGS.gazeSidecarEnabled,
+  reflexInk: DEFAULT_NEWTYPE_SETTINGS.reflexInkEnabled,
+  ambientTyping: DEFAULT_NEWTYPE_SETTINGS.ambientTyping,
+  ambientMouse: DEFAULT_NEWTYPE_SETTINGS.ambientMouse,
+  ambientClick: DEFAULT_NEWTYPE_SETTINGS.ambientClick,
+  permissionMode: DEFAULT_NEWTYPE_SETTINGS.permissionMode,
+  mcpPort: DEFAULT_NEWTYPE_HTTP_PORT,
 });
 
 export { SettingsValidationError };
@@ -66,7 +66,7 @@ export function isSettingsKey(key: string): key is SettingKey {
   return (SETTINGS_KEYS as readonly string[]).includes(key);
 }
 
-function toLegacyPatch(patch: SettingsPatch): InframeSettingsPatch {
+function toLegacyPatch(patch: SettingsPatch): NewtypeSettingsPatch {
   const out: Record<string, unknown> = {};
   if (patch.gaze !== undefined) out.gazeEnabled = patch.gaze;
   if (patch.gazeSidecar !== undefined) out.gazeSidecarEnabled = patch.gazeSidecar;
@@ -76,7 +76,7 @@ function toLegacyPatch(patch: SettingsPatch): InframeSettingsPatch {
   if (patch.ambientClick !== undefined) out.ambientClick = patch.ambientClick;
   if (patch.permissionMode !== undefined) out.permissionMode = patch.permissionMode;
   if (patch.mcpPort !== undefined) out.mcpPort = patch.mcpPort;
-  return out as InframeSettingsPatch;
+  return out as NewtypeSettingsPatch;
 }
 
 /** Adapter for the legacy settings schema; the legacy validator remains the authority. */
@@ -97,7 +97,7 @@ export function validateSettingsPatch(input: unknown): SettingsPatch {
     else if (key === 'permissionMode' || key === 'ambientTyping' || key === 'ambientMouse' || key === 'ambientClick' || key === 'mcpPort') legacyInput[key] = value;
     else legacyInput[key] = value; // let the canonical validator report unknown keys
   }
-  const parsed = parseInframeSettingsPatch(legacyInput);
+  const parsed = parseNewtypeSettingsPatch(legacyInput);
   const patch: { -readonly [K in keyof Settings]?: Settings[K] } = {};
   if (parsed.gazeEnabled !== undefined) patch.gaze = parsed.gazeEnabled;
   if (parsed.gazeSidecarEnabled !== undefined) patch.gazeSidecar = parsed.gazeSidecarEnabled;
@@ -120,7 +120,7 @@ export function validateSettings(input: unknown): Settings {
 
 /** Same default JSON file as existing runtime (single source). */
 export function defaultSettingsPath(env: NodeJS.ProcessEnv = process.env): string {
-  const dataDir = env.INFRAME_DATA_DIR?.trim() || join(homedir(), '.inframe');
+  const dataDir = env.NEWTYPE_DATA_DIR?.trim() || join(homedir(), '.newtype');
   return join(dataDir, SETTINGS_FILE_NAME);
 }
 
@@ -130,16 +130,16 @@ export interface SettingsStoreOptions {
   readonly filePath?: string;
   readonly env?: NodeJS.ProcessEnv;
   /** Share the exact canonical store used by the runtime/CLI. */
-  readonly legacyStore?: InframeSettingsStore;
+  readonly legacyStore?: NewtypeSettingsStore;
   readonly cliPermissionMode?: PermissionMode;
 }
 
-/** New-name facade over InframeSettingsStore; it adds no persistence implementation. */
+/** New-name facade over NewtypeSettingsStore; it adds no persistence implementation. */
 export class SettingsStore {
-  readonly legacy: InframeSettingsStore;
+  readonly legacy: NewtypeSettingsStore;
   private previousMapped: Readonly<Settings>;
   constructor(options: SettingsStoreOptions = {}) {
-    this.legacy = options.legacyStore ?? new InframeSettingsStore({
+    this.legacy = options.legacyStore ?? new NewtypeSettingsStore({
       ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.cliPermissionMode !== undefined ? { cliPermissionMode: options.cliPermissionMode } : {}),

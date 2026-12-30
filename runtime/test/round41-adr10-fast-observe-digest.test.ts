@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { InframeRuntime, digestCanonicalValue, overlayStateHash } from '../src/index.js';
+import { NewtypeRuntime, digestCanonicalValue, overlayStateHash } from '../src/index.js';
 import type { PaintUpsertOp } from '../src/index.js';
 
 /** Verbatim pre-ADR-10 oracle: recursive sorted-key JSON + SHA-256. */
@@ -26,7 +26,7 @@ function show(value: unknown): string {
 
 type ObserveDigestAccess = { observeFieldDigest(name: string, value: unknown): string };
 
-function fieldDigest(rt: InframeRuntime, name: string, value: unknown): string {
+function fieldDigest(rt: NewtypeRuntime, name: string, value: unknown): string {
   return (rt as unknown as ObserveDigestAccess).observeFieldDigest(name, value);
 }
 
@@ -134,7 +134,7 @@ test('round41 ADR-10 canonical digest changes for leaf, key, and array-order edi
 });
 
 test('round41 ADR-10 observe field digests keep volatile normalization and react to nonvolatile edits', () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
 
   const focus = { ts: 1000, pointer: { x: 1, y: 2 }, selection: null, gaze: null, resolvedCandidate: null, deicticRefs: [] };
   assert.equal(fieldDigest(rt, 'focus', focus), fieldDigest(rt, 'focus', { ...focus, ts: 5000 }));
@@ -180,7 +180,7 @@ test('round41 ADR-10 observe field digests keep volatile normalization and react
 });
 
 test('round41 ADR-10 observe rev/sinceRev stays unchanged for volatile timestamps and changes on real content', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates([

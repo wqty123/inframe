@@ -12,7 +12,7 @@ function wait(ms: number): Promise<void> {
 
 describe('EyeTrax gaze sidecar lifecycle', () => {
   it('keeps stdin open and parses status, gaze, fixation, and blink events', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-sidecar-'));
     const scriptPath = join(dir, 'fake-sidecar.cjs');
     writeFileSync(scriptPath, `
       process.stdin.resume();
@@ -59,7 +59,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
   });
 
   it('stop closes stdin so watchdog sidecars exit without an external reaper', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-stop-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-sidecar-stop-'));
     const scriptPath = join(dir, 'fake-sidecar.cjs');
     writeFileSync(scriptPath, `
       process.stdin.resume();
@@ -95,7 +95,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
   });
 
   it('rejects non-finite blink/fixation fields and recovers after an oversized stdout line', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-hardening-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-sidecar-hardening-'));
     const scriptPath = join(dir, 'fake-sidecar.cjs');
     writeFileSync(scriptPath, `
       process.stdin.resume();
@@ -176,7 +176,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
   });
 
   it('parses a 1,000-line NDJSON burst from one stdout write end to end', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-burst-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-sidecar-burst-'));
     const scriptPath = join(dir, 'fake-sidecar.cjs');
     const script = [
       'process.stdin.resume();',
@@ -222,7 +222,7 @@ describe('EyeTrax gaze sidecar lifecycle', () => {
   });
 
   it('applies the off-screen confidence decay to parsed gaze events', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-sidecar-offscreen-'));
+    const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-sidecar-offscreen-'));
     const scriptPath = join(dir, 'fake-sidecar.cjs');
     const script = [
       'process.stdin.resume();',

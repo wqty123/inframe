@@ -5,14 +5,14 @@ edition = "2021"
 # Private daemon binary; not published to crates.io (also lets cargo-deny skip the
 # unlicensed workspace package in the license gate).
 publish = false
-description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
+description = "Newtype v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
 
 [features]
 default = ["pdfium"]
 # Issue #132: default pdfium-render text backend. It dynamic-loads PDFium at
-# runtime (pdfium.dll / INFRAME_PDFIUM_LIBRARY) and falls back to lopdf when
+# runtime (pdfium.dll / NEWTYPE_PDFIUM_LIBRARY) and falls back to lopdf when
 # the library is absent, so the default feature needs no native SDK to build or
-# link. INFRAME_PDF_ENGINE=lopdf is the explicit pure-Rust kill switch.
+# link. NEWTYPE_PDF_ENGINE=lopdf is the explicit pure-Rust kill switch.
 pdfium = ["dep:pdfium-render"]
 
 [dependencies]
@@ -115,7 +115,7 @@ strip = true
 # `catch_unwind` to isolate a single failing request (issue #104).
 
 # Verification profile (validation harnesses only): release speed with
-# debug_assertions so INFRAME_OVERLAY_CAPTURE_VISIBLE can open the capture
+# debug_assertions so NEWTYPE_OVERLAY_CAPTURE_VISIBLE can open the capture
 # aperture for pixel-level automated visual verification.
 [profile.verification]
 inherits = "release"

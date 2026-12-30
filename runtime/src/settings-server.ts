@@ -1,17 +1,17 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
-  INFRAME_SETTINGS_MCP_PRIMITIVES,
-  handleInframeSettingsRequest,
-  type InframeSettingsRuntimeStatus,
-  type InframeSettingsStatusProvider,
+  NEWTYPE_SETTINGS_MCP_PRIMITIVES,
+  handleNewtypeSettingsRequest,
+  type NewtypeSettingsRuntimeStatus,
+  type NewtypeSettingsStatusProvider,
 } from './settings-http.js';
-import { InframeSettingsStore } from './settings.js';
+import { NewtypeSettingsStore } from './settings.js';
 import { isSameOriginSettingsRequest, isStrictIPv4LoopbackAuthority } from './mcp-transport.js';
 import type { SettingsStore } from './settings-store.js';
 
 export const SETTINGS_LOOPBACK_HOST = '127.0.0.1' as const;
 export const MCP_HTTP_PATH = '/mcp' as const;
-export const MCP_PRIMITIVES = INFRAME_SETTINGS_MCP_PRIMITIVES;
+export const MCP_PRIMITIVES = NEWTYPE_SETTINGS_MCP_PRIMITIVES;
 
 export interface SettingsStatusInput {
   readonly winLayer1?: boolean | { readonly connected?: boolean; readonly detail?: string };
@@ -30,7 +30,7 @@ export type SettingsStatusProvider = (
 
 export interface SettingsServerOptions {
   /** Either canonical store; the facade shares its underlying legacy store. */
-  readonly store: InframeSettingsStore | SettingsStore;
+  readonly store: NewtypeSettingsStore | SettingsStore;
   readonly port?: number;
   readonly status?: SettingsStatusProvider;
   readonly statusProvider?: SettingsStatusProvider;
@@ -44,11 +44,11 @@ export interface SettingsServerHandle {
   close(): Promise<void>;
 }
 
-function legacyStoreOf(store: InframeSettingsStore | SettingsStore): InframeSettingsStore {
-  return store instanceof InframeSettingsStore ? store : store.legacy;
+function legacyStoreOf(store: NewtypeSettingsStore | SettingsStore): NewtypeSettingsStore {
+  return store instanceof NewtypeSettingsStore ? store : store.legacy;
 }
 
-function toLegacyStatus(raw: SettingsStatusInput | undefined): InframeSettingsRuntimeStatus {
+function toLegacyStatus(raw: SettingsStatusInput | undefined): NewtypeSettingsRuntimeStatus {
   if (raw === undefined) {
     return {
       daemon: { state: 'unknown', health: 'unknown', detail: 'status provider unavailable' },
@@ -86,7 +86,7 @@ export async function startSettingsServer(options: SettingsServerOptions): Promi
     throw new RangeError('settings server port must be an integer in 0..65535');
   }
   const provider = options.getStatus ?? options.statusProvider ?? options.status;
-  const legacyStatus: InframeSettingsStatusProvider | undefined = provider === undefined
+  const legacyStatus: NewtypeSettingsStatusProvider | undefined = provider === undefined
     ? undefined
     : async () => toLegacyStatus(await provider(store.snapshot().settings as unknown as Record<string, unknown>));
   const server = createServer((req, res) => {
@@ -96,7 +96,7 @@ export async function startSettingsServer(options: SettingsServerOptions): Promi
           writeForbidden(res);
           return;
         }
-        await handleInframeSettingsRequest(req, res, {
+        await handleNewtypeSettingsRequest(req, res, {
           store,
           mcpPath: MCP_HTTP_PATH,
           mcpHost: SETTINGS_LOOPBACK_HOST,

@@ -1,13 +1,13 @@
 r"""Zero-window gaze calibration (issue #67 P0-3).
 
-Calibration targets are painted on Inframe's own borderless transparent overlay through
+Calibration targets are painted on Newtype's own borderless transparent overlay through
 the layer1 daemon pipe — no OpenCV window, no title bar, no taskbar entry, no focus
 stealing at any point (the "zero system window" red line). Feature extraction reuses the
 upstream EyeTrax pipeline unchanged; only the target presentation transport differs from
 upstream's cv2 fullscreen loop. Training is the upstream ridge regression closure
 (GazeEstimator.train) and persistence is upstream save_model().
 
-Usage: py -3 eyetrax_calibrate.py [--points 9] [--daemon-pipe \\.\pipe\inframe-layer1-v2]
+Usage: py -3 eyetrax_calibrate.py [--points 9] [--daemon-pipe \\.\pipe\newtype-layer1-v2]
 Requires: daemon running, user looking at the pulsing glints as they appear.
 """
 from __future__ import annotations
@@ -25,12 +25,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-PIPE_NAME = r'\\.\pipe\inframe-layer1-v2'
+PIPE_NAME = r'\\.\pipe\newtype-layer1-v2'
 # Camera arbitration with eyetrax_sidecar.py (issue #119). The sidecar serves this
 # NDJSON control pipe; calibrate pauses it before opening the webcam and always
 # resumes it in finally. See SidecarCameraControl for the exact protocol.
-SIDECAR_CONTROL_PIPE = r'\\.\pipe\inframe-eyetrax-camera'
-SIDECAR_CONTROL_ENV = 'INFRAME_EYETRAX_CAMERA_PIPE'
+SIDECAR_CONTROL_PIPE = r'\\.\pipe\newtype-eyetrax-camera'
+SIDECAR_CONTROL_ENV = 'NEWTYPE_EYETRAX_CAMERA_PIPE'
 GA_ROOT_SCREEN_FALLBACK = (0, 0, 1920, 1080)
 
 
@@ -118,8 +118,8 @@ class OverlayTargets:
 class SidecarCameraControl:
     r"""Pause/resume handshake that releases the webcam held by eyetrax_sidecar.py.
 
-    Control channel: Windows named pipe \\.\pipe\inframe-eyetrax-camera (override
-    with --sidecar-control-pipe or INFRAME_EYETRAX_CAMERA_PIPE). The sidecar is the
+    Control channel: Windows named pipe \\.\pipe\newtype-eyetrax-camera (override
+    with --sidecar-control-pipe or NEWTYPE_EYETRAX_CAMERA_PIPE). The sidecar is the
     pipe server; this process is the client. Wire format is newline-delimited JSON,
     one request/reply object per line:
 
@@ -352,7 +352,7 @@ def virtual_screen_geometry():
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', default=str(Path.home() / '.inframe' / 'eyetrax-model.pkl'))
+    parser.add_argument('--model', default=str(Path.home() / '.newtype' / 'eyetrax-model.pkl'))
     parser.add_argument('--camera', type=int, default=0)
     parser.add_argument('--points', type=int, default=9, choices=[5, 9])
     parser.add_argument('--daemon-pipe', default=PIPE_NAME)

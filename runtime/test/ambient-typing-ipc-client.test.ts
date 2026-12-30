@@ -6,9 +6,9 @@ import { Duplex } from 'node:stream';
 import test from 'node:test';
 import {
   AMBIENT_TYPING_IPC_METHODS,
-  InframeRuntime,
-  InframeSettingsStore,
-  startInframeMcpHttpServer,
+  NewtypeRuntime,
+  NewtypeSettingsStore,
+  startNewtypeMcpHttpServer,
   type AmbientTypingStatus,
 } from '../src/index.js';
 import { WindowsLayer1IpcClient } from '../src/layer1-client.js';
@@ -165,13 +165,13 @@ test('an unreachable daemon degrades all three ambient typing calls to null with
 });
 
 test('settings page ambientTyping toggle is mirrored live to the injected control client (and inert without one)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-ambient-ipc-settings-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-ambient-ipc-settings-'));
   const filePath = join(dir, 'settings.json');
-  const runtime = new InframeRuntime();
-  const store = new InframeSettingsStore({ filePath, env: {} });
+  const runtime = new NewtypeRuntime();
+  const store = new NewtypeSettingsStore({ filePath, env: {} });
   const calls: boolean[] = [];
   let failNext = false;
-  const handle = await startInframeMcpHttpServer(runtime, {
+  const handle = await startNewtypeMcpHttpServer(runtime, {
     settingsStore: store,
     ambientTypingClient: {
       setAmbientTypingEnabled(enabled: boolean): unknown {
@@ -220,9 +220,9 @@ test('settings page ambientTyping toggle is mirrored live to the injected contro
 
     // Optional callback hook takes precedence over the client.
     const callbackSeen: boolean[] = [];
-    const store2 = new InframeSettingsStore({ filePath: join(dir, 'settings-2.json'), env: {} });
-    const runtime2 = new InframeRuntime();
-    const handle2 = await startInframeMcpHttpServer(runtime2, {
+    const store2 = new NewtypeSettingsStore({ filePath: join(dir, 'settings-2.json'), env: {} });
+    const runtime2 = new NewtypeRuntime();
+    const handle2 = await startNewtypeMcpHttpServer(runtime2, {
       settingsStore: store2,
       onAmbientTypingChanged: (enabled) => { callbackSeen.push(enabled); },
       ambientTypingClient: { setAmbientTypingEnabled: () => { throw new Error('client should not be called'); } },
@@ -239,9 +239,9 @@ test('settings page ambientTyping toggle is mirrored live to the injected contro
     }
 
     // No injected client/hook: the save path stays completely inert and still persists.
-    const store3 = new InframeSettingsStore({ filePath: join(dir, 'settings-3.json'), env: {} });
-    const runtime3 = new InframeRuntime();
-    const handle3 = await startInframeMcpHttpServer(runtime3, { settingsStore: store3 });
+    const store3 = new NewtypeSettingsStore({ filePath: join(dir, 'settings-3.json'), env: {} });
+    const runtime3 = new NewtypeRuntime();
+    const handle3 = await startNewtypeMcpHttpServer(runtime3, { settingsStore: store3 });
     try {
       const inert = await fetch('http://127.0.0.1:' + handle3.port + '/api/settings', {
         method: 'POST',

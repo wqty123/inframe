@@ -199,6 +199,6 @@ test('three-ring spotlight bounds oversized candidate intake, dedupes handles an
   assert.ok(estimateTokens(hugeSpot) <= 400);
   assert.equal(JSON.stringify(buildAttentionSpotlight({ focus, candidates: huge, tokenBudget: 400 })), JSON.stringify(hugeSpot));
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
 });

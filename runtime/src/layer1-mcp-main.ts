@@ -1,16 +1,17 @@
+import './env-compat.js';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import {
-  buildInframeAcpMcpStdioConfig,
+  buildNewtypeAcpMcpStdioConfig,
   parseAcpAgentArgs,
   readCliOptionValue,
   startAcpHandoff,
   type AcpHandoff,
 } from './acp.js';
 import { startLayer1McpRuntime } from './layer1-mcp.js';
-import { InframeSettingsStore } from './settings.js';
+import { NewtypeSettingsStore } from './settings.js';
 import { settingsEnvWithCliPermissionMode } from './settings-http.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
@@ -77,7 +78,7 @@ async function runBoundedShutdownStep(
     clearTimer(timer);
   }
   if (outcome === 'timeout') {
-    reportError(new Error(`inframe shutdown: ${label} timed out after ${timeoutMs}ms`));
+    reportError(new Error(`newtype shutdown: ${label} timed out after ${timeoutMs}ms`));
   }
   return outcome === 'ok';
 }
@@ -113,7 +114,7 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
       let exitCode = 0;
       try {
         forceExitTimer = setTimer(() => {
-          report(new Error('inframe shutdown timed out; forcing exit'));
+          report(new Error('newtype shutdown timed out; forcing exit'));
           finalize(1);
         }, forceExitMs);
       } catch (error) {
@@ -188,14 +189,14 @@ function argValue(name: string): string | undefined {
 const useStdio = process.argv.includes('--stdio');
 // Round70: load the local settings source once; CLI/env still win at startup.
 const cliPermissionMode = argValue('permission-mode');
-const explicitPermissionMode = cliPermissionMode ?? process.env.INFRAME_PERMISSION_MODE;
+const explicitPermissionMode = cliPermissionMode ?? process.env.NEWTYPE_PERMISSION_MODE;
 if (explicitPermissionMode !== undefined && !['read_only', 'confirm_writes', 'full_access'].includes(explicitPermissionMode)) {
   throw new Error(`invalid permission mode: ${explicitPermissionMode}`);
 }
 // CLI --permission-mode is a startup-locked override: express it as the store's
 // permission-mode env input (CLI still outranks env) so settings-page saves cannot
 // hot-apply a file-sourced mode over the operator's explicit read_only choice.
-const settingsStore = new InframeSettingsStore({
+const settingsStore = new NewtypeSettingsStore({
   env: settingsEnvWithCliPermissionMode(process.env, cliPermissionMode),
 });
 
@@ -210,7 +211,7 @@ if (process.argv.includes('--settings')) {
     throw new Error(`invalid settings port: ${settingsPortText}`);
   }
   const settingsServer = await startSettingsServer({ store: settingsStore, port: settingsPort });
-  console.error(`inframe settings page (on-demand loopback): ${settingsServer.url}/settings`);
+  console.error(`newtype settings page (on-demand loopback): ${settingsServer.url}/settings`);
   await new Promise<void>((resolveStop) => {
     const stop = (): void => { void settingsServer.close().finally(resolveStop); };
     process.once('SIGINT', stop);
@@ -224,14 +225,20 @@ const permissionModeText = explicitPermissionMode ?? settingsAtStart.permissionM
 const permissionMode = permissionModeText as 'read_only' | 'confirm_writes' | 'full_access';
 // Explicit --port / env still win; otherwise the unified JSON settings source
 // supplies the last saved/selected MCP port (next startup applies it).
-const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT
+const portText = argValue('port') ?? process.env.NEWTYPE_MCP_PORT
   ?? String(settingsStore.snapshot().mcpPort);
 const port = Number(portText);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error(`invalid MCP port: ${portText}`);
 }
 
-const dataDir = process.env.INFRAME_DATA_DIR ?? path.join(homedir(), '.inframe');
+// #126 compatibility: explicit NEWTYPE_DATA_DIR (or its INFRAME_DATA_DIR alias)
+// wins; otherwise keep using the legacy data directory if it already exists.
+const explicitDataDir = process.env.NEWTYPE_DATA_DIR;
+const newDataDir = path.join(homedir(), '.newtype');
+const legacyDataDir = path.join(homedir(), '.inframe');
+const dataDir = explicitDataDir
+  ?? (!existsSync(newDataDir) && existsSync(legacyDataDir) ? legacyDataDir : newDataDir);
 mkdirSync(dataDir, { recursive: true });
 // Both stores are independent SQLite files: open them concurrently and close
 // whichever handle did open if the other startup fails (no leaked handles).
@@ -262,30 +269,30 @@ const handle = await startLayer1McpRuntime({
 });
 
 if (useStdio) {
-  console.error('inframe Layer1 MCP runtime listening on stdio');
+  console.error('newtype Layer1 MCP runtime listening on stdio');
 } else {
-  console.error(`inframe Layer1 MCP runtime listening at ${handle.url}`);
+  console.error(`newtype Layer1 MCP runtime listening at ${handle.url}`);
   if (handle.settingsUrl) {
-    console.error(`inframe settings page (on-demand loopback): ${handle.settingsUrl}`);
+    console.error(`newtype settings page (on-demand loopback): ${handle.settingsUrl}`);
   }
 }
 
 // ACP agent Job Object wiring (issue #89 P2 / original #86): when the operator
-// configures INFRAME_ACP_AGENT_COMMAND, the runtime drives that agent over ACP
+// configures NEWTYPE_ACP_AGENT_COMMAND, the runtime drives that agent over ACP
 // and adopts its process into the win-layer1 connection-scoped Job Object via
 // layer1.trackProcess — daemon death kernel-collects the agent, zero orphans.
 let acpHandoff: AcpHandoff | null = null;
-const acpCommand = process.env.INFRAME_ACP_AGENT_COMMAND;
+const acpCommand = process.env.NEWTYPE_ACP_AGENT_COMMAND;
 if (acpCommand) {
   try {
-    const acpArgs = parseAcpAgentArgs(process.env.INFRAME_ACP_AGENT_ARGS);
-    const acpCwd = process.env.INFRAME_ACP_AGENT_CWD ?? process.cwd();
+    const acpArgs = parseAcpAgentArgs(process.env.NEWTYPE_ACP_AGENT_ARGS);
+    const acpCwd = process.env.NEWTYPE_ACP_AGENT_CWD ?? process.cwd();
     // Issue #117: in --stdio mode there is no HTTP endpoint to advertise, so give the
-    // ACP agent its own inframe MCP server over stdio (it spawns layer1-mcp-main.js
+    // ACP agent its own newtype MCP server over stdio (it spawns layer1-mcp-main.js
     // --stdio against the same daemon) instead of silently passing an empty list.
     const acpMcpServers = useStdio
-      ? [buildInframeAcpMcpStdioConfig({ permissionMode })]
-      : [{ type: 'http' as const, name: 'inframe', url: handle.url ?? '', headers: [] }];
+      ? [buildNewtypeAcpMcpStdioConfig({ permissionMode })]
+      : [{ type: 'http' as const, name: 'newtype', url: handle.url ?? '', headers: [] }];
     acpHandoff = await startAcpHandoff({
       agent: {
         command: acpCommand,
@@ -295,16 +302,16 @@ if (acpCommand) {
       },
       session: {
         cwd: acpCwd,
-        // The agent gets inframe's own perception/actuation tools as an MCP
+        // The agent gets newtype's own perception/actuation tools as an MCP
         // server so the Sense-Focus-Agent-Act loop closes inside one process
         // tree.
         mcpServers: acpMcpServers,
       },
       trackProcess: (pid) => handle.client.trackProcess(pid),
     });
-    console.error(`inframe ACP agent attached (session ${acpHandoff.sessionId})`);
+    console.error(`newtype ACP agent attached (session ${acpHandoff.sessionId})`);
   } catch (error) {
-    console.error(`inframe ACP agent startup failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`newtype ACP agent startup failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

@@ -18,13 +18,13 @@ export * from './trace.js';
 export * from './sla-budget.js';
 
 /**
- * Round73: production-wired. InframeRuntime constructs and owns a
+ * Round73: production-wired. NewtypeRuntime constructs and owns a
  * SemanticPipeBuffer, clears/evicts it with runtime/window lifecycle, projects
- * payloads through `inframe.paint`, and validates §6 table_edit callbacks.
+ * payloads through `newtype.paint`, and validates §6 table_edit callbacks.
  */
 export * from './semantic-pipe.js';
 /**
- * Production-wired (issue #237): InframeRuntime owns `transformSessions`
+ * Production-wired (issue #237): NewtypeRuntime owns `transformSessions`
  * (TransformSessionRegistry) with hwnd eviction and reset disposal. The global
  * EN/JA/ZH language policy is applied automatically on the production paint
  * locale-metadata path and reflected in the default observe spotlight;

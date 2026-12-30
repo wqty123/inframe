@@ -2713,12 +2713,12 @@ mod tests {
     #[test]
     fn headless_freerdp_plan_is_loopback_only_passwordless_and_never_fullscreen() {
         let endpoint = LoopbackRdpEndpoint::new("127.0.0.1", 3389).unwrap();
-        let plan = headless_freerdp_launch_plan(&endpoint, "inframe-user").unwrap();
+        let plan = headless_freerdp_launch_plan(&endpoint, "newtype-user").unwrap();
         assert_eq!(plan.client_family, "freerdp");
         assert!(plan.headless);
         assert!(plan.stdin_carries_credentials);
         assert!(plan.arguments.iter().any(|arg| arg == "/v:127.0.0.1:3389"));
-        assert!(plan.arguments.iter().any(|arg| arg == "/u:inframe-user"));
+        assert!(plan.arguments.iter().any(|arg| arg == "/u:newtype-user"));
         assert!(plan.arguments.iter().any(|arg| arg == "/from-stdin:force"));
         assert!(plan.arguments.iter().any(|arg| arg == "/disable-output"));
         assert!(!plan.arguments.iter().any(|arg| arg.starts_with("/p:")));

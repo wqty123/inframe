@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, estimateTokens, clampObserveEnvelopeToBudget } from '../src/index.js';
+import { NewtypeRuntime, estimateTokens, clampObserveEnvelopeToBudget } from '../src/index.js';
 import type { SceneCandidate } from '../src/index.js';
 
 const HWND = 101;
@@ -28,7 +28,7 @@ function crowdedScene(): SceneCandidate[] {
 }
 
 test('whole observe envelope stays under tokenBudget including untrusted metadata', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(crowdedScene(), HWND);
@@ -46,7 +46,7 @@ test('whole observe envelope stays under tokenBudget including untrusted metadat
 });
 
 test('idle observe keeps exact minimal shape and zero truncation marker', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(crowdedScene(), HWND);

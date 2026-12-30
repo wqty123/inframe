@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { FileAnchorStore, resolveFileAnchorKey } from '../src/file-anchor-store.js';
 import { compileSpatialPatch } from '../src/spatial-patch.js';
 import type { Rect } from '../src/types.js';
@@ -11,7 +11,7 @@ import type { Rect } from '../src/types.js';
 const BOUNDS: Rect = { x: 100, y: 100, width: 160, height: 80 };
 
 test('file-anchor hooks are inert by default and allocate no store or snapshot state', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   assert.equal(runtime.fileAnchorStore, null);
   const anchor = resolveFileAnchorKey('/docs/default-off.pdf');
   const internals = runtime as unknown as { spatialSnapshotValue: unknown };
@@ -28,10 +28,10 @@ test('file-anchor hooks are inert by default and allocate no store or snapshot s
 });
 
 test('reopening the same document anchor restores the CoW branch ref and annotation snapshot', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-file-anchor-wiring-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-file-anchor-wiring-'));
   const filePath = join(dir, 'file-anchors.json');
   try {
-    const runtime = new InframeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
+    const runtime = new NewtypeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
     await runtime.start();
     runtime.paint({ op: 'upsert', id: 'chart', rect: BOUNDS, kind: 'diagram', content: '<svg/>' });
     const patch = compileSpatialPatch({
@@ -59,7 +59,7 @@ test('reopening the same document anchor restores the CoW branch ref and annotat
 
     const reopenedStore = new FileAnchorStore({ filePath });
     assert.equal(reopenedStore.loadStatus, 'loaded');
-    const reopened = new InframeRuntime({ fileAnchorStore: reopenedStore });
+    const reopened = new NewtypeRuntime({ fileAnchorStore: reopenedStore });
     const restored = reopened.loadFileAnchorState(anchor);
     assert.ok(restored);
     assert.deepEqual(restored.state, saved.state);
@@ -71,12 +71,12 @@ test('reopening the same document anchor restores the CoW branch ref and annotat
 });
 
 test('a renamed/moved document rebinds through content-hash fallback and preserves its anchored state', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-file-anchor-wiring-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-file-anchor-wiring-'));
   const filePath = join(dir, 'file-anchors.json');
   try {
     const oldAnchor = resolveFileAnchorKey({ path: '/docs/old-name.pdf', contentHash: 'sha256:deadbeef' });
     const newAnchor = resolveFileAnchorKey({ path: '/docs/new-name.pdf', contentHash: 'sha256:deadbeef' });
-    const runtime = new InframeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
+    const runtime = new NewtypeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
     const saved = runtime.saveFileAnchorState(oldAnchor, {
       overlayPatchRecords: [{ id: 'patch-1' }],
       spatialNotes: [{ id: 'note-1', text: 'keep me' }],
@@ -85,7 +85,7 @@ test('a renamed/moved document rebinds through content-hash fallback and preserv
     assert.ok(saved);
     await runtime.stop();
 
-    const reopened = new InframeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
+    const reopened = new NewtypeRuntime({ fileAnchorStore: new FileAnchorStore({ filePath }) });
     const rebound = reopened.rebindFileAnchorState('/docs/old/missing-location.pdf', newAnchor);
     assert.ok(rebound);
     assert.equal(rebound.key, newAnchor.key);
@@ -104,13 +104,13 @@ test('a renamed/moved document rebinds through content-hash fallback and preserv
 });
 
 test('a corrupt file-anchor store fails open so the runtime and hooks still work', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-file-anchor-wiring-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-file-anchor-wiring-'));
   const filePath = join(dir, 'file-anchors.json');
   try {
     writeFileSync(filePath, '{ definitely not valid json', 'utf8');
     const store = new FileAnchorStore({ filePath });
     assert.equal(store.loadStatus, 'corrupt');
-    const runtime = new InframeRuntime({ fileAnchorStore: store });
+    const runtime = new NewtypeRuntime({ fileAnchorStore: store });
     const anchor = resolveFileAnchorKey('/docs/recovered.pdf');
     assert.equal(runtime.loadFileAnchorState(anchor), undefined);
     await runtime.start();

@@ -182,6 +182,6 @@ test('skeleton label cache key canonicalization is bounded and malformed locales
 
 test('top-level MCP surface remains the four universal primitives', () => {
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
 });

@@ -589,7 +589,7 @@ pub fn document_identity_async(hwnd_value: isize) -> Option<DocumentIdentity> {
         let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<(isize, u64)>();
         let spawned = std::thread::Builder::new()
-            .name("inframe-document-uia".into())
+            .name("newtype-document-uia".into())
             .spawn(move || {
                 let _exit = WorkerExitGuard(worker_id);
                 let initialized = unsafe {

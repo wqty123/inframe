@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openSqliteRecallLedger } from '../../../runtime/dist/src/ledger.js';
 
-const pipePath = process.argv[2] ?? '\\\\.\\pipe\\inframe-layer1-v2';
+const pipePath = process.argv[2] ?? '\\\\.\\pipe\\newtype-layer1-v2';
 const WARMUP_RUNS = 30;
 const MEASURE_RUNS = 30;
 const THRESHOLDS_MS = { observe: 10, paint: 5, recall: 5 };
@@ -119,7 +119,7 @@ async function measurePaint() {
   return samples;
 }
 async function measureRecall() {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-bench-recall-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-bench-recall-'));
   const ledger = await openSqliteRecallLedger(join(dir, 'recall.db'));
   try {
     for (let i = 0; i < 200; i += 1) ledger.append({ ts: i, kind: i % 2 === 0 ? 'observe' : 'paint', text: `bench entry ${i} alpha beta`, region: { x: i, y: i, width: 10, height: 10 } });

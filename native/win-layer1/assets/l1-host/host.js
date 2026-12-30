@@ -5384,7 +5384,7 @@
   // multi-point annotation queue compiled by a single Enter. Everything here
   // reads only component frames + state.components, so it is type-agnostic
   // (formulas, charts, UI, text, cards all get the same primitives). Edit
-  // mode is explicit (spatial_edit message / __inframeL1Host.spatial) so the
+  // mode is explicit (spatial_edit message / __newtypeL1Host.spatial) so the
   // default pass-through overlay never captures clicks on empty space.
   // -----------------------------------------------------------------------
   const spatial = {
@@ -7645,7 +7645,7 @@
       // buffer on every path (including malformed/oversized messages).
       target.addEventListener('sharedbufferreceived', (event) => {
         const meta = event && event.additionalData;
-        if (!meta || meta.inframeL1SharedBuffer !== 1 || typeof event.getBuffer !== 'function') return;
+        if (!meta || meta.newtypeL1SharedBuffer !== 1 || typeof event.getBuffer !== 'function') return;
         let buffer = null;
         try {
           buffer = event.getBuffer();
@@ -7665,7 +7665,7 @@
     }
     window.addEventListener('resize', queueHitReport);
     window.addEventListener('resize', refreshSpatialFrameGeometry);
-    window.addEventListener('inframe-presence', (event) => {
+    window.addEventListener('newtype-presence', (event) => {
       const detail = event ? event.detail : undefined;
       if (detail !== null && typeof detail === 'object') setAmbientPresence(detail.state, detail);
       else setAmbientPresence(detail);
@@ -7691,7 +7691,7 @@
     queueHitReport();
   }
 
-  window.__inframeL1Host = {
+  window.__newtypeL1Host = {
     version: PROTOCOL_VERSION,
     render: renderIncoming,
     remove: removeComponent,

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { AttentionEngine, IdtFixationDetector } from '../src/attention.js';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { InMemoryRecallLedger, openSqliteRecallLedger } from '../src/ledger.js';
 import { OverlaySurfaceManager } from '../src/overlay.js';
 import { SpatialObjectGraph } from '../src/spatial.js';
@@ -101,7 +101,7 @@ test('Spatial LayerFS summaries are clone-free, undo is bounded, and delta rich 
 });
 
 test('SQLite Spatial LayerFS lazy-loads per host and syncs optimistic state cache (#105)', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-audit127-spatial-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-audit127-spatial-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   try {
     const first = await openSqliteSpatialLayerFS(dbPath);
@@ -128,7 +128,7 @@ test('InMemoryRecallLedger caps capacity and SQLite ledger uses trigram/LIKE fal
   for (let i = 0; i < 5; i += 1) memory.append({ ts: i, kind: 'observe', text: `t${i}` });
   assert.deepEqual(memory.query({ limit: 10 }).map((entry) => entry.text), ['t4', 't3', 't2']);
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-audit127-recall-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-audit127-recall-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     const ledger = await openSqliteRecallLedger(dbPath);
@@ -277,7 +277,7 @@ test('SpatialObjectGraph get() prunes expired objects and hwnd snapshots evict o
 });
 
 test('runtime observe filters by lastSeenTs, resolves smallest-area gaze leaf, and paintFast returns compact ack (#93/#95/#106)', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.spatialObjects.updateFromCandidates([{ id: 'obj', kind: 'ocr.word', label: 'obj', box: rect }], 1_000);
@@ -285,7 +285,7 @@ test('runtime observe filters by lastSeenTs, resolves smallest-area gaze leaf, a
     const incremental = rt.observe({ sinceTs: 1_500, includeOverlays: false, viewMode: 'full' }, 2_000);
     assert.equal(incremental.spatialObjects?.some((object) => (object as { objectId?: string }).objectId === 'obj'), true);
 
-    const leafRt = new InframeRuntime();
+    const leafRt = new NewtypeRuntime();
     await leafRt.start();
     try {
       leafRt.ingestSceneCandidates([

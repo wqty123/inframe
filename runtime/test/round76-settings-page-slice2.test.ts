@@ -6,17 +6,17 @@ import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import test from 'node:test';
 import {
-  INFRAME_SETTINGS_ENV_KEYS,
-  InframeRuntime,
-  InframeSettingsStore,
+  NEWTYPE_SETTINGS_ENV_KEYS,
+  NewtypeRuntime,
+  NewtypeSettingsStore,
   SettingsValidationError,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
   startLayer1McpRuntime,
-  type InframeSettingKey,
+  type NewtypeSettingKey,
 } from '../src/index.js';
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'inframe-settings-round76-'));
+  return mkdtempSync(join(tmpdir(), 'newtype-settings-round76-'));
 }
 
 function rawHttp(url: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
@@ -83,13 +83,13 @@ async function postMcp(url: string, body: unknown) {
   return { res, json: res.status === 200 ? parseSseJson(text) : null };
 }
 
-const LIVE_KEYS: readonly InframeSettingKey[] = ['gazeEnabled', 'reflexInkEnabled', 'permissionMode'];
+const LIVE_KEYS: readonly NewtypeSettingKey[] = ['gazeEnabled', 'reflexInkEnabled', 'permissionMode'];
 
-function createLiveApplier(live: Record<string, unknown>, calls: Array<{ changedFields: readonly InframeSettingKey[]; next: any }>): (event: any) => readonly InframeSettingKey[] {
+function createLiveApplier(live: Record<string, unknown>, calls: Array<{ changedFields: readonly NewtypeSettingKey[]; next: any }>): (event: any) => readonly NewtypeSettingKey[] {
   return (event: any) => {
     calls.push({ changedFields: event.changedFields, next: event.next });
-    const applied: InframeSettingKey[] = [];
-    for (const key of event.changedFields as readonly InframeSettingKey[]) {
+    const applied: NewtypeSettingKey[] = [];
+    for (const key of event.changedFields as readonly NewtypeSettingKey[]) {
       if (!LIVE_KEYS.includes(key)) continue;
       live[key] = event.next.settings[key];
       applied.push(key);
@@ -102,11 +102,11 @@ test('round76 store live applier runs before listeners, classifies live vs resta
   const dir = tempDir();
   const filePath = join(dir, 'settings.json');
   try {
-    const store = new InframeSettingsStore({ filePath, env: {} });
+    const store = new NewtypeSettingsStore({ filePath, env: {} });
     const live: Record<string, unknown> = {};
-    const calls: Array<{ changedFields: readonly InframeSettingKey[]; next: any }> = [];
+    const calls: Array<{ changedFields: readonly NewtypeSettingKey[]; next: any }> = [];
     store.setLiveApplier(createLiveApplier(live, calls));
-    const changes: Array<{ appliedLive: readonly InframeSettingKey[]; restartRequiredFields: readonly InframeSettingKey[] }> = [];
+    const changes: Array<{ appliedLive: readonly NewtypeSettingKey[]; restartRequiredFields: readonly NewtypeSettingKey[] }> = [];
     store.onChange((snapshot) => {
       changes.push({ appliedLive: snapshot.appliedLiveFields, restartRequiredFields: snapshot.restartRequiredFields });
     });
@@ -155,12 +155,12 @@ test('round76 store live applier runs before listeners, classifies live vs resta
 
     // Env-locked fields are excluded from candidate fields and never hot-modified.
     const envPath = join(dir, 'env-settings.json');
-    const envStore = new InframeSettingsStore({
+    const envStore = new NewtypeSettingsStore({
       filePath: envPath,
-      env: { [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '1', [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: 'read_only' },
+      env: { [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '1', [NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]: 'read_only' },
     });
     const envLive: Record<string, unknown> = {};
-    const envCalls: Array<{ changedFields: readonly InframeSettingKey[]; next: any }> = [];
+    const envCalls: Array<{ changedFields: readonly NewtypeSettingKey[]; next: any }> = [];
     envStore.setLiveApplier(createLiveApplier(envLive, envCalls));
     const envUpdated = await envStore.update({ gazeEnabled: false, permissionMode: 'full_access' });
     assert.equal(envCalls.length, 0, 'env-locked fields must not invoke the live callback');
@@ -180,12 +180,12 @@ test('round76 store live applier runs before listeners, classifies live vs resta
 
 test('round76 HTTP settings API/page expose appliedLive, restartRequired and read-only four-primitive loopback status', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const live: Record<string, unknown> = {};
-  const calls: Array<{ changedFields: readonly InframeSettingKey[]; next: any }> = [];
+  const calls: Array<{ changedFields: readonly NewtypeSettingKey[]; next: any }> = [];
   store.setLiveApplier(createLiveApplier(live, calls));
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt, { settingsStore: store });
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt, { settingsStore: store });
   const base = `http://127.0.0.1:${handle.port}`;
   try {
     const page = await fetch(handle.settingsUrl);
@@ -205,7 +205,7 @@ test('round76 HTTP settings API/page expose appliedLive, restartRequired and rea
     assert.deepEqual(initialJson.restartRequiredFields, []);
     assert.deepEqual(initialJson.envLockedFields, []);
     assert.equal(initialJson.mcp.readOnlyStatus.primitives.count, 4);
-    assert.deepEqual(initialJson.mcp.readOnlyStatus.primitives.names, ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+    assert.deepEqual(initialJson.mcp.readOnlyStatus.primitives.names, ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
     assert.equal(initialJson.mcp.readOnlyStatus.primitives.universalOnly, true);
     assert.equal(initialJson.mcp.readOnlyStatus.loopback.status, 'loopback-ready');
     assert.equal(initialJson.mcp.readOnlyStatus.loopback.loopbackOnly, true);
@@ -272,7 +272,7 @@ test('round76 HTTP settings API/page expose appliedLive, restartRequired and rea
     const list = await postMcp(handle.url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     assert.equal(list.res.status, 200);
     assert.deepEqual(list.json.result.tools.map((tool: { name: string }) => tool.name), [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
 
     // Traceability without exposing any token: summary has no token value field.
@@ -287,14 +287,14 @@ test('round76 HTTP settings API/page expose appliedLive, restartRequired and rea
 
 test('round76 env-locked settings cannot be hot-applied through the HTTP control plane', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({
+  const store = new NewtypeSettingsStore({
     filePath: join(dir, 'settings.json'),
-    env: { [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '1', [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: 'read_only' },
+    env: { [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '1', [NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]: 'read_only' },
   });
   const live: Record<string, unknown> = {};
-  const calls: Array<{ changedFields: readonly InframeSettingKey[]; next: any }> = [];
+  const calls: Array<{ changedFields: readonly NewtypeSettingKey[]; next: any }> = [];
   store.setLiveApplier(createLiveApplier(live, calls));
-  const handle = await startInframeMcpHttpServer(new InframeRuntime(), { settingsStore: store });
+  const handle = await startNewtypeMcpHttpServer(new NewtypeRuntime(), { settingsStore: store });
   const base = `http://127.0.0.1:${handle.port}`;
   try {
     const response = await fetch(`${base}/api/settings`, {
@@ -323,7 +323,7 @@ test('round76 env-locked settings cannot be hot-applied through the HTTP control
 
 test('round76 Layer1 runtime hot-applies gaze/reflex/permission without restart or shell exec', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   const rpcHandler = (method: string): unknown => {
     if (method === 'layer1.ai.status') {
       return { onnxLoaded: false, asrEnabled: false, asrRunning: false, visionEnabled: false, bufferedAsrEvents: 0 };
@@ -336,8 +336,8 @@ test('round76 Layer1 runtime hot-applies gaze/reflex/permission without restart 
   const control = rpcPipe(rpcHandler);
   const background = rpcPipe(rpcHandler);
   const transports: Duplex[] = [control, background];
-  const previousSidecar = process.env.INFRAME_GAZE_SIDECAR;
-  process.env.INFRAME_GAZE_SIDECAR = '0';
+  const previousSidecar = process.env.NEWTYPE_GAZE_SIDECAR;
+  process.env.NEWTYPE_GAZE_SIDECAR = '0';
   let handle: Awaited<ReturnType<typeof startLayer1McpRuntime>> | undefined;
   try {
     handle = await startLayer1McpRuntime({
@@ -396,8 +396,8 @@ test('round76 Layer1 runtime hot-applies gaze/reflex/permission without restart 
     }
   } finally {
     if (handle) await handle.close();
-    if (previousSidecar === undefined) delete process.env.INFRAME_GAZE_SIDECAR;
-    else process.env.INFRAME_GAZE_SIDECAR = previousSidecar;
+    if (previousSidecar === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR;
+    else process.env.NEWTYPE_GAZE_SIDECAR = previousSidecar;
     control.destroy();
     background.destroy();
     rmSync(dir, { recursive: true, force: true });

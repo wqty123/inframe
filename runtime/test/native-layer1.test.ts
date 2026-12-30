@@ -35,7 +35,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
   adaptiveOverlayStyle,
@@ -168,7 +168,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
       shutdown: async () => {},
       close: () => {},
     };
-    const runtime = new InframeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
+    const runtime = new NewtypeRuntime({ permissionMode: 'confirm_writes', onConfirmWrite: () => true });
     await runtime.start();
     const connector = new Layer1RuntimeConnector(runtime, rpc);
     // Gaze enters through the EyeTrax sidecar path (daemon gaze removed per issue #65);
@@ -231,7 +231,7 @@ describe('Windows Layer 1 IPC runtime client', () => {
       shutdown: async () => {},
       close: () => {},
     };
-    const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+    const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
     await runtime.start();
     const connector = new Layer1RuntimeConnector(runtime, rpc);
     await connector.paint({
@@ -329,7 +329,7 @@ describe('stable spatial host identity', () => {
       captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
       detectElements: async () => [], shutdown: async () => {}, close: () => {},
     };
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       const connector = new Layer1RuntimeConnector(runtime, rpc);
@@ -387,7 +387,7 @@ describe('stable spatial host identity', () => {
       captureRoi: async () => ({ name: 'Local\test', sizeBytes: 64, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 0 }),
       detectElements: async () => [], shutdown: async () => {}, close: () => {},
     };
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       const op: PaintOp = {
@@ -449,7 +449,7 @@ describe('issue #37 local fast-path behavior', () => {
       shutdown: async () => {},
       close: () => {},
     };
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       const connector = new Layer1RuntimeConnector(runtime, rpc);
@@ -477,7 +477,7 @@ describe('issue #37 local fast-path behavior', () => {
   });
 
   it('keeps L0 glints out of durable Spatial LayerFS workspaces', async () => {
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint({

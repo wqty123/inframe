@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Round58 / #129 Gate 2 — reproducible, desktop-free inframe.observe tail benchmark.
+// Round58 / #129 Gate 2 — reproducible, desktop-free newtype.observe tail benchmark.
 //
 // Usage (from the repository root):
-//   npm --workspace @inframe/runtime run build
+//   npm --workspace @newtype/runtime run build
 //   node runtime/scripts/bench-observe-tail.mjs --self-test
 //   node runtime/scripts/bench-observe-tail.mjs --json
 //   node runtime/scripts/bench-observe-tail.mjs --quick
 //   node runtime/scripts/bench-observe-tail.mjs --samples 80 --warmup 12 --json
 //
-// The script sets INFRAME_OBSERVE_PROFILE=1 and uses the existing LocalSlaObservation
+// The script sets NEWTYPE_OBSERVE_PROFILE=1 and uses the existing LocalSlaObservation
 // ring callback (not a new MCP primitive or wire field). It needs no desktop,
 // capture hardware, Windows Pro child session or network listener outside loopback.
 
@@ -39,7 +39,7 @@ function usage() {
     '  --help             Show this help',
     '',
     'Measures totalMs = LocalSlaObservation.elapsedMs using an injected performance.now() SlaClock,',
-    'and stage stats/shares from INFRAME_OBSERVE_PROFILE=1 (spotlightMs, revisionsMs, assembleMs,',
+    'and stage stats/shares from NEWTYPE_OBSERVE_PROFILE=1 (spotlightMs, revisionsMs, assembleMs,',
     'clampMs, jsonToolResultMs). Stage shares use the sum of the five profiled stage durations as 100%.',
   ].join('\n');
 }
@@ -178,10 +178,10 @@ function changedFieldNames(result) {
     .sort();
 }
 
-async function createHarness(InframeRuntime, startInframeMcpHttpServer) {
+async function createHarness(NewtypeRuntime, startNewtypeMcpHttpServer) {
   const digestCounts = new Map();
   const canonicalCounts = new Map();
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     // Keep the production default hard SLA; only inject a performance.now() clock
     // so LocalSlaObservation.elapsedMs is sub-millisecond and comparable to stages.
     slaBudget: { clock: highResolutionClock() },
@@ -195,9 +195,9 @@ async function createHarness(InframeRuntime, startInframeMcpHttpServer) {
   runtime.ingestSceneCandidates(fixture.candidates, 0x58a1);
   runtime.ingestUiEvents(fixture.uiEvents);
   const observations = [];
-  const handle = await startInframeMcpHttpServer(runtime, {
+  const handle = await startNewtypeMcpHttpServer(runtime, {
     onLocalSlaObservation: (observation) => {
-      if (observation.tool === 'inframe.observe') observations.push(observation);
+      if (observation.tool === 'newtype.observe') observations.push(observation);
     },
   });
   let nextId = 1;
@@ -208,7 +208,7 @@ async function createHarness(InframeRuntime, startInframeMcpHttpServer) {
       jsonrpc: '2.0',
       id: nextId++,
       method: 'tools/call',
-      params: { name: 'inframe.observe', arguments: args },
+      params: { name: 'newtype.observe', arguments: args },
     });
     if (observations.length !== before + 1) {
       throw new Error('expected exactly one LocalSlaObservation per observe; got ' + (observations.length - before));
@@ -216,7 +216,7 @@ async function createHarness(InframeRuntime, startInframeMcpHttpServer) {
     const observation = observations[before];
     for (const key of STAGE_KEYS) {
       if (typeof observation[key] !== 'number' || !Number.isFinite(observation[key]) || observation[key] < 0) {
-        throw new Error('INFRAME_OBSERVE_PROFILE=1 field missing/invalid: ' + key);
+        throw new Error('NEWTYPE_OBSERVE_PROFILE=1 field missing/invalid: ' + key);
       }
     }
     if (typeof observation.elapsedMs !== 'number' || !Number.isFinite(observation.elapsedMs)) {
@@ -490,7 +490,7 @@ function validateSelfTest(result) {
 }
 
 function printHuman(result) {
-  console.log('inframe.observe tail benchmark (ms) — ' + result.node + ' ' + result.platform);
+  console.log('newtype.observe tail benchmark (ms) — ' + result.node + ' ' + result.platform);
   console.log('fixture: ' + result.fixture.sceneCandidates + ' SceneCandidates + ' + result.fixture.uiEvents
     + ' UiEvents; warmup=' + result.config.warmup + ', samples=' + result.config.samples
     + ', profile=' + result.config.profileEnv);
@@ -516,25 +516,25 @@ async function main() {
     console.log(usage());
     return;
   }
-  process.env.INFRAME_OBSERVE_PROFILE = '1';
+  process.env.NEWTYPE_OBSERVE_PROFILE = '1';
   const indexPath = new URL('../dist/src/index.js', import.meta.url);
   let runtimeModule;
   try {
     runtimeModule = await import(indexPath.href);
   } catch (error) {
     console.error('Cannot import built runtime at ' + indexPath.pathname + ': ' + error.message);
-    console.error('Run: npm --workspace @inframe/runtime run build');
+    console.error('Run: npm --workspace @newtype/runtime run build');
     process.exitCode = 2;
     return;
   }
-  const { InframeRuntime, startInframeMcpHttpServer } = runtimeModule;
-  if (typeof InframeRuntime !== 'function' || typeof startInframeMcpHttpServer !== 'function') {
-    throw new Error('runtime dist is missing InframeRuntime/startInframeMcpHttpServer');
+  const { NewtypeRuntime, startNewtypeMcpHttpServer } = runtimeModule;
+  if (typeof NewtypeRuntime !== 'function' || typeof startNewtypeMcpHttpServer !== 'function') {
+    throw new Error('runtime dist is missing NewtypeRuntime/startNewtypeMcpHttpServer');
   }
   const config = { warmup: options.warmup, samples: options.samples };
   const results = {};
   for (const [name, description, run] of SCENARIOS) {
-    const harness = await createHarness(InframeRuntime, startInframeMcpHttpServer);
+    const harness = await createHarness(NewtypeRuntime, startNewtypeMcpHttpServer);
     try {
       const raw = await run(harness, config);
       results[name] = summarizeScenario(name, description, raw, config);
@@ -543,15 +543,15 @@ async function main() {
     }
   }
   const output = {
-    schema: 'inframe.observe-tail-bench.v1',
-    description: 'Round58 reproducible desktop-free inframe.observe tail benchmark',
+    schema: 'newtype.observe-tail-bench.v1',
+    description: 'Round58 reproducible desktop-free newtype.observe tail benchmark',
     node: process.version,
     platform: process.platform + '-' + process.arch,
     fixture: { sceneCandidates: FIXTURE_SCENE_CANDIDATES, uiEvents: FIXTURE_UI_EVENTS },
     config: {
       warmup: config.warmup,
       samples: config.samples,
-      profileEnv: 'INFRAME_OBSERVE_PROFILE=1',
+      profileEnv: 'NEWTYPE_OBSERVE_PROFILE=1',
       timeClock: 'injected performance.now() SlaClock; totalMs = LocalSlaObservation.elapsedMs',
       stageShareDenominator: 'sum of the five profiled stage durations',
       percentile: 'linear interpolation over sorted metrics: p95 = 95th percentile',

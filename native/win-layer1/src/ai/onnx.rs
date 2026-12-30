@@ -1,4 +1,4 @@
-//! Local multimodal AI host for Inframe OS Layer 1.
+//! Local multimodal AI host for Newtype OS Layer 1.
 //!
 //! The module deliberately uses dynamic runtime loading: production deployments provide
 //! `onnxruntime.dll` (with the DirectML EP) and `sherpa-onnx-c-api.dll` beside the daemon.
@@ -12,17 +12,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ONNXRUNTIME_DLL_ENV: &str = "INFRAME_ONNXRUNTIME_DLL";
-pub const SHERPA_LIBRARY_ENV: &str = "INFRAME_SHERPA_ONNX_LIBRARY";
+pub const ONNXRUNTIME_DLL_ENV: &str = "NEWTYPE_ONNXRUNTIME_DLL";
+pub const SHERPA_LIBRARY_ENV: &str = "NEWTYPE_SHERPA_ONNX_LIBRARY";
 /// Directory that may override where the offline ONNX graph-optimization cache
 /// is written (issue #149 proposal 26). Defaults to the model's own directory,
 /// then the OS temp directory when that directory is not writable.
-pub const ONNX_OPTIMIZED_CACHE_DIR_ENV: &str = "INFRAME_ONNX_OPTIMIZED_CACHE_DIR";
+pub const ONNX_OPTIMIZED_CACHE_DIR_ENV: &str = "NEWTYPE_ONNX_OPTIMIZED_CACHE_DIR";
 
 pub fn onnx_runtime_config_from_env() -> OnnxRuntimeConfig {
     OnnxRuntimeConfig {
         library_path: std::env::var_os(ONNXRUNTIME_DLL_ENV).map(PathBuf::from),
-        device_id: std::env::var("INFRAME_DIRECTML_DEVICE_ID")
+        device_id: std::env::var("NEWTYPE_DIRECTML_DEVICE_ID")
             .ok()
             .and_then(|value| value.parse::<i32>().ok()),
     }
@@ -181,7 +181,7 @@ impl OnnxRuntimeHost {
 }
 
 fn onnx_intra_threads() -> usize {
-    std::env::var("INFRAME_ONNX_INTRA_THREADS")
+    std::env::var("NEWTYPE_ONNX_INTRA_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|threads| *threads > 0)
@@ -298,7 +298,7 @@ pub(crate) fn optimized_model_cache_file_name(
 ) -> String {
     use std::fmt::Write as _;
 
-    let mut material = String::from("inframe-onnx-graph-optimization-cache-v1\n");
+    let mut material = String::from("newtype-onnx-graph-optimization-cache-v1\n");
     let _ = writeln!(material, "{}:{model_file_name}", model_file_name.len());
     let _ = writeln!(material, "size:{model_size}");
     let _ = writeln!(material, "mtime:{model_modified_nanos}");
@@ -360,7 +360,7 @@ fn optimized_cache_dir_candidates(model_path: &Path) -> Vec<PathBuf> {
     } else {
         parent.to_path_buf()
     });
-    candidates.push(std::env::temp_dir().join("inframe-onnx-optimized-cache"));
+    candidates.push(std::env::temp_dir().join("newtype-onnx-optimized-cache"));
     candidates
 }
 
@@ -371,7 +371,7 @@ fn directory_is_writable(directory: &Path) -> bool {
     }
     static PROBE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let probe = directory.join(format!(
-        ".inframe-onnx-write-probe-{}-{}",
+        ".newtype-onnx-write-probe-{}-{}",
         std::process::id(),
         PROBE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));

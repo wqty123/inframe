@@ -1,5 +1,5 @@
 {
-  "name": "@inframe/runtime",
+  "name": "@newtype/runtime",
   "version": "2.0.0",
   "type": "module",
   "main": "./dist/src/index.js",

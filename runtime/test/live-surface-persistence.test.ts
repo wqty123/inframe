@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import type { PaintOp, PaintUpsertOp, UiEvent } from '../src/types.js';
 
 const HOST_KEY = 'pdf:sha256:live-doc-91';
@@ -42,14 +42,14 @@ function dissolvedEvent(dissolved: boolean, tsMs = 3_000): UiEvent {
   };
 }
 
-function entryOp(runtime: InframeRuntime) {
+function entryOp(runtime: NewtypeRuntime) {
   const entry = runtime.spatialLayerFS.status(HOST_KEY, 'main')?.entries.find((item) => item.entryId === 'live-1');
   assert.ok(entry && entry.op.op === 'upsert');
   return entry.op;
 }
 
 test('liveSurface.state persists params/nodes into overlay, Spatial LayerFS and native sink', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const sent: PaintOp[] = [];
   runtime.setSpatialOverlayListener((op) => { sent.push(op); });
@@ -83,7 +83,7 @@ test('liveSurface.state persists params/nodes into overlay, Spatial LayerFS and 
 });
 
 test('liveSurface state/dissolved survive Spatial LayerFS remount and rewind restores prior state', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint(liveOp(), 1_000);
@@ -119,7 +119,7 @@ test('liveSurface state/dissolved survive Spatial LayerFS remount and rewind res
 });
 
 test('resetLiveSurface restores the initial spec and persists the reset; malformed events are ignored', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint(liveOp(), 1_000);

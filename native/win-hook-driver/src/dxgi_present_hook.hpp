@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <string>
 
-namespace inframe::hook {
+namespace newtype::hook {
 
 enum class SwapChainApi : uint8_t {
     Unknown = 0,
@@ -153,4 +153,4 @@ private:
     PresentHookMetrics metrics_;
 };
 
-} // namespace inframe::hook
+} // namespace newtype::hook

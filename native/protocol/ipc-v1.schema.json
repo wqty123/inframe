@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://inframe.local/schemas/ipc-v1.schema.json",
-  "title": "inframe Layer 1 daemon IPC v2 - newline-delimited JSON-RPC 2.0 request envelope",
-  "description": "Production wire contract for the Windows named pipe \\\\.\\pipe\\inframe-layer1-v2. Frames are newline-delimited JSON-RPC 2.0 (NDJSON): each line is one complete UTF-8 JSON object terminated by LF (\\n). This schema describes a request envelope; the daemon replies on the same newline-delimited stream with a JSON-RPC 2.0 response object ({jsonrpc, id, result} or {jsonrpc, id, error}). Lines longer than 4 MiB (4194304 bytes) are rejected by the daemon.",
-  "$comment": "Framing: newline-delimited JSON-RPC 2.0 over \\\\.\\pipe\\inframe-layer1-v2 (one UTF-8 JSON object per LF-terminated line). No framing header is sent.",
+  "$id": "https://newtype.local/schemas/ipc-v1.schema.json",
+  "title": "newtype Layer 1 daemon IPC v2 - newline-delimited JSON-RPC 2.0 request envelope",
+  "description": "Production wire contract for the Windows named pipe \\\\.\\pipe\\newtype-layer1-v2. Frames are newline-delimited JSON-RPC 2.0 (NDJSON): each line is one complete UTF-8 JSON object terminated by LF (\\n). This schema describes a request envelope; the daemon replies on the same newline-delimited stream with a JSON-RPC 2.0 response object ({jsonrpc, id, result} or {jsonrpc, id, error}). Lines longer than 4 MiB (4194304 bytes) are rejected by the daemon.",
+  "$comment": "Framing: newline-delimited JSON-RPC 2.0 over \\\\.\\pipe\\newtype-layer1-v2 (one UTF-8 JSON object per LF-terminated line). No framing header is sent.",
   "type": "object",
   "required": [
     "jsonrpc",

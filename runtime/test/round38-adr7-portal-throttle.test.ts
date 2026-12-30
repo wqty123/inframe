@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   SHARED_MEMORY_KIND_AND_FLAGS_OFFSET,
   SHARED_MEMORY_MAGIC,
@@ -20,11 +20,11 @@ import type {
 } from '../src/index.js';
 
 const ROI_DESCRIPTOR: NativeSharedMemoryDescriptor = {
-  name: 'Local\\inframe-round38-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
+  name: 'Local\\newtype-round38-roi', sizeBytes: 128, headerBytes: 64, width: 30, height: 40,
   originX: 10, originY: 20, format: 'bgra8', frameSeq: 1,
 };
 const MASK_DESCRIPTOR: NativeSharedMemoryDescriptor = {
-  name: 'Local\\inframe-round38-mask', sizeBytes: 128, headerBytes: 64, width: 8, height: 8,
+  name: 'Local\\newtype-round38-mask', sizeBytes: 128, headerBytes: 64, width: 8, height: 8,
   originX: 0, originY: 0, format: 'mask8', frameSeq: 1,
 };
 
@@ -108,7 +108,7 @@ function portalOp(id: string): PaintOp {
 
 test('round38 ADR-7 portal capture failures warn once per portal per throttle window', async () => {
   assert.equal(PORTAL_CAPTURE_FAILURE_WARN_INTERVAL_MS, 30_000);
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   const realNow = Date.now;
   const realWarn = console.warn;
