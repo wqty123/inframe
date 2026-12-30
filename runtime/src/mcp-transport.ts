@@ -41,12 +41,53 @@ import type {
   SceneCandidate,
 } from './types.js';
 
-export const UNIVERSAL_MCP_TOOL_NAMES = [
+export const UNIVERSAL_MCP_TOOL_NAMES = Object.freeze([
   'inframe.observe',
   'inframe.paint',
   'inframe.act',
   'inframe.recall',
-] as const;
+] as const);
+
+/** Bound untrusted JSON arguments before any handler logic (avoids deep/oversized inputs). */
+const MCP_INPUT_MAX_STRING_CHARS = 32_768;
+const MCP_INPUT_MAX_TOTAL_CHARS = 1_048_576;
+const MCP_INPUT_MAX_DEPTH = 32;
+const MCP_INPUT_MAX_VALUES = 65_536;
+
+function assertMcpInputBounds(value: unknown): void {
+  let seen = 0;
+  let chars = 0;
+  const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
+  while (stack.length > 0) {
+    const item = stack.pop()!;
+    seen += 1;
+    if (seen > MCP_INPUT_MAX_VALUES) throw new Error('Invalid input: argument graph exceeds the bounded value count');
+    const current = item.value;
+    if (typeof current === 'string') {
+      if (current.length > MCP_INPUT_MAX_STRING_CHARS) {
+        throw new Error('Invalid input: string argument exceeds ' + MCP_INPUT_MAX_STRING_CHARS + ' characters');
+      }
+      chars += current.length;
+    } else if (typeof current === 'number') {
+      if (!Number.isFinite(current)) throw new Error('Invalid input: non-finite numeric argument');
+    } else if (current !== null && typeof current === 'object') {
+      if (item.depth >= MCP_INPUT_MAX_DEPTH) {
+        throw new Error('Invalid input: argument nesting exceeds ' + MCP_INPUT_MAX_DEPTH + ' levels');
+      }
+      if (Array.isArray(current)) {
+        for (const nested of current) stack.push({ value: nested, depth: item.depth + 1 });
+      } else {
+        for (const [key, nested] of Object.entries(current as Record<string, unknown>)) {
+          chars += key.length;
+          stack.push({ value: nested, depth: item.depth + 1 });
+        }
+      }
+    } else if (typeof current === 'function' || typeof current === 'symbol' || typeof current === 'bigint') {
+      throw new Error('Invalid input: unsupported argument value type');
+    }
+    if (chars > MCP_INPUT_MAX_TOTAL_CHARS) throw new Error('Invalid input: total argument text exceeds the bounded size');
+  }
+}
 
 /** Per-runtime FIFO paint dispatch queue (issue #115). Streamable HTTP creates a fresh
  * McpServer per request, so the queue must outlive one registerInframeMcpTools call. */
@@ -257,7 +298,7 @@ const deicticRefSchema = z.object({
 }).strict();
 
 const observeInputSchema = z.object({
-  intent: z.string().min(1).optional(),
+  intent: z.string().min(1).max(16_384).optional(),
   spokenTs: z.number().nonnegative().optional(),
   candidates: z.array(sceneCandidateSchema).max(512).optional(),
   includeRecentMs: z.number().positive().optional(),
@@ -694,15 +735,15 @@ const paintOpSchema = z.discriminatedUnion('op', [
 ]);
 
 const modelTimingHintSchema = z.object({
-  t_prefill: z.number().nonnegative().optional(),
-  t_decode: z.number().nonnegative().optional(),
-  fresh_prefill_tokens: z.number().int().nonnegative().optional(),
-  cached_prefill_tokens: z.number().int().nonnegative().optional(),
+  t_prefill: z.number().nonnegative().max(3_600_000).optional(),
+  t_decode: z.number().nonnegative().max(3_600_000).optional(),
+  fresh_prefill_tokens: z.number().int().nonnegative().max(10_000_000).optional(),
+  cached_prefill_tokens: z.number().int().nonnegative().max(10_000_000).optional(),
 }).strict();
 
 const paintInputSchema = z.object({
   op: paintOpSchema,
-  nowTs: z.number().nonnegative().optional(),
+  nowTs: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   trace: modelTimingHintSchema.optional(),
 }).strict();
 
@@ -715,10 +756,10 @@ const paintOutputSchema = z.object({
 }).strict();
 
 const actionOpSchema = z.object({
-  id: z.string().min(1),
-  kind: z.string().min(1),
-  summary: z.string().min(1),
-  targetKind: z.string().optional(),
+  id: z.string().min(1).max(256),
+  kind: z.string().min(1).max(128),
+  summary: z.string().min(1).max(2048),
+  targetKind: z.string().max(128).optional(),
   irreversible: z.boolean().optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
 }).strict();
@@ -766,7 +807,7 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
     action: actionOpSchema.optional(),
     pipeline: z.array(pipelineStepSchema).min(1).max(16).optional(),
     withPreview: z.boolean().optional(),
-    nowTs: z.number().nonnegative().optional(),
+    nowTs: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     trace: modelTimingHintSchema.optional(),
     // Issue #156: explicit rollback-lane wiring. laneId is authoritative; hwnd and
     // childSessionId are convenience target fields mapped to canonical lane keys.
@@ -833,8 +874,8 @@ const actBackgroundedOutputSchema = z.object({
 const actOutputSchema = z.union([actCompletedOutputSchema, actBackgroundedOutputSchema]);
 
 const recallInputSchema = z.object({
-  text: z.string().optional(),
-  kind: z.string().optional(),
+  text: z.string().max(256).optional(),
+  kind: z.string().max(128).optional(),
   sinceTs: z.number().optional(),
   untilTs: z.number().optional(),
   limit: z.number().int().positive().max(1000).optional(),
@@ -879,10 +920,30 @@ export interface JsonToolResult {
  */
 export function jsonToolResult(value: Record<string, unknown>): JsonToolResult {
   if (resolveMcpResultFormat() === 'structured') {
+    // Keep the structured-only fast path free of any legacy text serialization.
     return { content: [], structuredContent: value };
   }
+  let text: string;
+  try {
+    const serialized: unknown = JSON.stringify(value);
+    if (typeof serialized !== 'string') throw new Error('result is not JSON serializable');
+    text = serialized;
+  } catch {
+    // Never throw out of the result serializer or let internal error details leak:
+    // replace an unserializable payload with a small, safe structured error result.
+    const failure: Record<string, unknown> = {
+      ok: false,
+      code: 'RESULT_SERIALIZATION_FAILED',
+      message: 'Tool result could not be serialized.',
+    };
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify(failure) }],
+      structuredContent: failure,
+      isError: true,
+    };
+  }
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(value) }],
+    content: [{ type: 'text' as const, text }],
     structuredContent: value,
   };
 }
@@ -1770,6 +1831,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: true },
     },
     async (args) => {
+      assertMcpInputBounds(args);
       // Round39 ADR-8: sample the local-SLA start before any explicit wait. Without the
       // explicit long-poll escape, each requested wait is clamped to the remaining hard
       // SLA; longPoll:true or INFRAME_ALLOW_LONG_POLL=1 keeps the requested wait up to
@@ -1872,7 +1934,9 @@ export function registerInframeMcpTools(
       outputSchema: memoizeStandardJsonSchema(paintOutputSchema),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    async ({ op, nowTs, trace }) => {
+    async (args) => {
+      assertMcpInputBounds(args);
+      const { op, nowTs, trace } = args;
       // Issue #105/#121: each paint call owns an explicit interaction pin carried through
       // the async continuation (including the fire-and-forget native sink) so concurrent
       // paints cannot attribute dispatch timing to each other's trace.
@@ -1942,6 +2006,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async (args) => {
+      assertMcpInputBounds(args);
       const { action, pipeline, withPreview, nowTs, trace, inputGap, laneId, hwnd, childSessionId } = args as unknown as {
         action?: ActionOp; pipeline?: PipelineStep[]; withPreview?: boolean; nowTs?: number;
         trace?: z.infer<typeof modelTimingHintSchema>;
@@ -2356,6 +2421,7 @@ export function registerInframeMcpTools(
       annotations: { readOnlyHint: true },
     },
     async (query) => {
+      assertMcpInputBounds(query);
       const startedAt = runtime.slaGuard.now();
       // ADR-15c: recall is a synchronous local ledger read. A timer/race around a
       // sync call cannot preempt it (the event loop cannot fire mid-stack), so we
