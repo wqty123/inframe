@@ -695,6 +695,19 @@ export type PaintBackgroundStatusInput =
       readonly eta_ms?: unknown;
     };
 
+export type PaintDiagramFormat = 'svg' | 'mermaid' | 'katex' | 'html_fragment';
+export interface PaintDiagramFields {
+  readonly format: PaintDiagramFormat;
+  readonly content?: string;
+  readonly contentDelta?: string;
+}
+/** Delta/ready merges into the begin diagram, so format may be omitted there. */
+export interface PaintDiagramStreamFields {
+  readonly format?: PaintDiagramFormat;
+  readonly content?: string;
+  readonly contentDelta?: string;
+}
+
 interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly rect: Rect;
   readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz';
@@ -720,11 +733,7 @@ interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   /** Optional thin line from the annotation surface to the referenced content. */
   readonly leaderTo?: PaintPoint;
   /** Rich vector diagram payload for kind=diagram (issue #70). */
-  readonly diagram?: {
-    readonly format: 'svg' | 'mermaid' | 'katex' | 'html_fragment';
-    readonly content?: string;
-    readonly contentDelta?: string;
-  };
+  readonly diagram?: PaintDiagramFields;
   /** Interactive quiz payload for kind=quiz; answers flow back through uiEvents. */
   readonly quiz?: {
     readonly question: string;
@@ -846,7 +855,7 @@ export type PaintOp =
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
       readonly leaderTo?: PaintPoint;
-      readonly diagram?: PaintUpsertFields['diagram'];
+      readonly diagram?: PaintDiagramStreamFields;
       readonly quiz?: PaintUpsertFields['quiz'];
       readonly quizDeck?: PaintUpsertFields['quizDeck'];
       readonly chart?: PaintUpsertFields['chart'];
@@ -875,7 +884,7 @@ export type PaintOp =
       readonly semantics?: SpatialPaintSemantics;
       readonly image?: PaintImageSource;
       readonly leaderTo?: PaintPoint;
-      readonly diagram?: PaintUpsertFields['diagram'];
+      readonly diagram?: PaintDiagramStreamFields;
       readonly quiz?: PaintUpsertFields['quiz'];
       readonly quizDeck?: PaintUpsertFields['quizDeck'];
       readonly chart?: PaintUpsertFields['chart'];

@@ -71,6 +71,10 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
+#### Streaming KaTeX math block (`diagram.format: "katex"`)
+
+A standalone math block starts with `kind:"diagram"` and `diagram:{format:"katex", content:""}`. Send TeX source increments as `delta` / `ready` frames with `diagram:{contentDelta:"…"}`; the producer may omit the repeated `diagram.format` on those frames and the daemon/runtime overlay merges it from `begin`. The host accumulates the source and incrementally re-typesets it with the vendored offline KaTeX 0.16.47 renderer while keeping the component root and math wrapper identity stable; a final `ready` merges any last `contentDelta` and leaves the completed block rendered. Invalid partial TeX fails closed to bounded source text until the next delta makes it valid.
+
 ### 3.2 Synthetic key notification (daemon → page, issue #84)
 
 When the user presses Escape while the cursor is over a reported hit region, the
@@ -514,10 +518,7 @@ Currently emitted actions include:
 ### 6.1 Live table edit contract (`table_edit`)
 
 `table_edit` is the canonical page → daemon event for committing one edited table cell.
-Slice 1 defines and validates this contract in the runtime; the host page / `webview2_layer.rs`
-producer migration is tracked in Slice 2. The event is flattened at the top level (the existing
-`sendUiEvent` wire shape). When a `data` object is also present for the observe `uiEvents`
-channel it MUST be an exact mirror of the payload fields; conflicting duplicates are rejected.
+The runtime validator, native daemon parser, and host page producer (`buildTableEditEventDetails` in `host.js`) now implement the same Slice 2 contract. The event is flattened at the top level (the existing `sendUiEvent` wire shape). When a `data` object is also present for the observe `uiEvents` channel it MUST be an exact mirror of the payload fields; conflicting duplicates are rejected.
 
 ```json
 {

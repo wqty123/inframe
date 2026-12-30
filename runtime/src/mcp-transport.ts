@@ -514,8 +514,15 @@ const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'gl
 
 /** Rich streaming diagram payload (issue #70): vector formats render through the L1
  * WebView2 composition layer — never rasterized OCR guesses. */
+const paintDiagramFormatSchema = z.enum(['svg', 'mermaid', 'katex', 'html_fragment']);
 const paintDiagramSchema = z.object({
-  format: z.enum(['svg', 'mermaid', 'katex', 'html_fragment']),
+  format: paintDiagramFormatSchema,
+  content: z.string().optional(),
+  contentDelta: z.string().optional(),
+}).strict();
+/** Delta/ready merges into the begin diagram, so repeating format is optional. */
+const paintDiagramStreamSchema = z.object({
+  format: paintDiagramFormatSchema.optional(),
   content: z.string().optional(),
   contentDelta: z.string().optional(),
 }).strict();
@@ -676,7 +683,7 @@ const streamPaintMutationShape = {
   semantics: paintSemanticsSchema.optional(),
   image: paintImageSourceSchema.optional(),
   leaderTo: paintPointSchema.optional(),
-  diagram: paintDiagramSchema.optional(),
+  diagram: paintDiagramStreamSchema.optional(),
   quiz: paintQuizSchema.optional(),
   chart: paintChartSchema.optional(),
   table: paintTableSchema.optional(),

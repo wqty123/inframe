@@ -385,6 +385,33 @@ test('filter input keeps all rows mounted, updates the empty placeholder, and su
   assert.equal(dataRows(sorted).filter((row) => row.style.display !== 'none').length, 3);
 });
 
+test('#113 regression: table sort preserves the active filter and reorders only visible matches', () => {
+  const h = createTableHarness();
+  const rows = [['apple', '1'], ['apricot', '2'], ['banana', '3']];
+  const first = h.render(tableComponent(rows, ['Name', 'N'], { id: 'filter-sort-regression' }));
+  const search = byClass(first, 'l1-table-search')[0]!;
+  search.value = 'ap';
+  search.dispatch('input', {});
+  const visible = (root: FakeNode) => dataRows(root)
+    .filter((row) => row.style.display !== 'none')
+    .map((row) => cellTexts(row)[0]);
+  assert.deepEqual(visible(first), ['apple', 'apricot'], 'filter narrows rows before sorting');
+
+  // First click sorts ascending: the filter must survive the full refresh, not
+  // reset ts.filter to empty and re-expose banana.
+  sortButton(first, 0).dispatch('click', { stopPropagation(): void {} });
+  const asc = h.latest()!;
+  assert.equal(byClass(asc, 'l1-table-search')[0]!.value, 'ap', 'filter input value survives sort');
+  assert.deepEqual(visible(asc), ['apple', 'apricot']);
+
+  // Same-column click toggles to descending; active filtering still applies.
+  sortButton(asc, 0).dispatch('click', { stopPropagation(): void {} });
+  const desc = h.latest()!;
+  assert.equal(byClass(desc, 'l1-table-search')[0]!.value, 'ap');
+  assert.deepEqual(visible(desc), ['apricot', 'apple']);
+  assert.equal(dataRows(desc).length, 3, 'hidden rows stay mounted for a later filter clear');
+});
+
 test('empty rows and padded empty cells fail open with a dynamic empty placeholder', () => {
   const h = createTableHarness();
   const wrap = h.render(tableComponent([], ['Name', 'Value'], { id: 'empty-table' }));

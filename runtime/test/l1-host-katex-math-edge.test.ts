@@ -572,3 +572,51 @@ test('math fallback CSS remains frameless, delimiter status is registered, and n
   assert.ok(functionSource('renderMathInto').includes('clearMathRenderArtifacts(wrap)'));
   assert.doesNotThrow(() => new vm.Script(hostJs, { filename: 'host.js' }));
 });
+
+function createMathStreamMergeHarness() {
+  const streamStart = hostJs.indexOf('// <l1-stream-status-pure>');
+  const streamEnd = hostJs.indexOf('// </l1-stream-status-pure>', streamStart);
+  assert.ok(streamStart >= 0 && streamEnd > streamStart, 'missing l1-stream-status-pure block');
+  const state = { components: new Map<string, any>() };
+  const ctx: any = { state, isPlainObject: (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value) };
+  vm.createContext(ctx);
+  vm.runInContext([
+    hostJs.slice(streamStart, streamEnd),
+    functionSource('paintId'), functionSource('inferType'), functionSource('normalizeComponent'),
+    functionSource('mergeDefined'), functionSource('mergeStreamingComponent'),
+  ].join('\n'), ctx);
+  const merge = ctx.mergeStreamingComponent as (incoming: Record<string, any>) => any;
+  return {
+    apply(incoming: Record<string, any>): any {
+      const merged = merge(incoming);
+      state.components.set(String(merged.id), merged);
+      return merged;
+    },
+  };
+}
+
+test('streaming KaTeX begin/delta/ready accumulates diagram.contentDelta without repeating format and re-typesets offline', () => {
+  const h = createMathStreamMergeHarness();
+  const begin = h.apply({ op: 'begin', streamId: 'math-stream', rect: { x: 0, y: 0, width: 300, height: 100 }, kind: 'diagram', content: '', diagram: { format: 'katex', content: '' } });
+  assert.equal(begin.type, 'math');
+  const delta1 = h.apply({ op: 'delta', streamId: 'math-stream', diagram: { contentDelta: '\\frac{' } });
+  assert.equal(delta1.type, 'math');
+  assert.equal(delta1.diagram.format, 'katex', 'delta may omit format; merged format survives');
+  assert.equal(delta1.diagram.content, '\\frac{');
+  const delta2 = h.apply({ op: 'delta', streamId: 'math-stream', diagram: { contentDelta: 'a}{b}' } });
+  assert.equal(delta2.diagram.content, '\\frac{a}{b}');
+  const ready = h.apply({ op: 'ready', streamId: 'math-stream' });
+  assert.equal(ready.diagram.content, '\\frac{a}{b}');
+  assert.equal(ready.type, 'math');
+
+  const math = createMathHarness();
+  math.installKatex();
+  math.state.throwWhen = (source) => source === '\\frac{';
+  const partial = math.renderMath({ diagram: delta1.diagram });
+  assert.equal(partial.dataset.mathStatus, 'malformed');
+  assert.ok(byClass(partial, 'l1-math-fallback')[0]!.textContent.includes('\\frac{'));
+  const final = math.renderMath({ diagram: ready.diagram });
+  assert.equal(final.dataset.mathStatus, 'rendered');
+  assert.ok(byClass(final, 'katex').length > 0, 'final TeX typesets through offline KaTeX path');
+  assert.ok(hostCss.includes('.l1-math'));
+});
