@@ -50,6 +50,12 @@ export * from './language-policy.js';
  */
 export * from './visual-citation-bridge.js';
 /**
+ * #323 Scenario G: non-destructive desktop wallpaper inpainting worker pipeline
+ * (IDesktopWallpaper adapter, safe backup/restore transactions, configured worker
+ * backends, and runtime.act integration via action kind wallpaper.inpaint).
+ */
+export * from './wallpaper-inpaint-worker.js';
+/**
  * #237: APCA optical blend policy and host ink/scrim token derivation.
  * RgbTuple is intentionally not re-exported here because native-layer1 already
  * exposes the identical readonly-tuple alias (via layer1-client).

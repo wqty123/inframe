@@ -28,7 +28,18 @@ import {
   type SemanticPipeOverlayOptions,
   type TableEditCell,
 } from './semantic-pipe.js';
-import { ReversibleExecutor } from './executor.js';
+import { ReversibleExecutor, ExecutorError } from './executor.js';
+import {
+  WALLPAPER_INPAINT_ACTION_KIND,
+  WallpaperInpaintCoordinator,
+  WallpaperInpaintError,
+  parseWallpaperInpaintActionOp,
+  type WallpaperInpaintCoordinatorOptions,
+  type WallpaperInpaintRequest,
+  type WallpaperInpaintRestoreResult,
+  type WallpaperInpaintResult,
+  type WallpaperInpaintRunOptions,
+} from './wallpaper-inpaint-worker.js';
 import { InMemoryRecallLedger, type RecallLedger } from './ledger.js';
 import { SpatialObjectGraph } from './spatial.js';
 import { InteractionTraceRecorder } from './trace.js';
@@ -777,6 +788,8 @@ export interface InframeRuntimeOptions {
    * and can hot-toggle the launcher; directly constructed runtimes remain inert by default.
    */
   readonly ambientDesktopLauncher?: boolean | AmbientDesktopLauncherOptions;
+  /** #323 Scenario G: optional desktop wallpaper inpainting worker coordinator configuration. */
+  readonly wallpaperInpainting?: WallpaperInpaintCoordinatorOptions | null;
 }
 
 export interface ObserveDigestProbe {
@@ -846,6 +859,8 @@ export class InframeRuntime {
   readonly developerAnnotationBuilder: DeveloperAnnotationBundleBuilder;
   /** Latest committed annotation bundle for optional observe retrieval. */
   private latestDeveloperAnnotationBundle: DeveloperAnnotationBundlePayload | null = null;
+  /** #323 Scenario G: wallpaper inpainting coordinator; null unless configured. */
+  readonly wallpaperInpainting: WallpaperInpaintCoordinator | null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -947,6 +962,9 @@ export class InframeRuntime {
         && typeof options.ambientDesktopLauncher === 'object'
         ? new AmbientDesktopTypingLauncher(options.ambientDesktopLauncher)
         : null;
+    this.wallpaperInpainting = options.wallpaperInpainting === undefined || options.wallpaperInpainting === null
+      ? null
+      : new WallpaperInpaintCoordinator(options.wallpaperInpainting);
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -3033,15 +3051,124 @@ export class InframeRuntime {
     return true;
   }
 
-  /** Primitive 3: `inframe.act` */
-  async act(action: ReversibleAction, withPreview = false, nowTs = Date.now()): Promise<void> {
+  /** Primitive 3: `inframe.act`. wallpaper.inpaint is planned by the Scenario G coordinator. */
+  async act(action: ReversibleAction, withPreview = false, nowTs = Date.now(), signal?: AbortSignal): Promise<void> {
     this.assertActive();
+    if (action.op.kind === WALLPAPER_INPAINT_ACTION_KIND) {
+      const result = await this.executeWallpaperInpaintAction(action.op, withPreview, signal);
+      this.recordWallpaperInpaintResult(result, nowTs);
+      return;
+    }
     await this.executor.execute(action, withPreview);
     this.ledger.append({
       ts: nowTs,
       kind: 'act',
       text: `${action.op.kind}: ${action.op.summary}`,
     });
+  }
+
+  private requireWallpaperInpainting(): WallpaperInpaintCoordinator {
+    const coordinator = this.wallpaperInpainting;
+    if (coordinator === null) {
+      throw new WallpaperInpaintError(
+        'WALLPAPER_INPAINT_BACKEND_UNCONFIGURED',
+        'Scenario G wallpaper inpainting is not configured (wallpaperInpainting options are absent)',
+      );
+    }
+    return coordinator;
+  }
+
+  private async executeWallpaperInpaintAction(
+    op: ActionOp,
+    withPreview: boolean,
+    signal?: AbortSignal,
+  ): Promise<WallpaperInpaintResult> {
+    const coordinator = this.requireWallpaperInpainting();
+    const request = parseWallpaperInpaintActionOp(op);
+    const action = coordinator.createReversibleAction(op, request, signal);
+    await this.executor.execute(action, withPreview);
+    const result = action.result;
+    if (result === null) {
+      throw new WallpaperInpaintError('WALLPAPER_TRANSACTION_FAILED', 'wallpaper.inpaint completed without a transaction result');
+    }
+    return result;
+  }
+
+  private recordWallpaperInpaintResult(result: WallpaperInpaintResult, nowTs: number): void {
+    this.ledger.append({
+      ts: nowTs,
+      kind: 'act',
+      text: `wallpaper.inpaint: ${result.transactionId} ${result.instruction.slice(0, 200)}`,
+      metadata: {
+        transactionId: result.transactionId,
+        previousWallpaperPath: result.originalWallpaperPath,
+        previousHash: result.originalWallpaperHash,
+        newWallpaperPath: result.editedWallpaperPath,
+        newHash: result.editedWallpaperHash,
+        originalWallpaperPath: result.originalWallpaperPath,
+        originalWallpaperHash: result.originalWallpaperHash,
+        editedWallpaperPath: result.editedWallpaperPath,
+        editedWallpaperHash: result.editedWallpaperHash,
+        backupWallpaperPath: result.backupWallpaperPath,
+        manifestPath: result.manifestPath,
+        monitorId: result.monitorId,
+        position: result.position,
+        maskSource: result.maskSource,
+      },
+    });
+  }
+
+  /**
+   * #323 Scenario G: direct programmatic entry point for a non-destructive wallpaper
+   * inpaint transaction. It still runs through ReversibleExecutor (permissions +
+   * rollback stack) and is also reachable through inframe.act kind=wallpaper.inpaint.
+   */
+  async inpaintWallpaper(
+    request: WallpaperInpaintRequest,
+    options: WallpaperInpaintRunOptions & {
+      readonly withPreview?: boolean;
+      readonly id?: string;
+      readonly summary?: string;
+      readonly nowTs?: number;
+    } = {},
+  ): Promise<WallpaperInpaintResult> {
+    this.assertActive();
+    const coordinator = this.requireWallpaperInpainting();
+    const op: ActionOp = {
+      id: options.id ?? `wallpaper.inpaint:${randomUUID()}`,
+      kind: WALLPAPER_INPAINT_ACTION_KIND,
+      summary: options.summary ?? 'Scenario G wallpaper inpainting',
+      payload: request as unknown as Record<string, unknown>,
+    };
+    const validated = parseWallpaperInpaintActionOp(op);
+    const action = coordinator.createReversibleAction(op, validated, options.signal);
+    await this.executor.execute(action, options.withPreview ?? false);
+    const result = action.result;
+    if (result === null) {
+      throw new WallpaperInpaintError('WALLPAPER_TRANSACTION_FAILED', 'wallpaper.inpaint completed without a transaction result');
+    }
+    this.recordWallpaperInpaintResult(result, options.nowTs ?? Date.now());
+    return result;
+  }
+
+  /** #323 restore the immutable pre-inpaint snapshot and wallpaper position for a transaction. */
+  async restoreWallpaperInpaint(
+    transactionId: string,
+    options: WallpaperInpaintRunOptions = {},
+  ): Promise<WallpaperInpaintRestoreResult> {
+    this.assertActive();
+    const coordinator = this.requireWallpaperInpainting();
+    if (this.executor.getPermissionMode() === 'read_only') {
+      throw new ExecutorError('PERMISSION_DENIED', 'Write actions are blocked in read_only mode');
+    }
+    const result = await coordinator.restore(transactionId, options);
+    this.ledger.append({
+      ts: Date.now(),
+      kind: 'act',
+      text: `wallpaper.inpaint.restore: ${transactionId}`,
+      metadata: { ...result },
+    });
+    return result;
   }
 
   /**
