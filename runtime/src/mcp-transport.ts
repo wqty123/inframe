@@ -2581,7 +2581,10 @@ export async function startInframeMcpHttpServer(
         const requestUrl = new URL(req.url ?? '/', `http://${host}`);
         const pathname = requestUrl.pathname;
         const isMcpRoute = pathname === path;
-        const isSettingsRoute = pathname === '/settings' || pathname === '/api/settings';
+        const isSettingsRoute = pathname === '/settings'
+          || pathname === '/api/settings'
+          || pathname === '/api/status'
+          || (pathname === '/' && path !== '/');
         if (!isMcpRoute && !isSettingsRoute) {
           writeJsonError(res, 404, 'not_found');
           return;

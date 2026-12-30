@@ -178,10 +178,34 @@ if (explicitPermissionMode !== undefined && !['read_only', 'confirm_writes', 'fu
 const settingsStore = new InframeSettingsStore({
   env: settingsEnvWithCliPermissionMode(process.env, cliPermissionMode),
 });
+
+// On-demand settings page mode: start the loopback settings server and nothing
+// else (no daemon client, no SQLite, no browser auto-open). Use --settings alone
+// or together with --permission-mode to inspect/fix the local configuration.
+if (process.argv.includes('--settings')) {
+  const { startSettingsServer } = await import('./settings-server.js');
+  const settingsPortText = argValue('settings-port') ?? '39272';
+  const settingsPort = Number(settingsPortText);
+  if (!Number.isInteger(settingsPort) || settingsPort < 0 || settingsPort > 65535) {
+    throw new Error(`invalid settings port: ${settingsPortText}`);
+  }
+  const settingsServer = await startSettingsServer({ store: settingsStore, port: settingsPort });
+  console.error(`inframe settings page (on-demand loopback): ${settingsServer.url}/settings`);
+  await new Promise<void>((resolveStop) => {
+    const stop = (): void => { void settingsServer.close().finally(resolveStop); };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
+  return;
+}
+
 const settingsAtStart = settingsStore.snapshot().settings;
 const permissionModeText = explicitPermissionMode ?? settingsAtStart.permissionMode;
 const permissionMode = permissionModeText as 'read_only' | 'confirm_writes' | 'full_access';
-const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT ?? String(settingsAtStart.httpPort);
+// Explicit --port / env still win; otherwise the unified JSON settings source
+// supplies the last saved/selected MCP port (next startup applies it).
+const portText = argValue('port') ?? process.env.INFRAME_MCP_PORT
+  ?? String(settingsStore.snapshot().mcpPort);
 const port = Number(portText);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error(`invalid MCP port: ${portText}`);

@@ -550,7 +550,7 @@ export async function startLayer1McpRuntime(
           };
         },
         ...(options.host !== undefined ? { host: options.host } : {}),
-        ...(options.port !== undefined ? { port: options.port } : {}),
+        ...(options.port !== undefined ? { port: options.port } : { port: settingsStore.snapshot().mcpPort }),
         ...(options.path !== undefined ? { path: options.path } : {}),
       });
     }
