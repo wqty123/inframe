@@ -19,6 +19,11 @@ export type GlobalLanguageTarget = 'en' | 'ja' | 'zh';
 
 export const GLOBAL_LANGUAGE_TARGETS: readonly GlobalLanguageTarget[] = Object.freeze(['en', 'ja', 'zh']);
 
+/** Bounds for untrusted policy metadata and surface-kind strings. */
+export const LANGUAGE_POLICY_MAX_SURFACE_KIND_CHARS = 64;
+export const LANGUAGE_POLICY_MAX_ID_CHARS = 128;
+export const LANGUAGE_POLICY_MAX_EXCLUDE_ENTRIES = 64;
+
 /** Protected surface classes that a language policy must not transform. */
 export type LanguagePolicyExcludeKind =
   | 'code_block'
@@ -62,6 +67,11 @@ const EXCLUDE_ALIASES: Readonly<Record<string, LanguagePolicyExcludeKind>> = Obj
   math_formula: 'math_formula',
 });
 
+/** Own-property only: prototype keys such as __proto__/constructor never collide with aliases. */
+function languagePolicyExcludeAlias(normalized: string): LanguagePolicyExcludeKind | undefined {
+  return Object.hasOwn(EXCLUDE_ALIASES, normalized) ? EXCLUDE_ALIASES[normalized] : undefined;
+}
+
 export interface GlobalLanguagePolicyInput {
   readonly id?: string;
   /** Target language: 'en' | 'ja' | 'zh' (supported region/script tags such as zh-TW also work). */
@@ -95,10 +105,27 @@ export interface LanguagePolicySurfaceDecision {
 /** Normalize an input surface kind (aliases such as code/terminal/password are accepted). */
 export function normalizeLanguagePolicySurfaceKind(surfaceKind: unknown): string {
   if (typeof surfaceKind !== 'string') return '';
+  if (surfaceKind.length > LANGUAGE_POLICY_MAX_SURFACE_KIND_CHARS) return '';
   const normalized = surfaceKind.trim().toLowerCase().replace(/[-\s]+/g, '_');
-  if (normalized.length === 0) return '';
+  if (normalized.length === 0 || normalized.length > LANGUAGE_POLICY_MAX_SURFACE_KIND_CHARS) return '';
   if (normalized === 'text' || normalized === 'prose' || normalized === 'document_text') return 'text';
-  return EXCLUDE_ALIASES[normalized] ?? normalized;
+  return languagePolicyExcludeAlias(normalized) ?? normalized;
+}
+
+/** Reject mixed-script locale tags (e.g. ja-Latn or en-Jan) for the EN/JA/ZH policy. */
+function isLanguagePolicyLocaleScriptCompatible(
+  canonicalLocale: string,
+  language: GlobalLanguageTarget,
+): boolean {
+  try {
+    const script = new Intl.Locale(canonicalLocale).script?.toLowerCase();
+    if (script === undefined || script.length === 0) return true;
+    if (language === 'en') return script === 'latn';
+    if (language === 'ja') return script === 'jpan';
+    return script === 'hans' || script === 'hant';
+  } catch {
+    return false;
+  }
 }
 
 /** Resolve an EN/JA/ZH target language, or undefined for any other/invalid value. */
@@ -108,9 +135,9 @@ export function normalizeGlobalLanguageTarget(input: unknown): GlobalLanguageTar
   if (canonical === undefined) return undefined;
   const profile = resolveTransformLocaleProfile(canonical);
   if (profile.fallback) return undefined;
-  return profile.language === 'en' || profile.language === 'ja' || profile.language === 'zh'
-    ? profile.language
-    : undefined;
+  if (profile.language !== 'en' && profile.language !== 'ja' && profile.language !== 'zh') return undefined;
+  const language: GlobalLanguageTarget = profile.language;
+  return isLanguagePolicyLocaleScriptCompatible(canonical, language) ? language : undefined;
 }
 
 function normalizeLanguagePolicyExcludes(input: unknown): readonly LanguagePolicyExcludeKind[] {
@@ -122,7 +149,8 @@ function normalizeLanguagePolicyExcludes(input: unknown): readonly LanguagePolic
     for (const raw of input) {
       if (typeof raw !== 'string') continue;
       const normalized = normalizeLanguagePolicySurfaceKind(raw);
-      if (normalized in EXCLUDE_ALIASES) excluded.add(EXCLUDE_ALIASES[normalized]!);
+      const alias = languagePolicyExcludeAlias(normalized);
+      if (alias !== undefined) excluded.add(alias);
       else if (normalized === 'code_block' || normalized === 'ide_editor' || normalized === 'terminal'
         || normalized === 'editable_input' || normalized === 'password_field' || normalized === 'math_formula') {
         excluded.add(normalized);
@@ -139,12 +167,16 @@ function normalizeLanguagePolicyExcludes(input: unknown): readonly LanguagePolic
 export function normalizeGlobalLanguagePolicy(
   input: GlobalLanguagePolicyInput | null | undefined,
 ): GlobalLanguagePolicy | null {
-  if (input === null || input === undefined || typeof input !== 'object') return null;
+  if (input === null || input === undefined || typeof input !== 'object' || Array.isArray(input)) return null;
+  const rawId = typeof input.id === 'string' ? input.id.trim() : '';
+  if (rawId.length > LANGUAGE_POLICY_MAX_ID_CHARS) return null;
+  if (input.exclude !== undefined && !Array.isArray(input.exclude)) return null;
+  if (Array.isArray(input.exclude) && input.exclude.length > LANGUAGE_POLICY_MAX_EXCLUDE_ENTRIES) return null;
   const target = normalizeGlobalLanguageTarget(input.targetLanguage);
   if (target === undefined) return null;
   const profile = resolveTransformLocaleProfile(input.targetLanguage);
   return Object.freeze({
-    id: typeof input.id === 'string' && input.id.trim().length > 0 ? input.id.trim() : 'global-language-policy',
+    id: rawId.length > 0 ? rawId : 'global-language-policy',
     enabled: input.enabled === true,
     targetLanguage: target,
     targetLocale: profile.locale,
@@ -154,10 +186,12 @@ export function normalizeGlobalLanguagePolicy(
 
 /** True when the normalized surface kind is on the policy's exclusion list. */
 export function isLanguagePolicySurfaceExcluded(
-  policy: GlobalLanguagePolicy,
+  policy: GlobalLanguagePolicy | null | undefined,
   surfaceKind: unknown,
 ): boolean {
   const kind = normalizeLanguagePolicySurfaceKind(surfaceKind);
+  if (policy === null || policy === undefined || typeof policy !== 'object' || Array.isArray(policy)
+    || !Array.isArray(policy.exclude)) return true;
   return (policy.exclude as readonly string[]).includes(kind);
 }
 
@@ -178,7 +212,17 @@ export function evaluateGlobalLanguagePolicy(
     surfaceKind: kind,
     reason,
   });
-  if (policy === null || policy === undefined || policy.enabled !== true) return denied('disabled');
+  if (policy === null || policy === undefined || typeof policy !== 'object' || Array.isArray(policy)
+    || policy.enabled !== true) return denied('disabled');
+  if (!Array.isArray(policy.exclude)) return denied('disabled');
+  if (policy.targetLanguage !== 'en' && policy.targetLanguage !== 'ja' && policy.targetLanguage !== 'zh') {
+    return denied('disabled');
+  }
+  if (policy.targetLocale !== 'en' && policy.targetLocale !== 'ja'
+    && policy.targetLocale !== 'zh-CN' && policy.targetLocale !== 'zh-TW') return denied('disabled');
+  const localeTarget: GlobalLanguageTarget = policy.targetLocale === 'en' ? 'en'
+    : policy.targetLocale === 'ja' ? 'ja' : 'zh';
+  if (localeTarget !== policy.targetLanguage) return denied('disabled');
   if ((policy.exclude as readonly string[]).includes(kind)) return denied('excluded');
   if (kind !== 'text') return denied('unknown_surface');
   return {
