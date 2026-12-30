@@ -934,7 +934,18 @@ mod platform {
     /// not each pay the full timeout while the cross-process call is wedged.
     static UIA_WORKER: OnceLock<Option<UiaProbeWorker>> = OnceLock::new();
     static UIA_BREAKER_OPEN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-    const UIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+    // Hardware calibration (two clean Win32 fixture runs): the resident UIA
+    // worker's first element_from_point + pattern call took 60-87ms, over the old
+    // 50ms cap. That spuriously produced NotInvocable and let pointer.click fall
+    // back to physical_click_borrowed (cursor moved ~988px). Keep the bounded
+    // breaker, but give a genuine cross-process UIA round trip enough budget that
+    // the zero-cursor path is deterministic instead of a timing race.
+    const UIA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+    /// UIAutomation::new on the resident worker is a cold-start cost, not a probe
+    /// timeout. Wait boundedly for the worker's ready handshake before ever counting
+    /// against the 50ms per-action probe budget; otherwise the first click falls back
+    /// to the cursor-borrowing physical path even on a perfectly invocable control.
+    const UIA_WORKER_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     const UIA_BREAKER_COOLDOWN_MS: u64 = 500;
 
     fn trip_uia_breaker() {
@@ -948,13 +959,25 @@ mod platform {
 
     fn spawn_uia_worker() -> Option<UiaProbeWorker> {
         let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<UiaJob>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let spawned = std::thread::Builder::new()
             .name("inframe-uia-act".to_string())
-            .spawn(move || uia_worker_main(job_rx));
+            .spawn(move || uia_worker_main(job_rx, ready_tx));
         match spawned {
-            Ok(_) => Some(UiaProbeWorker {
-                jobs: Mutex::new(job_tx),
-            }),
+            Ok(_) => {
+                // Do not expose the worker to probes until UIAutomation has been
+                // constructed. The first probe used to race this cold-start work and
+                // hit the 50ms timeout, causing a physical cursor borrow.
+                match ready_rx.recv_timeout(UIA_WORKER_INIT_TIMEOUT) {
+                    Ok(()) => Some(UiaProbeWorker {
+                        jobs: Mutex::new(job_tx),
+                    }),
+                    Err(_) => {
+                        tracing::warn!("resident UIA act worker initialization timed out");
+                        None
+                    }
+                }
+            }
             Err(err) => {
                 tracing::warn!("failed to spawn resident UIA act worker: {err}");
                 None
@@ -962,7 +985,7 @@ mod platform {
         }
     }
 
-    fn uia_worker_main(job_rx: std::sync::mpsc::Receiver<UiaJob>) {
+    fn uia_worker_main(job_rx: std::sync::mpsc::Receiver<UiaJob>, ready_tx: std::sync::mpsc::SyncSender<()>) {
         let automation = match uiautomation::UIAutomation::new() {
             Ok(automation) => Some(automation),
             Err(err) => {
@@ -970,6 +993,9 @@ mod platform {
                 None
             }
         };
+        // Initialization has finished (successfully or not): release the bounded
+        // handshake before waiting for the first actual probe job.
+        let _ = ready_tx.send(());
         while let Ok(job) = job_rx.recv() {
             let reply = match job.command {
                 UiaCommand::InvokeAt { x, y } => UiaReply::Invoke(
