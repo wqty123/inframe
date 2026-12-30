@@ -33,6 +33,12 @@ export * from './semantic-pipe.js';
  */
 export * from './transform-interlayer.js';
 /**
+ * #323 Scenario B/C: content-addressed transform_cache (LRU/TTL) with real
+ * hit/miss/latency stats, plus the provider-backed EN/JA translation pipeline.
+ */
+export * from './transform-cache.js';
+export * from './transform-translation.js';
+/**
  * Production-wired (issue #237): the default-on ConsistencyLens runs in the
  * production observe validation path and surfaces generic conflicts plus
  * ready-to-paint annotations through the existing spotlight envelope.
