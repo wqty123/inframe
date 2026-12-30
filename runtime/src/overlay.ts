@@ -270,7 +270,11 @@ export class OverlaySurfaceManager {
           if (contentBaseChars + pendingContentChars + op.contentDelta.length > OVERLAY_MAX_CONTENT_CHARS) break;
         }
         const diagramOverwrite = op.diagram?.content !== undefined;
-        const diagramBase = op.diagram !== undefined ? (existing.diagram ?? { format: op.diagram.format }) : undefined;
+        const baseFormat = op.diagram?.format ?? existing.diagram?.format;
+        const diagramBase: NonNullable<UpsertPaintOp['diagram']> | undefined = op.diagram !== undefined
+          ? (existing.diagram ?? (baseFormat !== undefined ? { format: baseFormat } : undefined))
+          : undefined;
+        if (op.diagram !== undefined && diagramBase === undefined) break;
         if (op.diagram !== undefined) {
           const pendingDiagramChars = diagramOverwrite ? 0 : (this.diagramChunkChars.get(op.streamId) ?? 0);
           const diagramBaseChars = diagramOverwrite

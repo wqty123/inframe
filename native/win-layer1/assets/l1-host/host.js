@@ -1289,6 +1289,7 @@
     if (component.quizDeck || component.quiz || component.kind === 'quiz') return 'quiz_card';
     if (component.chart) return 'chart';
     if (component.table) return 'table';
+    if (typeof component.math === 'string' || component.kind === 'math' || component.kind === 'katex') return 'math';
     if (component.figure) {
       const format = String(component.figure.format ?? '').toLowerCase();
       if (format === 'mermaid') return 'mermaid';
@@ -1346,6 +1347,17 @@
       merged.content = replacingSkeleton
         ? incomingPrefix + incoming.contentDelta
         : `${existing.content ?? ''}${incoming.contentDelta}`;
+      // Standalone math blocks can stream through generic contentDelta: keep the
+      // top-level math source in lockstep with the content field on every chunk.
+      if (existing.type === 'math' && (typeof existing.math === 'string' || replacingSkeleton)) {
+        merged.math = (typeof existing.math === 'string' ? existing.math : '') + incoming.contentDelta;
+      }
+    }
+    if (typeof incoming.mathDelta === 'string') {
+      const replacingSkeleton = existing.__l1StreamSkeleton === true;
+      const baseMath = typeof existing.math === 'string' ? existing.math : '';
+      merged.math = (replacingSkeleton && typeof incoming.math === 'string' ? incoming.math : baseMath)
+        + incoming.mathDelta;
     }
     if (isPlainObject(incoming.diagram) && typeof incoming.diagram.contentDelta === 'string') {
       merged.diagram = {
@@ -2523,6 +2535,16 @@
       source: 'contenteditable',
     };
   }
+
+  // Slice 2 producer wire migration: build the flattened event + exact data mirror
+  // once so the host cannot drift from protocol §6.1. `sendUiEvent` adds cardId,
+  // action, kind and protocolVersion; `post` stamps protocolVersion=1.
+  function buildTableEditEventDetails(payload, atMs) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const tsMsValue = Number.isSafeInteger(atMs) && atMs >= 0 ? atMs : Date.now();
+    payload = { ...payload, tsMs: tsMsValue };
+    return { ...payload, event: 'table_edit', data: { ...payload } };
+  }
   // </l1-table-edit-pure>
 
   // <l1-table-guard-pure>
@@ -2846,9 +2868,10 @@
           td.removeAttribute('title');
           // Display read-only math again after the raw-text edit commit.
           appendTableCellMath(td, value);
-          const payload = { ...built, tsMs: nowMs };
-          // Flattened top-level fields + exact data mirror for observe uiEvents.
-          sendUiEvent(component.id, 'table_edit', { ...payload, event: 'table_edit', data: { ...payload } });
+          // Slice 2: one canonical flattened-event helper owns the §6.1 wire
+          // shape (flattened fields + exact data mirror + tsMs/event).
+          const details = buildTableEditEventDetails(built, nowMs);
+          if (details) sendUiEvent(component.id, 'table_edit', details);
           queueHitReport();
         });
         tr.appendChild(td);
@@ -4667,6 +4690,26 @@
     const selector = `[data-component-id="${CSS.escape(component.id)}"]`;
     const existing = root.querySelector(selector);
     if (existing) {
+      // Streaming math keeps the component root and math wrapper identity stable;
+      // only the typeset content is swapped as KaTeX input grows (protocol §3.1).
+      if (component.type === 'math' && typeof existing.querySelector === 'function') {
+        const oldMath = existing.querySelector('.l1-math');
+        const nextMath = typeof node.querySelector === 'function' ? node.querySelector('.l1-math') : null;
+        if (oldMath && nextMath && typeof oldMath.replaceWith === 'function') {
+          // Reapply root-level geometry/theme so a delta that also moves or retints
+          // the math block is honored while the DOM identity survives.
+          if (typeof applyComponentTheme === 'function') applyComponentTheme(existing, component);
+          if (typeof applyPosition === 'function') applyPosition(existing, component);
+          if (typeof applyStoredLayoutState === 'function') applyStoredLayoutState(existing, component);
+          if (typeof oldMath.__l1Dispose === 'function') {
+            try { oldMath.__l1Dispose(); } catch {}
+          }
+          oldMath.replaceWith(nextMath);
+          queueHitReport();
+          syncSpatialChrome();
+          return;
+        }
+      }
       disposeComponentObservers(existing);
       existing.replaceWith(node);
     } else {
