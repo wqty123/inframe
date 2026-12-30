@@ -2,6 +2,8 @@
 
 本文档结合 **Agent Client Protocol (ACP) v1**、**Windows DWM / WGC 合成器机制**、**DirectWrite 不可变排版管线** 与 **Horvitz 注意力效用决策理论**，把 `inframe` 最容易在底层踩坑的四个工程关键路径一次写透。
 
+> **主线对齐说明（Alignment Banner）**：主线已收敛为统一的双层布局：`runtime/`（`@inframe/runtime`）+ `native/win-layer1/`。历史文档中的 `@inframe/attention-bus` 已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，`@inframe/live-copilot` 已收敛至 `inframe.paint`（`runtime/src/overlay.ts`）与 `inframe.act`；`native/win-hook-driver/` 当前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**）。
+
 ## 1. ACP + MCP 统一双向握手协议
 
 参考 [Agent Client Protocol (ACP) v1](https://agentclientprotocol.com/protocol/v1/transports) 与 [ACP & MCP 关系规范](https://agentclientprotocol.com/get-started/related-protocols)：
@@ -9,7 +11,7 @@
 - **传输层铁律**：本地子进程 Agent 采用 `stdio` 传输 UTF-8 JSON-RPC 2.0 消息，**严格按单个换行符 `\n` 分隔且消息体内禁止包含未转义换行符**；`stdout` 只允许合法 ACP 帧，日志必须走 `stderr`。远程 Agent 走 Streamable HTTP / WebSocket。
 - **一次握手打通双向桥梁**：ACP 规范原生支持 Client 在调用 `session/new` 时把用户配置的 MCP Server 列表传给 Agent。因此 `inframe` 启动任意 ACP Agent（Codex、Claude Code、OpenCode、Gemini CLI、DSH 等）时，直接把自身的 `@inframe/mcp-server` 注入 `session/new.mcpServers`：
   1. `inframe` 通过 ACP 控制面驱动 Agent（发上下文、流式收回复、处理权限请求、热切换 Provider）。
-  2. 该 Agent 自动连回 `@inframe/mcp-server`，主动调用 `inframe_get_attention_context` / `inframe_render_frame` / `inframe_apply_policy` 等屏幕工具。
+  2. 该 Agent 自动连回 `@inframe/mcp-server`，主动调用 `inframe.observe` / `inframe.paint` / `inframe.act` / `inframe.recall` 通用 MCP 原语（由 `runtime/src/overlay.ts` 与 `runtime/src/executor.ts` 承接）。
 
 ## 2. Windows Layer 1 捕获自循环防呆（`WDA_EXCLUDEFROMCAPTURE`）
 
@@ -26,11 +28,11 @@
   3. **HWND 重建重挂**：窗口句柄重建或 DPI 变更重置表面后必须重新断言 `SetWindowDisplayAffinity` 并检查返回值。
   4. **诚实边界**：该标志仅作用于 DWM 合成器路径，不隐藏进程本身，也无法绕过硬件 HDMI 采集卡。
 
-## 3. L4 DirectWrite 不可变对象替换方案
+## 3. L4 DirectWrite 不可变对象替换方案（`规划中 / 待接线`）
 
 根据 Microsoft DirectWrite 设计规范，`IDWriteTextLayout` 一旦创建，**其内部文本内容不可原地修改**（必须销毁重建）。如果在渲染循环里每帧重建 layout，会导致严重 CPU 抖动。
 
-因此 `native/win-hook-driver` 的 L4 DirectWrite 驱动采用**双点协同 + 弱缓存映射**：
+因此 `native/win-hook-driver`（当前为头文件 / CMake 骨架，**`规划中 / 待接线`**）的 L4 DirectWrite 驱动采用**双点协同 + 弱缓存映射**：
 
 1. **创建点拦截（`IDWriteFactory::CreateTextLayout`）**：
    - 在程序首次创建文本布局时拿到干净的 `UTF-16` 原文、`maxWidth`、`maxHeight` 与 `IDWriteTextFormat`。
@@ -41,7 +43,7 @@
 
 ## 4. Horvitz 注意力打断效用模型（`NEVA = EVTA - ECA`）
 
-参考 Eric Horvitz《*Attention-Sensitive Alerting*》（UAI 1999），将 System One（P4 主动触发）的决策做成严格可验证的效用计算（已在 `@inframe/attention-bus` 的 `src/utility.ts` 落地）：
+参考 Eric Horvitz《*Attention-Sensitive Alerting*》（UAI 1999），将 System One（P4 主动触发）的决策做成严格可验证的效用计算（主线已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，替代早期规划中的 `@inframe/attention-bus/src/utility.ts`）：
 
 1. **期望打断成本（Expected Cost of Alerting, ECA）**：
 
