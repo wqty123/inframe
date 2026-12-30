@@ -979,24 +979,125 @@ mod platform {
         }
     }
 
-    fn crop_frame_pixels(frame: &FramePixels, roi: crate::protocol::Rect) -> Option<FramePixels> {
-        let x0 = roi.x.max(0) as u32;
-        let y0 = roi.y.max(0) as u32;
-        let x1 = ((roi.x + roi.width).max(0) as u32).min(frame.width);
-        let y1 = ((roi.y + roi.height).max(0) as u32).min(frame.height);
-        if x1 <= x0
-            || y1 <= y0
-            || frame.bgra.len() < frame.width as usize * frame.height as usize * 4
+    /// Round107: checked compact BGRA byte length for OCR input/crops.
+    /// Rejects zero dimensions, WinRT i32 overflow and usize/u64 multiply
+    /// overflow before any buffer check, allocation or WinRT call.
+    fn checked_ocr_bgra_bytes(width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return None;
+        }
+        let bytes = u64::from(width)
+            .checked_mul(u64::from(height))?
+            .checked_mul(4)?;
+        usize::try_from(bytes).ok()
+    }
+
+    /// Validate OCR result floats before any `as i32` cast. NaN/Infinity,
+    /// zero/negative dimensions, i32 overflow and rectangles outside the OCR
+    /// input frame are rejected (the individual word is skipped).
+    fn checked_ocr_bounds(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<crate::protocol::Rect> {
+        if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+        // Check the original sign as well: a small negative coordinate could
+        // round to -0.0 and otherwise slip through `x < 0.0`.
+        if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let (x, y, width, height) = (
+            f64::from(x.round()),
+            f64::from(y.round()),
+            f64::from(width.round()),
+            f64::from(height.round()),
+        );
+        if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        if x > f64::from(i32::MAX)
+            || y > f64::from(i32::MAX)
+            || width > f64::from(i32::MAX)
+            || height > f64::from(i32::MAX)
         {
             return None;
         }
-        let width = x1 - x0;
-        let height = y1 - y0;
+        let (x, y, width, height) = (x as i32, y as i32, width as i32, height as i32);
+        let right = i64::from(x) + i64::from(width);
+        let bottom = i64::from(y) + i64::from(height);
+        if right > i64::from(frame_width) || bottom > i64::from(frame_height) {
+            return None;
+        }
+        Some(crate::protocol::Rect { x, y, width, height })
+    }
+
+    /// Trim only for the emptiness check; legal non-empty text is returned
+    /// byte-for-byte unchanged. Controls and lossy U+FFFD are rejected.
+    fn normalized_ocr_text(text: &str) -> Option<String> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        if text
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\u{FFFD}')
+        {
+            return None;
+        }
+        Some(text.to_string())
+    }
+
+    /// Apply origin shifts with checked i64 arithmetic; a malformed word whose
+    /// shifted rect leaves i32 is dropped rather than overflowing in place.
+    fn shift_ocr_word_rects(words: &mut Vec<OcrWord>, shift_x: i64, shift_y: i64) {
+        words.retain_mut(|word| {
+            let Some(x) = i64::from(word.rect.x).checked_add(shift_x).and_then(|v| i32::try_from(v).ok()) else {
+                return false;
+            };
+            let Some(y) = i64::from(word.rect.y).checked_add(shift_y).and_then(|v| i32::try_from(v).ok()) else {
+                return false;
+            };
+            if x.checked_add(word.rect.width).is_none() || y.checked_add(word.rect.height).is_none() {
+                return false;
+            }
+            word.rect.x = x;
+            word.rect.y = y;
+            true
+        });
+    }
+
+    fn crop_frame_pixels(frame: &FramePixels, roi: crate::protocol::Rect) -> Option<FramePixels> {
+        let Some(frame_bytes) = checked_ocr_bgra_bytes(frame.width, frame.height) else {
+            return None;
+        };
+        if frame.bgra.len() < frame_bytes {
+            return None;
+        }
+        // i64: the union of an arbitrary ROI and the frame must never overflow
+        // in i32. Negative origins clip to zero exactly as before.
+        let left = i64::from(roi.x).max(0);
+        let top = i64::from(roi.y).max(0);
+        let right = (i64::from(roi.x) + i64::from(roi.width)).clamp(0, i64::from(frame.width));
+        let bottom = (i64::from(roi.y) + i64::from(roi.height)).clamp(0, i64::from(frame.height));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let width = (right - left) as u32;
+        let height = (bottom - top) as u32;
+        let Some(out_bytes) = checked_ocr_bgra_bytes(width, height) else {
+            return None;
+        };
+        let x0 = left as usize;
+        let y0 = top as usize;
         let stride = width as usize * 4;
-        let mut pixels = vec![0u8; stride * height as usize];
-        for row in 0..height {
-            let src = ((y0 + row) * frame.width + x0) as usize * 4;
-            let dst = row as usize * stride;
+        let mut pixels = vec![0u8; out_bytes];
+        for row in 0..height as usize {
+            let src = ((y0 + row) * frame.width as usize + x0) * 4;
+            let dst = row * stride;
             pixels[dst..dst + stride].copy_from_slice(&frame.bgra[src..src + stride]);
         }
         Some(FramePixels {
@@ -1585,10 +1686,9 @@ mod platform {
                     Vec::new()
                 }
             };
-            for word in &mut words {
-                word.rect.x += origin.0 + crop_origin.0;
-                word.rect.y += origin.1 + crop_origin.1;
-            }
+            let shift_x = i64::from(origin.0) + i64::from(crop_origin.0);
+            let shift_y = i64::from(origin.1) + i64::from(crop_origin.1);
+            shift_ocr_word_rects(&mut words, shift_x, shift_y);
             recognized_seq = seq;
             recognized_roi = hot_roi;
             shared.ocr_hot.store(Arc::new(OcrHot {
@@ -1611,18 +1711,22 @@ mod platform {
         roi: crate::protocol::Rect,
     ) -> Option<crate::protocol::Rect> {
         let mrect = shared.monitor_rect.lock().ok().and_then(|g| *g)?;
-        let x1 = (roi.x - mrect.x).max(0);
-        let y1 = (roi.y - mrect.y).max(0);
-        let x2 = (roi.x + roi.width - mrect.x).min(mrect.width);
-        let y2 = (roi.y + roi.height - mrect.y).min(mrect.height);
+        // i64 arithmetic: a malformed/extreme ROI must not overflow while it is
+        // clipped to the captured monitor (the old i32 math could panic).
+        let x1 = (i64::from(roi.x) - i64::from(mrect.x)).max(0);
+        let y1 = (i64::from(roi.y) - i64::from(mrect.y)).max(0);
+        let x2 = (i64::from(roi.x) + i64::from(roi.width) - i64::from(mrect.x))
+            .min(i64::from(mrect.width));
+        let y2 = (i64::from(roi.y) + i64::from(roi.height) - i64::from(mrect.y))
+            .min(i64::from(mrect.height));
         if x2 <= x1 || y2 <= y1 {
             return None;
         }
         Some(crate::protocol::Rect {
-            x: x1,
-            y: y1,
-            width: x2 - x1,
-            height: y2 - y1,
+            x: x1 as i32,
+            y: y1 as i32,
+            width: (x2 - x1) as i32,
+            height: (y2 - y1) as i32,
         })
     }
 
@@ -2081,18 +2185,18 @@ mod platform {
     }
 
     fn recognize_ocr(pixels: &FramePixels) -> Result<Vec<OcrWord>, String> {
+        let Some(input_bytes) = checked_ocr_bgra_bytes(pixels.width, pixels.height) else {
+            return Err("capture pixel buffer has invalid dimensions".into());
+        };
+        if pixels.bgra.len() < input_bytes {
+            return Err("capture pixel buffer has invalid dimensions".into());
+        }
         unsafe {
             if let Err(err) = RoInitialize(RO_INIT_MULTITHREADED) {
                 if err.code() != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
                     return Err(format!("WinRT initialization failed: {err}"));
                 }
             }
-        }
-        if pixels.width == 0
-            || pixels.height == 0
-            || pixels.bgra.len() < pixels.width as usize * pixels.height as usize * 4
-        {
-            return Err("capture pixel buffer has invalid dimensions".into());
         }
         // Pixel upload WITHOUT IMemoryBufferByteAccess (machine-level workaround):
         // the COM byte-access interface is broken on some Windows Insider builds
@@ -2102,7 +2206,7 @@ mod platform {
         let writer = windows::Storage::Streams::DataWriter::new()
             .map_err(|err| format!("OCR data writer creation failed: {err}"))?;
         writer
-            .WriteBytes(&pixels.bgra)
+            .WriteBytes(&pixels.bgra[..input_bytes])
             .map_err(|err| format!("OCR pixel upload failed: {err}"))?;
         let buffer = writer
             .DetachBuffer()
@@ -2147,18 +2251,24 @@ mod platform {
                 let bounds = word
                     .BoundingRect()
                     .map_err(|err| format!("OCR bounds unavailable: {err}"))?;
-                words.push(OcrWord {
-                    text: word
-                        .Text()
-                        .map_err(|err| format!("OCR text unavailable: {err}"))?
-                        .to_string_lossy(),
-                    rect: Rect {
-                        x: bounds.X.round() as i32,
-                        y: bounds.Y.round() as i32,
-                        width: bounds.Width.round() as i32,
-                        height: bounds.Height.round() as i32,
-                    },
-                });
+                let raw_text = word
+                    .Text()
+                    .map_err(|err| format!("OCR text unavailable: {err}"))?
+                    .to_string_lossy();
+                let Some(text) = normalized_ocr_text(&raw_text) else {
+                    continue;
+                };
+                let Some(rect) = checked_ocr_bounds(
+                    bounds.X,
+                    bounds.Y,
+                    bounds.Width,
+                    bounds.Height,
+                    pixels.width,
+                    pixels.height,
+                ) else {
+                    continue;
+                };
+                words.push(OcrWord { text, rect });
             }
         }
         Ok(words)
@@ -2323,6 +2433,99 @@ mod platform {
             assert_eq!(&out.bgra[0..8], &[4, 5, 6, 7, 8, 9, 10, 11]);
             assert_eq!(&out.bgra[8..16], &[16, 17, 18, 19, 20, 21, 22, 23]);
             assert!(crop_frame_pixels(&frame, Rect { x: 0, y: 0, width: 0, height: 1 }).is_none());
+        }
+
+        fn shared_for_ocr_roi(rect: Rect) -> CaptureShared {
+            CaptureShared {
+                meta: Mutex::new(None),
+                pixels: ArcSwapOption::from(None),
+                ocr_hot: ArcSwap::from_pointee(OcrHot::default()),
+                ocr_wanted: AtomicBool::new(false),
+                ocr_requested_roi: Mutex::new(None),
+                ocr_wake: std::sync::Condvar::new(),
+                ocr_wake_lock: Mutex::new(()),
+                frame_seq: AtomicU64::new(0),
+                last_observe_ms: AtomicU64::new(0),
+                monitor_rect: Mutex::new(Some(rect)),
+                monitor_handle: std::sync::atomic::AtomicIsize::new(0),
+            }
+        }
+
+        #[test]
+        fn round107_ocr_input_bytes_are_overflow_checked_and_small_buffers_fail_closed() {
+            assert_eq!(checked_ocr_bgra_bytes(0, 1), None);
+            assert_eq!(checked_ocr_bgra_bytes(1, 0), None);
+            assert_eq!(checked_ocr_bgra_bytes(1, 1), Some(4));
+            assert_eq!(checked_ocr_bgra_bytes(3840, 2160), Some(33_177_600));
+            assert_eq!(checked_ocr_bgra_bytes(u32::MAX, u32::MAX), None);
+            assert_eq!(checked_ocr_bgra_bytes(i32::MAX as u32 + 1, 1), None);
+            assert_eq!(checked_ocr_bgra_bytes(i32::MAX as u32, 1), Some((i32::MAX as usize) * 4));
+
+            let short = FramePixels { width: 4, height: 2, bgra: Arc::new(vec![0u8; 31]) };
+            assert!(crop_frame_pixels(&short, Rect { x: 0, y: 0, width: 4, height: 2 }).is_none());
+            assert!(recognize_ocr(&short).is_err());
+            let huge = FramePixels { width: u32::MAX, height: u32::MAX, bgra: Arc::new(Vec::new()) };
+            assert!(crop_frame_pixels(&huge, Rect { x: 0, y: 0, width: 1, height: 1 }).is_none());
+            assert!(recognize_ocr(&huge).is_err());
+
+            let bytes: Vec<u8> = (0..3 * 2 * 4).map(|b| b as u8).collect();
+            let frame = FramePixels { width: 3, height: 2, bgra: Arc::new(bytes) };
+            assert!(crop_frame_pixels(&frame, Rect { x: i32::MAX, y: 0, width: 1, height: 1 }).is_none());
+            assert!(crop_frame_pixels(&frame, Rect { x: i32::MIN, y: 0, width: 1, height: 1 }).is_none());
+            let all = crop_frame_pixels(&frame, Rect { x: -100, y: -100, width: i32::MAX, height: i32::MAX })
+                .expect("huge ROI clips to the full frame without panic");
+            assert_eq!((all.width, all.height), (3, 2));
+            assert_eq!(all.bgra.as_slice(), frame.bgra.as_slice());
+        }
+
+        #[test]
+        fn round107_ocr_bounds_reject_nonfinite_negative_overflow_and_out_of_frame() {
+            assert_eq!(checked_ocr_bounds(0.4, 1.6, 2.4, 3.5, 10, 10), Some(Rect { x: 0, y: 2, width: 2, height: 4 }));
+            assert_eq!(checked_ocr_bounds(0.0, 0.0, 10.0, 10.0, 10, 10), Some(Rect { x: 0, y: 0, width: 10, height: 10 }));
+            for (x, y, w, h) in [
+                (f32::NAN, 0.0, 1.0, 1.0), (0.0, f32::INFINITY, 1.0, 1.0),
+                (0.0, 0.0, f32::NEG_INFINITY, 1.0), (0.0, 0.0, 1.0, f32::NAN),
+                (-1.0, 0.0, 2.0, 2.0), (0.0, -1.0, 2.0, 2.0),
+                (1.0, 1.0, 0.0, 2.0), (1.0, 1.0, -2.0, 2.0),
+                (0.0, 0.0, 0.4, 1.0), (-0.4, 0.0, 1.0, 1.0), (0.0, -0.4, 1.0, 1.0), (9.0, 0.0, 2.0, 1.0), (0.0, 9.0, 1.0, 2.0),
+                (1e30, 0.0, 1.0, 1.0), (2_147_483_648.0, 0.0, 1.0, 1.0),
+            ] {
+                assert_eq!(checked_ocr_bounds(x, y, w, h, 10, 10), None, "{x},{y},{w},{h}");
+            }
+            assert_eq!(checked_ocr_bounds(0.0, 0.0, 1.0, 1.0, 0, 10), None);
+
+            assert_eq!(normalized_ocr_text("Hello-世界 123"), Some("Hello-世界 123".into()));
+            assert_eq!(normalized_ocr_text("  spaced  "), Some("  spaced  ".into()));
+            for bad in ["", "   \t\n", "a\nb", "a\u{0000}b", "\u{001b}[31m", "\u{FFFD}"] {
+                assert!(normalized_ocr_text(bad).is_none(), "text {bad:?}");
+            }
+        }
+
+        #[test]
+        fn round107_ocr_roi_mapping_and_word_shifts_are_checked_no_panic() {
+            let shared = shared_for_ocr_roi(Rect { x: -1920, y: 0, width: 3840, height: 1080 });
+            assert_eq!(
+                virtual_to_frame(&shared, Rect { x: -1920, y: 0, width: 3840, height: 1080 }),
+                Some(Rect { x: 0, y: 0, width: 3840, height: 1080 })
+            );
+            assert_eq!(
+                virtual_to_frame(&shared, Rect { x: 0, y: 100, width: 100, height: 200 }),
+                Some(Rect { x: 1920, y: 100, width: 100, height: 200 })
+            );
+            assert_eq!(virtual_to_frame(&shared, Rect { x: i32::MAX, y: 0, width: i32::MAX, height: 1 }), None);
+            assert_eq!(virtual_to_frame(&shared, Rect { x: i32::MIN, y: 0, width: -1, height: 1 }), None);
+            assert!(virtual_to_frame(&shared, Rect { x: -4000, y: -50, width: 100, height: 100 }).is_none());
+
+            let mut words = vec![
+                OcrWord { text: "ok".into(), rect: Rect { x: 10, y: 20, width: 5, height: 6 } },
+                OcrWord { text: "overflow".into(), rect: Rect { x: i32::MAX, y: 0, width: 1, height: 1 } },
+            ];
+            shift_ocr_word_rects(&mut words, 100, -5);
+            assert_eq!(words.len(), 1);
+            assert_eq!(words[0].rect, Rect { x: 110, y: 15, width: 5, height: 6 });
+            let mut right_overflow = vec![OcrWord { text: "r".into(), rect: Rect { x: i32::MAX - 2, y: 0, width: 10, height: 1 } }];
+            shift_ocr_word_rects(&mut right_overflow, 0, 0);
+            assert!(right_overflow.is_empty());
         }
     }
 }
