@@ -1210,7 +1210,10 @@ input:focus-visible,
   }
   .l1-spatial-pin { background: Highlight; color: HighlightText; box-shadow: none; forced-color-adjust: none; }
   .l1-spatial-toolbar button,
-  .l1-spatial-feedback button { color: ButtonText; text-shadow: none; }
+  .l1-spatial-feedback button,
+  .l1-spatial-style button,
+  .l1-spatial-style input { color: ButtonText; text-shadow: none; }
+  .l1-spatial-style { color: ButtonText; text-shadow: none; }
   .l1-table [contenteditable="true"][data-edit-state="editing"],
   .l1-table [contenteditable="true"]:focus {
     outline: 2px solid Highlight;
@@ -1492,6 +1495,111 @@ input:focus-visible,
   text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
 }
 .l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
+
+/* #156 F12 / PPT-style in-place property editor. Frameless optical chrome:
+   no panel fill, border, shadow or backdrop-filter; text follows APCA ink when
+   available and otherwise the host-polarity ink. Only whitelisted per-field
+   preview attributes/variables (written by host.js) are consumed here. */
+.l1-spatial-style {
+  position: absolute;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 6px;
+  max-width: calc(100vw - 8px);
+  padding: 2px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  white-space: nowrap;
+  pointer-events: auto;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .92);
+  font-size: 10px;
+  line-height: 1.25;
+  text-shadow: 0 0 8px rgba(var(--host-bg-rgb), .65), 0 0 12px var(--l1-apca-scrim);
+  box-sizing: border-box;
+}
+
+.l1-spatial-style-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: inherit;
+}
+
+.l1-spatial-style-label,
+.l1-spatial-style-readout {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .68);
+  font-size: 9px;
+  line-height: 1.2;
+}
+
+.l1-spatial-style-readout {
+  min-width: 2.3em;
+  font-variant-numeric: tabular-nums;
+}
+
+.l1-spatial-style-input {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: inherit;
+}
+
+.l1-spatial-style-input[type="range"] {
+  width: 38px;
+  height: 12px;
+  accent-color: rgb(var(--l1-accent-rgb));
+}
+
+.l1-spatial-style-input[type="color"] {
+  width: 18px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.l1-spatial-style button {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .86);
+  cursor: pointer;
+  text-shadow: inherit;
+}
+
+.l1-spatial-style button:hover { background: rgba(var(--l1-accent-rgb), .16); }
+.l1-spatial-style .l1-spatial-style-apply { color: rgb(var(--l1-accent-rgb)); font-weight: 600; }
+
+/* F12 live preview: whitelisted field -> node attribute -> CSS variable only.
+   Inline values are intentionally consumed via !important so layout_sync's
+   position/size writes cannot erase the local preview mid-edit; Esc restores
+   the exact captured previous attributes/variables in host.js. */
+.l1-component[data-spatial-style-color] {
+  --l1-apca-ink-rgb: var(--l1-style-color-rgb) !important;
+  --l1-ink-rgb: var(--l1-style-color-rgb) !important;
+}
+
+.l1-component[data-spatial-style-accent] {
+  --l1-accent-rgb: var(--l1-style-accent-rgb) !important;
+}
+
+.l1-component[data-spatial-style-font-size] { font-size: var(--l1-style-font-size) !important; }
+.l1-component[data-spatial-style-padding] { padding: var(--l1-style-padding) !important; }
+.l1-component[data-spatial-style-spacing] { letter-spacing: var(--l1-style-spacing) !important; }
+.l1-component[data-spatial-style-width] { width: var(--l1-style-width) !important; }
+.l1-component[data-spatial-style-height] { height: var(--l1-style-height) !important; }
+.l1-component[data-spatial-style-radius] {
+  border-radius: var(--l1-style-radius) !important;
+  overflow: clip;
+}
 
 /* #237 gate 6: frameless streaming first-frame skeleton (<300ms). Only
    low-alpha ink rows follow --l1-apca-ink-rgb; no opaque panel, border,

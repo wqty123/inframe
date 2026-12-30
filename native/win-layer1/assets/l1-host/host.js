@@ -4657,6 +4657,8 @@
   function mountComponent(rawComponent) {
     const component = normalizeComponent(rawComponent);
     if (!component.id) return;
+    if (typeof spatial !== 'undefined' && spatial.style && spatial.style.open && String(spatial.style.elementId) === String(component.id)
+      && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
     if (typeof abortSpatialGestures === 'function'
       && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     if (componentDrag && componentDrag.component && componentDrag.component.id === component.id) cancelComponentDrag();
@@ -4699,6 +4701,8 @@
 
   function removeComponent(id) {
     if (!id) return;
+    if (typeof spatial !== 'undefined' && spatial.style && spatial.style.open && String(spatial.style.elementId) === String(id)
+      && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
     if (typeof abortSpatialGestures === 'function'
       && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     if (componentDrag && componentDrag.component && String(componentDrag.component.id) === String(id)) cancelComponentDrag();
@@ -4717,6 +4721,7 @@
   }
 
   function clearComponents() {
+    if (typeof spatial !== 'undefined' && spatial.style && spatial.style.open && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
     if (componentDrag) cancelComponentDrag();
     if (inkState.blocks.length) inkDeactivate(true);
     // Release marquee/resize pointer capture and remove transient chrome before
@@ -4744,6 +4749,7 @@
   }
 
   function renderAll() {
+    if (typeof spatial !== 'undefined' && spatial.style && spatial.style.open && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
     if (componentDrag) cancelComponentDrag();
     if (inkState.blocks.length) inkDeactivate(true);
     if (typeof abortSpatialGestures === 'function'
@@ -5350,6 +5356,16 @@
     adjust: null,
     feedback: null,
     seq: 0,
+    // F12 / PPT-style in-place property editor state (issue #156). Nullable
+    // entries are created by spatialOpenStyle when a single element is edited.
+    style: {
+      open: false,
+      elementId: null,
+      original: null,
+      target: null,
+      node: null,
+      bar: null,
+    },
   };
   const SPATIAL_MIN_WIDTH = 48;
   const SPATIAL_MIN_HEIGHT = 32;
@@ -5414,7 +5430,7 @@
     };
   }
 
-  function spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations) {
+  function spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations, styleDiff) {
     const copyBounds = (bounds) => ({
       x: Number(bounds && bounds.x) || 0,
       y: Number(bounds && bounds.y) || 0,
@@ -5423,12 +5439,19 @@
     });
     const original = copyBounds(originalBounds);
     const target = copyBounds(targetBounds);
+    const normalizedStyleDiff = spatialStyleNormalizeDiff(styleDiff === undefined ? [] : styleDiff);
     return {
       elementId: String(elementId === undefined || elementId === null ? '' : elementId),
       originalBounds: original,
       targetBounds: target,
       transformDelta: spatialTransformDelta(original, target),
       annotations: (Array.isArray(annotations) ? annotations : []).map((entry, index) => ({ index: index, ...(entry || {}) })),
+      // F12 / PPT-style field diff travels with the same Enter patch as geometry
+      // and annotations so the coding agent receives one atomic source diff.
+      // Omit the key entirely for legacy patches with no style edits.
+      ...(Array.isArray(normalizedStyleDiff) && normalizedStyleDiff.length
+        ? { styleDiff: normalizedStyleDiff }
+        : {}),
     };
   }
 
@@ -5493,6 +5516,115 @@
       left: Math.max(4, Math.min(Math.max(4, width - 280), left)),
       top: Math.max(4, Math.min(Math.max(4, height - 32), top)),
     };
+  }
+  // ---- F12 / PPT-style property diff pure helpers (issue #156) ----
+  // Must mirror SPATIAL_STYLE_FIELDS / SPATIAL_STYLE_LIMITS in
+  // runtime/src/spatial-patch.ts. Only this closed whitelist can be styled;
+  // CSS text, selectors, URLs, expressions and arbitrary properties never
+  // cross the wire boundary.
+  const SPATIAL_STYLE_FIELDS = ['color', 'accent', 'fontSize', 'padding', 'spacing', 'width', 'height', 'radius'];
+  const SPATIAL_STYLE_LIMITS = {
+    fontSize: { min: 4, max: 512 },
+    padding: { min: 0, max: 512 },
+    spacing: { min: -512, max: 512 },
+    width: { min: 1, max: 8192 },
+    height: { min: 1, max: 8192 },
+    radius: { min: 0, max: 4096 },
+  };
+
+  function spatialStyleIsField(field) {
+    return typeof field === 'string' && SPATIAL_STYLE_FIELDS.indexOf(field) >= 0;
+  }
+
+  function spatialStyleColorToHex(value) {
+    if (Array.isArray(value) && value.length >= 3) {
+      const channels = value.slice(0, 3);
+      if (!channels.every((channel) => typeof channel === 'number' && Number.isFinite(channel) && channel >= 0 && channel <= 255)) return null;
+      return '#' + channels.map((channel) => Math.round(channel).toString(16).padStart(2, '0')).join('');
+    }
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (/^#[0-9a-fA-F]{3}$/.test(text)) {
+      return '#' + text.slice(1).split('').map((part) => part + part).join('').toLowerCase();
+    }
+    if (/^#[0-9a-fA-F]{6}$/.test(text)) return text.toLowerCase();
+    // Computed CSS colors arrive as rgb(...) / rgba(...); CSS vars arrive as
+    // the comma-separated triplet contract. Both parse strictly to #rrggbb.
+    const rgb = text.match(/^rgba?\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)(?:\s*,\s*[0-9]+(?:\.[0-9]+)?)?\s*\)$/i);
+    const triplet = text.match(/^([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)$/);
+    const match = rgb || triplet;
+    if (!match) return null;
+    const channels = [Number(match[1]), Number(match[2]), Number(match[3])];
+    if (!channels.every((channel) => Number.isFinite(channel) && channel >= 0 && channel <= 255)) return null;
+    return '#' + channels.map((channel) => Math.round(channel).toString(16).padStart(2, '0')).join('');
+  }
+
+  function spatialStyleRgbCsv(hex) {
+    const value = spatialStyleColorToHex(hex);
+    if (!value) return null;
+    return [
+      parseInt(value.slice(1, 3), 16),
+      parseInt(value.slice(3, 5), 16),
+      parseInt(value.slice(5, 7), 16),
+    ].join(', ');
+  }
+
+  function spatialStyleNormalizeValue(field, value) {
+    if (!spatialStyleIsField(field)) return null;
+    if (field === 'color' || field === 'accent') return spatialStyleColorToHex(value);
+    const limit = SPATIAL_STYLE_LIMITS[field];
+    let number = null;
+    if (typeof value === 'number') number = value;
+    else if (typeof value === 'string' && /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(value.trim())) number = Number(value.trim());
+    if (number === null || !Number.isFinite(number)) return null;
+    if (number < limit.min || number > limit.max) return null;
+    return Math.round(number * 1000) / 1000;
+  }
+
+  /** Validates + canonicalizes style diff entries; null on any invalid entry. */
+  function spatialStyleNormalizeDiff(entries) {
+    if (entries === undefined || entries === null) return [];
+    if (!Array.isArray(entries)) return null;
+    if (entries.length > SPATIAL_STYLE_FIELDS.length) return null;
+    const byField = {};
+    const seen = new Set();
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+      if (!spatialStyleIsField(entry.field) || seen.has(entry.field)) return null;
+      seen.add(entry.field);
+      const original = spatialStyleNormalizeValue(entry.field, entry.original);
+      const target = spatialStyleNormalizeValue(entry.field, entry.target);
+      if (original === null || target === null) return null;
+      if (original === target) continue;
+      byField[entry.field] = { field: entry.field, original: original, target: target };
+    }
+    const out = [];
+    for (const field of SPATIAL_STYLE_FIELDS) {
+      if (byField[field]) out.push(byField[field]);
+    }
+    return out;
+  }
+
+  function spatialStyleDeltaValue(field, value) {
+    if (field === 'color' || field === 'accent') return String(value);
+    return String(value) + 'px';
+  }
+
+  function spatialStyleDiffSummary(entries) {
+    const normalized = spatialStyleNormalizeDiff(entries);
+    if (normalized === null) return '';
+    return normalized.map((entry) => entry.field + ' ' + spatialStyleDeltaValue(entry.field, entry.original) + ' -> ' + spatialStyleDeltaValue(entry.field, entry.target)).join('; ');
+  }
+
+  function spatialStyleBarPlacement(union, viewportWidth, viewportHeight) {
+    const vw = Math.max(0, Number(viewportWidth) || 0);
+    const vh = Math.max(0, Number(viewportHeight) || 0);
+    const box = union || { x: 0, y: 0, width: 0, height: 0 };
+    const barWidth = Math.min(600, Math.max(240, vw - 8));
+    const left = Math.max(4, Math.min(Math.max(4, vw - barWidth - 4), Number(box.x) || 0));
+    let top = (Number(box.y) || 0) + (Number(box.height) || 0) + 8;
+    if (top + 36 > vh - 4) top = Math.max(4, (Number(box.y) || 0) - 36 - 8);
+    return { left: left, top: top, width: barWidth };
   }
   // </l1-spatial-pure>
 
@@ -5598,6 +5730,9 @@
     if (toolbar) positionSpatialToolbar(toolbar, union);
     positionSpatialPins();
     queueHitReport();
+    if (typeof positionSpatialStyleBar === 'function' && spatial.style && spatial.style.open && spatial.style.bar) {
+      positionSpatialStyleBar(spatial.style.bar, union);
+    }
   }
 
   function syncSpatialChrome() {
@@ -5689,9 +5824,29 @@
       if (spatial.annotating) {
         toolbar.appendChild(el('span', 'l1-spatial-hint', spatial.pins.length + ' pin' + (spatial.pins.length === 1 ? '' : 's') + ' - Enter to apply'));
       }
+      if (typeof spatialStyleIsOpen === 'function') {
+        const styleOpenNow = spatialStyleIsOpen();
+        const styleButton = el('button', 'l1-spatial-style-toggle' + (styleOpenNow ? ' is-active' : ''), styleOpenNow ? 'Style on' : 'Style F12');
+        styleButton.type = 'button';
+        styleButton.dataset.hitAction = 'spatial_style_toggle';
+        styleButton.setAttribute('aria-label', styleOpenNow ? 'Cancel F12 in-place style' : 'Open F12 in-place style');
+        styleButton.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          spatialToggleStyle();
+        });
+        toolbar.appendChild(styleButton);
+      }
     }
     selection.appendChild(toolbar);
     queueHitReport();
+    if (typeof spatialStyleIsOpen === 'function' && spatialStyleIsOpen() && spatial.style.elementId === [...spatial.selected][0]) {
+      const styleBar = spatialBuildStyleBar(union);
+      if (styleBar) {
+        selection.appendChild(styleBar);
+        queueHitReport();
+      }
+    }
   }
 
   function spatialSelectionChanged() {
@@ -5709,6 +5864,8 @@
       spatial.pins = [];
       spatial.annotating = false;
     }
+    if (spatial.style && spatial.style.open && spatial.style.elementId !== target
+      && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
     syncSpatialChrome();
     queueHitReport();
   }
@@ -5723,6 +5880,358 @@
     }
     spatial.selected = next;
     spatialSelectionChanged();
+  }
+
+  // -----------------------------------------------------------------------
+  // F12 / PPT-style in-place property micro-adjust (issue #156). The editor
+  // is a generic selected-element primitive: no component kind checks, no
+  // focus call and no popup. It only writes whitelisted CSS variables/data
+  // attributes on the selected component node for immediate local preview.
+  // -----------------------------------------------------------------------
+  const SPATIAL_STYLE_CONTROLS = [
+    { field: 'color', label: 'Ink', kind: 'color' },
+    { field: 'accent', label: 'Accent', kind: 'color' },
+    { field: 'fontSize', label: 'Font', kind: 'range', uiMax: 96, step: 1 },
+    { field: 'padding', label: 'Pad', kind: 'range', uiMax: 64, step: 1 },
+    { field: 'spacing', label: 'Space', kind: 'range', uiMax: 24, step: 0.5 },
+    { field: 'width', label: 'Width', kind: 'range', uiMax: 1600, step: 1 },
+    { field: 'height', label: 'Height', kind: 'range', uiMax: 900, step: 1 },
+    { field: 'radius', label: 'Radius', kind: 'range', uiMax: 64, step: 1 },
+  ];
+
+  function spatialStyleDataKey(field) {
+    return 'spatialStyle' + field.charAt(0).toUpperCase() + field.slice(1);
+  }
+
+  function spatialStyleCssVar(field) {
+    if (field === 'color' || field === 'accent') return '--l1-style-' + field + '-rgb';
+    return '--l1-style-' + field.replace(/[A-Z]/g, (letter) => '-' + letter.toLowerCase());
+  }
+
+  function spatialStyleCssValue(field, value) {
+    if (field === 'color' || field === 'accent') return spatialStyleRgbCsv(value);
+    return String(value) + 'px';
+  }
+
+  function spatialStyleReadout(field, value) {
+    if (field === 'color' || field === 'accent') return String(value);
+    return String(value) + 'px';
+  }
+
+  function spatialStyleGetCssVar(node, name) {
+    const style = node && node.style;
+    if (!style) return '';
+    try {
+      if (typeof style.getPropertyValue === 'function') return String(style.getPropertyValue(name) || '');
+      return String(style[name] || '');
+    } catch { return ''; }
+  }
+
+  function spatialStyleSetCssVar(node, name, value) {
+    const style = node && node.style;
+    if (!style) return;
+    try {
+      if (typeof style.setProperty === 'function') style.setProperty(name, value);
+      else style[name] = value;
+    } catch {}
+  }
+
+  function spatialStyleRemoveCssVar(node, name) {
+    const style = node && node.style;
+    if (!style) return;
+    try {
+      if (typeof style.removeProperty === 'function') style.removeProperty(name);
+      else delete style[name];
+    } catch {}
+  }
+
+  function spatialStyleState() {
+    if (!spatial.style || typeof spatial.style !== 'object') {
+      spatial.style = { open: false, elementId: null, original: null, target: null, node: null, bar: null, prior: null };
+    }
+    return spatial.style;
+  }
+
+  function spatialStyleIsOpen() {
+    const styleState = spatial && spatial.style;
+    return Boolean(styleState && styleState.open && styleState.elementId);
+  }
+
+  function spatialStyleReadValues(elementId) {
+    const node = spatialComponentNode(elementId);
+    let computed = null;
+    try {
+      if (node && window && typeof window.getComputedStyle === 'function') computed = window.getComputedStyle(node);
+    } catch {}
+    const readComputed = (name) => {
+      try {
+        const value = computed && computed[name];
+        return value === undefined || value === null ? null : value;
+      } catch { return null; }
+    };
+    const readVar = (name) => {
+      try {
+        return computed && typeof computed.getPropertyValue === 'function' ? String(computed.getPropertyValue(name) || '') : '';
+      } catch { return ''; }
+    };
+    const rect = node && typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+    const bounds = typeof spatialElementBounds === 'function' ? spatialElementBounds(elementId) : null;
+    const theme = (state && state.theme) || {};
+    const dpr = (window && Number(window.devicePixelRatio)) || 1;
+    const fallbackInk = String(theme.polarity || 'dark') === 'light' ? [22, 28, 38] : [242, 247, 255];
+    const color = spatialStyleColorToHex(readComputed('color'))
+      || spatialStyleColorToHex(readVar('--l1-apca-ink-rgb'))
+      || spatialStyleColorToHex(readVar('--l1-ink-rgb'))
+      || spatialStyleColorToHex(fallbackInk)
+      || '#000000';
+    const accent = spatialStyleColorToHex(readVar('--l1-accent-rgb'))
+      || spatialStyleColorToHex(theme.accentRgb)
+      || '#70c4ff';
+    const readNumber = (field, raw, fallback) => {
+      const candidate = typeof raw === 'string' ? raw.replace(/px$/i, '') : raw;
+      let value = candidate === null || candidate === undefined ? null : spatialStyleNormalizeValue(field, candidate);
+      if (value === null) value = spatialStyleNormalizeValue(field, fallback);
+      if (value === null) {
+        const limit = SPATIAL_STYLE_LIMITS[field];
+        value = Math.max(limit.min, Math.min(limit.max, Number(fallback) || limit.min));
+      }
+      return value;
+    };
+    const widthFallback = rect && Number(rect.width) > 0
+      ? rect.width
+      : (bounds ? bounds.width / dpr : 1);
+    const heightFallback = rect && Number(rect.height) > 0
+      ? rect.height
+      : (bounds ? bounds.height / dpr : 1);
+    return {
+      color: spatialStyleNormalizeValue('color', color) || '#000000',
+      accent: spatialStyleNormalizeValue('accent', accent) || '#70c4ff',
+      fontSize: readNumber('fontSize', readComputed('fontSize'), 14 * (Number(theme.fontScale) || 1)),
+      padding: readNumber('padding', readComputed('paddingTop'), 0),
+      spacing: readNumber('spacing', readComputed('letterSpacing'), 0),
+      width: readNumber('width', null, widthFallback),
+      height: readNumber('height', null, heightFallback),
+      radius: readNumber('radius', readComputed('borderTopLeftRadius'), 0),
+    };
+  }
+
+  function spatialStyleCapturePrior(node) {
+    const prior = {};
+    const dataset = node && node.dataset ? node.dataset : null;
+    for (const field of SPATIAL_STYLE_FIELDS) {
+      const key = spatialStyleDataKey(field);
+      const hasAttr = Boolean(dataset && Object.prototype.hasOwnProperty.call(dataset, key));
+      prior[field] = {
+        hasAttr: hasAttr,
+        attrValue: hasAttr ? String(dataset[key]) : '',
+        varValue: spatialStyleGetCssVar(node, spatialStyleCssVar(field)),
+      };
+    }
+    return prior;
+  }
+
+  function spatialStyleRestorePriorField(styleState, field) {
+    const node = styleState.node;
+    if (!node) return;
+    const prior = styleState.prior && styleState.prior[field];
+    if (!prior) return;
+    const dataset = node.dataset;
+    const key = spatialStyleDataKey(field);
+    if (dataset) {
+      if (prior.hasAttr) dataset[key] = prior.attrValue;
+      else { try { delete dataset[key]; } catch { dataset[key] = undefined; } }
+    }
+    if (prior.varValue) spatialStyleSetCssVar(node, spatialStyleCssVar(field), prior.varValue);
+    else spatialStyleRemoveCssVar(node, spatialStyleCssVar(field));
+  }
+
+  function spatialStylePreviewField(styleState, field, targetValue) {
+    const node = styleState.node;
+    if (!node) return;
+    const original = styleState.original ? styleState.original[field] : null;
+    if (original === targetValue) {
+      spatialStyleRestorePriorField(styleState, field);
+      return;
+    }
+    const dataset = node.dataset;
+    if (dataset) dataset[spatialStyleDataKey(field)] = '1';
+    spatialStyleSetCssVar(node, spatialStyleCssVar(field), spatialStyleCssValue(field, targetValue));
+  }
+
+  function spatialStylePendingDiff() {
+    const styleState = spatialStyleState();
+    if (!styleState.open || !styleState.original || !styleState.target) return [];
+    const entries = [];
+    for (const field of SPATIAL_STYLE_FIELDS) {
+      const original = styleState.original[field];
+      const target = styleState.target[field];
+      if (original !== target) entries.push({ field: field, original: original, target: target });
+    }
+    const normalized = spatialStyleNormalizeDiff(entries);
+    return Array.isArray(normalized) ? normalized : [];
+  }
+
+  function spatialStyleSet(field, value) {
+    if (!spatialStyleIsOpen()) return false;
+    const normalized = spatialStyleNormalizeValue(field, value);
+    if (normalized === null) return false;
+    const styleState = spatialStyleState();
+    styleState.target[field] = normalized;
+    spatialStylePreviewField(styleState, field, normalized);
+    queueHitReport();
+    return true;
+  }
+
+  function spatialStyleStateSnapshot() {
+    const styleState = spatialStyleState();
+    const styleDiff = spatialStylePendingDiff();
+    return {
+      open: Boolean(styleState.open),
+      elementId: styleState.open ? styleState.elementId : null,
+      original: styleState.open && styleState.original ? { ...styleState.original } : null,
+      target: styleState.open && styleState.target ? { ...styleState.target } : null,
+      styleDiff: styleDiff.map((entry) => ({ ...entry })),
+      summary: spatialStyleDiffSummary(styleDiff),
+    };
+  }
+
+  function spatialOpenStyle(elementId) {
+    if (!spatial.active) return false;
+    let id = elementId === undefined || elementId === null ? '' : String(elementId);
+    if (!id) id = spatial.selected.size === 1 ? [...spatial.selected][0] : '';
+    if (!id || !state.components.has(id)) return false;
+    if (spatial.selected.size !== 1 || !spatial.selected.has(id)) spatialSetSelection([id], 'replace');
+    const node = spatialComponentNode(id);
+    if (!node) return false;
+    if (spatialStyleIsOpen()) {
+      if (spatial.style.elementId === id) return true;
+      spatialCancelStyle(true);
+    }
+    const styleState = spatialStyleState();
+    const original = spatialStyleReadValues(id);
+    styleState.open = true;
+    styleState.elementId = id;
+    styleState.original = original;
+    styleState.target = { ...original };
+    styleState.prior = spatialStyleCapturePrior(node);
+    styleState.node = node;
+    styleState.bar = null;
+    syncSpatialChrome();
+    queueHitReport();
+    return true;
+  }
+
+  function spatialCancelStyle(skipSync) {
+    const styleState = spatialStyleState();
+    if (!styleState.open) return false;
+    for (const field of SPATIAL_STYLE_FIELDS) spatialStyleRestorePriorField(styleState, field);
+    styleState.open = false;
+    styleState.elementId = null;
+    styleState.original = null;
+    styleState.target = null;
+    styleState.prior = null;
+    styleState.node = null;
+    styleState.bar = null;
+    if (!skipSync && typeof syncSpatialChrome === 'function') syncSpatialChrome();
+    queueHitReport();
+    return true;
+  }
+
+  function spatialStyleCloseCommitted() {
+    const styleState = spatialStyleState();
+    if (!styleState.open) return false;
+    // Keep the live preview DOM values after a successful Enter. A later paint
+    // or layout_sync may replace the node; the coding agent now owns the diff.
+    styleState.open = false;
+    styleState.elementId = null;
+    styleState.original = null;
+    styleState.target = null;
+    styleState.prior = null;
+    styleState.node = null;
+    styleState.bar = null;
+    return true;
+  }
+
+  function spatialToggleStyle() {
+    if (spatialStyleIsOpen()) { spatialCancelStyle(); return false; }
+    return spatialOpenStyle();
+  }
+
+  function positionSpatialStyleBar(bar, union) {
+    if (!bar || !bar.style) return;
+    const placement = spatialStyleBarPlacement(union, window.innerWidth, window.innerHeight);
+    bar.style.left = placement.left + 'px';
+    bar.style.top = placement.top + 'px';
+    bar.style.width = placement.width + 'px';
+  }
+
+  function spatialBuildStyleBar(union) {
+    const styleState = spatialStyleState();
+    const id = styleState.elementId;
+    const target = styleState.target || {};
+    const wrap = el('div', 'l1-spatial-style');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', 'F12 in-place style. Enter applies, Esc reverts.');
+    wrap.title = 'F12 style · Enter apply · Esc revert';
+    wrap.dataset.spatialStyleFor = String(id);
+    positionSpatialStyleBar(wrap, union);
+    for (const config of SPATIAL_STYLE_CONTROLS) {
+      const field = config.field;
+      const value = target[field];
+      const label = el('label', 'l1-spatial-style-control');
+      label.title = field;
+      const caption = el('span', 'l1-spatial-style-label', config.label);
+      const input = el('input', 'l1-spatial-style-input');
+      if (config.kind === 'color') input.type = 'color';
+      else input.type = 'range';
+      if (config.kind === 'range') {
+        const limit = SPATIAL_STYLE_LIMITS[field];
+        input.min = String(limit.min);
+        input.max = String(Math.min(limit.max, Math.max(config.uiMax, Math.ceil(Number(value) || 0))));
+        input.step = String(config.step || 1);
+      }
+      input.value = String(value);
+      input.dataset.spatialStyleField = field;
+      input.dataset.hitAction = 'spatial_style_field';
+      input.setAttribute('aria-label', config.label + ' (' + field + ')');
+      const readout = el('span', 'l1-spatial-style-readout', spatialStyleReadout(field, value));
+      input.addEventListener('input', (event) => {
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+        if (spatialStyleSet(field, input.value)) {
+          const current = spatialStyleState().target;
+          if (current && current[field] !== undefined) readout.textContent = spatialStyleReadout(field, current[field]);
+        } else {
+          const current = spatialStyleState().target;
+          if (current && current[field] !== undefined) input.value = String(current[field]);
+        }
+      });
+      label.appendChild(caption);
+      label.appendChild(input);
+      label.appendChild(readout);
+      wrap.appendChild(label);
+    }
+    const applyButton = el('button', 'l1-spatial-style-apply', 'Apply ↵');
+    applyButton.type = 'button';
+    applyButton.dataset.hitAction = 'spatial_style_commit';
+    applyButton.setAttribute('aria-label', 'Apply style diff (Enter)');
+    applyButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      compileSpatialAnnotations();
+    });
+    const cancelButton = el('button', 'l1-spatial-style-cancel', 'Esc');
+    cancelButton.type = 'button';
+    cancelButton.dataset.hitAction = 'spatial_style_cancel';
+    cancelButton.setAttribute('aria-label', 'Revert in-place style (Esc)');
+    cancelButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      spatialCancelStyle();
+    });
+    wrap.appendChild(applyButton);
+    wrap.appendChild(cancelButton);
+    styleState.bar = wrap;
+    return wrap;
   }
 
   function spatialSetAnnotating(active) {
@@ -5749,12 +6258,33 @@
   }
 
   function compileSpatialAnnotations() {
-    if (!spatial.pins.length) return null;
-    const elementId = spatial.pinTargetId || spatial.pins[0].elementId;
-    const component = state.components.get(elementId);
+    const styleOpen = typeof spatialStyleIsOpen === 'function' && spatialStyleIsOpen();
+    const styleDiff = styleOpen && typeof spatialStylePendingDiff === 'function' ? spatialStylePendingDiff() : [];
+    if (!spatial.pins.length && styleDiff.length === 0) return null;
+    const elementId = spatial.pinTargetId
+      || (styleOpen && spatial.style ? spatial.style.elementId : null)
+      || (spatial.pins[0] && spatial.pins[0].elementId);
+    const component = elementId ? state.components.get(elementId) : null;
     if (!component) return null;
-    const targetBounds = spatialElementBounds(elementId);
+    let targetBounds = spatialElementBounds(elementId);
     if (!targetBounds) return null;
+    // Width/height style edits are also geometric: measure the previewed node
+    // so the single Enter patch carries matching transformDelta + styleDiff.
+    if (styleOpen && styleDiff.some((entry) => entry.field === 'width' || entry.field === 'height')) {
+      const node = spatialComponentNode(elementId);
+      if (node && typeof node.getBoundingClientRect === 'function') {
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const dpr = Number(window.devicePixelRatio) || 1;
+          targetBounds = {
+            x: Math.round(rect.x * dpr * 1000) / 1000,
+            y: Math.round(rect.y * dpr * 1000) / 1000,
+            width: Math.round(rect.width * dpr * 1000) / 1000,
+            height: Math.round(rect.height * dpr * 1000) / 1000,
+          };
+        }
+      }
+    }
     const originalBounds = spatial.baseline.get(elementId) || targetBounds;
     const annotations = spatial.pins.map((pin, index) => {
       const nx = clamp(Number(pin.nx) || 0, 0, 1);
@@ -5771,10 +6301,11 @@
         py: Math.round((targetBounds.y + ny * targetBounds.height) * 1000) / 1000,
       };
     });
-    const patch = spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations);
+    const patch = spatialCompileAnnotationPatch(elementId, originalBounds, targetBounds, annotations, styleDiff);
     spatial.pins = [];
     spatial.annotating = false;
     spatial.baseline.set(elementId, targetBounds);
+    if (styleOpen && typeof spatialStyleCloseCommitted === 'function') spatialStyleCloseCommitted();
     syncSpatialChrome();
     sendSpatialEvent('spatial_patch', elementId, patch);
     return patch;
@@ -6236,10 +6767,18 @@
   function spatialHandleKey(key) {
     const name = String(key || '').toLowerCase();
     if (name === 'esc') { return spatialHandleKey('escape'); }
+    if (name === 'f12') {
+      if (spatial.active && spatial.selected.size === 1 && typeof spatialToggleStyle === 'function') {
+        spatialToggleStyle();
+        return true;
+      }
+      return false;
+    }
     if (name === 'escape') {
       if (spatial.marquee) { finishSpatialMarquee(false); return true; }
       if (spatial.resize) { finishSpatialResize(false); return true; }
       if (spatial.adjust) { finishSpatialAdjust(false); return true; }
+      if (spatial.style && spatial.style.open && typeof spatialCancelStyle === 'function') { spatialCancelStyle(); return true; }
       if (spatial.feedback) { spatialCloseFeedback(); return true; }
       if (spatial.annotating) { spatial.annotating = false; syncSpatialChrome(); return true; }
       if (spatial.pins.length) { spatial.pins = []; syncSpatialChrome(); return true; }
@@ -6248,7 +6787,7 @@
       return false;
     }
     if (name === 'enter' || name === 'return') {
-      if (spatial.pins.length) { compileSpatialAnnotations(); return true; }
+      if (spatial.pins.length || (spatial.style && spatial.style.open)) { compileSpatialAnnotations(); return true; }
       return false;
     }
     if (name === 'delete' || name === 'backspace') {
@@ -6262,18 +6801,26 @@
     if (componentDrag) return;
     if (activeChartScrubCancel) return;
     const target = event.target instanceof Element ? event.target : null;
-    if (target && target.closest('input, textarea, [contenteditable="true"]')) return;
     const key = String(event.key || '').toLowerCase();
+    if ((key === 'f12' || String(event.code || '').toLowerCase() === 'f12')
+      && spatial.active && spatial.selected.size === 1 && typeof spatialToggleStyle === 'function') {
+      if (event.cancelable) event.preventDefault();
+      spatialToggleStyle();
+      return;
+    }
+    const inStyleBar = target && typeof target.closest === 'function' ? Boolean(target.closest('.l1-spatial-style')) : false;
+    if (!inStyleBar && target && target.closest('input, textarea, [contenteditable="true"]')) return;
     if (key === 'escape') {
       if (spatialHandleKey('escape') && event.cancelable) event.preventDefault();
       return;
     }
-    if ((key === 'enter' || key === 'return') && spatial.pins.length) {
+    const styleOpen = Boolean(spatial.style && spatial.style.open);
+    if ((key === 'enter' || key === 'return') && (spatial.pins.length || styleOpen)) {
       if (event.cancelable) event.preventDefault();
       compileSpatialAnnotations();
       return;
     }
-    if ((key === 'delete' || key === 'backspace') && spatial.selected.size) {
+    if (!inStyleBar && (key === 'delete' || key === 'backspace') && spatial.selected.size) {
       if (event.cancelable) event.preventDefault();
       spatialDeleteSelection();
     }
@@ -6367,6 +6914,7 @@
   function spatialSetActive(active, options = {}) {
     const next = Boolean(active);
     if (!next) {
+      if (spatial.style && spatial.style.open && typeof spatialCancelStyle === 'function') spatialCancelStyle(true);
       if (spatial.marquee) finishSpatialMarquee(false);
       if (spatial.resize) finishSpatialResize(false);
       if (spatial.adjust) finishSpatialAdjust(false);
@@ -6946,6 +7494,15 @@
       case 'spatial_annotate':
         spatialSetAnnotating(message.active !== false);
         break;
+      case 'spatial_style': {
+        const styleAction = String(message.action ?? 'open').toLowerCase();
+        if (styleAction === 'cancel' || styleAction === 'close' || message.active === false) spatialCancelStyle();
+        else if (styleAction === 'commit' || styleAction === 'apply') compileSpatialAnnotations();
+        else if (styleAction === 'toggle') spatialToggleStyle();
+        else if (styleAction === 'set') spatialStyleSet(String(message.field ?? ''), message.value);
+        else spatialOpenStyle(message.elementId !== undefined ? message.elementId : (message.id !== undefined ? message.id : undefined));
+        break;
+      }
       case 'theme':
         applyTheme(message.theme ?? message, { rerender: true });
         break;
@@ -7121,12 +7678,22 @@
       annotate: (active) => spatialSetAnnotating(active !== false),
       addPin: (clientX, clientY) => spatialAddPin(clientX, clientY),
       compile: () => compileSpatialAnnotations(),
+      style: {
+        open: (elementId) => spatialOpenStyle(elementId),
+        toggle: () => spatialToggleStyle(),
+        commit: () => compileSpatialAnnotations(),
+        cancel: () => spatialCancelStyle(),
+        close: () => spatialCancelStyle(),
+        set: (field, value) => spatialStyleSet(field, value),
+        state: () => spatialStyleStateSnapshot(),
+      },
       state: () => ({
         active: spatial.active,
         selected: [...spatial.selected],
         annotating: spatial.annotating,
         pins: spatial.pins.map((pin) => ({ ...pin })),
         hasFeedback: Boolean(spatial.feedback),
+        style: spatialStyleStateSnapshot(),
       }),
     },
   };
