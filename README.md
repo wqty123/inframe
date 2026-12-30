@@ -6,7 +6,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 文档阅读、图解、表格、测验、原地翻译、游戏辅助等场景只作为验证通用原语的 **testbeds**，不是产品边界；不同场景必须从同一组原语自然涌现，不新增场景特化 hack。
 
-当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，放在最后执行）。
+当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，将以独立改名 PR 执行；GitHub 仓库 slug 的远端改名需用户最终确认）。
 
 ---
 
@@ -30,7 +30,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-## 实现状态盘点（当前主线 `devin/1797608155-post-merge-continuation`）
+## 实现状态盘点（当前主线 `main`）
 
 > 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未实现 / 待真机验收」。
 
