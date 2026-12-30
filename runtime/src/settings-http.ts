@@ -1,7 +1,11 @@
+import { existsSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   INFRAME_SETTINGS_ENV_KEYS,
   SettingsValidationError,
+  markCliPermissionModeEnv,
   type InframeSettingKey,
   type InframeSettingsSnapshot,
   type InframeSettingsStore,
@@ -132,7 +136,7 @@ export function settingsEnvWithCliPermissionMode(
   cliPermissionMode: string | undefined,
 ): NodeJS.ProcessEnv {
   if (cliPermissionMode === undefined) return env;
-  return { ...env, [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: cliPermissionMode };
+  return markCliPermissionModeEnv(env, cliPermissionMode);
 }
 
 const SETTINGS_BODY_LIMIT_BYTES = 16 * 1024;
@@ -195,6 +199,8 @@ export interface InframeSettingsApiResponse {
   readonly persisted: InframeSettingsSnapshot['persisted'];
   readonly sources: InframeSettingsSnapshot['sources'];
   readonly envOverrides: InframeSettingsSnapshot['envOverrides'];
+  readonly cliLockedFields: InframeSettingsSnapshot['cliLockedFields'];
+  readonly mcpPort: InframeSettingsSnapshot['mcpPort'];
   readonly httpPortSource: InframeSettingsSnapshot['httpPortSource'];
   readonly envPriority: InframeSettingsSnapshot['envPriority'];
   readonly loadStatus: InframeSettingsSnapshot['loadStatus'];
@@ -258,6 +264,8 @@ async function buildSettingsApiResponse(
     persisted: snapshot.persisted,
     sources: snapshot.sources,
     envOverrides: snapshot.envOverrides,
+    cliLockedFields: snapshot.cliLockedFields,
+    mcpPort: snapshot.mcpPort,
     httpPortSource: snapshot.httpPortSource,
     envPriority: snapshot.envPriority,
     loadStatus: snapshot.loadStatus,
@@ -369,9 +377,35 @@ export async function handleInframeSettingsRequest(
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const method = (req.method ?? 'GET').toUpperCase();
-  if (url.pathname === '/settings') {
+  if (url.pathname === '/settings' || url.pathname === '/') {
+    if (method !== 'GET' && method !== 'HEAD') { methodNotAllowed(res, 'GET'); return; }
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else writeSettingsHtml(res);
+    return;
+  }
+  if (url.pathname === '/api/status') {
     if (method !== 'GET') { methodNotAllowed(res, 'GET'); return; }
-    writeSettingsHtml(res);
+    const response = await buildSettingsApiResponse(context);
+    const lastSla = response.status.recentSla.at(-1)?.elapsedMs ?? null;
+    const connected = response.status.daemon.health === 'active';
+    writeSettingsJson(res, 200, {
+      ok: true,
+      winLayer1: { connected, detail: response.status.daemon.detail ?? response.status.daemon.state },
+      activeOverlays: response.status.activeOverlays ?? 0,
+      recentSlaLatencyMs: lastSla,
+      auth: { authenticated: true, status: response.mcp.auth.mode },
+      mcp: {
+        endpoint: response.mcp.endpoint,
+        transport: response.mcp.transport,
+        primitives: response.mcp.readOnlyStatus.primitives.names,
+        auth: { mode: response.mcp.auth.mode, tokenRequired: response.mcp.auth.tokenRequired },
+        clientConfig: response.mcp.clientConfig,
+      },
+      mcpEndpoint: response.mcp.endpoint,
+      sampledAt: response.status.sampledAt,
+    });
     return;
   }
   if (url.pathname !== '/api/settings') {
@@ -382,8 +416,8 @@ export async function handleInframeSettingsRequest(
     writeSettingsJson(res, 200, await buildSettingsApiResponse(context));
     return;
   }
-  if (method !== 'POST') {
-    methodNotAllowed(res, 'GET, POST');
+  if (method !== 'POST' && method !== 'PUT') {
+    methodNotAllowed(res, 'GET, POST, PUT');
     return;
   }
   const contentTypeHeader = req.headers['content-type'];
@@ -434,115 +468,17 @@ export async function handleInframeSettingsRequest(
   writeSettingsJson(res, 200, await buildSettingsApiResponse(context, updatedSnapshot));
 }
 
-export const SETTINGS_PAGE_HTML = [
-  "<!doctype html>",
-  "<html lang=\"zh-CN\">",
-  "<head>",
-  "<meta charset=\"utf-8\">",
-  "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-  "<title>inframe 设置 / Settings</title>",
-  "<style>",
-  ":root{color-scheme:light dark;--bg:#f6f7f9;--panel:#fff;--text:#1c2430;--muted:#5c6b7a;--border:#d8dee6;--accent:#2563eb;--ok:#15803d;--warn:#b45309;--err:#b91c1c}",
-  "@media(prefers-color-scheme:dark){:root{--bg:#11161d;--panel:#19212b;--text:#e7edf4;--muted:#a0afbf;--border:#334155;--accent:#60a5fa;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}}",
-  "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif}",
-  "main{max-width:980px;margin:0 auto;padding:24px 16px 48px}header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:16px}",
-  "h1{font-size:22px;margin:0}.pill{font-size:12px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:4px 10px}",
-  ".panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px 18px;margin:14px 0;box-shadow:0 1px 2px rgba(0,0,0,.04)}",
-  "h2{font-size:15px;margin:0 0 10px}.hint{color:var(--muted);font-size:12px;margin:4px 0 12px}",
-  ".row{display:flex;gap:12px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--border)}.row:first-of-type{border-top:0}",
-  ".row label{flex:1;cursor:pointer}.row small{display:block;color:var(--muted)}",
-  "input[type=checkbox]{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}select,input[type=text],input[type=number]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 9px;font:inherit;min-width:180px}",
-  ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.kv{border:1px solid var(--border);border-radius:10px;padding:10px 12px;min-width:0}",
-  ".kv .k{color:var(--muted);font-size:12px}.kv .v{font-weight:600;word-break:break-all}code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}",
-  "pre{white-space:pre-wrap;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;margin:8px 0;font-size:12px}",
-  "button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}button.secondary{background:transparent;color:var(--text);border:1px solid var(--border)}button:disabled{opacity:.55;cursor:default}",
-  "#save-status{font-weight:600}.status.ok{color:var(--ok)}.status.warn{color:var(--warn)}.status.err{color:var(--err)}",
-  "#sla-list{font-size:12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;color:var(--muted)}",
-  "footer{color:var(--muted);font-size:12px;margin-top:18px}",
-  "</style>",
-  "</head>",
-  "<body>",
-  "<main>",
-  "<header><div><h1>inframe 设置 / Settings</h1><div class=\"hint\">按需打开的本地设置页 · 仅绑定 127.0.0.1 · 不自动弹窗</div></div><span class=\"pill\" id=\"load-pill\">loading…</span></header>",
-  "<form id=\"settings-form\">",
-  "<section class=\"panel\" aria-labelledby=\"inputs-title\">",
-  "<h2 id=\"inputs-title\">输入流开关 / Input streams</h2>",
-  "<p class=\"hint\">改动会写入本地配置文件；支持热生效的字段会立即应用到活跃 runtime，其余字段标注为需下一次启动生效。环境变量存在时以环境变量为准（见页面底部来源提示）。</p>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"gazeEnabled\"><label for=\"gazeEnabled\">眼动输入 / Gaze input<small>webcam / EyeTrax 视线焦点。环境变量：INFRAME_GAZE</small></label></div>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"gazeSidecarEnabled\"><label for=\"gazeSidecarEnabled\">EyeTrax Sidecar / Gaze sidecar<small>本地 Python EyeTrax 进程。环境变量：INFRAME_GAZE_SIDECAR</small></label></div>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"reflexInkEnabled\"><label for=\"reflexInkEnabled\">反射墨迹 / Reflex ink<small>L0 glints 与认知提示。环境变量：INFRAME_REFLEX_INK</small></label></div>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"ambientTyping\"><label for=\"ambientTyping\">环境键盘输入 / Ambient typing<small>环境输入信号采集。环境变量：INFRAME_AMBIENT_TYPING</small></label></div>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"ambientMouse\"><label for=\"ambientMouse\">环境鼠标输入 / Ambient mouse<small>环境指针信号采集。环境变量：INFRAME_AMBIENT_MOUSE</small></label></div>",
-  "<div class=\"row\"><input type=\"checkbox\" id=\"ambientClick\"><label for=\"ambientClick\">环境点击输入 / Ambient click<small>环境点击信号采集。环境变量：INFRAME_AMBIENT_CLICK</small></label></div>",
-  "</section>",
-  "<section class=\"panel\" aria-labelledby=\"perm-title\">",
-  "<h2 id=\"perm-title\">权限与 MCP / Permissions &amp; MCP</h2>",
-  "<div class=\"grid\">",
-  "<div class=\"kv\"><div class=\"k\">权限模式 / Permission mode</div><div style=\"margin-top:6px\"><select id=\"permissionMode\"><option value=\"read_only\">read_only · 只读</option><option value=\"confirm_writes\">confirm_writes · 写前确认</option><option value=\"full_access\">full_access · 完全访问</option></select></div><small class=\"hint\">环境变量：INFRAME_PERMISSION_MODE</small></div>",
-  "<div class=\"kv\"><div class=\"k\">MCP HTTP 端口 / Port（只读）</div><div style=\"margin-top:6px\"><input type=\"number\" id=\"httpPort\" disabled></div><small class=\"hint\">由启动参数或 INFRAME_MCP_PORT 决定；修改需下一次启动生效。</small></div>",
-  "</div>",
-  "<div class=\"grid\" style=\"margin-top:12px\">",
-  "<div class=\"kv\"><div class=\"k\">MCP HTTP 端点 / Endpoint</div><div class=\"v\"><code id=\"mcp-endpoint\">—</code></div></div>",
-  "<div class=\"kv\"><div class=\"k\">鉴权状态 / Auth status</div><div class=\"v\" id=\"mcp-auth\">—</div></div>",
-  "<div class=\"kv\"><div class=\"k\">MCP 原语（只读） / Primitives</div><div class=\"v\" id=\"mcp-primitives\">—</div></div>",
-  "<div class=\"kv\"><div class=\"k\">Loopback 连接状态 / Loopback status</div><div class=\"v\" id=\"mcp-loopback\">—</div></div>",
-  "</div>",
-  "<div style=\"margin-top:12px\"><div class=\"k\" style=\"color:var(--muted);font-size:12px\">一键复制 MCP 客户端配置 / Copy config</div><pre id=\"mcp-config\">—</pre><button type=\"button\" class=\"secondary\" id=\"copy-mcp\">复制配置 / Copy</button></div>",
-  "</section>",
-  "<section class=\"panel\" aria-labelledby=\"health-title\">",
-  "<h2 id=\"health-title\">运行状态与近期 SLA / Health &amp; recent SLA</h2>",
-  "<div class=\"grid\">",
-  "<div class=\"kv\"><div class=\"k\">Daemon 健康状态 / Daemon health</div><div class=\"v\" id=\"daemon-status\">—</div></div>",
-  "<div class=\"kv\"><div class=\"k\">Active overlay 计数 / Overlays</div><div class=\"v\" id=\"active-overlays\">—</div></div>",
-  "</div>",
-  "<p class=\"hint\" style=\"margin-top:12px\">近期 SLA 指标（最多 8 条，内存快照，不触发额外 MCP 工具或 RPC）：</p>",
-  "<div id=\"sla-list\">—</div>",
-  "</section>",
-  "<div class=\"actions\"><button type=\"submit\" id=\"save-btn\">保存设置 / Save</button><button type=\"button\" class=\"secondary\" id=\"reload-btn\">刷新 / Reload</button><span id=\"save-status\" role=\"status\" aria-live=\"polite\"></span></div>",
-  "</form>",
-  "<section class=\"panel\"><h2>生效状态 / Effective state</h2><div id=\"applied-live-note\" class=\"hint\">—</div><div id=\"effective-note\" class=\"hint\">—</div><div id=\"env-note\" class=\"hint\">—</div><div id=\"file-note\" class=\"hint\">—</div></section>",
-  "<footer>提示：本页面不包含外部 CDN、不自动启动浏览器、不创建窗口或任务栏入口；请按需访问本机 URL。配置写入采用临时文件 + rename 原子替换。</footer>",
-  "</main>",
-  "<script>",
-  "(function(){",
-  "  'use strict';",
-  "  var FIELDS=['gazeEnabled','gazeSidecarEnabled','reflexInkEnabled','ambientTyping','ambientMouse','ambientClick'];",
-  "  var $=function(id){return document.getElementById(id);};",
-  "  var latest=null;",
-  "  var baseline={};",
-  "  function formValues(){var v={}; FIELDS.forEach(function(f){var el=$(f); if(el&&el.type==='checkbox')v[f]=el.checked;}); v.permissionMode=$('permissionMode').value; return v;}",
-  "  function setSaveStatus(text,kind){var el=$('save-status'); el.textContent=text||''; el.className='status '+(kind||'');}",
-  "  function formatSla(list){if(!list||!list.length)return '—'; return list.map(function(s){return s.tool+'  '+Number(s.elapsedMs).toFixed(1)+'ms  local='+(s.withinLocalSla?'ok':'over')+'  hard='+(s.withinHardSla?'ok':'over');}).join('\\n');}",
-  "  function renderStatus(status){status=status||{}; var d=status.daemon||{}; $('daemon-status').textContent=(d.health||'unknown')+' / '+(d.state||'unknown')+(d.detail?' · '+d.detail:''); $('active-overlays').textContent=status.activeOverlays==null?'—':String(status.activeOverlays); $('sla-list').textContent=formatSla(status.recentSla);}",
-  "  function renderMcpReadOnly(mcp){var ro=mcp&&mcp.readOnlyStatus; $('mcp-primitives').textContent=(ro&&ro.primitives)?(ro.primitives.count+' · '+(ro.primitives.names||[]).join(', ')+(ro.primitives.universalOnly?' · universal only':' · nonstandard')):'—'; $('mcp-loopback').textContent=(ro&&ro.loopback)?(ro.loopback.status+' · '+ro.loopback.host+(ro.loopback.loopbackOnly?' · loopback only':'')+' · tokenExposed='+String(ro.tokenExposed)):'—';}",
-  "  function render(data){",
-  "    latest=data; var s=data.settings||{};",
-  "    FIELDS.forEach(function(f){var el=$(f); if(el){el.checked=!!s[f]; el.title='source: '+((data.sources||{})[f]||'default');}});",
-  "    $('permissionMode').value=s.permissionMode||'confirm_writes';",
-  "    $('httpPort').value=s.httpPort==null?'':String(s.httpPort);",
-  "    $('mcp-endpoint').textContent=(data.mcp&&data.mcp.endpoint)||'—';",
-  "    $('mcp-auth').textContent=(data.mcp&&data.mcp.auth)?(data.mcp.auth.mode+(data.mcp.auth.tokenRequired?' · token':' · no token')+' · '+data.mcp.auth.detail):'—';",
-  "    renderMcpReadOnly(data.mcp);",
-  "    $('mcp-config').textContent=JSON.stringify((data.mcp&&data.mcp.clientConfig)||{},null,2);",
-  "    renderStatus(data.status);",
-  "    var live=Array.isArray(data.appliedLive)?data.appliedLive:[]; var restartFields=Array.isArray(data.restartRequiredFields)?data.restartRequiredFields:[];",
-  "    $('applied-live-note').textContent='已热生效字段 / Applied live: '+(live.length?live.join(', '):'无 / none');",
-  "    $('effective-note').textContent=restartFields.length?'需要下一次启动生效 / Restart required: '+restartFields.join(', '):'无需重启 / No restart required';",
-  "    $('env-note').textContent='环境变量锁定 / Env locked: '+((data.envLockedFields&&data.envLockedFields.length)?data.envLockedFields.join(', '):'无 / none')+' · 覆盖 / overrides: '+((data.envOverrides&&data.envOverrides.length)?data.envOverrides.join(', '):'无 / none')+'（优先级：'+(data.envPriority||'override')+'）';",
-  "    $('file-note').textContent='本地配置文件 / File: '+(data.filePath||'—')+'（'+(data.loadStatus||'missing')+'）';",
-  "    $('load-pill').textContent='loopback ready';",
-  "    baseline=formValues();",
-  "  }",
-  "  async function load(){try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(!r.ok)throw new Error(d.error||('HTTP '+r.status)); render(d); setSaveStatus('', '');}catch(e){setSaveStatus('读取失败 / Load failed: '+e.message,'err');}}",
-  "  async function refreshStatus(){if(document.hidden||!latest)return; try{var r=await fetch('/api/settings',{headers:{accept:'application/json'},cache:'no-store'}); var d=await r.json(); if(r.ok){latest=d; renderStatus(d.status); $('mcp-endpoint').textContent=(d.mcp&&d.mcp.endpoint)||'—'; renderMcpReadOnly(d.mcp);}}catch(_e){}}",
-  "  async function save(ev){ev.preventDefault(); var all=formValues(); var patch={}; Object.keys(all).forEach(function(k){if(all[k]!==baseline[k])patch[k]=all[k];}); if(Object.keys(patch).length===0){setSaveStatus('无更改 / No changes',''); return;} setSaveStatus('保存中…/ Saving…','warn'); try{var r=await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify(patch)}); var d=await r.json(); if(!r.ok){setSaveStatus('保存失败 / Save failed: '+(d.error||('HTTP '+r.status))+(d.issues?': '+d.issues.join('; '):''),'err'); return;} render(d); var live=Array.isArray(d.appliedLive)?d.appliedLive:[]; var restartFields=Array.isArray(d.restartRequiredFields)?d.restartRequiredFields:[]; setSaveStatus('已保存 / Saved'+(live.length?' · 已热生效 / applied live: '+live.join(', '):'')+(restartFields.length?' · 需重启 / restart required: '+restartFields.join(', '):' · 无需重启 / no restart required'),restartFields.length?'warn':'ok');}catch(e){setSaveStatus('保存失败 / Save failed: '+e.message,'err');}}",
-  "  async function copyConfig(){var text=$('mcp-config').textContent||''; try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text);}else{var ta=document.createElement('textarea'); ta.value=text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();} setSaveStatus('MCP 配置已复制 / Copied','ok');}catch(e){setSaveStatus('复制失败 / Copy failed: '+e.message,'err');}}",
-  "  $('settings-form').addEventListener('submit',save);",
-  "  $('reload-btn').addEventListener('click',load);",
-  "  $('copy-mcp').addEventListener('click',copyConfig);",
-  "  load(); setInterval(refreshStatus,5000);",
-  "})();",
-  "</script>",
-  "</body>",
-  "</html>",
-].join('\n');
+export function loadSettingsPageHtml(htmlPath?: string): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [
+    ...(htmlPath !== undefined ? [htmlPath] : []),
+    resolve(here, '../assets/settings-page.html'),
+    resolve(here, '../../assets/settings-page.html'),
+  ]) {
+    if (existsSync(candidate)) return readFileSync(candidate, 'utf8');
+  }
+  throw new Error('settings-page.html asset not found');
+}
+
+/** Slice 1 asset is the one settings UI served by the live runtime. */
+export const SETTINGS_PAGE_HTML = loadSettingsPageHtml();

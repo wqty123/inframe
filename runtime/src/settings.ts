@@ -36,6 +36,29 @@ export const INFRAME_SETTINGS_KEYS = [
 export type InframeSettingKey = typeof INFRAME_SETTINGS_KEYS[number];
 export type InframePermissionMode = PermissionMode;
 export type InframeSettingsEnvPriority = 'override' | 'default';
+
+/** Non-enumerable marker used to carry an explicit CLI lock without mutating the real env. */
+const CLI_PERMISSION_LOCK_KEY = Symbol.for('inframe.settings.cliPermissionMode');
+const PERMISSION_MODE_VALUES = ['read_only', 'confirm_writes', 'full_access'] as const;
+
+export function markCliPermissionModeEnv(
+  env: NodeJS.ProcessEnv,
+  cliPermissionMode: string,
+): NodeJS.ProcessEnv {
+  if (!(PERMISSION_MODE_VALUES as readonly string[]).includes(cliPermissionMode)) {
+    throw new RangeError(`invalid permission mode: ${cliPermissionMode}`);
+  }
+  const copy: NodeJS.ProcessEnv = { ...env, INFRAME_PERMISSION_MODE: cliPermissionMode };
+  Object.defineProperty(copy, CLI_PERMISSION_LOCK_KEY, { value: cliPermissionMode, enumerable: false });
+  return copy;
+}
+
+function cliPermissionLockFromEnv(env: NodeJS.ProcessEnv): InframePermissionMode | undefined {
+  const value = (env as unknown as Record<symbol, unknown>)[CLI_PERMISSION_LOCK_KEY];
+  return typeof value === 'string' && (PERMISSION_MODE_VALUES as readonly string[]).includes(value)
+    ? value as InframePermissionMode
+    : undefined;
+}
 export type InframeSettingSource = 'env' | 'file' | 'default';
 export type InframeSettingsLoadStatus = 'missing' | 'loaded' | 'invalid_fallback';
 
@@ -83,6 +106,11 @@ export interface InframeSettingsSnapshot {
   readonly restartRequiredFields: readonly InframeSettingKey[];
   /** Writable fields applied live through a registered runtime applier (never env-locked). */
   readonly appliedLiveFields: readonly InframeSettingKey[];
+  /** Fields locked by an explicit CLI option (currently only permissionMode). */
+  readonly cliLockedFields: readonly InframeSettingKey[];
+  /** Persisted MCP port (next startup); kept separate from the read-only effective httpPort. */
+  readonly mcpPort: number;
+  readonly mcpPortSource: 'file' | 'default';
 }
 
 export interface InframeSettingsStoreOptions {
@@ -95,6 +123,8 @@ export interface InframeSettingsStoreOptions {
   readonly httpPort?: number;
   /** Optional live-apply hook; see setLiveApplier() for the runtime-owned wiring seam. */
   readonly liveApplier?: InframeSettingsLiveApplier;
+  /** Explicit CLI lock; normally propagated via settingsEnvWithCliPermissionMode. */
+  readonly cliPermissionMode?: InframePermissionMode;
 }
 
 export class SettingsValidationError extends Error {
@@ -116,6 +146,8 @@ const persistedSettingsSchema = z.object({
   ambientMouse: z.boolean(),
   ambientClick: z.boolean(),
   permissionMode: permissionModeSchema,
+  // Optional to keep existing settings files readable; newly written files include it.
+  mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();
 
 const rawSettingsPatchSchema = z.object({
@@ -126,6 +158,7 @@ const rawSettingsPatchSchema = z.object({
   ambientMouse: z.boolean().optional(),
   ambientClick: z.boolean().optional(),
   permissionMode: permissionModeSchema.optional(),
+  mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();
 const settingsPatchSchema = rawSettingsPatchSchema.refine(
   (patch) => Object.keys(patch).length > 0,
@@ -189,7 +222,12 @@ function isSettingKey(key: string): key is InframeSettingKey {
   return (INFRAME_SETTINGS_KEYS as readonly string[]).includes(key);
 }
 
-function parsePersistedFile(raw: string): InframeWritableSettings {
+interface ParsedInframeSettingsFile {
+  readonly settings: InframeWritableSettings;
+  readonly mcpPort: number;
+}
+
+function parsePersistedFile(raw: string): ParsedInframeSettingsFile {
   let json: unknown;
   try {
     json = JSON.parse(raw);
@@ -198,23 +236,30 @@ function parsePersistedFile(raw: string): InframeWritableSettings {
   }
   const parsed = persistedSettingsSchema.safeParse(json);
   if (!parsed.success) throw new Error(`invalid settings schema: ${zodIssues(parsed.error).join('; ')}`);
-  const { version: _version, ...settings } = parsed.data;
-  return Object.freeze(settings);
+  const { version: _version, mcpPort, ...settings } = parsed.data;
+  return {
+    settings: Object.freeze(settings) as InframeWritableSettings,
+    mcpPort: mcpPort ?? DEFAULT_INFRAME_HTTP_PORT,
+  };
 }
 
-function serializePersistedSettings(settings: InframeWritableSettings): string {
-  return `${JSON.stringify({ version: INFRAME_SETTINGS_VERSION, ...settings }, null, 2)}\n`;
+function serializePersistedSettings(settings: InframeWritableSettings, mcpPort: number): string {
+  return `${JSON.stringify({ version: INFRAME_SETTINGS_VERSION, ...settings, mcpPort }, null, 2)}\n`;
 }
 
 /** temp + fsync + same-directory rename so readers never observe a partially written JSON file. */
-async function writeSettingsFileAtomically(filePath: string, settings: InframeWritableSettings): Promise<void> {
+async function writeSettingsFileAtomically(
+  filePath: string,
+  settings: InframeWritableSettings,
+  mcpPort: number = DEFAULT_INFRAME_HTTP_PORT,
+): Promise<void> {
   const directory = dirname(filePath);
   await mkdir(directory, { recursive: true });
   const tempPath = join(directory, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(tempPath, 'wx', 0o600);
-    await handle.writeFile(serializePersistedSettings(settings), 'utf8');
+    await handle.writeFile(serializePersistedSettings(settings, mcpPort), 'utf8');
     await handle.sync();
     await handle.close();
     handle = null;
@@ -238,6 +283,8 @@ export class InframeSettingsStore {
   readonly envPriority: InframeSettingsEnvPriority;
   private readonly env: NodeJS.ProcessEnv;
   private readonly envValues: Partial<InframeWritableSettings>;
+  private readonly cliPermissionLock: InframePermissionMode | undefined;
+  private mcpPortValue: number = DEFAULT_INFRAME_HTTP_PORT;
   private readonly configuredHttpPort: number;
   private readonly httpPortSource: 'env' | 'default' | 'option';
   private persisted: InframeWritableSettings;
@@ -255,6 +302,7 @@ export class InframeSettingsStore {
     this.env = options.env ?? process.env;
     this.envPriority = options.envPriority ?? 'override';
     this.filePath = options.filePath ?? resolveSettingsFilePath(this.env);
+    this.cliPermissionLock = options.cliPermissionMode ?? cliPermissionLockFromEnv(this.env);
     this.envValues = this.readEnvValues();
     const envPort = parsePort(this.env[INFRAME_SETTINGS_ENV_KEYS.httpPort]);
     if (options.httpPort !== undefined && Number.isInteger(options.httpPort) && options.httpPort >= 0 && options.httpPort <= 65535) {
@@ -322,9 +370,12 @@ export class InframeSettingsStore {
       const baseline: InframeWritableSettings = !this.hasFileValues && this.envPriority === 'default'
         ? this.effectiveWritableSettings()
         : this.persisted;
-      const next: InframeWritableSettings = Object.freeze({ ...baseline, ...patch });
-      await writeSettingsFileAtomically(this.filePath, next);
+      const { mcpPort, ...writablePatch } = patch;
+      const next: InframeWritableSettings = Object.freeze({ ...baseline, ...writablePatch });
+      const nextMcpPort = mcpPort ?? this.mcpPortValue;
+      await writeSettingsFileAtomically(this.filePath, next, nextMcpPort);
       this.persisted = next;
+      this.mcpPortValue = nextMcpPort;
       this.hasFileValues = true;
       this.loadStatus = 'loaded';
       this.loadError = null;
@@ -405,13 +456,16 @@ export class InframeSettingsStore {
       return;
     }
     try {
-      this.persisted = parsePersistedFile(raw);
+      const parsed = parsePersistedFile(raw);
+      this.persisted = parsed.settings;
+      this.mcpPortValue = parsed.mcpPort;
       this.hasFileValues = true;
       this.loadStatus = 'loaded';
       this.loadError = null;
     } catch (error) {
       // Fail closed: keep built-in defaults, never crash startup on a corrupt local file.
       this.persisted = DEFAULT_INFRAME_SETTINGS;
+      this.mcpPortValue = DEFAULT_INFRAME_HTTP_PORT;
       this.hasFileValues = false;
       this.loadStatus = 'invalid_fallback';
       this.loadError = error instanceof Error ? error.message : String(error);
@@ -422,7 +476,9 @@ export class InframeSettingsStore {
     const values: Record<InframeSettingKey, boolean | InframePermissionMode> = { ...DEFAULT_INFRAME_SETTINGS };
     for (const key of INFRAME_SETTINGS_KEYS) {
       const envValue = this.envValues[key];
-      if (this.envPriority === 'override' && envValue !== undefined) {
+      if (key === 'permissionMode' && this.cliPermissionLock !== undefined) {
+        values[key] = this.cliPermissionLock;
+      } else if (this.envPriority === 'override' && envValue !== undefined) {
         values[key] = envValue;
       } else if (this.hasFileValues) {
         values[key] = this.persisted[key];
@@ -439,7 +495,10 @@ export class InframeSettingsStore {
     const envOverrides: InframeSettingKey[] = [];
     for (const key of INFRAME_SETTINGS_KEYS) {
       const envValue = this.envValues[key];
-      if (this.envPriority === 'override' && envValue !== undefined) {
+      if (key === 'permissionMode' && this.cliPermissionLock !== undefined) {
+        sources[key] = 'env';
+        envOverrides.push(key);
+      } else if (this.envPriority === 'override' && envValue !== undefined) {
         sources[key] = 'env';
         envOverrides.push(key);
       } else if (this.hasFileValues) {
@@ -454,6 +513,7 @@ export class InframeSettingsStore {
     const restartRequiredFields = INFRAME_SETTINGS_KEYS.filter((key) => effective[key] !== this.appliedSettings[key]);
     const appliedLiveFields = INFRAME_SETTINGS_KEYS.filter((key) =>
       this.appliedLiveFieldSet.has(key) && !restartRequiredFields.includes(key));
+    const cliLockedFields: InframeSettingKey[] = this.cliPermissionLock !== undefined ? ['permissionMode'] : [];
     return Object.freeze({
       settings: Object.freeze({ ...effective, httpPort: this.configuredHttpPort }),
       persisted: this.persisted,
@@ -467,6 +527,9 @@ export class InframeSettingsStore {
       restartRequired: restartRequiredFields.length > 0,
       restartRequiredFields: Object.freeze(restartRequiredFields),
       appliedLiveFields: Object.freeze(appliedLiveFields),
+      cliLockedFields: Object.freeze(cliLockedFields),
+      mcpPort: this.mcpPortValue,
+      mcpPortSource: this.hasFileValues ? 'file' as const : 'default' as const,
     });
   }
 }
