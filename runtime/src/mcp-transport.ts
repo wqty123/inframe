@@ -1402,10 +1402,11 @@ async function actInLane(
   withPreview: boolean,
   nowTs: number | undefined,
   laneId: LaneId | undefined,
+  signal?: AbortSignal,
 ): Promise<void> {
   const laneKey = typeof laneId === 'number' ? String(laneId) : laneId?.trim();
   if (laneKey === undefined || laneKey.length === 0 || laneKey === DEFAULT_LANE_ID) {
-    await runtime.act(action, withPreview, nowTs);
+    await runtime.act(action, withPreview, nowTs, signal);
     return;
   }
   runtime.assertActive();
@@ -1567,6 +1568,7 @@ export async function runActionPipeline(
         options.withPreview ?? false,
         options.nowTs ?? Date.now(),
         laneId,
+        signal,
       ));
       if (signal?.aborted) throw abortSignalError(signal);
     } catch (error) {
@@ -1713,7 +1715,7 @@ async function actInLaneAbortable(
   void aborted.catch(() => undefined);
   try {
     await Promise.race([
-      actInLane(runtime, createDriverBackedAction(op, actionDriver), withPreview, nowTs, laneId),
+      actInLane(runtime, createDriverBackedAction(op, actionDriver), withPreview, nowTs, laneId, signal),
       aborted,
     ]);
     if (signal.aborted) throw abortSignalError(signal);
