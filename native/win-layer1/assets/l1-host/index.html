@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en" data-polarity="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="dark light">
+  <title>Inframe L1 Host</title>
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="./host.css">
+</head>
+<body>
+  <main id="l1-root" aria-live="polite"></main>
+  <!-- Lazy vendor loads (issue #112/#124): host.js injects
+       ./vendor/katex/katex.min.js and ./vendor/mermaid/mermaid.min.js on first
+       use so host_ready is not blocked by 3.5MB of synchronous vendor parse.
+       DOMPurify stays eager: sanitization must be available before the first
+       render payload is ever mounted. -->
+  <script src="./vendor/dompurify/purify.min.js" defer></script>
+  <script src="./host.js" defer></script>
+</body>
+</html>

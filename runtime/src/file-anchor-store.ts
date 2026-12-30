@@ -1,0 +1,784 @@
+/**
+ * Universal OS-layer file/document anchored persistence store (issue #237).
+ *
+ * Anchors persistent overlay/spatial/CoW state to an underlying document
+ * identity instead of an ephemeral session. Supports normalized Windows and
+ * POSIX paths, file:// URIs, optional content-hash identity fallback and
+ * optional page/locator metadata. No scenario-specific logic and no MCP
+ * primitive: this module is standalone and is not wired into index/bridge by
+ * this slice.
+ */
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, posix as posixPath, win32 as winPath } from 'node:path';
+
+export const FILE_ANCHOR_STORE_SCHEMA_VERSION = 1 as const;
+export const FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS = 256;
+export const FILE_ANCHOR_STORE_MAX_STATE_BYTES = 512 * 1024;
+export const FILE_ANCHOR_STORE_MAX_FILE_BYTES = 8 * 1024 * 1024;
+export const FILE_ANCHOR_LOCATOR_MAX_CHARS = 256;
+export const FILE_ANCHOR_CONTENT_HASH_MAX_CHARS = 128;
+
+const DRIVE_ABSOLUTE_RE = /^[A-Za-z]:[\\/]/;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/** Thrown for malformed anchor, state or store inputs; never for a corrupt on-disk file. */
+export class FileAnchorValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FileAnchorValidationError';
+  }
+}
+
+function invalid(message: string): never {
+  throw new FileAnchorValidationError(message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export type FileAnchorPlatform = 'win32' | 'posix';
+
+export interface FileAnchorInputObject {
+  /** Optional file:// URI (only the file: scheme is accepted). */
+  readonly uri?: string;
+  /** Optional absolute Windows (drive or UNC) or POSIX path. */
+  readonly path?: string;
+  /** Optional content hash used only as a move/rename fallback identity. */
+  readonly contentHash?: string;
+  /** Optional 1-based page number. */
+  readonly page?: number;
+  /** Optional non-empty locator metadata (e.g. a heading, block or text anchor). */
+  readonly locator?: string;
+}
+
+export type FileAnchorInput = string | FileAnchorInputObject;
+
+export interface ResolvedFileAnchor {
+  /** Stable canonical lookup key: platform + case-folded path + page/locator. Content hash is not in the key. */
+  readonly key: string;
+  readonly pathKey: string;
+  /** Display-oriented canonical path: '/' separators, resolved dot segments, uppercase Windows drive. */
+  readonly canonicalPath: string;
+  readonly platform: FileAnchorPlatform;
+  /** Attempted original path/uri when joined into a parseable canonical file:// URI. */
+  readonly fileUri: string;
+  readonly page?: number;
+  readonly locator?: string;
+  readonly contentHash?: string;
+}
+
+export type FileAnchorReference = FileAnchorInput | ResolvedFileAnchor;
+
+interface CanonicalPathParts {
+  readonly platform: FileAnchorPlatform;
+  readonly canonicalPath: string;
+  readonly pathKey: string;
+}
+
+interface ParsedFileUri {
+  readonly pathText: string;
+  readonly page?: number;
+  readonly locator?: string;
+}
+
+function decodePercent(value: string, label: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return invalid(`${label} contains invalid percent encoding`);
+  }
+}
+
+function normalizeFileAnchorPage(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    invalid('file anchor page must be a positive safe integer');
+  }
+  return value;
+}
+
+function normalizeFileAnchorLocator(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') invalid('file anchor locator must be a string');
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > FILE_ANCHOR_LOCATOR_MAX_CHARS) {
+    invalid(`file anchor locator must be non-empty and at most ${FILE_ANCHOR_LOCATOR_MAX_CHARS} characters`);
+  }
+  if (CONTROL_CHAR_RE.test(trimmed)) invalid('file anchor locator must not contain control characters');
+  return trimmed;
+}
+
+function normalizeFileAnchorContentHash(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') invalid('file anchor contentHash must be a string');
+  const canonical = value.trim().toLowerCase();
+  if (canonical.length === 0 || canonical.length > FILE_ANCHOR_CONTENT_HASH_MAX_CHARS
+    || !/^[a-z0-9][a-z0-9._:-]*$/.test(canonical)) {
+    invalid('file anchor contentHash must be 1-128 safe ASCII characters and start with a letter/digit');
+  }
+  return canonical;
+}
+
+function canonicalizeFileAnchorPath(raw: string, fromFileUri: boolean): CanonicalPathParts {
+  let text = raw.trim();
+  if (text.length === 0) invalid('file anchor path must not be empty');
+  if (CONTROL_CHAR_RE.test(text)) invalid('file anchor path must not contain control characters');
+  // Optional extended-length Windows prefix (\\?\C:\... or \\?\UNC\...).
+  if (text.startsWith('\\\\?\\')) {
+    const rest = text.slice(4);
+    text = /^UNC\\/i.test(rest) ? '\\\\' + rest.slice(4) : rest;
+  } else if (text.startsWith('//?/')) {
+    const rest = text.slice(4);
+    text = /^UNC\//i.test(rest) ? '//' + rest.slice(4) : rest;
+  }
+  // file:///C:/... paths arrive as /C:/...; only URI-sourced paths lose this slash.
+  if (fromFileUri && /^\/[A-Za-z]:[\\/]/.test(text)) text = text.slice(1);
+
+  if (DRIVE_ABSOLUTE_RE.test(text)) {
+    let canonical = winPath.normalize(text).replace(/\\/g, '/');
+    canonical = canonical.charAt(0).toUpperCase() + canonical.slice(1);
+    canonical = canonical.replace(/\/+$/, '');
+    if (/^[A-Za-z]:$/.test(canonical) || canonical.length < 4) {
+      invalid('file anchor path must name a file/document, not a Windows drive root');
+    }
+    return { platform: 'win32', canonicalPath: canonical, pathKey: canonical.toLowerCase() };
+  }
+  if (text.startsWith('\\\\') || text.startsWith('//')) {
+    let canonical = winPath.normalize(text).replace(/\\/g, '/');
+    canonical = canonical.replace(/\/+$/, '');
+    const parts = canonical.slice(2).split('/');
+    if (parts.length < 2 || !parts[0] || !parts[1]) {
+      invalid('file anchor UNC path must include a server and share');
+    }
+    return { platform: 'win32', canonicalPath: canonical, pathKey: canonical.toLowerCase() };
+  }
+  if (text.startsWith('/')) {
+    let canonical = posixPath.normalize(text).replace(/\/+$/, '');
+    if (canonical === '') canonical = '/';
+    if (canonical === '/') invalid('file anchor path must name a file/document, not the POSIX root');
+    return { platform: 'posix', canonicalPath: canonical, pathKey: canonical };
+  }
+  return invalid('file anchor path must be an absolute POSIX path, Windows drive path, or UNC path');
+}
+
+function fileUriForCanonicalPath(canonicalPath: string, platform: FileAnchorPlatform): string {
+  if (platform === 'posix') {
+    return 'file://' + canonicalPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+  }
+  if (canonicalPath.startsWith('//')) {
+    const parts = canonicalPath.slice(2).split('/');
+    const host = parts.shift() ?? '';
+    return 'file://' + encodeURIComponent(host) + '/' + parts.map((segment) => encodeURIComponent(segment)).join('/');
+  }
+  const parts = canonicalPath.split('/');
+  const drive = parts.shift() ?? '';
+  return 'file:///' + drive + '/' + parts.map((segment) => encodeURIComponent(segment)).join('/');
+}
+
+function parseFileUri(uri: string): ParsedFileUri {
+  if (!/^file:/i.test(uri)) invalid('only file: URIs are accepted as file anchors');
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return invalid('file anchor URI is malformed');
+  }
+  if (url.protocol !== 'file:') invalid('only file: URIs are accepted as file anchors');
+  if (url.username || url.password) invalid('file anchor URI must not contain credentials');
+  if (url.search) invalid('file anchor URI must not contain query parameters (pass page/locator metadata separately)');
+  let pathname = decodePercent(url.pathname, 'file anchor URI pathname');
+  let host = url.hostname;
+  if (host.length > 0) {
+    host = decodePercent(host, 'file anchor URI host');
+  }
+  if (host.length > 0 && host.toLowerCase() !== 'localhost') {
+    pathname = '//' + host + pathname;
+  }
+  let page: number | undefined;
+  let locator: string | undefined;
+  if (url.hash.length > 1) {
+    const rawHash = decodePercent(url.hash.slice(1), 'file anchor URI fragment').trim();
+    if (rawHash.length === 0) invalid('file anchor URI fragment must not be empty');
+    const pageMatch = /^page\s*=\s*(\d+)$/i.exec(rawHash);
+    if (pageMatch) {
+      const parsedPage = Number(pageMatch[1]);
+      if (!Number.isSafeInteger(parsedPage) || parsedPage < 1) invalid('file anchor page must be a positive safe integer');
+      page = parsedPage;
+    } else {
+      locator = normalizeFileAnchorLocator(rawHash);
+    }
+  }
+  return {
+    pathText: pathname,
+    ...(page !== undefined ? { page } : {}),
+    ...(locator !== undefined ? { locator } : {}),
+  };
+}
+
+/**
+ * Resolve a canonical file/document anchor key. Accepts a path, a file:// URI,
+ * an input object, or an already-resolved anchor. Strict validation: malformed
+ * values throw FileAnchorValidationError (fail closed) rather than producing a
+ * partial key.
+ *
+ * The lookup key excludes contentHash so a hash is only consulted as a
+ * move/rename fallback; page and locator do participate in the exact key.
+ */
+export function resolveFileAnchorKey(input: FileAnchorReference): ResolvedFileAnchor {
+  const record = isRecord(input) ? input : null;
+  if (record && 'canonicalPath' in record && !('path' in record) && !('uri' in record)) {
+    if (typeof record.canonicalPath !== 'string') invalid('resolved file anchor canonicalPath must be a string');
+    const rebuilt = resolveFileAnchorKey({
+      path: record.canonicalPath,
+      page: record.page as number | undefined,
+      locator: record.locator as string | undefined,
+      contentHash: record.contentHash as string | undefined,
+    });
+    if (typeof record.key === 'string' && record.key !== rebuilt.key) {
+      invalid('resolved file anchor key does not match its canonical path/metadata');
+    }
+    if (typeof record.fileUri === 'string' && record.fileUri !== rebuilt.fileUri) {
+      invalid('resolved file anchor fileUri does not match its canonical path');
+    }
+    if (typeof record.platform === 'string' && record.platform !== rebuilt.platform) {
+      invalid('resolved file anchor platform does not match its canonical path');
+    }
+    return rebuilt;
+  }
+
+  let canonical: CanonicalPathParts;
+  let uriPage: number | undefined;
+  let uriLocator: string | undefined;
+  let explicitPage: number | undefined;
+  let explicitLocator: string | undefined;
+  let contentHash: string | undefined;
+
+  if (typeof input === 'string') {
+    const text = input.trim();
+    if (text.length === 0) invalid('file anchor input must not be empty');
+    if (/^file:/i.test(text)) {
+      const parsed = parseFileUri(text);
+      canonical = canonicalizeFileAnchorPath(parsed.pathText, true);
+      uriPage = parsed.page;
+      uriLocator = parsed.locator;
+    } else if (DRIVE_ABSOLUTE_RE.test(text) || text.startsWith('/') || text.startsWith('\\\\')) {
+      canonical = canonicalizeFileAnchorPath(text, false);
+    } else if (URI_SCHEME_RE.test(text)) {
+      invalid('unsupported file anchor URI scheme (only file: is accepted)');
+    } else {
+      invalid('file anchor path must be absolute (POSIX, Windows drive, UNC, or file:// URI)');
+    }
+  } else if (record) {
+    const pathValue = record.path;
+    const uriValue = record.uri;
+    if (pathValue !== undefined && typeof pathValue !== 'string') invalid('file anchor path must be a string');
+    if (uriValue !== undefined && typeof uriValue !== 'string') invalid('file anchor uri must be a string');
+    let fromPath: CanonicalPathParts | undefined;
+    let fromUri: CanonicalPathParts | undefined;
+    if (typeof pathValue === 'string') {
+      if (pathValue.trim().length === 0) invalid('file anchor path must not be empty');
+      fromPath = canonicalizeFileAnchorPath(pathValue, false);
+    }
+    if (typeof uriValue === 'string') {
+      if (uriValue.trim().length === 0) invalid('file anchor uri must not be empty');
+      const parsed = parseFileUri(uriValue.trim());
+      fromUri = canonicalizeFileAnchorPath(parsed.pathText, true);
+      uriPage = parsed.page;
+      uriLocator = parsed.locator;
+    }
+    if (fromPath && fromUri && (fromPath.platform !== fromUri.platform || fromPath.pathKey !== fromUri.pathKey)) {
+      invalid('file anchor path and uri refer to different documents');
+    }
+    canonical = fromPath ?? fromUri ?? invalid('file anchor requires either path or uri');
+    explicitPage = normalizeFileAnchorPage(record.page);
+    explicitLocator = normalizeFileAnchorLocator(record.locator);
+    contentHash = normalizeFileAnchorContentHash(record.contentHash);
+  } else {
+    return invalid('file anchor input must be a path string, file:// URI, or input object');
+  }
+
+  if (explicitPage !== undefined && uriPage !== undefined && explicitPage !== uriPage) {
+    invalid('file anchor page conflicts with the file URI page fragment');
+  }
+  if (explicitLocator !== undefined && uriLocator !== undefined && explicitLocator !== uriLocator) {
+    invalid('file anchor locator conflicts with the file URI fragment');
+  }
+  const page = explicitPage ?? uriPage;
+  const locator = explicitLocator ?? uriLocator;
+  const metadata: string[] = [];
+  if (page !== undefined) metadata.push('page=' + page);
+  if (locator !== undefined) metadata.push('locator=' + encodeURIComponent(locator));
+  const key = canonical.platform + ':' + canonical.pathKey + (metadata.length > 0 ? '#' + metadata.join('&') : '');
+  const fileUri = fileUriForCanonicalPath(canonical.canonicalPath, canonical.platform);
+  const resolved: ResolvedFileAnchor = {
+    key,
+    pathKey: canonical.pathKey,
+    canonicalPath: canonical.canonicalPath,
+    platform: canonical.platform,
+    fileUri,
+    ...(page !== undefined ? { page } : {}),
+    ...(locator !== undefined ? { locator } : {}),
+    ...(contentHash !== undefined ? { contentHash } : {}),
+  };
+  return Object.freeze(resolved);
+}
+
+/** The canonical lookup key for any accepted file anchor reference. */
+export function canonicalFileAnchorKey(input: FileAnchorReference): string {
+  return resolveFileAnchorKey(input).key;
+}
+
+export type FileAnchorJsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly FileAnchorJsonValue[]
+  | { readonly [key: string]: FileAnchorJsonValue };
+
+/** The persisted state per anchored file/document. All fields are optional on input. */
+export interface FileAnchorStateInput {
+  readonly overlayPatchRecords?: readonly FileAnchorJsonValue[];
+  readonly spatialNotes?: readonly FileAnchorJsonValue[];
+  readonly activeCowBranchRef?: string | null;
+}
+
+export interface FileAnchorState {
+  readonly overlayPatchRecords: readonly FileAnchorJsonValue[];
+  readonly spatialNotes: readonly FileAnchorJsonValue[];
+  readonly activeCowBranchRef: string | null;
+}
+
+export interface FileAnchorRecord {
+  readonly key: string;
+  readonly anchor: ResolvedFileAnchor;
+  readonly state: FileAnchorState;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type FileAnchorStatePatch = FileAnchorStateInput
+  | ((state: FileAnchorState, record: FileAnchorRecord) => FileAnchorStateInput);
+
+export type FileAnchorStoreLoadStatus = 'missing' | 'loaded' | 'corrupt';
+
+export interface FileAnchorStoreOptions {
+  /** Path of the single versioned JSON store file. */
+  readonly filePath: string;
+  /** Bounded capacity; defaults to FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS (256). */
+  readonly maxRecords?: number;
+  /** Injectable monotonic/wall clock (ms) for deterministic timestamps and eviction. */
+  readonly now?: () => number;
+}
+
+function cloneJsonValue(value: unknown, label: string, depth = 0, seen = new Set<object>()): FileAnchorJsonValue {
+  if (depth > 32) return invalid(`${label} exceeds the maximum JSON nesting depth`);
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) invalid(`${label} must not contain non-finite numbers`);
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) invalid(`${label} must not contain cycles`);
+    seen.add(value);
+    const out: FileAnchorJsonValue[] = [];
+    for (const item of value) out.push(cloneJsonValue(item, label, depth + 1, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (!isRecord(value)) invalid(`${label} must contain only JSON-safe values`);
+  if (seen.has(value)) invalid(`${label} must not contain cycles`);
+  seen.add(value);
+  const out: Record<string, FileAnchorJsonValue> = {};
+  for (const key of Object.keys(value).sort()) {
+    out[key] = cloneJsonValue(value[key], label, depth + 1, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
+/** Validate + clone a state input; missing fields default safely. Rejects non-JSON values and oversize states. */
+export function normalizeFileAnchorState(input: FileAnchorStateInput | undefined): FileAnchorState {
+  if (input === undefined) {
+    return { overlayPatchRecords: [], spatialNotes: [], activeCowBranchRef: null };
+  }
+  if (!isRecord(input)) invalid('file anchor state must be an object');
+  for (const key of Object.keys(input)) {
+    if (key !== 'overlayPatchRecords' && key !== 'spatialNotes' && key !== 'activeCowBranchRef') {
+      invalid(`unknown file anchor state field: ${key}`);
+    }
+  }
+  const rawPatches = (input as Record<string, unknown>).overlayPatchRecords;
+  const rawNotes = (input as Record<string, unknown>).spatialNotes;
+  const rawBranch = (input as Record<string, unknown>).activeCowBranchRef;
+  if (rawPatches !== undefined && !Array.isArray(rawPatches)) invalid('overlayPatchRecords must be an array');
+  if (rawNotes !== undefined && !Array.isArray(rawNotes)) invalid('spatialNotes must be an array');
+  let activeCowBranchRef: string | null = null;
+  if (rawBranch !== undefined && rawBranch !== null) {
+    if (typeof rawBranch !== 'string') invalid('activeCowBranchRef must be a string or null');
+    const trimmed = rawBranch.trim();
+    if (trimmed.length === 0 || trimmed.length > 256 || CONTROL_CHAR_RE.test(trimmed)) {
+      invalid('activeCowBranchRef must be a non-empty control-free string up to 256 characters');
+    }
+    activeCowBranchRef = trimmed;
+  }
+  const overlayPatchRecords = rawPatches === undefined ? [] : cloneJsonValue(rawPatches, 'overlayPatchRecords');
+  const spatialNotes = rawNotes === undefined ? [] : cloneJsonValue(rawNotes, 'spatialNotes');
+  if (!Array.isArray(overlayPatchRecords) || !Array.isArray(spatialNotes)) invalid('file anchor arrays must be arrays');
+  const state: FileAnchorState = Object.freeze({
+    overlayPatchRecords: Object.freeze([...overlayPatchRecords]),
+    spatialNotes: Object.freeze([...spatialNotes]),
+    activeCowBranchRef,
+  });
+  const bytes = Buffer.byteLength(JSON.stringify(state), 'utf8');
+  if (bytes > FILE_ANCHOR_STORE_MAX_STATE_BYTES) {
+    invalid(`file anchor state exceeds ${FILE_ANCHOR_STORE_MAX_STATE_BYTES} bytes`);
+  }
+  return state;
+}
+
+function cloneAnchor(anchor: ResolvedFileAnchor): ResolvedFileAnchor {
+  return Object.freeze({ ...anchor });
+}
+
+export function cloneFileAnchorRecord(record: FileAnchorRecord): FileAnchorRecord {
+  return Object.freeze({
+    key: record.key,
+    anchor: cloneAnchor(record.anchor),
+    state: Object.freeze({
+      overlayPatchRecords: record.state.overlayPatchRecords.map((value) => cloneJsonValue(value, 'state')),
+      spatialNotes: record.state.spatialNotes.map((value) => cloneJsonValue(value, 'state')),
+      activeCowBranchRef: record.state.activeCowBranchRef,
+    }),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  });
+}
+
+function requireTimestamp(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) invalid(`${label} must be a finite non-negative timestamp`);
+  return value;
+}
+
+function parseStoredAnchor(value: unknown): ResolvedFileAnchor {
+  if (!isRecord(value)) invalid('stored file anchor must be an object');
+  if (typeof value.canonicalPath !== 'string') invalid('stored anchor canonicalPath must be a string');
+  const resolved = resolveFileAnchorKey({
+    path: value.canonicalPath,
+    page: value.page as number | undefined,
+    locator: value.locator as string | undefined,
+    contentHash: value.contentHash as string | undefined,
+  });
+  if (value.key !== resolved.key) invalid('stored anchor key does not match its canonical path/metadata');
+  if (value.pathKey !== resolved.pathKey) invalid('stored anchor pathKey does not match its canonical path');
+  if (value.platform !== resolved.platform) invalid('stored anchor platform does not match its canonical path');
+  if (value.fileUri !== resolved.fileUri) invalid('stored anchor fileUri does not match its canonical path');
+  return resolved;
+}
+
+function parseStoredRecord(value: unknown): FileAnchorRecord {
+  if (!isRecord(value)) invalid('stored record must be an object');
+  const anchor = parseStoredAnchor(value.anchor);
+  const state = normalizeFileAnchorState(value.state as FileAnchorStateInput);
+  const createdAt = requireTimestamp(value.createdAt, 'createdAt');
+  const updatedAt = requireTimestamp(value.updatedAt, 'updatedAt');
+  if (updatedAt < createdAt) invalid('stored record updatedAt must not precede createdAt');
+  return Object.freeze({ key: anchor.key, anchor, state, createdAt, updatedAt });
+}
+
+function writeFileAtomically(filePath: string, contents: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tempPath = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
+  let handle: number | null = null;
+  try {
+    handle = openSync(tempPath, 'wx', 0o600);
+    writeFileSync(handle, contents, 'utf8');
+    fsyncSync(handle);
+    closeSync(handle);
+    handle = null;
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    if (handle !== null) {
+      try { closeSync(handle); } catch { /* best-effort close */ }
+    }
+    try { rmSync(tempPath, { force: true }); } catch { /* best-effort temp cleanup */ }
+    throw error;
+  }
+}
+
+export class FileAnchorStore {
+  readonly filePath: string;
+  readonly maxRecords: number;
+  private readonly now: () => number;
+  private recordsValue = new Map<string, FileAnchorRecord>();
+  private loadStatusValue: FileAnchorStoreLoadStatus = 'missing';
+  private loadErrorValue: string | null = null;
+
+  constructor(options: FileAnchorStoreOptions) {
+    if (!isRecord(options)) invalid('file anchor store options are required');
+    if (typeof options.filePath !== 'string' || options.filePath.trim().length === 0) {
+      invalid('file anchor store filePath must be a non-empty string');
+    }
+    if (options.maxRecords !== undefined
+      && (typeof options.maxRecords !== 'number' || !Number.isSafeInteger(options.maxRecords) || options.maxRecords < 1)) {
+      invalid('file anchor store maxRecords must be a positive integer');
+    }
+    this.filePath = options.filePath;
+    this.maxRecords = options.maxRecords ?? FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS;
+    this.now = options.now ?? Date.now;
+    this.loadFromDisk();
+  }
+
+  /** Initial constructor load result; 'corrupt' means the file was ignored fail-open. */
+  get loadStatus(): FileAnchorStoreLoadStatus {
+    return this.loadStatusValue;
+  }
+
+  get loadError(): string | null {
+    return this.loadErrorValue;
+  }
+
+  get size(): number {
+    return this.recordsValue.size;
+  }
+
+  /** All records in map/insertion order, cloned so callers cannot mutate the store. */
+  list(): readonly FileAnchorRecord[] {
+    return [...this.recordsValue.values()].map((record) => cloneFileAnchorRecord(record));
+  }
+
+  private timestamp(): number {
+    const value = this.now();
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      invalid('file anchor store clock must return a finite non-negative timestamp');
+    }
+    return value;
+  }
+
+  private evictToCapacity(records: Map<string, FileAnchorRecord>): void {
+    while (records.size > this.maxRecords) {
+      let victimKey: string | undefined;
+      let victimUpdatedAt = Infinity;
+      for (const [key, record] of records) {
+        if (record.updatedAt < victimUpdatedAt) {
+          victimUpdatedAt = record.updatedAt;
+          victimKey = key;
+        }
+      }
+      if (victimKey === undefined) break;
+      records.delete(victimKey);
+    }
+  }
+
+  private loadFromDisk(): void {
+    let raw: string;
+    try {
+      raw = readFileSync(this.filePath, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        this.loadStatusValue = 'missing';
+        this.loadErrorValue = null;
+      } else {
+        this.loadStatusValue = 'corrupt';
+        this.loadErrorValue = error instanceof Error ? error.message : String(error);
+      }
+      return;
+    }
+    if (Buffer.byteLength(raw, 'utf8') > FILE_ANCHOR_STORE_MAX_FILE_BYTES) {
+      this.loadStatusValue = 'corrupt';
+      this.loadErrorValue = 'file anchor store exceeds the maximum file size';
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) invalid('store root must be an object');
+      if (parsed.schemaVersion !== FILE_ANCHOR_STORE_SCHEMA_VERSION) {
+        invalid(`unsupported file anchor store schemaVersion: ${String(parsed.schemaVersion)}`);
+      }
+      if (!Array.isArray(parsed.records)) invalid('store records must be an array');
+      const next = new Map<string, FileAnchorRecord>();
+      for (const item of parsed.records) {
+        const record = parseStoredRecord(item);
+        if (next.has(record.key)) invalid(`duplicate file anchor record key: ${record.key}`);
+        next.set(record.key, record);
+      }
+      this.evictToCapacity(next);
+      this.recordsValue = next;
+      this.loadStatusValue = 'loaded';
+      this.loadErrorValue = null;
+    } catch (error) {
+      this.recordsValue = new Map();
+      this.loadStatusValue = 'corrupt';
+      this.loadErrorValue = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  private persist(records: Map<string, FileAnchorRecord>, savedAt: number): void {
+    const payload = {
+      schemaVersion: FILE_ANCHOR_STORE_SCHEMA_VERSION,
+      savedAt,
+      records: [...records.values()],
+    };
+    writeFileAtomically(this.filePath, JSON.stringify(payload, null, 2) + '\n');
+  }
+
+  private commit(records: Map<string, FileAnchorRecord>, savedAt: number): void {
+    this.persist(records, savedAt);
+    this.recordsValue = records;
+    // A successful write makes the on-disk state authoritative again, including
+    // after recovering from a missing/corrupt file at construction.
+    this.loadStatusValue = 'loaded';
+    this.loadErrorValue = null;
+  }
+
+  /** Look up exactly by canonical key (no content-hash fallback; use rebind for that). */
+  load(input: FileAnchorReference): FileAnchorRecord | undefined {
+    const anchor = resolveFileAnchorKey(input);
+    const record = this.recordsValue.get(anchor.key);
+    return record === undefined ? undefined : cloneFileAnchorRecord(record);
+  }
+
+  /** Create or replace the state for one anchored file/document. */
+  save(input: FileAnchorReference, state: FileAnchorStateInput = {}): FileAnchorRecord {
+    const anchor = resolveFileAnchorKey(input);
+    const normalizedState = normalizeFileAnchorState(state);
+    const at = this.timestamp();
+    const existing = this.recordsValue.get(anchor.key);
+    const record: FileAnchorRecord = Object.freeze({
+      key: anchor.key,
+      anchor,
+      state: normalizedState,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+    });
+    const next = new Map(this.recordsValue);
+    next.delete(anchor.key);
+    next.set(anchor.key, record);
+    this.evictToCapacity(next);
+    this.commit(next, at);
+    return cloneFileAnchorRecord(record);
+  }
+
+  /** Partially update an existing record; returns undefined when the anchor is unknown. */
+  update(input: FileAnchorReference, patch: FileAnchorStatePatch): FileAnchorRecord | undefined {
+    const anchor = resolveFileAnchorKey(input);
+    const existing = this.recordsValue.get(anchor.key);
+    if (existing === undefined) return undefined;
+    const patchValue = typeof patch === 'function' ? patch(cloneFileAnchorRecord(existing).state, cloneFileAnchorRecord(existing)) : patch;
+    if (!isRecord(patchValue)) invalid('file anchor update patch must be an object or state callback');
+    for (const key of Object.keys(patchValue)) {
+      if (key !== 'overlayPatchRecords' && key !== 'spatialNotes' && key !== 'activeCowBranchRef') {
+        invalid(`unknown file anchor update field: ${key}`);
+      }
+    }
+    const merged: Record<string, unknown> = { ...existing.state };
+    for (const key of ['overlayPatchRecords', 'spatialNotes', 'activeCowBranchRef'] as const) {
+      const value = (patchValue as Record<string, unknown>)[key];
+      if (value !== undefined) merged[key] = value;
+    }
+    const normalizedState = normalizeFileAnchorState(merged as FileAnchorStateInput);
+    const at = this.timestamp();
+    const record: FileAnchorRecord = Object.freeze({
+      key: existing.key,
+      anchor: existing.anchor,
+      state: normalizedState,
+      createdAt: existing.createdAt,
+      updatedAt: at,
+    });
+    const next = new Map(this.recordsValue);
+    next.delete(anchor.key);
+    next.set(anchor.key, record);
+    this.commit(next, at);
+    return cloneFileAnchorRecord(record);
+  }
+
+  /** Delete one anchored record by exact canonical key. */
+  delete(input: FileAnchorReference): boolean {
+    const anchor = resolveFileAnchorKey(input);
+    if (!this.recordsValue.has(anchor.key)) return false;
+    const next = new Map(this.recordsValue);
+    next.delete(anchor.key);
+    this.commit(next, this.timestamp());
+    return true;
+  }
+
+  /** All records carrying a matching content hash (normal order), for explicit inspection/rebinding. */
+  findByContentHash(contentHash: string): readonly FileAnchorRecord[] {
+    const hash = normalizeFileAnchorContentHash(contentHash) ?? invalid('contentHash is required');
+    return [...this.recordsValue.values()]
+      .filter((record) => record.anchor.contentHash === hash)
+      .map((record) => cloneFileAnchorRecord(record));
+  }
+
+  private uniqueHashCandidate(
+    contentHash: string | undefined,
+    locatorAnchor: ResolvedFileAnchor,
+  ): FileAnchorRecord | undefined {
+    if (contentHash === undefined) return undefined;
+    const candidates = [...this.recordsValue.values()].filter((record) =>
+      record.anchor.contentHash === contentHash
+      && record.anchor.page === locatorAnchor.page
+      && record.anchor.locator === locatorAnchor.locator);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
+  /**
+   * Rebind a record to a new path/URI after a move or rename. Path match is
+   * tried first; when it misses, a unique content-hash candidate with the same
+   * page/locator is used as fallback. With one argument, `from` itself is the
+   * new anchor and the old record is found by its content hash. Returns
+   * undefined when no unambiguous source exists. A conflicting occupied target
+   * throws validation error (fail closed).
+   */
+  rebind(from: FileAnchorReference, to?: FileAnchorReference): FileAnchorRecord | undefined {
+    const target = resolveFileAnchorKey(to ?? from);
+    const sourceAnchor = resolveFileAnchorKey(from);
+    let source = to === undefined ? undefined : this.recordsValue.get(sourceAnchor.key);
+    if (source === undefined) {
+      source = this.uniqueHashCandidate(
+        target.contentHash ?? sourceAnchor.contentHash,
+        target,
+      );
+    }
+    if (source === undefined) return undefined;
+    const base = source.anchor;
+    const nextAnchor = resolveFileAnchorKey({
+      path: target.canonicalPath,
+      page: target.page ?? base.page,
+      locator: target.locator ?? base.locator,
+      contentHash: target.contentHash ?? base.contentHash,
+    });
+    if (nextAnchor.key === source.key) return cloneFileAnchorRecord(source);
+    const occupying = this.recordsValue.get(nextAnchor.key);
+    if (occupying !== undefined) invalid(`file anchor rebind target already exists: ${nextAnchor.key}`);
+    const at = this.timestamp();
+    const moved: FileAnchorRecord = Object.freeze({
+      key: nextAnchor.key,
+      anchor: nextAnchor,
+      state: source.state,
+      createdAt: source.createdAt,
+      updatedAt: at,
+    });
+    const next = new Map(this.recordsValue);
+    next.delete(source.key);
+    next.set(nextAnchor.key, moved);
+    this.evictToCapacity(next);
+    this.commit(next, at);
+    return cloneFileAnchorRecord(moved);
+  }
+}

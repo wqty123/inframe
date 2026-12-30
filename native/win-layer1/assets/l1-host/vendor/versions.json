@@ -1,0 +1,10 @@
+{
+  "katex": "0.16.47",
+  "mermaid": "11.17.2",
+  "dompurify": {
+    "version": "3.2.4",
+    "license": "Apache-2.0 OR MPL-2.0",
+    "sha256": "8eb41b658831fab175fad9bcd00fcb2d84e0ed3a25a55053d4ecd4444b8b43a0",
+    "path": "vendor/dompurify/purify.min.js"
+  }
+}

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inframe 设置 / Newtype 本地设置</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f8;--panel:#fff;--text:#17212b;--muted:#596878;--line:#d6dee7;--accent:#2563eb;--ok:#15803d;--warn:#b45309;--err:#b91c1c;--soft:#eef4ff}
+@media(prefers-color-scheme:dark){:root{--bg:#0e151d;--panel:#17212c;--text:#e8eef6;--muted:#9bacbe;--line:#304354;--accent:#66a8ff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171;--soft:#142338}}
+*{box-sizing:border-box}html{font:14px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}body{margin:0;background:var(--bg);color:var(--text)}
+main{max-width:900px;margin:0 auto;padding:28px 16px 56px}header{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-start;justify-content:space-between;margin-bottom:18px}h1{font-size:24px;line-height:1.25;margin:0 0 6px}h2{font-size:16px;margin:0 0 4px}h3{font-size:14px;margin:0 0 4px}.hint{color:var(--muted);font-size:12px;margin:2px 0}
+.pill{white-space:nowrap;border:1px solid var(--line);border-radius:999px;padding:5px 11px;font-size:12px;color:var(--muted);background:var(--panel)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin:14px 0;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.card p{color:var(--muted);font-size:12px;margin:5px 0 14px}.switch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:10px}
+.switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--line);border-radius:10px;padding:12px 13px;cursor:pointer}.switch-row strong{display:block}.switch-row small{display:block;color:var(--muted);font-size:11px}
+.switch-row input{accent-color:var(--accent);width:18px;height:18px;flex:none;cursor:pointer}
+label.field{display:block;font-weight:600;margin:14px 0 5px}select,input[type=number]{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:250px;max-width:100%}input[type=number]{width:140px;min-width:0}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}.code-box{border:1px solid var(--line);border-radius:9px;background:var(--soft);padding:11px 12px;margin:8px 0;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}button{font:inherit;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:#fff;cursor:pointer}button:hover{filter:brightness(1.06)}button.secondary{background:transparent;color:var(--accent)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0 0;font:12px/1.55 ui-monospace,Consolas,monospace}
+.status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.status-cell{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px}.status-cell span{display:block;color:var(--muted);font-size:11px}.status-cell strong{display:block;font-size:15px;margin-top:2px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:middle}.dot.ok{background:var(--ok)}.dot.err{background:var(--err)}
+#save-state{font-size:12px;padding:5px 11px;border-radius:999px;border:1px solid var(--line);background:var(--panel);align-self:center}.save-ok{color:var(--ok);border-color:var(--ok)}.save-saving{color:var(--warn);border-color:var(--warn)}.save-err{color:var(--err);border-color:var(--err)}
+footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <h1>inframe 设置 / Newtype 本地设置</h1>
+    <p class="hint">按需打开的本地设置页。仅绑定 127.0.0.1，不上传任何数据；更改即时保存，无需重启 daemon。环境变量/CLI 显式锁定的字段会展示锁定状态。</p>
+  </div>
+  <div id="save-state" role="status" aria-live="polite">正在读取设置…</div>
+</header>
+
+<section class="card" aria-labelledby="streams-heading">
+  <h2 id="streams-heading">输入流开关</h2>
+  <p>按需开启或关闭各项本地输入流；切换开关会立即保存并通知后续热生效组件。</p>
+  <div class="switch-list">
+    <label class="switch-row" for="gazeEnabled"><span><strong>眼动</strong><small>注视与眼动信号输入</small></span><input id="gazeEnabled" data-setting="gazeEnabled" type="checkbox"></label>
+    <label class="switch-row" for="gazeSidecarEnabled"><span><strong>眼动 sidecar</strong><small>本地眼动伴随进程通信</small></span><input id="gazeSidecarEnabled" data-setting="gazeSidecarEnabled" type="checkbox"></label>
+    <label class="switch-row" for="reflexInkEnabled"><span><strong>反射墨迹</strong><small>跟随视线/指针的临时墨迹</small></span><input id="reflexInkEnabled" data-setting="reflexInkEnabled" type="checkbox"></label>
+    <label class="switch-row" for="ambientTyping"><span><strong>环境键入流</strong><small>读取环境中的键入输入</small></span><input id="ambientTyping" data-setting="ambientTyping" type="checkbox"></label>
+    <label class="switch-row" for="ambientMouse"><span><strong>环境鼠标流</strong><small>读取环境中的鼠标移动</small></span><input id="ambientMouse" data-setting="ambientMouse" type="checkbox"></label>
+    <label class="switch-row" for="ambientClick"><span><strong>环境点击流</strong><small>读取环境中的鼠标点击</small></span><input id="ambientClick" data-setting="ambientClick" type="checkbox"></label>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="access-heading">
+  <h2 id="access-heading">权限与 MCP</h2>
+  <p>决定写入类操作的处理方式，以及本地 MCP endpoint 的端口。</p>
+  <div class="grid-2">
+    <div>
+      <label class="field" for="permissionMode">权限模式</label>
+      <select id="permissionMode">
+        <option value="read_only">只读（read_only）</option>
+        <option value="confirm_writes">写入前确认（confirm_writes）</option>
+        <option value="full_access">完整访问（full_access）</option>
+      </select>
+      <p class="hint">默认写入前确认。除 CLI/环境变量锁定外，保存后会热生效到活跃 runtime。</p>
+    </div>
+    <div>
+      <label class="field" for="mcpPort">MCP 端口</label>
+      <input id="mcpPort" type="number" min="1" max="65535" step="1" inputmode="numeric" autocomplete="off">
+      <p class="hint">合法端口 1–65535；endpoint 始终只指向 127.0.0.1。端口修改在下次启动生效。</p>
+    </div>
+  </div>
+  <h3 style="margin-top:18px">可复制 MCP endpoint 配置</h3>
+  <div class="code-box" id="mcp-endpoint">—</div>
+  <div class="row">
+    <button id="copy-endpoint" type="button">复制配置 / 复制 endpoint 配置</button>
+    <button id="copy-url" class="secondary" type="button">复制 endpoint 地址</button>
+  </div>
+  <pre id="mcp-config" aria-label="MCP 客户端配置">—</pre>
+</section>
+
+<section class="card" aria-labelledby="status-heading">
+  <div class="row" style="justify-content:space-between;align-items:flex-start">
+    <div><h2 id="status-heading">实时运行状态</h2><p>由本地状态回调提供，每 2 秒刷新。</p></div>
+    <button id="refresh-status" class="secondary" type="button">立即刷新</button>
+  </div>
+  <div class="status-grid">
+    <div class="status-cell"><span>daemon / win-layer1 连接</span><strong id="status-layer1"><span class="dot" id="status-layer1-dot"></span>—</strong></div>
+    <div class="status-cell"><span>活跃叠层数 / Active overlay</span><strong id="status-overlays">—</strong></div>
+    <div class="status-cell"><span>最近 SLA 延迟</span><strong id="status-sla">—</strong></div>
+    <div class="status-cell"><span>认证状态</span><strong id="status-auth">—</strong></div>
+  </div>
+  <p class="hint" id="status-detail"></p>
+  <p class="hint" id="applied-live-note">已热生效 / appliedLive：—</p>
+  <p class="hint" id="effective-note">需重启 / restartRequiredFields：—</p>
+  <p class="hint" id="env-note">锁定状态：—</p>
+  <p class="hint" id="mcp-primitives">MCP 原语 / primitives：—</p>
+  <p class="hint" id="mcp-loopback">Loopback 连接状态：—</p>
+  <p class="hint" id="status-updated">尚未获取状态</p>
+</section>
+
+<footer>本地设置 · 仅 127.0.0.1 回环访问 · 不自动弹窗 · 无需 PowerShell / 环境变量 / 重启 daemon</footer>
+</main>
+<script>
+(function () {
+  'use strict';
+  var BOOLS = ['gazeEnabled', 'gazeSidecarEnabled', 'reflexInkEnabled', 'ambientTyping', 'ambientMouse', 'ambientClick'];
+  var state = { settings: null, mcp: null, mcpPort: null };
+  var chain = Promise.resolve();
+  function $(id) { return document.getElementById(id); }
+  function setSave(text, cls) { var el = $('save-state'); el.textContent = text; el.className = cls ? 'save-' + cls : ''; }
+  function errorText(data, fallback) {
+    if (data && Array.isArray(data.issues) && data.issues.length) return data.issues.join('；');
+    if (data && data.error) return data.error;
+    return fallback;
+  }
+  function renderNotes(data) {
+    var live = Array.isArray(data.appliedLive) ? data.appliedLive : [];
+    var restart = Array.isArray(data.restartRequiredFields) ? data.restartRequiredFields : [];
+    $('applied-live-note').textContent = '已热生效 / appliedLive：' + (live.length ? live.join(', ') : '无');
+    $('effective-note').textContent = '需重启 / restartRequiredFields：' + (restart.length ? restart.join(', ') : '无');
+  }
+  function renderLocks(data) {
+    var cli = Array.isArray(data.cliLockedFields) ? data.cliLockedFields : [];
+    var env = Array.isArray(data.envLockedFields) ? data.envLockedFields : [];
+    BOOLS.forEach(function (k) {
+      var el = $(k); if (!el) return;
+      var locked = cli.includes(k) || env.includes(k);
+      el.disabled = locked;
+      el.title = locked ? '已由 ' + (cli.includes(k) ? 'CLI' : '环境变量') + ' 锁定' : 'source: ' + ((data.sources || {})[k] || 'default');
+    });
+    var perm = $('permissionMode');
+    perm.disabled = cli.includes('permissionMode') || env.includes('permissionMode');
+    $('env-note').textContent = '锁定状态 / locked：CLI locked=' + (cli.length ? cli.join(', ') : '无')
+      + ' · 环境变量 / env locked=' + (env.length ? env.join(', ') : '无');
+  }
+  function renderReadOnly(mcp) {
+    var ro = mcp && mcp.readOnlyStatus;
+    $('mcp-primitives').textContent = ro && ro.primitives
+      ? (ro.primitives.count + ' · ' + ro.primitives.names.join(', ') + (ro.primitives.universalOnly ? ' · universal only' : ' · nonstandard'))
+      : '—';
+    $('mcp-loopback').textContent = ro && ro.loopback
+      ? (ro.loopback.status + ' · ' + ro.loopback.host + (ro.loopback.loopbackOnly ? ' · loopback only' : '') + ' · tokenExposed=' + String(ro.tokenExposed))
+      : '—';
+  }
+  function renderMcp(m) {
+    if (!m) return;
+    state.mcp = m;
+    $('mcp-endpoint').textContent = m.endpoint;
+    $('mcp-config').textContent = JSON.stringify(m.clientConfig || {}, null, 2);
+    renderReadOnly(m);
+  }
+  function renderSettings(s, mcpPort) {
+    if (!s) return;
+    BOOLS.forEach(function (k) { var el = $(k); if (el) el.checked = s[k] === true; });
+    $('permissionMode').value = s.permissionMode;
+    state.mcpPort = mcpPort;
+    if (typeof mcpPort === 'number') $('mcpPort').value = String(mcpPort);
+  }
+  async function loadSettings() {
+    try {
+      var r = await fetch('/api/settings', { cache: 'no-store', headers: { accept: 'application/json' } });
+      var d = await r.json();
+      if (!r.ok) throw new Error(errorText(d, 'HTTP ' + r.status));
+      state.settings = d.settings;
+      renderSettings(d.settings, d.mcpPort);
+      renderMcp(d.mcp);
+      renderLocks(d);
+      renderNotes(d);
+      setSave('设置已读取' + (d.loadStatus === 'invalid_fallback' ? '（已从不完整文件回退默认值）' : ''), 'ok');
+    } catch (e) {
+      setSave('读取失败：' + e.message, 'err');
+    }
+  }
+  async function savePatch(patch) {
+    setSave('保存中…', 'saving');
+    try {
+      var r = await fetch('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(patch) });
+      var d = await r.json();
+      if (!r.ok) throw new Error(errorText(d, 'HTTP ' + r.status));
+      state.settings = d.settings;
+      renderSettings(d.settings, d.mcpPort);
+      renderMcp(d.mcp);
+      renderLocks(d);
+      renderNotes(d);
+      var live = Array.isArray(d.appliedLive) ? d.appliedLive : [];
+      var restart = Array.isArray(d.restartRequiredFields) ? d.restartRequiredFields : [];
+      setSave('已保存' + (live.length ? ' · 已热生效：' + live.join(', ') : '') + (restart.length ? ' · 需重启：' + restart.join(', ') : ''), 'ok');
+    } catch (e) {
+      setSave('保存失败：' + e.message, 'err');
+      await loadSettings();
+      setSave('保存失败：' + e.message, 'err');
+    }
+  }
+  function queueSave(patch) {
+    chain = chain.then(function () { return savePatch(patch); }).catch(function () {});
+    return chain;
+  }
+  BOOLS.forEach(function (k) {
+    $(k).addEventListener('change', function () { var p = {}; p[k] = this.checked; queueSave(p); });
+  });
+  $('permissionMode').addEventListener('change', function () { queueSave({ permissionMode: this.value }); });
+  $('mcpPort').addEventListener('change', function () {
+    var value = Number(this.value);
+    if (!Number.isInteger(value) || value < 1 || value > 65535) {
+      setSave('MCP 端口必须是 1–65535 的整数', 'err');
+      if (typeof state.mcpPort === 'number') $('mcpPort').value = String(state.mcpPort);
+      return;
+    }
+    queueSave({ mcpPort: value });
+  });
+  async function copyText(text, okMessage) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        setSave(okMessage, 'ok');
+        return;
+      }
+      throw new Error('clipboard unavailable');
+    } catch (_e) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+        setSave(okMessage, 'ok');
+      } catch (_copyError) { setSave('复制失败，请手动选择文本复制', 'err'); }
+    }
+  }
+  $('copy-endpoint').addEventListener('click', function () {
+    if (!state.mcp) return;
+    copyText(JSON.stringify(state.mcp.clientConfig || {}, null, 2), '已复制 MCP endpoint 配置');
+  });
+  $('copy-url').addEventListener('click', function () {
+    if (!state.mcp) return;
+    copyText(state.mcp.endpoint, '已复制 MCP endpoint 地址');
+  });
+  function renderStatus(d) {
+    var status = d.status || {};
+    var daemon = status.daemon || {};
+    var connected = daemon.health === 'active';
+    var overlay = status.activeOverlays;
+    var sla = Array.isArray(status.recentSla) && status.recentSla.length ? status.recentSla[status.recentSla.length - 1].elapsedMs : null;
+    $('status-layer1').innerHTML = '';
+    var dot = document.createElement('span'); dot.className = 'dot ' + (connected ? 'ok' : 'err');
+    $('status-layer1').appendChild(dot); $('status-layer1').appendChild(document.createTextNode(connected ? '已连接' : '未连接'));
+    $('status-overlays').textContent = typeof overlay === 'number' ? String(overlay) : '—';
+    $('status-sla').textContent = typeof sla === 'number' ? Number(sla).toFixed(1) + ' ms' : '—';
+    var auth = d.mcp && d.mcp.auth;
+    $('status-auth').textContent = auth ? (auth.mode + (auth.tokenRequired ? ' · token' : ' · no token')) : '—';
+    $('status-detail').textContent = [daemon.health, daemon.state, daemon.detail, auth && auth.detail].filter(Boolean).join(' · ');
+    $('status-updated').textContent = '最近采样：' + new Date(status.sampledAt || Date.now()).toLocaleTimeString();
+    $('mcp-endpoint').textContent = (d.mcp && d.mcp.endpoint) || '—';
+    renderMcp(d.mcp);
+    renderNotes(d);
+    renderLocks(d);
+  }
+  async function refreshStatus() {
+    if (document.hidden) return;
+    try {
+      var r = await fetch('/api/settings', { cache: 'no-store', headers: { accept: 'application/json' } });
+      var d = await r.json();
+      if (!r.ok) throw new Error(errorText(d, 'HTTP ' + r.status));
+      renderStatus(d);
+    } catch (e) {
+      $('status-detail').textContent = '状态暂不可用：' + e.message;
+      $('status-updated').textContent = '状态刷新失败';
+    }
+  }
+  $('refresh-status').addEventListener('click', refreshStatus);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshStatus(); });
+  loadSettings().then(refreshStatus);
+  setInterval(function () { if (!document.hidden) refreshStatus(); }, 2000);
+})();
+</script>
+</body>
+</html>

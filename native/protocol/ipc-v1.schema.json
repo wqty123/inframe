@@ -1,25 +1,62 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://inframe.local/schemas/ipc-v1.schema.json",
-  "title": "inframe Native Daemon IPC v1 Envelope",
+  "title": "inframe Layer 1 daemon IPC v2 - newline-delimited JSON-RPC 2.0 request envelope",
+  "description": "Production wire contract for the Windows named pipe \\\\.\\pipe\\inframe-layer1-v2. Frames are newline-delimited JSON-RPC 2.0 (NDJSON): each line is one complete UTF-8 JSON object terminated by LF (\\n). This schema describes a request envelope; the daemon replies on the same newline-delimited stream with a JSON-RPC 2.0 response object ({jsonrpc, id, result} or {jsonrpc, id, error}). Lines longer than 4 MiB (4194304 bytes) are rejected by the daemon.",
+  "$comment": "Framing: newline-delimited JSON-RPC 2.0 over \\\\.\\pipe\\inframe-layer1-v2 (one UTF-8 JSON object per LF-terminated line). No framing header is sent.",
   "type": "object",
-  "required": ["jsonrpc", "method", "params"],
+  "required": [
+    "jsonrpc",
+    "method",
+    "params"
+  ],
   "properties": {
-    "jsonrpc": { "const": "2.0" },
-    "id": { "type": "integer" },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "id": {
+      "type": "integer",
+      "minimum": 0
+    },
     "method": {
       "type": "string",
+      "description": "Production Layer 1 method name. Implemented by win-layer1 and the runtime layer1-client.",
       "enum": [
-        "attention.event",
-        "anchor.update",
-        "dirty_tiles.batch",
-        "anchor.create",
-        "anchor.release",
-        "surface.render_frame",
-        "hook.attach",
-        "hook.detach"
+        "layer1.act.commit",
+        "layer1.act.prepare",
+        "layer1.act.preview",
+        "layer1.act.rollback",
+        "layer1.ai.detectElements",
+        "layer1.ai.prewarm",
+        "layer1.ai.segment",
+        "layer1.ai.segmentShared",
+        "layer1.ai.status",
+        "layer1.capture.roi",
+        "layer1.capture.window",
+        "layer1.captureStream.poll",
+        "layer1.childSession.backendStatus",
+        "layer1.childSession.enable",
+        "layer1.childSession.probe",
+        "layer1.childSession.requestLaunch",
+        "layer1.childSession.stop",
+        "layer1.debugClick",
+        "layer1.debugHostMessage",
+        "layer1.debugSetCursorOverride",
+        "layer1.debugSetForegroundOverride",
+        "layer1.debugSimulateInput",
+        "layer1.documentText",
+        "layer1.inputGap",
+        "layer1.inputSequence",
+        "layer1.monitors",
+        "layer1.observe",
+        "layer1.paint",
+        "layer1.shutdown",
+        "layer1.trackProcess",
+        "layer1.windowInfo"
       ]
     },
-    "params": { "type": "object" }
+    "params": {
+      "type": "object"
+    }
   }
 }

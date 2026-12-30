@@ -1,49 +1,214 @@
-# inframe
+# Newtype (inframe)
 
-Open-source, agent-agnostic **Layer 1 Screen Companion & Universal Agent Bridge** plugin.
+**面向 PA（Personal Agent）的通用 OS 层语义介入基底（universal OS-level semantic interposition substrate）与全桌面环境式多模态接口（ambient multimodal interface）。**
 
-`inframe` sits transparently above any app or desktop surface: it treats continuous **user attention** (hover dwell, scroll regression, webcam/Tobii gaze + ~200ms Eye-Voice Span deictic binding) as a first-class input, renders zero-reflow overlays and safe in-place text replacements, provides Skydive-grade live voice+video copilot actuation with physical human-priority override, and acts as a bidirectional universal bridge (outbound multi-agent router + inbound MCP Tool Server) for any AI agent (DSH, Claude Code, Codex, Gemini CLI, OpenCode, ACP, or local models).
+Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏幕/文档上下文、指针与眼动、语音、输入法/随手落字与空间墨迹等环境式（ambient）多模态信号，统一成可观察、可介入、可回滚的语义状态。它不是命令框、固定快捷键，也不是为某个 App 写插件的外挂；对 Agent 只暴露一组稳定、极简的通用 MCP 原语，因此同一套能力可以作用于任意应用、任意窗口与任意输入模态。
 
-## Repository Map
+文档阅读、图解、表格、测验、原地翻译、游戏辅助等场景只作为验证通用原语的 **testbeds**，不是产品边界；不同场景必须从同一组原语自然涌现，不新增场景特化 hack。
 
-### TypeScript Monorepo (`packages/*` — 13 Packages)
-| Package | Responsibility |
+当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，将以独立改名 PR 执行；GitHub 仓库 slug 的远端改名需用户最终确认）。
+
+---
+
+## 四个通用 MCP 原语
+
+| MCP 原语 | 职责 |
 |---|---|
-| `@inframe/core-types` | 11 modular domain contract files (Attention, Frame, Policy, Bridge, Copilot, Ledger, IPC) |
-| `@inframe/attention-bus` | Continuous attention signals, Horvitz NEVA utility gate, 1€ Filter, I-DT fixation detector, Fovea deictic timeline |
-| `@inframe/trigger-router` | Declarative trigger predicates (`and(gazeDwell(R), key(Space))`) and reserved hotkey arbitration |
-| `@inframe/anchor-tracker` | 60fps scroll/zoom anchor tracking and fallback hierarchy |
-| `@inframe/surface-renderer` | Zero-reflow transparent overlay placement, background/contrast matching, and L1–L4 depth rendering |
-| `@inframe/policy-router` | Persistent cross-app policies, default safety `exclude` set, `fallbackChain`, and `DefaultSafetyInspector` |
-| `@inframe/agent-bridge` | T3-style `UniversalProviderRouter`, mid-Frame session handoff, and ACP v1 `session/new` MCP injection |
-| `@inframe/mcp-server` | Inbound MCP Tool Server (6 tools + host-enforced `PermissionMode`) |
-| `@inframe/live-copilot` | Skydive-grade real-time video+voice controller, cursor speed, physical override, double-Esc stop, coaching overlays |
-| `@inframe/ledger-store` | Append-only spatial+temporal Recall Ledger, single-owner `DataDirLeaseManager`, and SQLite WAL pragmas |
-| `@inframe/local-fast-path` | Content-addressed SHA-256 LRU cache and viewport batch coalescing for zero-API-cost local translation |
-| `@inframe/host-browser-adapter` | Browser/Electron L3 DOM text replacement (`BrowserDomTextSurface`) with instant rollback and Shadow DOM overlay |
-| `@inframe/plugin-entry` | BYOK lifecycle orchestrator (clean startup and complete teardown on agent stop) |
+| `inframe.observe` | 返回统一注意力快照：指针/眼动焦点、ROI 截屏、UIA/OCR/文档文本、语音/打字/空间墨迹事件、EVS 指代、局部预热上下文与 `sinceRev` 增量摘要 |
+| `inframe.paint` | 在屏幕坐标或锚定宿主窗口 `hwnd` 上渲染、流式更新（`begin/delta/ready/cancelled`）或清除无焦点覆盖层；随前台、遮挡、移动、最小化自动裁剪 |
+| `inframe.act` | 执行通用可逆 OS 原语（指针/键盘、UI/文件、系统 API、受控 Child Session 分支），受宿主侧权限策略、物理输入抢占（`input.nack`）与 LIFO 回滚约束 |
+| `inframe.recall` | 查询本地 SQLite 时空记忆（WAL + FTS5 + `EXCLUSIVE` 锁）、Spatial LayerFS 分支/提交/历史 blob 与紧凑预热上下文 |
 
-### Native Windows Scaffolds (`native/*` — 2 Crates)
-| Crate | Stack | Responsibility |
-|---|---|---|
-| `native/win-layer1` | Rust + HLSL | DirectComposition overlay (`WDA_EXCLUDEFROMCAPTURE` Build 19041+ guarded), WGC capture, 16×16 GPU NCC compute shader, Raw Input override |
-| `native/win-hook-driver` | C++20 / CMake | Optional whitelisted L4 `DirectWrite` shadow-cache & `DXGI Present` hooks behind fail-closed `SafetyInspector` |
+### 六条工程硬门禁
 
-### Architecture & Design Docs (`docs/*`)
-- `docs/design/inframe-design-v0.2.md` — Product vision, scenarios A–F, and Attention System (§7.5)
-- `docs/architecture/plugin-detailed-design.md` — End-to-end plugin specification
-- `docs/architecture/architecture-contract.md` — Module boundaries, IPC v1 schema (`native/protocol/ipc-v1.schema.json`), and invariants
-- `docs/architecture/universal-bridge-design.md` — Bidirectional T3/ACP/MCP bridge architecture
-- `docs/architecture/live-copilot-design.md` — Real-time copilot actuation & safety guardrails
-- `docs/architecture/deep-dive-systems-engineering.md` — DirectComposition, WGC, DirectWrite immutability, Horvitz NEVA, SQLite WAL
-- `docs/architecture/eye-tracking-and-deictic-fusion.md` — Webcam MediaPipe + Tobii SDK, 1€ Filter, I-DT, and Fovea Eye-Voice Span fusion
-- `docs/roadmap/implementation-backlog.md` — M1–M4 parallel execution board
+1. **原生融合、零抢占**：严禁劫持物理鼠标或偷取窗口焦点；覆盖层保持 `WS_EX_NOACTIVATE`，UIA 模式优先，物理输入发生时优先让位。
+2. **Model-Bound Only 零额外延迟**：确定性本地操作不等待云端大模型；非必要序列化、拷贝与锁竞争持续压缩。
+3. **无边框视觉融合与自由拖拽**：通过 DirectComposition/Direct2D 与 WebView2 透明合成层融入宿主桌面。
+4. **全栈开源优先（[#63](https://github.com/wqty123/inframe/issues/63)）**：复用成熟开源底座与 OS 原生 API，完整第三方清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+5. **零场景特化 Hack**：不为单个演示或单个应用增加专用工具；四个通用原语是唯一出口，场景只作为 testbed 验证。
+6. **10s E2E 交互延迟 SLA**：交互命令目标 `<10s` E2E，本地确定性/空间操作目标 `<50ms`，首帧反馈目标 `<300ms`；超预算任务可见降级或转后台。
 
-## Quick Start
+---
+
+## 实现状态盘点（当前主线 `main`）
+
+> 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未实现 / 待真机验收」。
+
+### A. 已实现（主线代码已落地，附核心模块与测试）
+
+#### 1. 通用 MCP 桥接与传输层
+- **4 个通用原语 + `stdio` / Streamable HTTP 双传输**：`runtime/src/layer1-mcp-main.ts`、`runtime/src/layer1-mcp.ts`、`runtime/src/mcp-transport.ts`。
+  - 默认 HTTP 地址：`http://127.0.0.1:39271/mcp`（可通过 `--port` / `INFRAME_MCP_PORT` 修改），`--stdio` 启用 stdio 模式（stdin 断开自动回收，避免僵尸进程）。
+  - 权限模式：`read_only`、`confirm_writes`（默认）、`full_access`（`--permission-mode` / `INFRAME_PERMISSION_MODE`）。
+  - 支持 `INFRAME_MCP_RESULT_FORMAT=structured` 切换结构化输出（默认 `dual` 兼容模式），`observe` schema 缓存与 `localSlaObservations` 有界诊断环（容量 32）。
+- **ACP 托管与子进程生命周期**：`runtime/src/acp.ts` 接入 `win-layer1` Job Object，监听与会话清理已收敛（测试：`runtime/test/acp.test.ts`、`runtime/test/round43-acp-hygiene.test.ts`）。
+
+#### 2. 多模态输入底座（随手打字、眼动、鼠标点击、语音、墨迹、上下文）
+- **注意力融合与三圈层预算**：`runtime/src/attention.ts` 实现多模态注意力总线、200ms EVS 时间线、注视停留预热、`focus`/`parafovea`/`periphery` 增量 token 权重预算（PR `#207`/`#213`）、UIA diff（PR `#190`）与滚动犹豫信号（测试：`attention-aci.test.ts`、`attention-scroll-aci-fusion-132.test.ts`、`round60-observe-spotlight-fastpath.test.ts`、`round64-spotlight-incremental-tokens.test.ts`）。
+- **眼动 Sidecar**：`runtime/src/gaze-sidecar.ts` + `native/win-layer1/scripts/eyetrax_sidecar.py`、`eyetrax_calibrate.py`（基于 MIT 开源 `eyetrax` 与 vendored `third_party/eyetracklib`，无眼动环境自动降级；测试：`gaze-sidecar.test.ts`、`gaze-sidecar-round30.test.ts`）。
+- **流式语音与视觉推理**：`native/win-layer1/src/ai/onnx.rs`、`asr.rs`、`vision.rs`、`native/win-layer1/src/ai_service.rs` 集成 `ort`（`load-dynamic` + DirectML）、`cpal` + `ringbuf`、`sherpa-onnx`/VAD 与分割/检测服务。
+- **空间墨迹、IME 候选与 TSF 宿主边界**：`native/win-layer1/src/spatial_ink.rs`、`ime_candidate.rs`、`tsf_host.rs` 实现空间落字键盘接管（带空闲 TTL 熔断）、`INK_DESYNC` 故障开放与 ADR-2a TSF 线程管理器边界（PR `#195`/`#196`/`#198`/`#201`；测试：`runtime/test/round52-tsf-observe-schema.test.ts` 及对应 Rust 单元测试）。
+- **统一输入认领与物理抢占**：`native/win-layer1/src/claims.rs` 使用 `arc-swap` 无锁 RCU 快照与原子拖拽心跳（`renew_drag` 零分配），统一管理 hit region、配对 swallow/UP、拖拽与 ink 租约 TTL；`native/win-layer1/src/input_preemption.rs` 与 `input_backends.rs` 实现低级键鼠钩子物理输入检测与 `input.nack` 抢占。
+- **窗口与采集基础设施**：`native/win-layer1/src/window_monitor.rs`（PR `#212` 过滤 `EVENT_OBJECT_DESTROY` 为顶层 `OBJID_WINDOW`/`CHILDID_SELF`）、`window_capture.rs`（PR `#201` 脏矩形保留上一帧像素）、`capture_stream.rs`、`bitblt_capture.rs`、`scroll.rs`、`selection.rs`、`monitors.rs`、`sense.rs`、`shared_memory.rs`（`CreateFileMapping` 零拷贝传输）。
+
+#### 3. 合成覆盖层、文档解析与执行/记忆闭环
+- **Win32 覆盖层与合成管线**：`native/win-layer1/src/overlay.rs`、`overlay_d2d.rs`、`overlay_dcomp.rs`、`text_format_cache.rs`、`webview2_layer.rs`、`native/win-layer1/assets/l1-host/`（vendored DOMPurify 3.2.4 / KaTeX 0.16.47 / mermaid 11.17.2），包含预分类 outbox 与关键消息 Treiber 无锁回退栈（PR `#191`）、DComp VirtualSurface Shadow 观察（PR `#193`/`#199`）及显式 opt-in 的 VirtualTile Active fail-open 接缝（PR `#202`）。
+- **PDF 文本提取**：`native/win-layer1/src/document.rs`、`document_text.rs` 默认启用 `pdfium` feature（运行时动态加载 `pdfium.dll` / `INFRAME_PDFIUM_LIBRARY`），缺失或打开失败时自动回退至纯 Rust `lopdf`，可通过 `INFRAME_PDF_ENGINE=lopdf` 显式切换（PR `#194`）。
+- **流式绘制与状态去重**：`runtime/src/bridge.ts`、`overlay.ts`、`trace.ts`、`sla-budget.ts` 实现 `observe` 流式规范化摘要（PR `#185`）、字段变更预过滤与 profile（PR `#201`/`#206`）、overlay 哈希去重与惰性句柄构建（PR `#214`）及可复现基准脚本 `runtime/scripts/bench-observe-tail.mjs`（PR `#204`）。
+- **可执行回滚与时空记忆**：`runtime/src/executor.ts`（`confirm_writes` + `input.nack` 拒提 + 车道空闲回收）、`ledger.ts`（SQLite WAL + FTS5 + `EXCLUSIVE` 锁）、`spatial.ts`、`spatial-layerfs.ts`（内容寻址分支/历史 blob）、`spatial-patch.ts`、`live-surface-state.ts`、`sqlite-startup.ts`。
+- **Child Session 最小运行时接线（`#90`）**：`native/win-layer1/src/child_session.rs`、`child_session_backend.rs`、`child_session_runtime.rs` 及 `runtime/src/native-layer1.ts`/`layer1-mcp.ts` 已落地显式 opt-in 门控、WTS 监督与 `childSession.launch/stop` Act 分支（PR `#186`/`#203`/`#208`；测试：`runtime/test/round61-child-session-runtime.test.ts`）。**注：真实 Windows Pro/Enterprise 回环 RDP 仍待真机验证。**
+
+#### 4. CI 与验证门禁
+- `.github/workflows/ci.yml`：
+  - Ubuntu Node 22：`npm ci` + `npm test`（`tsc` 构建 + `node --test dist/test/*.test.js`）。
+  - Windows：`cargo check --locked`、`cargo test --lib --locked`、`cargo deny check licenses bans`、`py -3 native/win-layer1/scripts/validate-l1-host.py`。
+- 另有 `native/win-layer1/scripts/` 下的离线契约与真机验收脚本（如 `run-acceptance.py`、`validate-*.py`）。
+
+---
+
+### B. 实验性与默认关闭的能力
+
+#### 实验性独立模块（源码已导出，但无默认生产接线）
+在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`InframeRuntime` 默认不构造也不托管其生命周期：
+- `runtime/src/transform-interlayer.ts`：流式变换中间层与骨架标签缓存（PR `#210` 已补齐 `resetBuffer` 与 32 项 FIFO 缓存）。
+- `runtime/src/consistency-lens.ts`：一致性透镜与 `hoverEvidence` JSON 复用（PR `#209` 已合入，含 `round24`/`round28`/`proposal67` 单测）。
+
+> `runtime/src/semantic-pipe.ts` 已在 Round73 正式接线到生产 `InframeRuntime`（构造/窗口与 stop 生命周期、`paintSemanticPipe` 经 `inframe.paint` 投影、`table_edit` 回调校验；顶层 MCP 仍仅 4 个原语）。
+
+#### 需显式开启（opt-in）的能力
+- `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
+- `ChildSessionBackend`（WTS 需显式 opt-in；Windows Home 需额外 `accept_unverified_sku`，且尚未完成真实 RDP 验收）。
+- `INFRAME_ACP_AGENT_COMMAND` 驱动的 ACP Agent 托管。
+- `INFRAME_OBSERVE_PROFILE=1` 分阶段延迟画像。
+
+---
+
+### C. 未实现 / 待真机验收（已知缺口）
+
+- **`#90` Windows Pro/Enterprise 物理机回环 RDP 验收**：尚未在真实 Windows Pro/Enterprise 宿主完成 WTS 子会话登录、attach、DWM 保活与会内键鼠通道实测。
+- **输入法与空间交互真机验收（`#96` / `#99` / `#132` / `#73`）**：微软拼音 IME 真实组合态、`SpaceOnNonEditable`、无框墨迹自由拖拽、融墨视觉融合仍缺物理桌面回归证据。
+- **多显示器 4K / 高刷 / HDR / Occlusion 验收（`#129`）**：Alt+Tab 隐藏/恢复、部分遮挡裁剪、文档滚动补偿、多 DPI 缩放与 VirtualTile Active 真机表现待测。
+- **真实端到端 10s SLA 与眼动硬件校准**：需要物理机跑通 `native/win-layer1/scripts/run-acceptance.py` 与眼动校准，记录真实 VAD→首帧→模型回包链路耗时（非 microbench）。
+- **`HwndLifecycleBus` 统一（Proposal 68B）**：尚未将各子系统的 HWND 销毁与清理监听统一收敛到单一生命周期总线。
+- **剩余 P2 与审计池（`#89` / `#127` / `#129` / `#130`）**：包括性能/渲染后续项及历史分支高价值修复盘点。
+- **发布打包对齐**：提供与主线代码匹配的 `win-layer1.exe` 发布产物及一键安装流程。
+- **仓库与品牌改名（`#126`）**：`inframe` → `Newtype`（含 npm/Cargo 包名、Named Pipe、环境变量前缀、数据目录与文档引用），按计划放在核心收敛后统一执行。
+
+---
+
+## 仓库目录速览
+
+```text
+.
+├── .github/workflows/ci.yml      # 实际生效的 CI（Node 22 + Windows Rust + cargo-deny + l1-host 校验）
+├── plugin.manifest.json          # 插件元数据与入口声明
+├── THIRD_PARTY_NOTICES.md        # 第三方 vendored 与动态加载依赖清单（#63）
+├── LICENSE                       # MIT License (Copyright (c) 2026 wqty123)
+├── runtime/                      # @inframe/runtime (TypeScript, Node >= 22.5)
+│   ├── src/
+│   │   ├── layer1-mcp-main.ts    # CLI 入口（--stdio / HTTP 39271 / 权限模式）
+│   │   ├── layer1-mcp.ts         # 连接 daemon、眼动 sidecar 与 MCP server
+│   │   ├── mcp-transport.ts      # 4 个通用 MCP 原语与 HTTP/stdio 传输
+│   │   ├── bridge.ts             # InframeRuntime 核心编排与摘要/去重
+│   │   ├── attention.ts          # 多模态注意力融合、EVS 与三圈层聚光灯
+│   │   ├── overlay.ts            # 覆盖层表面状态机
+│   │   ├── executor.ts           # 可逆动作执行器与物理抢占
+│   │   ├── ledger.ts             # SQLite Recall 账本（WAL + FTS5）
+│   │   ├── spatial*.ts           # 空间对象、Spatial LayerFS 与批注补丁
+│   │   ├── gaze-sidecar.ts       # EyeTrax 眼动 sidecar 进程封装
+│   │   ├── acp.ts                # ACP 客户端与 Job Object 托管
+│   │   ├── semantic-pipe.ts      # 语义管道缓冲（Round73 生产接线）
+│   │   ├── transform-interlayer.ts # [@experimental] 流式变换中间层
+│   │   └── consistency-lens.ts   # [@experimental] 一致性透镜
+│   ├── scripts/bench-observe-tail.mjs # observe 尾延迟离线基准
+│   └── test/                     # node:test 单元测试套件
+├── native/win-layer1/            # Windows Layer 1 守护进程 (Rust)
+│   ├── src/
+│   │   ├── overlay*.rs           # Win32 / Direct2D / DirectComposition 合成层
+│   │   ├── webview2_layer.rs     # WebView2 无焦点透明宿主与预分类 outbox
+│   │   ├── claims.rs             # 无锁 RCU 输入认领快照与原子心跳
+│   │   ├── input_preemption.rs   # 低级键鼠钩子与物理输入抢占
+│   │   ├── spatial_ink.rs        # 空间落墨键盘接管与 fail-open 保护
+│   │   ├── ime_candidate.rs      # IME 候选窗口追踪
+│   │   ├── tsf_host.rs           # TSF 线程管理器边界（Windows）
+│   │   ├── sense.rs / capture_stream.rs / window_capture.rs / bitblt_capture.rs
+│   │   ├── document.rs / document_text.rs # PDFium (默认动态加载) / lopdf 回退
+│   │   ├── ai/ (onnx.rs, asr.rs, vision.rs) & ai_service.rs
+│   │   ├── child_session*.rs     # WTS Child Session 后端与监督
+│   │   ├── act.rs / ipc.rs / protocol.rs / shared_memory.rs / window_monitor.rs
+│   ├── assets/l1-host/           # WebView2 宿主页面与 vendored DOMPurify/KaTeX/mermaid
+│   └── scripts/                  # 眼动 sidecar、离线校验与真机验收脚本
+├── third_party/                  # 上游开源隔离目录（eyetracklib, floating-ui 等）
+└── docs/                         # 架构规范、设计稿、路线图（部分历史文件待清理）
+```
+
+---
+
+## 快速开始
+
+### 环境要求
+- Node.js `>= 22.5.0`（使用了内置 `node:sqlite`）
+- Windows 10/11 + Rust stable toolchain（构建与运行 `native/win-layer1`）
+- 可选：`python` + `eyetrax`（启用摄像头眼动 sidecar）、`pdfium.dll`（缺失时自动回退至 `lopdf`）
+
+### 1. 构建并测试 TypeScript Runtime
 
 ```bash
 npm install
 npm test
 ```
 
-> **GitHub Actions CI**: Copy `docs/ci/github-actions-ci.yml` to `.github/workflows/ci.yml` locally and push (kept under `docs/ci/` initially so OAuth proxies without `workflow` scope can push cleanly).
+仅运行 `observe` 尾延迟离线基准（无需桌面环境）：
+
+```bash
+npm --workspace @inframe/runtime run bench:observe-tail
+```
+
+### 2. 构建 Native Windows Layer 1 守护进程
+
+```bash
+cd native/win-layer1
+cargo check --locked
+cargo test --lib --locked
+cargo build --release --locked
+```
+
+> 若需要仅使用纯 Rust PDF 解析，可在运行时设置 `INFRAME_PDF_ENGINE=lopdf`。
+
+### 3. 挂载 MCP 服务
+
+先启动 `win-layer1.exe` 守护进程，再启动 `@inframe/runtime`：
+
+- **Streamable HTTP（默认）**：监听 `http://127.0.0.1:39271/mcp`
+
+  ```bash
+  node runtime/dist/src/layer1-mcp-main.js --permission-mode confirm_writes
+  ```
+
+- **stdio**：供 MCP 客户端直接拉起（宿主退出时自动回收）
+
+  ```bash
+  node runtime/dist/src/layer1-mcp-main.js --stdio --permission-mode confirm_writes
+  ```
+
+常用环境变量：
+- `INFRAME_PERMISSION_MODE`：`read_only` | `confirm_writes`（默认）| `full_access`
+- `INFRAME_MCP_PORT`：HTTP 监听端口（默认 `39271`）
+- `INFRAME_DATA_DIR`：SQLite 数据目录（默认 `~/.inframe`）
+- `INFRAME_GAZE=0` / `INFRAME_GAZE_SIDECAR=0`：禁用眼动 sidecar
+- `INFRAME_REFLEX_INK=0`：禁用自动 L0 glint / 认知提示
+- `INFRAME_MCP_RESULT_FORMAT=structured`：关闭兼容性的 `text` 副本，仅返回 `structuredContent`
+- `INFRAME_PDF_ENGINE=lopdf`：显式跳过 PDFium 动态加载
+- `INFRAME_OBSERVE_PROFILE=1`：开启 `observe` 分阶段耗时画像
+
+---
+
+## 文档索引与许可证
+
+- [架构总览 (`docs/architecture.md`)](docs/architecture.md)
+- [路线图 (`docs/roadmap.md`)](docs/roadmap.md)
+- [多模态正交融合 (`docs/architecture/multimodal-orthogonal-fusion.md`)](docs/architecture/multimodal-orthogonal-fusion.md)
+- [空间落墨与 IME (`docs/architecture/spatial-ink-ime.md`)](docs/architecture/spatial-ink-ime.md)
+- [Child Session 后端设计 (`docs/architecture/child-session-backend.md`)](docs/architecture/child-session-backend.md)
+- [第三方依赖与来源 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)
+- **许可证**：[MIT License](LICENSE) — `Copyright (c) 2026 wqty123`

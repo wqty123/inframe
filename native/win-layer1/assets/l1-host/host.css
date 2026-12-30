@@ -1,0 +1,1983 @@
+:root {
+  /* Daemon-injected host-surface contract. --host-bg-rgb is a comma-separated RGB triplet. */
+  --host-bg-rgb: 18, 22, 30;
+  --host-polarity: dark;
+  --l1-accent-rgb: 112, 196, 255;
+  --l1-good-rgb: 72, 224, 166;
+  --l1-bad-rgb: 255, 116, 132;
+  --l1-warn-rgb: 255, 205, 112;
+  --l1-font-scale: 1;
+  --l1-panel-rgb: 12, 19, 30;
+  --l1-ink-rgb: 242, 247, 255;
+  --l1-muted-opacity: .72;
+  --l1-hairline-opacity: .11;
+  --l1-surface-opacity: .22;
+  --l1-surface-strong-opacity: .34;
+  /* #237/#251/#255: optional APCA optical tokens (JS supplies ink only when present). */
+  --l1-apca-scrim: transparent;
+  --l1-apca-scrim-rgb: 0, 0, 0;
+  --l1-apca-scrim-alpha: 0;
+  --l1-optical-blend-mode: normal;
+  --l1-apca-contrast-lc: 0;
+  /* Round75: offline Windows font stacks; zero external URLs/CDN. */
+  --l1-font-sans: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --l1-font-mono: "Cascadia Mono", Consolas, "Courier New", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", monospace;
+  color-scheme: dark;
+}
+
+:lang(en) {
+  --l1-font-sans: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --l1-font-mono: "Cascadia Mono", Consolas, "Courier New", "Yu Gothic UI", "Meiryo", "Microsoft YaHei UI", monospace;
+}
+
+:lang(ja) {
+  --l1-font-sans: "Yu Gothic UI", "Meiryo", "Yu Gothic", "MS PGothic", "Segoe UI", system-ui, sans-serif;
+  --l1-font-mono: "Cascadia Mono", Consolas, "Yu Gothic UI", "Meiryo", monospace;
+}
+
+:lang(zh-CN) {
+  --l1-font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI", system-ui, sans-serif;
+  --l1-font-mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", "SimSun", monospace;
+}
+
+:lang(zh-TW) {
+  --l1-font-sans: "Microsoft JhengHei UI", "Microsoft JhengHei", "MingLiU", "Segoe UI", system-ui, sans-serif;
+  --l1-font-mono: "Cascadia Mono", Consolas, "Microsoft JhengHei UI", "MingLiU", monospace;
+}
+
+:root[data-polarity="light"],
+.l1-component[data-polarity="light"] {
+  --l1-panel-rgb: 246, 249, 253;
+  --l1-ink-rgb: 22, 28, 38;
+  --l1-muted-opacity: .68;
+  --l1-hairline-opacity: .13;
+  --l1-surface-opacity: .16;
+  --l1-surface-strong-opacity: .26;
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+body {
+  font-family: var(--l1-font-sans);
+  font-size: calc(14px * var(--l1-font-scale));
+  line-height: 1.45;
+  color: rgb(var(--l1-ink-rgb));
+  text-rendering: geometricPrecision;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button,
+input,
+[contenteditable="true"] {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+[contenteditable="true"]:focus-visible {
+  outline: 1.5px solid rgba(var(--l1-accent-rgb), .82);
+  outline-offset: 2px;
+}
+
+#l1-root {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+}
+
+/* Ambient presence micro-dot (optional): a 2px edge cue that is invisible at
+   idle and breathes only while a state class / data attribute is active.
+   It has no pointer events, no focus target and no border; it cannot affect
+   hit regions or steal attention. */
+#l1-root::after {
+  content: '';
+  position: fixed;
+  top: 6px;
+  right: 6px;
+  width: 2px;
+  height: 2px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(var(--l1-accent-rgb), .78);
+  box-shadow: 0 0 4px rgba(var(--l1-accent-rgb), .20);
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  z-index: 80;
+  transition: opacity .24s ease;
+  will-change: opacity;
+}
+
+#l1-root.l1-presence-active::after,
+#l1-root.l1-presence-listening::after,
+#l1-root.l1-presence-processing::after,
+#l1-root[data-presence="active"]::after,
+#l1-root[data-presence="listening"]::after,
+#l1-root[data-presence="processing"]::after {
+  opacity: .34;
+  animation: l1-presence-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes l1-presence-breathe {
+  0%, 100% { opacity: .16; }
+  50% { opacity: .46; }
+}
+
+.l1-component {
+  position: absolute;
+  min-width: 120px;
+  min-height: 32px;
+  /* Issue #99: every component is a drag surface. pointer-events is auto so a
+     pointerdown forwarded for the reported component_frame hit region lands
+     here; the root stays none so empty overlay space still passes through. */
+  pointer-events: auto;
+  /* Inline-size container (issue #124): layout adapts to the component's own
+     resolved width (drag/resize) instead of the WebView viewport. The old
+     old viewport media query was dead code because the viewport is the full
+     screen. */
+  container-type: inline-size;
+  /* Boundary containment (issue #97): paint payloads are model/content-controlled —
+     nothing inside a component may escape its declared rect. overflow clips visual
+     overflow; the translate3d transform on positioned nodes already makes this box
+     the containing block for any position:fixed descendant. */
+  overflow: hidden;
+  contain: layout style;
+  /* Issue #73/#99: the default is ink on glass — a paper-coloured halo keeps
+     glyphs readable on busy light/dark hosts without drawing a card box. */
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .30);
+  font-size: calc(14px * var(--l1-font-scale));
+}
+
+/* Native image/link drag would steal a component drag and move the cursor
+   ghost instead of the component. Suppress it; the pointer-capture drag owns
+   the gesture from any blank/title ink area (issue #99). */
+.l1-component img,
+.l1-component a {
+  -webkit-user-drag: none;
+}
+
+.l1-component.is-flow {
+  position: relative;
+  width: min(680px, calc(100vw - 32px));
+  margin: 16px;
+}
+
+.l1-interactive,
+.l1-interactive * {
+  pointer-events: auto;
+}
+/* Issue #99: restrained hover-only top drag grip (44x5). Hidden by default;
+   fading in to .25 opacity on hover gives a quiet affordance without adding
+   a visible card/box around the component. */
+.l1-drag-handle {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  width: 44px;
+  height: 5px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: rgba(var(--l1-ink-rgb), .9);
+  box-shadow: 0 0 6px rgba(var(--host-bg-rgb), .55);
+  opacity: 0;
+  transition: opacity .14s ease;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  z-index: 50;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.l1-component:hover > .l1-drag-handle,
+.l1-component.l1-dragging > .l1-drag-handle {
+  opacity: .25;
+}
+
+/* During a drag the whole component (including children) shows the grabbing
+   cursor and suppresses text selection; no focus is moved by JS. */
+.l1-component.l1-dragging,
+.l1-component.l1-dragging * {
+  cursor: grabbing !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+
+.l1-surface {
+  position: relative;
+  overflow: hidden;
+  /* Frameless by default (issues #111/#113/#124): no rounded gradient card, no
+     outer border, no drop shadow and no backdrop-filter (it cannot sample the
+     host desktop through a transparent WebView2 and only burns GPU). Content
+     melts into the host surface; `.l1-frameless` is kept as an explicit alias. */
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.l1-frameless {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.l1-kicker {
+  color: rgba(var(--l1-accent-rgb), .88);
+  font-size: .72em;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.l1-muted {
+  color: rgba(var(--l1-ink-rgb), var(--l1-muted-opacity));
+}
+
+.l1-title {
+  margin: 0;
+  font-size: 1.08em;
+  font-weight: 650;
+  letter-spacing: -.01em;
+}
+
+.l1-body-text {
+  color: rgba(var(--l1-ink-rgb), .88);
+}
+
+.l1-body-text strong,
+.l1-body-text b {
+  color: rgb(var(--l1-ink-rgb));
+  font-weight: 700;
+}
+
+.l1-error {
+  padding: 8px 0;
+  border-radius: 0;
+  color: rgb(var(--l1-bad-rgb));
+  background: transparent;
+  font-size: .86em;
+  white-space: pre-wrap;
+}
+
+/* #73/#237 rejected quiz/table payload notice: plain text only, no opaque
+   panel, border, shadow or backdrop; the APCA ink fallback stays frameless. */
+.l1-error.l1-payload-rejected {
+  margin: 0;
+  padding: 8px 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  font-size: .86em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35), 0 0 12px var(--l1-apca-scrim);
+  user-select: text;
+}
+
+/* Quiz */
+.l1-quiz {
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.l1-quiz-topline {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.l1-progress {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(var(--l1-ink-rgb), .10);
+}
+
+.l1-progress > span {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(var(--l1-accent-rgb), .72), rgba(var(--l1-good-rgb), .86));
+  box-shadow: 0 0 12px rgba(var(--l1-accent-rgb), .55);
+  transition: width .24s ease;
+}
+
+.l1-quiz-count,
+.l1-quiz-score {
+  font-size: .77em;
+  color: rgba(var(--l1-ink-rgb), .72);
+  white-space: nowrap;
+}
+
+.l1-quiz-score {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.l1-score-pill {
+  min-width: 28px;
+  padding: 2px 4px;
+  border-radius: 0;
+  text-align: center;
+  background: transparent;
+}
+
+.l1-score-pill.good { color: rgb(var(--l1-good-rgb)); }
+.l1-score-pill.bad { color: rgb(var(--l1-bad-rgb)); }
+
+.l1-quiz-main {
+  display: grid;
+  grid-template-columns: minmax(120px, .86fr) minmax(170px, 1.14fr);
+  gap: 16px;
+  min-height: 0;
+  flex: 1;
+}
+
+.l1-quiz-question {
+  align-self: start;
+  font-size: 1.04em;
+  font-weight: 620;
+  line-height: 1.42;
+  color: rgba(var(--l1-ink-rgb), .94);
+  user-select: text;
+}
+
+.l1-quiz-question .katex {
+  font-size: 1.03em;
+}
+
+.l1-quiz-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--l1-accent-rgb), .32) transparent;
+}
+
+.l1-quiz-option {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  color: rgba(var(--l1-ink-rgb), .88);
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  transition: transform .16s ease, background .16s ease, color .16s ease;
+}
+
+.l1-quiz-option:hover {
+  transform: translateY(-1px);
+  color: rgb(var(--l1-ink-rgb));
+  background: rgba(var(--l1-accent-rgb), .10);
+}
+
+.l1-quiz-option.is-selected {
+  color: rgb(var(--l1-ink-rgb));
+  background: rgba(var(--l1-accent-rgb), .16);
+}
+
+.l1-quiz-option.is-correct {
+  background: rgba(var(--l1-good-rgb), .14);
+}
+
+.l1-quiz-option.is-incorrect {
+  background: rgba(var(--l1-bad-rgb), .12);
+}
+
+.l1-option-key {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: rgb(var(--l1-accent-rgb));
+  background: transparent;
+  font-size: .76em;
+  font-weight: 750;
+}
+
+.l1-quiz-option.is-selected .l1-option-key {
+  color: rgb(var(--l1-ink-rgb));
+  background: transparent;
+  text-shadow: 0 0 12px rgba(var(--l1-accent-rgb), .50);
+}
+
+.l1-option-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.l1-option-state {
+  width: 18px;
+  text-align: center;
+  color: rgba(var(--l1-ink-rgb), .54);
+}
+
+.l1-quiz-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.l1-nav,
+.l1-submit,
+.l1-hint-toggle {
+  min-height: 29px;
+  padding: 5px 11px;
+  border-radius: 10px;
+  color: rgba(var(--l1-ink-rgb), .78);
+  background: transparent;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .45);
+  transition: background .15s ease, color .15s ease, transform .15s ease;
+}
+
+.l1-nav:hover,
+.l1-submit:hover,
+.l1-hint-toggle:hover {
+  transform: translateY(-1px);
+  color: rgb(var(--l1-ink-rgb));
+  background: rgba(var(--l1-accent-rgb), .14);
+}
+
+.l1-submit {
+  color: rgb(var(--l1-accent-rgb));
+  font-weight: 680;
+  background: transparent;
+  text-shadow: 0 0 12px rgba(var(--l1-accent-rgb), .35);
+}
+
+.l1-submit:disabled,
+.l1-nav:disabled {
+  cursor: default;
+  opacity: .38;
+  transform: none;
+}
+
+.l1-quiz-navgroup {
+  display: flex;
+  gap: 7px;
+}
+
+.l1-quiz-hint {
+  padding: 2px 0 2px 9px;
+  border-left: 2px solid rgba(var(--l1-warn-rgb), .55);
+  color: rgba(var(--l1-ink-rgb), .78);
+  background: transparent;
+  border-radius: 0;
+  font-size: .88em;
+  user-select: text;
+}
+
+.l1-quiz-feedback {
+  min-height: 18px;
+  font-size: .84em;
+  color: rgba(var(--l1-ink-rgb), .70);
+}
+
+.l1-quiz-feedback.good { color: rgb(var(--l1-good-rgb)); }
+.l1-quiz-feedback.bad { color: rgb(var(--l1-bad-rgb)); }
+.l1-quiz-feedback:empty { display: none; }
+
+.l1-component.is-compact-x .l1-quiz {
+  padding-inline: 10px;
+}
+
+.l1-component.is-compact-x .l1-quiz-main {
+  grid-template-columns: 1fr;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 7px;
+  overflow: hidden;
+}
+
+.l1-component.is-compact-x .l1-quiz-question {
+  font-size: .95em;
+  line-height: 1.28;
+}
+
+.l1-component.is-compact-y .l1-quiz {
+  padding-block: 8px;
+  gap: 5px;
+  font-size: .88em;
+}
+
+.l1-component.is-compact-y .l1-quiz-topline {
+  grid-template-columns: 1fr auto;
+  gap: 7px;
+}
+
+.l1-component.is-compact-y .l1-quiz-score {
+  display: none;
+}
+
+.l1-component.is-compact-y .l1-quiz-options {
+  gap: 5px;
+}
+
+.l1-component.is-compact-y .l1-quiz-option {
+  min-height: 27px;
+  padding: 4px 8px;
+  gap: 6px;
+}
+
+.l1-component.is-compact-y .l1-option-key {
+  width: 19px;
+  height: 19px;
+  font-size: .72em;
+}
+
+.l1-component.is-compact-y .l1-quiz-actions {
+  gap: 6px;
+}
+
+.l1-component.is-compact-y .l1-nav,
+.l1-component.is-compact-y .l1-submit,
+.l1-component.is-compact-y .l1-hint-toggle {
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: .88em;
+}
+
+.l1-component.is-compact-y .l1-quiz-navgroup {
+  gap: 5px;
+}
+
+.l1-component.is-micro-y .l1-quiz {
+  font-size: .80em;
+}
+
+.l1-component.is-micro-y .l1-progress {
+  height: 2px;
+}
+
+.l1-component.is-micro-y .l1-quiz-count {
+  font-size: .72em;
+}
+
+.l1-component.is-micro-y .l1-quiz-question {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.l1-component.is-micro-y .l1-quiz-option {
+  min-height: 23px;
+  padding-block: 2px;
+}
+
+.l1-component.is-micro-y .l1-quiz-hint,
+.l1-component.is-micro-y .l1-hint-toggle {
+  display: none;
+}
+
+/* Charts */
+.l1-chart {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px 9px;
+}
+
+.l1-chart-kpi {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding-inline: 6px;
+  text-shadow: 0 0 18px rgba(var(--host-bg-rgb), .45);
+}
+
+.l1-chart-value {
+  font-size: 2.05em;
+  line-height: 1;
+  font-weight: 720;
+  letter-spacing: -.035em;
+  color: rgb(var(--l1-ink-rgb));
+}
+
+.l1-chart-label {
+  font-size: .84em;
+  color: rgba(var(--l1-ink-rgb), .64);
+}
+
+.l1-chart-svg {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: block;
+  overflow: visible;
+}
+
+.l1-chart-grid {
+  stroke: rgba(var(--l1-ink-rgb), .075);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.l1-chart-axis-label {
+  fill: rgba(var(--l1-ink-rgb), .52);
+  font-size: 11px;
+}
+
+.l1-chart-line {
+  fill: none;
+  stroke: rgb(var(--l1-accent-rgb));
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 5px rgba(var(--l1-accent-rgb), .70));
+}
+
+.l1-chart-area {
+  fill: rgba(var(--l1-accent-rgb), .09);
+}
+
+.l1-chart-bar {
+  fill: rgba(var(--l1-accent-rgb), .66);
+  filter: drop-shadow(0 0 4px rgba(var(--l1-accent-rgb), .32));
+}
+
+.l1-chart-bar:hover,
+.l1-chart-point:hover {
+  filter: drop-shadow(0 0 8px rgba(var(--l1-accent-rgb), .88));
+}
+
+.l1-chart-point {
+  fill: rgb(var(--l1-accent-rgb));
+  stroke: rgba(var(--host-bg-rgb), .85);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 4px rgba(var(--l1-accent-rgb), .65));
+}
+
+.l1-chart-crosshair {
+  stroke: rgba(var(--l1-accent-rgb), .66);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  filter: drop-shadow(0 0 4px rgba(var(--l1-accent-rgb), .75));
+  pointer-events: none;
+}
+
+.l1-chart-tooltip {
+  fill: rgb(var(--l1-ink-rgb));
+  font-size: 12px;
+  font-weight: 650;
+  paint-order: stroke;
+  stroke: rgba(var(--host-bg-rgb), .78);
+  stroke-width: 4px;
+  pointer-events: none;
+}
+
+/* #237 pointer scrub / range selection cursors: translucent marks only, no
+   panel or border. Range bands sit above data and below the crosshair. */
+.l1-chart-range-band {
+  fill: rgba(var(--l1-accent-rgb), .12);
+  stroke: none;
+  pointer-events: none;
+}
+.l1-chart-range-edge {
+  stroke: rgba(var(--l1-accent-rgb), .82);
+  stroke-width: 1.2;
+  stroke-dasharray: 2 3;
+  filter: drop-shadow(0 0 4px rgba(var(--l1-accent-rgb), .62));
+  pointer-events: none;
+}
+.l1-chart.is-chart-range-scrubbing .l1-chart-range-band {
+  fill: rgba(var(--l1-accent-rgb), .16);
+}
+.l1-chart.is-chart-scrubbing .l1-chart-hit,
+.l1-chart.is-chart-range-scrubbing .l1-chart-hit { cursor: ew-resize; }
+
+.l1-chart-hit {
+  fill: transparent;
+  pointer-events: all;
+  touch-action: none;
+}
+
+/* Tables */
+.l1-table-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px;
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .34);
+}
+
+.l1-table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.l1-table-search {
+  width: min(190px, 46%);
+  border: 0;
+  border-bottom: 1px solid rgba(var(--l1-ink-rgb), .14);
+  border-radius: 0;
+  padding: 5px 2px;
+  color: rgb(var(--l1-ink-rgb));
+  background: transparent;
+}
+
+.l1-table-search::placeholder {
+  color: rgba(var(--l1-ink-rgb), .42);
+}
+
+.l1-table-scroll {
+  overflow: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--l1-accent-rgb), .42) transparent;
+}
+
+.l1-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .92em;
+}
+
+.l1-table th {
+  padding: 8px 10px 7px;
+  color: rgba(var(--l1-ink-rgb), .61);
+  font-size: .78em;
+  font-weight: 700;
+  letter-spacing: .055em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.l1-table th button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  font-weight: inherit;
+}
+
+.l1-table td {
+  padding: 9px 10px;
+  border-top: 1px solid rgba(var(--l1-ink-rgb), .075);
+  color: rgba(var(--l1-ink-rgb), .84);
+  font-family: inherit;
+  user-select: text;
+}
+
+.l1-table tr:hover td {
+  background: rgba(var(--l1-accent-rgb), .035);
+}
+
+.l1-table [contenteditable="true"] {
+  min-width: 44px;
+  border-radius: 6px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  /* Round77: inherit the page :lang(en/ja/zh-CN/zh-TW) stack, never a hard-coded Latin font. */
+  font-family: inherit;
+  outline: none;
+  caret-color: rgb(var(--l1-accent-rgb));
+  transition: background-color .12s ease, box-shadow .12s ease;
+}
+
+.l1-table [contenteditable="true"]:hover {
+  background: rgba(var(--l1-accent-rgb), .05);
+}
+
+.l1-table [contenteditable="true"]:focus,
+.l1-table [contenteditable="true"][data-edit-state="editing"] {
+  background: rgba(var(--l1-accent-rgb), .10);
+  box-shadow: inset 0 0 0 1px rgba(var(--l1-accent-rgb), .48), inset 0 -2px 0 rgba(var(--l1-accent-rgb), .88);
+}
+
+.l1-table [contenteditable="true"][data-edit-state="invalid"],
+.l1-table [contenteditable="true"][aria-invalid="true"] {
+  background: rgba(var(--l1-bad-rgb), .12);
+  box-shadow: inset 0 -2px 0 rgba(var(--l1-bad-rgb), .92);
+  color: rgba(var(--l1-ink-rgb), .94);
+}
+
+.l1-table-empty {
+  padding: 18px 10px;
+  color: rgba(var(--l1-ink-rgb), .52);
+  text-align: center;
+}
+
+/* Figures, mathematics, diagrams */
+.l1-figure {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.l1-figure img,
+.l1-figure svg {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100% - 28px);
+  border-radius: 0;
+}
+
+/* Optical blending follows the component's own sampled polarity (issue #124),
+   not only the global theme: a left-dark/right-light desktop can show both in
+   one frame. The per-component selectors keep precedence; the root
+   polarity fallback covers components without a data-polarity attribute
+   (PR #128 leftover, issue #99). */
+:root[data-polarity="dark"] .l1-component:not([data-polarity]) .l1-figure img.blend-invert,
+.l1-component[data-polarity="dark"] .l1-figure img.blend-invert {
+  filter: invert(.92) hue-rotate(180deg) saturate(.82);
+  mix-blend-mode: screen;
+}
+
+:root[data-polarity="light"] .l1-component:not([data-polarity]) .l1-figure img.blend-multiply,
+.l1-component[data-polarity="light"] .l1-figure img.blend-multiply {
+  mix-blend-mode: multiply;
+}
+
+.l1-figure-caption {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: rgba(var(--l1-ink-rgb), .62);
+  font-size: .78em;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .45);
+}
+
+.l1-source {
+  opacity: .72;
+}
+
+/* #237 inline visual citation: text-only optical chrome, never a panel.
+   Strict gate: transparent, no border/shadow/backdrop, host-polarity ink. */
+.l1-visual-citation {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: rgba(var(--l1-ink-rgb), .72);
+}
+
+.l1-visual-citation .l1-figure-caption {
+  color: rgba(var(--l1-ink-rgb), .72);
+}
+.l1-visual-citation .l1-visual-caption-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.l1-visual-citation .l1-visual-title {
+  color: rgba(var(--l1-ink-rgb), .92);
+  font-weight: 600;
+}
+.l1-visual-citation .l1-visual-caption-text {
+  color: rgba(var(--l1-ink-rgb), .66);
+}
+.l1-visual-citation .l1-visual-source {
+  color: rgba(var(--l1-ink-rgb), .55);
+  white-space: nowrap;
+}
+.l1-visual-citation .l1-visual-source-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--l1-ink-rgb), .25);
+  text-underline-offset: 2px;
+}
+.l1-visual-citation .l1-visual-domain {
+  color: rgba(var(--l1-ink-rgb), .45);
+}
+
+.l1-math {
+  width: 100%;
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 6px;
+  color: rgb(var(--l1-ink-rgb));
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .40);
+  user-select: text;
+}
+
+.l1-math .katex-display {
+  margin: 0;
+}
+
+/* Round72: inline/block math shares the sampled component polarity, stays fully
+   transparent, and never traps drag/click-through pointer handling. */
+.l1-math-inline {
+  color: inherit;
+}
+
+.l1-math-inline .katex,
+.l1-math .katex {
+  color: inherit;
+}
+
+.l1-math-inline.l1-math-block {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.l1-math-fallback {
+  display: inline;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgb(var(--l1-ink-rgb));
+  background: transparent;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35);
+}
+
+.l1-math-fallback.l1-math-block {
+  display: block;
+  margin: 0;
+  text-align: left;
+}
+
+/* Round79: visible but frameless math error fallback (no card fill/border/backdrop). */
+.l1-math-fallback[data-math-status="malformed"],
+.l1-math-fallback[data-math-status="unsafe"],
+.l1-math-fallback[data-math-status="oversized"],
+.l1-math-fallback[data-math-status="control"],
+.l1-math-fallback[data-math-status="delimiter"],
+.l1-math-fallback[data-math-status="unavailable"] {
+  background: transparent;
+  color: rgb(var(--l1-ink-rgb));
+  border-radius: 3px;
+  box-shadow: inset 0 -1px 0 rgba(var(--l1-bad-rgb), .72);
+  text-decoration: none;
+}
+
+.l1-math-fallback.l1-math-block[data-math-status="malformed"],
+.l1-math-fallback.l1-math-block[data-math-status="unsafe"],
+.l1-math-fallback.l1-math-block[data-math-status="oversized"],
+.l1-math-fallback.l1-math-block[data-math-status="control"],
+.l1-math-fallback.l1-math-block[data-math-status="delimiter"],
+.l1-math-fallback.l1-math-block[data-math-status="unavailable"] {
+  padding: 6px 8px;
+  box-shadow: inset 0 -1px 0 rgba(var(--l1-bad-rgb), .58);
+}
+
+.l1-mermaid,
+.l1-diagram {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.l1-mermaid svg,
+.l1-diagram svg {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* #237 Mermaid fallback: visible bounded source text only, never a card. */
+.l1-mermaid-fallback {
+  margin: 0;
+  padding: 4px 0;
+  max-height: 45%;
+  overflow: auto;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-family: var(--l1-font-mono);
+  font-size: .78em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.l1-html-fragment {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  color: rgba(var(--l1-ink-rgb), .88);
+  user-select: text;
+}
+
+.l1-html-fragment > :first-child {
+  margin-top: 0;
+}
+
+.l1-html-fragment > :last-child {
+  margin-bottom: 0;
+}
+
+@container (max-width: 420px) {
+  .l1-quiz-main {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .l1-quiz {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+    transition-delay: 0ms !important;
+    animation-duration: .01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+  }
+  #l1-root::after,
+  .l1-drag-handle,
+  .l1-progress > span,
+  .l1-quiz-option,
+  .l1-nav,
+  .l1-submit,
+  .l1-hint-toggle,
+  .l1-table [contenteditable="true"],
+  .l1-live-canvas,
+  .l1-live-slider,
+  .l1-live-toggle,
+  .l1-chart-crosshair,
+  .l1-chart-tooltip,
+  .l1-chart-range-band,
+  .l1-chart-range-edge {
+    transition: none !important;
+  }
+  #l1-root.l1-presence-active::after,
+  #l1-root.l1-presence-listening::after,
+  #l1-root.l1-presence-processing::after,
+  #l1-root[data-presence="active"]::after,
+  #l1-root[data-presence="listening"]::after,
+  #l1-root[data-presence="processing"]::after {
+    animation: none !important;
+  }
+  .l1-ink-caret { animation: none !important; opacity: 1 !important; }
+  .l1-quiz-option:hover,
+  .l1-nav:hover,
+  .l1-submit:hover,
+  .l1-hint-toggle:hover { transform: none !important; }
+  .l1-chart,
+  .l1-chart *,
+  .l1-quiz,
+  .l1-quiz *,
+  .l1-live-surface,
+  .l1-live-surface * {
+    animation: none !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The JS media-query binding mirrors the same preference into this host class
+   and data-motion="reduced" attribute for state consumers and per-component
+   motion gates. Decorative chart/quiz/live-surface motion stops here too. */
+#l1-root.l1-reduced-motion::after { transition: none !important; }
+#l1-root.l1-reduced-motion.l1-presence-active::after,
+#l1-root.l1-reduced-motion.l1-presence-listening::after,
+#l1-root.l1-reduced-motion.l1-presence-processing::after,
+#l1-root.l1-reduced-motion[data-presence="active"]::after,
+#l1-root.l1-reduced-motion[data-presence="listening"]::after,
+#l1-root.l1-reduced-motion[data-presence="processing"]::after { animation: none !important; }
+#l1-root.l1-reduced-motion .l1-ink-caret { animation: none !important; opacity: 1 !important; }
+#l1-root.l1-reduced-motion .l1-chart,
+#l1-root.l1-reduced-motion .l1-chart *,
+#l1-root.l1-reduced-motion .l1-quiz,
+#l1-root.l1-reduced-motion .l1-quiz *,
+#l1-root.l1-reduced-motion .l1-live-surface,
+#l1-root.l1-reduced-motion .l1-live-surface * {
+  animation: none !important;
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+#l1-root.l1-reduced-motion .l1-quiz-option:hover,
+#l1-root.l1-reduced-motion .l1-nav:hover,
+#l1-root.l1-reduced-motion .l1-submit:hover,
+#l1-root.l1-reduced-motion .l1-hint-toggle:hover { transform: none !important; }
+
+/* #237 forced-colors: keep focus rings, selected states, range cursors and
+   spatial selection marks on system colors instead of low-alpha decorative
+   fills that Windows high-contrast would otherwise wash out. */
+@media (forced-colors: active) {
+  button:focus-visible,
+  input:focus-visible,
+  [contenteditable="true"]:focus-visible,
+  .l1-table [contenteditable="true"]:focus {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
+  }
+  #l1-root::after,
+  .l1-drag-handle,
+  .l1-progress > span { background: Highlight; box-shadow: none; }
+  .l1-quiz-option.is-selected,
+  .l1-quiz-option.is-correct,
+  .l1-quiz-option.is-incorrect,
+  .l1-quiz-option[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    background: transparent !important;
+    color: CanvasText !important;
+    forced-color-adjust: none;
+  }
+  .l1-chart-range-band {
+    fill: Highlight;
+    fill-opacity: .22;
+    stroke: Highlight;
+    forced-color-adjust: none;
+  }
+  .l1-chart-range-edge,
+  .l1-chart-crosshair { stroke: Highlight; forced-color-adjust: none; }
+  .l1-chart-point { fill: Highlight; stroke: Canvas; forced-color-adjust: none; }
+  .l1-chart-line { stroke: Highlight; filter: none; forced-color-adjust: none; }
+  .l1-chart-bar { fill: Highlight; filter: none; forced-color-adjust: none; }
+  .l1-chart-tooltip { fill: CanvasText; stroke: Canvas; forced-color-adjust: none; }
+  .l1-spatial-frame { outline-color: Highlight; }
+  .l1-spatial-marquee { border-color: Highlight; background: transparent; }
+  .l1-spatial-handle,
+  .l1-spatial-curve-handle {
+    background: Highlight;
+    border: 1px solid ButtonText;
+    box-shadow: none;
+    forced-color-adjust: none;
+  }
+  .l1-spatial-pin { background: Highlight; color: HighlightText; box-shadow: none; forced-color-adjust: none; }
+  .l1-spatial-toolbar button,
+  .l1-spatial-feedback button,
+  .l1-spatial-style button,
+  .l1-spatial-style input { color: ButtonText; text-shadow: none; }
+  .l1-spatial-style { color: ButtonText; text-shadow: none; }
+  .l1-table [contenteditable="true"][data-edit-state="editing"],
+  .l1-table [contenteditable="true"]:focus {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+    background: transparent;
+  }
+  .l1-table [contenteditable="true"][data-edit-state="invalid"],
+  .l1-table [contenteditable="true"][aria-invalid="true"] {
+    outline: 2px solid Mark;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+  .l1-live-slider input[type="range"] { accent-color: Highlight; }
+}
+
+/* layout_sync §3.3: rect resolved empty (host scrolled out of view) — hide, never remove */
+.l1-component.is-layout-hidden {
+  visibility: hidden;
+}
+
+/* Live Surface replace_in_place (issue #91): opaque paper-matched backdrop that
+ * erases the dead pixels underneath, with 6px feathered edges so the seam is
+ * invisible against the document. */
+.l1-replace-in-place {
+  background: rgb(var(--host-bg-rgb, 255, 255, 255)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-radius: 4px;
+  box-shadow: none !important;
+  -webkit-mask-image:
+    linear-gradient(to right, transparent 0, black 6px, black calc(100% - 6px), transparent 100%),
+    linear-gradient(to bottom, transparent 0, black 6px, black calc(100% - 6px), transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, transparent 0, black 6px, black calc(100% - 6px), transparent 100%),
+    linear-gradient(to bottom, transparent 0, black 6px, black calc(100% - 6px), transparent 100%);
+  mask-composite: intersect;
+}
+/* issue #111/#124: the old selectors targeted nonexistent card/glass classes;
+   the live surface renders .l1-surface, so strip its chrome here. */
+.l1-replace-in-place .l1-surface {
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+}
+
+/* Live Surface controls (issue #91) */
+/* The slider bank must never squeeze the canvas out of the declared rect
+   (issue #113): the canvas takes the remaining height via flex:1 and host.js
+   sizes the backing store from its CSS box × DPR. */
+.l1-live-surface { display: flex; flex-direction: column; gap: 6px; padding: 8px; position: relative; height: 100%; min-height: 0; }
+.l1-live-canvas { display: block; flex: 1; width: 100%; min-height: 0; touch-action: none; }
+.l1-live-slider { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.l1-live-slider input[type="range"] { flex: 1; min-width: 80px; accent-color: rgb(var(--l1-accent-rgb, 90, 160, 255)); }
+.l1-live-slider-label { opacity: 0.85; min-width: 40px; }
+.l1-live-slider-value { opacity: 0.7; min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
+
+.l1-live-toggle {
+  position: absolute; top: 2px; right: 4px; width: 18px; height: 18px;
+  border: none; background: transparent; opacity: 0.35; cursor: pointer;
+  font-size: 12px; color: inherit; padding: 0; line-height: 1;
+}
+.l1-live-toggle:hover { opacity: 0.8; }
+.l1-live-toggle.is-dissolved { opacity: 0.8; }
+.l1-dissolved .l1-live-canvas,
+.l1-dissolved .l1-live-slider { opacity: 0; pointer-events: none; transition: opacity 180ms; }
+.l1-dissolved { background: transparent !important; -webkit-mask-image: none !important; mask-image: none !important; }
+.l1-live-canvas, .l1-live-slider { transition: opacity 180ms; }
+
+/* #91/#237 Live Surface invalid-descriptor fallback: a bounded plain-text
+   note only — transparent, no border/shadow/panel and no card chrome. */
+.l1-live-fallback {
+  justify-content: center;
+}
+.l1-live-fallback-text {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: .84em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .88);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35);
+  user-select: text;
+}
+
+/* Spatial ink typing (issue #96): zero-chrome text printed directly onto the host.
+   The ink color follows the host polarity's --l1-ink-rgb and the soft halo uses the
+   sampled host background instead of the old hardcoded white + three black rings
+   (issue #111/#113). */
+.l1-ink-block {
+  position: absolute;
+  pointer-events: none;
+  color: rgb(var(--l1-ink-rgb));
+  font-size: calc(17px * var(--l1-font-scale, 1));
+  font-family: inherit;
+  /* Issue #96 ctrl_enter mode: plain Enter inserts \n inside a block; pre-wrap
+     keeps those newlines (and wraps long lines) without adding any chrome. */
+  white-space: pre-wrap;
+  text-shadow:
+    0 1px 2px rgba(var(--host-bg-rgb), 0.55),
+    0 0 10px rgba(var(--host-bg-rgb), 0.35);
+}
+.l1-ink-block.is-pending {
+  opacity: 0.72;
+}
+.l1-ink-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  vertical-align: text-bottom;
+  margin-left: 1px;
+  background: currentColor;
+  animation: l1-ink-blink 1.05s ease-in-out infinite;
+}
+@keyframes l1-ink-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* ---- #156 universal spatial editing chrome --------------------------------
+   Transient ONLY: these nodes exist while edit mode / a selection is active
+   (host.js spatial* functions). The default frameless ink surface stays
+   background: transparent / border: 0, so selection adds no card or hard
+   border and no node ever moves keyboard focus. */
+.l1-spatial-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483600;
+}
+
+.l1-spatial-selection { position: absolute; inset: 0; pointer-events: none; }
+
+.l1-spatial-frame {
+  position: absolute;
+  pointer-events: none;
+  outline: 1px dashed rgba(var(--l1-accent-rgb), .72);
+  outline-offset: 3px;
+}
+
+.l1-spatial-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: rgba(var(--l1-accent-rgb), .92);
+  box-shadow: 0 0 0 1px rgba(var(--host-bg-rgb), .55);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+}
+.l1-spatial-handle.is-nw { cursor: nwse-resize; }
+.l1-spatial-handle.is-se { cursor: nwse-resize; }
+.l1-spatial-handle.is-ne { cursor: nesw-resize; }
+.l1-spatial-handle.is-sw { cursor: nesw-resize; }
+.l1-spatial-handle.is-n, .l1-spatial-handle.is-s { cursor: ns-resize; }
+.l1-spatial-handle.is-e, .l1-spatial-handle.is-w { cursor: ew-resize; }
+
+.l1-spatial-curve-handle {
+  top: -24px !important;
+  left: 50% !important;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  text-align: center;
+  font-size: 13px;
+  color: rgb(var(--host-bg-rgb));
+  cursor: crosshair;
+  background: rgba(var(--l1-accent-rgb), .82);
+}
+
+.l1-spatial-marquee {
+  position: absolute;
+  border: 1px dashed rgba(var(--l1-accent-rgb), .85);
+  background: rgba(var(--l1-accent-rgb), .08);
+  pointer-events: none;
+}
+
+.l1-spatial-toolbar {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.l1-spatial-toolbar button,
+.l1-spatial-feedback button {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: rgba(var(--l1-ink-rgb), .92);
+  cursor: pointer;
+  text-shadow: 0 0 8px rgba(var(--host-bg-rgb), .65);
+}
+.l1-spatial-toolbar button:hover,
+.l1-spatial-feedback button:hover { background: rgba(var(--l1-accent-rgb), .16); }
+.l1-spatial-toolbar button.is-active { color: rgb(var(--l1-accent-rgb)); }
+
+/* #156: the action bar is text-only optical chrome: no panel fill, no blur.
+   Both actions inherit the host polarity ink; Clear stays quieter at rest. */
+.l1-spatial-toolbar .l1-spatial-delete { font-weight: 600; }
+.l1-spatial-toolbar .l1-spatial-clear { color: rgba(var(--l1-ink-rgb), .72); }
+.l1-spatial-toolbar .l1-spatial-clear:hover { color: rgba(var(--l1-ink-rgb), .95); }
+
+.l1-spatial-hint {
+  font-size: 10px;
+  color: rgba(var(--l1-ink-rgb), .72);
+  padding: 0 4px;
+}
+
+.l1-spatial-pin {
+  position: absolute;
+  width: 17px;
+  height: 17px;
+  line-height: 17px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgb(var(--l1-accent-rgb));
+  color: rgb(var(--host-bg-rgb));
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(var(--host-bg-rgb), .4);
+}
+
+.l1-spatial-feedback {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  background: transparent;
+  border: 0;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+.l1-spatial-feedback input {
+  min-width: 210px;
+  padding: 3px 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  font: inherit;
+  font-size: 12px;
+  color: rgb(var(--l1-ink-rgb));
+  box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);
+  text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
+}
+.l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
+
+/* #156 F12 / PPT-style in-place property editor. Frameless optical chrome:
+   no panel fill, border, shadow or backdrop-filter; text follows APCA ink when
+   available and otherwise the host-polarity ink. Only whitelisted per-field
+   preview attributes/variables (written by host.js) are consumed here. */
+.l1-spatial-style {
+  position: absolute;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 6px;
+  max-width: calc(100vw - 8px);
+  padding: 2px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  white-space: nowrap;
+  pointer-events: auto;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .92);
+  font-size: 10px;
+  line-height: 1.25;
+  text-shadow: 0 0 8px rgba(var(--host-bg-rgb), .65), 0 0 12px var(--l1-apca-scrim);
+  box-sizing: border-box;
+}
+
+.l1-spatial-style-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: inherit;
+}
+
+.l1-spatial-style-label,
+.l1-spatial-style-readout {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .68);
+  font-size: 9px;
+  line-height: 1.2;
+}
+
+.l1-spatial-style-readout {
+  min-width: 2.3em;
+  font-variant-numeric: tabular-nums;
+}
+
+.l1-spatial-style-input {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: inherit;
+}
+
+.l1-spatial-style-input[type="range"] {
+  width: 38px;
+  height: 12px;
+  accent-color: rgb(var(--l1-accent-rgb));
+}
+
+.l1-spatial-style-input[type="color"] {
+  width: 18px;
+  height: 14px;
+  border-radius: 3px;
+}
+
+.l1-spatial-style button {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .86);
+  cursor: pointer;
+  text-shadow: inherit;
+}
+
+.l1-spatial-style button:hover { background: rgba(var(--l1-accent-rgb), .16); }
+.l1-spatial-style .l1-spatial-style-apply { color: rgb(var(--l1-accent-rgb)); font-weight: 600; }
+
+/* F12 live preview: whitelisted field -> node attribute -> CSS variable only.
+   Inline values are intentionally consumed via !important so layout_sync's
+   position/size writes cannot erase the local preview mid-edit; Esc restores
+   the exact captured previous attributes/variables in host.js. */
+.l1-component[data-spatial-style-color] {
+  --l1-apca-ink-rgb: var(--l1-style-color-rgb) !important;
+  --l1-ink-rgb: var(--l1-style-color-rgb) !important;
+}
+
+.l1-component[data-spatial-style-accent] {
+  --l1-accent-rgb: var(--l1-style-accent-rgb) !important;
+}
+
+.l1-component[data-spatial-style-font-size] { font-size: var(--l1-style-font-size) !important; }
+.l1-component[data-spatial-style-padding] { padding: var(--l1-style-padding) !important; }
+.l1-component[data-spatial-style-spacing] { letter-spacing: var(--l1-style-spacing) !important; }
+.l1-component[data-spatial-style-width] { width: var(--l1-style-width) !important; }
+.l1-component[data-spatial-style-height] { height: var(--l1-style-height) !important; }
+.l1-component[data-spatial-style-radius] {
+  border-radius: var(--l1-style-radius) !important;
+  overflow: clip;
+}
+
+/* #237 gate 6: frameless streaming first-frame skeleton (<300ms). Only
+   low-alpha ink rows follow --l1-apca-ink-rgb; no opaque panel, border,
+   shadow or backdrop. Static under reduced motion; system GrayText in
+   forced-colors. */
+.l1-stream-skeleton {
+  width: 100%;
+  height: 100%;
+  min-height: 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  pointer-events: none;
+}
+.l1-stream-skeleton-line {
+  display: block;
+  height: 8px;
+  border-radius: 999px;
+  background-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .18);
+  background-image: linear-gradient(90deg,
+    rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .10) 0%,
+    rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .30) 50%,
+    rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .10) 100%);
+  background-size: 200% 100%;
+  animation: l1-stream-shimmer 1.5s ease-in-out infinite;
+}
+.l1-stream-skeleton-line:nth-child(1) { width: 92%; }
+.l1-stream-skeleton-line:nth-child(2) { width: 64%; animation-delay: .18s; }
+.l1-stream-skeleton-line:nth-child(3) { width: 38%; animation-delay: .36s; }
+@keyframes l1-stream-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+/* The first body delta/ready replaces the skeleton immediately; this short
+   fade only settles the new content (never moves focus or adds chrome). */
+.l1-stream-settled { animation: l1-stream-settle .16s ease-out both; }
+@keyframes l1-stream-settle {
+  from { opacity: .55; }
+  to { opacity: 1; }
+}
+
+/* #237 gate 6: one-line background/degraded hint. Text-only, no panel, no
+   focusable control, no pointer capture; absent metadata means absent DOM. */
+.l1-background-status {
+  position: absolute;
+  left: 8px;
+  bottom: 4px;
+  max-width: calc(100% - 16px);
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .72);
+  font-size: .72em;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: .01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55), 0 0 8px var(--l1-apca-scrim);
+}
+.l1-background-status--degraded {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .82);
+}
+
+/* #237 gate 6 reduced-motion: skeleton is a static ink placeholder, never a
+   shimmer; the settle fade is also removed. Both the OS media query and the
+   #253 JS root-class mirror are handled. */
+@media (prefers-reduced-motion: reduce) {
+  .l1-stream-skeleton-line {
+    animation: none !important;
+    background-image: none;
+    opacity: .72;
+  }
+  .l1-stream-settled { animation: none !important; }
+}
+#l1-root.l1-reduced-motion .l1-stream-skeleton-line {
+  animation: none !important;
+  background-image: none;
+  opacity: .72;
+}
+#l1-root.l1-reduced-motion .l1-stream-settled { animation: none !important; }
+
+/* #237 gate 6 forced-colors: system colors, no shimmer, no shadow halo. */
+@media (forced-colors: active) {
+  .l1-stream-skeleton {
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+  .l1-stream-skeleton-line {
+    forced-color-adjust: none;
+    background: GrayText !important;
+    background-image: none !important;
+    animation: none !important;
+    opacity: 1;
+  }
+  .l1-stream-settled { animation: none !important; }
+  .l1-background-status {
+    color: CanvasText !important;
+    text-shadow: none !important;
+  }
+}
+
+/* #237/#251/#255: APCA adaptive ink. The JS theme adapter writes
+   --l1-apca-ink-rgb / --l1-apca-scrim / --l1-optical-blend-mode on a component
+   when the daemon sends hostInkRgb/hostScrim/hostOpticalBlendMode. Every use
+   falls back to the existing polarity ink, never paints a card box or border,
+   and only changes text, chart and table ink + its soft halo. */
+.l1-component {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+  mix-blend-mode: var(--l1-optical-blend-mode, normal);
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .30), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-body-text,
+.l1-quiz-option,
+.l1-html-fragment {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .88);
+}
+.l1-muted {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), var(--l1-muted-opacity));
+}
+.l1-body-text strong,
+.l1-body-text b,
+.l1-quiz-option:hover,
+.l1-quiz-option.is-selected,
+.l1-quiz-option.is-selected .l1-option-key,
+.l1-nav:hover,
+.l1-submit:hover,
+.l1-hint-toggle:hover,
+.l1-chart-value,
+.l1-table-search,
+.l1-math,
+.l1-math-fallback,
+.l1-math-fallback[data-math-status],
+.l1-ink-block,
+.l1-spatial-feedback input {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+}
+.l1-quiz-count,
+.l1-quiz-score,
+.l1-visual-citation,
+.l1-visual-citation .l1-figure-caption {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .72);
+}
+.l1-quiz-question,
+.l1-table [contenteditable="true"][data-edit-state="invalid"],
+.l1-table [contenteditable="true"][aria-invalid="true"] {
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .94);
+}
+.l1-quiz-feedback { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .70); }
+.l1-visual-citation .l1-visual-title { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .92); }
+.l1-visual-citation .l1-visual-caption-text { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .66); }
+.l1-visual-citation .l1-visual-source { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .55); }
+.l1-visual-citation .l1-visual-domain { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .45); }
+.l1-visual-citation .l1-visual-source-link {
+  text-decoration-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .25);
+}
+.l1-figure-caption { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .62); }
+.l1-chart-label { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .64); }
+.l1-table-search { border-bottom-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .14); }
+.l1-table-search::placeholder { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .42); }
+.l1-table th { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .61); }
+.l1-table td {
+  border-top-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .075);
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .84);
+}
+.l1-table-empty { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .52); }
+.l1-chart-grid { stroke: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .075); }
+.l1-chart-axis-label { fill: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .52); }
+.l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))); }
+.l1-quiz-hint { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78); }
+.l1-nav,
+.l1-submit,
+.l1-hint-toggle { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78); }
+.l1-option-state { color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .54); }
+.l1-chart-kpi {
+  text-shadow: 0 0 18px rgba(var(--host-bg-rgb), .45), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-table-wrap {
+  text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .34), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-figure-caption {
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .45), 0 0 12px var(--l1-apca-scrim);
+}
+.l1-math { text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .40), 0 0 12px var(--l1-apca-scrim); }
+.l1-math-fallback {
+  text-shadow: 0 0 12px rgba(var(--host-bg-rgb), .35), 0 0 12px var(--l1-apca-scrim);
+}
+
+/* #247 inline visual citation anchor: one quiet text-only focus marker. No
+   panel fill, border, shadow or popup; it only emits the existing interaction
+   channel payload. */
+.l1-citation-anchor {
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0 2px;
+  margin-inline-start: 4px;
+  min-width: 18px;
+  background: transparent;
+  box-shadow: none;
+  color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  font: inherit;
+  font-size: .86em;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: .01em;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  text-decoration-color: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .36);
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: .86;
+  transition: opacity .14s ease, color .14s ease;
+}
+.l1-citation-anchor:hover,
+.l1-citation-anchor:focus-visible {
+  color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
+  opacity: 1;
+}
+
+/* #237: reduced-motion removes the anchor transition; the #257 optical blend
+   guard below additionally fails the blend mode open to normal. */
+@media (prefers-reduced-motion: reduce) {
+  .l1-citation-anchor { transition: none !important; }
+}
+#l1-root.l1-reduced-motion .l1-citation-anchor { transition: none !important; }
+
+/* #237/#257: consume the validated host optical blend token only on frameless
+   inline figure, formula and annotation ink nodes. All nodes fall back to the
+   CSS initial value normal when the token is absent; no surface/border is added. */
+.l1-figure,
+.l1-visual-citation,
+.l1-math,
+.l1-math-inline,
+.l1-ink-block {
+  mix-blend-mode: var(--l1-optical-blend-mode, normal);
+}
+
+/* #237/#257 fail-open: reduced motion never uses multiply/screen. The media
+   query handles OS preference; the root class handles the #253 JS mirror. */
+@media (prefers-reduced-motion: reduce) {
+  .l1-component,
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+  /* #237/#257 edge: the legacy polarity image classes hard-code screen/
+     multiply + filter, so the variable reset alone cannot fail them open. */
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+}
+#l1-root.l1-reduced-motion,
+#l1-root.l1-reduced-motion .l1-component,
+#l1-root.l1-reduced-motion .l1-figure,
+#l1-root.l1-reduced-motion .l1-visual-citation,
+#l1-root.l1-reduced-motion .l1-math,
+#l1-root.l1-reduced-motion .l1-math-inline,
+#l1-root.l1-reduced-motion .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+#l1-root.l1-reduced-motion .l1-figure img.blend-invert,
+#l1-root.l1-reduced-motion .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+
+/* #237: forced-colors wins over the APCA custom properties, including inline
+   values, so system CanvasText/Highlight colors and focus outlines remain. */
+@media (forced-colors: active) {
+  :root,
+  .l1-component {
+    --l1-apca-ink-rgb: initial !important;
+    --l1-apca-scrim: transparent !important;
+    --l1-apca-scrim-rgb: 0, 0, 0 !important;
+    --l1-apca-scrim-alpha: 0 !important;
+    --l1-optical-blend-mode: normal !important;
+  }
+  .l1-component,
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block {
+    text-shadow: none !important;
+    mix-blend-mode: normal !important;
+  }
+  .l1-figure,
+  .l1-visual-citation,
+  .l1-math,
+  .l1-math-inline,
+  .l1-ink-block { --l1-optical-blend-mode: normal !important; }
+  .l1-citation-anchor {
+    color: ButtonText !important;
+    text-decoration-color: ButtonText !important;
+    text-shadow: none !important;
+  }
+  .l1-chart-axis-label,
+  .l1-chart-tooltip { fill: CanvasText !important; }
+  .l1-chart-grid { stroke: CanvasText !important; }
+  .l1-table td { border-top-color: GrayText !important; }
+  .l1-table-search { border-bottom-color: GrayText !important; }
+  .l1-live-fallback-text,
+  .l1-math-fallback,
+  .l1-mermaid-fallback { color: CanvasText !important; text-shadow: none !important; }
+  .l1-ink-block { color: CanvasText !important; }
+  .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+}
+
+/* #73/#99/#237 prefers-contrast: more — keep the frameless ink surface
+   (no background, border or card is added), fail optical blending/filter
+   open to normal, and promote translucent APCA text to solid ink. The JS
+   contrast binding mirrors the same state on #l1-root.l1-contrast-more. */
+@media (prefers-contrast: more) {
+  .l1-component {
+    --l1-optical-blend-mode: normal !important;
+    --l1-muted-opacity: 1;
+  }
+  .l1-figure img.blend-invert,
+  .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+  .l1-body-text,
+  .l1-html-fragment,
+  .l1-quiz-question,
+  .l1-table td,
+  .l1-table-empty,
+  .l1-visual-citation,
+  .l1-visual-citation .l1-visual-title,
+  .l1-visual-citation .l1-visual-caption-text,
+  .l1-visual-citation .l1-visual-source,
+  .l1-visual-citation .l1-visual-domain,
+  .l1-figure-caption,
+  .l1-chart-kpi,
+  .l1-math,
+  .l1-math-fallback,
+  .l1-quiz-hint { color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+  .l1-chart-axis-label,
+  .l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+  .l1-source { opacity: 1; }
+}
+
+#l1-root.l1-contrast-more {
+  --l1-optical-blend-mode: normal !important;
+  --l1-muted-opacity: 1;
+}
+#l1-root.l1-contrast-more .l1-component {
+    --l1-optical-blend-mode: normal !important;
+    --l1-muted-opacity: 1;
+  }
+#l1-root.l1-contrast-more .l1-figure img.blend-invert,
+#l1-root.l1-contrast-more .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
+#l1-root.l1-contrast-more .l1-body-text,
+#l1-root.l1-contrast-more .l1-html-fragment,
+#l1-root.l1-contrast-more .l1-quiz-question,
+#l1-root.l1-contrast-more .l1-table td,
+#l1-root.l1-contrast-more .l1-table-empty,
+#l1-root.l1-contrast-more .l1-visual-citation,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-title,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-caption-text,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-source,
+#l1-root.l1-contrast-more .l1-visual-citation .l1-visual-domain,
+#l1-root.l1-contrast-more .l1-figure-caption,
+#l1-root.l1-contrast-more .l1-chart-kpi,
+#l1-root.l1-contrast-more .l1-math,
+#l1-root.l1-contrast-more .l1-math-fallback,
+#l1-root.l1-contrast-more .l1-quiz-hint { color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+#l1-root.l1-contrast-more .l1-chart-axis-label,
+#l1-root.l1-contrast-more .l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
+#l1-root.l1-contrast-more .l1-source { opacity: 1; }

@@ -1,0 +1,90 @@
+export * from './types.js';
+export * from './attention.js';
+export * from './overlay.js';
+export * from './executor.js';
+export * from './ledger.js';
+export * from './bridge.js';
+export * from './native-layer1.js';
+export * from './layer1-mcp.js';
+export * from './settings.js';
+export * from './settings-http.js';
+
+export * from './spatial.js';
+export * from './spatial-layerfs.js';
+export * from './spatial-patch.js';
+export * from './shared-memory.js';
+
+export * from './trace.js';
+export * from './sla-budget.js';
+
+/**
+ * Round73: production-wired. InframeRuntime constructs and owns a
+ * SemanticPipeBuffer, clears/evicts it with runtime/window lifecycle, projects
+ * payloads through `inframe.paint`, and validates §6 table_edit callbacks.
+ */
+export * from './semantic-pipe.js';
+/**
+ * Production-wired (issue #237): InframeRuntime owns `transformSessions`
+ * (TransformSessionRegistry) with hwnd eviction and reset disposal. The global
+ * EN/JA/ZH language policy is applied automatically on the production paint
+ * locale-metadata path and reflected in the default observe spotlight;
+ * policy-created sessions remain policy-gated with code/terminal/password/math
+ * exclusions.
+ */
+export * from './transform-interlayer.js';
+/**
+ * Production-wired (issue #237): the default-on ConsistencyLens runs in the
+ * production observe validation path and surfaces generic conflicts plus
+ * ready-to-paint annotations through the existing spotlight envelope.
+ */
+export * from './consistency-lens.js';
+/**
+ * Production-wired (issue #237): default-safe EN/JA/ZH global language policy
+ * with explicit code / terminal / password / editable-input / math exclusions.
+ * Natural-language prompts compile deterministically in bridge.ts.
+ */
+export * from './language-policy.js';
+/**
+ * Issue #73/#237: offline inline visual explanation / web image citation
+ * daemon-bridge validation + normalization contract.
+ */
+export * from './visual-citation-bridge.js';
+/**
+ * #237: APCA optical blend policy and host ink/scrim token derivation.
+ * RgbTuple is intentionally not re-exported here because native-layer1 already
+ * exposes the identical readonly-tuple alias (via layer1-client).
+ */
+export {
+  APCA_VERSION, APCA_BODY_TEXT_TARGET_LC, APCA_LARGE_TEXT_TARGET_LC,
+  DEFAULT_SCRIM_MAX_ALPHA, SRGB_LINEAR_THRESHOLD, HOST_POLARITY_THRESHOLD,
+  HIGH_SATURATION_THRESHOLD, OPTICAL_BLEND_MODES,
+  isValidSrgbRgb, srgbChannelToLinear, relativeLuminance, polarityForSrgb,
+  rgbSaturation, apcaSrgbY, apcaContrastFromLuminance, apcaContrast,
+  blendSrgb, tryAdaptiveScrimAlpha, adaptiveScrimAlpha, scrimPlanForInk,
+  suggestInkRgb, suggestInkAndScrim, chooseOpticalBlendMode,
+  mapApcaInkTokens, selectOpticalBlendPolicy,
+} from './optical-blend-policy.js';
+export type {
+  OpticalBlendMode, HostPolarity, ScrimPlan, OpticalBlendInput, ScrimReason,
+  OpticalBlendPolicy, ApcaInkTokens,
+} from './optical-blend-policy.js';
+/**
+ * #237/#248: standalone file/document-anchored persistence store and canonical keys.
+ */
+export * from './file-anchor-store.js';
+/**
+ * #243: offline developer annotation bundle builder and validator.
+ */
+export * from './developer-annotation-bundle.js';
+/**
+ * #237: EyeTrax gaze sidecar lifecycle and bounded stdout line scanning.
+ */
+export * from './gaze-sidecar.js';
+/**
+ * #237: blank-desktop ambient typing launcher state machine and generic intent trigger.
+ */
+export * from './ambient-desktop-launcher.js';
+/**
+ * #268/#237: pure ambient typing control-plane NDJSON wire contract (requests + parsers).
+ */
+export * from './ambient-typing-wire.js';

@@ -1,0 +1,30 @@
+# Third-Party Notices
+
+This file is the repository's factual inventory of third-party code that is vendored or loaded dynamically by inFrame. It records only components that actually exist in this checkout and the provenance files that currently ship with them. It is not a replacement for the project's root [MIT `LICENSE`](LICENSE), which is Copyright (c) 2026 wqty123.
+
+## Vendored components
+
+| Component | Version | License | Upstream source | Local license / provenance |
+| --- | --- | --- | --- | --- |
+| EyeTrackLib | unversioned snapshot recorded as `main @ 2026-12-17` (shallow clone) | MIT | https://github.com/Space0code/EyeTrackLib | `third_party/eyetracklib/LICENSE`; provenance `third_party/eyetracklib/UPSTREAM.md`; code under `third_party/eyetracklib/calculate_streams/` |
+| @floating-ui/core | 1.7.3 | MIT | https://github.com/floating-ui/floating-ui (package `@floating-ui/core`) | `third_party/floating-ui-core/LICENSE` and shipped copy `runtime/src/vendor/LICENSE.floating-ui.core`; `third_party/floating-ui-core/package.json`, `third_party/floating-ui-core/UPSTREAM.md`; runtime copy under `runtime/src/vendor/floating-ui.core.*` |
+| @floating-ui/utils | 0.2.10 | MIT | https://github.com/floating-ui/floating-ui (package `@floating-ui/utils`) | `third_party/floating-ui-utils/LICENSE` and shipped copy `runtime/src/vendor/LICENSE.floating-ui.utils`; `third_party/floating-ui-utils/package.json`, `third_party/floating-ui-utils/UPSTREAM.md`; runtime copy under `runtime/src/vendor/floating-ui.utils.*` |
+| DOMPurify | 3.2.4 | Apache-2.0 OR MPL-2.0 | https://github.com/cure53/DOMPurify | `native/win-layer1/assets/l1-host/vendor/dompurify/LICENSE`; version and SHA-256 in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifact `native/win-layer1/assets/l1-host/vendor/dompurify/purify.min.js` |
+| KaTeX | 0.16.47 | MIT | https://github.com/KaTeX/KaTeX | `native/win-layer1/assets/l1-host/vendor/katex/LICENSE`; version in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifacts `native/win-layer1/assets/l1-host/vendor/katex/katex.min.js` and `katex.min.css` (+ fonts) |
+| mermaid | 11.17.2 | MIT | https://github.com/mermaid-js/mermaid | `native/win-layer1/assets/l1-host/vendor/mermaid/LICENSE`; version in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifact `native/win-layer1/assets/l1-host/vendor/mermaid/mermaid.min.js` |
+
+`native/win-layer1/assets/l1-host/vendor/versions.json` is the local version manifest for the L1-host vendor trio (DOMPurify also has its pinned SHA-256 there). `runtime/scripts/copy-vendor.mjs` copies the `runtime/src/vendor` floating-ui bundles, declarations, and license files into the build output.
+
+## Dynamically loaded dependencies (not vendored in this repository)
+
+| Component | Version | License | Upstream source | Local license / provenance |
+| --- | --- | --- | --- | --- |
+| EyeTrax (`eyetrax` Python package) | Not pinned in this checkout (installed separately with pip) | MIT | https://github.com/ck-zhang/eyetrax | No vendored code or local license file; provenance `third_party/eyetrax-UPSTREAM.md`; loaded by the gaze sidecar |
+| PDFium (`pdfium.dll`) | Not pinned in this checkout (system library or `INFRAME_PDFIUM_LIBRARY`) | BSD-3-Clause | https://pdfium.googlesource.com/pdfium/ (mirror: https://github.com/PDFium/PDFium) | Not vendored; no local license file or binary in git. Dynamically loaded by `pdfium-render`; selection/loading in `native/win-layer1/src/document_text.rs` |
+| `pdfium-render` Rust crate | 0.9.8 | MIT OR Apache-2.0 | https://github.com/ajrcarey/pdfium-render (crate: https://crates.io/crates/pdfium-render/0.9.8) | Not vendored; no local license file in this repository. Local version pin: `native/win-layer1/Cargo.lock` (`pdfium-render` 0.9.8) and optional dependency in `native/win-layer1/Cargo.toml`; crate license metadata is MIT OR Apache-2.0 |
+
+## Notes
+
+- Dynamic entries above are not redistributed as source in this repository. Their upstream license terms apply when the corresponding pip package or PDFium library is installed/deployed; no version is invented where the checkout has no pin or lock file.
+- DOMPurify is dual-licensed **Apache-2.0 OR MPL-2.0**, not MIT. Its complete dual-license text is in `native/win-layer1/assets/l1-host/vendor/dompurify/LICENSE`.
+- The repository's root [`LICENSE`](LICENSE) is MIT, Copyright (c) 2026 wqty123. This notice file does not alter any third-party license above.

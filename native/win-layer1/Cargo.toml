@@ -1,21 +1,122 @@
 [package]
-name = "inframe-win-layer1"
-version = "0.2.0-draft"
+name = "win-layer1"
+version = "2.0.0"
 edition = "2021"
-description = "Windows Layer 1 native daemon for inframe (DirectComposition overlay, WGC capture, Raw Input override)"
+# Private daemon binary; not published to crates.io (also lets cargo-deny skip the
+# unlicensed workspace package in the license gate).
+publish = false
+description = "Inframe v2 always-on Windows OS Layer 1 daemon (click-through overlay, WGC/UIA sensing, OCR, multimodal DirectML AI, general OS actions)"
+
+[features]
+default = ["pdfium"]
+# Issue #132: default pdfium-render text backend. It dynamic-loads PDFium at
+# runtime (pdfium.dll / INFRAME_PDFIUM_LIBRARY) and falls back to lopdf when
+# the library is absent, so the default feature needs no native SDK to build or
+# link. INFRAME_PDF_ENGINE=lopdf is the explicit pure-Rust kill switch.
+pdfium = ["dep:pdfium-render"]
 
 [dependencies]
+arc-swap = "1"
+libloading = "0.8"
+ort = { version = "2.0.0-rc.15", default-features = false, features = [
+  "api-24",
+  "directml",
+  "load-dynamic",
+  "std",
+] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
+fast_image_resize = "5"
+resvg = "0.44"
+# SVG cubic Bézier contour paths (issue #136 proposal 11); already a resvg transitive dep.
+kurbo = "0.11"
+lopdf = "0.34"
+# Optional pdfium-render backend (issue #132): MIT OR Apache-2.0 wrapper around
+# the open-source PDFium engine. `thread_safe` is required for the Send/Sync
+# assertions in document_text.rs; no image/rendering feature is needed for
+# text extraction, so default features stay off. Evaluated against MuPDF in
+# the document_text.rs module docs.
+pdfium-render = { version = "0.9.8", optional = true, default-features = false, features = ["pdfium_latest", "thread_safe"] }
+rubato = "0.16"
+tokio = { version = "1.54", features = ["io-util", "net", "rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+sha2 = "0.10"
+windows = { version = "0.101.0", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
   "Win32_Foundation",
-  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Registry",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_Performance",
+  "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_System_SystemInformation",
-  "Win32_UI_Input",
+  "Win32_System_Threading",
+  "Win32_System_WinRT",
+    "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_TextServices",
   "Win32_UI_WindowsAndMessaging",
-  "Graphics_Capture"
 ] }
+windows-core = "0.101.0"
+windows-future = "0.101.0"
+windows-numerics = "0.101.0"
+windows-capture = "2.0.1"
+webview2-com = "0.39"
+webview2-com-sys = "0.39"
+windows062 = { package = "windows", version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+uiautomation = { version = "0.26.0", features = ["control", "event"] }
+global-hotkey = "0.11.0"
+cpal = "0.18.2"
+ringbuf = "0.4"
+
+[build-dependencies]
+# Round86: make webview2-com-sys' build script run before our build.rs deploy
+# step on the GNU target (the loader is linked dynamically there).
+webview2-com-sys = "0.39"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tempfile = "3"
+hound = "3.5"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+# NOTE: do not set `panic = "abort"` here: IPC/UIA/lopdf boundaries rely on
+# `catch_unwind` to isolate a single failing request (issue #104).
+
+# Verification profile (validation harnesses only): release speed with
+# debug_assertions so INFRAME_OVERLAY_CAPTURE_VISIBLE can open the capture
+# aperture for pixel-level automated visual verification.
+[profile.verification]
+inherits = "release"
+debug-assertions = true
