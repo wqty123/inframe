@@ -37,6 +37,7 @@ pub mod overlay_dcomp;
 #[cfg(windows)]
 pub mod text_format_cache;
 pub mod protocol;
+pub mod scenario_b;
 pub mod scroll;
 pub mod selection;
 pub mod sense;

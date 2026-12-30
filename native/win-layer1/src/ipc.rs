@@ -20,6 +20,7 @@ use crate::protocol::{
     METHOD_CHILD_SESSION_BACKEND_STATUS, METHOD_CHILD_SESSION_REQUEST_LAUNCH, METHOD_CHILD_SESSION_STOP,
     AmbientTypingStatus, METHOD_AMBIENT_TYPING_STATUS, METHOD_AMBIENT_TYPING_SET_ENABLED,
     METHOD_AMBIENT_TYPING_SET_FOCUS,
+    METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT, METHOD_SCENARIO_B_STATUS, METHOD_SCENARIO_B_TRANSLATE,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
 use crate::child_session_backend::{BackendGateError, ChildSessionLaunchOptIn, LaunchGateCode};
@@ -1157,6 +1158,26 @@ impl Layer1Daemon {
             ) {
                 Ok(status) => RpcResponse::ok_serialized(id, &status),
                 Err(message) => RpcResponse::err(id, -32602, message),
+            };
+        }
+
+        if matches!(
+            request.method.as_str(),
+            METHOD_SCENARIO_B_STATUS | METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT | METHOD_SCENARIO_B_TRANSLATE
+        ) {
+            return match crate::scenario_b::dispatch_rpc(&request.method, &request.params) {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(error) => RpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id,
+                    result: None,
+                    raw_result: None,
+                    error: Some(crate::protocol::RpcError {
+                        code: -32082,
+                        message: error.message.clone(),
+                        data: serde_json::to_value(&error).ok(),
+                    }),
+                },
             };
         }
         match request.method.as_str() {
