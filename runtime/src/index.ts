@@ -69,11 +69,12 @@ export type {
   OpticalBlendPolicy, ApcaInkTokens,
 } from './optical-blend-policy.js';
 /**
- * #237/#248: standalone file/document-anchored persistence store and canonical keys.
+ * #237/#248: production-wired file/document-anchored persistence store + canonical keys
+ * (startLayer1McpRuntime default, InframeRuntime.fileAnchorStore, local inframe.act fileAnchor.*, observe.fileAnchor).
  */
 export * from './file-anchor-store.js';
 /**
- * #243: offline developer annotation bundle builder and validator.
+ * #243/#156: production-wired developer annotation builder/validator (InframeRuntime.developerAnnotationBuilder; local inframe.act developerAnnotation.*; Enter commit -> uiEvents/ledger).
  */
 export * from './developer-annotation-bundle.js';
 /**

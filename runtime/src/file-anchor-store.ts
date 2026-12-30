@@ -5,8 +5,9 @@
  * identity instead of an ephemeral session. Supports normalized Windows and
  * POSIX paths, file:// URIs, optional content-hash identity fallback and
  * optional page/locator metadata. No scenario-specific logic and no MCP
- * primitive: this module is standalone and is not wired into index/bridge by
- * this slice.
+ * primitive: startLayer1McpRuntime wires a durable store beside the unified
+ * settings file; InframeRuntime exposes fileAnchor.* local act operations and
+ * opt-in observe.fileAnchor lookups through the existing tools.
  */
 import { randomUUID } from 'node:crypto';
 import {

@@ -278,6 +278,55 @@ export function assertSpatialActionPermitted(runtime: InframeRuntime, op: Action
   }
 }
 
+type LocalDataActionFamily = 'fileAnchor' | 'developerAnnotation';
+
+function localDataActionFamily(kind: string): LocalDataActionFamily | null {
+  if (kind.startsWith('fileAnchor.') || kind.startsWith('anchor.')) return 'fileAnchor';
+  if (kind.startsWith('developerAnnotation.') || kind.startsWith('annotation.')) return 'developerAnnotation';
+  return null;
+}
+
+/** #237/#156: execute local state operations through inframe.act without adding MCP primitives. */
+function applyLocalDataAction(runtime: InframeRuntime, op: ActionOp, nowTs: number): unknown {
+  const family = localDataActionFamily(op.kind);
+  const payload = (op.payload ?? {}) as Record<string, unknown>;
+  if (family === 'fileAnchor') {
+    const store = runtime.fileAnchorStore;
+    if (store === null) throw new Error('fileAnchor action requested but no FileAnchorStore is wired');
+    const mode = op.kind.slice(op.kind.indexOf('.') + 1);
+    const anchor = (payload.anchor ?? payload.from) as Parameters<typeof runtime.loadFileAnchorState>[0];
+    if (mode === 'list') return { records: store.list() };
+    if (anchor === undefined) throw new Error(`${op.kind} requires payload.anchor`);
+    if (mode === 'load') return { record: runtime.loadFileAnchorState(anchor) ?? null };
+    if (mode === 'save') return { record: runtime.saveFileAnchorState(anchor, (payload.state ?? {}) as Parameters<typeof runtime.saveFileAnchorState>[1]) };
+    if (mode === 'snapshot') return { record: runtime.snapshotFileAnchorState(anchor, typeof payload.hostKey === 'string' ? payload.hostKey : 'screen') };
+    if (mode === 'rebind') return { record: runtime.rebindFileAnchorState(anchor, payload.to as Parameters<typeof runtime.rebindFileAnchorState>[1]) ?? null };
+    if (mode === 'delete') return { deleted: store.delete(anchor) };
+    throw new Error(`Unsupported fileAnchor action kind "${op.kind}"`);
+  }
+  const builder = runtime.developerAnnotationBuilder;
+  const mode = op.kind.slice(op.kind.indexOf('.') + 1);
+  switch (mode) {
+    case 'trackElement': return { bounds: builder.trackElement(payload.elementId as string, payload.bounds as Rect) };
+    case 'setElementBounds': builder.setElementBounds(payload.elementId as string, payload.targetBounds as Rect); return { ok: true };
+    case 'translateElement': builder.translateElement(payload.elementId as string, payload.dx as number, payload.dy as number); return { ok: true };
+    case 'setColorEdit': builder.setColorEdit(payload.elementId as string, payload.property as never, payload.rgb as never); return { ok: true };
+    case 'clearColorEdit': return { cleared: builder.clearColorEdit(payload.elementId as string, payload.property as never) };
+    case 'setTypographyEdit': builder.setTypographyEdit(payload.elementId as string, payload.property as never, payload.value as never); return { ok: true };
+    case 'clearTypographyEdit': return { cleared: builder.clearTypographyEdit(payload.elementId as string, payload.property as never) };
+    case 'setCurveTension': builder.setCurveTension(payload.elementId as string, payload.handleId as string, payload.tension as number); return { ok: true };
+    case 'clearCurveTension': return { cleared: builder.clearCurveTension(payload.elementId as string, payload.handleId as string) };
+    case 'addSpatialNote': return { note: builder.addSpatialNote(payload as never) };
+    case 'updateSpatialNote': return { note: builder.updateSpatialNote(payload.noteId as string, payload as never) };
+    case 'removeSpatialNote': return { removed: builder.removeSpatialNote(payload.noteId as string) };
+    case 'clearSpatialNotes': builder.clearSpatialNotes(); return { ok: true };
+    case 'compile': case 'preview': return { bundle: builder.compile() };
+    case 'commit': case 'commitOnEnter': return { bundle: runtime.commitDeveloperAnnotationOnEnter(nowTs) };
+    case 'clear': builder.clear(); return { ok: true };
+    default: throw new Error(`Unsupported developerAnnotation action kind "${op.kind}"`);
+  }
+}
+
 const pointSchema = z.object({ x: z.number(), y: z.number() }).strict();
 const rectSchema = z.object({
   x: z.number(),
@@ -335,6 +384,18 @@ const observeInputSchema = z.object({
   tokenBudget: z.number().int().positive().max(10_000).optional(),
   showDiff: z.boolean().optional(),
   maxDiffNotifications: z.number().int().positive().max(1000).optional(),
+  // #237/#156 opt-in local state readouts.
+  fileAnchor: z.union([
+    z.string().min(1).max(16_384),
+    z.object({
+      uri: z.string().max(16_384).optional(),
+      path: z.string().max(16_384).optional(),
+      contentHash: z.string().max(256).optional(),
+      page: z.number().int().positive().optional(),
+      locator: z.string().max(512).optional(),
+    }).strict(),
+  ]).optional(),
+  includeDeveloperAnnotation: z.boolean().optional(),
 }).strict();
 
 const childSessionStatusSchema = z.object({
@@ -476,6 +537,9 @@ const observeOutputSchema = z.object({
   }).strict().optional(),
   // Round61: read-only child-session state; absent by default and absent at idle.
   childSession: childSessionStatusSchema.optional(),
+  // #237/#156 opt-in local state readouts.
+  fileAnchor: z.unknown().optional(),
+  developerAnnotation: z.unknown().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
@@ -2176,7 +2240,19 @@ export function registerInframeMcpTools(
       if (!action) throw new ActError('INVALID_ACTION', 'inframe.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
       let details: unknown;
-      if (op.kind.startsWith('spatial.')) {
+      const localFamily = localDataActionFamily(op.kind);
+      if (localFamily !== null) {
+        // #237/#156 local state operations share the same read_only gate as spatial.*
+        // local actions; they never reach the native reversible executor.
+        assertSpatialActionPermitted(runtime, op);
+        details = applyLocalDataAction(runtime, op, nowTs ?? Date.now());
+        runtime.ledger.append({
+          ts: nowTs ?? Date.now(),
+          kind: 'local_state_act',
+          text: `${op.kind}: ${op.summary}`,
+          metadata: op.payload,
+        });
+      } else if (op.kind.startsWith('spatial.')) {
         // Issue #117: spatial.* bypasses the reverse executor, so the runtime state and
         // permission policy must be enforced here before captureRoi or any mutation.
         assertSpatialActionPermitted(runtime, op);

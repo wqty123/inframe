@@ -152,6 +152,10 @@ export interface ObserveRequest {
   readonly showDiff?: boolean;
   /** Diff fallback threshold; above it native returns the full tree (default 50). */
   readonly maxDiffNotifications?: number;
+  /** #237: opt-in lookup of the unified file-anchored state record (requires production FileAnchorStore). */
+  readonly fileAnchor?: import('./file-anchor-store.js').FileAnchorReference;
+  /** #156/#237: opt-in latest committed developer annotation bundle readout. */
+  readonly includeDeveloperAnnotation?: boolean;
 }
 
 export type ObserveViewMode = 'spotlight' | 'delta' | 'full';
@@ -497,6 +501,10 @@ export interface ObserveResult {
   readonly backgroundJobs?: readonly BackgroundJobSnapshot[];
   /** Round61: optional read-only child-session status; omitted when idle or not wired. */
   readonly childSession?: ChildSessionStatus;
+  /** #237: optional document-anchored state record when requested with fileAnchor. */
+  readonly fileAnchor?: import('./file-anchor-store.js').FileAnchorRecord | null;
+  /** #156/#237: optional latest Enter-committed developer annotation bundle. */
+  readonly developerAnnotation?: import('./developer-annotation-bundle.js').DeveloperAnnotationBundlePayload | null;
 }
 
 /**

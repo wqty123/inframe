@@ -39,6 +39,11 @@ import {
   type AmbientDesktopLauncherOptions,
   type AmbientDesktopLauncherOutcome,
 } from './ambient-desktop-launcher.js';
+import {
+  DeveloperAnnotationBundleBuilder,
+  validateDeveloperAnnotationBundle,
+  type DeveloperAnnotationBundlePayload,
+} from './developer-annotation-bundle.js';
 import { CITATION_FOCUS_EVENT, normalizeCitationFocusEvent } from './citation-focus-contract.js';
 import type {
   FileAnchorJsonValue,
@@ -761,16 +766,15 @@ export interface InframeRuntimeOptions {
    */
   readonly consistencyLens?: boolean | ConsistencyLensOptions;
   /**
-   * #237: optional injected document-anchored persistence store. Absent (the
-   * default) means no store is constructed, read or written and all
-   * fileAnchor hooks are inert (zero idle overhead).
+   * #237: injected document-anchored persistence store. startLayer1McpRuntime wires
+   * the production store beside settings; a directly constructed runtime without
+   * this option keeps the hooks inert (zero idle overhead).
    */
   readonly fileAnchorStore?: FileAnchorStore;
   /**
-   * #237: opt-in blank-desktop ambient typing launcher (`true` = default options,
-   * or launcher options). Absent (the default) leaves
-   * runtime.ambientDesktopLauncher null: no launcher state is allocated and
-   * dispatchAmbientDesktopEvent is inert (zero idle overhead).
+   * #237: blank-desktop ambient typing launcher (`true` = default options, or
+   * options). startLayer1McpRuntime passes the persisted ambientTyping setting
+   * and can hot-toggle the launcher; directly constructed runtimes remain inert by default.
    */
   readonly ambientDesktopLauncher?: boolean | AmbientDesktopLauncherOptions;
 }
@@ -834,10 +838,14 @@ export class InframeRuntime {
   readonly consistencyLens: ConsistencyLens | null;
   /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
   private languagePolicyValue: GlobalLanguagePolicy | null = null;
-  /** #237: optional injected file-anchor store; null means the hooks are inert. */
+  /** #237: injected document-anchor store; startLayer1McpRuntime wires the production store. */
   readonly fileAnchorStore: FileAnchorStore | null;
-  /** #237: opt-in blank-desktop ambient typing launcher; null (inert) by default. */
-  readonly ambientDesktopLauncher: AmbientDesktopTypingLauncher | null;
+  /** #237: blank-desktop ambient typing launcher; production enables it from ambientTyping settings. */
+  ambientDesktopLauncher: AmbientDesktopTypingLauncher | null;
+  /** #156/#237: production-owned developer F12 annotation builder (Enter compiles a bundle). */
+  readonly developerAnnotationBuilder: DeveloperAnnotationBundleBuilder;
+  /** Latest committed annotation bundle for optional observe retrieval. */
+  private latestDeveloperAnnotationBundle: DeveloperAnnotationBundlePayload | null = null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -932,6 +940,7 @@ export class InframeRuntime {
       ? normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(configuredPolicy) ?? undefined)
       : normalizeGlobalLanguagePolicy(configuredPolicy);
     this.fileAnchorStore = options.fileAnchorStore ?? null;
+    this.developerAnnotationBuilder = new DeveloperAnnotationBundleBuilder();
     this.ambientDesktopLauncher = options.ambientDesktopLauncher === true
       ? new AmbientDesktopTypingLauncher()
       : options.ambientDesktopLauncher !== null
@@ -2001,6 +2010,45 @@ export class InframeRuntime {
     return outcome;
   }
 
+  /** #237: settings hot-toggle for the desktop ambient typing launcher. */
+  setAmbientDesktopLauncherEnabled(enabled: boolean, options?: AmbientDesktopLauncherOptions): void {
+    if (!enabled) {
+      this.ambientDesktopLauncher?.dispatch({ type: 'focus', focus: { kind: 'unknown' } });
+      this.ambientDesktopLauncher = null;
+      return;
+    }
+    if (this.ambientDesktopLauncher === null) {
+      this.ambientDesktopLauncher = new AmbientDesktopTypingLauncher(options);
+    }
+  }
+
+  /** #156/#237: latest validated, Enter-committed developer annotation bundle. */
+  getLatestDeveloperAnnotationBundle(): DeveloperAnnotationBundlePayload | null {
+    return this.latestDeveloperAnnotationBundle;
+  }
+
+  /**
+   * #156/#237: commit the production-owned developer annotation builder on Enter.
+   * The validated bundle is also exposed to observe through the existing uiEvents ring.
+   */
+  commitDeveloperAnnotationOnEnter(nowTs = Date.now()): DeveloperAnnotationBundlePayload {
+    const bundle = validateDeveloperAnnotationBundle(this.developerAnnotationBuilder.commitOnEnter());
+    this.latestDeveloperAnnotationBundle = bundle;
+    this.ingestUiEvents([{
+      cardId: 'developer-annotation-bundle',
+      action: 'developer_annotation_bundle',
+      event: 'developer_annotation_bundle',
+      tsMs: nowTs,
+      data: { bundle },
+    }]);
+    this.ledger.append({
+      ts: nowTs,
+      kind: 'developer_annotation',
+      text: `developerAnnotation: ${bundle.elementIds.length} elements, ${bundle.notes.length} notes`,
+    });
+    return bundle;
+  }
+
   /** Extract canonical table_edit payload from either the UiEvent data mirror or flattened fields. */
   private tableEditPayload(event: UiEvent): unknown {
     const record = event as unknown as Record<string, unknown>;
@@ -2484,6 +2532,15 @@ export class InframeRuntime {
         result.diffFallback = runtimeDiff.diffFallback;
         result.diffOccupation = runtimeDiff.diffOccupation;
       }
+    }
+    // #237/#156: opt-in local state readouts. They are absent from default observes
+    // (zero token/idle cost) and never create a fifth MCP primitive.
+    if (req.fileAnchor !== undefined) {
+      if (this.fileAnchorStore === null) throw new Error('fileAnchor observe requested but no FileAnchorStore is wired');
+      result.fileAnchor = this.fileAnchorStore.load(req.fileAnchor) ?? null;
+    }
+    if (req.includeDeveloperAnnotation === true) {
+      result.developerAnnotation = this.latestDeveloperAnnotationBundle;
     }
     // WindowInputMonitor activity is a one-shot reminder: included above, then cleared.
     this.externalWindowActivity = [];

@@ -116,14 +116,14 @@ test('layer1-mcp live applier hot-enables and hot-disables ambientTyping through
   const ambientCalls: boolean[] = [];
   const started = await startWithRpc(store, layer1Handler(ambientCalls));
   try {
-    assert.equal(ambientCalls.length, 0, 'idle startup never calls the ambient control plane');
+    assert.deepEqual(ambientCalls, [true], 'startup sync applies the persisted ambientTyping setting');
 
     const off = await postSettings(started.base, { ambientTyping: false });
     assert.equal(off.response.status, 200);
     assert.equal(off.json.settings.ambientTyping, false);
     assert.equal(off.json.appliedLive.includes('ambientTyping'), true, 'hot disable is acknowledged live');
     assert.equal(off.json.restartRequiredFields.includes('ambientTyping'), false);
-    assert.deepEqual(ambientCalls, [false]);
+    assert.deepEqual(ambientCalls, [true, false]);
     assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).ambientTyping, false);
 
     const on = await postSettings(started.base, { ambientTyping: true });
@@ -131,7 +131,7 @@ test('layer1-mcp live applier hot-enables and hot-disables ambientTyping through
     assert.equal(on.json.settings.ambientTyping, true);
     assert.equal(on.json.appliedLive.includes('ambientTyping'), true, 'hot enable is acknowledged live');
     assert.equal(on.json.restartRequiredFields.includes('ambientTyping'), false);
-    assert.deepEqual(ambientCalls, [false, true]);
+    assert.deepEqual(ambientCalls, [true, false, true]);
     assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).ambientTyping, true);
     assert.equal(store.snapshot().appliedLiveFields.includes('ambientTyping'), true);
     assert.equal(store.snapshot().restartRequiredFields.includes('ambientTyping'), false);
@@ -163,7 +163,7 @@ test('layer1-mcp ambientTyping hot-apply fails open when Layer 1 is offline and 
     assert.equal(offline.json.restartRequiredFields.includes('ambientTyping'), true, 'restartRequired must stay honest');
     assert.equal(offline.json.restartRequired, true);
     assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).ambientTyping, false);
-    assert.deepEqual(ambientCalls, [], 'the offline pipe never received the setEnabled request');
+    assert.deepEqual(ambientCalls, [true], 'startup sync occurred before the offline toggle; the offline pipe got no later setEnabled request');
     assert.equal(warnings.some((line) => line.includes('ambientTyping hot-apply failed') && line.includes('enabled=false')), true);
     assert.equal(store.snapshot().appliedLiveFields.includes('ambientTyping'), false);
   } finally {
@@ -189,7 +189,7 @@ test('layer1-mcp ambientTyping hot-apply fails open on a malformed/error respons
     assert.equal(result.response.status, 200);
     assert.equal(result.json.appliedLive.includes('ambientTyping'), false);
     assert.equal(result.json.restartRequiredFields.includes('ambientTyping'), true);
-    assert.deepEqual(ambientCalls, [false], 'the RPC was sent once and its bad answer is not trusted');
+    assert.deepEqual(ambientCalls, [true, false], 'startup sync + toggle; the bad answer is not trusted');
     assert.equal(warnings.some((line) => line.includes('ambientTyping hot-apply failed')), true);
     assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).ambientTyping, false);
   } finally {
@@ -207,16 +207,16 @@ test('default and unrelated settings updates never call the ambient control plan
   const ambientCalls: boolean[] = [];
   const started = await startWithRpc(store, layer1Handler(ambientCalls));
   try {
-    assert.equal(ambientCalls.length, 0);
+    assert.deepEqual(ambientCalls, [true], 'startup only; no later ambient control calls');
     // Unrelated switch: applied live but must not touch ambientTyping.
     const unrelated = await postSettings(started.base, { reflexInkEnabled: false });
     assert.equal(unrelated.response.status, 200);
     assert.equal(unrelated.json.appliedLive.includes('reflexInkEnabled'), true);
-    assert.deepEqual(ambientCalls, [], 'no ambient call for unrelated switches');
+    assert.deepEqual(ambientCalls, [true], 'no extra ambient call for unrelated switches');
     // Same-as-default ambientTyping value is a no-op (no changed field, no RPC).
     const noop = await postSettings(started.base, { ambientTyping: true });
     assert.equal(noop.response.status, 200);
-    assert.deepEqual(ambientCalls, [], 'unchanged ambientTyping never calls the control plane');
+    assert.deepEqual(ambientCalls, [true], 'unchanged ambientTyping never calls the control plane again');
     assert.equal(store.snapshot().restartRequiredFields.includes('ambientTyping'), false);
   } finally {
     await started.handle.close();

@@ -13,10 +13,11 @@ import {
 } from './bridge.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
 import { InframeSettingsStore, type InframeSettingKey, type InframeSettingsLiveApplier } from './settings.js';
+import { FileAnchorStore } from './file-anchor-store.js';
 
 function isBareCommand(executable: string): boolean {
   return !/[\\/]/.test(executable);
@@ -330,6 +331,12 @@ export interface Layer1McpRuntimeHandle {
   readonly settingsUrl?: string;
   /** Round70: local persistent settings source (in-memory snapshot + change seam). */
   readonly settingsStore: InframeSettingsStore;
+  /** #237: production file-anchor store, rooted beside the unified settings file. */
+  readonly fileAnchorStore: InframeRuntime['fileAnchorStore'];
+  /** #237: production blank-desktop launcher, enabled from the ambientTyping setting. */
+  readonly ambientDesktopLauncher: InframeRuntime['ambientDesktopLauncher'];
+  /** #156/#237: production developer F12 annotation builder. */
+  readonly developerAnnotationBuilder: InframeRuntime['developerAnnotationBuilder'];
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
   /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
@@ -362,8 +369,18 @@ export async function startLayer1McpRuntime(
   const envLanguagePolicy = envLanguagePolicyPrompt !== undefined && envLanguagePolicyPrompt.trim().length > 0
     ? compileLanguagePolicyPrompt(envLanguagePolicyPrompt)
     : null;
+  // #237/#156 production wiring: every default runtime owns a durable
+  // file-anchor store beside its settings and a developer annotation builder;
+  // ambient desktop typing is enabled from the same persisted setting.
+  const fileAnchorStore = options.runtime?.fileAnchorStore
+    ?? new FileAnchorStore({ filePath: join(dirname(settingsStore.filePath), 'file-anchors.json') });
+  const ambientLauncherOption = options.runtime?.ambientDesktopLauncher !== undefined
+    ? options.runtime.ambientDesktopLauncher
+    : initialSettings.ambientTyping;
   const runtime = new InframeRuntime({
     ...options.runtime,
+    fileAnchorStore,
+    ambientDesktopLauncher: ambientLauncherOption,
     ...(envLanguagePolicy !== null ? { languagePolicy: envLanguagePolicy } : {}),
     permissionMode: options.runtime?.permissionMode ?? initialSettings.permissionMode,
   });
@@ -412,6 +429,7 @@ export async function startLayer1McpRuntime(
           const status = await client.setAmbientTypingEnabled(enabled);
           if (status !== null && status.enabled === enabled) {
             applied.push(key);
+            runtime.setAmbientDesktopLauncherEnabled(enabled);
           } else {
             console.warn(`[layer1-mcp] ambientTyping hot-apply failed (enabled=${enabled}); Layer 1 unavailable or rejected the change; restartRequired stays true`);
           }
@@ -431,6 +449,18 @@ export async function startLayer1McpRuntime(
   try {
     if (options.validateConnection ?? true) {
       await client.aiStatus();
+    }
+    // #237: the native ambient gate starts disabled from env. Apply the persisted
+    // ambientTyping setting once at startup through the validated wire client so a
+    // saved/hot-applied toggle survives a runtime restart. A missing older daemon is
+    // reported loudly; the rest of the runtime still boots.
+    try {
+      const initialAmbientStatus = await client.setAmbientTypingEnabled(initialSettings.ambientTyping);
+      if (initialAmbientStatus === null || initialAmbientStatus.enabled !== initialSettings.ambientTyping) {
+        console.warn(`[layer1-mcp] ambientTyping initial sync failed (enabled=${initialSettings.ambientTyping}); Layer 1 ambient control unavailable or rejected the setting`);
+      }
+    } catch (error) {
+      console.warn(`[layer1-mcp] ambientTyping initial sync failed (enabled=${initialSettings.ambientTyping}); ${error instanceof Error ? error.message : String(error)}`);
     }
     connector.startPolling();
 
@@ -605,6 +635,9 @@ export async function startLayer1McpRuntime(
     ...(transportHandle && 'url' in transportHandle ? { url: transportHandle.url } : {}),
     ...(transportHandle && 'settingsUrl' in transportHandle ? { settingsUrl: transportHandle.settingsUrl } : {}),
     settingsStore,
+    fileAnchorStore,
+    get ambientDesktopLauncher() { return runtime.ambientDesktopLauncher; },
+    developerAnnotationBuilder: runtime.developerAnnotationBuilder,
     localSlaObservations,
     get captureStreamSummary() {
       return connector.captureStreamSummary;
