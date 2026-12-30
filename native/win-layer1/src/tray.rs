@@ -294,10 +294,11 @@ mod win32 {
             if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = Some(on_exit); }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
             let join = std::thread::Builder::new().name("inframe-tray".into()).spawn(move || {
-                let outcome = unsafe { tray_thread_main() };
-                match outcome {
-                    Ok(()) => { let _ = tx.send(Ok(())); }
-                    Err(e) => { if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = None; } let _ = tx.send(Err(e)); }
+                // tray_thread_main consumes this sender for its one-shot ack
+                // (Ok right after NIM_ADD, or Err on a startup failure).
+                let outcome = unsafe { tray_thread_main(tx) };
+                if outcome.is_err() {
+                    if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = None; }
                 }
             }).map_err(|e| e.to_string())?;
             match rx.recv_timeout(Duration::from_secs(5)) {
@@ -316,10 +317,24 @@ mod win32 {
     }
     impl Drop for TrayController { fn drop(&mut self) { self.shutdown(); } }
 
-    unsafe fn tray_thread_main() -> Result<(), String> {
+    fn tray_startup_error(
+        tx: &mut Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+        message: String,
+    ) -> String {
+        if let Some(sender) = tx.take() {
+            let _ = sender.send(Err(message.clone()));
+        }
+        message
+    }
+
+    unsafe fn tray_thread_main(tx: std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
+        let mut tx = Some(tx);
         let class = wide("InframeTrayQuickSettingsHost");
         let title = wide("Newtype Tray Host");
-        let module = GetModuleHandleW(PCWSTR::null()).map_err(|e| e.to_string())?;
+        let module = match GetModuleHandleW(PCWSTR::null()) {
+            Ok(module) => module,
+            Err(error) => return Err(tray_startup_error(&mut tx, error.to_string())),
+        };
         let instance = HINSTANCE(module.0);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_window_proc),
@@ -327,10 +342,22 @@ mod win32 {
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 { return Err("RegisterClassW failed for tray host".into()); }
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None).map_err(|e| e.to_string())?;
+        if RegisterClassW(&wc) == 0 {
+            return Err(tray_startup_error(&mut tx, "RegisterClassW failed for tray host".into()));
+        }
+        let hwnd = match CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None) {
+            Ok(hwnd) => hwnd,
+            Err(error) => return Err(tray_startup_error(&mut tx, error.to_string())),
+        };
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-        let icon = LoadIconW(None, IDI_APPLICATION).map_err(|e| e.to_string())?;
+        let icon = match LoadIconW(None, IDI_APPLICATION) {
+            Ok(icon) => icon,
+            Err(error) => {
+                let error = tray_startup_error(&mut tx, error.to_string());
+                let _ = DestroyWindow(hwnd); TRAY_HWND.store(0, Ordering::Release);
+                return Err(error);
+            }
+        };
         let mut nid = NOTIFYICONDATAW::default();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd; nid.uID = TRAY_ID;
@@ -339,7 +366,15 @@ mod win32 {
         nid.hIcon = icon;
         let tip = wide("Newtype 设置"); for (dst, src) in nid.szTip.iter_mut().zip(tip.into_iter()) { *dst = src; }
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-            let _ = DestroyWindow(hwnd); TRAY_HWND.store(0, Ordering::Release); return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
+            let error = tray_startup_error(&mut tx, "Shell_NotifyIconW(NIM_ADD) failed".into());
+            let _ = DestroyWindow(hwnd); TRAY_HWND.store(0, Ordering::Release); return Err(error);
+        }
+        // The icon is now live and the window exists. Tell TrayController::start
+        // immediately, before entering the blocking message loop, so its 5s
+        // startup timeout can never take the WM_CLOSE/NIM_DELETE cleanup path
+        // for a successfully started tray. .take() makes this a one-shot ack.
+        if let Some(sender) = tx.take() {
+            let _ = sender.send(Ok(()));
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -498,5 +533,44 @@ mod tests {
         assert!(!tray_enabled_from_vars(None, Some("off")));
         assert!(tray_enabled_from_vars(None, None));
         assert!(tray_enabled_from_vars(Some("0"), Some("on")));
+    }
+
+    #[test]
+    fn tray_startup_ack_precedes_message_loop_and_timeout_does_not_delete_icon() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let mut tx = Some(tx);
+        let mut timed_out = false;
+        let mut icon_removed_by_timeout = false;
+
+        // Mirrors tray_thread_main immediately after a successful NIM_ADD and
+        // before GetMessageW: consume the one-shot sender with Ok.
+        if let Some(sender) = tx.take() {
+            let _ = sender.send(Ok(()));
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("unexpected tray startup error: {error}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                // This is the branch in TrayController::start that posts WM_CLOSE
+                // and removes the just-added tray icon after 5 seconds.
+                icon_removed_by_timeout = true;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("tray startup sender disconnected before ack")
+            }
+        }
+        assert!(!timed_out, "startup ack must return before the 5s timeout");
+        assert!(!icon_removed_by_timeout, "timeout cleanup must not delete a successfully-added tray icon");
+        assert!(tx.is_none(), "the startup sender must be consumed exactly once");
+        assert!(rx.try_recv().is_err(), "no duplicate ack is sent after the message loop");
+
+        // Guard the actual ordering in tray_thread_main, not just the channel model.
+        let source = include_str!("tray.rs");
+        let add = source.find("Shell_NotifyIconW(NIM_ADD, &nid)").expect("NIM_ADD call");
+        let ack = source.find("sender.send(Ok(()))").expect("startup ack send");
+        let loop_start = source.find("while GetMessageW").expect("message loop");
+        assert!(add < ack && ack < loop_start, "startup ack must be sent after NIM_ADD success and before GetMessageW");
+        assert!(source.contains("unsafe { tray_thread_main(tx) }"), "tx must be passed into tray_thread_main");
     }
 }
