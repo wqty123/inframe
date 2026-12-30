@@ -48,6 +48,16 @@ pub fn overlay_ex_style_after_layered_strip(ex_style: u32) -> u32 {
         | (CLICK_THROUGH_EX_STYLE & !OVERLAY_WS_EX_LAYERED)
 }
 
+/// Round99: WM_NCHITTEST is the only cursor-relevant message an HTTRANSPARENT
+/// overlay actually receives (Windows routes WM_SETCURSOR to the underlying
+/// window once hit-testing returns HTTRANSPARENT). If a previous window/state
+/// left the shared wait or app-starting cursor installed, reset it here to the
+/// neutral arrow. Non-busy handles are left alone so a pointer/hand or I-beam
+/// cursor from the underlying app is not clobbered.
+pub fn overlay_cursor_handle_needs_arrow_reset(current: usize, wait: usize, appstarting: usize) -> bool {
+    current != 0 && (current == wait || current == appstarting)
+}
+
 /// Pure dispatch for the two overlay_wndproc messages that must never reach
 /// DefWindowProc with default busy-cursor/hit-test behavior. `None` means the
 /// caller should fall back to DefWindowProc (for example a failed arrow-cursor
@@ -1273,6 +1283,27 @@ mod tests {
         assert_eq!(overlay_wndproc_pure_result(0x000F, true, true), None);
     }
 
+    #[test]
+    fn round99_nchittest_resets_only_stale_busy_cursor_handles() {
+        let wait = 0x101usize;
+        let appstarting = 0x202usize;
+        assert!(overlay_cursor_handle_needs_arrow_reset(wait, wait, appstarting));
+        assert!(overlay_cursor_handle_needs_arrow_reset(appstarting, wait, appstarting));
+        assert!(!overlay_cursor_handle_needs_arrow_reset(0, wait, appstarting));
+        assert!(!overlay_cursor_handle_needs_arrow_reset(0x303, wait, appstarting));
+        assert!(!overlay_cursor_handle_needs_arrow_reset(wait, 0, 0), "null/invalid built-ins never match");
+
+        // WM_SETCURSOR is unreachable for HTTRANSPARENT hit tests; the cursor
+        // reset must run inside the WM_NCHITTEST branch that Windows does send.
+        let source = include_str!("overlay.rs");
+        let branch = source.find("WM_NCHITTEST => {").expect("WM_NCHITTEST branch");
+        let after_branch = &source[branch..];
+        let reset = after_branch.find("restore_overlay_cursor_from_busy();").expect("NCHITTEST cursor reset");
+        let pure_call = after_branch.find("overlay_wndproc_pure_result(msg, false, false)")
+            .expect("NCHITTEST pure dispatch");
+        assert!(reset < pure_call, "reset must run before the HTTRANSPARENT dispatch");
+    }
+
     #[cfg(windows)]
     #[test]
     fn round71_win32_constants_match_wndproc_and_capture_exclusion_contracts() {
@@ -2304,11 +2335,11 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
-        GetClientRect, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
+        GetClientRect, GetCursor, GetForegroundWindow, GetMessageW, PeekMessageW, PM_REMOVE, GetSystemMetrics, GetTopWindow, GetWindow,
         GetWindowRect, IsIconic, IsWindowVisible, PostThreadMessageW,
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
         GetWindowLongPtrW, LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-        IDC_ARROW, WM_NCHITTEST, WM_SETCURSOR,
+        IDC_APPSTARTING, IDC_ARROW, IDC_WAIT, WM_NCHITTEST, WM_SETCURSOR,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -4395,6 +4426,24 @@ mod platform {
         }
     }
 
+    /// Round99: after WS_EX_LAYERED is removed, WM_NCHITTEST returns
+    /// HTTRANSPARENT so Windows sends WM_SETCURSOR to the window below instead
+    /// of this overlay; the WM_SETCURSOR handler above is therefore not reached
+    /// on hover. Reset a stale system wait/app-starting handle during the
+    /// hit-test message that is guaranteed to arrive. Only busy handles are
+    /// replaced, preserving an underlying app's arrow/hand/ibeam pointer.
+    unsafe fn restore_overlay_cursor_from_busy() -> bool {
+        let current = GetCursor().0 as usize;
+        if current == 0 { return false; }
+        let wait = LoadCursorW(None, IDC_WAIT).map(|cursor| cursor.0 as usize).unwrap_or(0);
+        let appstarting = LoadCursorW(None, IDC_APPSTARTING).map(|cursor| cursor.0 as usize).unwrap_or(0);
+        if overlay_cursor_handle_needs_arrow_reset(current, wait, appstarting) {
+            apply_overlay_arrow_cursor()
+        } else {
+            false
+        }
+    }
+
     unsafe extern "system" fn overlay_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -4411,6 +4460,10 @@ mod platform {
             // interactive client mode; without this every hover gets the wrong
             // cursor. Never fall back to DefWindowProc for WM_NCHITTEST.
             WM_NCHITTEST => {
+                // Round99: WM_SETCURSOR is bypassed when this returns HTTRANSPARENT;
+                // clear any stale wait/app-starting cursor here, before handing the
+                // hit-test to the underlying window/pointing system.
+                let _ = restore_overlay_cursor_from_busy();
                 match overlay_wndproc_pure_result(msg, false, false) {
                     Some(result) => LRESULT(result),
                     None => DefWindowProcW(hwnd, msg, wparam, lparam),
