@@ -51,6 +51,8 @@ export interface HwndTabSwitchLifecycleEvent extends HwndLifecycleEventBase {
   readonly type: 'tab-switch';
   readonly tabId?: string;
   readonly title?: string;
+  /** Opaque live document identity (hash when available, otherwise URI). */
+  readonly documentKey?: string;
 }
 
 export interface HwndCloseLifecycleEvent extends HwndLifecycleEventBase {
@@ -164,12 +166,14 @@ export function normalizeHwndLifecycleEvent(input: unknown): HwndLifecycleEvent 
   if (type === 'tab-switch') {
     const tabId = optionalText(input.tabId);
     const title = optionalText(input.title);
-    if (!tabId.ok || !title.ok) return null;
+    const documentKey = optionalText(input.documentKey);
+    if (!tabId.ok || !title.ok || !documentKey.ok) return null;
     return Object.freeze({
       ...base,
       type,
       ...(tabId.value === undefined ? {} : { tabId: tabId.value }),
       ...(title.value === undefined ? {} : { title: title.value }),
+      ...(documentKey.value === undefined ? {} : { documentKey: documentKey.value }),
     });
   }
 
@@ -193,7 +197,7 @@ export function hwndLifecycleEventFingerprint(event: HwndLifecycleEvent): string
     case 'move':
       return JSON.stringify([event.type, event.hwnd, event.bounds.x, event.bounds.y, event.bounds.width, event.bounds.height]);
     case 'tab-switch':
-      return JSON.stringify([event.type, event.hwnd, event.tabId ?? null, event.title ?? null]);
+      return JSON.stringify([event.type, event.hwnd, event.documentKey ?? null, event.tabId ?? null, event.title ?? null]);
     case 'close':
       return JSON.stringify([event.type, event.hwnd]);
   }
@@ -332,6 +336,12 @@ export class HwndLifecycleBus {
       if (last !== undefined && last.fingerprint === fingerprint) {
         this.deduplicatedEvents += 1;
         return false;
+      }
+      if (event.type !== 'close') {
+        // A new edge for a HWND after its close means the OS handle was reopened/
+        // reused: drop the close dedupe entry so a later close cleans it again.
+        const lastClose = this.lastAcceptedByType.get('close');
+        if (lastClose !== undefined && lastClose.hwnd === event.hwnd) this.lastAcceptedByType.delete('close');
       }
       this.lastAcceptedByType.set(event.type, { hwnd: event.hwnd, fingerprint });
     }

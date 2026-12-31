@@ -90,6 +90,7 @@ import {
 import type { TransformCacheInvalidationFilter } from './transform-cache.js';
 import { capturePriorityRank, type CapturePriorityHint } from './native-layer1.js';
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
+import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
 import {
   evaluateGlobalLanguagePolicy,
   LANGUAGE_POLICY_DEFAULT_EXCLUDES,
@@ -146,6 +147,7 @@ import type {
   UntrustedScreenContent,
   ExternalWindowActivity,
   UiaStructuralDiff,
+  WindowLifecycleSnapshot,
 } from './types.js';
 
 /** #342 Scenario C: universal viewport-first block transform priority. */
@@ -886,6 +888,14 @@ export interface ObserveProfileTimings {
   readonly clampMs: number;
 }
 
+/** Latest per-HWND baseline used by the HwndLifecycleBus move/tab-switch edges. */
+interface WindowLifecycleSnapshotState {
+  readonly bounds?: Rect;
+  readonly documentKey?: string;
+  readonly title?: string;
+}
+
+
 /** Round22: interactive SLA budget plus bounded terminal background-job retention. */
 export interface NewtypeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions {
   /**
@@ -1001,6 +1011,10 @@ export class NewtypeRuntime {
   /** Round65: identity-scoped hash memo, lazily allocated and reset at each observe. */
   private overlayStateHashCache: WeakMap<PaintUpsertOp, string> | undefined;
   private lastSceneHwnd: number | undefined;
+  /** #342/#156: one owned HwndLifecycleBus per active session, reused by all window edges. */
+  private hwndLifecycleBusValue: HwndLifecycleBus;
+  private lastForegroundHwnd: number | undefined;
+  private readonly windowLifecycleSnapshots = new Map<number, WindowLifecycleSnapshotState>();
   /** Original Live Surface specs per paint id, used by resetLiveSurface (issue #91). */
   private readonly liveSurfaceBaselines = new Map<string, LiveSurfaceSpec>();
   /** 30s external-window reminder from native WindowInputMonitor (issue #114 Phase 2). */
@@ -1061,6 +1075,21 @@ export class NewtypeRuntime {
       // running jobs are never evicted by the tracker cap.
       maxRetainedJobs: options.slaBudget?.maxRetainedJobs ?? DEFAULT_MAX_RETAINED_BACKGROUND_JOBS,
     });
+    this.hwndLifecycleBusValue = this.createHwndLifecycleBus();
+  }
+
+  /** #342/#156: the runtime-owned, reusable per-window lifecycle bus. */
+  get hwndLifecycleBus(): HwndLifecycleBus { return this.hwndLifecycleBusValue; }
+
+  /** One bus instance owns the close cleanup subscription; dispose clears both. */
+  private createHwndLifecycleBus(): HwndLifecycleBus {
+    const bus = new HwndLifecycleBus();
+    bus.onClose((event) => { this.releaseClosedWindow(event.hwnd, event.tsMs); });
+    return bus;
+  }
+
+  private disposeHwndLifecycleBus(): void {
+    this.hwndLifecycleBusValue.dispose();
   }
 
   /** CoW snapshot history over the runtime overlay list (issue #156 spatial bridge). */
@@ -1496,6 +1525,10 @@ export class NewtypeRuntime {
     this.sessionToken = `newtype_${randomUUID()}`;
     this.state = 'ACTIVE';
     this.transformPipelineDisposed = false;
+    // #342: stop() disposes the owned bus; a fresh start owns a fresh bus+subscription.
+    if (this.hwndLifecycleBusValue.isDisposed) this.hwndLifecycleBusValue = this.createHwndLifecycleBus();
+    this.lastForegroundHwnd = undefined;
+    this.windowLifecycleSnapshots.clear();
   }
 
   pause(): void {
@@ -1521,6 +1554,7 @@ export class NewtypeRuntime {
       }
       this.teardownRuntimeOwners();
       this.resetTransientState();
+      this.disposeHwndLifecycleBus();
       return;
     }
     this.state = 'STOPPING';
@@ -1551,9 +1585,15 @@ export class NewtypeRuntime {
       // Round42 ADR-12: drop per-session observation state so the next start()
       // cannot see stale events, spatial objects, revisions or diff baselines.
       this.resetTransientState();
+      this.disposeHwndLifecycleBus();
       this.sessionToken = null;
       this.state = 'STOPPED';
     }
+  }
+
+  /** Alias for stop(): fully release subscriptions, the HwndLifecycleBus and runtime owners. */
+  async dispose(): Promise<void> {
+    await this.stop();
   }
 
   /**
@@ -1576,6 +1616,8 @@ export class NewtypeRuntime {
     this.visualSamples = [];
     this.speculativeContext = undefined;
     this.lastSceneHwnd = undefined;
+    this.lastForegroundHwnd = undefined;
+    this.windowLifecycleSnapshots.clear();
     this.uiEvents.length = 0;
     this.voiceEvents.length = 0;
     this.inputNacks.length = 0;
@@ -1635,16 +1677,84 @@ export class NewtypeRuntime {
   }
 
   /**
+   * #342/#156: derive focus, move/resize and document/tab-switch edges from
+   * the foreground WindowInfo snapshot supplied by Layer1 observe. The bus is
+   * edge-triggered/deduplicated; first geometry/documentKey only establishes
+   * the baseline, so an idle observe emits nothing.
+   */
+  ingestForegroundWindow(snapshot: WindowLifecycleSnapshot | undefined, tsMs = Date.now()): void {
+    if (snapshot === undefined) return;
+    const hwnd = snapshot.hwnd;
+    if (!Number.isSafeInteger(hwnd) || hwnd <= 0) return;
+    this.noteForegroundWindow(hwnd, tsMs);
+    const previous = this.windowLifecycleSnapshots.get(hwnd);
+    let bounds: Rect | undefined;
+    if (typeof snapshot.clientX === 'number' && Number.isFinite(snapshot.clientX)
+      && typeof snapshot.clientY === 'number' && Number.isFinite(snapshot.clientY)
+      && typeof snapshot.clientWidth === 'number' && Number.isFinite(snapshot.clientWidth)
+      && typeof snapshot.clientHeight === 'number' && Number.isFinite(snapshot.clientHeight)
+      && snapshot.clientWidth >= 0 && snapshot.clientHeight >= 0) {
+      bounds = {
+        x: snapshot.clientX, y: snapshot.clientY,
+        width: snapshot.clientWidth, height: snapshot.clientHeight,
+      };
+    }
+    if (bounds !== undefined && previous?.bounds !== undefined && !rectsEqual(previous.bounds, bounds)) {
+      this.hwndLifecycleBusValue.emit({ type: 'move', hwnd, bounds, tsMs });
+    }
+    const documentKey = typeof snapshot.documentKey === 'string' && snapshot.documentKey.length > 0
+      ? snapshot.documentKey
+      : undefined;
+    const title = typeof snapshot.title === 'string' && snapshot.title.length > 0 ? snapshot.title : undefined;
+    if (previous !== undefined && documentKey !== undefined && previous.documentKey !== documentKey) {
+      this.hwndLifecycleBusValue.emit({
+        type: 'tab-switch', hwnd, documentKey,
+        ...(title !== undefined ? { title } : {}),
+        tsMs,
+      });
+    }
+    const nextState: WindowLifecycleSnapshotState = {
+      ...(bounds !== undefined ? { bounds } : previous?.bounds !== undefined ? { bounds: previous.bounds } : {}),
+      ...(documentKey !== undefined ? { documentKey } : {}),
+      ...(title !== undefined ? { title } : previous?.title !== undefined ? { title: previous.title } : {}),
+    };
+    this.windowLifecycleSnapshots.set(hwnd, nextState);
+  }
+
+  /** Record a focus transition only when the foreground HWND actually changes. */
+  private noteForegroundWindow(hwnd: number, tsMs?: number): void {
+    if (!Number.isSafeInteger(hwnd) || hwnd <= 0) return;
+    if (this.lastForegroundHwnd === hwnd) return;
+    const previousHwnd = this.lastForegroundHwnd;
+    this.lastForegroundHwnd = hwnd;
+    this.hwndLifecycleBusValue.emit({
+      type: 'focus', hwnd,
+      ...(previousHwnd !== undefined ? { previousHwnd } : {}),
+      ...(tsMs !== undefined ? { tsMs } : {}),
+    });
+  }
+
+  /**
    * Native WindowInputMonitor reminder, shown once on the next observe.
-   * Round20: a `window_closed` activity is also the automatic lifecycle teardown
-   * signal for that hwnd's per-window spatial bucket, anchored overlays and host
-   * bookkeeping. It applies immediately on ingestion so the very next observe
-   * cannot resurface ghost nodes from the dead window; live hwnds are untouched.
+   * Round20/#342: window_closed now travels through the HwndLifecycleBus close
+   * subscription, whose idempotent handler drops the hwnd's spatial bucket,
+   * anchored overlays and host bookkeeping immediately so the next observe never
+   * resurfaces ghost nodes. Live hwnds are untouched.
    */
   ingestExternalWindowActivity(events: readonly ExternalWindowActivity[]): void {
     this.externalWindowActivity = [...events].slice(0, 8);
     for (const event of events) {
-      if (event.reason === 'window_closed') this.releaseClosedWindow(event.hwnd, event.tsMs);
+      if (event.reason === 'window_closed') {
+        // #342: close now travels through the bus subscription below, so externally
+        // visible close listeners and the internal idempotent hwnd cleanup share one
+        // ordered teardown path.
+        this.hwndLifecycleBusValue.emit({
+          type: 'close', hwnd: event.hwnd, reason: event.reason,
+          ...(event.tsMs !== undefined ? { tsMs: event.tsMs } : {}),
+        });
+      } else if (event.reason === 'foreground_changed') {
+        this.noteForegroundWindow(event.hwnd, event.tsMs);
+      }
     }
   }
 
@@ -1654,6 +1764,9 @@ export class NewtypeRuntime {
     if (Number.isInteger(hwnd) && hwnd >= 0) this.semanticPipe.evictHwnd(hwnd);
     if (!Number.isFinite(hwnd) || hwnd <= 0) return;
     const target = Math.trunc(hwnd);
+    // #342: drop the per-HWND lifecycle baseline so a reused handle starts fresh.
+    this.windowLifecycleSnapshots.delete(target);
+    if (this.lastForegroundHwnd === target) this.lastForegroundHwnd = undefined;
     // #237: production-wired transform sessions and default-on consistency lens
     // follow the same hwnd-scoped teardown as overlays/spatial buckets.
     this.transformSessions.evictHwnd(target);
