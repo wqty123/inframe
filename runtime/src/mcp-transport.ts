@@ -9,6 +9,7 @@ import { z } from 'zod';
 import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
+import { PAINT_DIAGRAM_LEGACY_FORMATS, PAINT_UI_CATALOG_TYPES } from './types.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
 import { LOCAL_OP_SLA_MS, withDeadline, type BackgroundJobProgress } from './sla-budget.js';
 import {
@@ -595,8 +596,17 @@ const paintSemanticsSchema = z.object({
 const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint', 'diagram', 'quiz', 'math', 'katex']);
 
 /** Rich streaming diagram payload (issue #70): vector formats render through the L1
- * WebView2 composition layer — never rasterized OCR guesses. */
-const paintDiagramFormatSchema = z.enum(['svg', 'mermaid', 'katex', 'html_fragment']);
+ * WebView2 composition layer — never rasterized OCR guesses. Issue #342/PR #350
+ * also accepts the universal UI catalog envelope and its registered catalog types. */
+const PAINT_DIAGRAM_FORMATS = [
+  ...PAINT_DIAGRAM_LEGACY_FORMATS,
+  'ui_catalog',
+  'ui-catalog',
+  ...PAINT_UI_CATALOG_TYPES,
+] as const;
+const paintDiagramFormatSchema = z.enum(PAINT_DIAGRAM_FORMATS);
+const UI_CATALOG_ENVELOPE_FORMATS: ReadonlySet<string> = new Set(['ui_catalog', 'ui-catalog']);
+const UI_CATALOG_DIRECT_FORMATS: ReadonlySet<string> = new Set(PAINT_UI_CATALOG_TYPES);
 const paintDiagramSchema = z.object({
   format: paintDiagramFormatSchema,
   content: z.string().optional(),
@@ -857,6 +867,59 @@ const paintOpSchema = z.discriminatedUnion('op', [
   }).strict(),
 ]);
 
+function isUiCatalogJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseUiCatalogJsonObject(raw: string, label: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error('newtype.paint: ' + label + ' must be valid JSON: ' + (error instanceof Error ? error.message : String(error)));
+  }
+  if (!isUiCatalogJsonObject(parsed)) throw new Error('newtype.paint: ' + label + ' JSON must be an object');
+  return parsed;
+}
+
+/**
+ * Validate the PR #350 ui_catalog transport shape without duplicating the host's
+ * widget-prop registry. Unknown types and invalid widget props still surface as
+ * the host's normal l1-error content; malformed envelope JSON is rejected here.
+ * Streaming begin/delta/ready (upsert only here) may carry partial content JSON.
+ */
+function validateUiCatalogPaintInput(op: Record<string, unknown>): void {
+  if (op.op !== 'upsert') return;
+  const diagram = op.diagram;
+  if (!isUiCatalogJsonObject(diagram) || typeof diagram.format !== 'string') return;
+  const format = diagram.format.trim().toLowerCase();
+
+  if (UI_CATALOG_ENVELOPE_FORMATS.has(format)) {
+    const raw = diagram.content !== undefined ? diagram.content : op.content;
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      throw new Error('newtype.paint: diagram ui_catalog content must be a non-empty JSON string');
+    }
+    const spec = parseUiCatalogJsonObject(raw, 'diagram ui_catalog content');
+    if (typeof spec.type !== 'string' || spec.type.trim().length === 0) {
+      throw new Error('newtype.paint: diagram ui_catalog JSON must include a non-empty string type');
+    }
+    if (spec.props !== undefined && !isUiCatalogJsonObject(spec.props)) {
+      throw new Error('newtype.paint: diagram ui_catalog props must be an object');
+    }
+    if (spec.surfaceId !== undefined && (typeof spec.surfaceId !== 'string' || spec.surfaceId.length === 0)) {
+      throw new Error('newtype.paint: diagram ui_catalog surfaceId must be a non-empty string');
+    }
+    return;
+  }
+
+  if (UI_CATALOG_DIRECT_FORMATS.has(format)) {
+    if (typeof diagram.content !== 'string') {
+      throw new Error('newtype.paint: diagram ' + format + ' requires diagram.content JSON props');
+    }
+    parseUiCatalogJsonObject(diagram.content, 'diagram ' + format + ' props');
+  }
+}
+
 /** Enforce the optional rect/content contract after zod has accepted the relaxed input shape. */
 function validatePaintInputShape(op: unknown): void {
   if (op === null || typeof op !== 'object') return;
@@ -877,6 +940,7 @@ function validatePaintInputShape(op: unknown): void {
   if (typeof record.content !== 'string' && typeof record.math !== 'string' && !hasDiagramContent) {
     throw new Error('newtype.paint: content is required unless diagram.content or math supplies the source');
   }
+  validateUiCatalogPaintInput(record);
 }
 
 /**
