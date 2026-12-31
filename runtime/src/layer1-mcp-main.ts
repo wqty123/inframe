@@ -16,6 +16,7 @@ import { settingsEnvWithCliPermissionMode } from './settings-http.js';
 import { openSqliteRecallLedger } from './ledger.js';
 import { openSqliteSpatialLayerFS } from './spatial-layerfs.js';
 import { openSqliteStoresInParallel } from './sqlite-startup.js';
+import { openSqliteTransformCache, type SqliteTransformCache } from './transform-cache-sqlite.js';
 
 
 export const SHUTDOWN_CLOSE_TIMEOUT_MS = 3_000;
@@ -247,6 +248,17 @@ const { ledger, spatialLayerFS } = await openSqliteStoresInParallel(
   () => openSqliteSpatialLayerFS(path.join(dataDir, 'spatial-layerfs.sqlite')),
 );
 
+// #342: durable transform_cache beside the other local SQLite stores. A cache
+// failure is degraded (the runtime keeps its in-memory LRU) and never blocks
+// startup; success is injected as the transform pipeline cache.
+let transformCache: SqliteTransformCache | null = null;
+try {
+  transformCache = await openSqliteTransformCache(path.join(dataDir, 'transform-cache.sqlite'));
+} catch (error) {
+  console.error(`newtype transform_cache unavailable; using the in-memory cache: ${error instanceof Error ? error.message : String(error)}`);
+  transformCache = null;
+}
+
 const handle = await startLayer1McpRuntime({
   transport: useStdio ? 'stdio' : 'http',
   settingsStore,
@@ -256,6 +268,9 @@ const handle = await startLayer1McpRuntime({
     ownsLedger: true,
     spatialLayerFS,
     ownsSpatialLayerFS: true,
+    ...(transformCache !== null
+      ? { transformTranslation: { cache: transformCache }, ownsTransformCache: true }
+      : {}),
   },
   ...(useStdio ? {} : { port }),
 }).catch((error) => {
@@ -265,6 +280,9 @@ const handle = await startLayer1McpRuntime({
   // is idempotent, so these calls are safe in either failure position.
   try { ledger.close(); } catch { /* best-effort startup cleanup */ }
   try { spatialLayerFS.close(); } catch { /* best-effort startup cleanup */ }
+  if (transformCache !== null) {
+    try { transformCache.close(); } catch { /* best-effort startup cleanup */ }
+  }
   throw error;
 });
 

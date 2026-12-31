@@ -87,6 +87,8 @@ import {
   type TransformOverlayTranslationResult,
   type TransformTranslationPipelineOptions,
 } from './transform-translation.js';
+import type { TransformCacheInvalidationFilter } from './transform-cache.js';
+import { capturePriorityRank, type CapturePriorityHint } from './native-layer1.js';
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
 import {
   evaluateGlobalLanguagePolicy,
@@ -146,6 +148,22 @@ import type {
   UiaStructuralDiff,
 } from './types.js';
 
+/** #342 Scenario C: universal viewport-first block transform priority. */
+export type TransformViewportPriority = CapturePriorityHint;
+
+/** One block for the viewport-first transform batch; priority defaults to visible. */
+export interface TransformViewportBlockRequest extends TransformOverlayTranslationRequest {
+  readonly priority?: TransformViewportPriority;
+}
+
+export interface TransformViewportTranslationResult {
+  /** One result per block, in the emitted viewport-first order. */
+  readonly results: readonly TransformOverlayTranslationResult[];
+  /** Element ids whose begin skeleton reached the overlay, in emission order. */
+  readonly order: readonly string[];
+  /** Batch entry -> last synchronous begin() application, in milliseconds. */
+  readonly firstFrameMs: number;
+}
 
 /** Issue #237: deterministic natural-language global language policy compiler (no model call). */
 /** #323: optional bare-observe desktop enumeration seam (tests may inject deterministic rows). */
@@ -844,6 +862,8 @@ export interface NewtypeRuntimeOptions {
   readonly wallpaperInpainting?: WallpaperInpaintCoordinatorOptions | null;
   /** #323 Scenario B/C: optional local NMT provider/cache configuration for EN/JA overlay translation. */
   readonly transformTranslation?: TransformTranslationPipelineOptions;
+  /** #342: when true, stop() closes the injected transform cache handle (e.g. SQLite). */
+  readonly ownsTransformCache?: boolean;
   /** #323: optional bare-observe desktop fallback probe; defaults to bounded Win32 enumeration; null disables. */
   readonly bareObserveDesktopProbe?: BareObserveDesktopProbe | null;
 }
@@ -905,6 +925,10 @@ export class NewtypeRuntime {
   readonly transformSessions = new TransformSessionRegistry();
   /** #323: EN/JA overlay translation pipeline; provider absence fails loudly on cache miss. */
   readonly transformTranslation: TransformTranslationPipeline;
+  /** #342: true when stop() must close the injected transform cache handle. */
+  private readonly ownsTransformCache: boolean;
+  /** #342: Scenario F dispose runs once per active session, not on repeated stop(). */
+  private transformPipelineDisposed = false;
   /** #237: default-on consistency lens; remains null only when `options.consistencyLens === false`. */
   readonly consistencyLens: ConsistencyLens | null;
   /** #237: normalized global EN/JA/ZH policy; null (inert) by default. */
@@ -1026,6 +1050,7 @@ export class NewtypeRuntime {
       ? null
       : new WallpaperInpaintCoordinator(options.wallpaperInpainting);
     this.transformTranslation = new TransformTranslationPipeline(options.transformTranslation ?? {});
+    this.ownsTransformCache = options.ownsTransformCache ?? false;
     this.bareObserveDesktopProbe = options.bareObserveDesktopProbe === null
       ? null
       : options.bareObserveDesktopProbe ?? (() => collectBareObserveDesktopFallback());
@@ -1080,14 +1105,37 @@ export class NewtypeRuntime {
    * default/hard code/terminal/password exclusions.
    */
   setLanguagePolicy(input: GlobalLanguagePolicyInput | null | undefined): GlobalLanguagePolicy | null {
-    this.languagePolicyValue = normalizeGlobalLanguagePolicy(typeof input === 'string' ? compileLanguagePolicyPrompt(input) ?? undefined : input);
+    const previous = this.languagePolicyValue;
+    const next = normalizeGlobalLanguagePolicy(typeof input === 'string' ? compileLanguagePolicyPrompt(input) ?? undefined : input);
+    this.languagePolicyValue = next;
+    this.invalidateTransformCacheForPolicyChange(previous, next);
     return this.languagePolicyValue;
   }
 
   /** #237: compile a natural-language EN/JA/ZH policy prompt and install it atomically. */
   setLanguagePolicyFromPrompt(prompt: string): GlobalLanguagePolicy | null {
-    this.languagePolicyValue = normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(prompt) ?? undefined);
+    const previous = this.languagePolicyValue;
+    const next = normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(prompt) ?? undefined);
+    this.languagePolicyValue = next;
+    this.invalidateTransformCacheForPolicyChange(previous, next);
     return this.languagePolicyValue;
+  }
+
+  /**
+   * #342: a policy swap (id / target locale / enabled state) invalidates the
+   * transform_cache entries written under the previous policy id, so a stale
+   * translation can never outlive a revoked or retargeted language policy.
+   */
+  private invalidateTransformCacheForPolicyChange(previous: GlobalLanguagePolicy | null, next: GlobalLanguagePolicy | null): void {
+    if (previous === null && next === null) return;
+    if (previous !== null && next !== null
+      && previous.id === next.id && previous.targetLocale === next.targetLocale && previous.enabled === next.enabled) return;
+    this.transformTranslation.invalidateCache({ policyId: previous?.id ?? 'default' });
+  }
+
+  /** #342: explicit transform_cache invalidation (policy / model / language change). */
+  invalidateTransformCache(filter: TransformCacheInvalidationFilter = {}): number {
+    return this.transformTranslation.invalidateCache(filter);
   }
 
   /** #237: compact language-policy decision summary attached to the default spotlight view. */
@@ -1333,6 +1381,46 @@ export class NewtypeRuntime {
     }
   }
 
+  /**
+   * #342 Scenario C: generic viewport-first block transform. Blocks are stably
+   * ordered viewport -> visible -> offscreen using the same rank as the capture
+   * stream priority. Every block's begin skeleton is applied synchronously
+   * before the first provider/cache await, so the first frame stays inside the
+   * existing 300ms first-frame budget; transform_cache hits finish without a
+   * provider call. No scenario-specific branching exists here.
+   */
+  async translateTransformViewport(
+    requests: readonly TransformViewportBlockRequest[],
+    nowTs = Date.now(),
+  ): Promise<TransformViewportTranslationResult> {
+    this.assertActive();
+    if (!Array.isArray(requests)) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'viewport transform requests must be an array');
+    }
+    if (requests.length > 64) {
+      throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'viewport transform requests exceed the bounded 64-block batch');
+    }
+    const ordered = requests.map((request, index) => {
+      if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+        throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'viewport transform request must be an object');
+      }
+      const priority = request.priority ?? 'visible';
+      if (priority !== 'viewport' && priority !== 'visible' && priority !== 'offscreen') {
+        throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_REQUEST', 'viewport transform priority must be viewport, visible or offscreen');
+      }
+      return { request, index, rank: capturePriorityRank(priority) };
+    }).sort((left, right) => left.rank - right.rank || left.index - right.index);
+    const startedAt = performance.now();
+    const pending = ordered.map((entry) => this.translateTransformOverlay(entry.request, nowTs));
+    const firstFrameMs = Math.max(0, performance.now() - startedAt);
+    const results = await Promise.all(pending);
+    return {
+      results,
+      order: ordered.map((entry) => String((entry.request.target as { readonly elementId?: unknown } | undefined)?.elementId ?? '')),
+      firstFrameMs,
+    };
+  }
+
   /** #237: load anchored document state; undefined when no store was injected. */
   loadFileAnchorState(anchor: FileAnchorReference): FileAnchorRecord | undefined {
     return this.fileAnchorStore?.load(anchor);
@@ -1407,6 +1495,7 @@ export class NewtypeRuntime {
     this.state = 'STARTING';
     this.sessionToken = `newtype_${randomUUID()}`;
     this.state = 'ACTIVE';
+    this.transformPipelineDisposed = false;
   }
 
   pause(): void {
@@ -1424,6 +1513,12 @@ export class NewtypeRuntime {
     // (cancellation is idempotent). The heavier path below stays once-only
     // to preserve executor rollback / owned-ledger semantics.
     if (this.state === 'STOPPED') {
+      // #342 Scenario F: an un-started or stopped runtime may still hold an
+      // un-disposed BYOK provider; dispose once without reopening STOPPING.
+      if (!this.transformPipelineDisposed) {
+        this.transformPipelineDisposed = true;
+        await this.transformTranslation.dispose();
+      }
       this.teardownRuntimeOwners();
       this.resetTransientState();
       return;
@@ -1432,6 +1527,14 @@ export class NewtypeRuntime {
     try {
       // Round17: cancel/drop background jobs and clear their hard-SLA timers.
       this.teardownRuntimeOwners();
+      // #342 Scenario F: BYOK clean stop. Abort in-flight provider calls and
+      // release the optional provider handle once per active session; repeated
+      // stop() calls stay idempotent. transform_cache entries are kept on purpose
+      // for the durable backend; explicit wipes use invalidateTransformCache().
+      if (!this.transformPipelineDisposed) {
+        this.transformPipelineDisposed = true;
+        await this.transformTranslation.dispose();
+      }
       this.overlay.clear();
       this.attention.reset();
       await this.executor.preemptAndRollbackAll();
@@ -1440,6 +1543,9 @@ export class NewtypeRuntime {
       }
       if (this.ownsSpatialLayerFS) {
         this.spatialLayerFS.close();
+      }
+      if (this.ownsTransformCache) {
+        this.transformTranslation.cache.close?.();
       }
     } finally {
       // Round42 ADR-12: drop per-session observation state so the next start()

@@ -92,6 +92,32 @@ export interface TransformCacheOptions {
   readonly monotonicNow?: () => number;
 }
 
+/**
+ * Selective invalidation filter for transform_cache entries. Every present field
+ * must match; an empty filter invalidates the whole cache. Locale aliases are
+ * canonicalised exactly like the lookup key so `en-US` matches `en`.
+ */
+export interface TransformCacheInvalidationFilter {
+  readonly cacheKey?: string;
+  readonly textHash?: string;
+  readonly sourceLocale?: string;
+  readonly targetLocale?: string;
+  readonly policyId?: string;
+  readonly providerId?: string;
+}
+
+/** Common contract of the in-memory LRU cache and the durable SQLite cache. */
+export interface TransformCachePort {
+  readonly size: number;
+  lookup(input: TransformCacheKeyInput): TransformCacheLookup;
+  store(key: TransformCacheKey, translatedText: string, metadata?: TransformCacheStoreMetadata): TransformCacheEntry;
+  invalidate(filter?: TransformCacheInvalidationFilter): number;
+  clear(resetStats?: boolean): void;
+  getStats(): TransformCacheStats;
+  pruneExpired?(): number;
+  close?(): void;
+}
+
 function normalizeCacheLocale(locale: unknown, field: string): TransformLocaleKey {
   if (typeof locale !== 'string' || locale.trim().length === 0) {
     throw new TypeError('transform cache ' + field + ' must be a non-empty locale string');
@@ -109,6 +135,51 @@ function normalizeCacheTag(value: unknown, fallback: string, field: string): str
     throw new TypeError('transform cache ' + field + ' must be a bounded non-empty string');
   }
   return value.trim();
+}
+
+function normalizeFilterTag(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.trim().length > 128 || /[\u0000-\u001F\u007F]/.test(value)) {
+    throw new TypeError('transform cache invalidate ' + field + ' must be a bounded non-empty string');
+  }
+  return value.trim();
+}
+
+function normalizeFilterString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError('transform cache invalidate ' + field + ' must be a non-empty string');
+  }
+  return value;
+}
+
+/** Validate and canonicalise a cache invalidation filter (shared by every backend). */
+export function normalizeTransformCacheInvalidationFilter(
+  filter: TransformCacheInvalidationFilter = {},
+): TransformCacheInvalidationFilter {
+  if (filter === null || typeof filter !== 'object' || Array.isArray(filter)) {
+    throw new TypeError('transform cache invalidate filter must be an object');
+  }
+  const normalized: { -readonly [K in keyof TransformCacheInvalidationFilter]: TransformCacheInvalidationFilter[K] } = {};
+  if (filter.cacheKey !== undefined) normalized.cacheKey = normalizeFilterString(filter.cacheKey, 'cacheKey');
+  if (filter.textHash !== undefined) normalized.textHash = normalizeFilterString(filter.textHash, 'textHash');
+  if (filter.sourceLocale !== undefined) normalized.sourceLocale = normalizeCacheLocale(filter.sourceLocale, 'sourceLocale');
+  if (filter.targetLocale !== undefined) normalized.targetLocale = normalizeCacheLocale(filter.targetLocale, 'targetLocale');
+  if (filter.policyId !== undefined) normalized.policyId = normalizeFilterTag(filter.policyId, 'policyId');
+  if (filter.providerId !== undefined) normalized.providerId = normalizeFilterTag(filter.providerId, 'providerId');
+  return normalized;
+}
+
+/** True when one cache entry satisfies every field of an already-normalised filter. */
+export function transformCacheEntryMatchesFilter(
+  entry: TransformCacheEntry,
+  filter: TransformCacheInvalidationFilter,
+): boolean {
+  if (filter.cacheKey !== undefined && entry.cacheKey !== filter.cacheKey) return false;
+  if (filter.textHash !== undefined && entry.normalizedTextHash !== filter.textHash) return false;
+  if (filter.sourceLocale !== undefined && entry.sourceLocale !== filter.sourceLocale) return false;
+  if (filter.targetLocale !== undefined && entry.targetLocale !== filter.targetLocale) return false;
+  if (filter.policyId !== undefined && entry.policyId !== filter.policyId) return false;
+  if (filter.providerId !== undefined && entry.providerId !== filter.providerId) return false;
+  return true;
 }
 
 /** Build the deterministic content-addressed transform_cache key. */
@@ -153,7 +224,7 @@ function cacheReadNumber(value: unknown): number {
  * Bounded LRU content-addressed transform cache. Lookups measure real monotonic
  * latency (including key construction) and report hit/miss aggregates.
  */
-export class TransformCache {
+export class TransformCache implements TransformCachePort {
   readonly maxEntries: number;
   readonly ttlMs: number;
   private readonly entries = new Map<string, TransformCacheEntry>();
@@ -271,6 +342,35 @@ export class TransformCache {
   clear(resetStats = true): void {
     this.entries.clear();
     if (resetStats) this.resetStats();
+  }
+
+  /** Remove every entry matching the filter; returns how many were removed. */
+  invalidate(filter: TransformCacheInvalidationFilter = {}): number {
+    const normalized = normalizeTransformCacheInvalidationFilter(filter);
+    const empty = Object.keys(normalized).length === 0;
+    let removed = 0;
+    for (const [cacheKey, entry] of [...this.entries]) {
+      if (empty || transformCacheEntryMatchesFilter(entry, normalized)) {
+        this.entries.delete(cacheKey);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** Drop every TTL-expired entry eagerly; returns how many were removed. */
+  pruneExpired(): number {
+    if (this.ttlMs <= 0) return 0;
+    const now = this.now();
+    let removed = 0;
+    for (const [cacheKey, entry] of [...this.entries]) {
+      if (now - entry.createdAt > this.ttlMs) {
+        this.entries.delete(cacheKey);
+        this.expirations += 1;
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   resetStats(): void {
