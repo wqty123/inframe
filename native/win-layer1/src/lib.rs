@@ -5,6 +5,7 @@
 
 pub mod act;
 pub mod ambient_typing;
+pub mod anchor_occlusion;
 pub mod ai;
 pub mod ai_service;
 pub mod diagram;
