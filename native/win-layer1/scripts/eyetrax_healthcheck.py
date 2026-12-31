@@ -354,9 +354,24 @@ def exit_code_for_report(report: dict) -> int:
     return 6
 
 
+def default_model_path(home: Path | None = None) -> Path:
+    """Default EyeTrax model path: ~/.newtype, with legacy ~/.inframe read fallback.
+
+    A fresh install/write target is ~/.newtype/eyetrax-model.pkl. If that file does
+    not exist yet but a previous ~/.inframe installation left weights behind, keep
+    reading the legacy weights until the user migrates them.
+    """
+    root = Path.home() if home is None else Path(home)
+    new_path = root / ".newtype" / "eyetrax-model.pkl"
+    legacy_path = root / ".inframe" / "eyetrax-model.pkl"
+    if not new_path.exists() and legacy_path.exists():
+        return legacy_path
+    return new_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Non-invasive EyeTrax sidecar readiness/protocol healthcheck")
-    parser.add_argument("--model", default=str(Path.home() / ".inframe" / "eyetrax-model.pkl"))
+    parser.add_argument("--model", default=str(default_model_path()))
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)

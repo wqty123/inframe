@@ -3,6 +3,12 @@ name: newtype CI
 'on':
   push:
     branches: [main]
+    # Docs-only pushes do not need heavy CI. Pull requests intentionally keep
+    # no path filter here: required PR checks must still report success; the
+    # 'changes' job below skips heavy steps per job while keeping the check green.
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
   workflow_dispatch:
 
@@ -15,55 +21,131 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  runtime:
-    name: Runtime build & tests (Node 22)
+  changes:
+    name: CI change scope
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      runtime: ${{ steps.filter.outputs.runtime || 'true' }}
+      native: ${{ steps.filter.outputs.native || 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      - name: Detect changed code areas
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            runtime:
+              - 'runtime/**'
+              - 'package.json'
+              - 'package-lock.json'
+              - 'tsconfig*.json'
+              - 'scripts/**'
+              - 'eval/**'
+              - '.github/workflows/ci.yml'
+            native:
+              - 'native/**'
+              - 'scripts/**'
+              - '.github/workflows/ci.yml'
+
+  runtime:
+    name: Runtime build & tests (Node 22)
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Skip heavy runtime steps (no runtime inputs changed)
+        if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.runtime != 'true'
+        run: echo 'No runtime inputs changed (docs-only or native-only change); skipping Node build/tests.'
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
+        with:
+          persist-credentials: false
+
       - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
         with:
           node-version: "22"
           cache: npm
 
       - name: Install dependencies (lockfile-exact)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
         run: npm ci
 
       - name: Build and test runtime (npm test)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
         run: npm test
 
   native-win-layer1:
     name: Native win-layer1 (Rust)
+    needs: changes
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - name: Skip heavy native steps (no native inputs changed)
+        if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.native != 'true'
+        run: Write-Output 'No native inputs changed (docs-only or runtime-only change); skipping Rust build/tests and host bundle validation.'
+
       - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
         with:
           node-version: "22"
 
       - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
 
-      - name: cargo check
-        working-directory: native/win-layer1
-        run: cargo check --locked
+      - name: Cache Rust dependencies
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/win-layer1 -> target
+          cache-on-failure: true
 
+      # cargo test --lib --locked compiles the library plus all test targets; the
+      # former cargo check step was redundant here and doubled the cold build.
       - name: cargo test --lib
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
         working-directory: native/win-layer1
         run: cargo test --lib --locked
 
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --locked --version 0.22.3
-
-      - name: Dependency policy gate (deny.toml)
-        working-directory: native/win-layer1
-        run: cargo deny check licenses bans
-
       - name: Validate Layer 1 host bundle
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
         run: py -3 native/win-layer1/scripts/validate-l1-host.py
+
+  cargo-deny:
+    name: Dependency policy gate (deny.toml)
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Skip dependency policy gate (no native inputs changed)
+        if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.native != 'true'
+        run: echo 'No native inputs changed (docs-only or runtime-only change); skipping cargo-deny.'
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
+        with:
+          persist-credentials: false
+
+      # Prebuilt image/action: avoids cargo-installing cargo-deny from source on every run.
+      - name: Dependency policy gate (deny.toml)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native == 'true'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans
+          arguments: --all-features --config ${{ github.workspace }}/native/win-layer1/deny.toml
+          manifest-path: native/win-layer1/Cargo.toml
+          log-level: warn

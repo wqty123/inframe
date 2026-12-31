@@ -216,6 +216,21 @@ class ReadinessTests(unittest.TestCase):
             self.assertIn("SIDECAR_SCRIPT_MISSING", [e["code"] for e in report["errors"]])
 
 
+class DefaultPathTests(unittest.TestCase):
+    def test_default_model_path_is_newtype_with_legacy_read_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            next_path = home / ".newtype" / "eyetrax-model.pkl"
+            legacy_path = home / ".inframe" / "eyetrax-model.pkl"
+            self.assertEqual(hc.default_model_path(home), next_path)
+            legacy_path.parent.mkdir(parents=True)
+            legacy_path.write_bytes(b"legacy weights")
+            self.assertEqual(hc.default_model_path(home), legacy_path)
+            next_path.parent.mkdir(parents=True)
+            next_path.write_bytes(b"new weights")
+            self.assertEqual(hc.default_model_path(home), next_path)
+
+
 class CliTests(unittest.TestCase):
     def test_cli_missing_model_is_nonzero_json_failure_and_does_not_probe_camera(self):
         with tempfile.TemporaryDirectory() as td:

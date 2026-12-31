@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   VISUAL_CITATION_ALLOWED_MIME_TYPES,
@@ -13,6 +16,7 @@ import {
   VISUAL_CITATION_MAX_TITLE_CHARS,
   VISUAL_CITATION_VERSION,
   normalizeVisualCitationPayload,
+  visualCitationCacheDirectoryForHome,
 } from '../src/visual-citation-bridge.js';
 import type { VisualCitationBridgeDraft } from '../src/visual-citation-bridge.js';
 
@@ -325,4 +329,19 @@ test('rejects malformed structural input and bad option values', () => {
     () => normalizeVisualCitationPayload({ image: { dataUrl: GIF_DATA_URL } }, { maxImageBytes: Number.NaN }),
     /positive integer/,
   );
+});
+
+test('visual citation cache defaults to ~/.newtype and reads an existing legacy ~/.inframe cache', () => {
+  const home = mkdtempSync(join(tmpdir(), 'newtype-citation-home-'));
+  try {
+    const next = join(home, '.newtype', 'visual-citation-cache');
+    const legacy = join(home, '.inframe', 'visual-citation-cache');
+    assert.equal(visualCitationCacheDirectoryForHome(home), next);
+    mkdirSync(legacy, { recursive: true });
+    assert.equal(visualCitationCacheDirectoryForHome(home), legacy);
+    mkdirSync(next, { recursive: true });
+    assert.equal(visualCitationCacheDirectoryForHome(home), next);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -61,6 +61,13 @@ fn model_path(model_dir: Option<&PathBuf>, file_name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(file_name))
 }
 
+/// Canonical default model filenames shared with the public vision config defaults
+/// in `ai/vision.rs`. These constants are deliberately named/asserted in tests so
+/// the service defaults cannot drift from the documented model layout again.
+pub(crate) const DEFAULT_VAD_MODEL_FILE: &str = "silero-vad.onnx";
+pub(crate) const DEFAULT_MOBILE_SAM_ENCODER_FILE: &str = "mobile_sam_image_encoder.onnx";
+pub(crate) const DEFAULT_OMNIPARSER_MODEL_FILE: &str = "omniparser_icon_detect.onnx";
+
 impl AiServiceConfig {
     /// Reads model paths and feature switches from the daemon environment. Feature switches
     /// default to enabled when their required model files exist; explicit `*_ENABLED=0/1`
@@ -93,7 +100,7 @@ impl AiServiceConfig {
         let vad = SherpaSileroVadConfig {
             model_path: std::env::var_os("NEWTYPE_VAD_MODEL")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "silero_vad.onnx")),
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), DEFAULT_VAD_MODEL_FILE)),
             provider: std::env::var("NEWTYPE_ASR_PROVIDER")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
@@ -103,7 +110,7 @@ impl AiServiceConfig {
         let mobile_sam = MobileSamConfig {
             encoder_path: std::env::var_os("NEWTYPE_MOBILESAM_ENCODER")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.encoder.onnx")),
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), DEFAULT_MOBILE_SAM_ENCODER_FILE)),
             decoder_path: std::env::var_os("NEWTYPE_MOBILESAM_DECODER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.decoder.onnx")),
@@ -112,7 +119,7 @@ impl AiServiceConfig {
         let omni_parser = OmniParserConfig {
             model_path: std::env::var_os("NEWTYPE_OMNIPARSER_MODEL")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| model_path(model_dir.as_ref(), "omniparser-v2.onnx")),
+                .unwrap_or_else(|| model_path(model_dir.as_ref(), DEFAULT_OMNIPARSER_MODEL_FILE)),
             ..OmniParserConfig::default()
         };
 
@@ -1453,5 +1460,21 @@ mod tests {
         let mut mask = low_res_mask_for_bounds_test(None);
         mask.probabilities = vec![0.0, 0.9, 0.5, 0.49];
         assert_eq!(low_res_foreground_pixels(&mask), 2);
+    }
+
+    #[test]
+    fn service_defaults_use_the_same_onnx_filenames_as_vision_config_defaults() {
+        let vad = SherpaSileroVadConfig::default();
+        let mobile_sam = MobileSamConfig::default();
+        let omniparser = OmniParserConfig::default();
+        assert_eq!(vad.model_path, PathBuf::from(DEFAULT_VAD_MODEL_FILE));
+        assert_eq!(
+            mobile_sam.encoder_path,
+            PathBuf::from(DEFAULT_MOBILE_SAM_ENCODER_FILE)
+        );
+        assert_eq!(omniparser.model_path, PathBuf::from(DEFAULT_OMNIPARSER_MODEL_FILE));
+        assert_eq!(DEFAULT_VAD_MODEL_FILE, "silero-vad.onnx");
+        assert_eq!(DEFAULT_MOBILE_SAM_ENCODER_FILE, "mobile_sam_image_encoder.onnx");
+        assert_eq!(DEFAULT_OMNIPARSER_MODEL_FILE, "omniparser_icon_detect.onnx");
     }
 }
