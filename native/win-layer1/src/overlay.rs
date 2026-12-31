@@ -2648,7 +2648,7 @@ mod platform {
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
         GetWindowLongPtrW, LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         IDC_APPSTARTING, IDC_ARROW, IDC_WAIT, WM_NCHITTEST, WM_SETCURSOR,
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -4511,6 +4511,17 @@ mod platform {
                     0,
                     WINEVENT_OUTOFCONTEXT,
                 ),
+                // Reclaim wheel-fallback accumulators when an anchored host closes; when
+                // no anchors exist the handler returns immediately (Model-Bound Only).
+                SetWinEventHook(
+                    EVENT_OBJECT_DESTROY,
+                    EVENT_OBJECT_DESTROY,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
             ]
         };
         refresh_overlay_region(hwnd, state_ptr);
@@ -4728,6 +4739,11 @@ mod platform {
             id_child,
             OVERLAY_HWND.load(Ordering::SeqCst),
         ) {
+            return;
+        }
+        // The destroy hook only exists to reclaim wheel-fallback state for anchored
+        // windows; with nothing anchored there is nothing to refresh.
+        if event == EVENT_OBJECT_DESTROY && !crate::mousewheel_anchor::has_active_anchors() {
             return;
         }
         if overlay_diag_enabled() {
@@ -5075,6 +5091,59 @@ mod platform {
         }
     }
 
+    /// Match UIA's existing baseline semantics but never lose a wheel-only scroll:
+    /// `observe_uia_scroll_fallback` checks the latest ratios so a real ScrollPattern
+    /// ratio change wins (and clears that axis' accumulator), while unavailable or
+    /// unchanged UIA lets the accumulated real wheel delta drive the anchor.
+    fn wheel_fallback_scroll_pixels(
+        hwnd_value: isize,
+        client: Rect,
+        scroll: Option<LiveScrollState>,
+    ) -> (f32, f32) {
+        let raw = crate::mousewheel_anchor::observe_uia_scroll_fallback(
+            hwnd_value as u64,
+            scroll.and_then(|state| state.x_ratio),
+            scroll.and_then(|state| state.y_ratio),
+        );
+        if raw.x == 0 && raw.y == 0 {
+            return (0.0, 0.0);
+        }
+        let dpi_raw = unsafe { GetDpiForWindow(hwnd_from_isize(hwnd_value)) };
+        let dpi = if dpi_raw == 0 { 96 } else { dpi_raw };
+        let lines = crate::mousewheel_anchor::system_wheel_scroll_lines_per_notch();
+        crate::mousewheel_anchor::wheel_raw_delta_to_scroll_pixels(
+            raw,
+            lines,
+            dpi,
+            client.width.max(0) as u32,
+            client.height.max(0) as u32,
+        )
+    }
+
+    /// Publish the visible anchored HWND/document signature to the wheel tracker
+    /// (Model-Bound Only). The signature is derived AFTER document-scoped patch
+    /// filtering, so a documentKey switch, hidden document, window close or anchor
+    /// clear naturally resets or drops that HWND's accumulator.
+    fn sync_mousewheel_anchor_windows(patches: &[OverlayPatch]) {
+        let mut by_hwnd: std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<String>>> =
+            std::collections::BTreeMap::new();
+        for patch in patches {
+            let Some(anchor) = patch.anchor.as_ref() else { continue; };
+            by_hwnd.entry(anchor.hwnd as u64).or_default().insert(anchor.document_key.clone());
+        }
+        let active: Vec<(u64, Vec<Option<String>>)> = by_hwnd
+            .into_iter()
+            .filter(|(hwnd, _)| {
+                let hwnd_value = *hwnd as isize;
+                hwnd_value != 0 && unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd_from_isize(hwnd_value))).as_bool()
+                }
+            })
+            .map(|(hwnd, docs)| (hwnd, docs.into_iter().collect()))
+            .collect();
+        crate::mousewheel_anchor::sync_anchored_windows(&active);
+    }
+
     fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
         let Some(anchor) = patch.anchor.as_ref() else {
             return patch.rect;
@@ -5091,7 +5160,8 @@ mod platform {
         // Even when the caller did not know the host's initial scroll position, treat the
         // first asynchronously observed position as the baseline. This keeps first paint fast
         // while still making document ink track subsequent scrolling without model refreshes.
-        if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+        let scroll = live_scroll_state(anchor.hwnd);
+        if let Some(scroll) = scroll {
             let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
             if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
                 scroll_dx = scroll_delta_px(
@@ -5110,6 +5180,9 @@ mod platform {
                 );
             }
         }
+        let (fallback_dx, fallback_dy) = wheel_fallback_scroll_pixels(anchor.hwnd, client, scroll);
+        scroll_dx += fallback_dx;
+        scroll_dy += fallback_dy;
         resolve_anchor_screen_rect(anchor, client, scroll_dx, scroll_dy)
     }
 
@@ -5128,7 +5201,8 @@ mod platform {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        if let Some(scroll) = live_scroll_state(anchor.hwnd) {
+        let scroll = live_scroll_state(anchor.hwnd);
+        if let Some(scroll) = scroll {
             let (anchor_x_ratio, anchor_y_ratio) = scroll_baseline_ratios(patch, scroll);
             if let (Some(anchor_ratio), Some(current_ratio)) = (anchor_x_ratio, scroll.x_ratio) {
                 x -= scroll_delta_px(
@@ -5147,6 +5221,9 @@ mod platform {
                 );
             }
         }
+        let (fallback_dx, fallback_dy) = wheel_fallback_scroll_pixels(anchor.hwnd, client, scroll);
+        x -= fallback_dx;
+        y -= fallback_dy;
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -5587,6 +5664,9 @@ mod platform {
         } else {
             unsafe { let _ = KillTimer(Some(hwnd), ANCHOR_RECHECK_TIMER_ID); }
         }
+        // Model-Bound Only wheel fallback: synchronize the visible anchored window
+        // signature after document-scoped filtering (documentKey switch/close/clear -> reset/drop).
+        sync_mousewheel_anchor_windows(&patches);
         // Emit after releasing the patches lock: emit_ui_event_data touches the shared
         // quiz registry and wakes long-poll observe waiters.
         for (id, data) in moved_events {
