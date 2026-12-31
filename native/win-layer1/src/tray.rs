@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicIsize, Ordering}};
 use std::time::Duration;
 
+/// In-process capture toggle callback installed by the daemon's tray controller. This is
+/// how B1 bypasses the optional HTTP settings server when running standalone.
+pub type OverlayCaptureVisibleCallback = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+static OVERLAY_CAPTURE_VISIBLE_CALLBACK: Mutex<Option<OverlayCaptureVisibleCallback>> = Mutex::new(None);
+
 pub const TRAY_DISABLE_ENV: &str = "NEWTYPE_TRAY_DISABLED";
 pub const TRAY_MODE_ENV: &str = "NEWTYPE_TRAY";
 pub const TRAY_ACTION_OPEN_SETTINGS: u32 = 1201;
@@ -247,7 +252,11 @@ pub fn load_tray_menu_state(port_override: Option<u16>) -> TrayMenuState {
     file_state
 }
 
-pub fn perform_tray_action(command: u32, state: &TrayMenuState) -> bool {
+fn perform_tray_action_with_capture(
+    command: u32,
+    state: &TrayMenuState,
+    capture_visible: Option<&OverlayCaptureVisibleCallback>,
+) -> bool {
     if command == TRAY_ACTION_OPEN_SETTINGS {
         let url = format!("http://127.0.0.1:{}/settings", state.mcp_port);
         #[cfg(windows)] unsafe { win32::open_browser(&url); }
@@ -258,11 +267,28 @@ pub fn perform_tray_action(command: u32, state: &TrayMenuState) -> bool {
         return true;
     }
     let Some(patch) = tray_action_patch(state, command) else { return false; };
-    let Ok(body) = serde_json::to_string(&patch) else { return false; };
-    if let Some((status, _body)) = http_request(state.mcp_port, "PUT", "/api/settings", Some(&body)) {
-        return status == 200;
+    let capture_enabled = patch.get("overlayCaptureVisible").and_then(Value::as_bool);
+    let mut direct_ok = true;
+    if let Some(enabled) = capture_enabled {
+        if let Some(setter) = capture_visible {
+            if let Err(error) = setter(enabled) {
+                tracing::warn!(enabled, error = %error, "tray overlay capture visibility update failed");
+                direct_ok = false;
+            }
+        }
     }
-    apply_tray_action_to_file(&tray_settings_path(), command).unwrap_or(false)
+    let Ok(body) = serde_json::to_string(&patch) else { return false; };
+    let persisted = if let Some((status, _body)) = http_request(state.mcp_port, "PUT", "/api/settings", Some(&body)) {
+        status == 200
+    } else {
+        apply_tray_action_to_file(&tray_settings_path(), command).unwrap_or(false)
+    };
+    direct_ok && persisted
+}
+
+pub fn perform_tray_action(command: u32, state: &TrayMenuState) -> bool {
+    let callback = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock().ok().and_then(|guard| guard.clone());
+    perform_tray_action_with_capture(command, state, callback.as_ref())
 }
 
 pub fn tray_enabled_from_vars(disabled: Option<&str>, mode: Option<&str>) -> bool {
@@ -297,9 +323,23 @@ mod win32 {
     pub struct TrayController { join: Option<std::thread::JoinHandle<()>> }
     impl TrayController {
         pub fn start(on_exit: Arc<dyn Fn() + Send + Sync>) -> Result<Option<Self>, String> {
-            if !tray_enabled_from_env() { return Ok(None); }
-            if unsafe { GetShellWindow().0.is_null() } { return Ok(None); }
+            Self::start_with_capture(on_exit, None)
+        }
+
+        pub fn start_with_capture(
+            on_exit: Arc<dyn Fn() + Send + Sync>,
+            on_capture_visible: Option<OverlayCaptureVisibleCallback>,
+        ) -> Result<Option<Self>, String> {
+            if !tray_enabled_from_env() {
+                if let Ok(mut cb) = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock() { *cb = None; }
+                return Ok(None);
+            }
+            if unsafe { GetShellWindow().0.is_null() } {
+                if let Ok(mut cb) = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock() { *cb = None; }
+                return Ok(None);
+            }
             if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = Some(on_exit); }
+            if let Ok(mut cb) = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock() { *cb = on_capture_visible; }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
             let join = std::thread::Builder::new().name("newtype-tray".into()).spawn(move || {
                 // tray_thread_main consumes this sender for its one-shot ack
@@ -307,6 +347,7 @@ mod win32 {
                 let outcome = unsafe { tray_thread_main(tx) };
                 if outcome.is_err() {
                     if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = None; }
+                    if let Ok(mut cb) = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock() { *cb = None; }
                 }
             }).map_err(|e| e.to_string())?;
             match rx.recv_timeout(Duration::from_secs(5)) {
@@ -392,6 +433,7 @@ mod win32 {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         TRAY_HWND.store(0, Ordering::Release);
         if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = None; }
+        if let Ok(mut cb) = OVERLAY_CAPTURE_VISIBLE_CALLBACK.lock() { *cb = None; }
         let _ = DestroyWindow(hwnd);
         Ok(())
     }
@@ -535,6 +577,30 @@ mod tests {
         assert_eq!(names, vec!["settings.json".to_string()], "atomic temp file cleaned up");
         fs::write(&path, "{bad json").unwrap();
         assert_eq!(read_tray_settings_file(&path), TrayMenuState::default());
+    }
+
+    #[test]
+    fn standalone_capture_toggle_calls_inprocess_setter_and_persists_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"version":1,"overlayCaptureVisible":false,"mcpPort":1}"#).unwrap();
+        let previous = std::env::var_os("NEWTYPE_DATA_DIR");
+        std::env::set_var("NEWTYPE_DATA_DIR", dir.path());
+        let state = read_tray_settings_file(&path);
+        let calls = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let sink = calls.clone();
+        let setter: OverlayCaptureVisibleCallback = Arc::new(move |visible| {
+            sink.lock().unwrap().push(visible);
+            Ok(())
+        });
+        // Port 1 has no runtime HTTP server in this test -> the standalone path must
+        // still call the in-process overlay setter and write settings.json.
+        assert!(perform_tray_action_with_capture(1007, &state, Some(&setter)));
+        assert_eq!(*calls.lock().unwrap(), vec![true]);
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw.get("overlayCaptureVisible").and_then(Value::as_bool), Some(true));
+        assert_eq!(read_tray_settings_file(&path).overlay_capture_visible, true);
+        match previous { Some(value) => std::env::set_var("NEWTYPE_DATA_DIR", value), None => std::env::remove_var("NEWTYPE_DATA_DIR") }
     }
 
     #[test]

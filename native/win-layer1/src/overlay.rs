@@ -1121,8 +1121,9 @@ fn component_moved_event_data(patch: &OverlayPatch, dx: i32, dy: i32) -> serde_j
 
 
 /// Issue #237: which paint operations carry rich L1-host-only components.
-/// Returns a stable component label for failure diagnostics; None for plain
-/// L0-compatible primitives (text/callout/outline/image_patch/glint/lifecycle).
+/// Returns a stable component label for failure diagnostics; callouts are L1 so cards
+/// support pointer-captured drag instead of being un-draggable D2D pixels. Plain
+/// L0-compatible primitives (text/outline/image_patch/glint/lifecycle) keep None.
 pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> {
     fn from_fields(
         kind: Option<&OverlayPatchKind>,
@@ -1134,6 +1135,7 @@ pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> 
         figure: bool,
         live_surface: bool,
     ) -> Option<&'static str> {
+        if matches!(kind, Some(OverlayPatchKind::Callout)) { return Some("callout"); }
         if matches!(kind, Some(OverlayPatchKind::Quiz)) || quiz { return Some("quiz"); }
         if matches!(kind, Some(OverlayPatchKind::Diagram)) || diagram { return Some("diagram"); }
         if matches!(kind, Some(OverlayPatchKind::Math)) { return Some("math"); }
@@ -1161,6 +1163,7 @@ pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> 
 }
 
 fn rich_component_label_for_patch(patch: &OverlayPatch) -> Option<&'static str> {
+    if matches!(patch.kind, OverlayPatchKind::Callout) { return Some("callout"); }
     if matches!(patch.kind, OverlayPatchKind::Quiz) || patch.quiz.is_some() { return Some("quiz"); }
     if matches!(patch.kind, OverlayPatchKind::Diagram) || patch.diagram.is_some() { return Some("diagram"); }
     if patch.kind == OverlayPatchKind::Math { return Some("math"); }
@@ -1170,6 +1173,26 @@ fn rich_component_label_for_patch(patch: &OverlayPatch) -> Option<&'static str> 
     if patch.table.is_some() { return Some("table"); }
     if patch.figure.is_some() { return Some("figure"); }
     None
+}
+
+/// One active overlay patch exposed by the read-only `layer1.state`/`layer1.hitRegions`
+/// verification RPCs. Bounds are physical screen pixels (leader-inclusive).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayStateComponent {
+    pub id: String,
+    pub kind: String,
+    pub bounds: Rect,
+    pub l1_owned: bool,
+}
+
+/// Read-only daemon state snapshot. Window style and capture visibility let automated
+/// checks confirm click-through/DPI/capture across the standalone pipe without adding
+/// any top-level MCP primitives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayStateSnapshot {
+    pub components: Vec<OverlayStateComponent>,
+    pub ex_style: u32,
+    pub capture_visible: bool,
 }
 
 /// Explicit fail-loud gate for rich L1-only components: returns None when the
@@ -2298,6 +2321,22 @@ mod tests {
     }
 
     #[test]
+    fn callout_cards_are_l1_owned_for_pointer_captured_drag() {
+        let callout: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "draggable-card",
+            "rect": {"x": 10, "y": 20, "width": 180, "height": 90},
+            "kind": "callout", "content": "drag me",
+            "semantics": {"role": "annotation", "interaction": "drag"}
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&callout), Some("callout"));
+        let mut patches = Vec::new();
+        apply_patch_operation(&mut patches, callout);
+        assert_eq!(rich_component_label_for_patch(&patches[0]), Some("callout"));
+        let first = patches[0].clone();
+        assert_eq!(first.kind, OverlayPatchKind::Callout);
+    }
+
+    #[test]
     fn direct_math_and_katex_kinds_are_l1_only_without_diagram_wrapper() {
         for (kind, label) in [("math", "math"), ("katex", "katex")] {
             let op: PaintOperation = serde_json::from_value(serde_json::json!({
@@ -2328,6 +2367,15 @@ mod tests {
         assert_eq!(overlay_capture_visible_from_env(Some("0")), false);
         assert_eq!(overlay_capture_visible_from_env(Some("true")), true);
         assert_eq!(overlay_capture_visible_from_env(Some(" YES ")), true);
+    }
+
+    #[test]
+    fn capture_visibility_startup_honors_persisted_settings_in_all_builds() {
+        assert_eq!(overlay_capture_visible_startup(None, false), false);
+        assert_eq!(overlay_capture_visible_startup(None, true), true);
+        assert_eq!(overlay_capture_visible_startup(Some("0"), true), false);
+        assert_eq!(overlay_capture_visible_startup(Some("true"), false), true);
+        assert_eq!(overlay_capture_visible_startup(Some("garbage"), true), true);
     }
 
     #[cfg(windows)]
@@ -3962,6 +4010,8 @@ mod platform {
         CancelEphemeral,
         /// Applied on the overlay thread; reply carries the SetWindowDisplayAffinity result.
         SetCaptureVisible { visible: bool, reply: mpsc::Sender<Result<(), String>> },
+        /// Read-only snapshot for automated calibration/verification (no state mutation).
+        ReadState { reply: mpsc::Sender<Result<OverlayStateSnapshot, String>> },
         Shutdown,
     }
 
@@ -3997,6 +4047,26 @@ mod platform {
                 .map_err(|_| "overlay thread is stopped".to_string())?;
             self.poke();
             Ok(())
+        }
+
+        /// Synchronously toggle capture visibility through the same owned overlay handle,
+        /// so tray toggles work even when no runtime HTTP server exists.
+        pub fn set_capture_visible(&self, visible: bool) -> Result<(), String> {
+            let (reply, rx) = mpsc::channel();
+            self.send(OverlayCommand::SetCaptureVisible { visible, reply })?;
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(_) => Err("overlay capture visibility update timed out".to_string()),
+            }
+        }
+
+        pub fn state_snapshot(&self) -> Result<OverlayStateSnapshot, String> {
+            let (reply, rx) = mpsc::channel();
+            self.send(OverlayCommand::ReadState { reply })?;
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(_) => Err("overlay state snapshot timed out".to_string()),
+            }
         }
 
         fn poke(&self) {
@@ -4064,12 +4134,11 @@ mod platform {
 
         /// Hot-toggle SetWindowDisplayAffinity on the overlay thread, synchronously acked.
         pub fn set_capture_visible(&self, visible: bool) -> Result<(), String> {
-            let (reply, rx) = mpsc::channel();
-            self.sender.send(OverlayCommand::SetCaptureVisible { visible, reply })?;
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(result) => result,
-                Err(_) => Err("overlay capture visibility update timed out".to_string()),
-            }
+            self.sender.set_capture_visible(visible)
+        }
+
+        pub fn state_snapshot(&self) -> Result<OverlayStateSnapshot, String> {
+            self.sender.state_snapshot()
         }
 
         pub fn command_sender(&self) -> OverlayCommandSender {
@@ -4240,6 +4309,33 @@ mod platform {
                         if result.is_ok() {
                             OVERLAY_CAPTURE_VISIBLE.store(visible, Ordering::SeqCst);
                         }
+                        let _ = reply.send(result);
+                    }
+                    OverlayCommand::ReadState { reply } => {
+                        let result = (|| -> Result<OverlayStateSnapshot, String> {
+                            let state = unsafe { state_ptr.as_ref() }
+                                .ok_or_else(|| "overlay window state unavailable".to_string())?;
+                            let patches = state.patches.lock()
+                                .map_err(|_| "overlay patch mutex poisoned".to_string())?;
+                            let now = now_ms();
+                            let components = patches.iter()
+                                .filter(|patch| patch.ttl_ms.is_none_or(|ttl| now.saturating_sub(patch.created_at) < ttl))
+                                .map(|patch| OverlayStateComponent {
+                                    id: patch.id.clone(),
+                                    kind: serde_json::to_value(&patch.kind).ok()
+                                        .and_then(|value| value.as_str().map(str::to_string))
+                                        .unwrap_or_else(|| format!("{:?}", patch.kind)),
+                                    bounds: leader_aware_patch_bounds(patch),
+                                    l1_owned: crate::webview2_layer::l1_owns_id(&patch.id),
+                                })
+                                .collect();
+                            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+                            Ok(OverlayStateSnapshot {
+                                components,
+                                ex_style,
+                                capture_visible: OVERLAY_CAPTURE_VISIBLE.load(Ordering::SeqCst),
+                            })
+                        })();
                         let _ = reply.send(result);
                     }
                     OverlayCommand::CancelEphemeral => {
@@ -4453,14 +4549,17 @@ mod platform {
             // UpdateLayeredWindow call fails with ERROR_INVALID_PARAMETER until the
             // layering style bit is cleared and set again. Transparency is applied
             // per-present through UpdateLayeredWindow(ULW_COLORKEY) instead.
-            // Fail-closed default: WDA_EXCLUDEFROMCAPTURE. Debug harnesses may opt in
-            // via env; all builds can hot-toggle through OverlayCommand::SetCaptureVisible.
-            #[cfg(debug_assertions)]
-            let initial_capture_visible = super::overlay_capture_visible_from_env(
+            // Fail-closed default: WDA_EXCLUDEFROMCAPTURE unless the explicit env override
+            // or the persisted settings.json opt-in says capture-visible. Release builds
+            // must honor the persisted tray/runtime choice exactly like debug builds; the
+            // old release-only false lock made standalone capture toggles ineffective.
+            let persisted_capture_visible = crate::tray::read_tray_settings_file(
+                &crate::tray::tray_settings_path(),
+            ).overlay_capture_visible;
+            let initial_capture_visible = super::overlay_capture_visible_startup(
                 std::env::var("NEWTYPE_OVERLAY_CAPTURE_VISIBLE").ok().as_deref(),
+                persisted_capture_visible,
             );
-            #[cfg(not(debug_assertions))]
-            let initial_capture_visible = false;
             OVERLAY_CAPTURE_VISIBLE.store(initial_capture_visible, Ordering::SeqCst);
             if !initial_capture_visible {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
@@ -5613,6 +5712,18 @@ pub fn overlay_capture_visible_from_env(value: Option<&str>) -> bool {
     value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// Initial visibility for every build: an explicit valid env value wins; absent/invalid env
+/// falls back to the persisted `overlayCaptureVisible` setting (itself default false).
+/// This keeps the startup path fail-closed without a release-only lockout.
+pub fn overlay_capture_visible_startup(env_value: Option<&str>, persisted_enabled: bool) -> bool {
+    let Some(raw) = env_value else { return persisted_enabled; };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => persisted_enabled,
+    }
+}
+
 #[cfg(not(windows))]
 pub fn overlay_capture_visible() -> bool { false }
 
@@ -5638,6 +5749,10 @@ impl OverlayHandle {
     }
 
     pub fn set_capture_visible(&self, _visible: bool) -> Result<(), String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn state_snapshot(&self) -> Result<OverlayStateSnapshot, String> {
         Err("win-layer1 overlay is only available on Windows".into())
     }
 

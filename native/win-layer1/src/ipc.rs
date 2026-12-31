@@ -604,7 +604,28 @@ fn clip_roi_to_virtual_desktop(roi: crate::protocol::Rect) -> Option<crate::prot
     Some(roi)
 }
 
-/// Forward rich component payloads (quiz/diagram/chart/table/figure) to the L1 WebView2
+/// Read-only probe method names. Kept local so S4's protocol.rs work stays disjoint; the
+/// names are part of the pipe wire contract documented in this dispatcher.
+const METHOD_LAYER1_STATE: &str = "layer1.state";
+const METHOD_LAYER1_HIT_REGIONS: &str = "layer1.hitRegions";
+
+/// Whether a paint payload belongs on the L1 WebView2 host. Callouts are included so
+/// their DOM cards get pointer-captured drag (B3); the native L0 raster fallback used to
+/// make every callout un-draggable. Direct math/katex also bypass diagram wrappers.
+fn l1_render_component_payload(params: &Value) -> bool {
+    let direct_math = matches!(
+        params.get("kind").and_then(Value::as_str),
+        Some("math" | "katex")
+    ) || params.get("math").is_some_and(|v| !v.is_null());
+    let direct_callout = params.get("kind").and_then(Value::as_str) == Some("callout");
+    direct_math
+        || direct_callout
+        || ["quiz", "diagram", "chart", "table", "figure", "quizDeck", "liveSurface", "live_surface"]
+            .iter()
+            .any(|key| params.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+/// Forward rich component payloads (quiz/diagram/chart/table/figure/callout) to the L1 WebView2
 /// host page as `{"kind":"render","component":...}` JSON (issue #79 upgrade B bridge).
 /// The D2D native rendering path stays the fallback/primary until the host page reports
 /// readiness; this is additive, lossless, and a no-op when no rich payload is present.
@@ -634,15 +655,7 @@ fn forward_l1_component(params: &Value) {
         }
         return;
     }
-    let direct_math = matches!(
-        params.get("kind").and_then(Value::as_str),
-        Some("math" | "katex")
-    ) || params.get("math").is_some_and(|v| !v.is_null());
-    let has_component = direct_math
-        || ["quiz", "diagram", "chart", "table", "figure", "quizDeck", "liveSurface", "live_surface"]
-        .iter()
-        .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
-    if !has_component {
+    if !l1_render_component_payload(params) {
         return;
     }
     if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
@@ -674,6 +687,81 @@ fn overlay_capture_visible_rpc_result(
             Ok(serde_json::json!({"enabled": enabled}))
         }
         other => Err(format!("unknown overlay captureVisible method: {other}")),
+    }
+}
+
+fn layer1_state_value(snapshot: &crate::overlay::OverlayStateSnapshot) -> Value {
+    let components: Vec<Value> = snapshot.components.iter().map(|component| {
+        let bounds = serde_json::json!({
+            "x": component.bounds.x,
+            "y": component.bounds.y,
+            "width": component.bounds.width,
+            "height": component.bounds.height,
+        });
+        serde_json::json!({
+            "id": component.id,
+            "kind": component.kind,
+            "bounds": bounds,
+            "rect": bounds,
+            "physicalBounds": bounds,
+            "l1Owned": component.l1_owned,
+        })
+    }).collect();
+    let active_component_ids: Vec<&String> = snapshot.components.iter().map(|component| &component.id).collect();
+    serde_json::json!({
+        "activeComponentIds": active_component_ids,
+        "components": components,
+        "exStyle": snapshot.ex_style,
+        "exStyleHex": format!("0x{:08x}", snapshot.ex_style),
+        "captureVisible": snapshot.capture_visible,
+        "overlayCaptureVisible": snapshot.capture_visible,
+        "capture": {
+            "visible": snapshot.capture_visible,
+            "affinity": if snapshot.capture_visible { "none" } else { "excludeFromCapture" },
+        },
+    })
+}
+
+fn layer1_hit_regions_value(
+    snapshot: &crate::overlay::OverlayStateSnapshot,
+    claims: &crate::claims::ClaimSnapshot,
+) -> Value {
+    let regions: Vec<Value> = claims.hit_regions.iter().map(|region| {
+        let center_x = region.x.saturating_add(region.width / 2);
+        let center_y = region.y.saturating_add(region.height / 2);
+        let component_id = snapshot.components.iter()
+            .filter(|component| center_x >= component.bounds.x
+                && center_x < component.bounds.x.saturating_add(component.bounds.width)
+                && center_y >= component.bounds.y
+                && center_y < component.bounds.y.saturating_add(component.bounds.height))
+            .min_by_key(|component| component.bounds.width.saturating_mul(component.bounds.height))
+            .map(|component| component.id.clone());
+        let mut value = serde_json::json!({
+            "x": region.x, "y": region.y, "width": region.width, "height": region.height,
+            "owner": region.owner,
+        });
+        if let Some(component_id) = component_id {
+            value["componentId"] = Value::String(component_id);
+        }
+        value
+    }).collect();
+    let mut value = layer1_state_value(snapshot);
+    value["hitRegions"] = Value::Array(regions.clone());
+    value["hitRegionCount"] = Value::from(regions.len());
+    value["epoch"] = Value::from(claims.epoch);
+    value
+}
+
+fn layer1_readonly_rpc_result(
+    method: &str,
+    overlay: &crate::overlay::OverlayHandle,
+) -> Result<Value, String> {
+    let snapshot = overlay.state_snapshot()?;
+    if method == METHOD_LAYER1_HIT_REGIONS {
+        let claims = crate::claims::load();
+        Ok(layer1_hit_regions_value(&snapshot, &claims))
+    } else {
+        Ok(layer1_state_value(&snapshot))
     }
 }
 
@@ -1184,6 +1272,12 @@ impl Layer1Daemon {
             ) {
                 Ok(value) => RpcResponse::ok(id, value),
                 Err(message) => RpcResponse::err(id, -32602, message),
+            };
+        }
+        if matches!(request.method.as_str(), METHOD_LAYER1_STATE | METHOD_LAYER1_HIT_REGIONS) {
+            return match layer1_readonly_rpc_result(&request.method, &self.overlay) {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(message) => RpcResponse::err(id, -32603, message),
             };
         }
         if matches!(
@@ -5009,6 +5103,56 @@ mod ambient_typing_ipc_tests {
         assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({})).is_err());
         assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({"enabled": "true"})).is_err());
         assert!(!crate::overlay::overlay_capture_visible());
+    }
+
+    #[test]
+    fn layer1_readonly_state_and_hit_regions_report_bounds_style_and_capture() {
+        assert_eq!(METHOD_LAYER1_STATE, "layer1.state");
+        assert_eq!(METHOD_LAYER1_HIT_REGIONS, "layer1.hitRegions");
+        let snapshot = crate::overlay::OverlayStateSnapshot {
+            components: vec![crate::overlay::OverlayStateComponent {
+                id: "card-1".to_string(),
+                kind: "callout".to_string(),
+                bounds: crate::protocol::Rect { x: 100, y: 50, width: 200, height: 100 },
+                l1_owned: true,
+            }],
+            ex_style: 0x0008_0020,
+            capture_visible: true,
+        };
+        let state = layer1_state_value(&snapshot);
+        assert_eq!(state["activeComponentIds"][0], "card-1");
+        assert_eq!(state["components"][0]["bounds"]["x"], 100);
+        assert_eq!(state["components"][0]["bounds"]["width"], 200);
+        assert_eq!(state["components"][0]["l1Owned"], true);
+        assert_eq!(state["exStyle"], 0x0008_0020);
+        assert_eq!(state["captureVisible"], true);
+        assert_eq!(state["capture"]["affinity"], "none");
+
+        let claims = crate::claims::ClaimSnapshot {
+            epoch: 7,
+            hit_regions: vec![crate::claims::HitRegionClaim {
+                x: 110, y: 60, width: 40, height: 30, owner: "runtime",
+            }],
+            ..Default::default()
+        };
+        let regions = layer1_hit_regions_value(&snapshot, &claims);
+        assert_eq!(regions["epoch"], 7);
+        assert_eq!(regions["hitRegionCount"], 1);
+        assert_eq!(regions["hitRegions"][0]["x"], 110);
+        assert_eq!(regions["hitRegions"][0]["width"], 40);
+        assert_eq!(regions["hitRegions"][0]["owner"], "runtime");
+        assert_eq!(regions["hitRegions"][0]["componentId"], "card-1");
+        assert_eq!(regions["components"][0]["bounds"]["height"], 100);
+    }
+
+    #[test]
+    fn callout_payloads_route_to_l1_but_plain_text_stays_l0() {
+        assert!(l1_render_component_payload(&serde_json::json!({
+            "kind": "callout", "content": "drag me"
+        })));
+        assert!(!l1_render_component_payload(&serde_json::json!({
+            "kind": "text", "content": "plain"
+        })));
     }
 }
 
