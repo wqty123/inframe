@@ -4,9 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS,
+  FILE_ANCHOR_STORE_MAX_FILE_BYTES,
+  FILE_ANCHOR_STORE_MAX_STATE_BYTES,
+  FILE_ANCHOR_STORE_SCHEMA_VERSION,
   FileAnchorStore,
   FileAnchorValidationError,
   canonicalFileAnchorKey,
+  fileAnchorSidecarDirectory,
   resolveFileAnchorKey,
 } from '../src/file-anchor-store.js';
 
@@ -115,10 +120,17 @@ test('save writes a schema-versioned atomic JSON file and reload preserves state
     assert.deepEqual(saved.state, state);
     assert.deepEqual(store.load(anchor), saved);
 
-    const disk = JSON.parse(readFileSync(filePath, 'utf8')) as { schemaVersion: number; records: unknown[] };
-    assert.equal(disk.schemaVersion, 1);
+    const disk = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schemaVersion: number;
+      records: Array<Record<string, unknown>>;
+    };
+    assert.equal(disk.schemaVersion, FILE_ANCHOR_STORE_SCHEMA_VERSION);
     assert.equal(disk.records.length, 1);
-    assert.deepEqual(readdirSync(dir), ['anchors.json'], 'atomic temp file is renamed away');
+    const diskSummary = disk.records[0];
+    assert.ok(diskSummary);
+    assert.equal('state' in diskSummary, false, 'manifest stores only a lightweight summary');
+    assert.ok(existsSync(fileAnchorSidecarDirectory(filePath)), 'sharded sidecar directory exists');
+    assert.deepEqual(readdirSync(dir).sort(), ['anchors.json', 'anchors.json.sidecars'], 'atomic temp file is renamed away');
 
     const reopened = new FileAnchorStore({ filePath, maxRecords: 8, now: () => now });
     assert.equal(reopened.loadStatus, 'loaded');
@@ -267,7 +279,7 @@ test('missing and corrupt files recover fail-open and later saves write a clean 
     assert.equal(typeof corrupt.loadError, 'string');
     const anchor = resolveFileAnchorKey('/docs/recovered.md');
     corrupt.save(anchor, { spatialNotes: [{ id: 'recovered' }] });
-    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).schemaVersion, 1);
+    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).schemaVersion, FILE_ANCHOR_STORE_SCHEMA_VERSION);
     const reopened = new FileAnchorStore({ filePath });
     assert.equal(reopened.loadStatus, 'loaded');
     assert.ok(reopened.load(anchor));
@@ -341,5 +353,205 @@ test('state and option validation fails closed without mutating persisted state'
     assert.throws(() => store.save(anchor, { overlayPatchRecords: 'bad' as never }), FileAnchorValidationError);
     assert.equal(readFileSync(filePath, 'utf8'), before);
     assert.deepEqual(store.load(anchor), saved);
+  });
+});
+
+function sidecarPathFor(filePath: string, sidecar: string): string {
+  return join(fileAnchorSidecarDirectory(filePath), ...sidecar.split('/'));
+}
+
+test('migrates legacy v1 flat file-anchors.json into a summary manifest with sharded sidecars', () => {
+  withTempDir((dir) => {
+    const filePath = join(dir, 'file-anchors.json');
+    const oldA = resolveFileAnchorKey({ path: '/docs/legacy/a.md', page: 2, contentHash: 'legacyhash-a' });
+    const oldB = resolveFileAnchorKey('/docs/legacy/b.md');
+    const stateA = {
+      overlayPatchRecords: [{ id: 'legacy-overlay', payload: { x: 1 } }],
+      spatialNotes: [{ id: 'legacy-note', text: 'from the flat file' }],
+      activeCowBranchRef: 'cow:legacy:7',
+    };
+    const stateB = { spatialNotes: [{ id: 'legacy-b' }], activeCowBranchRef: null };
+    const normalizedStateB = { overlayPatchRecords: [], ...stateB };
+    writeFileSync(filePath, JSON.stringify({
+      schemaVersion: 1,
+      savedAt: 111,
+      records: [
+        { key: oldA.key, anchor: oldA, state: stateA, createdAt: 10, updatedAt: 20 },
+        { key: oldB.key, anchor: oldB, state: stateB, createdAt: 30, updatedAt: 40 },
+      ],
+    }, null, 2) + '\n', 'utf8');
+
+    const store = new FileAnchorStore({ filePath });
+    assert.equal(store.loadStatus, 'loaded');
+    assert.equal(store.size, 2);
+    assert.deepEqual(store.load(oldA)?.state, stateA);
+    assert.deepEqual(store.load(oldB)?.state, normalizedStateB);
+    assert.equal(store.load(oldA)?.createdAt, 10);
+    assert.equal(store.load(oldA)?.updatedAt, 20);
+
+    const migratedRaw = readFileSync(filePath, 'utf8');
+    const manifest = JSON.parse(migratedRaw) as { schemaVersion: number; records: Array<Record<string, unknown>> };
+    assert.equal(manifest.schemaVersion, FILE_ANCHOR_STORE_SCHEMA_VERSION);
+    assert.equal(manifest.records.length, 2);
+    const migratedSummaryA = manifest.records[0];
+    const migratedSummaryB = manifest.records[1];
+    assert.ok(migratedSummaryA);
+    assert.ok(migratedSummaryB);
+    assert.equal('state' in migratedSummaryA, false);
+    assert.equal('state' in migratedSummaryB, false);
+    assert.equal(migratedRaw.includes('legacy-overlay'), false, 'manifest must not retain full overlay state');
+    assert.equal(migratedRaw.includes('from the flat file'), false, 'manifest must not retain full note state');
+    for (const summary of manifest.records) {
+      assert.equal(typeof summary.sidecar, 'string');
+      assert.ok(existsSync(sidecarPathFor(filePath, summary.sidecar as string)), 'sidecar exists after migration');
+      assert.ok(existsSync(fileAnchorSidecarDirectory(filePath)));
+    }
+
+    const reopened = new FileAnchorStore({ filePath });
+    assert.equal(reopened.loadStatus, 'loaded');
+    assert.equal(reopened.size, 2);
+    assert.deepEqual(reopened.load(oldA)?.state, stateA);
+    assert.deepEqual(reopened.load(oldB)?.state, normalizedStateB);
+    assert.deepEqual(reopened.loadSummary(oldA), store.loadSummary(oldA));
+  });
+});
+
+test('default load reads only the summary manifest and hydrates full state per file on demand', () => {
+  withTempDir((dir) => {
+    const filePath = join(dir, 'anchors.json');
+    let now = 1_000;
+    const store = new FileAnchorStore({ filePath, now: () => now });
+    const anchorA = resolveFileAnchorKey('/docs/a.md');
+    const anchorB = resolveFileAnchorKey('/docs/b.md');
+    const savedA = store.save(anchorA, {
+      overlayPatchRecords: [{ id: 'overlay-a-private', text: 'not in manifest' }],
+      spatialNotes: [{ id: 'note-a-private' }],
+      activeCowBranchRef: 'cow:a@1',
+    });
+    now = 2_000;
+    const savedB = store.save(anchorB, {
+      spatialNotes: [{ id: 'note-b-private' }],
+      activeCowBranchRef: null,
+    });
+
+    const manifestText = readFileSync(filePath, 'utf8');
+    assert.equal(manifestText.includes('overlay-a-private'), false);
+    assert.equal(manifestText.includes('note-a-private'), false);
+    const manifest = JSON.parse(manifestText) as { records: Array<Record<string, unknown>> };
+    for (const summary of manifest.records) assert.equal('state' in summary, false);
+
+    const reopened = new FileAnchorStore({ filePath });
+    assert.equal(reopened.loadStatus, 'loaded');
+    assert.equal(reopened.size, 2);
+    const summaries = reopened.listSummaries();
+    assert.equal(summaries.length, 2);
+    for (const summary of summaries) {
+      assert.equal('state' in summary, false);
+      assert.equal(summary.stateBytes > 0, true);
+      assert.match(summary.stateSha256, /^[0-9a-f]{64}$/);
+    }
+    const summaryA = reopened.loadSummary(anchorA);
+    assert.ok(summaryA);
+    assert.equal(summaryA.key, anchorA.key);
+    const sidecarA = sidecarPathFor(filePath, summaryA.sidecar);
+    const sidecarText = readFileSync(sidecarA, 'utf8');
+
+    // Prove the constructor did not parse sidecars: corrupt A's state file and reopen.
+    writeFileSync(sidecarA, '{ not valid sidecar json', 'utf8');
+    const lazy = new FileAnchorStore({ filePath });
+    assert.equal(lazy.loadStatus, 'loaded');
+    assert.equal(lazy.size, 2);
+    assert.equal(lazy.listSummaries().length, 2, 'summary index still loads without reading sidecar state');
+    assert.equal(lazy.loadSummary(anchorA)?.stateSha256, summaryA.stateSha256);
+    assert.throws(() => lazy.load(anchorA), /invalid JSON/);
+    assert.deepEqual(lazy.load(anchorB), savedB, 'other files remain independently loadable');
+
+    writeFileSync(sidecarA, sidecarText, 'utf8');
+    assert.deepEqual(lazy.load(anchorA), savedA, 'on-demand load returns the full original state');
+    assert.equal(lazy.loadSummary(anchorA)?.stateBytes, summaryA.stateBytes);
+  });
+});
+
+test('summary-only reopen preserves contentHash move/rename rebind and swaps sidecar ownership', () => {
+  withTempDir((dir) => {
+    const filePath = join(dir, 'anchors.json');
+    let now = 100;
+    const store = new FileAnchorStore({ filePath, now: () => now });
+    const oldAnchor = resolveFileAnchorKey({
+      path: '/docs/project/old.md', contentHash: 'sha256:abcdef0123456789', page: 2,
+    });
+    const state = {
+      overlayPatchRecords: [{ id: 'patch-1' }],
+      spatialNotes: [{ id: 'note-1', text: 'kept through sidecar rebind' }],
+      activeCowBranchRef: 'cow:branch:old',
+    };
+    const saved = store.save(oldAnchor, state);
+    const oldSidecar = store.loadSummary(oldAnchor)!.sidecar;
+
+    const reopened = new FileAnchorStore({ filePath, now: () => 200 });
+    assert.equal(reopened.loadStatus, 'loaded');
+    const newAnchor = resolveFileAnchorKey({
+      path: '/docs/project/renamed.md', contentHash: 'sha256:abcdef0123456789', page: 2,
+    });
+    const rebound = reopened.rebind(oldAnchor, newAnchor);
+    assert.ok(rebound);
+    assert.equal(rebound.key, newAnchor.key);
+    assert.deepEqual(rebound.state, saved.state);
+    assert.equal(rebound.createdAt, 100);
+    assert.equal(rebound.updatedAt, 200);
+    assert.equal(reopened.load(oldAnchor), undefined);
+    assert.deepEqual(reopened.load(newAnchor), rebound);
+    assert.notEqual(reopened.loadSummary(newAnchor)?.sidecar, oldSidecar);
+    assert.equal(existsSync(sidecarPathFor(filePath, oldSidecar)), false, 'old sidecar is cleaned after rebind');
+
+    const after = new FileAnchorStore({ filePath });
+    assert.deepEqual(after.load(newAnchor), rebound);
+    assert.equal(after.load(oldAnchor), undefined);
+  });
+});
+
+test('default store keeps 257 anchored files without hitting the old 256-record or 512 KiB ceilings', () => {
+  withTempDir((dir) => {
+    const filePath = join(dir, 'file-anchors.json');
+    assert.equal(FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS > 256, true);
+    const store = new FileAnchorStore({ filePath });
+    for (let index = 0; index < 257; index += 1) {
+      store.save('/docs/bulk/' + String(index).padStart(3, '0') + '.md', {
+        spatialNotes: [{ id: 'bulk-' + index, text: 'x'.repeat(2048) }],
+        activeCowBranchRef: null,
+      });
+    }
+    assert.equal(store.size, 257);
+    const reopened = new FileAnchorStore({ filePath });
+    assert.equal(reopened.loadStatus, 'loaded');
+    assert.equal(reopened.size, 257);
+    assert.equal(reopened.listSummaries().length, 257);
+    assert.deepEqual(reopened.load('/docs/bulk/000.md')?.state.spatialNotes, [
+      { id: 'bulk-0', text: 'x'.repeat(2048) },
+    ]);
+    assert.deepEqual(reopened.load('/docs/bulk/256.md')?.state.spatialNotes, [
+      { id: 'bulk-256', text: 'x'.repeat(2048) },
+    ]);
+    assert.equal(reopened.load('/docs/bulk/257.md'), undefined);
+  });
+});
+
+test('per-file sidecar accepts a state larger than the legacy 512 KiB and 8 MiB flat limits', () => {
+  withTempDir((dir) => {
+    const filePath = join(dir, 'file-anchors.json');
+    const bigText = 'x'.repeat(FILE_ANCHOR_STORE_MAX_FILE_BYTES + 1024);
+    const store = new FileAnchorStore({ filePath });
+    const anchor = resolveFileAnchorKey('/docs/giant.md');
+    const saved = store.save(anchor, { overlayPatchRecords: [{ id: 'giant', payload: bigText }] });
+    assert.equal(saved.state.overlayPatchRecords.length, 1);
+    assert.equal(Buffer.byteLength(JSON.stringify(saved.state), 'utf8') > FILE_ANCHOR_STORE_MAX_STATE_BYTES, true);
+    assert.equal(Buffer.byteLength(JSON.stringify(saved.state), 'utf8') > FILE_ANCHOR_STORE_MAX_FILE_BYTES, true);
+
+    const manifestText = readFileSync(filePath, 'utf8');
+    assert.equal(manifestText.includes(bigText.slice(0, 64)), false);
+    const reopened = new FileAnchorStore({ filePath });
+    assert.equal(reopened.loadStatus, 'loaded');
+    assert.equal(reopened.loadSummary(anchor)?.stateBytes, Buffer.byteLength(JSON.stringify(saved.state), 'utf8'));
+    assert.deepEqual(reopened.load(anchor)?.state, saved.state);
   });
 });

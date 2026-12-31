@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import test from 'node:test';
 import { NewtypeSettingsStore, startLayer1McpRuntime } from '../src/index.js';
+import { fileAnchorSidecarDirectory } from '../src/file-anchor-store.js';
 
 interface RpcRequest { readonly id: number; readonly method: string; readonly params?: any }
 type RpcHandler = (method: string, params: any) => unknown;
@@ -114,7 +115,11 @@ test('newtype.act + newtype.observe round-trip a file-anchored state record and 
     assert.equal(rebound.details.record.anchor.canonicalPath, '/docs/notes-renamed.pdf');
     assert.deepEqual(rebound.details.record.state, saved.details.record.state);
     assert.equal(rebound.details.record.key === saved.details.record.key, false);
-    assert.equal(readFileSync(join(dir, 'file-anchors.json'), 'utf8').includes('"activeCowBranchRef": "review@2"'), true);
+    const manifestText = readFileSync(join(dir, 'file-anchors.json'), 'utf8');
+    assert.equal(manifestText.includes('"activeCowBranchRef": "review@2"'), false);
+    const manifest = JSON.parse(manifestText) as { records: Array<{ sidecar: string }> };
+    const sidecar = join(fileAnchorSidecarDirectory(join(dir, 'file-anchors.json')), ...(manifest.records[0]?.sidecar ?? '').split('/'));
+    assert.equal(readFileSync(sidecar, 'utf8').includes('"activeCowBranchRef": "review@2"'), true);
   } finally { await started.handle.close(); started.control.destroy(); started.background.destroy(); rmSync(dir, { recursive: true, force: true }); }
 });
 
