@@ -79,6 +79,13 @@ export * from './wallpaper-inpaint-worker.js';
  */
 export * from './scenario-g-wallpaper-worker.js';
 /**
+ * #342 universal OS-layer perception / non-destructive inpainting model
+ * manifest contract and SHA-256 verification loader (ONNX / DirectML, CPU
+ * fallback; MobileSAM + inpainting_lama; Apache-2.0).
+ */
+export * from './os-perception-model-manifest.js';
+export * from './os-perception-model-loader.js';
+/**
  * #237: APCA optical blend policy and host ink/scrim token derivation.
  * RgbTuple is intentionally not re-exported here because native-layer1 already
  * exposes the identical readonly-tuple alias (via layer1-client).
