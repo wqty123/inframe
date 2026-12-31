@@ -1,12 +1,14 @@
 # Newtype
 
+Newtype 是构建在 Personal Agent 之上的通用操作系统级语义中间层与环境式多模态交互底座，旨在终结「截图、切窗口、贴聊天框」的割裂 AI 交互。它不针对任何单一软件做特化补丁，而是以四项底层原语（像素拍平前的统一捕获流、视口优先的流式变换中间层、零边框零抢焦点的原地合成与回写、锚定到文件而非聊天会话的通用状态分支）重构整块屏幕：对外仅向模型暴露 observe、paint、act、recall 四个最小原语，对内承接凝视、语音、点击、键盘与空间意图等双流信号。在任意现有应用乃至尚未想象的未来场景中，死板的像素都能原地化作可理解、可操作、可持久化且不打断心流的活体界面。
+
 **面向 PA（Personal Agent）的通用 OS 层语义介入基底（universal OS-level semantic interposition substrate）与全桌面环境式多模态接口（ambient multimodal interface）。**
 
 Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏幕/文档上下文、指针与眼动、语音、输入法/随手落字与空间墨迹等环境式（ambient）多模态信号，统一成可观察、可介入、可回滚的语义状态。它不是命令框、固定快捷键，也不是为某个 App 写插件的外挂；对 Agent 只暴露一组稳定、极简的通用 MCP 原语，因此同一套能力可以作用于任意应用、任意窗口与任意输入模态。
 
 文档阅读、图解、表格、测验、原地翻译、游戏辅助等场景只作为验证通用原语的 **testbeds**，不是产品边界；不同场景必须从同一组原语自然涌现，不新增场景特化 hack。
 
-当前品牌标识、npm 包名与运行标识已迁移为 **Newtype** / `newtype`（改名追踪见 [#126](https://github.com/wqty123/inframe/issues/126)；GitHub 仓库 slug 仍是 `wqty123/inframe`，远端改名需用户最终确认）。旧名兼容与迁移步骤见 [`docs/MIGRATION-126.md`](docs/MIGRATION-126.md)。
+当前品牌标识、npm 包名与运行标识已迁移为 **Newtype** / `newtype`（改名追踪见 [#126](https://github.com/wqty123/newtype/issues/126)；GitHub 仓库地址为 `wqty123/newtype`）。旧名兼容与迁移步骤见 [`docs/MIGRATION-126.md`](docs/MIGRATION-126.md)。
 
 ---
 
@@ -24,15 +26,15 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 1. **原生融合、零抢占**：严禁劫持物理鼠标或偷取窗口焦点；覆盖层保持 `WS_EX_NOACTIVATE`，UIA 模式优先，物理输入发生时优先让位。
 2. **Model-Bound Only 零额外延迟**：确定性本地操作不等待云端大模型；非必要序列化、拷贝与锁竞争持续压缩。
 3. **无边框视觉融合与自由拖拽**：通过 DirectComposition/Direct2D 与 WebView2 透明合成层融入宿主桌面。
-4. **全栈开源优先（[#63](https://github.com/wqty123/inframe/issues/63)）**：复用成熟开源底座与 OS 原生 API，完整第三方清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+4. **全栈开源优先（[#63](https://github.com/wqty123/newtype/issues/63)）**：复用成熟开源底座与 OS 原生 API，完整第三方清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 5. **零场景特化 Hack**：不为单个演示或单个应用增加专用工具；四个通用原语是唯一出口，场景只作为 testbed 验证。
 6. **10s E2E 交互延迟 SLA**：交互命令目标 `<10s` E2E，本地确定性/空间操作目标 `<50ms`，首帧反馈目标 `<300ms`；超预算任务可见降级或转后台。
 
 ---
 
-## 实现状态盘点（当前主线 `main`）
+## 实现状态盘点（当前主线 `main @ 7121431`）
 
-> 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未实现 / 待真机验收」。
+> 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未完成 / 待真机验收」。
 
 ### A. 已实现（主线代码已落地，附核心模块与测试）
 
@@ -59,12 +61,17 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 - **可执行回滚与时空记忆**：`runtime/src/executor.ts`（`confirm_writes` + `input.nack` 拒提 + 车道空闲回收）、`ledger.ts`（SQLite WAL + FTS5 + `EXCLUSIVE` 锁）、`spatial.ts`、`spatial-layerfs.ts`（内容寻址分支/历史 blob）、`spatial-patch.ts`、`live-surface-state.ts`、`sqlite-startup.ts`。
 - **Child Session 最小运行时接线（`#90`）**：`native/win-layer1/src/child_session.rs`、`child_session_backend.rs`、`child_session_runtime.rs` 及 `runtime/src/native-layer1.ts`/`layer1-mcp.ts` 已落地显式 opt-in 门控、WTS 监督与 `childSession.launch/stop` Act 分支（PR `#186`/`#203`/`#208`；测试：`runtime/test/round61-child-session-runtime.test.ts`）。**注：真实 Windows Pro/Enterprise 回环 RDP 仍待真机验证。**
 - **近期主线修复（PR `#316`–`#318`）**：PR `#316`–`#318` 已合入 `main`（含 WebView2 进程树 Windows Job Object 收敛与覆盖层 `IDC_WAIT` 光标清理等），**当前待物理 Windows 桌面真机复验**。
+- **Scenario B 原生边界与本地量化 NMT（PR `#324`）**：`native/win-hook-driver/` 已落地 SafetyInspector（PPL/Protected 与 Toolhelp32 反作弊门禁）、`detour.hpp`、1 秒 hook watchdog、DirectWrite/DXGI 子系统与 C++ 测试；`native/win-layer1/src/scenario_b.rs` 接好 L3/L4 preflight、`layer1.scenarioB.*` IPC 与本地量化 NMT worker adapter，缺失配置显式报错。**真实 MinHook/Detours attach 与日文游戏/Galgame 实机验收仍未完成。**
+- **Scenario G 非破坏性壁纸局部重绘 worker（PR `#325`）**：`runtime/src/wallpaper-inpaint-worker.ts` + `runtime/scripts/desktop-wallpaper.ps1` 实现原图快照/备份、mask 校验、可配置后端调用、staged PNG 校验与原子替换/恢复。**真实宿主壁纸适配、分割/重绘后端与物理桌面端到端验收仍未完成。**
+- **近期主线增量（PR `#326`–`#335`）**：table_edit 生产者与流式 KaTeX 对齐（`#326`）、验收 harness 契约测试（`#327`）、Release idle-spin 基准与 `newtype.act` 零焦点/零鼠标漂移门禁（`#328`）、arXiv PDF benchmark harness（`#329`）、EN/JA overlay translation cache 与 EyeTrax healthcheck（`#330`）、Windows 一键安装/启动器（`#331`）、Rust CI cache/prebuilt deny 与 ONNX/`~/.newtype` 默认对齐（`#332`）、live capture visibility/math routing/auto-placement（`#333`）、scroll descendant fallback 与 bare observe desktop context（`#334`）、Mermaid SVG style 与 marker id 清洗（`#335`）。**这些是代码/离线门禁落地，不替代下表真机验收。**
 
 #### 4. CI 与验证门禁
-- `.github/workflows/ci.yml`：
+- `.github/workflows/ci.yml`（PR `#332` 后的当前结构）：
+  - `changes` job 用 `dorny/paths-filter@v3` 检测变更范围；docs-only PR 仍保留原有 runtime/native 检查名并通过（重步骤按 job 级条件跳过），`push` 的 docs-only 提交由 `paths-ignore` 跳过；`workflow_dispatch` 全量运行。
   - Ubuntu Node 22：`npm ci` + `npm test`（`tsc` 构建 + `node --test dist/test/*.test.js`）。
-  - Windows：`cargo check --locked`、`cargo test --lib --locked`、`cargo deny check licenses bans`、`py -3 native/win-layer1/scripts/validate-l1-host.py`。
-- 另有 `native/win-layer1/scripts/` 下的离线契约与真机验收脚本（如 `run-acceptance.py`、`validate-*.py`）。
+  - Windows：`Swatinem/rust-cache@v2`（`native/win-layer1 -> target`）复用 Cargo 缓存，运行 `cargo test --lib --locked` 与 `py -3 native/win-layer1/scripts/validate-l1-host.py`；已移除重复的 `cargo check`。
+  - 独立 Ubuntu `cargo-deny` job 使用预构建 `EmbarkStudios/cargo-deny-action@v2` 执行 `check licenses bans`（`--config native/win-layer1/deny.toml`），不再每轮从源码安装 cargo-deny。
+- 另有 `native/win-layer1/scripts/` 下的离线契约与真机验收脚本（如 `run-acceptance.py`、`validate-*.py`），以及 `idle-spin-diagnostic.mjs`（Release 空闲 CPU/QPC/管道基准）与 `validate-act-zero-steal.py`（`newtype.act` 零焦点/零鼠标漂移门禁）。
 
 ---
 
@@ -73,12 +80,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 > #237/#156 生产接线：`ambient-desktop-launcher.ts`（`ambientTyping` 设置按需构造/热切换；启动和热生效经 `ambient-typing-wire.ts` 的校验控制面 RPC 同步原生 gate）、`file-anchor-store.ts`（`startLayer1McpRuntime` 默认在 settings 同目录创建 `file-anchors.json`；`newtype.act` 本地 `fileAnchor.*` 操作与 `observe.fileAnchor` 查询）、`developer-annotation-bundle.ts`（`NewtypeRuntime.developerAnnotationBuilder` + `newtype.act` 本地 `developerAnnotation.*` 操作；`commit`/`commitOnEnter` 校验后进入现有 uiEvents/ledger）。不新增 MCP 原语。
 
 
-#### 实验性独立模块（源码已导出，但无默认生产接线）
-在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`NewtypeRuntime` 默认不构造也不托管其生命周期：
-- `runtime/src/transform-interlayer.ts`：流式变换中间层与骨架标签缓存（PR `#210` 已补齐 `resetBuffer` 与 32 项 FIFO 缓存）。
-- `runtime/src/consistency-lens.ts`：一致性透镜与 `hoverEvidence` JSON 复用（PR `#209` 已合入，含 `round24`/`round28`/`proposal67` 单测）。
-
-> `runtime/src/semantic-pipe.ts` 已在 Round73 正式接线到生产 `NewtypeRuntime`（构造/窗口与 stop 生命周期、`paintSemanticPipe` 经 `newtype.paint` 投影、`table_edit` 回调校验；顶层 MCP 仍仅 4 个原语）。
+> `runtime/src/semantic-pipe.ts` / `transform-interlayer.ts` / `consistency-lens.ts` / `language-policy.ts` 均已在 PR `#311`–`#314` 与其后的主线中完成生产接线，源码不再标记为 `@experimental Standalone module export`。EN/JA overlay 翻译缓存与 provider 接线见 `transform-cache.ts` / `transform-translation.ts`（PR `#330`）：无 provider 且缓存 miss 时显式失败，不伪造翻译。
 
 #### 需显式开启（opt-in）的能力
 - `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
@@ -88,19 +90,20 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-### C. 未实现 / 规划中 / 待真机验收（已知缺口）
+### C. 未完成 / 待真机验收（已知缺口）
 
-- **Scenario B — `native/win-hook-driver/` 白名单 L4 游戏渲染 Hook（`规划中 / 待接线`）**：目前仅为头文件 / CMake 骨架，尚未实现真实 MinHook/Detours 绑定、PPL/反作弊检测运行接线或与 `win-layer1` 的 IPC 集成。
-- **Scenario G — 壁纸局部重绘（wallpaper inpainting worker）（`规划中 / 待接线`）**：设计规范已保留，端到端 inpainting worker 尚未接线。
+> 以下为尚未完成的硬件/真实桌面门禁。尤其注意：EyeTrax 摄像头硬件校准与连续追踪、微软拼音 TSF IME 实机组合/候选框行为、Windows Pro/Enterprise Child Session Pro（WTS 子会话/回环 RDP）均尚未完成真机验收，不得把现有代码或离线测试当作已验收结论。
+
+- **Scenario B — `native/win-hook-driver/` 白名单 L3/L4 游戏 Hook（边界已实现，真机待验收）**：`#324` 已落地 SafetyInspector（PPL/Protected + Toolhelp32 门禁）、detour 抽象、1 秒 hook watchdog、DirectWrite/DXGI 子系统、Rust preflight/IPC 与本地量化 NMT adapter；真实 MinHook/Detours attach、目标游戏 attach、本地模型/运行时配置与日文游戏本轮真机测试仍待完成。
+- **Scenario G — 壁纸局部重绘（worker 已实现，真机待验收）**：`#325` 已落地 `wallpaper-inpaint-worker.ts`（快照/备份、mask、可配置 backend、staged PNG 原子替换、恢复）与 Windows 桌面壁纸 helper；真实宿主 `IDesktopWallpaper` 适配链、分割/局部重绘 runtime 后端与端到端真机验收仍需宿主配置与实测。
 - **PR `#316`–`#318` 物理 Windows 桌面复验**：主线已合入，待在真实 Windows 桌面验证 WebView2 进程树回收、`0x800700AA` 目录锁预防与覆盖层等待光标清理效果。
-- **`#90` Windows Pro/Enterprise 物理机回环 RDP 验收**：尚未在真实 Windows Pro/Enterprise 宿主完成 WTS 子会话登录、attach、DWM 保活与会内键鼠通道实测。
-- **输入法与空间交互真机验收（`#96` / `#99` / `#132` / `#73`）**：微软拼音 IME 真实组合态、`SpaceOnNonEditable`、无框墨迹自由拖拽、融墨视觉融合仍缺物理桌面回归证据。
+- **`#90` Windows Pro/Enterprise 物理机回环 RDP 验收（Child Session Pro）**：尚未在真实 Windows Pro/Enterprise 宿主完成 WTS 子会话登录、attach、DWM 保活与会内键鼠通道实测。
+- **输入法与空间交互真机验收（`#96` / `#99` / `#132` / `#73`，含 TSF / 微软拼音 IME 真机）**：微软拼音 IME 真实组合态、`SpaceOnNonEditable`、无框墨迹自由拖拽、融墨视觉融合仍缺物理桌面回归证据。
 - **多显示器 4K / 高刷 / HDR / Occlusion 验收（`#129`）**：Alt+Tab 隐藏/恢复、部分遮挡裁剪、文档滚动补偿、多 DPI 缩放与 VirtualTile Active 真机表现待测。
-- **真实端到端 10s SLA 与眼动硬件校准**：需要物理机跑通 `native/win-layer1/scripts/run-acceptance.py` 与眼动校准，记录真实 VAD→首帧→模型回包链路耗时（非 microbench）。
+- **真实端到端 10s SLA 与 EyeTrax 眼动硬件校准/连续追踪**：需要物理机跑通 `native/win-layer1/scripts/run-acceptance.py` 与眼动校准，记录真实 VAD→首帧→模型回包链路耗时（非 microbench）。
 - **`HwndLifecycleBus` 统一（Proposal 68B）**：尚未将各子系统的 HWND 销毁与清理监听统一收敛到单一生命周期总线。
 - **剩余 P2 与审计池（`#89` / `#127` / `#129` / `#130`）**：包括性能/渲染后续项及历史分支高价值修复盘点。
-- **发布打包对齐**：提供与主线代码匹配的 `win-layer1.exe` 发布产物及一键安装流程。
-- **仓库与品牌改名（`#126`）**：`newtype` → `Newtype`（含 npm/Cargo 包名、Named Pipe、环境变量前缀、数据目录与文档引用），按计划放在核心收敛后统一执行。
+- **发布打包对齐**：一键安装/启动器已由 `#331` 落地；仍需与主线匹配的签名 `win-layer1.exe` 发布产物（安装器不会替你 `cargo build`）。
 
 ---
 
@@ -108,7 +111,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ```text
 .
-├── .github/workflows/ci.yml      # 实际生效的 CI（Node 22 + Windows Rust + cargo-deny + l1-host 校验）
+├── .github/workflows/ci.yml      # 实际生效的 CI（Node 22 + Windows Rust rust-cache + cargo-deny + l1-host；PR #332 后）
 ├── plugin.manifest.json          # 插件元数据与入口声明
 ├── THIRD_PARTY_NOTICES.md        # 第三方 vendored 与动态加载依赖清单（#63）
 ├── LICENSE                       # MIT License (Copyright (c) 2026 wqty123)
@@ -150,7 +153,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 │   │   ├── act.rs / ipc.rs / protocol.rs / shared_memory.rs / window_monitor.rs
 │   ├── assets/l1-host/           # WebView2 宿主页面与 vendored DOMPurify/KaTeX/mermaid
 │   └── scripts/                  # 眼动 sidecar、离线校验与真机验收脚本
-├── native/win-hook-driver/       # [规划中 / 待接线] Scenario B 白名单 L4 Hook 头文件与 CMake 骨架
+├── native/win-hook-driver/       # Scenario B L3/L4 hook 边界：safety inspector / DirectWrite / DXGI / watchdog / C++ tests（真实 attach 待机器验收）
 ├── third_party/                  # 上游开源隔离目录（eyetracklib, floating-ui 等）
 └── docs/                         # 架构规范、设计稿、路线图
 ```
