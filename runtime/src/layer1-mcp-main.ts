@@ -268,6 +268,10 @@ const handle = await startLayer1McpRuntime({
     ownsLedger: true,
     spatialLayerFS,
     ownsSpatialLayerFS: true,
+    // #342 Scenario E: production local CTranslate2 fast path; resolves
+    // NEWTYPE_NMT_* env options and falls back deterministically when model/
+    // worker is unavailable. NEWTYPE_NMT_ENABLED=0 turns the local provider off.
+    localNmt: true,
     ...(transformCache !== null
       ? { transformTranslation: { cache: transformCache }, ownsTransformCache: true }
       : {}),

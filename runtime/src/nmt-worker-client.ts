@@ -852,6 +852,61 @@ export function classifyNmtProviderModel(providerModel: string | undefined): {
   return { backend: 'ctranslate2' };
 }
 
+/**
+ * #342 Scenario E: build LocalNmtWorkerClient options for production startup.
+ * Local fast-path fallback is enabled by default; NEWTYPE_NMT_ENABLED=0 turns
+ * the local provider off. Model/tokenizer paths and tuning are optional — the
+ * lazy client reports deterministic model-path-missing/model-not-found reasons.
+ */
+export function localNmtWorkerOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): NmtWorkerOptions | null {
+  const enabledRaw = env.NEWTYPE_NMT_ENABLED;
+  if (typeof enabledRaw === 'string' && ['0', 'false', 'off', 'no', 'disabled'].includes(enabledRaw.trim().toLowerCase())) {
+    return null;
+  }
+  const readString = (...names: string[]): string | undefined => {
+    for (const name of names) {
+      const raw = env[name];
+      if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+    }
+    return undefined;
+  };
+  const readInteger = (name: string): number | undefined => {
+    const raw = env[name];
+    if (typeof raw !== 'string' || raw.trim().length === 0) return undefined;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed)) {
+      throw invalidConfig(name + ' must be an integer');
+    }
+    return parsed;
+  };
+  const modelPath = readString('NEWTYPE_NMT_MODEL_PATH', 'NEWTYPE_NMT_MODEL');
+  const tokenizerPath = readString('NEWTYPE_NMT_TOKENIZER_PATH', 'NEWTYPE_NMT_TOKENIZER');
+  const modelId = readString('NEWTYPE_NMT_MODEL_ID');
+  const quantization = readString('NEWTYPE_NMT_QUANTIZATION');
+  const computeType = readString('NEWTYPE_NMT_COMPUTE_TYPE');
+  const device = readString('NEWTYPE_NMT_DEVICE');
+  const intraThreads = readInteger('NEWTYPE_NMT_INTRA_THREADS');
+  const interThreads = readInteger('NEWTYPE_NMT_INTER_THREADS');
+  const timeoutMs = readInteger('NEWTYPE_NMT_TIMEOUT_MS');
+  const pythonExe = readString('NEWTYPE_NMT_PYTHON');
+  const workerScriptPath = readString('NEWTYPE_NMT_WORKER_SCRIPT', 'NEWTYPE_NMT_WORKER_SCRIPT_PATH');
+  const stopGraceMs = readInteger('NEWTYPE_NMT_STOP_GRACE_MS');
+  return {
+    ...(modelPath !== undefined ? { modelPath } : {}),
+    ...(tokenizerPath !== undefined ? { tokenizerPath } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(quantization !== undefined ? { quantization } : {}),
+    ...(computeType !== undefined ? { computeType } : {}),
+    ...(device !== undefined ? { device } : {}),
+    ...(intraThreads !== undefined ? { intraThreads } : {}),
+    ...(interThreads !== undefined ? { interThreads } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(pythonExe !== undefined ? { pythonExe } : {}),
+    ...(workerScriptPath !== undefined ? { workerScriptPath } : {}),
+    ...(stopGraceMs !== undefined ? { stopGraceMs } : {}),
+  };
+}
+
 export interface LocalNmtTransformAdapterOptions {
   readonly client: LocalNmtWorkerClient;
   readonly cache?: TransformCachePort;
@@ -922,6 +977,11 @@ export class LocalNmtTransformAdapter {
 
   getStats(): ReturnType<TransformTranslationPipeline['getStats']> {
     return this.pipeline.getStats();
+  }
+
+  /** Parity with TransformTranslationPipeline for runtime consumers. */
+  get stats(): ReturnType<TransformTranslationPipeline['getStats']> {
+    return this.pipeline.stats;
   }
 
   invalidateCache(filter: TransformCacheInvalidationFilter = {}): number {
