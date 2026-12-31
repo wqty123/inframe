@@ -1,5 +1,7 @@
 export * from './types.js';
 export * from './attention.js';
+/** #323 shared One Euro Filter helper for EyeTrax gaze debounce and Spatial Ink smoothing (1D/2D + stroke). */
+export * from './one-euro-filter.js';
 export * from './hwnd-lifecycle-bus.js';
 /** #323 bare-observe desktop window/UIA-text fallback probe and bounded builders. */
 export * from './desktop-window-probe.js';
