@@ -1,0 +1,183 @@
+/* Newtype universal UI component catalog (issue #342).
+   Standalone, theme-aware, high-contrast styles for inline_mask_text and the five
+   starter widgets. Scoped to .l1-ui-* so it never changes host.js/host.css look.
+   Classes are optional polish: inline_mask_text also sets its explicit options
+   inline so it works without loading this file. */
+
+.l1-ui-widget,
+.l1-ui-imt {
+  --ui-ink: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb, 238, 242, 248)));
+  --ui-accent: rgb(var(--l1-accent-rgb, 112, 196, 255));
+  --ui-surface: rgba(var(--host-bg-rgb, 18, 22, 30), .94);
+  --ui-surface-raised: rgba(var(--host-bg-rgb, 18, 22, 30), .99);
+  --ui-line: rgba(var(--l1-ink-rgb, 238, 242, 248), .24);
+  --ui-line-strong: rgba(var(--l1-ink-rgb, 238, 242, 248), .42);
+  --ui-muted: rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb, 238, 242, 248)), .74);
+  --ui-good: rgb(var(--l1-good-rgb, 72, 224, 166));
+  --ui-bad: rgb(var(--l1-bad-rgb, 255, 116, 132));
+  --ui-warn: rgb(var(--l1-warn-rgb, 255, 205, 112));
+  color: var(--ui-ink);
+  font-family: inherit;
+  box-sizing: border-box;
+}
+.l1-ui-widget * { box-sizing: border-box; }
+
+.l1-ui-widget {
+  display: block;
+  width: 100%;
+  padding: 14px;
+  border: 1px solid var(--ui-line);
+  border-radius: 14px;
+  background: var(--ui-surface);
+  color: var(--ui-ink);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .22);
+  line-height: 1.4;
+}
+.l1-ui-widget button { font: inherit; color: inherit; }
+.l1-ui-widget button:focus-visible,
+.l1-ui-widget [tabindex]:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.l1-ui-section-header { display: flex; align-items: baseline; gap: 8px; margin-bottom: 10px; }
+.l1-ui-widget .l1-ui-title { margin: 0; font-size: .88em; font-weight: 700; letter-spacing: .04em; }
+
+/* inline_mask_text: sharp borderless printed-ink widget. Explicit per-instance
+   backgroundColor/textColor/padding/lineHeight/letterSpacing/textAlign/fontSize/
+   borderRadius are also set inline by inline_mask_text.mjs; these rules only
+   supply the default skin and safe rich-text spans. */
+.l1-ui-imt {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--ui-ink);
+  box-shadow: none;
+  outline: none;
+  text-shadow: none;
+  mix-blend-mode: normal;
+  font-family: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.l1-ui-imt .l1-ui-imt-mark { color: inherit; }
+.l1-ui-imt .l1-ui-imt-bold { font-weight: 750; }
+.l1-ui-imt .l1-ui-imt-italic { font-style: italic; }
+.l1-ui-imt .l1-ui-imt-sub,
+.l1-ui-imt .l1-ui-imt-sup { font-size: .72em; line-height: 0; }
+.l1-ui-imt .l1-ui-imt-sub { vertical-align: sub; }
+.l1-ui-imt .l1-ui-imt-sup { vertical-align: super; }
+
+/* metric_strip */
+.l1-ui-metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.l1-ui-metric-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  min-width: 0; padding: 11px 13px; text-align: left; cursor: pointer;
+  border: 1px solid var(--ui-line); border-radius: 12px;
+  background: rgba(var(--l1-ink-rgb, 238, 242, 248), .055);
+  transition: border-color .14s ease, background-color .14s ease, transform .14s ease;
+}
+.l1-ui-metric-card:hover { border-color: var(--ui-accent); background: rgba(var(--l1-accent-rgb, 112, 196, 255), .10); }
+.l1-ui-metric-top { display: flex; align-items: center; gap: 7px; width: 100%; }
+.l1-ui-metric-label { color: var(--ui-muted); font-size: .76em; letter-spacing: .04em; text-transform: uppercase; }
+.l1-ui-metric-trend { margin-left: auto; font-size: .78em; }
+.l1-ui-metric-trend[data-ui-trend="up"] { color: var(--ui-good); }
+.l1-ui-metric-trend[data-ui-trend="down"] { color: var(--ui-bad); }
+.l1-ui-metric-trend[data-ui-trend="flat"] { color: var(--ui-muted); }
+.l1-ui-metric-value { font-size: 1.5em; font-weight: 750; letter-spacing: -.02em; line-height: 1.2; }
+.l1-ui-metric-detail { color: var(--ui-muted); font-size: .8em; }
+.l1-ui-metric-card[data-ui-tone="accent"] { border-color: var(--ui-accent); }
+.l1-ui-metric-card[data-ui-tone="positive"] .l1-ui-metric-value { color: var(--ui-good); }
+.l1-ui-metric-card[data-ui-tone="warning"] .l1-ui-metric-value { color: var(--ui-warn); }
+.l1-ui-metric-card[data-ui-tone="danger"] .l1-ui-metric-value { color: var(--ui-bad); }
+.l1-ui-metric-card[data-ui-tone="danger"] { border-color: var(--ui-bad); }
+
+/* step_walkthrough */
+.l1-ui-step-progress { color: var(--ui-muted); font-size: .76em; letter-spacing: .08em; margin-bottom: 8px; }
+.l1-ui-step-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+.l1-ui-step-entry { min-width: 0; }
+.l1-ui-step-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 11px; text-align: left; cursor: pointer;
+  border: 1px solid var(--ui-line); border-radius: 10px;
+  background: rgba(var(--l1-ink-rgb, 238, 242, 248), .035);
+  transition: border-color .14s ease, background-color .14s ease;
+}
+.l1-ui-step-item:hover { border-color: var(--ui-line-strong); }
+.l1-ui-step-item[aria-current="step"] { border-color: var(--ui-accent); background: rgba(var(--l1-accent-rgb, 112, 196, 255), .12); }
+.l1-ui-step-index { display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none; border: 1px solid currentColor; border-radius: 50%; font-size: .74em; font-weight: 700; }
+.l1-ui-step-title { font-weight: 650; }
+.l1-ui-step-body { margin: 5px 0 2px 43px; padding-left: 11px; border-left: 2px solid var(--ui-accent); color: var(--ui-muted); }
+.l1-ui-step-copy { margin: 0 0 4px; color: var(--ui-ink); }
+.l1-ui-step-detail { font-size: .8em; }
+.l1-ui-step-nav { display: flex; justify-content: space-between; gap: 8px; margin-top: 11px; }
+.l1-ui-step-nav-button { padding: 7px 13px; border: 1px solid var(--ui-line-strong); border-radius: 9px; background: transparent; cursor: pointer; }
+.l1-ui-step-nav-button:hover:not([disabled]) { border-color: var(--ui-accent); }
+.l1-ui-step-nav-button[disabled] { opacity: .42; cursor: not-allowed; }
+
+/* comparison_pair */
+.l1-ui-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.l1-ui-compare-side { min-width: 0; padding: 12px; border: 1px solid var(--ui-line); border-radius: 12px; background: rgba(var(--l1-ink-rgb, 238, 242, 248), .035); }
+.l1-ui-compare-side[data-ui-preferred="true"] { border-color: var(--ui-accent); background: rgba(var(--l1-accent-rgb, 112, 196, 255), .10); }
+.l1-ui-compare-title { margin: 0 0 5px; font-size: 1em; font-weight: 700; }
+.l1-ui-compare-summary { margin: 0 0 7px; color: var(--ui-muted); font-size: .86em; }
+.l1-ui-compare-points { margin: 0 0 9px; padding-left: 1.2em; }
+.l1-ui-compare-point { margin: 3px 0; }
+.l1-ui-compare-select { padding: 6px 11px; border: 1px solid var(--ui-line-strong); border-radius: 8px; background: transparent; cursor: pointer; }
+.l1-ui-compare-select:hover { border-color: var(--ui-accent); background: rgba(var(--l1-accent-rgb, 112, 196, 255), .12); }
+
+/* key_value_grid */
+.l1-ui-kv-grid { display: grid; gap: 6px; }
+.l1-ui-kv-grid[data-ui-columns="1"] { grid-template-columns: minmax(0, 1fr); }
+.l1-ui-kv-grid[data-ui-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.l1-ui-kv-grid[data-ui-columns="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.l1-ui-kv-row {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 8px 10px; text-align: left; cursor: pointer;
+  border: 1px solid var(--ui-line); border-radius: 8px;
+  background: rgba(var(--l1-ink-rgb, 238, 242, 248), .035);
+}
+.l1-ui-kv-row:hover { border-color: var(--ui-accent); }
+.l1-ui-kv-key { color: var(--ui-muted); font-size: .74em; letter-spacing: .04em; text-transform: uppercase; }
+.l1-ui-kv-value { overflow-wrap: anywhere; font-weight: 600; }
+
+/* anchored_note */
+.l1-ui-anchored-note { border-left: 3px solid var(--ui-accent); border-radius: 4px 14px 14px 4px; }
+.l1-ui-anchored-note[data-ui-tone="success"] { border-left-color: var(--ui-good); }
+.l1-ui-anchored-note[data-ui-tone="warning"] { border-left-color: var(--ui-warn); }
+.l1-ui-anchored-note[data-ui-tone="danger"] { border-left-color: var(--ui-bad); }
+.l1-ui-anchor-label { display: inline-block; max-width: 100%; margin-bottom: 6px; padding: 1px 7px; border: 1px solid var(--ui-line); border-radius: 999px; color: var(--ui-muted); font-size: .72em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.l1-ui-note-body { margin: 7px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.l1-ui-note-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }
+.l1-ui-note-action { padding: 6px 12px; border: 1px solid var(--ui-line-strong); border-radius: 8px; background: transparent; cursor: pointer; }
+.l1-ui-note-action[data-ui-kind="primary"] { border-color: var(--ui-accent); background: rgba(var(--l1-accent-rgb, 112, 196, 255), .16); }
+.l1-ui-note-action:hover { border-color: var(--ui-accent); }
+.l1-ui-note-action[data-ui-kind="ghost"] { border-color: transparent; color: var(--ui-muted); }
+
+@media (max-width: 560px) {
+  .l1-ui-compare-grid { grid-template-columns: minmax(0, 1fr); }
+  .l1-ui-kv-grid[data-ui-columns="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .l1-ui-widget *, .l1-ui-widget { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+
+@media (forced-colors: active) {
+  .l1-ui-widget, .l1-ui-widget * { color: CanvasText; }
+  .l1-ui-widget { background: Canvas; border-color: CanvasText; box-shadow: none; }
+  .l1-ui-widget button { border-color: CanvasText; background: Canvas; color: CanvasText; }
+  .l1-ui-widget button:hover, .l1-ui-widget button:focus-visible { border-color: Highlight; outline-color: Highlight; }
+  .l1-ui-metric-card[data-ui-tone="positive"] .l1-ui-metric-value,
+  .l1-ui-metric-trend[data-ui-trend="up"], .l1-ui-anchored-note[data-ui-tone="success"] { color: CanvasText; border-left-color: CanvasText; }
+  .l1-ui-metric-card[data-ui-tone="danger"] .l1-ui-metric-value,
+  .l1-ui-metric-trend[data-ui-trend="down"], .l1-ui-anchored-note[data-ui-tone="danger"] { color: CanvasText; border-left-color: CanvasText; }
+  .l1-ui-imt { color: CanvasText !important; background-color: Canvas !important; border: 1px solid CanvasText !important; }
+  .l1-ui-imt .l1-ui-imt-mark { color: CanvasText !important; }
+  .l1-ui-step-item[aria-current="step"], .l1-ui-compare-side[data-ui-preferred="true"] { border-color: Highlight; }
+}
