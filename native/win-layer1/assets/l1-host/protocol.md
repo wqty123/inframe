@@ -71,6 +71,18 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
+The host loads vendored **Idiomorph 0.9.0** (`vendor/idiomorph.min.js`, 0BSD, zero dependencies) before `host.js`. All three streaming operations (`begin`, `delta`, `ready`) mark a stream update, and after the initial skeleton → first body frame has settled, every body-to-body token delta morphs the existing section in place instead of replacing the block:
+
+```js
+Idiomorph.morph(existingSection, nextSection, {
+  morphStyle: 'outerHTML',
+  restoreFocus: true,
+  ignoreActiveValue: true,
+});
+```
+
+This reuses the host section, content root and text leaf nodes while only updating changed attributes/text, so cursor/focus and scroll layout do not flicker. The first skeleton → body transition and lifecycle-bound interactive renderers (buttons, inputs, charts, tables, live surfaces, KaTeX/Mermaid/SVG, catalog widgets) retain the existing remount path because their listeners/observers are bound per fresh node; the morph path is guarded with `typeof Idiomorph !== 'undefined'` for legacy partial-host VM harnesses. Skeleton/status CSS and the reduced-motion/forced-colors/APCA fail-open mutations are unchanged.
+
 #### Opt-in auto placement (`placement: "auto"`)
 
 `newtype.paint` upsert/begin may omit `rect` and set `placement:"auto"` with positive `width`/`height` (if present, the old `rect` is only a preference anchor). The runtime uses the same free-margin/whitespace hints as observe (optionally surfaced via `observe {viewMode:"full", includePlacementHints:true}`) to avoid occupied window/content rects and active overlays, with a corner fallback. Explicit `rect` operations are unchanged. All placement happens locally before dispatch.

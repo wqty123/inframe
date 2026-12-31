@@ -18,6 +18,9 @@
        DOMPurify stays eager: sanitization must be available before the first
        render payload is ever mounted. -->
   <script src="./vendor/dompurify/purify.min.js" defer></script>
+  <!-- Idiomorph (0BSD, ~4 KB gzipped) is eager and tiny: streaming deltas need
+       its in-place morph before the first token frame. -->
+  <script src="./vendor/idiomorph.min.js" defer></script>
   <script src="./host.js" defer></script>
 </body>
 </html>

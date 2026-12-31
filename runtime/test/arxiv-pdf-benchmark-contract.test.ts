@@ -49,7 +49,7 @@ test('#323 arXiv benchmark: harness implements real metrics and fail-loud non-ze
 
 test('#323 roadmap audit: checkmarks distinguish offline code claims from live acceptance', () => {
   const roadmap = read('docs/roadmap.md');
-  assert.match(roadmap, /Audit note.*06a549f.*Issue #323/);
+  assert.match(roadmap, /Audit note.*main @ [0-9a-f]{7,}.*Issue #323/);
   assert.match(roadmap, /offline\/unit\/source contract tests/);
   for (const item of ['P2-1', 'P2-2', 'P2-3']) {
     const line = roadmap.split('\n').find((l) => l.includes('**' + item + ' '));

@@ -43,6 +43,8 @@ export * from './transform-cache.js';
 export * from './transform-translation.js';
 /** #342: durable SQLite transform_cache backend (LRU/TTL/invalidate/close) for Scenario B/C fast path. */
 export * from './transform-cache-sqlite.js';
+/** #342: lazy local CTranslate2 NMT worker client + transform_cache adapter (deterministic mock fallback). */
+export * from './nmt-worker-client.js';
 /**
  * Production-wired (issue #237): the default-on ConsistencyLens runs in the
  * production observe validation path and surfaces generic conflicts plus
