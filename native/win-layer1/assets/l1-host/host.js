@@ -22,6 +22,29 @@
   const interactiveTypes = new Set(['quiz_card', 'chart', 'table', 'live_surface']);
   let mermaidSerial = 0;
 
+  // #342 universal UI component catalog: hot-reloadable ES modules loaded from
+  // ./components/index.mjs before host_ready (so the first paint never races the
+  // catalog import). defaultCatalog.render builds the declared component tree;
+  // patchElement morphs it in place on later upserts/deltas (zero-flicker).
+  let defaultCatalog = null;
+  let patchElement = null;
+  let catalogLoadPromise = null;
+
+  function loadCatalogModule() {
+    if (!catalogLoadPromise) {
+      catalogLoadPromise = import('./components/index.mjs').then((module) => {
+        defaultCatalog = module.default || module.catalog || null;
+        patchElement = typeof module.patchElement === 'function' ? module.patchElement : null;
+        return defaultCatalog;
+      }).catch(() => {
+        defaultCatalog = null;
+        patchElement = null;
+        return null;
+      });
+    }
+    return catalogLoadPromise;
+  }
+
   // Payload ceilings (issue #97): model/content-controlled markup is bounded both
   // in bytes and in node count so a hostile or runaway payload cannot stall the
   // L1 compositor or exhaust WebView memory.
@@ -701,6 +724,18 @@
       ...base,
       kind: action === 'quiz_submit' ? 'quiz_submit' : 'interaction',
     });
+  }
+
+  /** Forward one catalog widget newtype:ui-action detail through the existing interaction path. */
+  function forwardCatalogUiAction(detail) {
+    const forward = catalogActionForwardPayload(detail);
+    if (!forward) return false;
+    sendUiEvent(forward.cardId, forward.action, {
+      ...detail,
+      data: forward.data,
+      event: forward.action,
+    });
+    return true;
   }
 
   function isPlainObject(value) {
@@ -1541,6 +1576,87 @@
     if (component.zIndex !== undefined) element.style.zIndex = String(Number(component.zIndex) || 0);
   }
 
+  // <l1-catalog-wiring-pure>
+  // Structured catalog transport (no new Rust PaintOperation kind required):
+  //  - direct host spec: { type: <catalog type>, props: {...} }
+  //  - diagram format envelope: kind:'diagram', diagram:{format:'ui_catalog', content:'{"type":"metric_strip","props":{...}}'}
+  //  - diagram format type: kind:'diagram', diagram:{format:'inline_mask_text', content:'{"text":"..."}'}
+  const CATALOG_TRANSPORT_FORMAT = 'ui_catalog';
+  const CATALOG_SURFACE_DEFAULT = 'l1-host';
+  const CATALOG_ACTION_TYPE = 'newtype.ui-action';
+
+  function catalogPropsJson(text, label) {
+    const source = String(text === undefined || text === null ? '' : text).trim();
+    if (source.length === 0) return {};
+    let parsed;
+    try { parsed = JSON.parse(source); }
+    catch (error) {
+      throw new Error('invalid ' + label + ' JSON: ' + (error && error.message ? error.message : String(error)));
+    }
+    if (!isPlainObject(parsed)) throw new Error(label + ' JSON must be an object');
+    return parsed;
+  }
+
+  function catalogSpecFromComponent(component, hasCatalogType) {
+    if (!isPlainObject(component)) return null;
+    const has = typeof hasCatalogType === 'function' ? hasCatalogType : () => false;
+    // Diagram transport is checked first so a normalized component (whose type was
+    // rewritten to the catalog type) can still decode fresh diagram.contentDelta.
+    const diagram = component.diagram;
+    if (isPlainObject(diagram) && typeof diagram.format === 'string') {
+      const format = diagram.format.trim().toLowerCase();
+      if (format === CATALOG_TRANSPORT_FORMAT || format === 'ui-catalog') {
+        const parsed = catalogPropsJson(diagram.content !== undefined ? diagram.content : component.content, 'catalog spec');
+        if (typeof parsed.type !== 'string' || parsed.type.trim().length === 0) {
+          throw new Error('catalog spec JSON must include a non-empty string type');
+        }
+        const candidate = { type: parsed.type.trim(), props: isPlainObject(parsed.props) ? parsed.props : {} };
+        if (typeof parsed.surfaceId === 'string' && parsed.surfaceId.length > 0) candidate.surfaceId = parsed.surfaceId;
+        return candidate;
+      }
+      if (has(format)) {
+        // diagram.content is authoritative when present (including streamed deltas);
+        // direct component.props is only the fallback for a host-local spec object.
+        let props;
+        if (diagram.content !== undefined) props = catalogPropsJson(diagram.content, 'catalog props for ' + format);
+        else props = component.props;
+        if (typeof props === 'string') props = catalogPropsJson(props, 'catalog props for ' + format);
+        if (props === undefined) props = {};
+        if (!isPlainObject(props)) throw new Error('catalog props for ' + format + ' must be an object');
+        return { type: format, props: props };
+      }
+    }
+    const explicitType = typeof component.type === 'string' ? component.type : '';
+    if (explicitType && has(explicitType)) {
+      let props = component.props;
+      if (typeof props === 'string') props = catalogPropsJson(props, 'catalog props for ' + explicitType);
+      if (props !== undefined && !isPlainObject(props)) throw new Error('catalog props for ' + explicitType + ' must be an object');
+      return { type: explicitType, props: props === undefined ? {} : props };
+    }
+    const envelope = isPlainObject(component.catalogSpec) ? component.catalogSpec : null;
+    if (envelope && typeof envelope.type === 'string' && envelope.type.length > 0) {
+      if (!isPlainObject(envelope.props)) throw new Error('catalogSpec.props must be an object');
+      return { type: envelope.type, props: envelope.props };
+    }
+    return null;
+  }
+
+  function catalogSurfaceIdOf(component) {
+    if (component && typeof component.surfaceId === 'string' && component.surfaceId.length > 0) return component.surfaceId;
+    if (component && typeof component.surface_id === 'string' && component.surface_id.length > 0) return component.surface_id;
+    return CATALOG_SURFACE_DEFAULT;
+  }
+
+  function catalogActionForwardPayload(detail) {
+    if (!isPlainObject(detail)) return null;
+    if (detail.type !== undefined && detail.type !== CATALOG_ACTION_TYPE) return null;
+    const componentId = typeof detail.componentId === 'string' ? detail.componentId : '';
+    const action = typeof detail.action === 'string' ? detail.action : '';
+    if (componentId.length === 0 || action.length === 0) return null;
+    return { cardId: componentId, action: action, data: detail };
+  }
+  // </l1-catalog-wiring-pure>
+
   function inferType(component) {
     const explicit = component.type ?? component.componentType;
     if (explicit) return String(explicit);
@@ -1575,6 +1691,30 @@
     component.id = paintId(component);
     component.type = inferType(component);
     component.content = String(component.content ?? '');
+    delete component.__l1CatalogSpec;
+    delete component.__l1CatalogError;
+    if (defaultCatalog && typeof defaultCatalog.has === 'function') {
+      let candidate = null;
+      try {
+        candidate = catalogSpecFromComponent(component, (type) => defaultCatalog.has(type));
+      } catch (error) {
+        component.__l1CatalogError = error instanceof Error ? error.message : String(error);
+        component.type = 'ui-catalog-error';
+      }
+      if (candidate) {
+        if (defaultCatalog.has(candidate.type)) {
+          component.__l1CatalogSpec = candidate;
+          component.type = candidate.type;
+          // Keep the normalized props on the stored host component so the double
+          // normalize pass (mountComponent) is idempotent after diagram JSON decode.
+          component.props = candidate.props;
+          if (typeof candidate.surfaceId === 'string' && component.surfaceId === undefined) component.surfaceId = candidate.surfaceId;
+        } else {
+          component.__l1CatalogError = 'unknown UI catalog component type: ' + candidate.type;
+          component.type = 'ui-catalog-error';
+        }
+      }
+    }
     return component;
   }
 
@@ -4780,7 +4920,42 @@
     return wrap;
   }
 
+  /** Render the normalized catalog spec through the hot-reloadable default catalog. */
+  function renderCatalogContent(component) {
+    if (component.__l1CatalogError) throw new Error(component.__l1CatalogError);
+    if (!defaultCatalog) throw new Error('Universal UI component catalog is not loaded');
+    const spec = component.__l1CatalogSpec;
+    if (!spec) throw new Error('missing UI catalog component spec');
+    return defaultCatalog.render(
+      { type: spec.type, props: spec.props, id: component.id },
+      {
+        document,
+        componentId: component.id,
+        surfaceId: catalogSurfaceIdOf(component),
+      },
+    );
+  }
+
+  /** Run optional post-append lifecycle hooks (inline_mask_text autoFit). */
+  function afterMountCatalogContent(hostSection, component) {
+    if (!defaultCatalog || typeof defaultCatalog.afterMount !== 'function' || !component.__l1CatalogSpec) return;
+    const catalogRoot = hostSection && typeof hostSection.querySelector === 'function'
+      ? hostSection.querySelector('[data-l1-ui-component]') : null;
+    if (!catalogRoot) return;
+    defaultCatalog.afterMount(
+      catalogRoot,
+      { type: component.__l1CatalogSpec.type, props: component.__l1CatalogSpec.props },
+      { document, componentId: component.id, surfaceId: catalogSurfaceIdOf(component) },
+    );
+  }
+
+  function buildCatalogContent(component) {
+    return renderCatalogContent(component);
+  }
+
   function buildContent(component) {
+    if (component.__l1CatalogError) throw new Error(component.__l1CatalogError);
+    if (component.__l1CatalogSpec) return buildCatalogContent(component);
     switch (component.type) {
       case 'quiz_card':
       case 'quiz':
@@ -5063,6 +5238,16 @@
     }
     const node = buildComponent(component);
     if (existing) {
+      // #342 catalog components: keep the host section and catalog DOM identities
+      // stable on streaming upserts; patchElement() updates text leaves in place.
+      if (component.__l1CatalogSpec && existing.dataset.componentType === component.type
+        && typeof patchElement === 'function') {
+        patchElement(existing, node);
+        afterMountCatalogContent(existing, component);
+        queueHitReport();
+        syncSpatialChrome();
+        return;
+      }
       // Streaming math keeps the component root and math wrapper identity stable;
       // only the typeset content is swapped as KaTeX input grows (protocol §3.1).
       if (component.type === 'math' && typeof existing.querySelector === 'function') {
@@ -5089,6 +5274,7 @@
       root.appendChild(node);
     }
     if (component.type === 'quiz_card') scheduleQuizFit(node);
+    afterMountCatalogContent(node, component);
     syncSpatialChrome();
     queueHitReport();
   }
@@ -5179,6 +5365,7 @@
       const node = buildComponent(component);
       root.appendChild(node);
       if (component.type === 'quiz_card') scheduleQuizFit(node);
+      afterMountCatalogContent(node, component);
     }
     syncSpatialChrome();
     queueHitReport();
@@ -8061,6 +8248,9 @@
       if (detail !== null && typeof detail === 'object') setAmbientPresence(detail.state, detail);
       else setAmbientPresence(detail);
     });
+    root.addEventListener('newtype:ui-action', (event) => {
+      forwardCatalogUiAction(event ? event.detail : null);
+    });
     installComponentDragHandlers();
     installSpatialHandlers();
     // Only child-list mutations are observed (issues #92/#113): listening to
@@ -8074,7 +8264,7 @@
     installDemo();
     post({
       kind: 'host_ready',
-      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'calibration_target', 'shared_buffer', 'spatial_edit'],
+      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'calibration_target', 'inline_mask_text', 'metric_strip', 'step_walkthrough', 'comparison_pair', 'key_value_grid', 'anchored_note', 'shared_buffer', 'spatial_edit'],
       coordinateSpace: 'physicalScreenPixels',
       tsMs: tsMs(),
     });
@@ -8132,5 +8322,8 @@
     },
   };
 
-  start();
+  // Load the catalog (hot-reloadable ES modules) before host_ready so the first
+  // paint cannot arrive before defaultCatalog.render is available. If the module
+  // cannot load, the legacy host still starts with its built-in renderers.
+  loadCatalogModule().then(start);
 })();

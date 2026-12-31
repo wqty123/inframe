@@ -2,7 +2,7 @@
 
 A dependency-free, hot-reloadable ES module catalog for L1 WebView2 surfaces. Models emit compact structured JSON props (component type + content fields), never hand-written HTML, CSS or SVG. The same bundle works over PDFs, browsers, IDEs, chats or terminals because it knows only OS-level pixel/surface vocabulary.
 
-> Status: this directory is the A2/A3 foundation for the next host wiring step. It intentionally does not edit host.js or host.css; the standalone entry point is `index.mjs` and the CSS file can be loaded by the host loader.
+> Status: wired into the L1 WebView2 host (issue #342): index.html links `components.css`, host.js dynamically imports `index.mjs` before `host_ready`, routes `diagram.format:"ui_catalog"` (or a catalog type as format) through `defaultCatalog.render`, and uses `patchElement` to keep node identity across streaming upserts. Widget actions flow through `newtype:ui-action` into the existing interaction route; see `../protocol.md` for the wire envelope.
 
 ## Files
 
