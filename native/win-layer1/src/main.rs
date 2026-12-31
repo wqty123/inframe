@@ -91,9 +91,16 @@ async fn main() {
     // Notification-area quick settings: optional, hidden, message-driven. It never
     // creates a taskbar window and failure to add an icon cannot block daemon startup.
     let tray_shutdown = shutdown_tx.clone();
-    let tray = match win_layer1::tray::TrayController::start(std::sync::Arc::new(move || {
-        let _ = tray_shutdown.send(true);
-    })) {
+    let capture_sender = daemon.overlay.command_sender();
+    let tray_capture = std::sync::Arc::new(move |visible: bool| {
+        capture_sender.set_capture_visible(visible)
+    });
+    let tray = match win_layer1::tray::TrayController::start_with_capture(
+        std::sync::Arc::new(move || {
+            let _ = tray_shutdown.send(true);
+        }),
+        Some(tray_capture),
+    ) {
         Ok(tray) => tray,
         Err(err) => {
             tracing::warn!(error = %err, "system tray quick settings unavailable");
