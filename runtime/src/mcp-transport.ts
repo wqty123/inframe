@@ -554,6 +554,12 @@ const overlayStyleSchema = z.object({
   textRgb: rgbSchema.optional(),
   accentRgb: rgbSchema.optional(),
   opacity: z.number().min(0).max(1).optional(),
+  borderRadius: z.number().finite().optional(),
+  padding: z.number().finite().optional(),
+  lineHeight: z.number().finite().optional(),
+  letterSpacing: z.number().finite().optional(),
+  borderWidth: z.number().finite().optional(),
+  textAlign: z.string().optional(),
 }).strict();
 
 const paintAnchorSchema = z.object({
@@ -564,6 +570,7 @@ const paintAnchorSchema = z.object({
   scrollYRatio: z.number().min(0).max(1).optional(),
   hostKey: z.string().min(1).optional(),
   documentHash: z.string().min(1).optional(),
+  documentKey: z.string().min(1).optional(),
 }).strict();
 
 const paintPointSchema = z.object({
