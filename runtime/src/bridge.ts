@@ -93,6 +93,13 @@ import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens
 import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
 import { searchHybridRecall, type HybridRecallVectorIndex } from './hybrid-recall.js';
 import {
+  LocalNmtTransformAdapter,
+  LocalNmtWorkerClient,
+  createLocalNmtTransformAdapter,
+  localNmtWorkerOptionsFromEnv,
+  type NmtWorkerOptions,
+} from './nmt-worker-client.js';
+import {
   evaluateGlobalLanguagePolicy,
   LANGUAGE_POLICY_DEFAULT_EXCLUDES,
   normalizeGlobalLanguagePolicy,
@@ -818,6 +825,15 @@ interface TableEditTrack {
   edits: Map<string, string>;
 }
 
+export type LocalNmtRuntimeInput = boolean | NmtWorkerOptions | LocalNmtWorkerClient | LocalNmtTransformAdapter;
+
+function isLocalNmtWorkerClientValue(value: NmtWorkerOptions | LocalNmtWorkerClient): value is LocalNmtWorkerClient {
+  return value instanceof LocalNmtWorkerClient
+    || (typeof value === 'object' && value !== null
+      && typeof (value as { translate?: unknown }).translate === 'function'
+      && typeof (value as { id?: unknown }).id === 'string');
+}
+
 export interface NewtypeRuntimeOptions {
   readonly permissionMode?: PermissionMode;
   readonly onConfirmWrite?: ConfirmWriteHandler;
@@ -875,6 +891,14 @@ export interface NewtypeRuntimeOptions {
   readonly wallpaperInpainting?: WallpaperInpaintCoordinatorOptions | null;
   /** #323 Scenario B/C: optional local NMT provider/cache configuration for EN/JA overlay translation. */
   readonly transformTranslation?: TransformTranslationPipelineOptions;
+  /**
+   * #342 Scenario E: wire the merged local CTranslate2 NMT worker into the
+   * transform_cache/policy-gated fast path. Accepts worker options, a
+   * LocalNmtWorkerClient, a LocalNmtTransformAdapter, or true to resolve
+   * NEWTYPE_NMT_* environment options (local fallback enabled by default).
+   * The adapter shares transformTranslation.cache; an explicit provider wins.
+   */
+  readonly localNmt?: LocalNmtRuntimeInput | null;
   /** #342: when true, stop() closes the injected transform cache handle (e.g. SQLite). */
   readonly ownsTransformCache?: boolean;
   /** #323: optional bare-observe desktop fallback probe; defaults to bounded Win32 enumeration; null disables. */
@@ -944,8 +968,10 @@ export class NewtypeRuntime {
   readonly traces = new InteractionTraceRecorder();
   /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
   readonly transformSessions = new TransformSessionRegistry();
-  /** #323: EN/JA overlay translation pipeline; provider absence fails loudly on cache miss. */
-  readonly transformTranslation: TransformTranslationPipeline;
+  /** #323/#342: EN/JA overlay translation pipeline or cache-aware local NMT adapter. */
+  readonly transformTranslation: TransformTranslationPipeline | LocalNmtTransformAdapter;
+  /** #342: non-null when the runtime wired the local CTranslate2 NMT fast path. */
+  private localNmtTransformAdapterValue: LocalNmtTransformAdapter | null = null;
   /** #342: true when stop() must close the injected transform cache handle. */
   private readonly ownsTransformCache: boolean;
   /** #342: Scenario F dispose runs once per active session, not on repeated stop(). */
@@ -1082,7 +1108,34 @@ export class NewtypeRuntime {
     this.wallpaperInpainting = options.wallpaperInpainting === undefined || options.wallpaperInpainting === null
       ? null
       : new WallpaperInpaintCoordinator(options.wallpaperInpainting);
-    this.transformTranslation = new TransformTranslationPipeline(options.transformTranslation ?? {});
+    const transformTranslationOptions = options.transformTranslation ?? {};
+    const localNmt = options.localNmt;
+    if (localNmt !== undefined && localNmt !== null && localNmt !== false
+      && transformTranslationOptions.provider === undefined) {
+      const resolvedLocalNmt = localNmt === true ? localNmtWorkerOptionsFromEnv(process.env) : localNmt;
+      if (resolvedLocalNmt !== null) {
+        if (resolvedLocalNmt instanceof LocalNmtTransformAdapter) {
+          this.transformTranslation = resolvedLocalNmt;
+          this.localNmtTransformAdapterValue = resolvedLocalNmt;
+        } else {
+          const client = isLocalNmtWorkerClientValue(resolvedLocalNmt)
+            ? resolvedLocalNmt
+            : new LocalNmtWorkerClient(resolvedLocalNmt);
+          const adapter = createLocalNmtTransformAdapter({
+            client,
+            ...(transformTranslationOptions.cache !== undefined ? { cache: transformTranslationOptions.cache } : {}),
+            ...(transformTranslationOptions.timeoutMs !== undefined ? { timeoutMs: transformTranslationOptions.timeoutMs } : {}),
+            ...(transformTranslationOptions.monotonicNow !== undefined ? { monotonicNow: transformTranslationOptions.monotonicNow } : {}),
+          });
+          this.transformTranslation = adapter;
+          this.localNmtTransformAdapterValue = adapter;
+        }
+      } else {
+        this.transformTranslation = new TransformTranslationPipeline(transformTranslationOptions);
+      }
+    } else {
+      this.transformTranslation = new TransformTranslationPipeline(transformTranslationOptions);
+    }
     this.ownsTransformCache = options.ownsTransformCache ?? false;
     this.bareObserveDesktopProbe = options.bareObserveDesktopProbe === null
       ? null
@@ -1427,6 +1480,10 @@ export class NewtypeRuntime {
           providerLatencyMs: result.providerLatencyMs,
           totalLatencyMs: result.totalLatencyMs,
           ...(result.providerModel !== undefined ? { providerModel: result.providerModel } : {}),
+          ...(result.backend !== undefined ? { backend: result.backend } : {}),
+          ...(result.fallbackReason !== undefined ? { fallbackReason: result.fallbackReason } : {}),
+          ...(result.quantization !== undefined ? { quantization: result.quantization } : {}),
+          ...(result.modelId !== undefined ? { modelId: result.modelId } : {}),
         },
       });
       return { ...result, session, ops };
@@ -1547,6 +1604,11 @@ export class NewtypeRuntime {
   /** #342 Scenario E: active optional hybrid vector index (null = pure FTS5). */
   get hybridRecallIndex(): HybridRecallVectorIndex | null {
     return this.hybridRecallIndexValue;
+  }
+
+  /** #342 Scenario E: local CTranslate2 adapter when the local fast path is wired. */
+  get localNmtAdapter(): LocalNmtTransformAdapter | null {
+    return this.localNmtTransformAdapterValue;
   }
 
   async start(): Promise<void> {

@@ -66,6 +66,11 @@ export interface TransformTranslationProviderResult {
   readonly translatedText: string;
   readonly model?: string;
   readonly depthUsed?: number;
+  /** #342: optional local NMT metadata (validated/pass-through when present). */
+  readonly backend?: string;
+  readonly fallbackReason?: string;
+  readonly quantization?: string;
+  readonly modelId?: string;
 }
 
 /** Injectable local NMT/translation provider contract. */
@@ -121,6 +126,11 @@ export interface TransformTranslationResult {
   readonly totalLatencyMs: number;
   readonly providerModel?: string;
   readonly depthUsed?: number;
+  /** #342: optional local NMT metadata supplied by LocalNmtTransformAdapter. */
+  readonly backend?: string;
+  readonly fallbackReason?: string;
+  readonly quantization?: string;
+  readonly modelId?: string;
   readonly consistency: TransformTranslationConsistencyReport;
   readonly cacheStats: TransformCacheStats;
 }
@@ -163,6 +173,10 @@ interface NormalizedProviderOutput {
   readonly translatedText: string;
   readonly providerModel?: string;
   readonly depthUsed?: number;
+  readonly backend?: string;
+  readonly fallbackReason?: string;
+  readonly quantization?: string;
+  readonly modelId?: string;
 }
 
 function normalizeTranslationLocale(locale: unknown, field: string): TransformLocaleKey {
@@ -199,12 +213,21 @@ function normalizeProviderOutput(raw: unknown): NormalizedProviderOutput {
   let translated: unknown;
   let model: unknown;
   let depthUsed: unknown;
+  let backend: unknown;
+  let fallbackReason: unknown;
+  let quantization: unknown;
+  let modelId: unknown;
   if (typeof raw === 'string') {
     translated = raw;
   } else if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
-    translated = (raw as Record<string, unknown>).translatedText;
-    model = (raw as Record<string, unknown>).model;
-    depthUsed = (raw as Record<string, unknown>).depthUsed;
+    const record = raw as Record<string, unknown>;
+    translated = record.translatedText;
+    model = record.model;
+    depthUsed = record.depthUsed;
+    backend = record.backend;
+    fallbackReason = record.fallbackReason;
+    quantization = record.quantization;
+    modelId = record.modelId;
   } else {
     throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_OUTPUT', 'translation provider returned a non-string, non-object output');
   }
@@ -218,10 +241,20 @@ function normalizeProviderOutput(raw: unknown): NormalizedProviderOutput {
   if (sanitized.truncated || sanitized.invalidUnicode || sanitized.controlsRemoved || sanitized.text.trim().length === 0) {
     throw new TransformTranslationError('TRANSFORM_TRANSLATION_INVALID_OUTPUT', 'translation provider output contains unsafe or unbounded text');
   }
+  const boundedLabel = (value: unknown, max: number): string | undefined =>
+    typeof value === 'string' && value.trim().length > 0 && value.length <= max ? value.trim() : undefined;
+  const boundedBackend = boundedLabel(backend, 64);
+  const boundedFallbackReason = boundedLabel(fallbackReason, 128);
+  const boundedQuantization = boundedLabel(quantization, 64);
+  const boundedModelId = boundedLabel(modelId, 256);
   return {
     translatedText: sanitized.text,
     ...(typeof model === 'string' && model.trim().length > 0 && model.length <= 256 ? { providerModel: model.trim() } : {}),
     ...(typeof depthUsed === 'number' && Number.isFinite(depthUsed) && depthUsed >= 0 ? { depthUsed } : {}),
+    ...(boundedBackend !== undefined ? { backend: boundedBackend } : {}),
+    ...(boundedFallbackReason !== undefined ? { fallbackReason: boundedFallbackReason } : {}),
+    ...(boundedQuantization !== undefined ? { quantization: boundedQuantization } : {}),
+    ...(boundedModelId !== undefined ? { modelId: boundedModelId } : {}),
   };
 }
 
@@ -468,10 +501,14 @@ export class TransformTranslationPipeline {
     const providerLatencyMs = Math.max(0, this.monotonicNow() - providerStarted);
     this.providerSuccesses += 1;
     this.totalProviderLatencyMs += providerLatencyMs;
-    this.cache.store(lookup.key, providerOutput.translatedText, {
-      ...(providerOutput.providerModel !== undefined ? { providerModel: providerOutput.providerModel } : {}),
-      ...(providerOutput.depthUsed !== undefined ? { depthUsed: providerOutput.depthUsed } : {}),
-    });
+    // #342 Scenario E: an explicitly labelled mock fallback is never a real
+    // translation; do not let it occupy the TTL cache and mask a later model install.
+    if (providerOutput.providerModel?.startsWith('mock-fallback:') !== true) {
+      this.cache.store(lookup.key, providerOutput.translatedText, {
+        ...(providerOutput.providerModel !== undefined ? { providerModel: providerOutput.providerModel } : {}),
+        ...(providerOutput.depthUsed !== undefined ? { depthUsed: providerOutput.depthUsed } : {}),
+      });
+    }
     const totalLatencyMs = Math.max(0, this.monotonicNow() - totalStarted);
     this.recordLatency({
       cacheHit: false,
@@ -488,6 +525,10 @@ export class TransformTranslationPipeline {
       totalLatencyMs,
       ...(providerOutput.providerModel !== undefined ? { providerModel: providerOutput.providerModel } : {}),
       ...(providerOutput.depthUsed !== undefined ? { depthUsed: providerOutput.depthUsed } : {}),
+      ...(providerOutput.backend !== undefined ? { backend: providerOutput.backend } : {}),
+      ...(providerOutput.fallbackReason !== undefined ? { fallbackReason: providerOutput.fallbackReason } : {}),
+      ...(providerOutput.quantization !== undefined ? { quantization: providerOutput.quantization } : {}),
+      ...(providerOutput.modelId !== undefined ? { modelId: providerOutput.modelId } : {}),
     });
   }
 
@@ -495,7 +536,14 @@ export class TransformTranslationPipeline {
     sourceText: string,
     translatedText: string,
     key: TransformCacheKey,
-    metrics: TransformTranslationLatencyStats & { readonly providerModel?: string; readonly depthUsed?: number },
+    metrics: TransformTranslationLatencyStats & {
+      readonly providerModel?: string;
+      readonly depthUsed?: number;
+      readonly backend?: string;
+      readonly fallbackReason?: string;
+      readonly quantization?: string;
+      readonly modelId?: string;
+    },
   ): TransformTranslationResult {
     const consistency = auditTransformTranslationConsistency(sourceText, translatedText, { autoProperNouns: false });
     return {
@@ -514,6 +562,10 @@ export class TransformTranslationPipeline {
       totalLatencyMs: metrics.totalLatencyMs,
       ...(metrics.providerModel !== undefined ? { providerModel: metrics.providerModel } : {}),
       ...(metrics.depthUsed !== undefined ? { depthUsed: metrics.depthUsed } : {}),
+      ...(metrics.backend !== undefined ? { backend: metrics.backend } : {}),
+      ...(metrics.fallbackReason !== undefined ? { fallbackReason: metrics.fallbackReason } : {}),
+      ...(metrics.quantization !== undefined ? { quantization: metrics.quantization } : {}),
+      ...(metrics.modelId !== undefined ? { modelId: metrics.modelId } : {}),
       consistency,
       cacheStats: this.cache.getStats(),
     };
