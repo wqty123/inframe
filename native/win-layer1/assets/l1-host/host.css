@@ -1050,6 +1050,20 @@ input:focus-visible,
   stroke: rgba(var(--host-bg-rgb), .55);
   stroke-width: 1.25px;
 }
+/* #342: Mermaid node labels without explicit alignment attrs get a centered
+   fallback. The :not(...) guards keep explicit text-anchor and baseline values
+   authoritative; id-scoped Mermaid theme CSS remains more specific. */
+.l1-mermaid svg .node text:not([text-anchor]),
+.l1-diagram svg .node text:not([text-anchor]) {
+  text-anchor: middle;
+  text-align: center;
+}
+
+.l1-mermaid svg .node text:not([dominant-baseline]):not([alignment-baseline]),
+.l1-diagram svg .node text:not([dominant-baseline]):not([alignment-baseline]) {
+  dominant-baseline: middle;
+  alignment-baseline: middle;
+}
 
 .l1-mermaid svg .flowchart-link,
 .l1-diagram svg .flowchart-link,

@@ -57,6 +57,33 @@ test('SVG policy keeps style/id/marker attributes while forbidding active conten
   assert.doesNotThrow(() => new vm.Script(hostJs, { filename: 'host.js' }));
 });
 
+test('Mermaid node label centering attrs/CSS are allowed while CSS transform stays blocked', () => {
+  const attrs = lineArray('SVG_ALLOWED_ATTR');
+  for (const attr of ['dx', 'dy', 'alignment-baseline']) {
+    assert.ok(attrs.includes(attr), 'missing Mermaid label centering attr ' + attr);
+  }
+  assert.ok(attrs.includes('transform'), 'SVG transform attribute stays allowed independently');
+  const prefix = 'l1svg-7-centering-';
+  const sanitized = api.sanitizeSvgCssDeclarations(
+    'alignment-baseline: middle; text-align: center; transform: rotate(3deg); font-weight: 600',
+    prefix,
+  );
+  assert.match(sanitized, /alignment-baseline:\s*middle/);
+  assert.match(sanitized, /text-align:\s*center/);
+  assert.match(sanitized, /font-weight:\s*600/);
+  assert.equal(/transform\s*:/i.test(sanitized), false, 'CSS transform must remain blocked for security');
+  const fallbackStart = hostCss.indexOf('.l1-mermaid svg .node text:not([text-anchor])');
+  const fallbackEnd = hostCss.indexOf('.l1-mermaid svg .flowchart-link,');
+  assert.ok(fallbackStart >= 0 && fallbackEnd > fallbackStart, 'missing Mermaid node centering fallback block');
+  const fallback = hostCss.slice(fallbackStart, fallbackEnd);
+  assert.ok(fallback.includes('.l1-diagram svg .node text:not([text-anchor])'));
+  assert.ok(fallback.includes('text-anchor: middle;'));
+  assert.ok(fallback.includes('text-align: center;'));
+  assert.ok(fallback.includes('dominant-baseline: middle;'));
+  assert.ok(fallback.includes('alignment-baseline: middle;'));
+  assert.ok(fallback.includes(':not([dominant-baseline]):not([alignment-baseline])'), 'explicit Mermaid baseline attrs must not be overridden');
+});
+
 test('Mermaid style rules preserve safe presentation properties and scope selectors', () => {
   const prefix = 'l1svg-7-mermaid-a-';
   const root = prefix + 'root';

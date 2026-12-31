@@ -173,6 +173,24 @@ def main():
         checks['table_offline_suite'] = False
         details['tableOfflineSuite'] = 'table offline suite or node executable not found'
 
+    mermaid_suite = ROOT / 'scripts' / 'test-l1-mermaid-svg-sanitize.mjs'
+    if node and mermaid_suite.exists():
+        mermaid_proc = subprocess.run([node, '--test', str(mermaid_suite)], capture_output=True, text=True, timeout=60)
+        checks['mermaid_svg_sanitize_suite'] = mermaid_proc.returncode == 0
+        details['mermaidSvgSanitizeSuite'] = (mermaid_proc.stderr or mermaid_proc.stdout).strip()[-500:]
+    else:
+        checks['mermaid_svg_sanitize_suite'] = False
+        details['mermaidSvgSanitizeSuite'] = 'mermaid sanitize suite or node executable not found'
+
+    hit_region_dpi_suite = ROOT / 'scripts' / 'test-l1-hit-region-dpi.mjs'
+    if node and hit_region_dpi_suite.exists():
+        dpi_proc = subprocess.run([node, '--test', str(hit_region_dpi_suite)], capture_output=True, text=True, timeout=30)
+        checks['hit_region_dpi_suite'] = dpi_proc.returncode == 0
+        details['hitRegionDpiSuite'] = (dpi_proc.stderr or dpi_proc.stdout).strip()[-500:]
+    else:
+        checks['hit_region_dpi_suite'] = False
+        details['hitRegionDpiSuite'] = 'hit-region DPI suite or node executable not found'
+
     js_contract_tokens = (
         "kind: 'host_ready'",
         "case 'render'",
@@ -581,6 +599,38 @@ def main():
     )
 
     collect_body = js_function_body('collectHitRegions')
+    build_hit_region_body = js_function_body('buildHitRegion')
+    svg_allowed_attr_line = next(
+        (line for line in js.splitlines() if 'const SVG_ALLOWED_ATTR = ' in line), ''
+    )
+    svg_css_start = js.find('const SVG_SAFE_CSS_PROPERTIES = new Set([')
+    svg_css_end = js.find(']);', svg_css_start)
+    svg_css_allowlist = js[svg_css_start:svg_css_end + 3] if 0 <= svg_css_start < svg_css_end else ''
+    checks['svg_mermaid_label_centering_attrs'] = all(
+        "'" + attr + "'" in svg_allowed_attr_line for attr in ('dx', 'dy', 'alignment-baseline')
+    )
+    checks['svg_mermaid_label_centering_css'] = all(
+        "'" + prop + "'" in svg_css_allowlist for prop in ('alignment-baseline', 'text-align')
+    )
+    checks['svg_css_transform_still_blocked'] = "'transform'" not in svg_css_allowlist
+    checks['mermaid_node_text_centering_fallback'] = all(token in css for token in (
+        '.l1-mermaid svg .node text:not([text-anchor])',
+        '.l1-diagram svg .node text:not([text-anchor])',
+        '.l1-mermaid svg .node text:not([dominant-baseline]):not([alignment-baseline])',
+        '.l1-diagram svg .node text:not([dominant-baseline]):not([alignment-baseline])',
+        'text-anchor: middle;',
+        'text-align: center;',
+        'dominant-baseline: middle;',
+        'alignment-baseline: middle;',
+    ))
+    checks['hit_regions_use_window_dpr_for_physical_rects'] = (
+        'const dpr = window.devicePixelRatio || 1;' in collect_body
+        and 'layoutScale(component)' not in collect_body
+        and all(token in build_hit_region_body for token in (
+            'physicalX: box.x * dpr', 'physicalY: box.y * dpr',
+            'physicalWidth: box.width * dpr', 'physicalHeight: box.height * dpr',
+        ))
+    )
     checks['spatial_edit_pointer_surface_only_when_active'] = (
         'spatial_surface' in collect_body
         and 'if (spatial.active)' in collect_body
