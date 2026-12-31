@@ -406,6 +406,31 @@ only — it has **no `SendKeyboardInput` API**, and webview2-com 0.39 exposes no
 This milestone does not route `VK_PROCESSKEY` composition and never calls
 `SetForegroundWindow` or any other focus-stealing hack.
 
+#### Spatial Ink freehand strokes (perfect-freehand)
+
+The L1 Spatial Ink surface also owns a pointer-transparent `.l1-ink-strokes` SVG layer for freehand marks. The host loads the local dependency-free `spatial_ink_freehand.mjs` adapter (vendored `steveruizok/perfect-freehand` 1.2.3, MIT) before `host_ready` and advertises `spatial_ink_freehand` in its capability list. There is no network or new dependency at runtime. The page accepts point samples as `[x, y, pressure?]`, `{x, y, pressure?}`, or pointer-event-shaped `{clientX, clientY, pressure?}` objects; coordinates are CSS page pixels like ordinary pointer events.
+
+Optional page-side message `ink_stroke` (`spatial_ink_stroke` is a tolerant alias):
+
+```json
+{
+  "kind": "ink_stroke",
+  "op": "begin",
+  "id": "ink-stroke-1",
+  "size": 10,
+  "thinning": 0.65,
+  "smoothing": 0.5,
+  "streamline": 0.5,
+  "simulatePressure": true,
+  "points": [[300, 420]]
+}
+```
+
+- `op:"begin"` creates one stroke, optionally with an id and initial point(s); `op:"append"` (aliases `move`/`delta`/`point`) appends `points`/`samples` to the active or specified `id`; `op:"finish"` (aliases `end`/`ready`) optionally appends final points and closes the cap; `op:"cancel"`/`remove` drops one stroke; `op:"clear"`/`clear_all` drops the layer. A one-shot `op:"stroke"` accepts a full point list.
+- The host reuses one `<path class="l1-ink-stroke" data-ink-stroke-id="...">` per stroke and only updates its numeric `d` attribute as samples arrive; no `innerHTML`, no new document listener, and no focus/capture claim. A dot is valid for one point; invalid coordinates are dropped; empty input yields no path.
+- `size` is the base outline diameter; `thinning` (0..1, negative allowed) amplifies pressure. With `simulatePressure:true` the vendored algorithm derives pressure from sample spacing/velocity; with explicit pressure and `simulatePressure:false` it uses the supplied 0..1 pressure. The helper also accepts `start`/`end` taper/cap options.
+- The page API mirrors the message for host tests and future pointer wiring: `window.__newtypeL1Host.spatialInk.{beginStroke, appendStroke, finishStroke, cancelStroke, clearStrokes, stroke, outline, path, state, isAvailable}`. It uses the current `.l1-ink-strokes` SVG layer (`z-index` below the spatial chrome, `pointer-events:none`) and the same APCA-aware ink color; forced-colors maps the fill to `CanvasText`. Normal typed `ink_activate`/`ink_key`/`ink_text` behavior is unchanged. `ink_deactivate`, `clear_all` and `renderAll` clear transient stroke paths so no ghost layer survives.
+
 ### 4.3 Frameless ink and free drag (issue #99)
 
 - `surfaceMode` selects how the surface blends with the host content underneath:

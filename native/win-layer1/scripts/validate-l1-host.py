@@ -46,6 +46,8 @@ def main():
         VENDOR / 'dompurify' / 'LICENSE',
         VENDOR / 'idiomorph.min.js',
         VENDOR / 'idiomorph.LICENSE',
+        VENDOR / 'perfect-freehand' / 'index.mjs',
+        VENDOR / 'perfect-freehand' / 'LICENSE',
     ]
     checks['required_files_exist'] = all(path.exists() and path.stat().st_size > 0 for path in required_files)
     missing = [str(path.relative_to(HOST)) for path in required_files if not path.exists()]
@@ -66,7 +68,7 @@ def main():
     checks['licenses_mit'] = 'MIT' in (VENDOR / 'katex' / 'LICENSE').read_text(encoding='utf-8', errors='ignore') and 'MIT' in (VENDOR / 'mermaid' / 'LICENSE').read_text(encoding='utf-8', errors='ignore')
 
     versions = json.loads((VENDOR / 'versions.json').read_text(encoding='utf-8'))
-    checks['versions_recorded'] = bool(versions.get('katex')) and bool(versions.get('mermaid')) and bool(versions.get('idiomorph'))
+    checks['versions_recorded'] = bool(versions.get('katex')) and bool(versions.get('mermaid')) and bool(versions.get('idiomorph')) and bool(versions.get('perfect_freehand'))
     details['versions'] = versions
 
     idiomorph_js = (VENDOR / 'idiomorph.min.js').read_text(encoding='utf-8')
@@ -78,6 +80,20 @@ def main():
         and 'Zero-Clause BSD' in idiomorph_license
         and versions.get('idiomorph', {}).get('license') == '0BSD'
         and versions.get('idiomorph', {}).get('version') == '0.9.0'
+    )
+
+    perfect_freehand_js = (VENDOR / 'perfect-freehand' / 'index.mjs').read_text(encoding='utf-8')
+    perfect_freehand_license = (VENDOR / 'perfect-freehand' / 'LICENSE').read_text(encoding='utf-8')
+    third_party_notices = (ROOT.parents[1] / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8')
+    checks['perfect_freehand_vendor_mit'] = (
+        'perfect-freehand v1.2.3' in perfect_freehand_js[:260]
+        and 'getStrokeOutlinePoints' in perfect_freehand_js
+        and 'MIT License' in perfect_freehand_license
+        and 'Stephen Ruiz Ltd' in perfect_freehand_license
+        and versions.get('perfect_freehand', {}).get('license') == 'MIT'
+        and versions.get('perfect_freehand', {}).get('version') == '1.2.3'
+        and '| perfect-freehand | 1.2.3 | MIT |' in third_party_notices
+        and 'vendor/perfect-freehand/LICENSE' in third_party_notices
     )
 
     font_refs = sorted(set(re.findall(r'fonts/([^)\'\"]+?\.woff2)', katex_css)))
@@ -221,6 +237,15 @@ def main():
     else:
         checks['idiomorph_streaming_suite'] = False
         details['idiomorphStreamingSuite'] = 'Idiomorph streaming suite or node executable not found'
+
+    spatial_ink_freehand_suite = ROOT / 'scripts' / 'test-l1-spatial-ink-freehand.mjs'
+    if node and spatial_ink_freehand_suite.exists():
+        spatial_ink_proc = subprocess.run([node, '--test', str(spatial_ink_freehand_suite)], capture_output=True, text=True, timeout=60)
+        checks['spatial_ink_freehand_suite'] = spatial_ink_proc.returncode == 0
+        details['spatialInkFreehandSuite'] = (spatial_ink_proc.stderr or spatial_ink_proc.stdout).strip()[-500:]
+    else:
+        checks['spatial_ink_freehand_suite'] = False
+        details['spatialInkFreehandSuite'] = 'Spatial Ink perfect-freehand suite or node executable not found'
 
     js_contract_tokens = (
         "kind: 'host_ready'",
@@ -373,6 +398,33 @@ def main():
         and 'Idiomorph' in protocol
     )
 
+    checks['spatial_ink_freehand_contract_tokens'] = (
+        all(token in js for token in (
+            "import('./spatial_ink_freehand.mjs')",
+            'createSpatialInkStrokeLayer',
+            'getSpatialInkStrokeOutline',
+            'getSpatialInkStrokePath',
+            'function inkStrokeMessage(',
+            "case 'ink_stroke':",
+            "case 'spatial_ink_stroke':",
+            'beginStroke: inkStrokeBegin',
+            'appendStroke: inkStrokeAppend',
+            'finishStroke: inkStrokeFinish',
+            "'spatial_ink_freehand'",
+            "if (typeof inkStrokeClear === 'function') inkStrokeClear();",
+        ))
+        and all(token in css for token in (
+            '.l1-ink-strokes',
+            '.l1-ink-stroke',
+            'pointer-events: none',
+            'fill: CanvasText !important;',
+        ))
+        and 'perfect-freehand' in protocol
+        and 'ink_stroke' in protocol
+        and 'thinning' in protocol
+        and 'simulatePressure' in protocol
+    )
+
     protocol_tokens = (
         'host_ready',
         'lifecycle',
@@ -394,6 +446,9 @@ def main():
         'ui_catalog',
         'newtype.ui-action',
         'Idiomorph',
+        'perfect-freehand',
+        'spatial_ink_freehand',
+        'ink_stroke',
     )
     checks['protocol_contract_complete'] = all(token in protocol for token in protocol_tokens)
     checks['protocol_documents_paint_shape'] = '"kind": "render"' in protocol and '"component"' in protocol and 'rect' in protocol
