@@ -44,7 +44,7 @@ test('#323 launcher shutdown watcher close prevents late trigger', async () => {
 test('#323 one-click installer/launcher contracts: hidden process launch, preflight, status, stop, open-settings and uninstall', () => {
   for (const file of ['scripts/start-newtype.ps1','scripts/start-newtype.cmd','scripts/install-newtype.ps1','scripts/install-newtype.cmd','scripts/lib/newtype-common.ps1','scripts/test-launcher.ps1']) assert.ok(existsSync(resolve(ROOT, file)), file);
   const common = read('scripts/lib/newtype-common.ps1');
-  for (const token of ['Node22Plus','RuntimeBuild','DaemonExe','HostIndex','WebView2Loader','WebView2Runtime','developer.microsoft.com/microsoft-edge/webview2','runtime/dist','l1-host','WebView2Loader.dll','inframe-layer1-v2','/settings']) assert.ok(common.includes(token), token);
+  for (const token of ['Node22Plus','RuntimeBuild','DaemonExe','HostIndex','WebView2Loader','WebView2Runtime','developer.microsoft.com/microsoft-edge/webview2','runtime/dist','l1-host','WebView2Loader.dll','newtype-layer1-v2','/settings']) assert.ok(common.includes(token), token);
   const start = read('scripts/start-newtype.ps1');
   for (const token of ['ValidateSet(\'start\',\'stop\',\'status\',\'open-settings\')','-WindowStyle Hidden','Start-Process -FilePath $paths.DaemonExe','Start-Process -FilePath $nodeCmd.Source','Test-NewtypeNamedPipe','Test-NewtypeSettingsHealth','INFRAME_SHUTDOWN_FILE','Send-Layer1Shutdown','layer1.shutdown','Wait-ProcessExit','no daemon/runtime process or pipe remains','already running']) assert.ok(start.includes(token), token);
   assert.ok(start.includes('http://127.0.0.1:$McpPort/settings'), 'settings URL follows the runtime MCP port');

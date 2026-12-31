@@ -22,13 +22,14 @@ pub const TRAY_AUTO_ALLOW_ALIAS: &str = "auto_allow";
 /// The canonical settings enum calls this mode full_access; the tray label says
 /// auto_allow for users and this alias is intentionally mapped to the real value.
 pub const TRAY_AUTO_ALLOW_MODE: &str = "full_access";
-pub const TRAY_TOGGLE_ACTIONS: [(u32, &str, &str); 6] = [
+pub const TRAY_TOGGLE_ACTIONS: [(u32, &str, &str); 7] = [
     (1001, "gazeEnabled", "眼动追踪  (gazeEnabled)"),
     (1002, "gazeSidecarEnabled", "眼动 sidecar  (gazeSidecarEnabled)"),
     (1003, "reflexInkEnabled", "反射墨迹  (reflexInkEnabled)"),
     (1004, "ambientTyping", "环境键入流  (ambientTyping)"),
     (1005, "ambientMouse", "环境鼠标流  (ambientMouse)"),
     (1006, "ambientClick", "环境点击流  (ambientClick)"),
+    (1007, "overlayCaptureVisible", "覆盖层截图可见  (overlayCaptureVisible)"),
 ];
 pub const TRAY_PERMISSION_ACTIONS: [(u32, &str, &str); 3] = [
     (1101, "read_only", "只读  (read_only)"),
@@ -44,6 +45,7 @@ pub struct TrayMenuState {
     pub ambient_typing: bool,
     pub ambient_mouse: bool,
     pub ambient_click: bool,
+    pub overlay_capture_visible: bool,
     pub permission_mode: String,
     pub mcp_port: u16,
     pub cli_locked_fields: Vec<String>,
@@ -55,6 +57,7 @@ impl Default for TrayMenuState {
         Self {
             gaze_enabled: true, gaze_sidecar_enabled: true, reflex_ink_enabled: true,
             ambient_typing: true, ambient_mouse: true, ambient_click: true,
+            overlay_capture_visible: false,
             permission_mode: "confirm_writes".into(), mcp_port: 39271,
             cli_locked_fields: Vec::new(), env_locked_fields: Vec::new(),
         }
@@ -70,6 +73,7 @@ impl TrayMenuState {
             "ambientTyping" => Some(self.ambient_typing),
             "ambientMouse" => Some(self.ambient_mouse),
             "ambientClick" => Some(self.ambient_click),
+            "overlayCaptureVisible" => Some(self.overlay_capture_visible),
             _ => None,
         }
     }
@@ -127,6 +131,7 @@ pub fn parse_api_settings_json(raw: &str) -> Option<TrayMenuState> {
     state.ambient_typing = flag_setting(settings, "ambientTyping", true);
     state.ambient_mouse = flag_setting(settings, "ambientMouse", true);
     state.ambient_click = flag_setting(settings, "ambientClick", true);
+    state.overlay_capture_visible = flag_setting(settings, "overlayCaptureVisible", false);
     state.permission_mode = settings.get("permissionMode").and_then(Value::as_str)
         .unwrap_or("confirm_writes").to_string();
     state.mcp_port = root.get("mcpPort").and_then(Value::as_u64)
@@ -146,6 +151,7 @@ pub fn parse_settings_file_json(raw: &str) -> Option<TrayMenuState> {
     state.ambient_typing = flag_setting(&Value::Object(obj.clone()), "ambientTyping", true);
     state.ambient_mouse = flag_setting(&Value::Object(obj.clone()), "ambientMouse", true);
     state.ambient_click = flag_setting(&Value::Object(obj.clone()), "ambientClick", true);
+    state.overlay_capture_visible = flag_setting(&Value::Object(obj.clone()), "overlayCaptureVisible", false);
     state.permission_mode = obj.get("permissionMode").and_then(Value::as_str)
         .unwrap_or("confirm_writes").to_string();
     state.mcp_port = obj.get("mcpPort").and_then(Value::as_u64)
@@ -177,6 +183,7 @@ pub fn settings_object_for_state(state: &TrayMenuState) -> Value {
         "ambientTyping": state.ambient_typing,
         "ambientMouse": state.ambient_mouse,
         "ambientClick": state.ambient_click,
+        "overlayCaptureVisible": state.overlay_capture_visible,
         "permissionMode": state.permission_mode,
         "mcpPort": state.mcp_port,
     })
@@ -478,12 +485,14 @@ mod tests {
         assert_eq!(TRAY_AUTO_ALLOW_ALIAS, "auto_allow");
         assert_eq!(permission_mode_for_command(1103), Some("full_access"));
         assert_eq!(toggle_key_for_command(1001), Some("gazeEnabled"));
+        assert_eq!(toggle_key_for_command(1007), Some("overlayCaptureVisible"));
         assert_eq!(toggle_key_for_command(9999), None);
         assert!(tray_action_from_command(TRAY_ACTION_OPEN_SETTINGS).is_some());
         assert!(tray_action_from_command(TRAY_ACTION_EXIT).is_some());
         assert!(tray_action_from_command(9999).is_none());
         let state = TrayMenuState::default();
         assert_eq!(tray_action_patch(&state, 1001), Some(serde_json::json!({"gazeEnabled": false})));
+        assert_eq!(tray_action_patch(&state, 1007), Some(serde_json::json!({"overlayCaptureVisible": true})));
         assert_eq!(tray_action_patch(&state, 1103), Some(serde_json::json!({"permissionMode": "full_access"})));
         assert_eq!(tray_action_patch(&state, TRAY_ACTION_EXIT), None);
     }
@@ -493,6 +502,7 @@ mod tests {
         let state = api_state();
         assert!(!state.gaze_enabled); assert!(state.reflex_ink_enabled == false);
         assert_eq!(state.permission_mode, "full_access"); assert_eq!(state.mcp_port, 41234);
+        assert_eq!(state.overlay_capture_visible, false, "missing API field is fail-closed");
         assert!(state.permission_locked());
         assert!(state.field_locked("ambientTyping"));
         assert_eq!(tray_action_patch(&state, 1101), None, "CLI lock is not writable");
@@ -501,6 +511,7 @@ mod tests {
         assert_eq!(parse_api_settings_json("not json"), None);
         assert!(parse_api_settings_json("{}").is_none(), "missing settings object is rejected");
         assert_eq!(TrayMenuState::default().mcp_port, 39271);
+        assert_eq!(TrayMenuState::default().overlay_capture_visible, false);
     }
 
     #[test]

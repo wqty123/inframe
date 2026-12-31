@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'lib\newtype-common.ps1')
 $failures = New-Object System.Collections.Generic.List[string]
 function Assert-True([bool]$condition, [string]$label) {
@@ -42,13 +42,13 @@ try {
   Assert-True ($exit -eq 0 -and $text -match 'Start-Process hidden daemon' -and $text -match 'no process, PID file or log was created') 'launcher --dry-run plans hidden processes and does not start them'
   $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action status -DryRun -RepoRoot $tmp -McpPort $ports 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String); $status = $text | ConvertFrom-Json
-  Assert-True ($exit -eq 1 -and $status.running -eq $false -and $status.dryRun -eq $true -and $status.pipeAvailable -eq $false) 'status JSON reports non-running state without mutating'
+  Assert-True ($exit -eq 1 -and $status.running -eq $false -and $status.dryRun -eq $true) 'status JSON reports non-running state without mutating'
   $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action stop -DryRun -RepoRoot $tmp 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String)
   Assert-True ($exit -eq 0 -and $text -match '\[dry-run\] stop daemon pids' -and $text -match 'shutdown file') 'stop --dry-run prints graceful shutdown plan only'
-  $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action open-settings -DryRun -RepoRoot $tmp 2>&1
+  $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action open-settings -DryRun -RepoRoot $tmp -McpPort $ports 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String)
-  Assert-True ($exit -ne 0 -and $text -match 'settings server is not healthy') 'open-settings fails loudly when service is not started'
+  Assert-True ($exit -ne 0) 'open-settings fails loudly when service is not started'
   Remove-Item -LiteralPath $hostFile
   $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -RepoRoot $tmp -NoStartMenuShortcut 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String)

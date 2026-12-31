@@ -20,6 +20,7 @@ export const NEWTYPE_SETTINGS_ENV_KEYS = {
   ambientTyping: 'NEWTYPE_AMBIENT_TYPING',
   ambientMouse: 'NEWTYPE_AMBIENT_MOUSE',
   ambientClick: 'NEWTYPE_AMBIENT_CLICK',
+  overlayCaptureVisible: 'NEWTYPE_OVERLAY_CAPTURE_VISIBLE',
   permissionMode: 'NEWTYPE_PERMISSION_MODE',
   httpPort: 'NEWTYPE_MCP_PORT',
 } as const;
@@ -31,6 +32,7 @@ export const NEWTYPE_SETTINGS_KEYS = [
   'ambientTyping',
   'ambientMouse',
   'ambientClick',
+  'overlayCaptureVisible',
   'permissionMode',
 ] as const;
 
@@ -70,6 +72,8 @@ export interface NewtypeWritableSettings {
   readonly ambientTyping: boolean;
   readonly ambientMouse: boolean;
   readonly ambientClick: boolean;
+  /** Opt-in capture visibility; fail-closed false hides overlay in screenshots. */
+  readonly overlayCaptureVisible: boolean;
   readonly permissionMode: NewtypePermissionMode;
 }
 
@@ -86,6 +90,7 @@ export const DEFAULT_NEWTYPE_SETTINGS: NewtypeWritableSettings = Object.freeze({
   ambientTyping: true,
   ambientMouse: true,
   ambientClick: true,
+  overlayCaptureVisible: false,
   permissionMode: 'confirm_writes' as const,
 });
 
@@ -146,6 +151,8 @@ const persistedSettingsSchema = z.object({
   ambientTyping: z.boolean(),
   ambientMouse: z.boolean(),
   ambientClick: z.boolean(),
+  // Optional for backward compatibility with existing settings files; default false.
+  overlayCaptureVisible: z.boolean().default(false),
   permissionMode: permissionModeSchema,
   // Optional to keep existing settings files readable; newly written files include it.
   mcpPort: z.number().int().min(1).max(65535).optional(),
@@ -158,6 +165,7 @@ const rawSettingsPatchSchema = z.object({
   ambientTyping: z.boolean().optional(),
   ambientMouse: z.boolean().optional(),
   ambientClick: z.boolean().optional(),
+  overlayCaptureVisible: z.boolean().optional(),
   permissionMode: permissionModeSchema.optional(),
   mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();

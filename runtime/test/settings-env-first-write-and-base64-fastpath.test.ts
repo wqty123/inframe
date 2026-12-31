@@ -74,6 +74,7 @@ test('first write with envPriority=default preserves unrelated env defaults and 
       ambientTyping: false,
       ambientMouse: false,
       ambientClick: true,
+      overlayCaptureVisible: false,
       permissionMode: 'read_only',
     });
     assert.deepEqual(updated.restartRequiredFields, ['ambientTyping'],

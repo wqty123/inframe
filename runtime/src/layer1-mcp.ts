@@ -437,6 +437,15 @@ export async function startLayer1McpRuntime(
         } catch (error) {
           console.warn(`[layer1-mcp] ambientTyping hot-apply failed (enabled=${enabled}); ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
         }
+      } else if (key === 'overlayCaptureVisible') {
+        const enabled = event.next.settings.overlayCaptureVisible;
+        try {
+          const status = await client.setOverlayCaptureVisible(enabled);
+          if (status === enabled) applied.push(key);
+          else console.warn(`[layer1-mcp] overlayCaptureVisible hot-apply failed (enabled=${enabled}); Layer 1 unavailable or rejected the change; restartRequired stays true`);
+        } catch (error) {
+          console.warn(`[layer1-mcp] overlayCaptureVisible hot-apply failed (enabled=${enabled}); ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
+        }
       } else if (key === 'permissionMode') {
         runtime.executor.setPermissionMode(event.next.settings.permissionMode);
         applied.push(key);
@@ -462,6 +471,14 @@ export async function startLayer1McpRuntime(
       }
     } catch (error) {
       console.warn(`[layer1-mcp] ambientTyping initial sync failed (enabled=${initialSettings.ambientTyping}); ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      const initialCapture = await client.setOverlayCaptureVisible(initialSettings.overlayCaptureVisible);
+      if (initialCapture !== initialSettings.overlayCaptureVisible) {
+        console.warn(`[layer1-mcp] overlayCaptureVisible initial sync failed (enabled=${initialSettings.overlayCaptureVisible}); Layer 1 unavailable or rejected the setting`);
+      }
+    } catch (error) {
+      console.warn(`[layer1-mcp] overlayCaptureVisible initial sync failed (enabled=${initialSettings.overlayCaptureVisible}); ${error instanceof Error ? error.message : String(error)}`);
     }
     connector.startPolling();
 

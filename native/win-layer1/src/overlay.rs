@@ -1136,6 +1136,8 @@ pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> 
     ) -> Option<&'static str> {
         if matches!(kind, Some(OverlayPatchKind::Quiz)) || quiz { return Some("quiz"); }
         if matches!(kind, Some(OverlayPatchKind::Diagram)) || diagram { return Some("diagram"); }
+        if matches!(kind, Some(OverlayPatchKind::Math)) { return Some("math"); }
+        if matches!(kind, Some(OverlayPatchKind::Katex)) { return Some("katex"); }
         if quiz_deck { return Some("quiz_deck"); }
         if chart { return Some("chart"); }
         if table { return Some("table"); }
@@ -1161,6 +1163,8 @@ pub fn l1_required_component_label(op: &PaintOperation) -> Option<&'static str> 
 fn rich_component_label_for_patch(patch: &OverlayPatch) -> Option<&'static str> {
     if matches!(patch.kind, OverlayPatchKind::Quiz) || patch.quiz.is_some() { return Some("quiz"); }
     if matches!(patch.kind, OverlayPatchKind::Diagram) || patch.diagram.is_some() { return Some("diagram"); }
+    if patch.kind == OverlayPatchKind::Math { return Some("math"); }
+    if patch.kind == OverlayPatchKind::Katex { return Some("katex"); }
     if patch.quiz_deck.is_some() { return Some("quiz_deck"); }
     if patch.chart.is_some() { return Some("chart"); }
     if patch.table.is_some() { return Some("table"); }
@@ -2288,6 +2292,39 @@ mod tests {
         assert_eq!(rich_component_label_for_patch(&patches[1]), Some("diagram"));
     }
 
+    #[test]
+    fn direct_math_and_katex_kinds_are_l1_only_without_diagram_wrapper() {
+        for (kind, label) in [("math", "math"), ("katex", "katex")] {
+            let op: PaintOperation = serde_json::from_value(serde_json::json!({
+                "op": "upsert", "id": format!("{kind}-1"),
+                "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+                "kind": kind, "content": "x^2"
+            })).unwrap();
+            assert_eq!(l1_required_component_label(&op), Some(label));
+            let mut patches = Vec::new();
+            apply_patch_operation(&mut patches, op);
+            assert_eq!(rich_component_label_for_patch(&patches[0]), Some(label));
+        }
+        let diagram_without_content: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "diagram-no-content",
+            "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "diagram", "diagram": {"format": "katex", "content": "x^2"}
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&diagram_without_content), Some("diagram"));
+        let math_without_content: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "math-no-content",
+            "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "kind": "math"
+        })).unwrap();
+        assert_eq!(l1_required_component_label(&math_without_content), Some("math"));
+
+        assert_eq!(overlay_capture_visible_from_env(None), false);
+        assert_eq!(overlay_capture_visible_from_env(Some("")), false);
+        assert_eq!(overlay_capture_visible_from_env(Some("0")), false);
+        assert_eq!(overlay_capture_visible_from_env(Some("true")), true);
+        assert_eq!(overlay_capture_visible_from_env(Some(" YES ")), true);
+    }
+
     #[cfg(windows)]
     #[test]
     fn rich_component_gate_reports_host_unavailable_path_and_reason_instead_of_falling_back() {
@@ -2317,7 +2354,7 @@ mod tests {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -2343,7 +2380,7 @@ mod platform {
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         GWL_EXSTYLE, WS_EX_TRANSPARENT,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
         WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
@@ -2357,6 +2394,9 @@ mod platform {
     /// that hwnd; accepting it caused an unbounded refresh -> SetWindowRgn loop
     /// (~800-1500 region rebuilds/sec, ~90% one core on an idle desktop).
     static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// Fail-closed capture visibility. WDA_EXCLUDEFROMCAPTURE unless explicitly toggled.
+    static OVERLAY_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(false);
+    pub fn overlay_capture_visible() -> bool { OVERLAY_CAPTURE_VISIBLE.load(Ordering::SeqCst) }
 
     // Round86 opt-in overlay-repaint diagnostics (NEWTYPE_OVERLAY_DIAG=1).
     static DIAG_EVENT_FOREGROUND: AtomicU64 = AtomicU64::new(0);
@@ -2608,6 +2648,7 @@ mod platform {
             OverlayPatchKind::Glint => [255, 235, 80],
             OverlayPatchKind::Quiz => [120, 200, 255],
             OverlayPatchKind::Diagram => [180, 160, 255],
+            OverlayPatchKind::Math | OverlayPatchKind::Katex => [180, 160, 255],
         };
         let style = patch.style.as_ref();
         let accent = style.and_then(|st| st.accent_rgb).unwrap_or(fallback);
@@ -2615,7 +2656,7 @@ mod platform {
         // background floods the screen with saturated opaque rectangles that violate the
         // background-integration requirement. The accent is for edges/highlights.
         let background_fallback = match patch.kind {
-            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => [22, 26, 34],
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex => [22, 26, 34],
             _ => fallback,
         };
         let background = style.and_then(|st| st.background_rgb).unwrap_or(background_fallback);
@@ -2687,7 +2728,7 @@ mod platform {
                     composite_text_mask(surface, patch, &rect, text_color, opacity);
                 }
             }
-            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex => {
                 let radius = (rect.bottom - rect.top).clamp(8, 24);
                 surface.rounded_rect(&rect, radius, background, opacity);
                 // Text coverage comes from a GDI-rendered white-on-black scratch mask so
@@ -3086,7 +3127,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
-            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex => {
                 // L1-only rich components never render a silent L0 fallback here.
                 // The IPC rich-component gate returns an explicit error when the host is not live.
             }
@@ -3294,7 +3335,7 @@ mod platform {
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
-            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram => {
+            OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex => {
                 // L1-only rich components never render a silent L0 fallback here.
                 // The IPC rich-component gate returns an explicit error when the host is not live.
             }
@@ -3914,6 +3955,8 @@ mod platform {
     pub enum OverlayCommand {
         Apply(Box<PaintOperation>, Option<ImagePayload>),
         CancelEphemeral,
+        /// Applied on the overlay thread; reply carries the SetWindowDisplayAffinity result.
+        SetCaptureVisible { visible: bool, reply: mpsc::Sender<Result<(), String>> },
         Shutdown,
     }
 
@@ -4012,6 +4055,16 @@ mod platform {
 
         pub fn cancel_ephemeral(&self) -> Result<(), String> {
             self.sender.send(OverlayCommand::CancelEphemeral)
+        }
+
+        /// Hot-toggle SetWindowDisplayAffinity on the overlay thread, synchronously acked.
+        pub fn set_capture_visible(&self, visible: bool) -> Result<(), String> {
+            let (reply, rx) = mpsc::channel();
+            self.sender.send(OverlayCommand::SetCaptureVisible { visible, reply })?;
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(_) => Err("overlay capture visibility update timed out".to_string()),
+            }
         }
 
         pub fn command_sender(&self) -> OverlayCommandSender {
@@ -4174,6 +4227,16 @@ mod platform {
                         }
                         region_dirty = true;
                     }
+                    OverlayCommand::SetCaptureVisible { visible, reply } => {
+                        let hwnd = HWND(OVERLAY_HWND.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+                        let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+                        let result = unsafe { SetWindowDisplayAffinity(hwnd, affinity) }
+                            .map_err(|err| format!("SetWindowDisplayAffinity failed: {err}"));
+                        if result.is_ok() {
+                            OVERLAY_CAPTURE_VISIBLE.store(visible, Ordering::SeqCst);
+                        }
+                        let _ = reply.send(result);
+                    }
                     OverlayCommand::CancelEphemeral => {
                         if let Some(state) = unsafe { state_ptr.as_ref() } {
                             let mut patches = state
@@ -4262,6 +4325,7 @@ mod platform {
         }
         thread_id.store(0, Ordering::SeqCst);
         OVERLAY_HWND.store(0, Ordering::SeqCst);
+        OVERLAY_CAPTURE_VISIBLE.store(false, Ordering::SeqCst);
         OVERLAY_THREAD_ID.store(0, Ordering::SeqCst);
         Ok(())
     }
@@ -4384,21 +4448,16 @@ mod platform {
             // UpdateLayeredWindow call fails with ERROR_INVALID_PARAMETER until the
             // layering style bit is cleared and set again. Transparency is applied
             // per-present through UpdateLayeredWindow(ULW_COLORKEY) instead.
-            // Build guard (issue #65 P1): the capture-visible escape hatch exists only
-            // for validation harnesses. In release builds the env var is ignored so a
-            // misconfigured host can never silently strip content protection.
+            // Fail-closed default: WDA_EXCLUDEFROMCAPTURE. Debug harnesses may opt in
+            // via env; all builds can hot-toggle through OverlayCommand::SetCaptureVisible.
             #[cfg(debug_assertions)]
-            let capture_visible = std::env::var("NEWTYPE_OVERLAY_CAPTURE_VISIBLE")
-                .ok()
-                .is_some_and(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                });
+            let initial_capture_visible = super::overlay_capture_visible_from_env(
+                std::env::var("NEWTYPE_OVERLAY_CAPTURE_VISIBLE").ok().as_deref(),
+            );
             #[cfg(not(debug_assertions))]
-            let capture_visible = false;
-            if !capture_visible {
+            let initial_capture_visible = false;
+            OVERLAY_CAPTURE_VISIBLE.store(initial_capture_visible, Ordering::SeqCst);
+            if !initial_capture_visible {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
                     .map_err(|err| format!("WDA_EXCLUDEFROMCAPTURE failed closed: {err}"))?;
             }
@@ -5538,7 +5597,16 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub use platform::{platform_request_repaint, OverlayCommand, OverlayCommandSender, OverlayHandle};
+pub use platform::{overlay_capture_visible, platform_request_repaint, OverlayCommand, OverlayCommandSender, OverlayHandle};
+
+/// Parse the explicit startup escape hatch. Only truey values enable capture visibility;
+/// absent/unknown values fail closed to WDA_EXCLUDEFROMCAPTURE.
+pub fn overlay_capture_visible_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+#[cfg(not(windows))]
+pub fn overlay_capture_visible() -> bool { false }
 
 #[cfg(not(windows))]
 pub struct OverlayHandle;
@@ -5558,6 +5626,10 @@ impl OverlayHandle {
         _op: PaintOperation,
         _image_payload: Option<ImagePayload>,
     ) -> Result<(), String> {
+        Err("win-layer1 overlay is only available on Windows".into())
+    }
+
+    pub fn set_capture_visible(&self, _visible: bool) -> Result<(), String> {
         Err("win-layer1 overlay is only available on Windows".into())
     }
 

@@ -2,7 +2,7 @@ import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, UiEvent } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, SpotlightFreeMargin, UiEvent } from './types.js';
 import type { PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 import {
@@ -628,6 +628,26 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     return (await this.call('layer1.ai.status', {})) as NativeAiStatus;
   }
 
+  /** Live capture-visibility toggle; invalid input/transport failures fail closed to null. */
+  async setOverlayCaptureVisible(enabled: unknown): Promise<boolean | null> {
+    if (typeof enabled !== 'boolean') return null;
+    try {
+      const result = await this.call('layer1.overlayCaptureVisible.setEnabled', { enabled });
+      return result !== null && typeof result === 'object' && typeof (result as { enabled?: unknown }).enabled === 'boolean'
+        ? (result as { enabled: boolean }).enabled
+        : null;
+    } catch { return null; }
+  }
+
+  async getOverlayCaptureVisible(): Promise<boolean | null> {
+    try {
+      const result = await this.call('layer1.overlayCaptureVisible.status', {});
+      return result !== null && typeof result === 'object' && typeof (result as { enabled?: unknown }).enabled === 'boolean'
+        ? (result as { enabled: boolean }).enabled
+        : null;
+    } catch { return null; }
+  }
+
   /** Ground-truth monitor topology for multi-monitor coordinate clipping (issue #106/#116). */
   async monitors(): Promise<NativeMonitorTopology> {
     return (await this.call('layer1.monitors', {})) as NativeMonitorTopology;
@@ -1193,6 +1213,87 @@ export async function chooseWhitespaceRect(
     width: size.width,
     height: size.height,
   };
+}
+
+export interface AutoPlacementRequest {
+  /** Existing explicit rect (if any) is a preference anchor, never immutable. */
+  readonly preferredRect?: Rect;
+  readonly anchorRect?: Rect;
+  readonly size: { readonly width: number; readonly height: number };
+  readonly screen?: Rect;
+  readonly freeMargins?: readonly SpotlightFreeMargin[];
+  readonly occupiedRects: readonly Rect[];
+  readonly gap?: number;
+}
+
+export interface AutoPlacementChoice {
+  readonly rect: Rect;
+  readonly source: 'free-margin' | 'whitespace' | 'fallback-corner';
+  readonly overlapArea: number;
+}
+
+function rectOverlapArea(a: Rect, b: Rect): number {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function clampAutoRect(rect: Rect, screen: Rect | undefined, padding: number): Rect {
+  if (!screen) return rect;
+  const x = Math.max(screen.x + padding, Math.min(rect.x, screen.x + Math.max(0, screen.width - rect.width - padding)));
+  const y = Math.max(screen.y + padding, Math.min(rect.y, screen.y + Math.max(0, screen.height - rect.height - padding)));
+  return { x: Math.round(x), y: Math.round(y), width: rect.width, height: rect.height };
+}
+
+/**
+ * Choose a full-screen empty-space placement for opt-in newtype.paint placement="auto".
+ * Free margins from computeFreeMargins come first; chooseWhitespaceRect explores the four
+ * sides of the preferred anchor; four screen corners are the final bounded fallback.
+ * Active overlays and occupied window/content rects all participate in the overlap score.
+ */
+export async function chooseAutoPlacementRect(request: AutoPlacementRequest): Promise<AutoPlacementChoice> {
+  const size = { width: Math.max(1, Math.round(request.size.width)), height: Math.max(1, Math.round(request.size.height)) };
+  const gap = request.gap ?? 12;
+  const padding = 16;
+  const occupied = request.occupiedRects.filter((rect) => rect.width > 0 && rect.height > 0);
+  const anchor = request.preferredRect ?? request.anchorRect;
+  let screen = request.screen && request.screen.width > 0 && request.screen.height > 0 ? request.screen : undefined;
+  if (!screen) {
+    const boxes = [...occupied, ...(anchor ? [anchor] : [])];
+    if (boxes.length > 0) {
+      const left = Math.min(...boxes.map((b) => b.x), anchor?.x ?? Infinity);
+      const top = Math.min(...boxes.map((b) => b.y), anchor?.y ?? Infinity);
+      const right = Math.max(...boxes.map((b) => b.x + b.width), anchor ? anchor.x + anchor.width : -Infinity);
+      const bottom = Math.max(...boxes.map((b) => b.y + b.height), anchor ? anchor.y + anchor.height : -Infinity);
+      screen = { x: Number.isFinite(left) ? left : 0, y: Number.isFinite(top) ? top : 0, width: Math.max(size.width, right - left), height: Math.max(size.height, bottom - top) };
+    } else screen = { x: 0, y: 0, width: 1920, height: 1080 };
+  }
+  const obstacles = [...occupied, ...(anchor ? [anchor] : [])];
+  const overlap = (rect: Rect): number => obstacles.reduce((total, box) => total + rectOverlapArea(rect, box), 0);
+  const choices: AutoPlacementChoice[] = [];
+  for (const margin of request.freeMargins ?? []) {
+    if (margin.width < size.width + padding * 2 || margin.height < size.height) continue;
+    const x = margin.side === 'left' ? margin.x + padding : margin.x + margin.width - size.width - padding;
+    const y = margin.y + Math.max(padding, Math.min(margin.height - size.height, (anchor ? anchor.y + anchor.height / 2 - size.height / 2 : margin.height / 2 - size.height / 2)));
+    const rect = clampAutoRect({ x: Math.round(x), y: Math.round(y), ...size }, screen, padding);
+    choices.push({ rect, source: 'free-margin', overlapArea: overlap(rect) });
+  }
+  const anchorRect = anchor ?? { x: screen.x + screen.width / 2, y: screen.y + screen.height / 2, width: 1, height: 1 };
+  const whitespace = await chooseWhitespaceRect(anchorRect, size, obstacles, { width: screen.width, height: screen.height, originX: screen.x, originY: screen.y }, gap);
+  choices.push({ rect: whitespace, source: 'whitespace', overlapArea: overlap(whitespace) });
+  const corners = [
+    { x: screen.x + padding, y: screen.y + padding },
+    { x: screen.x + screen.width - size.width - padding, y: screen.y + padding },
+    { x: screen.x + padding, y: screen.y + screen.height - size.height - padding },
+    { x: screen.x + screen.width - size.width - padding, y: screen.y + screen.height - size.height - padding },
+  ];
+  for (const corner of corners) {
+    const rect = clampAutoRect({ x: corner.x, y: corner.y, ...size }, screen, padding);
+    choices.push({ rect, source: 'fallback-corner', overlapArea: overlap(rect) });
+  }
+  const priority: Record<AutoPlacementChoice['source'], number> = { 'free-margin': 0, whitespace: 1, 'fallback-corner': 2 };
+  choices.sort((a, b) => a.overlapArea - b.overlapArea || priority[a.source] - priority[b.source]);
+  return choices[0]!;
 }
 
 export function adaptiveOverlayStyle(paperRgb: RgbTuple): {

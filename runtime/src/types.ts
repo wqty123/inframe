@@ -156,6 +156,8 @@ export interface ObserveRequest {
   readonly fileAnchor?: import('./file-anchor-store.js').FileAnchorReference;
   /** #156/#237: opt-in latest committed developer annotation bundle readout. */
   readonly includeDeveloperAnnotation?: boolean;
+  /** Opt-in compact safe/free-region hints for paint placement="auto"; absent from default spotlight budget. */
+  readonly includePlacementHints?: boolean;
 }
 
 export type ObserveViewMode = 'spotlight' | 'delta' | 'full';
@@ -306,6 +308,15 @@ export interface SpotlightFreeMargin {
   readonly height: number;
   /** Mirrors `width` (gutter width in pixels). */
   readonly px: number;
+}
+
+/** Compact safe/free-region hints for opt-in newtype.paint placement="auto". */
+export interface PlacementHints {
+  readonly windowBox?: Rect;
+  readonly screen?: Rect;
+  readonly freeMargins: readonly SpotlightFreeMargin[];
+  readonly occupiedRects: readonly Rect[];
+  readonly overlayRects: readonly Rect[];
 }
 
 /** Parafovea window skeleton (document URI/page are only present when runtime has them). */
@@ -511,6 +522,8 @@ export interface ObserveResult {
   readonly speculativeContext?: SpeculativeLocalContext;
   /** Prompt-injection boundary for UIA/OCR/screen text (issue #114 Phase 2). */
   readonly untrustedScreenContent?: UntrustedScreenContent;
+  /** Full view only: compact safe/free-region hints used by newtype.paint placement="auto". */
+  readonly placementHints?: PlacementHints;
   /** Native showDiff metadata when requested; absent for non-diff observes. */
   readonly diff?: ObserveDiffMeta;
   /** Native UiaDiff delta payload (showDiff); uia is empty when this is present. */
@@ -749,7 +762,13 @@ export interface PaintDiagramStreamFields {
 
 interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly rect: Rect;
-  readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz';
+  readonly kind: 'text' | 'callout' | 'outline' | 'image_patch' | 'glint' | 'diagram' | 'quiz' | 'math' | 'katex';
+  /** Direct L1 KaTeX source shorthand for kind=math/katex (content remains the legacy source). */
+  readonly math?: string;
+  /** Opt-in automatic placement: omit rect and provide width/height (or reuse rect as a preferred anchor). */
+  readonly placement?: 'auto';
+  readonly width?: number;
+  readonly height?: number;
   readonly content: string;
   readonly zIndex?: number;
   readonly ttlMs?: number;

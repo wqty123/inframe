@@ -342,7 +342,7 @@ enum VirtualTileRejection {
 }
 
 fn virtual_tile_has_rich_content(patch: &OverlayPatch) -> bool {
-    matches!(patch.kind, OverlayPatchKind::Quiz | OverlayPatchKind::Diagram)
+    matches!(patch.kind, OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex)
         || patch.quiz.is_some()
         || patch.diagram.is_some()
         || patch.quiz_deck.is_some()
