@@ -2466,8 +2466,17 @@ impl DcompPipeline {
         unsafe {
             // Pure translation fast path (issue #84): identical surface identity →
             // just move the visual and commit — zero offscreen renders, zero
-            // presents, 120Hz gaze tracking for free.
-            if self.glint_surface_key == Some(surface_key) && self.glint_swapchain.is_some() {
+            // presents, 120Hz gaze tracking for free. It is valid ONLY while
+            // glint_frame_key says the swapchain content is still mounted:
+            // glint_frame_end() clears glint_frame_key and SetContent(None) when
+            // the glint hides, while deliberately keeping glint_surface_key/swchain
+            // for reuse. Without this guard the next same-size calibration point
+            // would move a content-less visual and stay invisible forever.
+            if glint_translation_fast_path_allowed(
+                self.glint_frame_key.is_some(),
+                self.glint_surface_key == Some(surface_key),
+                self.glint_swapchain.is_some(),
+            ) {
                 if let Err(e) = glint_visual.SetOffsetX2(x - spread as f32) {
                     tracing::warn!("glint visual: SetOffsetX2 failed: {e}");
                 }
@@ -3483,6 +3492,17 @@ pub fn rectf(left: i32, top: i32, right: i32, bottom: i32) -> D2D_RECT_F {
     }
 }
 
+/// The glint translation shortcut only moves already-mounted swapchain content.
+/// `glint_frame_end()` clears content/frame key while keeping surface key+swapchain for
+/// reuse, so frame-key presence is the invariant that forces the slow reattach path.
+fn glint_translation_fast_path_allowed(
+    has_live_frame_key: bool,
+    surface_key_matches: bool,
+    swapchain_present: bool,
+) -> bool {
+    has_live_frame_key && surface_key_matches && swapchain_present
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4308,6 +4328,18 @@ mod tests {
         assert!(!planner3.is_routed(id3));
         assert_eq!(executor3.pending_retire_len(), 1);
         assert_eq!(executor3.counters().fallback_blocked, 1);
+    }
+
+    #[test]
+    fn glint_translation_fast_path_requires_mounted_frame_after_hide() {
+        // A hidden glint clears SetContent(None) + glint_frame_key but leaves
+        // glint_surface_key and glint_swapchain parked for reuse. The next same-size
+        // calibration point must not take the move-only fast path in that state.
+        assert!(glint_translation_fast_path_allowed(true, true, true));
+        assert!(!glint_translation_fast_path_allowed(false, true, true));
+        assert!(!glint_translation_fast_path_allowed(true, false, true));
+        assert!(!glint_translation_fast_path_allowed(true, true, false));
+        assert!(!glint_translation_fast_path_allowed(true, false, false));
     }
 
 }
