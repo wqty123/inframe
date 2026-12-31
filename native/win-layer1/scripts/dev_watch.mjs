@@ -34,7 +34,7 @@ export const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..', '..');
 export const DEV_PIPE_NAME = '\\\\.\\pipe\\newtype-layer1-v2';
 export const DEV_RELOAD_KIND = 'newtype.dev.reload';
 export const DEFAULT_DEVTOOLS_PORT = 9333;
-export const DEFAULT_CARGO_TARGET_DIR = 'D:\\newtype-cache\\cargo-target';
+export const DEFAULT_CARGO_TARGET_DIR = getEnvValue(process.env, 'CARGO_TARGET_DIR') || path.join(REPO_ROOT, 'native', 'win-layer1', 'target');
 export const DEFAULT_DEV_EXE = path.join(DEFAULT_CARGO_TARGET_DIR, 'debug', 'win-layer1.exe');
 export const DEFAULT_SOURCE_DIR = path.join(REPO_ROOT, 'native', 'win-layer1', 'assets', 'l1-host');
 export const DEFAULT_TARGET_ASSETS_DIR = path.join(DEFAULT_CARGO_TARGET_DIR, 'debug', 'assets', 'l1-host');
@@ -44,7 +44,9 @@ export const DEFAULT_RELOAD_TIMEOUT_MS = 1500;
 export const DEFAULT_READY_TIMEOUT_MS = 20000;
 export const DEFAULT_STOP_TIMEOUT_MS = 10000;
 export const DEFAULT_STATE_FILE = path.join(os.tmpdir(), 'newtype-dev-watch-s2.json');
-export const PROTECTED_PIDS = Object.freeze([40612, 14716, 41480]);
+/** No machine-specific PIDs are protected by default; supply --protect-pid or NEWTYPE_DEV_PROTECT_PIDS. */
+export const PROTECTED_PIDS = Object.freeze([]);
+/** Default protected port remains 39272; override with --protect-port or NEWTYPE_DEV_PROTECT_PORTS. */
 export const PROTECTED_PORTS = Object.freeze([39272]);
 
 const IGNORED_ASSET_RE = /(?:^|[\\/])(?:\.DS_Store|Thumbs\.db|desktop\.ini)$|(?:\.tmp|\.swp|~)$/i;
@@ -173,6 +175,26 @@ export function getEnvValue(env, name) {
   return key === undefined ? undefined : env[key];
 }
 
+export function defaultCargoTargetDir(env = process.env) {
+  return getEnvValue(env, 'CARGO_TARGET_DIR') || path.join(REPO_ROOT, 'native', 'win-layer1', 'target');
+}
+
+/** Parse repeatable/comma-separated positive integer IDs/ports for protective options. */
+export function parsePositiveIntegerList(raw, label = 'id') {
+  if (raw === undefined || raw === null) return [];
+  const out = [];
+  const seen = new Set();
+  for (const part of String(raw).split(/[\s,]+/)) {
+    if (!part) continue;
+    const value = Number(part);
+    if (!Number.isInteger(value) || value <= 0) throw new Error('invalid ' + label + ': ' + part);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
 export function findMingwBin(env = process.env) {
   const pathValue = getEnvValue(env, 'PATH') || '';
   const entries = pathValue.split(';').map((entry) => entry.trim().replace(/^"|"$/g, '')).filter(Boolean);
@@ -204,7 +226,7 @@ export function buildDevBuildEnv(baseEnv = process.env, options = {}) {
     const rest = current.split(';').map((entry) => entry.trim()).filter((entry) => entry && path.win32.normalize(entry).toLowerCase() !== path.win32.normalize(mingwBin).toLowerCase());
     env[pathKey] = [mingwBin, ...rest].join(';');
   }
-  env.CARGO_TARGET_DIR = options.targetDir ?? env.CARGO_TARGET_DIR ?? DEFAULT_CARGO_TARGET_DIR;
+  env.CARGO_TARGET_DIR = options.targetDir ?? getEnvValue(env, 'CARGO_TARGET_DIR') ?? DEFAULT_CARGO_TARGET_DIR;
   env.CARGO_BUILD_JOBS = '1';
   env.CARGO_PROFILE_DEV_DEBUG = '0';
   env.CARGO_INCREMENTAL = '1';
@@ -483,11 +505,15 @@ export async function reloadHostAssets(options = {}) {
   return { ...pipeResult, ...(transport === 'auto' && cdpError ? { cdpError } : {}), totalElapsedMs: now() - started };
 }
 
-function readRuntimeSnapshot() {
+function readRuntimeSnapshot(protectedPorts = PROTECTED_PORTS) {
+  const ports = [...new Set((protectedPorts ?? []).map((port) => Number(port)).filter((port) => Number.isInteger(port) && port > 0))];
+  const ownersExpression = ports.length === 0
+    ? '@()'
+    : "@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { @(" + ports.join(',') + ") -contains $_.LocalPort } | Select-Object -ExpandProperty OwningProcess -Unique)";
   const ps = [
     "$ErrorActionPreference='SilentlyContinue'",
     "$ps = @(Get-Process -Name cargo,rustc,win-layer1 -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,Path)",
-    "$owners = @(Get-NetTCPConnection -State Listen -LocalPort 39272 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)",
+    "$owners = " + ownersExpression,
     "ConvertTo-Json -Depth 4 -Compress -InputObject ([pscustomobject]@{processes=$ps; protectedPortOwners=$owners})",
   ].join('; ');
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], {
@@ -529,22 +555,30 @@ function printUsage() {
     'Options: --debounce-ms N --reload-timeout-ms N --ready-timeout-ms N --wait-cargo-ms N',
     '         --transport auto|cdp|pipe --devtools-port N --target-dir DIR --dev-exe FILE',
     '         --source-dir DIR --target-assets-dir DIR --pipe NAME --state-file FILE',
+    '         --protect-pid ID[,ID...] (repeatable or NEWTYPE_DEV_PROTECT_PIDS)',
+    '         --protect-port PORT[,PORT...] (repeatable or NEWTYPE_DEV_PROTECT_PORTS)',
     '         --no-sync --no-build --help',
     '',
   ].join('\n'));
 }
 
-export function parseDevWatchArgs(argv = []) {
+export function parseDevWatchArgs(argv = [], env = process.env) {
+  const envProtectedPids = parsePositiveIntegerList(getEnvValue(env, 'NEWTYPE_DEV_PROTECT_PIDS'), 'protected PID');
+  const envProtectedPortsRaw = getEnvValue(env, 'NEWTYPE_DEV_PROTECT_PORTS');
+  const protectedPorts = envProtectedPortsRaw === undefined
+    ? [...PROTECTED_PORTS]
+    : parsePositiveIntegerList(envProtectedPortsRaw, 'protected port');
   const options = {
     command: 'watch', debounceMs: DEFAULT_DEBOUNCE_MS, reloadTimeoutMs: DEFAULT_RELOAD_TIMEOUT_MS,
     readyTimeoutMs: DEFAULT_READY_TIMEOUT_MS, stopTimeoutMs: DEFAULT_STOP_TIMEOUT_MS,
     waitCargoMs: 0, transport: 'auto', devtoolsPort: DEFAULT_DEVTOOLS_PORT,
-    sourceDir: DEFAULT_SOURCE_DIR, targetDir: DEFAULT_CARGO_TARGET_DIR, targetAssetsDir: undefined,
+    sourceDir: DEFAULT_SOURCE_DIR, targetDir: defaultCargoTargetDir(env), targetAssetsDir: undefined,
     devExe: undefined, pipePath: DEV_PIPE_NAME, stateFile: DEFAULT_STATE_FILE,
+    protectedPids: envProtectedPids, protectedPorts,
     sync: true, build: true, help: false, json: false,
   };
   const commands = new Set(['watch', 'signal', 'restart', 'dev', 'status']);
-  const valueFlags = new Set(['debounce-ms', 'reload-timeout-ms', 'ready-timeout-ms', 'stop-timeout-ms', 'wait-cargo-ms', 'devtools-port', 'transport', 'dev-exe', 'target-dir', 'source-dir', 'target-assets-dir', 'pipe', 'state-file']);
+  const valueFlags = new Set(['debounce-ms', 'reload-timeout-ms', 'ready-timeout-ms', 'stop-timeout-ms', 'wait-cargo-ms', 'devtools-port', 'transport', 'dev-exe', 'target-dir', 'source-dir', 'target-assets-dir', 'pipe', 'state-file', 'protect-pid', 'protect-port']);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = String(argv[index]);
     if (arg === '--help' || arg === '-h') { options.help = true; continue; }
@@ -572,6 +606,15 @@ export function parseDevWatchArgs(argv = []) {
       else if (name === 'target-assets-dir') options.targetAssetsDir = value;
       else if (name === 'pipe') options.pipePath = value;
       else if (name === 'state-file') options.stateFile = value;
+      else if (name === 'protect-pid') {
+        for (const id of parsePositiveIntegerList(value, 'protected PID')) {
+          if (!options.protectedPids.includes(id)) options.protectedPids.push(id);
+        }
+      } else if (name === 'protect-port') {
+        for (const port of parsePositiveIntegerList(value, 'protected port')) {
+          if (!options.protectedPorts.includes(port)) options.protectedPorts.push(port);
+        }
+      }
       continue;
     }
     if (options.command === 'watch' && commands.has(arg)) options.command = arg;
@@ -582,7 +625,7 @@ export function parseDevWatchArgs(argv = []) {
     if (!Number.isFinite(options[field]) || options[field] < 0) throw new Error('invalid numeric option ' + field);
   }
   if (options.debounceMs < 1 || options.devtoolsPort < 1) throw new Error('debounceMs and devtoolsPort must be positive');
-  options.targetDir = options.targetDir || DEFAULT_CARGO_TARGET_DIR;
+  options.targetDir = options.targetDir || defaultCargoTargetDir(env);
   options.targetAssetsDir = options.targetAssetsDir || path.join(options.targetDir, 'debug', 'assets', 'l1-host');
   const defaultDevExe = path.join(options.targetDir, 'debug', 'win-layer1.exe');
   options.devExe = options.devExe || defaultDevExe;
@@ -590,7 +633,7 @@ export function parseDevWatchArgs(argv = []) {
 }
 
 async function waitForCargoIdle(options, deps = {}) {
-  const readSnapshot = deps.readSnapshot ?? readRuntimeSnapshot;
+  const readSnapshot = deps.readSnapshot ?? (() => readRuntimeSnapshot(options.protectedPorts));
   const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const waitMs = options.waitCargoMs ?? 0;
   const started = performance.now();
@@ -607,7 +650,7 @@ async function waitForCargoIdle(options, deps = {}) {
 
 async function runRestart(options, deps = {}) {
   const started = performance.now();
-  const readSnapshot = deps.readSnapshot ?? readRuntimeSnapshot;
+  const readSnapshot = deps.readSnapshot ?? (() => readRuntimeSnapshot(options.protectedPorts));
   const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const cargoWait = await waitForCargoIdle(options, { readSnapshot, sleep });
   if (!cargoWait.ok) return { ok: false, code: 'cargo-busy', error: 'another cargo/rustc process is running; wait for it to finish before building', busy: cargoWait.busy, elapsedMs: performance.now() - started };
@@ -629,7 +672,7 @@ async function runRestart(options, deps = {}) {
   const state = readState(options.stateFile);
   const selection = selectDevInstance({
     processes: snapshot.processes, devExe: options.devExe,
-    protectedPids: PROTECTED_PIDS, protectedPortOwners: snapshot.protectedPortOwners,
+    protectedPids: options.protectedPids, protectedPortOwners: snapshot.protectedPortOwners,
     preferredPid: state && Number(state.pid) || undefined,
   });
   if (!selection.ok) return { ok: false, code: selection.code, error: selection.error, elapsedMs: performance.now() - started };
@@ -731,10 +774,10 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error) + '\n'); process.exitCode = 2; return; }
   if (options.help) { printUsage(); return; }
   if (options.command === 'status') {
-    const snapshot = readRuntimeSnapshot();
-    const selection = selectDevInstance({ processes: snapshot.processes, devExe: options.devExe, protectedPortOwners: snapshot.protectedPortOwners, protectedPids: PROTECTED_PIDS });
+    const snapshot = readRuntimeSnapshot(options.protectedPorts);
+    const selection = selectDevInstance({ processes: snapshot.processes, devExe: options.devExe, protectedPortOwners: snapshot.protectedPortOwners, protectedPids: options.protectedPids });
     const pipe = options.pipePath.startsWith('\\\\.\\pipe\\') ? await defaultPipeProbe(options.pipePath) : false;
-    process.stdout.write(JSON.stringify({ cargoBusy: cargoConflictProcesses(snapshot), protectedPortOwners: snapshot.protectedPortOwners, devSelection: selection, pipeReady: pipe, devExe: options.devExe, targetAssetsDir: options.targetAssetsDir, devtoolsPort: options.devtoolsPort }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ cargoBusy: cargoConflictProcesses(snapshot), protectedPids: options.protectedPids, protectedPorts: options.protectedPorts, protectedPortOwners: snapshot.protectedPortOwners, devSelection: selection, pipeReady: pipe, devExe: options.devExe, targetAssetsDir: options.targetAssetsDir, devtoolsPort: options.devtoolsPort }, null, 2) + '\n');
     return;
   }
   if (options.command === 'signal') {
