@@ -31,7 +31,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -1057,10 +1057,22 @@ export async function fetchVisualCitationImage(
   return { bytes: resource.bytes, mimeType, finalUrl: resource.finalUrl.href };
 }
 
+/** Resolve the citation cache root for a given home directory. New installs
+ * always use ~/.newtype; an existing legacy ~/.inframe cache is still read until
+ * the user migrates it and a new directory exists. */
+export function visualCitationCacheDirectoryForHome(
+  home: string,
+  pathExists: (path: string) => boolean = existsSync,
+): string {
+  const next = join(home, '.newtype', 'visual-citation-cache');
+  const legacy = join(home, '.inframe', 'visual-citation-cache');
+  return !pathExists(next) && pathExists(legacy) ? legacy : next;
+}
+
 export function defaultVisualCitationCacheDirectory(): string {
   const configured = process.env[VISUAL_CITATION_CACHE_DIR_ENV]?.trim();
   if (configured) return configured;
-  return join(homedir(), '.inframe', 'visual-citation-cache');
+  return visualCitationCacheDirectoryForHome(homedir());
 }
 
 export function visualCitationCachePath(directory: string, url: string): string {

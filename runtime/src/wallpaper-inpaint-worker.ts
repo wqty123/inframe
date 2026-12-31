@@ -244,10 +244,23 @@ async function sha256File(path: string): Promise<{ readonly hash: string; readon
   return { hash: sha256Hex(bytes), bytes: bytes.length };
 }
 
+/** Resolve the wallpaper transaction directory for a given home directory.
+ * New installs use ~/.newtype; an existing legacy ~/.inframe transaction store is
+ * still used when the new directory has not been created yet, so restore flows
+ * from the previous install keep working. */
+export function wallpaperInpaintDirectoryForHome(
+  home: string,
+  pathExists: (path: string) => boolean = existsSync,
+): string {
+  const next = join(home, '.newtype', 'wallpaper-inpaint');
+  const legacy = join(home, '.inframe', 'wallpaper-inpaint');
+  return !pathExists(next) && pathExists(legacy) ? legacy : next;
+}
+
 export function defaultWallpaperInpaintDirectory(): string {
   const configured = process.env[WALLPAPER_INPAINT_DIRECTORY_ENV]?.trim();
   if (configured) return configured;
-  return join(homedir(), '.inframe', 'wallpaper-inpaint');
+  return wallpaperInpaintDirectoryForHome(homedir());
 }
 
 export function wallpaperPositionValue(value: unknown): WallpaperPosition | null {

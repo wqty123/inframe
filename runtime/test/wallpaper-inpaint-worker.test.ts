@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
   WallpaperInpaintError,
   WindowsDesktopWallpaperAdapter,
   defaultWindowsDesktopWallpaperHelperPath,
+  wallpaperInpaintDirectoryForHome,
   type DesktopWallpaperAdapter,
   type DesktopWallpaperSetOptions,
   type DesktopWallpaperSnapshot,
@@ -668,5 +669,20 @@ test('Scenario G restore fails loud for unknown or non-applied transactions and 
     }
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('wallpaper inpaint directory defaults to ~/.newtype with an existing legacy ~/.inframe fallback', () => {
+  const home = mkdtempSync(join(tmpdir(), 'newtype-wallpaper-home-'));
+  try {
+    const next = join(home, '.newtype', 'wallpaper-inpaint');
+    const legacy = join(home, '.inframe', 'wallpaper-inpaint');
+    assert.equal(wallpaperInpaintDirectoryForHome(home), next);
+    mkdirSync(legacy, { recursive: true });
+    assert.equal(wallpaperInpaintDirectoryForHome(home), legacy);
+    mkdirSync(next, { recursive: true });
+    assert.equal(wallpaperInpaintDirectoryForHome(home), next);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
