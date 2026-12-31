@@ -19,7 +19,8 @@ use crate::protocol::{
     METHOD_CAPTURE_ROI, METHOD_OBSERVE, METHOD_PAINT, METHOD_SHUTDOWN, METHOD_WINDOW_INFO,
     METHOD_CHILD_SESSION_BACKEND_STATUS, METHOD_CHILD_SESSION_REQUEST_LAUNCH, METHOD_CHILD_SESSION_STOP,
     AmbientTypingStatus, METHOD_AMBIENT_TYPING_STATUS, METHOD_AMBIENT_TYPING_SET_ENABLED,
-    METHOD_AMBIENT_TYPING_SET_FOCUS,
+    METHOD_AMBIENT_TYPING_SET_FOCUS, METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS,
+    METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED,
     METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT, METHOD_SCENARIO_B_STATUS, METHOD_SCENARIO_B_TRANSLATE,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
@@ -633,7 +634,12 @@ fn forward_l1_component(params: &Value) {
         }
         return;
     }
-    let has_component = ["quiz", "diagram", "chart", "table", "figure", "quizDeck", "liveSurface", "live_surface"]
+    let direct_math = matches!(
+        params.get("kind").and_then(Value::as_str),
+        Some("math" | "katex")
+    ) || params.get("math").is_some_and(|v| !v.is_null());
+    let has_component = direct_math
+        || ["quiz", "diagram", "chart", "table", "figure", "quizDeck", "liveSurface", "live_surface"]
         .iter()
         .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if !has_component {
@@ -647,6 +653,28 @@ fn forward_l1_component(params: &Value) {
         "component": params,
     });
     crate::webview2_layer::queue_json(envelope.to_string());
+}
+
+/// Strict parser for the capture-visibility toggle request; absent/wrong types fail closed.
+fn parse_overlay_capture_visible_enabled(params: &Value) -> Result<bool, String> {
+    params.get("enabled").and_then(Value::as_bool)
+        .ok_or_else(|| "invalid layer1.overlayCaptureVisible.setEnabled params: enabled boolean required".to_string())
+}
+
+fn overlay_capture_visible_rpc_result(
+    method: &str,
+    params: &Value,
+    overlay: &crate::overlay::OverlayHandle,
+) -> Result<Value, String> {
+    match method {
+        METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS => Ok(serde_json::json!({"enabled": crate::overlay::overlay_capture_visible()})),
+        METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED => {
+            let enabled = parse_overlay_capture_visible_enabled(params)?;
+            overlay.set_capture_visible(enabled)?;
+            Ok(serde_json::json!({"enabled": enabled}))
+        }
+        other => Err(format!("unknown overlay captureVisible method: {other}")),
+    }
 }
 
 fn decode_paint_image_payload(
@@ -1147,6 +1175,17 @@ impl Layer1Daemon {
             return rejection;
         }
         let id = request.id.unwrap_or(0);
+        if matches!(
+            request.method.as_str(),
+            METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS | METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED
+        ) {
+            return match overlay_capture_visible_rpc_result(
+                &request.method, &request.params, &self.overlay,
+            ) {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(message) => RpcResponse::err(id, -32602, message),
+            };
+        }
         if matches!(
             request.method.as_str(),
             METHOD_AMBIENT_TYPING_STATUS | METHOD_AMBIENT_TYPING_SET_ENABLED | METHOD_AMBIENT_TYPING_SET_FOCUS
@@ -4959,6 +4998,17 @@ mod ambient_typing_ipc_tests {
         assert!(!crate::ambient_typing::parse_ambient_typing_enabled_env(Some("false")));
         assert!(crate::ambient_typing::parse_ambient_typing_enabled_env(Some(" TRUE ")));
         assert!(crate::ambient_typing::parse_ambient_typing_enabled_env(Some("1")));
+    }
+
+    #[test]
+    fn overlay_capture_visible_rpc_contract_is_strict_and_defaults_false() {
+        assert_eq!(METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS, "layer1.overlayCaptureVisible.status");
+        assert_eq!(METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED, "layer1.overlayCaptureVisible.setEnabled");
+        assert_eq!(parse_overlay_capture_visible_enabled(&serde_json::json!({"enabled": true})), Ok(true));
+        assert_eq!(parse_overlay_capture_visible_enabled(&serde_json::json!({"enabled": false})), Ok(false));
+        assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({})).is_err());
+        assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({"enabled": "true"})).is_err());
+        assert!(!crate::overlay::overlay_capture_visible());
     }
 }
 

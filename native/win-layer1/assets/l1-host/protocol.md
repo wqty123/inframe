@@ -71,6 +71,10 @@ Streaming operations are part of the same contract:
 - `ready` merges final fields and marks the stream complete visually (the DOM identity remains stable);
 - repeated `upsert` replaces the logical component keyed by `id` while preserving local interaction state where possible.
 
+#### Opt-in auto placement (`placement: "auto"`)
+
+`newtype.paint` upsert/begin may omit `rect` and set `placement:"auto"` with positive `width`/`height` (if present, the old `rect` is only a preference anchor). The runtime uses the same free-margin/whitespace hints as observe (optionally surfaced via `observe {viewMode:"full", includePlacementHints:true}`) to avoid occupied window/content rects and active overlays, with a corner fallback. Explicit `rect` operations are unchanged. All placement happens locally before dispatch.
+
 #### Streaming KaTeX math block (`diagram.format: "katex"`)
 
 A standalone math block starts with `kind:"diagram"` and `diagram:{format:"katex", content:""}`. Send TeX source increments as `delta` / `ready` frames with `diagram:{contentDelta:"…"}`; the producer may omit the repeated `diagram.format` on those frames and the daemon/runtime overlay merges it from `begin`. The host accumulates the source and incrementally re-typesets it with the vendored offline KaTeX 0.16.47 renderer while keeping the component root and math wrapper identity stable; a final `ready` merges any last `contentDelta` and leaves the completed block rendered. Invalid partial TeX fails closed to bounded source text until the next delta makes it valid.
@@ -192,7 +196,7 @@ The page infers the renderer in this priority order:
 | `chart` | `chart` | `chartType:"bar"|"line"`, `series:[{label,values}]`, optional `xLabel`, `yLabel`; optional extension `xCategories` |
 | `table` | `table` | `columns:string[]`, `rows:string[][]`, optional `sortable` |
 | `figure` | `figure` or `diagram.format:"svg"` | `figure.format`, `figure.content`, optional `caption`; SVG text is loaded through an `<img>` data URL so embedded scripts cannot execute. `figure.format:"mermaid"|"katex"|"html_fragment"` is dispatched to those renderers. Bitmap payloads may be data-image URLs or base64 content for `png/jpeg/gif/webp/bmp`; a shared-memory `png-reference` name is not directly readable by the offline page and requires a daemon-side data expansion bridge |
-| `math` | `diagram.format:"katex"` | KaTeX offline renderer; inline math in question/label/caption text supports `$...$`, `$$...$$`, and `\(...\)` |
+| `math` | `diagram.format:"katex"` or direct `kind:"math"` / `kind:"katex"` | KaTeX offline renderer; direct kinds use top-level `content` or `math` TeX source and require no diagram wrapper. Inline math in question/label/caption text supports `$...$`, `$$...$$`, and `\(...\)` |
 | `mermaid` | `diagram.format:"mermaid"` | Mermaid `securityLevel:"strict"`; async render failures fall back to source text plus an error |
 | `html_fragment` | `diagram.format:"html_fragment"` | Conservative local sanitizer removes scripts/iframes/objects/embeds/event-handler attributes/`srcdoc`/javascript URLs |
 | `live_surface` | `liveSurface` | Issue #91: parametric curve recomputed locally in the page at display refresh. `liveSurface` = `{ expression?, xRange?: [min,max], sliders?: [{id,label?,min?,max?,step?,value?}], nodes?: [{id,x,y,label?}] }`. No new `kind` is needed — presence of `liveSurface` selects this renderer |

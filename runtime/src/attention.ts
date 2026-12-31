@@ -1393,7 +1393,7 @@ function groupWindows(objects: readonly SpatialObject[]): WindowGroup[] {
  * the window edge and the outermost content candidate. Falls back to the best
  * measured visual sample when there is no window/content geometry yet.
  */
-function computeFreeMargins(
+export function computeFreeMargins(
   windowBox: Rect | undefined,
   windowCandidateId: string | undefined,
   candidates: readonly SceneCandidate[],
@@ -1438,6 +1438,51 @@ function computeFreeMargins(
     { side: 'left', x: best.rect.x, y: best.rect.y, width, height: best.rect.height, px: width },
     { side: 'right', x: best.rect.x + best.rect.width - width, y: best.rect.y, width, height: best.rect.height, px: width },
   ];
+}
+
+export interface ScenePlacementHints {
+  readonly windowBox?: Rect;
+  readonly screen?: Rect;
+  readonly freeMargins: SpotlightFreeMargin[];
+  readonly occupiedRects: Rect[];
+}
+
+/**
+ * Compact safe/free-region hints used by opt-in newtype.paint placement="auto".
+ * Reuses the same window/content classification and computeFreeMargins as the
+ * observe spotlight, without building the spotlight envelope or touching its budget.
+ */
+export function computePlacementHints(
+  candidates: readonly SceneCandidate[],
+  visualSamples: readonly VisualSample[],
+): ScenePlacementHints {
+  let windowCandidate: SceneCandidate | undefined;
+  for (const candidate of candidates) {
+    if (!isWindowContainerKind(candidate.kind) || candidate.box.width <= 0 || candidate.box.height <= 0) continue;
+    if (!windowCandidate || rectArea(candidate.box) > rectArea(windowCandidate.box)) windowCandidate = candidate;
+  }
+  const windowBox = windowCandidate?.box;
+  const freeMargins = computeFreeMargins(windowBox, windowCandidate?.id, candidates, visualSamples);
+  const occupiedRects: Rect[] = [];
+  for (const candidate of candidates) {
+    if (candidate.id === windowCandidate?.id) continue;
+    if (candidate.box.width > 0 && candidate.box.height > 0) occupiedRects.push(candidate.box);
+  }
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  const include = (rect: Rect): void => {
+    if (!(rect.width > 0) || !(rect.height > 0)) return;
+    minX = Math.min(minX, rect.x); minY = Math.min(minY, rect.y);
+    maxX = Math.max(maxX, rect.x + rect.width); maxY = Math.max(maxY, rect.y + rect.height);
+  };
+  for (const candidate of candidates) include(candidate.box);
+  for (const sample of visualSamples) include(sample.rect);
+  const screen = Number.isFinite(minX) ? { x: minX, y: minY, width: maxX - minX, height: maxY - minY } : undefined;
+  return {
+    ...(windowBox ? { windowBox } : {}),
+    ...(screen ? { screen } : {}),
+    freeMargins,
+    occupiedRects: occupiedRects.slice(0, 256),
+  };
 }
 
 function sortByDistance<T extends { readonly box: Rect; readonly id: string }>(

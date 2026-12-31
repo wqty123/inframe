@@ -215,6 +215,9 @@ pub const METHOD_CHILD_SESSION_STOP: &str = "layer1.childSession.stop";
 pub const METHOD_AMBIENT_TYPING_STATUS: &str = "layer1.ambientTyping.status";
 pub const METHOD_AMBIENT_TYPING_SET_ENABLED: &str = "layer1.ambientTyping.setEnabled";
 pub const METHOD_AMBIENT_TYPING_SET_FOCUS: &str = "layer1.ambientTyping.setFocus";
+/// Live capture-visible overlay toggle (WDA_NONE vs WDA_EXCLUDEFROMCAPTURE).
+pub const METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS: &str = "layer1.overlayCaptureVisible.status";
+pub const METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED: &str = "layer1.overlayCaptureVisible.setEnabled";
 /// Scenario B: native L3/L4 hook-driver preflight + local quantized NMT fast path.
 pub const METHOD_SCENARIO_B_STATUS: &str = "layer1.scenarioB.status";
 pub const METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT: &str = "layer1.scenarioB.hookDriver.preflight";
@@ -531,6 +534,7 @@ pub enum PaintOperation {
         id: String,
         rect: Rect,
         kind: OverlayPatchKind,
+        #[serde(default)]
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         z_index: Option<i32>,
@@ -577,6 +581,7 @@ pub enum PaintOperation {
         stream_id: String,
         rect: Rect,
         kind: OverlayPatchKind,
+        #[serde(default)]
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         z_index: Option<i32>,
@@ -736,6 +741,10 @@ pub enum OverlayPatchKind {
     /// Rich vector diagram (svg/mermaid/katex/html_fragment). v1 renders content as text;
     /// true vector rendering arrives with the WebView2 composition layer (issue #68).
     Diagram,
+    /// Direct standalone L1 KaTeX math block (no diagram wrapper required).
+    Math,
+    /// Explicit KaTeX alias for standalone math blocks.
+    Katex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2212,10 +2221,27 @@ mod tests {
             v.as_object_mut().unwrap().remove(field);
             v
         }
-        for field in ["op", "id", "kind", "content", "rect"] {
+        for field in ["op", "id", "kind", "rect"] {
             let missing = missing_field(base.clone(), field);
             assert!(serde_json::from_value::<PaintOperation>(missing).is_err(), "missing {field}");
         }
+        // content is now optional (defaults empty); diagram.content/math sources can stand alone.
+        let no_content = missing_field(base.clone(), "content");
+        assert!(serde_json::from_value::<PaintOperation>(no_content).is_ok());
+        for kind in ["math", "katex"] {
+            let math = serde_json::json!({
+                "op": "upsert", "id": "m", "kind": kind,
+                "rect": {"x": 0, "y": 0, "width": 1, "height": 1}
+            });
+            let op: PaintOperation = serde_json::from_value(math).unwrap();
+            assert!(matches!(op, PaintOperation::Upsert { kind: OverlayPatchKind::Math | OverlayPatchKind::Katex, .. }));
+        }
+        let diagram = serde_json::json!({
+            "op": "upsert", "id": "d", "kind": "diagram",
+            "rect": {"x": 0, "y": 0, "width": 1, "height": 1},
+            "diagram": {"format": "katex", "content": "x^2"}
+        });
+        assert!(serde_json::from_value::<PaintOperation>(diagram).is_ok());
         let mut bad_op = base.clone(); bad_op["op"] = serde_json::json!("replace_everything");
         assert!(serde_json::from_value::<PaintOperation>(bad_op).is_err());
         let mut bad_kind = base.clone(); bad_kind["kind"] = serde_json::json!("not_a_kind");

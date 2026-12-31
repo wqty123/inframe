@@ -1,4 +1,4 @@
-﻿# Shared PowerShell 5.1+ helpers for the Newtype/Inframe one-click installer and launcher.
+# Shared PowerShell 5.1+ helpers for the Newtype/Inframe one-click installer and launcher.
 # Keep this file side-effect free: scripts and offline tests dot-source it.
 $script:NewtypeScriptsDir = Split-Path -Parent $PSScriptRoot
 $script:NewtypeRepoRoot = Split-Path -Parent $script:NewtypeScriptsDir
@@ -121,7 +121,7 @@ function Get-NewtypeProcessState {
 }
 
 function Test-NewtypeNamedPipe {
-  param([string]$PipeName = 'inframe-layer1-v2', [int]$TimeoutMs = 250)
+  param([string]$PipeName = 'newtype-layer1-v2', [int]$TimeoutMs = 250)
   $client = $null
   try {
     $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
@@ -131,7 +131,7 @@ function Test-NewtypeNamedPipe {
 }
 
 function Test-NewtypeSettingsHealth {
-  param([int]$SettingsPort = 39272, [int]$TimeoutMs = 2000)
+  param([int]$SettingsPort = 39271, [int]$TimeoutMs = 2000)
   try {
     $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$SettingsPort/settings")
     $req.Method = 'GET'; $req.Timeout = $TimeoutMs; $req.ReadWriteTimeout = $TimeoutMs; $req.Proxy = $null

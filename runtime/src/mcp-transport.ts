@@ -18,6 +18,7 @@ import {
   isAllowedLoopbackOrigin,
 } from './bridge.js';
 import type { ObserveProfileTimings } from './bridge.js';
+import { chooseAutoPlacementRect } from './layer1-client.js';
 import {
   VISUAL_CITATION_MAX_ALT_CHARS,
   VISUAL_CITATION_MAX_CAPTION_CHARS,
@@ -397,6 +398,8 @@ const observeInputSchema = z.object({
     }).strict(),
   ]).optional(),
   includeDeveloperAnnotation: z.boolean().optional(),
+  /** Opt-in compact safe/free-region hints (never added to default spotlight budget). */
+  includePlacementHints: z.boolean().optional(),
 }).strict();
 
 const childSessionStatusSchema = z.object({
@@ -452,6 +455,7 @@ const observeOutputSchema = z.object({
   // large paint discriminated union in the output schema.
   activeOverlays: z.array(z.unknown()).optional(),
   spotlight: z.unknown().optional(),
+  placementHints: z.unknown().optional(),
   recentSignalsCount: z.number().optional(),
   inputNacks: z.array(z.object({
     seq: z.number(),
@@ -588,7 +592,7 @@ const paintSemanticsSchema = z.object({
   parameters: z.record(z.string(), z.union([z.number(), z.string(), z.boolean()])).optional(),
 }).strict();
 
-const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint', 'diagram', 'quiz']);
+const paintKindSchema = z.enum(['text', 'callout', 'outline', 'image_patch', 'glint', 'diagram', 'quiz', 'math', 'katex']);
 
 /** Rich streaming diagram payload (issue #70): vector formats render through the L1
  * WebView2 composition layer — never rasterized OCR guesses. */
@@ -741,9 +745,16 @@ const paintQuizDeckSchema = z.object({
 const upsertPaintOpSchema = z.object({
   op: z.literal('upsert'),
   id: z.string().min(1),
-  rect: rectSchema,
+  /** Required unless placement='auto' (validated in the handler before dispatch). */
+  rect: rectSchema.optional(),
   kind: paintKindSchema,
-  content: z.string(),
+  /** Required unless diagram.content/math supplies the source (validated in handler). */
+  content: z.string().optional(),
+  /** Direct L1 KaTeX source shorthand for math/katex kinds. */
+  math: z.string().optional(),
+  placement: z.literal('auto').optional(),
+  width: z.number().int().min(1).max(16384).optional(),
+  height: z.number().int().min(1).max(16384).optional(),
   zIndex: z.number().optional(),
   ttlMs: z.number().positive().optional(),
   opacity: z.number().min(0).max(1).optional(),
@@ -772,6 +783,7 @@ const streamPaintMutationShape = {
   rect: rectSchema.optional(),
   kind: paintKindSchema.optional(),
   content: z.string().optional(),
+  math: z.string().optional(),
   contentDelta: z.string().optional(),
   zIndex: z.number().optional(),
   ttlMs: z.number().positive().optional(),
@@ -797,9 +809,13 @@ const paintOpSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('begin'),
     streamId: z.string().min(1),
-    rect: rectSchema,
+    rect: rectSchema.optional(),
     kind: paintKindSchema,
-    content: z.string(),
+    content: z.string().optional(),
+    math: z.string().optional(),
+    placement: z.literal('auto').optional(),
+    width: z.number().int().min(1).max(16384).optional(),
+    height: z.number().int().min(1).max(16384).optional(),
     zIndex: z.number().optional(),
     ttlMs: z.number().positive().optional(),
     opacity: z.number().min(0).max(1).optional(),
@@ -840,6 +856,71 @@ const paintOpSchema = z.discriminatedUnion('op', [
     op: z.literal('clear_all'),
   }).strict(),
 ]);
+
+/** Enforce the optional rect/content contract after zod has accepted the relaxed input shape. */
+function validatePaintInputShape(op: unknown): void {
+  if (op === null || typeof op !== 'object') return;
+  const record = op as Record<string, unknown>;
+  if (record.op !== 'upsert' && record.op !== 'begin') return;
+  if (record.rect === undefined && record.placement !== 'auto') {
+    throw new Error('newtype.paint: rect is required unless placement is "auto"');
+  }
+  if (record.placement === 'auto' && record.rect === undefined) {
+    const width = record.width; const height = record.height;
+    if (!(typeof width === 'number' && width > 0) || !(typeof height === 'number' && height > 0)) {
+      throw new Error('newtype.paint: placement "auto" without rect requires positive width and height');
+    }
+  }
+  const diagram = record.diagram;
+  const hasDiagramContent = diagram !== null && typeof diagram === 'object'
+    && typeof (diagram as { content?: unknown }).content === 'string';
+  if (typeof record.content !== 'string' && typeof record.math !== 'string' && !hasDiagramContent) {
+    throw new Error('newtype.paint: content is required unless diagram.content or math supplies the source');
+  }
+}
+
+/**
+ * Resolve opt-in full-screen empty-space placement for upsert/begin. Explicit rect stays
+ * byte-for-byte untouched. placement="auto" uses computePlacementHints (free margins +
+ * occupied window/content boxes) and chooseWhitespaceRect, including active overlays as
+ * obstacles, with a bounded corner fallback.
+ */
+async function finalizePaintOpForDispatch(runtime: NewtypeRuntime, op: PaintOp, nowTs: number | undefined): Promise<PaintOp> {
+  const raw = op as PaintOp & {
+    readonly rect?: Rect; readonly content?: string; readonly math?: string;
+    readonly placement?: string; readonly width?: number; readonly height?: number;
+    readonly diagram?: { readonly content?: string };
+  };
+  if (raw.op !== 'upsert' && raw.op !== 'begin') return op;
+  let placed = raw;
+  if (raw.placement === 'auto') {
+    const hints = runtime.placementHints(nowTs ?? Date.now());
+    const now = nowTs ?? Date.now();
+    const focus = runtime.attention.resolveFocus(now, runtime.latestSceneCandidates());
+    const point = focus.pointer ?? focus.gaze;
+    const anchorRect = raw.rect
+      ?? focus.resolvedCandidate?.box
+      ?? (point ? { x: point.x - 1, y: point.y - 1, width: 2, height: 2 } : undefined);
+    const width = raw.width ?? raw.rect?.width ?? 360;
+    const height = raw.height ?? raw.rect?.height ?? 120;
+    const choice = await chooseAutoPlacementRect({
+      ...(raw.rect ? { preferredRect: raw.rect } : {}),
+      ...(anchorRect ? { anchorRect } : {}),
+      size: { width, height },
+      ...(hints.screen ? { screen: hints.screen } : {}),
+      freeMargins: hints.freeMargins,
+      occupiedRects: [...hints.occupiedRects, ...hints.overlayRects],
+    });
+    const { placement: _placement, width: _width, height: _height, ...rest } = raw;
+    placed = { ...rest, rect: choice.rect } as typeof raw;
+  }
+  const content = typeof placed.content === 'string'
+    ? placed.content
+    : typeof placed.math === 'string'
+      ? placed.math
+      : (placed.diagram?.content ?? '');
+  return { ...placed, content } as PaintOp;
+}
 
 const modelTimingHintSchema = z.object({
   t_prefill: z.number().nonnegative().max(3_600_000).optional(),
@@ -2050,6 +2131,7 @@ export function registerNewtypeMcpTools(
     async (args) => {
       assertMcpInputBounds(args);
       const { op, nowTs, trace } = args;
+      validatePaintInputShape(op);
       const visualCitationRequest = (args as { readonly visualCitation?: VisualCitationRequest }).visualCitation;
       // Issue #105/#121: each paint call owns an explicit interaction pin carried through
       // the async continuation (including the fire-and-forget native sink) so concurrent
@@ -2069,6 +2151,7 @@ export function registerNewtypeMcpTools(
           throw new Error('visualCitation failed [' + code + ']: ' + message);
         }
       }
+      paintOp = await finalizePaintOpForDispatch(runtime, paintOp, nowTs);
       const preparePaint = options.preparePaint;
       if (preparePaint) {
         // Round39 ADR-8: preparePaint is the only unbounded async step before the

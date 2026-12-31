@@ -44,6 +44,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     <label class="switch-row" for="ambientTyping"><span><strong>环境键入流</strong><small>读取环境中的键入输入</small></span><input id="ambientTyping" data-setting="ambientTyping" type="checkbox"></label>
     <label class="switch-row" for="ambientMouse"><span><strong>环境鼠标流</strong><small>读取环境中的鼠标移动</small></span><input id="ambientMouse" data-setting="ambientMouse" type="checkbox"></label>
     <label class="switch-row" for="ambientClick"><span><strong>环境点击流</strong><small>读取环境中的鼠标点击</small></span><input id="ambientClick" data-setting="ambientClick" type="checkbox"></label>
+    <label class="switch-row" for="overlayCaptureVisible"><span><strong>覆盖层截图可见</strong><small>默认关闭；开启后截图/录屏可见覆盖层（热生效，关闭时保持 WDA_EXCLUDEFROMCAPTURE）</small></span><input id="overlayCaptureVisible" data-setting="overlayCaptureVisible" type="checkbox"></label>
   </div>
 </section>
 
@@ -100,7 +101,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
 <script>
 (function () {
   'use strict';
-  var BOOLS = ['gazeEnabled', 'gazeSidecarEnabled', 'reflexInkEnabled', 'ambientTyping', 'ambientMouse', 'ambientClick'];
+  var BOOLS = ['gazeEnabled', 'gazeSidecarEnabled', 'reflexInkEnabled', 'ambientTyping', 'ambientMouse', 'ambientClick', 'overlayCaptureVisible'];
   var state = { settings: null, mcp: null, mcpPort: null };
   var chain = Promise.resolve();
   function $(id) { return document.getElementById(id); }

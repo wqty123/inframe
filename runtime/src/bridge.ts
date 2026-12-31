@@ -11,6 +11,7 @@ import {
   AttentionEngine,
   bareObserveDesktopWindowCandidates,
   buildAttentionSpotlight,
+  computePlacementHints,
   diffUiaSnapshots,
   estimateTokens,
 } from './attention.js';
@@ -126,6 +127,7 @@ import type {
   PaintUpsertOp,
   PaintImageSource,
   PermissionMode,
+  PlacementHints,
   Rect,
 
   RecallEntry,
@@ -1517,6 +1519,15 @@ export class NewtypeRuntime {
     return this.sceneCandidates;
   }
 
+  /** Compact safe/free-region hints shared by observe full view and paint placement="auto". */
+  placementHints(nowTs: TimestampMs = Date.now()): PlacementHints {
+    const hints = computePlacementHints(this.sceneCandidates, this.visualSamples);
+    return {
+      ...hints,
+      overlayRects: this.overlay.listActive(nowTs).map((op) => op.rect),
+    };
+  }
+
   /**
    * Native WindowInputMonitor reminder, shown once on the next observe.
    * Round20: a `window_closed` activity is also the automatic lifecycle teardown
@@ -2716,6 +2727,9 @@ export class NewtypeRuntime {
       putFresh('externalWindowActivity', externalWindowActivity, externalWindowActivity.length > 0);
       putFresh('childSession', childSessionStatus, childSessionStatus !== undefined);
     }
+    // Opt-in compact placement hints: absent by default and therefore zero budget cost
+    // for the lightweight spotlight. Existing spotlight.parafovea.window.freeMargins stay unchanged.
+    if (req.includePlacementHints === true) result.placementHints = this.placementHints(nowTs);
     // Always surface live background jobs regardless of sinceRev/viewMode: their
     // progress/completion is the only automatic notification path (no new MCP tool).
     if (backgroundJobs.length > 0) result.backgroundJobs = backgroundJobs;
