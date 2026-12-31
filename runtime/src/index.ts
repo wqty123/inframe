@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './attention.js';
+export * from './hwnd-lifecycle-bus.js';
 /** #323 bare-observe desktop window/UIA-text fallback probe and bounded builders. */
 export * from './desktop-window-probe.js';
 export * from './overlay.js';
