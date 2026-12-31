@@ -25,7 +25,9 @@ import {
 import type { PaintOp } from './types.js';
 import {
   TransformCache,
+  type TransformCacheInvalidationFilter,
   type TransformCacheKey,
+  type TransformCachePort,
   type TransformCacheStats,
 } from './transform-cache.js';
 
@@ -71,11 +73,16 @@ export interface TransformTranslationProvider {
   readonly id?: string;
   preflight?(signal: AbortSignal): Promise<void> | void;
   translate(request: TransformTranslationProviderRequest): Promise<string | TransformTranslationProviderResult>;
+  /**
+   * Scenario F BYOK teardown: release provider/model handles on runtime.stop().
+   * Optional and awaited at most once per stop(); errors never block stop().
+   */
+  dispose?(): Promise<void> | void;
 }
 
 export interface TransformTranslationPipelineOptions {
   readonly provider?: TransformTranslationProvider;
-  readonly cache?: TransformCache;
+  readonly cache?: TransformCachePort;
   readonly timeoutMs?: number;
   /** Monotonic clock used for provider/total latency; defaults to performance.now. */
   readonly monotonicNow?: () => number;
@@ -223,11 +230,13 @@ function normalizeProviderOutput(raw: unknown): NormalizedProviderOutput {
  * timeout, cancellation, validated output, and real latency stats.
  */
 export class TransformTranslationPipeline {
-  readonly cache: TransformCache;
+  readonly cache: TransformCachePort;
   readonly timeoutMs: number;
   readonly providerId: string;
   private readonly provider: TransformTranslationProvider | undefined;
   private readonly monotonicNow: () => number;
+  /** In-flight provider AbortControllers, aborted on Scenario F dispose(). */
+  private readonly activeControllers = new Set<AbortController>();
   private requests = 0;
   private cacheHits = 0;
   private cacheMisses = 0;
@@ -273,6 +282,33 @@ export class TransformTranslationPipeline {
 
   get stats(): TransformTranslationPipelineStats {
     return this.getStats();
+  }
+
+  /** Selective transform_cache invalidation (e.g. policy revoked or model changed). */
+  invalidateCache(filter: TransformCacheInvalidationFilter = {}): number {
+    return this.cache.invalidate(filter);
+  }
+
+  /** Wipe the whole transform cache (local "clear cache" opt-in). */
+  clearCache(resetStats = true): void {
+    this.cache.clear(resetStats);
+  }
+
+  /**
+   * Scenario F BYOK clean stop: abort every in-flight provider call and await
+   * the optional provider dispose hook. The cache is intentionally NOT wiped
+   * here — durable caches are the point of the SQLite backend; explicit wipes
+   * go through clearCache()/invalidateCache(). Errors never block stop().
+   */
+  async dispose(): Promise<void> {
+    for (const controller of [...this.activeControllers]) {
+      try { controller.abort(new Error('transform translation pipeline disposed')); } catch { /* idempotent */ }
+    }
+    this.activeControllers.clear();
+    const provider = this.provider;
+    if (typeof provider?.dispose === 'function') {
+      try { await provider.dispose(); } catch { /* teardown must not block runtime.stop() */ }
+    }
   }
 
   private recordLatency(stats: TransformTranslationLatencyStats): void {
@@ -352,6 +388,7 @@ export class TransformTranslationPipeline {
     const providerStarted = this.monotonicNow();
     this.providerCalls += 1;
     const controller = new AbortController();
+    this.activeControllers.add(controller);
     let timedOut = false;
     const timer: unknown = setTimeout(() => {
       timedOut = true;
@@ -424,6 +461,7 @@ export class TransformTranslationPipeline {
       throw mapped;
     } finally {
       clearTimeout(timer as ReturnType<typeof setTimeout>);
+      this.activeControllers.delete(controller);
       if (signal) signal.removeEventListener('abort', onAbort);
       if (providerAbortListener) controller.signal.removeEventListener('abort', providerAbortListener);
     }
