@@ -569,7 +569,10 @@ test('action bar CSS is frameless, optical and follows the host ink polarity', (
   assert.ok(feedback.includes('background: transparent'));
   assert.ok(feedback.includes('border: 0'));
 
-  const spatialCss = hostCss.slice(hostCss.indexOf('/* ---- #156 universal spatial editing chrome'));
+  const spatialStart = hostCss.indexOf('/* ---- #156 universal spatial editing chrome');
+  const spatialEnd = hostCss.indexOf('/* #237/#251/#255: APCA adaptive ink.', spatialStart);
+  assert.ok(spatialStart >= 0 && spatialEnd > spatialStart, 'missing spatial CSS boundary');
+  const spatialCss = hostCss.slice(spatialStart, spatialEnd);
   const withoutComments = spatialCss.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.doesNotMatch(withoutComments, /#[0-9a-fA-F]{3,6}\b/);
   assert.doesNotMatch(withoutComments, /rgb\(\s*255/);

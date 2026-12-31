@@ -77,10 +77,14 @@ function atRuleBlockAt(index: number): string {
   throw new Error('unterminated CSS at-rule');
 }
 
-function lastAtRuleBlock(header: string): string {
-  const index = hostCss.lastIndexOf(header);
-  assert.ok(index >= 0, 'missing CSS at-rule: ' + header);
-  return atRuleBlockAt(index);
+function lastAtRuleBlock(header: string, marker?: string): string {
+  let index = hostCss.lastIndexOf(header);
+  while (index >= 0) {
+    const block = atRuleBlockAt(index);
+    if (!marker || block.includes(marker)) return block;
+    index = hostCss.lastIndexOf(header, index - 1);
+  }
+  throw new Error('missing CSS at-rule: ' + header + (marker ? ' containing ' + marker : ''));
 }
 
 function makeStyleStub(): StyleStub {
@@ -639,7 +643,7 @@ test('APCA CSS consumes the new tokens for text/chart/table ink and adds a frame
 });
 
 test('forced-colors and reduced-motion guards take precedence over the APCA tokens and anchor transition', () => {
-  const forced = lastAtRuleBlock('@media (forced-colors: active)');
+  const forced = lastAtRuleBlock('@media (forced-colors: active)', '.l1-citation-anchor');
   for (const token of [
     '--l1-apca-ink-rgb: initial !important;',
     '--l1-apca-scrim: transparent !important;',
