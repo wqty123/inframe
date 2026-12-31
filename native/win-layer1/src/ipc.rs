@@ -870,6 +870,9 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
         let document = include_scroll_state
             .then(|| crate::document::document_identity_async(hwnd_value))
             .flatten();
+        let document_key = document.as_ref().and_then(|identity| {
+            identity.hash.clone().or_else(|| identity.uri.clone())
+        });
         Ok(WindowInfo {
             hwnd: hwnd_value,
             title: String::from_utf16_lossy(&title),
@@ -881,6 +884,7 @@ fn query_window_info(hwnd_value: isize, include_scroll_state: bool) -> Result<Wi
             client_height: client_metrics.3,
             document_uri: document.as_ref().and_then(|identity| identity.uri.clone()),
             document_hash: document.as_ref().and_then(|identity| identity.hash.clone()),
+            document_key,
             scroll_x_ratio: scroll.and_then(|state| state.x_ratio),
             scroll_y_ratio: scroll.and_then(|state| state.y_ratio),
             scroll_x_view_percent: scroll.map(|state| state.x_view_percent),
@@ -2970,12 +2974,14 @@ mod tests {
             client_height: 600,
             document_uri: Some("file:///C:/docs/round40.pdf".into()),
             document_hash: Some("abc123".into()),
+            document_key: Some("abc123".into()),
             scroll_x_ratio: Some(0.25),
             scroll_y_ratio: Some(0.5),
             scroll_x_view_percent: Some(12.5),
             scroll_y_view_percent: Some(25.0),
         };
-        assert_ok_serialized_matches_legacy(43, &window);
+        let window_wire = assert_ok_serialized_matches_legacy(43, &window);
+        assert_eq!(window_wire["result"]["documentKey"], "abc123");
 
         assert_ok_serialized_matches_legacy(
             44,

@@ -30,12 +30,14 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, IDWriteFactory,
-    DWRITE_TEXT_METRICS, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextLayout1,
 };
 
 /// Number of styled text formats kept alive; a desktop rarely has more than a
@@ -286,6 +288,12 @@ pub(crate) struct TextFormatKey {
     pub(crate) family_id: u16,
     /// Interned locale profile id; 0 is the stable default (en-US).
     pub(crate) locale_id: u16,
+    /// Line height in thousandths of the resolved font size; 0 = default leading.
+    pub(crate) line_height_milli: u32,
+    /// Character spacing in tenths of a DIP; 0 = default.
+    pub(crate) letter_spacing_tenths: i32,
+    /// 0 = leading, 1 = justified.
+    pub(crate) text_align: u8,
 }
 
 impl TextFormatKey {
@@ -300,6 +308,9 @@ impl TextFormatKey {
             style: normalize_style(style),
             family_id,
             locale_id: DEFAULT_LOCALE_ID,
+            line_height_milli: 0,
+            letter_spacing_tenths: 0,
+            text_align: 0,
         }
     }
 
@@ -356,6 +367,12 @@ pub(crate) struct TextStyleOverride<'a> {
     pub(crate) weight: Option<u32>,
     pub(crate) italic: Option<bool>,
     pub(crate) family: Option<&'a str>,
+    /// Optional line-height multiple of the resolved font size.
+    pub(crate) line_height: Option<f32>,
+    /// Optional extra glyph advance in DIPs.
+    pub(crate) letter_spacing: Option<f32>,
+    /// `justify` selects justified layout; other values keep leading.
+    pub(crate) text_align: Option<&'a str>,
 }
 
 fn normalize_size_tenths(size_tenths: u32) -> u32 {
@@ -632,6 +649,19 @@ fn build_text_format_with_family(
             .ok()?;
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        if key.text_align == 1 {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_JUSTIFIED);
+        }
+        if key.line_height_milli > 0 {
+            let line_height = key.size_dips() * scale * (key.line_height_milli as f32 / 1000.0);
+            if line_height.is_finite() && line_height > 0.0 {
+                let _ = format.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    line_height,
+                    line_height * 0.8,
+                );
+            }
+        }
         Some(format)
     }
 }
@@ -642,12 +672,26 @@ fn create_text_layout(
     text: &str,
     max_width: f32,
     max_height: f32,
+    key: &TextFormatKey,
 ) -> Option<IDWriteTextLayout> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     if utf16.is_empty() {
         return None;
     }
-    unsafe { factory.CreateTextLayout(&utf16, format, max_width, max_height).ok() }
+    let layout = unsafe { factory.CreateTextLayout(&utf16, format, max_width, max_height).ok()? };
+    if key.letter_spacing_tenths != 0 {
+        if let Ok(layout1) = layout.cast::<IDWriteTextLayout1>() {
+            let scale = (key.dpi as f32 / 96.0).clamp(0.75, 4.0);
+            let spacing = key.letter_spacing_tenths as f32 / 10.0 * scale;
+            let _ = unsafe { layout1.SetCharacterSpacing(
+                spacing,
+                spacing,
+                0.0,
+                DWRITE_TEXT_RANGE { startPosition: 0, length: utf16.len() as u32 },
+            ) };
+        }
+    }
+    Some(layout)
 }
 
 /// Per-format + per-layout DirectWrite LRUs (proposal 34). Interior mutability
@@ -767,7 +811,21 @@ impl TextFormatCache {
         if let Some(family) = style.family {
             key.family_id = self.intern_family(family);
         }
-        TextFormatKey::new(key.dpi, key.size_tenths, key.weight, key.style, key.family_id)
+        let mut normalized = TextFormatKey::new(key.dpi, key.size_tenths, key.weight, key.style, key.family_id);
+        if let Some(line_height) = style.line_height {
+            if line_height.is_finite() && line_height > 0.0 {
+                normalized.line_height_milli = (line_height * 1000.0).round().clamp(500.0, 4000.0) as u32;
+            }
+        }
+        if let Some(letter_spacing) = style.letter_spacing {
+            if letter_spacing.is_finite() {
+                normalized.letter_spacing_tenths = (letter_spacing * 10.0).round().clamp(-1000.0, 1000.0) as i32;
+            }
+        }
+        if style.text_align.is_some_and(|align| align.eq_ignore_ascii_case("justify")) {
+            normalized.text_align = 1;
+        }
+        normalized
     }
 
     /// Like `style_key`, but attests the target locale as an extra cache dimension.
@@ -807,12 +865,12 @@ impl TextFormatCache {
                     return Some(layout);
                 }
                 let layout =
-                    create_text_layout(&self.factory, &text_format, text, max_width, max_height)?;
+                    create_text_layout(&self.factory, &text_format, text, max_width, max_height, &format)?;
                 self.layouts.borrow_mut().insert(key, layout.clone());
                 return Some(layout);
             }
         }
-        create_text_layout(&self.factory, &text_format, text, max_width, max_height)
+        create_text_layout(&self.factory, &text_format, text, max_width, max_height, &format)
     }
 
     #[cfg(test)]
@@ -881,7 +939,7 @@ impl TextFormatCache {
         let format = self.format(key)?;
         // Wide enough that a short candidate never wraps; the caller clamps the
         // resulting strip to its 420 DIP cap, which is far below this box.
-        let layout = create_text_layout(&self.factory, &format, text, 16_384.0, 16_384.0)?;
+        let layout = create_text_layout(&self.factory, &format, text, 16_384.0, 16_384.0, &key)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut metrics).ok()? };
         // Include trailing whitespace: a candidate label padded with spaces must
@@ -1276,6 +1334,9 @@ mod tests {
                     weight: Some(400),
                     italic: Some(false),
                     family: Some("Segoe UI"),
+                    line_height: None,
+                    letter_spacing: None,
+                    text_align: None,
                 },
             ),
             base
@@ -1300,6 +1361,9 @@ mod tests {
                 weight: Some(0),
                 italic: Some(false),
                 family: Some("   "),
+                line_height: None,
+                letter_spacing: None,
+                text_align: None,
             },
         );
         assert_eq!(bogus, base);
