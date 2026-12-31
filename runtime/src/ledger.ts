@@ -9,6 +9,8 @@ export interface RecallLedger {
     readonly metadata?: Readonly<Record<string, unknown>>;
   }): RecallEntry;
   query(q: RecallQuery): readonly RecallEntry[];
+  /** Additive pure ViewSpec view over raw records; existing query() semantics are unchanged. */
+  queryView?(view: ViewSpec): readonly RecallEntry[];
   clear(): void;
   close(): void;
 }
@@ -105,6 +107,531 @@ export function normalizeRecallQuery(q: RecallQuery): NormalizedRecallQuery | nu
   };
 }
 
+
+
+/* ------------------------------------------------------------------------- *
+ * Mnemon Gap #1: pure ViewSpec (Core / Source / Strategy) + effective
+ * importance half-life ranking over raw recall records.
+ *
+ * Core: existing RecallQuery matching/pagination plus a candidate budget.
+ * Source: kind allow-list and optional raw field projection.
+ * Strategy: deterministic recency or effective-importance ordering.
+ *
+ * Mnemon's effective-importance formula is used verbatim by default:
+ *   EI = baseWeight(importance 1..5)
+ *        * max(1, log(1 + accessCount))
+ *        * 0.5 ^ (ageSinceLastAccess / halfLife)
+ *        * (1 + 0.1 * min(edgeCount, 5))
+ * Metadata may supply importance/salience/accessCount/lastAccessedAt/edgeCount;
+ * no wall clock is read. Without a strategy nowTs, ranking uses the newest
+ * candidate timestamp as the deterministic reference time.
+ * ------------------------------------------------------------------------- */
+
+export const RECALL_VIEW_SPEC_VERSION = 1 as const;
+export const RECALL_VIEW_DEFAULT_CANDIDATE_LIMIT = RECALL_QUERY_MAX_LIMIT;
+export const RECALL_VIEW_MAX_CANDIDATES = RECALL_QUERY_MAX_LIMIT;
+export const RECALL_VIEW_DEFAULT_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
+export const RECALL_VIEW_DEFAULT_IMPORTANCE = 3;
+export const RECALL_VIEW_EDGE_BONUS_CAP = 5;
+export const RECALL_VIEW_DEFAULT_EDGE_WEIGHT = 0.1;
+export const RECALL_VIEW_MAX_SOURCE_KINDS = 64;
+export const RECALL_VIEW_BASE_IMPORTANCE_WEIGHTS: Readonly<Record<number, number>> = Object.freeze({
+  1: 0.15,
+  2: 0.3,
+  3: 0.5,
+  4: 0.8,
+  5: 1,
+});
+
+export type RecallViewRanking = 'recency' | 'effective-importance';
+
+export interface ViewSpecCore {
+  /** Existing raw recall filters and requested page (normalized via normalizeRecallQuery). */
+  readonly query?: RecallQuery;
+  /** Maximum recency-ordered candidates to rank/evaluate (default 1000, capped 1000). */
+  readonly candidateLimit?: number;
+}
+
+export interface ViewSpecSource {
+  /** Restrict to these raw recall_entries.kind values; empty/omitted = all kinds. */
+  readonly kinds?: readonly string[];
+  /** Keep raw metadata in projected entries (default true; false omits the field). */
+  readonly includeMetadata?: boolean;
+  /** Keep raw region geometry in projected entries (default true; false omits it). */
+  readonly includeRegion?: boolean;
+}
+
+export interface ViewSpecStrategy {
+  /** 'recency' is the existing query order; 'effective-importance' enables decay ranking. */
+  readonly ranking?: RecallViewRanking;
+  /** Half-life for 0.5 ^ (age/halfLife); default 30 days. Must be finite and > 0. */
+  readonly halfLifeMs?: number;
+  /** Deterministic reference timestamp for decay. Omitted -> newest candidate ts. */
+  readonly nowTs?: number;
+  /** Importance level used when an entry does not carry valid metadata.importance (1..5). */
+  readonly defaultImportance?: number;
+  /** Multiplier applied to the base salience (default 1). */
+  readonly salienceWeight?: number;
+  /** Multiplier inside max(1, log1p(accessCount) * accessWeight) (default 1). */
+  readonly accessWeight?: number;
+  /** Access reinforcement on/off (default true). */
+  readonly accessReinforcement?: boolean;
+  /** Apply half-life time decay on/off (default true). */
+  readonly decay?: boolean;
+  /** Per-edge bonus inside 1 + min(edgeCount, 5) * edgeWeight (default 0.1). */
+  readonly edgeWeight?: number;
+  /** Graph edge bonus on/off (default true). */
+  readonly edgeReinforcement?: boolean;
+}
+
+/** Pure, serializable view specification: Core / Source / Strategy. */
+export interface ViewSpec {
+  readonly version?: typeof RECALL_VIEW_SPEC_VERSION;
+  readonly core?: ViewSpecCore;
+  readonly source?: ViewSpecSource;
+  readonly strategy?: ViewSpecStrategy;
+}
+
+export interface NormalizedViewSpecCore {
+  readonly query: NormalizedRecallQuery;
+  readonly candidateLimit: number;
+}
+
+export interface NormalizedViewSpecSource {
+  readonly kinds: readonly string[];
+  readonly includeMetadata: boolean;
+  readonly includeRegion: boolean;
+}
+
+export interface NormalizedViewSpecStrategy {
+  readonly ranking: RecallViewRanking;
+  readonly halfLifeMs: number;
+  readonly nowTs?: number;
+  readonly defaultImportance: number;
+  readonly salienceWeight: number;
+  readonly accessWeight: number;
+  readonly accessReinforcement: boolean;
+  readonly decay: boolean;
+  readonly edgeWeight: number;
+  readonly edgeReinforcement: boolean;
+}
+
+export interface NormalizedViewSpec {
+  readonly version: typeof RECALL_VIEW_SPEC_VERSION;
+  readonly core: NormalizedViewSpecCore;
+  readonly source: NormalizedViewSpecSource;
+  readonly strategy: NormalizedViewSpecStrategy;
+}
+
+/** Fail-closed pure normalization for a ViewSpec; null means invalid input. */
+export function normalizeViewSpec(input: ViewSpec | null | undefined = {}): NormalizedViewSpec | null {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return null;
+  const raw = input as unknown as Record<string, unknown>;
+  if (raw.version !== undefined && raw.version !== RECALL_VIEW_SPEC_VERSION) return null;
+
+  const rawCore = raw.core === undefined ? {} : raw.core;
+  if (rawCore === null || typeof rawCore !== 'object' || Array.isArray(rawCore)) return null;
+  const coreRecord = rawCore as Record<string, unknown>;
+  const rawQuery = coreRecord.query;
+  if (rawQuery !== undefined && (rawQuery === null || typeof rawQuery !== 'object' || Array.isArray(rawQuery))) return null;
+  const normalizedQuery = normalizeRecallQuery((rawQuery ?? {}) as RecallQuery);
+  if (normalizedQuery === null) return null;
+  let candidateLimit = RECALL_VIEW_DEFAULT_CANDIDATE_LIMIT;
+  const rawCandidateLimit = coreRecord.candidateLimit;
+  if (rawCandidateLimit !== undefined) {
+    if (typeof rawCandidateLimit !== 'number' || Number.isNaN(rawCandidateLimit) || rawCandidateLimit <= 0) return null;
+    candidateLimit = Number.isFinite(rawCandidateLimit)
+      ? Math.min(RECALL_VIEW_MAX_CANDIDATES, Math.max(1, Math.floor(rawCandidateLimit)))
+      : RECALL_VIEW_MAX_CANDIDATES;
+  }
+
+  const rawSource = raw.source === undefined ? {} : raw.source;
+  if (rawSource === null || typeof rawSource !== 'object' || Array.isArray(rawSource)) return null;
+  const sourceRecord = rawSource as Record<string, unknown>;
+  const kinds: string[] = [];
+  if (sourceRecord.kinds !== undefined) {
+    if (!Array.isArray(sourceRecord.kinds)) return null;
+    const seen = new Set<string>();
+    for (const rawKind of sourceRecord.kinds) {
+      if (typeof rawKind !== 'string') return null;
+      const kind = rawKind.trim();
+      if (kind.length === 0) continue;
+      if (kind.length > 128) return null;
+      if (seen.has(kind)) continue;
+      seen.add(kind);
+      kinds.push(kind);
+      if (kinds.length > RECALL_VIEW_MAX_SOURCE_KINDS) return null;
+    }
+  }
+  if (sourceRecord.includeMetadata !== undefined && typeof sourceRecord.includeMetadata !== 'boolean') return null;
+  if (sourceRecord.includeRegion !== undefined && typeof sourceRecord.includeRegion !== 'boolean') return null;
+  const includeMetadata = sourceRecord.includeMetadata !== false;
+  const includeRegion = sourceRecord.includeRegion !== false;
+
+  const rawStrategy = raw.strategy === undefined ? {} : raw.strategy;
+  if (rawStrategy === null || typeof rawStrategy !== 'object' || Array.isArray(rawStrategy)) return null;
+  const strategyRecord = rawStrategy as Record<string, unknown>;
+  const ranking = strategyRecord.ranking === undefined ? 'recency' : strategyRecord.ranking;
+  if (ranking !== 'recency' && ranking !== 'effective-importance') return null;
+
+  let halfLifeMs = RECALL_VIEW_DEFAULT_HALF_LIFE_MS;
+  if (strategyRecord.halfLifeMs !== undefined) {
+    if (typeof strategyRecord.halfLifeMs !== 'number' || !Number.isFinite(strategyRecord.halfLifeMs) || strategyRecord.halfLifeMs <= 0) return null;
+    halfLifeMs = strategyRecord.halfLifeMs;
+  }
+  let nowTs: number | undefined;
+  if (strategyRecord.nowTs !== undefined) {
+    if (typeof strategyRecord.nowTs !== 'number' || !Number.isFinite(strategyRecord.nowTs)) return null;
+    nowTs = strategyRecord.nowTs;
+  }
+  let defaultImportance = RECALL_VIEW_DEFAULT_IMPORTANCE;
+  if (strategyRecord.defaultImportance !== undefined) {
+    if (typeof strategyRecord.defaultImportance !== 'number'
+      || !Number.isInteger(strategyRecord.defaultImportance)
+      || strategyRecord.defaultImportance < 1
+      || strategyRecord.defaultImportance > 5) return null;
+    defaultImportance = strategyRecord.defaultImportance;
+  }
+  const readNonNegative = (value: unknown, fallback: number): number | null => {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+    return value;
+  };
+  const salienceWeight = readNonNegative(strategyRecord.salienceWeight, 1);
+  if (salienceWeight === null) return null;
+  const accessWeight = readNonNegative(strategyRecord.accessWeight, 1);
+  if (accessWeight === null) return null;
+  const edgeWeight = readNonNegative(strategyRecord.edgeWeight, RECALL_VIEW_DEFAULT_EDGE_WEIGHT);
+  if (edgeWeight === null) return null;
+  if (strategyRecord.accessReinforcement !== undefined && typeof strategyRecord.accessReinforcement !== 'boolean') return null;
+  if (strategyRecord.edgeReinforcement !== undefined && typeof strategyRecord.edgeReinforcement !== 'boolean') return null;
+  if (strategyRecord.decay !== undefined && typeof strategyRecord.decay !== 'boolean') return null;
+
+  return {
+    version: RECALL_VIEW_SPEC_VERSION,
+    core: { query: normalizedQuery, candidateLimit },
+    source: { kinds, includeMetadata, includeRegion },
+    strategy: {
+      ranking,
+      halfLifeMs,
+      ...(nowTs !== undefined ? { nowTs } : {}),
+      defaultImportance,
+      salienceWeight,
+      accessWeight,
+      accessReinforcement: strategyRecord.accessReinforcement !== false,
+      decay: strategyRecord.decay !== false,
+      edgeWeight,
+      edgeReinforcement: strategyRecord.edgeReinforcement !== false,
+    },
+  };
+}
+
+/** Pure composition helper: validates defaults and returns the normalized ViewSpec. */
+export function createViewSpec(input: ViewSpec = {}): NormalizedViewSpec {
+  const normalized = normalizeViewSpec(input);
+  if (normalized === null) throw new RangeError('invalid recall ViewSpec');
+  return normalized;
+}
+
+export const DEFAULT_RECALL_VIEW_SPEC: NormalizedViewSpec = createViewSpec();
+
+function normalizeRecallStrategy(strategy: ViewSpecStrategy | undefined): NormalizedViewSpecStrategy | null {
+  const normalized = normalizeViewSpec(strategy === undefined ? {} : { strategy });
+  return normalized === null ? null : normalized.strategy;
+}
+
+function compareRecallRecency(a: RecallEntry, b: RecallEntry): number {
+  if (a.ts !== b.ts) return b.ts - a.ts;
+  return b.id - a.id;
+}
+
+function recallMetadataRecord(entry: RecallEntry): Record<string, unknown> {
+  const metadata = entry.metadata;
+  return metadata !== null && typeof metadata === 'object' && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown>
+    : {};
+}
+
+function readRecallMetadataNumber(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Number(value.trim()))) return Number(value.trim());
+  }
+  return undefined;
+}
+
+function readRecallMetadataTimestamp(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const trimmed = value.trim();
+      const numeric = Number(trimmed);
+      if (Number.isFinite(numeric)) return numeric;
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function readRecallMetadataImportance(record: Record<string, unknown>): number | undefined {
+  const numeric = readRecallMetadataNumber(record, ['importance']);
+  if (numeric !== undefined) {
+    const rounded = Math.round(numeric);
+    if (rounded >= 1 && rounded <= 5) return rounded;
+    return undefined;
+  }
+  const raw = record.importance;
+  if (typeof raw !== 'string') return undefined;
+  switch (raw.trim().toLowerCase()) {
+    case 'critical': return 5;
+    case 'high': return 4;
+    case 'normal':
+    case 'medium': return 3;
+    case 'low': return 2;
+    case 'minimal': return 1;
+    default: return undefined;
+  }
+}
+
+export interface RecallImportanceSignals {
+  readonly importance: number;
+  readonly accessCount: number;
+  readonly lastAccessedAt: number;
+  readonly edgeCount: number;
+  /** Optional explicit 0..1 base salience override (metadata.salience). */
+  readonly salience?: number;
+}
+
+/** Extract pure importance inputs from raw metadata without reading a clock. */
+export function extractRecallImportanceSignals(
+  entry: RecallEntry,
+  strategy: ViewSpecStrategy = {},
+): RecallImportanceSignals {
+  const normalized = normalizeRecallStrategy(strategy);
+  if (normalized === null) throw new RangeError('invalid recall ViewSpec strategy');
+  const record = recallMetadataRecord(entry);
+  const importance = readRecallMetadataImportance(record) ?? normalized.defaultImportance;
+  const accessRaw = readRecallMetadataNumber(record, ['accessCount', 'access_count', 'accesses']);
+  const accessCount = accessRaw === undefined ? 0 : Math.min(1_000_000, Math.max(0, Math.floor(accessRaw)));
+  const lastAccessedAt = readRecallMetadataTimestamp(record, ['lastAccessedAt', 'last_accessed_at', 'lastAccessTs']) ?? entry.ts;
+  let edgeCount = readRecallMetadataNumber(record, ['edgeCount', 'edge_count', 'degree']);
+  const rawEdges = record.edges;
+  if (edgeCount === undefined && Array.isArray(rawEdges)) edgeCount = rawEdges.length;
+  if (edgeCount === undefined && typeof rawEdges === 'number' && Number.isFinite(rawEdges)) edgeCount = rawEdges;
+  const edge = edgeCount === undefined ? 0 : Math.max(0, Math.floor(edgeCount));
+  const rawSalience = record.salience;
+  let salience: number | undefined;
+  if (typeof rawSalience === 'number' && Number.isFinite(rawSalience) && rawSalience >= 0) {
+    salience = Math.min(1, rawSalience);
+  }
+  return {
+    importance,
+    accessCount,
+    lastAccessedAt,
+    edgeCount: Math.min(RECALL_VIEW_EDGE_BONUS_CAP, edge),
+    ...(salience !== undefined ? { salience } : {}),
+  };
+}
+
+export interface RecallEffectiveImportance {
+  readonly effectiveImportance: number;
+  readonly baseImportanceWeight: number;
+  readonly baseSalience: number;
+  readonly salience: number;
+  readonly accessFactor: number;
+  readonly decayFactor: number;
+  readonly edgeFactor: number;
+  readonly ageMs: number;
+  readonly referenceTs: number;
+  readonly importance: number;
+  readonly accessCount: number;
+  readonly lastAccessedAt: number;
+  readonly edgeCount: number;
+}
+
+function computeEffectiveImportanceResolved(
+  entry: RecallEntry,
+  strategy: NormalizedViewSpecStrategy,
+  referenceTsOverride?: number,
+): RecallEffectiveImportance {
+  const signals = extractRecallImportanceSignals(entry, strategy);
+  const referenceTs = referenceTsOverride ?? strategy.nowTs ?? entry.ts;
+  const baseImportanceWeight = RECALL_VIEW_BASE_IMPORTANCE_WEIGHTS[signals.importance] ?? RECALL_VIEW_BASE_IMPORTANCE_WEIGHTS[3]!;
+  const baseSalience = signals.salience !== undefined ? signals.salience : baseImportanceWeight;
+  const salience = baseSalience * strategy.salienceWeight;
+  const accessFactor = strategy.accessReinforcement
+    ? Math.max(1, Math.log1p(signals.accessCount) * strategy.accessWeight)
+    : 1;
+  const ageMs = Math.max(0, referenceTs - signals.lastAccessedAt);
+  const decayFactor = strategy.decay ? Math.pow(0.5, ageMs / strategy.halfLifeMs) : 1;
+  const edgeFactor = strategy.edgeReinforcement
+    ? 1 + Math.min(RECALL_VIEW_EDGE_BONUS_CAP, signals.edgeCount) * strategy.edgeWeight
+    : 1;
+  return {
+    effectiveImportance: salience * accessFactor * decayFactor * edgeFactor,
+    baseImportanceWeight,
+    baseSalience,
+    salience,
+    accessFactor,
+    decayFactor,
+    edgeFactor,
+    ageMs,
+    referenceTs,
+    importance: signals.importance,
+    accessCount: signals.accessCount,
+    lastAccessedAt: signals.lastAccessedAt,
+    edgeCount: signals.edgeCount,
+  };
+}
+
+/** Deterministic EI detail (pure; explicit nowTs avoids any wall-clock read). */
+export function computeEffectiveImportance(
+  entry: RecallEntry,
+  strategy: ViewSpecStrategy = {},
+): RecallEffectiveImportance {
+  const normalized = normalizeRecallStrategy(strategy);
+  if (normalized === null) throw new RangeError('invalid recall ViewSpec strategy');
+  return computeEffectiveImportanceResolved(entry, normalized);
+}
+
+/**
+ * Rank raw records by effective importance descending, then recency/id for ties.
+ * When strategy.nowTs is omitted the newest candidate ts is the reference time.
+ */
+export function rankRecallEntriesByEffectiveImportance(
+  entries: readonly RecallEntry[],
+  strategy: ViewSpecStrategy = {},
+): readonly RecallEntry[] {
+  const normalized = normalizeRecallStrategy(strategy);
+  if (normalized === null) throw new RangeError('invalid recall ViewSpec strategy');
+  if (entries.length === 0) return EMPTY_RECALL_QUERY_RESULT;
+  let newestTs = entries[0]!.ts;
+  for (const entry of entries) if (entry.ts > newestTs) newestTs = entry.ts;
+  const referenceTs = normalized.nowTs ?? newestTs;
+  const scored = entries.map((entry) => ({
+    entry,
+    score: computeEffectiveImportanceResolved(entry, normalized, referenceTs).effectiveImportance,
+  }));
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score > a.score ? 1 : -1;
+    return compareRecallRecency(a.entry, b.entry);
+  });
+  return scored.map(({ entry }) => entry);
+}
+
+function recallEntryMatchesNormalizedQuery(entry: RecallEntry, query: NormalizedRecallQuery): boolean {
+  if (query.kind !== undefined && entry.kind !== query.kind) return false;
+  if (query.sinceTs !== undefined && entry.ts < query.sinceTs) return false;
+  if (query.untilTs !== undefined && entry.ts > query.untilTs) return false;
+  const needle = query.text?.toLowerCase();
+  if (needle !== undefined && !entry.text.toLowerCase().includes(needle)) return false;
+  return true;
+}
+
+function projectRecallViewEntry(entry: RecallEntry, source: NormalizedViewSpecSource): RecallEntry {
+  if (source.includeMetadata && source.includeRegion && source.kinds.length === 0) return entry;
+  return {
+    id: entry.id,
+    ts: entry.ts,
+    kind: entry.kind,
+    text: entry.text,
+    ...(source.includeRegion && entry.region !== undefined ? { region: entry.region } : {}),
+    ...(source.includeMetadata && entry.metadata !== undefined ? { metadata: entry.metadata } : {}),
+  };
+}
+
+function finishRecallViewCandidates(
+  candidates: readonly RecallEntry[],
+  resolved: NormalizedViewSpec,
+): readonly RecallEntry[] {
+  if (candidates.length === 0) return EMPTY_RECALL_QUERY_RESULT;
+  let ordered: readonly RecallEntry[];
+  if (resolved.strategy.ranking === 'effective-importance') {
+    let newestTs = candidates[0]!.ts;
+    for (const candidate of candidates) if (candidate.ts > newestTs) newestTs = candidate.ts;
+    const referenceTs = resolved.strategy.nowTs ?? newestTs;
+    const scored = candidates.map((entry) => ({
+      entry,
+      score: computeEffectiveImportanceResolved(entry, resolved.strategy, referenceTs).effectiveImportance,
+    }));
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score > a.score ? 1 : -1;
+      return compareRecallRecency(a.entry, b.entry);
+    });
+    ordered = scored.map(({ entry }) => entry);
+  } else {
+    ordered = [...candidates].sort(compareRecallRecency);
+  }
+  const page = ordered.slice(resolved.core.query.offset, resolved.core.query.offset + resolved.core.query.limit);
+  if (page.length === 0) return EMPTY_RECALL_QUERY_RESULT;
+  return page.map((entry) => projectRecallViewEntry(entry, resolved.source));
+}
+
+/**
+ * Pure ViewSpec evaluator over an arbitrary raw record snapshot. Applies Core
+ * query filters, Source kind allow-list and projection, then Strategy ordering
+ * and paging over a recency-bounded candidate set. No wall clock is read.
+ */
+export function evaluateRecallView(
+  entries: readonly RecallEntry[],
+  spec: ViewSpec = {},
+): readonly RecallEntry[] {
+  const resolved = normalizeViewSpec(spec);
+  if (resolved === null) return EMPTY_RECALL_QUERY_RESULT;
+  if (entries.length === 0) return EMPTY_RECALL_QUERY_RESULT;
+  const kindSet = resolved.source.kinds.length === 0 ? null : new Set(resolved.source.kinds);
+  const candidates = entries
+    .filter((entry) => recallEntryMatchesNormalizedQuery(entry, resolved.core.query))
+    .filter((entry) => kindSet === null || kindSet.has(entry.kind))
+    .slice()
+    .sort(compareRecallRecency)
+    .slice(0, resolved.core.candidateLimit);
+  return finishRecallViewCandidates(candidates, resolved);
+}
+
+/**
+ * Query a ledger through a pure ViewSpec candidate (existing query() is left
+ * byte-for-byte unchanged). Candidate retrieval is bounded by candidateLimit;
+ * source kind filters are pushed down per-kind when needed for completeness.
+ */
+export function queryRecallView(
+  ledger: RecallLedger,
+  spec: ViewSpec = {},
+): readonly RecallEntry[] {
+  const resolved = normalizeViewSpec(spec);
+  if (resolved === null) return EMPTY_RECALL_QUERY_RESULT;
+  const query = resolved.core.query;
+  const sourceKinds = resolved.source.kinds;
+  if (sourceKinds.length > 0 && query.kind !== undefined && !sourceKinds.includes(query.kind)) {
+    return EMPTY_RECALL_QUERY_RESULT;
+  }
+  const fetchKinds = sourceKinds.length > 0 ? [...sourceKinds] : query.kind !== undefined ? [query.kind] : [];
+  const candidateQuery: RecallQuery = {
+    ...query,
+    limit: resolved.core.candidateLimit,
+    offset: 0,
+  };
+  let candidates: RecallEntry[];
+  if (fetchKinds.length === 0) {
+    candidates = [...ledger.query(candidateQuery)];
+  } else {
+    const byId = new Map<number, RecallEntry>();
+    for (const kind of fetchKinds) {
+      for (const entry of ledger.query({ ...candidateQuery, kind })) byId.set(entry.id, entry);
+    }
+    candidates = [...byId.values()].sort(compareRecallRecency).slice(0, resolved.core.candidateLimit);
+  }
+  if (candidates.length === 0) return EMPTY_RECALL_QUERY_RESULT;
+  if (sourceKinds.length > 0) {
+    const kindSet = new Set(sourceKinds);
+    candidates = candidates.filter((entry) => kindSet.has(entry.kind));
+  }
+  return finishRecallViewCandidates(candidates, resolved);
+}
+
 /** Fast in-memory RecallLedger for tests and ephemeral sessions. */
 export class InMemoryRecallLedger implements RecallLedger {
   private readonly entries: RecallEntry[] = [];
@@ -163,6 +690,11 @@ export class InMemoryRecallLedger implements RecallLedger {
       out.push(e);
     }
     return out.length === 0 ? EMPTY_RECALL_QUERY_RESULT : out;
+  }
+
+  queryView(view: ViewSpec): readonly RecallEntry[] {
+    if (this.closed) throw new Error('RecallLedger is closed');
+    return queryRecallView(this, view);
   }
 
   clear(): void {
@@ -430,7 +962,7 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
   };
 
   let closed = false;
-  return {
+  const ledger: RecallLedger = {
     append(input) {
       if (closed) throw new Error('SqliteRecallLedger is closed');
       const regionJson = input.region ? JSON.stringify(input.region) : null;
@@ -535,6 +1067,10 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       const rows = prepared(sql).all(...params) as LedgerRow[];
       return rows.length === 0 ? EMPTY_RECALL_QUERY_RESULT : rows.map(rowToEntry);
     },
+    queryView(view) {
+      if (closed) throw new Error('SqliteRecallLedger is closed');
+      return queryRecallView(ledger, view);
+    },
     clear() {
       if (closed) throw new Error('SqliteRecallLedger is closed');
       db.exec('BEGIN IMMEDIATE; DELETE FROM recall_entries; DELETE FROM recall_entries_grams; COMMIT;');
@@ -549,4 +1085,5 @@ export async function openSqliteRecallLedger(dbPath: string): Promise<RecallLedg
       db.close();
     },
   };
+  return ledger;
 }
