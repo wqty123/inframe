@@ -84,6 +84,78 @@ export interface SpatialMergeResult {
   readonly reason?: string;
 }
 
+/** One entry changed between two durable commits (semantic comparison, not timestamps). */
+export interface SpatialDiffModifiedEntry {
+  readonly entryId: string;
+  readonly before: SpatialWorkspaceEntry;
+  readonly after: SpatialWorkspaceEntry;
+}
+
+/** Durable commit-to-commit diff; reads committed snapshots only, never the undo stack. */
+export interface SpatialCommitDiff {
+  readonly fromCommitId: string;
+  readonly toCommitId: string;
+  readonly added: readonly SpatialWorkspaceEntry[];
+  readonly removed: readonly SpatialWorkspaceEntry[];
+  readonly modified: readonly SpatialDiffModifiedEntry[];
+  readonly unchangedCount: number;
+}
+
+export interface SpatialGCOptions {
+  /** Report the exact set of garbage without mutating any table/map. */
+  readonly dryRun?: boolean;
+  /** SQLite only: VACUUM after committed deletions to reclaim file pages. */
+  readonly vacuum?: boolean;
+}
+
+export interface SpatialGCBucketStats {
+  readonly scanned: number;
+  readonly reachable: number;
+  readonly unreachable: number;
+  readonly deleted: number;
+  readonly reclaimedBytes: number;
+}
+
+export interface SpatialGCResult {
+  /** False when reachability could not be proven (missing object / malformed commit). */
+  readonly ok: boolean;
+  readonly dryRun: boolean;
+  readonly objects: SpatialGCBucketStats;
+  readonly historyBlobs: SpatialGCBucketStats;
+  readonly deletedObjects: number;
+  readonly deletedHistoryBlobs: number;
+  readonly wouldDeleteObjects: number;
+  readonly wouldDeleteHistoryBlobs: number;
+  readonly reclaimedBytes: number;
+  readonly wouldReclaimBytes: number;
+  readonly missingObjectHashes: readonly string[];
+  readonly errors: readonly string[];
+  readonly compacted: boolean;
+}
+
+interface SpatialGCObjectRow { readonly entryHash: string; readonly opJson: string; }
+interface SpatialGCHistoryBlobRow { readonly blobHash: string; readonly payloadJson: string; readonly sizeBytes: number; }
+
+interface SpatialGCSnapshot {
+  readonly objects: readonly SpatialGCObjectRow[];
+  readonly historyBlobs: readonly SpatialGCHistoryBlobRow[];
+  readonly reachableObjectHashes: ReadonlySet<string>;
+  readonly seedTexts: readonly string[];
+  readonly missingObjectHashes: readonly string[];
+  readonly errors: readonly string[];
+}
+
+const SPATIAL_GC_HASH_RE = /[0-9a-f]{64}/g;
+
+function collectSpatialGCBlobRefs(text: string, candidates: ReadonlySet<string>, into: Set<string>): void {
+  if (!text || candidates.size === 0) return;
+  SPATIAL_GC_HASH_RE.lastIndex = 0;
+  for (const match of text.matchAll(SPATIAL_GC_HASH_RE)) {
+    const hash = match[0];
+    if (candidates.has(hash)) into.add(hash);
+  }
+}
+
 export interface VersionedSpatialState<T = unknown> {
   readonly hostKey: string;
   readonly branch: string;
@@ -781,6 +853,47 @@ export class InMemorySpatialLayerFS {
     };
   }
 
+  /**
+   * Durable commit-to-commit diff. Reads immutable committed snapshots from the
+   * commit store after lazy-loading persisted hosts, and never touches the mutable
+   * workspace undoStack. Equality is semantic (timestamps excluded) to match merge.
+   * Unknown commit ids fail closed with undefined rather than fabricating a result.
+   */
+  diff(commitA: string, commitB: string): SpatialCommitDiff | undefined {
+    this.ensureAllHostsLoaded();
+    const before = this.commits.get(commitA);
+    const after = this.commits.get(commitB);
+    if (!before || !after) return undefined;
+    const beforeEntries = new Map(before.entries.map((entry) => [entry.entryId, entry]));
+    const afterEntries = new Map(after.entries.map((entry) => [entry.entryId, entry]));
+    const ids = new Set<string>([...beforeEntries.keys(), ...afterEntries.keys()]);
+    const sortedIds = [...ids].sort();
+    const added: SpatialWorkspaceEntry[] = [];
+    const removed: SpatialWorkspaceEntry[] = [];
+    const modified: SpatialDiffModifiedEntry[] = [];
+    let unchangedCount = 0;
+    for (const entryId of sortedIds) {
+      const oldEntry = beforeEntries.get(entryId);
+      const newEntry = afterEntries.get(entryId);
+      if (!oldEntry && newEntry) {
+        added.push(cloneEntry(newEntry));
+      } else if (oldEntry && !newEntry) {
+        removed.push(cloneEntry(oldEntry));
+      } else if (oldEntry && newEntry) {
+        if (semanticEntryJson(oldEntry) === semanticEntryJson(newEntry)) unchangedCount += 1;
+        else modified.push({ entryId, before: cloneEntry(oldEntry), after: cloneEntry(newEntry) });
+      }
+    }
+    return {
+      fromCommitId: before.commitId,
+      toCommitId: after.commitId,
+      added,
+      removed,
+      modified,
+      unchangedCount,
+    };
+  }
+
 
   status(hostKey: string, branch = 'main'): SpatialWorkspaceStatus | undefined {
     this.ensureHostLoaded(hostKey);
@@ -962,6 +1075,126 @@ export class InMemorySpatialLayerFS {
   }
 
   /** Hooks overridden by durable implementations. */
+
+  /** Entries currently held only by open workspaces; used to keep blob payloads referenced by uncommitted state. */
+  protected spatialGCLiveWorkspaceEntries(): readonly SpatialWorkspaceEntry[] {
+    const entries: SpatialWorkspaceEntry[] = [];
+    for (const workspace of this.workspaces.values()) entries.push(...workspace.entries.values());
+    return entries;
+  }
+
+  /** In-memory reachability snapshot: committed entries are the only object-GC roots. */
+  protected spatialGCSnapshot(): SpatialGCSnapshot {
+    this.ensureAllHostsLoaded();
+    const objects: SpatialGCObjectRow[] = [];
+    for (const [entryHash, entry] of this.entryObjects) {
+      objects.push({ entryHash, opJson: this.entryDigest(entry).objectJson });
+    }
+    const historyBlobs: SpatialGCHistoryBlobRow[] = [];
+    for (const [blobHash, blob] of this.historyBlobs) {
+      historyBlobs.push({ blobHash, payloadJson: stableStringify(blob.payload), sizeBytes: blob.sizeBytes });
+    }
+    const reachableObjectHashes = new Set<string>();
+    const seedTexts: string[] = [];
+    for (const commit of this.commits.values()) {
+      for (const entry of commit.entries) {
+        const digest = this.entryDigest(entry);
+        reachableObjectHashes.add(digest.entryHash);
+        seedTexts.push(digest.objectJson);
+      }
+    }
+    for (const state of this.states.values()) seedTexts.push(stableStringify(state.state));
+    for (const entry of this.spatialGCLiveWorkspaceEntries()) seedTexts.push(this.entryDigest(entry).objectJson);
+    const missingObjectHashes = [...reachableObjectHashes].filter((hash) => !this.entryObjects.has(hash)).sort();
+    return { objects, historyBlobs, reachableObjectHashes, seedTexts, missingObjectHashes, errors: [] };
+  }
+
+  protected spatialGCVacuum(): boolean { return false; }
+
+  protected applySpatialGCDeletions(objectHashes: readonly string[], blobHashes: readonly string[]): void {
+    for (const hash of objectHashes) this.entryObjects.delete(hash);
+    for (const hash of blobHashes) {
+      const blob = this.historyBlobs.get(hash);
+      if (blob) this.historyBlobCacheBytes = Math.max(0, this.historyBlobCacheBytes - blob.sizeBytes);
+      this.historyBlobs.delete(hash);
+    }
+  }
+
+  /** Shared GC planner/executor over an in-memory or SQLite raw snapshot. */
+  protected runSpatialGC(snapshot: SpatialGCSnapshot, options: SpatialGCOptions = {}): SpatialGCResult {
+    const dryRun = options.dryRun === true;
+    const candidates = new Set(snapshot.historyBlobs.map((blob) => blob.blobHash));
+    const byHash = new Map(snapshot.historyBlobs.map((blob) => [blob.blobHash, blob]));
+    const reachableBlobHashes = new Set<string>();
+    for (const text of snapshot.seedTexts) collectSpatialGCBlobRefs(text, candidates, reachableBlobHashes);
+    // Referenced blobs may themselves embed another blob hash: compute the transitive closure.
+    for (let cursor = 0; cursor < reachableBlobHashes.size; cursor += 1) {
+      const hash = [...reachableBlobHashes][cursor]!;
+      const blob = byHash.get(hash);
+      if (blob) collectSpatialGCBlobRefs(blob.payloadJson, candidates, reachableBlobHashes);
+    }
+    const unreachableObjects = snapshot.objects.filter((object) => !snapshot.reachableObjectHashes.has(object.entryHash));
+    const unreachableBlobs = snapshot.historyBlobs.filter((blob) => !reachableBlobHashes.has(blob.blobHash));
+    const objectWouldReclaim = unreachableObjects.reduce((total, object) => total + Buffer.byteLength(object.opJson), 0);
+    const blobWouldReclaim = unreachableBlobs.reduce((total, blob) => total + blob.sizeBytes, 0);
+    const missing = [...snapshot.missingObjectHashes].sort();
+    const errors = [...snapshot.errors];
+    if (missing.length > 0) errors.push(`missing reachable spatial_objects: ${missing.join(', ')}`);
+    const ok = errors.length === 0;
+    let deletedObjects = 0; let deletedHistoryBlobs = 0; let reclaimedBytes = 0; let compacted = false;
+    if (!dryRun && ok) {
+      if (unreachableObjects.length > 0 || unreachableBlobs.length > 0) {
+        this.applySpatialGCDeletions(unreachableObjects.map((object) => object.entryHash), unreachableBlobs.map((blob) => blob.blobHash));
+      }
+      deletedObjects = unreachableObjects.length;
+      deletedHistoryBlobs = unreachableBlobs.length;
+      reclaimedBytes = objectWouldReclaim + blobWouldReclaim;
+      if (options.vacuum === true) compacted = this.spatialGCVacuum();
+    }
+    return {
+      ok,
+      dryRun,
+      objects: {
+        scanned: snapshot.objects.length,
+        reachable: snapshot.objects.length - unreachableObjects.length,
+        unreachable: unreachableObjects.length,
+        deleted: deletedObjects,
+        reclaimedBytes: dryRun || !ok ? 0 : objectWouldReclaim,
+      },
+      historyBlobs: {
+        scanned: snapshot.historyBlobs.length,
+        reachable: snapshot.historyBlobs.length - unreachableBlobs.length,
+        unreachable: unreachableBlobs.length,
+        deleted: deletedHistoryBlobs,
+        reclaimedBytes: dryRun || !ok ? 0 : blobWouldReclaim,
+      },
+      deletedObjects,
+      deletedHistoryBlobs,
+      wouldDeleteObjects: ok ? unreachableObjects.length : 0,
+      wouldDeleteHistoryBlobs: ok ? unreachableBlobs.length : 0,
+      reclaimedBytes,
+      wouldReclaimBytes: ok ? objectWouldReclaim + blobWouldReclaim : 0,
+      missingObjectHashes: missing,
+      errors,
+      compacted,
+    };
+  }
+
+  /** Reclaim content-addressed entry objects and history blobs not referenced by any commit/state/workspace. */
+  gc(options: SpatialGCOptions = {}): SpatialGCResult {
+    return this.runSpatialGC(this.spatialGCSnapshot(), options);
+  }
+
+  /** Alias for GC with optional SQLite VACUUM page reclamation. */
+  compact(options: SpatialGCOptions = {}): SpatialGCResult {
+    return this.gc({ ...options, vacuum: options.vacuum ?? true });
+  }
+
+  /** Friendly alias for callers that prefer a descriptive name. */
+  collectGarbage(options: SpatialGCOptions = {}): SpatialGCResult {
+    return this.gc(options);
+  }
+
   protected persistBranchHead(_hostKey: string, _branch: string, _commitId: string): void {}
   protected persistCommit(_commit: SpatialCommit): void {}
   protected persistState(_state: VersionedSpatialState): void {}
@@ -1338,6 +1571,78 @@ export async function openSqliteSpatialLayerFS(
         entries,
         ...(rows.length > limit ? { nextOffset: offset + limit } : {}),
       };
+    }
+
+
+    /** SQLite GC snapshot: read raw manifests + tables so a missing object does not throw before we can report it. */
+    protected override spatialGCSnapshot(): SpatialGCSnapshot {
+      const commitRows = prepared('SELECT entries_json FROM spatial_commits').all() as Array<{ entries_json: string }>;
+      const objectRows = prepared('SELECT entry_hash, op_json FROM spatial_objects').all() as Array<{ entry_hash: string; op_json: string }>;
+      const blobRows = prepared('SELECT blob_hash, payload_json, size_bytes FROM history_blobs').all() as Array<{ blob_hash: string; payload_json: string; size_bytes: number }>;
+      const stateRows = prepared('SELECT state_json FROM spatial_state').all() as Array<{ state_json: string }>;
+      const reachableObjectHashes = new Set<string>();
+      const seedTexts: string[] = [];
+      const errors: string[] = [];
+      for (const row of commitRows) {
+        seedTexts.push(row.entries_json);
+        let parsed: unknown;
+        try { parsed = JSON.parse(row.entries_json); } catch { errors.push('malformed spatial_commits.entries_json'); continue; }
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object' || typeof (item as { entryId?: unknown }).entryId !== 'string') {
+              errors.push('malformed legacy spatial_commits.entries_json entry'); continue;
+            }
+            try { reachableObjectHashes.add(spatialEntryHash(item as SpatialWorkspaceEntry)); }
+            catch { errors.push('unhashable legacy spatial_commits.entries_json entry'); }
+          }
+        } else if (parsed && typeof parsed === 'object') {
+          for (const value of Object.values(parsed as Record<string, unknown>)) {
+            if (typeof value === 'string') reachableObjectHashes.add(value);
+            else errors.push('malformed spatial_commits.entries_json manifest');
+          }
+        } else {
+          errors.push('malformed spatial_commits.entries_json shape');
+        }
+      }
+      const objects = objectRows.map((row) => ({ entryHash: row.entry_hash, opJson: row.op_json }));
+      const objectByHash = new Map(objects.map((object) => [object.entryHash, object]));
+      for (const hash of reachableObjectHashes) {
+        const object = objectByHash.get(hash);
+        if (object) seedTexts.push(object.opJson);
+      }
+      for (const row of stateRows) seedTexts.push(row.state_json);
+      for (const state of this.states.values()) seedTexts.push(stableStringify(state.state));
+      for (const entry of this.spatialGCLiveWorkspaceEntries()) seedTexts.push(this.entryDigest(entry).objectJson);
+      const missingObjectHashes = [...reachableObjectHashes].filter((hash) => !objectByHash.has(hash)).sort();
+      return {
+        objects,
+        historyBlobs: blobRows.map((row) => ({ blobHash: row.blob_hash, payloadJson: row.payload_json, sizeBytes: row.size_bytes })),
+        reachableObjectHashes, seedTexts, missingObjectHashes, errors,
+      };
+    }
+
+    protected override applySpatialGCDeletions(objectHashes: readonly string[], blobHashes: readonly string[]): void {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const deleteObject = prepared('DELETE FROM spatial_objects WHERE entry_hash = ?');
+        const deleteBlob = prepared('DELETE FROM history_blobs WHERE blob_hash = ?');
+        for (const hash of objectHashes) deleteObject.run(hash);
+        for (const hash of blobHashes) deleteBlob.run(hash);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      for (const hash of objectHashes) this.entryObjects.delete(hash);
+      for (const hash of blobHashes) {
+        const cached = this.historyBlobs.get(hash);
+        if (cached) this.historyBlobCacheBytes = Math.max(0, this.historyBlobCacheBytes - cached.sizeBytes);
+        this.historyBlobs.delete(hash);
+      }
+    }
+
+    protected override spatialGCVacuum(): boolean {
+      try { db.exec('VACUUM'); return true; } catch { return false; }
     }
 
     override close(): void {
