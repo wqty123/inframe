@@ -1036,6 +1036,44 @@ input:focus-visible,
   max-width: 100%;
   max-height: 100%;
 }
+/* #323 Mermaid SVG safeguards. Sanitized Mermaid theme CSS remains authoritative
+   where present (its id-scoped selectors outrank these class fallbacks); these
+   rules only prevent browser-default black bricks, invisible text and unstyled
+   arrowheads when a theme rule is absent or dropped. */
+.l1-mermaid svg text,
+.l1-diagram svg text,
+.l1-mermaid svg tspan,
+.l1-diagram svg tspan {
+  fill: rgb(var(--l1-ink-rgb));
+  color: rgb(var(--l1-ink-rgb));
+  paint-order: stroke;
+  stroke: rgba(var(--host-bg-rgb), .55);
+  stroke-width: 1.25px;
+}
+
+.l1-mermaid svg .flowchart-link,
+.l1-diagram svg .flowchart-link,
+.l1-mermaid svg .edgePath path,
+.l1-diagram svg .edgePath path {
+  fill: none;
+  stroke: rgba(var(--l1-ink-rgb), .82);
+  stroke-width: 1.5px;
+}
+
+.l1-mermaid svg .node .label-container,
+.l1-diagram svg .node .label-container {
+  fill: rgba(var(--l1-ink-rgb), .12);
+  stroke: rgba(var(--l1-ink-rgb), .52);
+  stroke-width: 1.25px;
+}
+
+.l1-mermaid svg .marker path,
+.l1-diagram svg .marker path,
+.l1-mermaid svg marker path,
+.l1-diagram svg marker path {
+  fill: rgb(var(--l1-ink-rgb));
+  stroke: rgb(var(--l1-ink-rgb));
+}
 
 /* #237 Mermaid fallback: visible bounded source text only, never a card. */
 .l1-mermaid-fallback {
