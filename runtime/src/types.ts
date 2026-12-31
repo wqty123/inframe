@@ -1092,6 +1092,8 @@ export interface RecallQuery {
   readonly untilTs?: TimestampMs;
   readonly limit?: number;
   readonly offset?: number;
+  /** Optional semantic query embedding; used only by an available HybridRecallVectorIndex. */
+  readonly queryVector?: readonly number[];
 }
 
 /** Marching Squares contour returned by native segmentation (issue #89 P2.3).
