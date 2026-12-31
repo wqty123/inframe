@@ -7,7 +7,14 @@ import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextp
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
-import { AttentionEngine, buildAttentionSpotlight, diffUiaSnapshots, estimateTokens } from './attention.js';
+import {
+  AttentionEngine,
+  bareObserveDesktopWindowCandidates,
+  buildAttentionSpotlight,
+  diffUiaSnapshots,
+  estimateTokens,
+} from './attention.js';
+import { collectBareObserveDesktopFallback } from './desktop-window-probe.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import {
   SpatialSnapshotStore,
@@ -107,6 +114,7 @@ import type {
   AttentionSpotlight,
   ChildSessionStatus,
   ConsistencyObservation,
+  DesktopObservationFallback,
   ConfirmWriteHandler,
   InputNackEvent,
   ObserveRequest,
@@ -138,6 +146,9 @@ import type {
 
 
 /** Issue #237: deterministic natural-language global language policy compiler (no model call). */
+/** #323: optional bare-observe desktop enumeration seam (tests may inject deterministic rows). */
+export type BareObserveDesktopProbe = () => DesktopObservationFallback;
+
 const LANGUAGE_POLICY_PROMPT_MAX_CHARS = 2_048;
 const LANGUAGE_POLICY_OBSERVE_MAX_DECISIONS = 32;
 const LANGUAGE_POLICY_OBSERVE_MAX_CONFLICTS = 8;
@@ -266,7 +277,15 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
   };
   const fitSpotlight = (value: Record<string, unknown>): unknown | undefined => {
     const spot = JSON.parse(JSON.stringify(value)) as Record<string, any>;
-    if (fits({ ...out, spotlight: spot })) return value;
+    // #323: the auto-populated desktop fallback is optional context. Keep it out of
+    // the main enlargement loop so it never evicts core fields such as activeOverlays;
+    // after all priority fields fit, maybeReattachDesktopFallback() may restore it.
+    const hadDesktop = spot.desktopWindows !== undefined || spot.desktopTextSummary !== undefined;
+    if (hadDesktop) {
+      delete spot.desktopWindows;
+      delete spot.desktopTextSummary;
+    }
+    if (fits({ ...out, spotlight: spot })) return hadDesktop ? spot : value;
     spot.truncated = true;
     const dropOne = (): boolean => {
       if (spot.periphery?.windows?.length) { spot.periphery.windows.pop(); return true; }
@@ -274,6 +293,10 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
       if (spot.parafovea?.window?.freeMargins?.length) { spot.parafovea.window.freeMargins.pop(); return true; }
       if (spot.fovea?.controls?.length) { spot.fovea.controls.pop(); return true; }
       if (spot.fovea?.texts?.length) { spot.fovea.texts.pop(); return true; }
+      // #323 bare-observe desktop fallback is optional context; shed it before the
+      // spotlight skeleton fallback so caller-facing fields keep their envelope slots.
+      if (spot.desktopWindows?.length) { spot.desktopWindows.pop(); return true; }
+      if (spot.desktopTextSummary !== undefined) { delete spot.desktopTextSummary; return true; }
       return false;
     };
     while (!fits({ ...out, spotlight: spot })) {
@@ -314,6 +337,23 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
     else if (Array.isArray(value)) accepted = fitArray(field, value);
     else accepted = fits({ ...out, [field]: value }) ? value : undefined;
     if (accepted !== undefined) out[field] = accepted;
+  }
+  // #323: restore the optional desktop fallback only when the final envelope still
+  // fits; otherwise it stays trimmed (never at the expense of activeOverlays/etc.).
+  const rawSpotlight = raw.spotlight;
+  const finalSpotlight = out.spotlight;
+  if (rawSpotlight !== null && typeof rawSpotlight === 'object' && !Array.isArray(rawSpotlight)
+    && finalSpotlight !== null && typeof finalSpotlight === 'object' && !Array.isArray(finalSpotlight)) {
+    const original = rawSpotlight as Record<string, unknown>;
+    const hasDesktopWindows = Array.isArray(original.desktopWindows);
+    const hasDesktopSummary = original.desktopTextSummary !== undefined;
+    if (hasDesktopWindows || hasDesktopSummary) {
+      const candidate: Record<string, unknown> = { ...(finalSpotlight as Record<string, unknown>) };
+      if (hasDesktopWindows) candidate.desktopWindows = original.desktopWindows;
+      if (hasDesktopSummary) candidate.desktopTextSummary = original.desktopTextSummary;
+      if (typeof candidate.usedTokens === 'number') candidate.usedTokens = estimateTokens(candidate);
+      if (fits({ ...out, spotlight: candidate })) out.spotlight = candidate;
+    }
   }
   return (markerFits ? { ...out, ...marker } : out) as T;
 }
@@ -802,6 +842,8 @@ export interface NewtypeRuntimeOptions {
   readonly wallpaperInpainting?: WallpaperInpaintCoordinatorOptions | null;
   /** #323 Scenario B/C: optional local NMT provider/cache configuration for EN/JA overlay translation. */
   readonly transformTranslation?: TransformTranslationPipelineOptions;
+  /** #323: optional bare-observe desktop fallback probe; defaults to bounded Win32 enumeration; null disables. */
+  readonly bareObserveDesktopProbe?: BareObserveDesktopProbe | null;
 }
 
 export interface ObserveDigestProbe {
@@ -906,6 +948,8 @@ export class NewtypeRuntime {
   private readonly uiEvents: UiEvent[] = [];
   private readonly uiEventListeners = new Set<() => void>();
   private sceneCandidates: readonly SceneCandidate[] = [];
+  /** #323: bare-observe desktop enumeration fallback (null disables; default is the Win32 probe). */
+  private readonly bareObserveDesktopProbe: BareObserveDesktopProbe | null;
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private speculativeContext: SpeculativeLocalContext | undefined;
   private state: RuntimeState = 'STOPPED';
@@ -980,6 +1024,9 @@ export class NewtypeRuntime {
       ? null
       : new WallpaperInpaintCoordinator(options.wallpaperInpainting);
     this.transformTranslation = new TransformTranslationPipeline(options.transformTranslation ?? {});
+    this.bareObserveDesktopProbe = options.bareObserveDesktopProbe === null
+      ? null
+      : options.bareObserveDesktopProbe ?? (() => collectBareObserveDesktopFallback());
     this.backgroundJobs = new BackgroundJobTracker({
       clock: this.slaGuard.clock,
       hardSlaMs: this.slaGuard.hardSlaMs,
@@ -2406,7 +2453,26 @@ export class NewtypeRuntime {
     if (req.intent) {
       this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
     }
-    const candidates = req.candidates ?? this.sceneCandidates;
+    let candidates = req.candidates ?? this.sceneCandidates;
+    let bareDesktop: DesktopObservationFallback | undefined;
+    // #323 bare-observe fallback: only when the caller supplied no candidates and
+    // no native scene snapshot has been ingested. Explicit candidates (even []) and
+    // existing sceneCandidates remain 100% authoritative and never trigger the probe.
+    if (req.candidates === undefined && this.sceneCandidates.length === 0 && this.bareObserveDesktopProbe !== null) {
+      try {
+        const fallback = this.bareObserveDesktopProbe();
+        if (fallback !== null && typeof fallback === 'object' && Array.isArray(fallback.windows) && fallback.windows.length > 0) {
+          const automaticCandidates = bareObserveDesktopWindowCandidates(fallback.windows);
+          if (automaticCandidates.length > 0) {
+            bareDesktop = fallback;
+            candidates = automaticCandidates;
+          }
+        }
+      } catch {
+        // Fail soft: enumeration/UIA unavailability or timeout leaves empty candidates.
+        bareDesktop = undefined;
+      }
+    }
     const focus = this.attention.resolveFocus(nowTs, candidates);
     // One shared gaze trail per observe (issue #95/#103): priming, pronouns and
     // cognitive-blockage detection all read the same ring snapshot instead of
@@ -2472,15 +2538,21 @@ export class NewtypeRuntime {
       ? this.speculativeContext
       : undefined;
     let profileMark = profileEnabled ? performance.now() : 0;
+    const bareDesktopForegroundHwnd = bareDesktop?.windows.find((window) => window.foreground)?.hwnd;
+    const spotlightHwnd = bareDesktopForegroundHwnd ?? this.lastSceneHwnd;
     const spotlight = buildAttentionSpotlight({
       focus,
       candidates,
       spatialObjects: allSpatialObjects,
       visualSamples: this.visualSamples,
       uiEvents: allUiEvents,
-      ...(this.lastSceneHwnd !== undefined ? { hwnd: this.lastSceneHwnd } : {}),
+      ...(spotlightHwnd !== undefined ? { hwnd: spotlightHwnd } : {}),
       ...(req.tokenBudget !== undefined ? { tokenBudget: req.tokenBudget } : {}),
-      ...this.spotlightDocumentContext(this.lastSceneHwnd),
+      ...this.spotlightDocumentContext(spotlightHwnd),
+      ...(bareDesktop !== undefined ? {
+        desktopWindows: bareDesktop.windows,
+        ...(bareDesktop.textSummary !== null ? { desktopTextSummary: bareDesktop.textSummary } : {}),
+      } : {}),
       untrustedScreenText: true,
     });
     // Fovea text/control entries already carry `untrusted: true` from the builder, so

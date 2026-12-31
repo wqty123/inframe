@@ -340,6 +340,33 @@ export interface SpotlightWindowHandle {
   readonly handle: string;
 }
 
+/** #323 bare-observe auto-populated desktop window entry (top-level visible only). */
+export interface DesktopWindowSummary {
+  readonly hwnd: number;
+  readonly title: string;
+  readonly rect: Rect;
+  readonly foreground: boolean;
+  readonly processId?: number;
+}
+
+/** Lightweight text summary derived from the bounded desktop window titles. */
+export interface DesktopTextSummary {
+  readonly source: 'window-titles';
+  readonly text: string;
+  readonly windowCount: number;
+  readonly foregroundTitle?: string;
+  readonly foregroundHwnd?: number;
+  readonly truncated?: true;
+}
+
+/** Output of the fail-soft bare-observe desktop enumeration fallback. */
+export interface DesktopObservationFallback {
+  readonly windows: readonly DesktopWindowSummary[];
+  readonly textSummary: DesktopTextSummary | null;
+  readonly truncated?: true;
+  readonly unavailableReason?: string;
+}
+
 export interface SpotlightPeriphery {
   readonly windows: readonly SpotlightWindowHandle[];
 }
@@ -377,6 +404,9 @@ export interface AttentionSpotlight {
   readonly languagePolicy?: ObserveLanguagePolicyContext;
   /** Issue #237 consistency lens: present only when generic conflict detection found discrepancies. */
   readonly consistency?: ConsistencyObservation;
+  /** #323 bare-observe desktop window fallback; omitted when enumeration was not needed/failed. */
+  readonly desktopWindows?: readonly DesktopWindowSummary[];
+  readonly desktopTextSummary?: DesktopTextSummary;
 }
 
 /** Per-candidate language policy decision summary (generic surface classification). */
