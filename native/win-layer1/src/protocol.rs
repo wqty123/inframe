@@ -494,6 +494,25 @@ pub struct OverlayStyle {
     /// fully opaque shape edges; translucent surfaces (e.g. soft glints) set this lower.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub opacity: Option<f32>,
+    /// Explicit background mask corner radius (physical px). `0` is a valid
+    /// sharp corner; omitted keeps the legacy adaptive 8..24px defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
+    pub border_radius: Option<f32>,
+    /// Inner text inset on each side of a painted card (physical px).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
+    pub padding: Option<f32>,
+    /// Line height as a multiple of the resolved font size.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
+    pub line_height: Option<f32>,
+    /// Additional glyph advance spacing in DIPs (can be negative).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
+    pub letter_spacing: Option<f32>,
+    /// Card border stroke width in physical px; omitted/0 draws no border.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
+    pub border_width: Option<f32>,
+    /// Only `justify` changes alignment today; absent/other values keep leading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<String>,
     /// Optional style-level locale fallback when `semantics.parameters` omits one.
     #[serde(default, deserialize_with = "deserialize_optional_locale", skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
@@ -1130,6 +1149,10 @@ pub struct WindowInfo {
     pub document_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_hash: Option<String>,
+    /// Opaque document-scoped anchor key: the same live identity used to reconcile
+    /// PaintAnchor.documentKey (hash when available, otherwise the resolved URI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_x_ratio: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]

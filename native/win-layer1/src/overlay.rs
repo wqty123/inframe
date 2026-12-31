@@ -1,8 +1,11 @@
+use crate::anchor_occlusion::{AnchorKey, AnchorLifecycle, ScreenOffset};
 use crate::protocol::{
     ImagePayload, LeaderPoint, OverlayPatch, OverlayPatchKind, OverlayStyle, PaintAnchor,
     PaintOperation, Rect,
 };
 use std::rc::Rc;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 pub const CLICK_THROUGH_EX_STYLE: u32 = 0x0000_0008 // WS_EX_TOPMOST
     | 0x0008_0000 // WS_EX_LAYERED
@@ -97,12 +100,60 @@ fn effective_patch_opacity(patch: &OverlayPatch) -> f32 {
 /// backends. `None` fields fall back to the shared defaults: 13.0px DIPs,
 /// weight 400, upright, Segoe UI.
 fn patch_text_style(patch: &OverlayPatch) -> crate::text_format_cache::TextStyleOverride<'_> {
+    let style = patch.style.as_ref();
     crate::text_format_cache::TextStyleOverride {
         size_dips: patch.font_size,
         weight: patch.font_weight,
         italic: patch.font_italic,
         family: patch.font_family.as_deref(),
+        line_height: style.and_then(|value| value.line_height),
+        letter_spacing: style.and_then(|value| value.letter_spacing),
+        text_align: style.and_then(|value| value.text_align.as_deref()),
     }
+}
+
+/// Optional card geometry/typography values are finite-gated by serde and clamped again
+/// here so oversized inputs can only shrink layouts safely, never wrap geometry.
+fn patch_corner_radius(patch: &OverlayPatch, width: i32, height: i32) -> f32 {
+    let max_radius = width.min(height).max(0) as f32 / 2.0;
+    match patch.style.as_ref().and_then(|style| style.border_radius) {
+        Some(radius) if radius.is_finite() => radius.clamp(0.0, max_radius),
+        _ => (height as f32).clamp(8.0, 24.0),
+    }
+}
+
+fn patch_padding(patch: &OverlayPatch) -> i32 {
+    match patch.style.as_ref().and_then(|style| style.padding) {
+        Some(padding) if padding.is_finite() => padding.clamp(0.0, 4096.0).round() as i32,
+        _ => 0,
+    }
+}
+
+fn patch_border_width(patch: &OverlayPatch, width: i32, height: i32) -> i32 {
+    match patch.style.as_ref().and_then(|style| style.border_width) {
+        Some(border) if border.is_finite() => {
+            border.clamp(0.0, width.min(height).max(0) as f32 / 2.0).round() as i32
+        }
+        _ => 0,
+    }
+}
+
+fn patch_text_rect(rect: RECT, padding: i32) -> Option<RECT> {
+    if padding <= 0 { return Some(rect); }
+    let left = rect.left.checked_add(padding)?;
+    let top = rect.top.checked_add(padding)?;
+    let right = rect.right.checked_sub(padding)?;
+    let bottom = rect.bottom.checked_sub(padding)?;
+    (left < right && top < bottom).then_some(RECT { left, top, right, bottom })
+}
+
+fn patch_text_rect_f32(rect: D2D_RECT_F, padding: i32) -> Option<D2D_RECT_F> {
+    if padding <= 0 { return Some(rect); }
+    let left = rect.left + padding as f32;
+    let top = rect.top + padding as f32;
+    let right = rect.right - padding as f32;
+    let bottom = rect.bottom - padding as f32;
+    (left < right && top < bottom).then_some(D2D_RECT_F { left, top, right, bottom })
 }
 
 /// Extract the canonical known BCP-47 locale for L0 DirectWrite selection.
@@ -1020,6 +1071,19 @@ fn resolve_anchor_screen_rect(
     else {
         return empty;
     };
+    if anchor.document_key.is_some() {
+        let Some(dx) = finite_round_i32(x) else { return empty; };
+        let Some(dy) = finite_round_i32(y) else { return empty; };
+        let Some(dw) = finite_round_i32(width) else { return empty; };
+        let Some(dh) = finite_round_i32(height) else { return empty; };
+        let Some(sx) = finite_round_i32(scroll_dx) else { return empty; };
+        let Some(sy) = finite_round_i32(scroll_dy) else { return empty; };
+        return crate::anchor_occlusion::apply_anchor_offset(
+            Rect { x: dx, y: dy, width: dw.max(0), height: dh.max(0) },
+            ScreenOffset::new(client.x, client.y),
+            ScreenOffset::new(sx, sy),
+        );
+    }
     if !scroll_dx.is_finite() || !scroll_dy.is_finite() {
         return empty;
     }
@@ -1034,6 +1098,57 @@ fn resolve_anchor_screen_rect(
         return empty;
     };
     Rect { x: sx, y: sy, width: rw.max(0), height: rh.max(0) }
+}
+
+/// Legacy anchors without a document_key deliberately bypass document lifecycle routing.
+fn document_scoped_anchor_key(patch: &OverlayPatch) -> Option<AnchorKey> {
+    patch.anchor.as_ref()
+        .filter(|anchor| anchor.document_key.is_some())
+        .map(AnchorKey::from_paint_anchor)
+}
+
+fn document_scoped_anchor_keys(patches: &[OverlayPatch]) -> Vec<AnchorKey> {
+    let keys: std::collections::BTreeSet<AnchorKey> = patches.iter()
+        .filter_map(document_scoped_anchor_key)
+        .collect();
+    keys.into_iter().collect()
+}
+
+/// Reconcile the pure document-scoped lifecycle with live window observations. New keys are
+/// registered, alive windows switch/restore by their active document, and closed windows
+/// remove their anchors. Only keys with an alive observation are returned as paintable.
+fn reconcile_anchor_lifecycle(
+    lifecycle: &mut AnchorLifecycle,
+    keys: &[AnchorKey],
+    observations: &[(u64, bool, Option<String>)],
+) -> std::collections::HashSet<AnchorKey> {
+    for key in keys {
+        if lifecycle.state(key).is_none() {
+            lifecycle.visible(key.clone());
+        }
+    }
+    for (hwnd, alive, active_document) in observations {
+        let _ = lifecycle.observe_window(*hwnd, *alive, active_document.as_deref());
+    }
+    let current: std::collections::HashSet<&AnchorKey> = keys.iter().collect();
+    let alive_hwnds: std::collections::HashSet<u64> = observations.iter()
+        .filter(|(_, alive, _)| *alive)
+        .map(|(hwnd, _, _)| *hwnd)
+        .collect();
+    lifecycle.visible_keys()
+        .filter(|key| current.contains(key) && alive_hwnds.contains(&key.anchor_hwnd))
+        .cloned()
+        .collect()
+}
+
+/// Drop hidden document-scoped patches from one paint pass while keeping their state for
+/// later tab restoration. Legacy unscoped anchors always stay in the pass.
+fn retain_anchor_visible_patches(
+    patches: &mut Vec<OverlayPatch>,
+    visible: &std::collections::HashSet<AnchorKey>,
+) {
+    patches.retain(|patch| document_scoped_anchor_key(patch)
+        .is_none_or(|key| visible.contains(&key)));
 }
 
 /// Apply one drag delta to a patch's written geometry (issue #99).
@@ -2378,6 +2493,109 @@ mod tests {
         assert_eq!(overlay_capture_visible_startup(Some("garbage"), true), true);
     }
 
+    #[test]
+    fn a3_style_fields_are_optional_and_explicit_zero_radius_stays_sharp() {
+        let op: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "styled-card",
+            "rect": {"x": 0, "y": 0, "width": 200, "height": 100},
+            "kind": "text", "content": "styled",
+            "style": {
+                "backgroundRgb": [12, 34, 56], "borderRadius": 0,
+                "padding": 12, "lineHeight": 1.5, "letterSpacing": 0.5,
+                "borderWidth": 2, "textAlign": "justify"
+            }
+        })).unwrap();
+        let mut patches = Vec::new();
+        apply_patch_operation(&mut patches, op);
+        let patch = &patches[0];
+        let style = patch.style.as_ref().expect("style survives decode");
+        assert_eq!(style.border_radius, Some(0.0));
+        assert_eq!(style.padding, Some(12.0));
+        assert_eq!(style.line_height, Some(1.5));
+        assert_eq!(style.letter_spacing, Some(0.5));
+        assert_eq!(style.border_width, Some(2.0));
+        assert_eq!(style.text_align.as_deref(), Some("justify"));
+        assert_eq!(patch_corner_radius(patch, 200, 100), 0.0);
+        assert_eq!(patch_padding(patch), 12);
+        assert_eq!(patch_border_width(patch, 200, 100), 2);
+        let text_style = patch_text_style(patch);
+        assert_eq!(text_style.line_height, Some(1.5));
+        assert_eq!(text_style.letter_spacing, Some(0.5));
+        assert_eq!(text_style.text_align, Some("justify"));
+        let text_rect = patch_text_rect(RECT { left: 0, top: 0, right: 200, bottom: 100 }, 12).unwrap();
+        assert_eq!((text_rect.left, text_rect.top, text_rect.right, text_rect.bottom), (12, 12, 188, 88));
+
+        let legacy: PaintOperation = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "id": "legacy-card",
+            "rect": {"x": 0, "y": 0, "width": 200, "height": 100},
+            "kind": "text", "content": "legacy",
+            "style": {"backgroundRgb": [12, 34, 56]}
+        })).unwrap();
+        let mut legacy_patches = Vec::new();
+        apply_patch_operation(&mut legacy_patches, legacy);
+        let legacy_patch = &legacy_patches[0];
+        assert_eq!(patch_corner_radius(legacy_patch, 200, 100), 24.0);
+        assert_eq!(patch_padding(legacy_patch), 0);
+        assert_eq!(patch_border_width(legacy_patch, 200, 100), 0);
+        let legacy_style = legacy_patch.style.as_ref().unwrap();
+        assert_eq!(legacy_style.border_radius, None);
+        assert_eq!(legacy_style.padding, None);
+        assert_eq!(legacy_style.text_align, None);
+    }
+
+    #[test]
+    fn a1_document_scoped_anchor_resolution_uses_apply_anchor_offset_math() {
+        use crate::protocol::{AnchorCoordinateSpace, AnchoredRect};
+        let make_anchor = |document_key: Option<&str>| PaintAnchor {
+            hwnd: 42,
+            rect: AnchoredRect { x: 20.0, y: 30.0, width: 40.0, height: 20.0 },
+            coordinate_space: AnchorCoordinateSpace::ClientPixels,
+            scroll_x_ratio: None, scroll_y_ratio: None,
+            document_key: document_key.map(str::to_string),
+        };
+        let client = Rect { x: 200, y: 100, width: 500, height: 300 };
+        let scoped = resolve_anchor_screen_rect(&make_anchor(Some("doc:a")), client, 5.0, 7.0);
+        let legacy = resolve_anchor_screen_rect(&make_anchor(None), client, 5.0, 7.0);
+        assert_eq!(scoped, Rect { x: 215, y: 123, width: 40, height: 20 });
+        assert_eq!(legacy, scoped, "unscoped path keeps identical translation semantics");
+    }
+
+    #[test]
+    fn a1_anchor_lifecycle_hides_restores_tabs_and_clears_closed_windows() {
+        use crate::protocol::{AnchorCoordinateSpace, AnchoredRect};
+        let anchor = |doc: &str| PaintAnchor {
+            hwnd: 0x1234,
+            rect: AnchoredRect { x: 10.0, y: 20.0, width: 30.0, height: 20.0 },
+            coordinate_space: AnchorCoordinateSpace::ClientPixels,
+            scroll_x_ratio: None, scroll_y_ratio: None,
+            document_key: Some(doc.to_string()),
+        };
+        let a = drag_test_patch("doc-a", Rect { x: 10, y: 20, width: 30, height: 20 }, Some(anchor("doc:a")));
+        let b = drag_test_patch("doc-b", Rect { x: 10, y: 20, width: 30, height: 20 }, Some(anchor("doc:b")));
+        let legacy = drag_test_patch("legacy", Rect { x: 10, y: 20, width: 30, height: 20 }, None);
+        let keys = document_scoped_anchor_keys(&[a.clone(), b.clone(), legacy.clone()]);
+        assert_eq!(keys.len(), 2);
+        let key_a = document_scoped_anchor_key(&a).unwrap();
+        let key_b = document_scoped_anchor_key(&b).unwrap();
+        let mut lifecycle = AnchorLifecycle::new();
+        let visible = reconcile_anchor_lifecycle(&mut lifecycle, &keys, &[(0x1234, true, Some("doc:a".to_string()))]);
+        assert!(visible.contains(&key_a)); assert!(!visible.contains(&key_b));
+        let mut pass = vec![a.clone(), b.clone(), legacy.clone()];
+        retain_anchor_visible_patches(&mut pass, &visible);
+        assert_eq!(pass.iter().map(|patch| patch.id.as_str()).collect::<Vec<_>>(), vec!["doc-a", "legacy"]);
+        let visible = reconcile_anchor_lifecycle(&mut lifecycle, &keys, &[(0x1234, true, Some("doc:b".to_string()))]);
+        assert!(visible.contains(&key_b)); assert!(!visible.contains(&key_a));
+        let visible = reconcile_anchor_lifecycle(&mut lifecycle, &keys, &[(0x1234, true, Some("doc:a".to_string()))]);
+        assert!(visible.contains(&key_a)); assert!(!visible.contains(&key_b));
+        let visible = reconcile_anchor_lifecycle(&mut lifecycle, &keys, &[(0x1234, false, None)]);
+        assert!(visible.is_empty());
+        assert_eq!(lifecycle.state(&key_a), None, "window close clears the anchor lifecycle");
+        assert_eq!(lifecycle.state(&key_b), None);
+        let mut pass = vec![a, b, legacy];
+        retain_anchor_visible_patches(&mut pass, &visible);
+        assert_eq!(pass.iter().map(|patch| patch.id.as_str()).collect::<Vec<_>>(), vec!["legacy"], "legacy anchors are unaffected when scoped windows close");
+    }
+
     #[cfg(windows)]
     #[test]
     fn rich_component_gate_reports_host_unavailable_path_and_reason_instead_of_falling_back() {
@@ -2430,17 +2648,20 @@ mod platform {
         RegisterClassW, SetProcessDPIAware, SetWindowDisplayAffinity,
         GetWindowLongPtrW, LoadCursorW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
         IDC_APPSTARTING, IDC_ARROW, IDC_WAIT, WM_NCHITTEST, WM_SETCURSOR,
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWLP_USERDATA, GW_HWNDNEXT, HWND_TOPMOST, MSG,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         GWL_EXSTYLE, WS_EX_TRANSPARENT,
         WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_NCCREATE,
-        WM_DISPLAYCHANGE, WM_PAINT, WNDCLASSW,
+        WM_DISPLAYCHANGE, WM_PAINT, WM_TIMER, WNDCLASSW, SetTimer, KillTimer,
     };
 
     const WM_NEWTYPE_COMMAND: u32 = WM_APP + 41;
     const WM_NEWTYPE_REGION: u32 = WM_APP + 42;
+    /// Low-frequency recheck while document-scoped anchors exist: asynchronous UIA
+    /// document identity refreshes are throttled and do not post a WinEvent on arrival.
+    const ANCHOR_RECHECK_TIMER_ID: usize = 0x4E41;
     static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     /// Round86: our own overlay window must never feed its WinEvent stream back
     /// into WM_NEWTYPE_REGION. SetWindowRgn emits EVENT_OBJECT_LOCATIONCHANGE for
@@ -2467,6 +2688,9 @@ mod platform {
 
     struct OverlayWindowState {
         patches: Mutex<Vec<OverlayPatch>>,
+        /// Document-scoped anchor lifecycle (issue #323 A1): scoped patches are hidden by
+        /// tab/document changes and cleared on window close; unscoped anchors are untouched.
+        anchor_lifecycle: Mutex<AnchorLifecycle>,
         // Persistent full-virtual-screen backbuffer for atomic UpdateLayeredWindow presents.
         // Color-keyed layered windows repaint-composite continuously, so rasterizing directly
         // in WM_PAINT visibly flickers (black key flash between frames); composing offscreen
@@ -2591,6 +2815,19 @@ mod platform {
         }
         let da = unsafe { *dst.add(3) } as u32;
         unsafe { *dst.add(3) = (sa + (da * inv + 127) / 255).min(255) as u8 };
+    }
+
+    /// Edges matching the sharp/rounded mask without introducing a new D2D stroke API:
+    /// integer CPU fallback draws four filled bands; D2D paths use their frame primitive.
+    fn draw_cpu_border(surface: &mut FrameSurface, rect: RECT, width: i32, rgb: [u8; 3], alpha: f32) {
+        if width <= 0 { return; }
+        let x0 = width.min((rect.right - rect.left).max(0) / 2);
+        let y0 = width.min((rect.bottom - rect.top).max(0) / 2);
+        if x0 <= 0 || y0 <= 0 { return; }
+        surface.fill_span(rect.left, rect.top, rect.right, rect.top + y0, rgb, alpha);
+        surface.fill_span(rect.left, rect.bottom - y0, rect.right, rect.bottom, rgb, alpha);
+        surface.fill_span(rect.left, rect.top, rect.left + x0, rect.bottom, rgb, alpha);
+        surface.fill_span(rect.right - x0, rect.top, rect.right, rect.bottom, rgb, alpha);
     }
 
     struct FrameSurface {
@@ -2772,17 +3009,21 @@ mod platform {
                 // paint a saturated red/orange solid box over the user's screen. Only an
                 // explicit background_rgb opts into a filled card.
                 if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
-                    let radius = (rect.bottom - rect.top).clamp(8, 24);
+                    let radius = patch_corner_radius(patch, rect.right - rect.left, rect.bottom - rect.top).round() as i32;
                     surface.rounded_rect(&rect, radius, background, opacity);
                 }
+                let border_width = patch_border_width(patch, rect.right - rect.left, rect.bottom - rect.top);
+                if border_width > 0 { draw_cpu_border(surface, rect, border_width, accent, opacity); }
                 // Text coverage comes from a GDI-rendered white-on-black scratch mask so
                 // font antialiasing is preserved; see composite_text_mask.
                 if !patch.content.is_empty() {
-                    composite_text_mask(surface, patch, &rect, text_color, opacity);
+                    if let Some(text_rect) = patch_text_rect(rect, patch_padding(patch)) {
+                        composite_text_mask(surface, patch, &text_rect, text_color, opacity);
+                    }
                 }
             }
             OverlayPatchKind::Quiz | OverlayPatchKind::Diagram | OverlayPatchKind::Math | OverlayPatchKind::Katex => {
-                let radius = (rect.bottom - rect.top).clamp(8, 24);
+                let radius = patch_corner_radius(patch, rect.right - rect.left, rect.bottom - rect.top).round() as i32;
                 surface.rounded_rect(&rect, radius, background, opacity);
                 // Text coverage comes from a GDI-rendered white-on-black scratch mask so
                 // font antialiasing is preserved; see composite_text_mask.
@@ -2794,7 +3035,7 @@ mod platform {
                 if let Some(payload) = &patch.image_pixels {
                     composite_image(surface, &rect, payload, opacity);
                 } else {
-                    let radius = (rect.bottom - rect.top).clamp(8, 24);
+                    let radius = patch_corner_radius(patch, rect.right - rect.left, rect.bottom - rect.top).round() as i32;
                     surface.rounded_rect(&rect, radius, background, opacity);
                 }
             }
@@ -2970,6 +3211,9 @@ mod platform {
             weight: Some(weight),
             italic: None,
             family: None,
+            line_height: None,
+            letter_spacing: None,
+            text_align: None,
         }
     }
 
@@ -3148,9 +3392,11 @@ mod platform {
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
                 // Frameless ink by default (issue #108) — fill only when explicitly styled.
                 if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
-                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
+                let border_width = patch_border_width(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
+                if border_width > 0 { painter.frame(rect, accent, opacity, border_width as f32); }
                 // Round90: frameless L0 ink gets an APCA-compliant color and, only
                 // when the sampled background needs it, a faint optical scrim from
                 // the existing WGC snapshot cache (no new capture, no border/panel).
@@ -3162,12 +3408,14 @@ mod platform {
                 let ink = l0_plan.map(|plan| plan.ink_rgb).unwrap_or(text_color);
                 if let Some(plan) = l0_plan {
                     if plan.alpha > 0.0 {
-                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                         painter.rounded_fill(rect, radius, plan.scrim_rgb, opacity * plan.alpha);
                     }
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    if let Some(text_rect) = patch_text_rect_f32(rect, patch_padding(patch)) {
+                        painter.text_with_streaming_style_locale(&patch.content, text_rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    }
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -3176,7 +3424,7 @@ mod platform {
                     drawn = painter.image_for_patch(&patch.id, content_key, payload, rect, opacity);
                 }
                 if !drawn {
-                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
@@ -3356,9 +3604,11 @@ mod platform {
             OverlayPatchKind::Text | OverlayPatchKind::Callout => {
                 // Frameless ink by default (issue #108) — fill only when explicitly styled.
                 if patch.style.as_ref().and_then(|st| st.background_rgb).is_some() {
-                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
+                let border_width = patch_border_width(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
+                if border_width > 0 { painter.frame(rect, accent, opacity, border_width as f32); }
                 // Round90: frameless L0 ink gets an APCA-compliant color and, only
                 // when the sampled background needs it, a faint optical scrim from
                 // the existing WGC snapshot cache (no new capture, no border/panel).
@@ -3370,12 +3620,14 @@ mod platform {
                 let ink = l0_plan.map(|plan| plan.ink_rgb).unwrap_or(text_color);
                 if let Some(plan) = l0_plan {
                     if plan.alpha > 0.0 {
-                        let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                        let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                         painter.rounded_fill(rect, radius, plan.scrim_rgb, opacity * plan.alpha);
                     }
                 }
                 if !patch.content.is_empty() {
-                    painter.text_with_streaming_style_locale(&patch.content, rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    if let Some(text_rect) = patch_text_rect_f32(rect, patch_padding(patch)) {
+                        painter.text_with_streaming_style_locale(&patch.content, text_rect, ink, opacity, streaming, patch_text_style(patch), patch_locale(patch));
+                    }
                 }
             }
             OverlayPatchKind::ImagePatch => {
@@ -3384,7 +3636,7 @@ mod platform {
                     drawn = painter.image(payload, rect, opacity);
                 }
                 if !drawn {
-                    let radius = ((rect.bottom - rect.top).clamp(8.0, 24.0)) as f32;
+                    let radius = patch_corner_radius(patch, (rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32);
                     painter.rounded_fill(rect, radius, background, opacity);
                 }
             }
@@ -4200,6 +4452,7 @@ mod platform {
         let state = Box::new(OverlayWindowState {
             backbuffer: Mutex::new(None),
             patches: Mutex::new(Vec::new()),
+            anchor_lifecycle: Mutex::new(AnchorLifecycle::new()),
             content_versions: Mutex::new(std::collections::HashMap::new()),
             next_content_version: AtomicU64::new(0),
             virtual_tile_route_totals: Mutex::new(VirtualTileRoutePlanTotals::default()),
@@ -4247,6 +4500,17 @@ mod platform {
                     0,
                     WINEVENT_OUTOFCONTEXT,
                 ),
+                // A tab/document change in a browser keeps the same HWND but changes the
+                // window title; this is the cheap trigger to re-evaluate scoped anchors.
+                SetWinEventHook(
+                    EVENT_OBJECT_NAMECHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(overlay_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                ),
             ]
         };
         refresh_overlay_region(hwnd, state_ptr);
@@ -4260,7 +4524,9 @@ mod platform {
             if result <= 0 {
                 break;
             }
-            if message.message == WM_NEWTYPE_REGION {
+            if message.message == WM_NEWTYPE_REGION
+                || (message.message == WM_TIMER && message.wParam.0 == ANCHOR_RECHECK_TIMER_ID)
+            {
                 region_dirty = true;
             }
             unsafe {
@@ -4735,6 +5001,27 @@ mod platform {
         }
     }
 
+    /// Live observations for document-scoped anchors only. `document_identity_async` is the
+    /// same UIA/title/URL fingerprint source the window-info RPC exposes as documentHash;
+    /// no synchronous cross-process UIA call is made on the overlay thread.
+    fn anchor_window_observations(keys: &[AnchorKey]) -> Vec<(u64, bool, Option<String>)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut observations = Vec::new();
+        for key in keys {
+            if !seen.insert(key.anchor_hwnd) { continue; }
+            let hwnd_value = key.anchor_hwnd as isize;
+            let hwnd = hwnd_from_isize(hwnd_value);
+            let alive = hwnd_value != 0 && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+            };
+            let active_document = alive.then(|| crate::document::document_identity_async(hwnd_value))
+                .flatten()
+                .and_then(|identity| identity.hash.or(identity.uri));
+            observations.push((key.anchor_hwnd, alive, active_document));
+        }
+        observations
+    }
+
     #[derive(Debug, Clone, Copy)]
     struct LiveScrollState {
         x_ratio: Option<f32>,
@@ -5016,17 +5303,10 @@ mod platform {
         if foreground.0.is_null() || unsafe { GetAncestor(foreground, GA_ROOT) } != target_root {
             return Vec::new();
         }
-        let mut visible = vec![base];
-        for occluder in top_level_occluders(target, overlay) {
-            visible = visible
-                .into_iter()
-                .flat_map(|rect| subtract_rect(rect, occluder))
-                .collect();
-            if visible.is_empty() {
-                break;
-            }
-        }
-        visible
+        // Issue #323 A1: use the merged pure exact Z-order subtractor. Layers above the
+        // host remain listed as occluders; legacy unscoped anchors still only depend on
+        // their window (document lifecycle filtering applies exclusively to scoped keys).
+        crate::anchor_occlusion::compute_visible_rects(base, &top_level_occluders(target, overlay))
     }
 
     fn combine_rect_into_region(
@@ -5291,6 +5571,22 @@ mod platform {
             // the window procedure needs the same mutex while rasterizing the patches.
             patches.clone()
         };
+        // A1: hide/restore document-scoped anchors before region/layout/presentation. Hidden
+        // patches remain in state so returning to their document can restore them; omitting
+        // them from layout_sync also hides their L1 host DOM nodes until restore.
+        let mut patches = patches;
+        let anchor_keys = document_scoped_anchor_keys(&patches);
+        if !anchor_keys.is_empty() {
+            unsafe { let _ = SetTimer(Some(hwnd), ANCHOR_RECHECK_TIMER_ID, 500, None); }
+            let observations = anchor_window_observations(&anchor_keys);
+            let visible = match state.anchor_lifecycle.lock() {
+                Ok(mut lifecycle) => reconcile_anchor_lifecycle(&mut lifecycle, &anchor_keys, &observations),
+                Err(_) => std::collections::HashSet::new(),
+            };
+            retain_anchor_visible_patches(&mut patches, &visible);
+        } else {
+            unsafe { let _ = KillTimer(Some(hwnd), ANCHOR_RECHECK_TIMER_ID); }
+        }
         // Emit after releasing the patches lock: emit_ui_event_data touches the shared
         // quiz registry and wakes long-poll observe waiters.
         for (id, data) in moved_events {
