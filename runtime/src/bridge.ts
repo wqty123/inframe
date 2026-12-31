@@ -91,6 +91,7 @@ import type { TransformCacheInvalidationFilter } from './transform-cache.js';
 import { capturePriorityRank, type CapturePriorityHint } from './native-layer1.js';
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
 import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
+import { searchHybridRecall, type HybridRecallVectorIndex } from './hybrid-recall.js';
 import {
   evaluateGlobalLanguagePolicy,
   LANGUAGE_POLICY_DEFAULT_EXCLUDES,
@@ -823,6 +824,16 @@ export interface NewtypeRuntimeOptions {
   readonly ledger?: RecallLedger;
   /** If true, `stop()` closes the provided ledger; defaults to false for externally owned ledgers. */
   readonly ownsLedger?: boolean;
+  /** #342 Scenario E: optional hybrid semantic recall index. Absent = pure-FTS5 fast path. */
+  readonly hybridRecallIndex?: HybridRecallVectorIndex | null;
+  /** If true, stop()/dispose() closes the injected hybridRecallIndex. */
+  readonly ownsHybridRecallIndex?: boolean;
+  /**
+   * #342 Scenario E: optional lazy index factory (for example a wrapper around
+   * openSqliteVecRecallIndex). Awaiting it in start() keeps recall() synchronous;
+   * a runtime-opened index is owned/closed by default.
+   */
+  readonly hybridRecallIndexFactory?: () => Promise<HybridRecallVectorIndex | null> | HybridRecallVectorIndex | null;
   readonly spatialLayerFS?: InMemorySpatialLayerFS;
   readonly ownsSpatialLayerFS?: boolean;
   /** CoW spatial snapshot history capacity (default SpatialSnapshotStore.maxSnapshots = 128). */
@@ -972,6 +983,10 @@ export class NewtypeRuntime {
 
   private readonly ownsLedger: boolean;
   private readonly ownsSpatialLayerFS: boolean;
+  /** #342 Scenario E: optional semantic index; null is the pure-FTS5 zero-extra-cost path. */
+  private hybridRecallIndexValue: HybridRecallVectorIndex | null = null;
+  private readonly hybridRecallIndexFactory: (() => Promise<HybridRecallVectorIndex | null> | HybridRecallVectorIndex | null) | null;
+  private hybridRecallIndexOwned = false;
   private readonly activeSpatialBranches = new Map<string, string>();
   private readonly spatialHostByPaintId = new Map<string, SpatialHostRef>();
   private readonly spatialHwndByHostKey = new Map<string, number>();
@@ -1033,6 +1048,10 @@ export class NewtypeRuntime {
     this.ownsLedger = options.ownsLedger ?? options.ledger === undefined;
     this.spatialLayerFS = options.spatialLayerFS ?? new InMemorySpatialLayerFS();
     this.ownsSpatialLayerFS = options.ownsSpatialLayerFS ?? options.spatialLayerFS === undefined;
+    this.hybridRecallIndexValue = options.hybridRecallIndex ?? null;
+    this.hybridRecallIndexFactory = options.hybridRecallIndexFactory ?? null;
+    this.hybridRecallIndexOwned = options.ownsHybridRecallIndex
+      ?? (this.hybridRecallIndexValue === null && this.hybridRecallIndexFactory !== null);
     this.spatialSnapshotLimit = options.maxSpatialSnapshots;
     this.hostMessageSender = options.hostMessageSender ?? null;
     this.slaGuard = new InteractiveBudgetGuard(options.slaBudget);
@@ -1090,6 +1109,14 @@ export class NewtypeRuntime {
 
   private disposeHwndLifecycleBus(): void {
     this.hwndLifecycleBusValue.dispose();
+  }
+
+  /** #342 Scenario E: close only a runtime-owned hybrid index; caller-owned handles stay caller-owned. */
+  private releaseHybridRecallIndex(): void {
+    if (!this.hybridRecallIndexOwned) return;
+    const index = this.hybridRecallIndexValue;
+    this.hybridRecallIndexValue = null;
+    try { index?.close?.(); } catch { /* best-effort teardown must not block stop() */ }
   }
 
   /** CoW snapshot history over the runtime overlay list (issue #156 spatial bridge). */
@@ -1517,12 +1544,27 @@ export class NewtypeRuntime {
     return this.sessionToken;
   }
 
+  /** #342 Scenario E: active optional hybrid vector index (null = pure FTS5). */
+  get hybridRecallIndex(): HybridRecallVectorIndex | null {
+    return this.hybridRecallIndexValue;
+  }
+
   async start(): Promise<void> {
     if (this.state !== 'STOPPED') {
       throw new Error(`Cannot start NewtypeRuntime from state ${this.state}`);
     }
     this.state = 'STARTING';
     this.sessionToken = `newtype_${randomUUID()}`;
+    if (this.hybridRecallIndexFactory !== null && this.hybridRecallIndexValue === null) {
+      try {
+        const opened = await this.hybridRecallIndexFactory();
+        this.hybridRecallIndexValue = opened ?? null;
+      } catch {
+        // Optional semantic channel must never block runtime startup; recall stays
+        // on the pure-FTS5 path until a later successful start()/factory.
+        this.hybridRecallIndexValue = null;
+      }
+    }
     this.state = 'ACTIVE';
     this.transformPipelineDisposed = false;
     // #342: stop() disposes the owned bus; a fresh start owns a fresh bus+subscription.
@@ -1555,6 +1597,7 @@ export class NewtypeRuntime {
       this.teardownRuntimeOwners();
       this.resetTransientState();
       this.disposeHwndLifecycleBus();
+      this.releaseHybridRecallIndex();
       return;
     }
     this.state = 'STOPPING';
@@ -1586,6 +1629,7 @@ export class NewtypeRuntime {
       // cannot see stale events, spatial objects, revisions or diff baselines.
       this.resetTransientState();
       this.disposeHwndLifecycleBus();
+      this.releaseHybridRecallIndex();
       this.sessionToken = null;
       this.state = 'STOPPED';
     }
@@ -3688,6 +3732,23 @@ export class NewtypeRuntime {
           };
         });
     }
+    const hybridIndex = this.hybridRecallIndexValue;
+    if (hybridIndex !== null) {
+      const embedding = query.queryVector;
+      if (hybridIndex.available !== false && Array.isArray(embedding) && embedding.length > 0) {
+        // #342 Scenario E: FTS5 lexical candidates + vector RRF + the helper's
+        // existing decay/ViewSpec scoring contract. searchHybridRecall already
+        // degrades to the exact lexical page on vector errors/dimension mismatch.
+        return searchHybridRecall({
+          ledger: this.ledger,
+          index: hybridIndex,
+          query,
+          embedding,
+        }).entries;
+      }
+    }
+    // Gate 2: no index, no query vector, or sqlite-vec unavailable is the exact
+    // original RecallLedger.query() path with no hybrid allocation/work.
     return this.ledger.query(query);
   }
 }

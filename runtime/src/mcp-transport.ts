@@ -10,6 +10,7 @@ import type { ReversibleAction } from './types.js';
 import { ActError } from './types.js';
 import { ACT_ERROR_CODES } from './types.js';
 import { PAINT_DIAGRAM_LEGACY_FORMATS, PAINT_UI_CATALOG_TYPES } from './types.js';
+import { HYBRID_RECALL_MAX_VECTOR_DIMENSION } from './hybrid-recall.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
 import { LOCAL_OP_SLA_MS, withDeadline, type BackgroundJobProgress } from './sla-budget.js';
 import {
@@ -1141,6 +1142,8 @@ const recallInputSchema = z.object({
   untilTs: z.number().optional(),
   limit: z.number().int().positive().max(1000).optional(),
   offset: z.number().int().nonnegative().optional(),
+  /** Optional semantic query vector; requires a configured available HybridRecallVectorIndex. */
+  queryVector: z.array(z.number().finite()).min(1).max(HYBRID_RECALL_MAX_VECTOR_DIMENSION).optional(),
 }).strict();
 
 const recallOutputSchema = z.object({
