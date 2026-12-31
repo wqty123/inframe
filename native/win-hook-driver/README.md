@@ -9,9 +9,10 @@ branches in the hook logic. An explicit target whitelist is data supplied by the
 host safety gate, not compiled-in game knowledge.
 
 The primitive is deliberately header-only and dependency-free where possible:
-a host injects a detour backend (for example a MinHook adapter) and implements
-sink/worker boundaries locally. Nothing here installs a hook by itself or
-vendors MinHook/Detours.
+a host injects a detour backend and implements sink/worker boundaries locally.
+Nothing here installs a hook by itself, and the default build neither downloads
+nor vendors/links MinHook/Detours. An opt-in `m417z/minhook-detours` adapter is
+available for the host (see [MinHook-Detours backend](docs/minhook-detours-backend.md)).
 
 ## Universal capture contract
 
@@ -48,10 +49,12 @@ vendors MinHook/Detours.
 - src/hook_watchdog.hpp implements the 1-second host heartbeat watchdog:
   RollbackAll() then DetachCleanly() exactly once per registered subsystem on
   host loss/disconnect.
-- src/detour.hpp is the backend boundary: IDetourBackend / DetourTarget. A
-  MinHook-backed implementation maps MH_Initialize, MH_CreateHook,
-  MH_EnableHook, MH_DisableHook and MH_RemoveHook to this interface; no MinHook
-  library or prebuilt DLL is included.
+- src/detour.hpp is the backend boundary: IDetourBackend / DetourTarget.
+  src/minhook_detours_backend.hpp is the opt-in adapter over
+  m417z/minhook-detours (pinned v1.0.7, MIT): it maps MH_Initialize,
+  MH_CreateHook, MH_EnableHook, MH_DisableHook, MH_RemoveHook and
+  MH_Uninitialize onto IDetourBackend and IHookSubsystem. It is not built or
+  fetched unless NEWTYPE_WIN_HOOK_DRIVER_ENABLE_MINHOOK_DETOURS=ON (default OFF).
 
 ### 4. Local quantized NMT boundary
 
@@ -72,13 +75,16 @@ vendors MinHook/Detours.
 - src/local_nmt_interface.hpp — CTranslate2/OPUS-MT local NMT boundary.
 - src/safety_inspector.hpp — fail-closed policy and Win32 inspection.
 - src/detour.hpp — pluggable IDetourBackend.
+- src/minhook_detours_backend.hpp — opt-in MinHook-Detours IDetourBackend +
+  IHookSubsystem adapter (Windows x64/ARM64; requires the CMake option).
 - src/dwrite_hook.hpp — DirectWrite shadow-layout hook subsystem.
 - src/dxgi_present_hook.hpp — DXGI Present hook subsystem.
 - src/hook_watchdog.hpp — heartbeat-driven rollback/detach coordinator.
 - shaders/dirty_tile_ncc.hlsl — salvaged GPU dirty-tile/NCC compute helper.
 - tests/ — header-only unit tests (safety, watchdog, DirectWrite/DXGI,
   frame-clock/capture/NMT interfaces).
-- CMakeLists.txt — C++20 interface library, test executable and CTest.
+- CMakeLists.txt — C++20 interface library, optional pinned MinHook-Detours backend target, test executable and CTest.
+- docs/minhook-detours-backend.md — x64/ARM64 build, pinned FetchContent/external source, lifecycle and ordering notes.
 
 ## Salvage provenance (issue 130)
 
@@ -98,6 +104,15 @@ cmake -S native/win-hook-driver -B build/hook-driver -DBUILD_TESTING=ON
 cmake --build build/hook-driver --config Debug
 ctest --test-dir build/hook-driver --output-on-failure
 ~~~
+
+The default commands above are offline and header-only. To enable the optional
+MinHook-Detours backend (FetchContent pinned at v1.0.7 / commit
+`e7d5427ede9e658f1810e742822fab2936e058da`), add
+`-DNEWTYPE_WIN_HOOK_DRIVER_ENABLE_MINHOOK_DETOURS=ON`. For an offline build,
+point `NEWTYPE_MINHOOK_DETOURS_SOURCE_DIR` at an existing compatible checkout.
+See [docs/minhook-detours-backend.md](docs/minhook-detours-backend.md) for the
+x64 and ARM64 commands, architecture matching, host ordering and the
+`HookWatchdogCoordinator` lifecycle.
 
 The C++ tests are gated by BUILD_TESTING and run without the Rust toolchain.
 For the salvaged shader, compile with a Windows SDK shader compiler
