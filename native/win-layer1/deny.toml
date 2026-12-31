@@ -1,6 +1,6 @@
 # cargo-deny policy gate for win-layer1 (issue #118).
 # Run from native/win-layer1: `cargo deny check licenses bans`
-# (CI template docs/ci/v2-ci.yml runs the same command).
+# (.github/workflows/ci.yml is the single CI truth source and runs the same command).
 
 [graph]
 targets = ["x86_64-pc-windows-gnu"]

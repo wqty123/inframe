@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -150,6 +150,26 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
   return { shutdown, get promise() { return shutdownPromise; } };
 }
 
+/** Optional launcher handoff: a bounded 100ms poll notices a stop request file. */
+export function startShutdownFileWatcher(filePath: string, shutdown: () => void, pollMs = 100): { close(): void } {
+  let closed = false;
+  let triggered = false;
+  const check = (): void => {
+    if (closed || triggered) return;
+    try {
+      if (!existsSync(filePath)) return;
+    } catch { return; }
+    triggered = true; closed = true;
+    clearInterval(timer);
+    try { shutdown(); } catch { /* shutdown diagnostics are handled by the controller */ }
+  };
+  const timer = setInterval(check, Math.max(10, Math.floor(pollMs)));
+  const unref = (timer as { unref?: () => void }).unref;
+  if (typeof unref === 'function') unref.call(timer);
+  check();
+  return { close(): void { closed = true; clearInterval(timer); } };
+}
+
 function isMainModuleEntry(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -295,6 +315,10 @@ const shutdownController = createShutdownController({ acpHandoff, handle });
 const shutdown = (): void => { void shutdownController.shutdown(); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+// The PowerShell launcher writes this per-run file for an orderly stop that runs
+// handle.close() instead of TerminateProcess. Optional/absent outside launcher mode.
+const shutdownFile = process.env.INFRAME_SHUTDOWN_FILE?.trim();
+if (shutdownFile) startShutdownFileWatcher(shutdownFile, shutdown, 100);
 
 if (useStdio) {
   // Zombie prevention (issue #89 P0): in stdio mode the host owns our stdin
