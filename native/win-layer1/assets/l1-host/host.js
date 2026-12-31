@@ -41,12 +41,269 @@
   // No href/target: a fragment link must not navigate the overlay WebView away
   // from the host page. Anchor tags remain as inline text.
   const HTML_ALLOWED_ATTR = ['title', 'alt', 'class', 'colspan', 'rowspan', 'start', 'lang', 'dir', 'src', 'width', 'height'];
-  const SVG_ALLOWED_TAGS = ['svg', 'g', 'defs', 'marker', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'tspan', 'title', 'desc', 'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'pattern', 'use', 'symbol', 'image'];
-  const SVG_ALLOWED_ATTR = ['xmlns', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'transform', 'opacity', 'class', 'text-anchor', 'font-size', 'font-family', 'font-weight', 'font-style', 'dominant-baseline', 'preserveAspectRatio', 'marker-end', 'marker-start', 'marker-mid', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility', 'display', 'shape-rendering', 'paint-order', 'aria-hidden', 'role', 'focusable', 'style'];
+  const SVG_ALLOWED_TAGS = ['svg', 'g', 'defs', 'marker', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'tspan', 'title', 'desc', 'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'pattern', 'use', 'symbol', 'image', 'style'];
+  const SVG_ALLOWED_ATTR = ['xmlns', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'transform', 'opacity', 'class', 'id', 'text-anchor', 'font-size', 'font-family', 'font-weight', 'font-style', 'dominant-baseline', 'preserveAspectRatio', 'marker-end', 'marker-start', 'marker-mid', 'markerWidth', 'markerHeight', 'markerUnits', 'refX', 'refY', 'orient', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility', 'display', 'shape-rendering', 'paint-order', 'aria-hidden', 'role', 'focusable', 'style'];
   // Inline CSS that may survive sanitization (SVG/Mermaid presentation only).
   // Position/z-index/cursor/etc. are intentionally absent: a payload must never
   // escape its declared rect with position:fixed (issue #97).
   const SAFE_CSS_PROPERTIES = new Set(['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'opacity', 'color', 'font-size', 'font-family', 'font-weight', 'font-style', 'text-anchor', 'dominant-baseline', 'marker-start', 'marker-mid', 'marker-end', 'shape-rendering', 'paint-order', 'stop-color', 'stop-opacity', 'visibility', 'display', 'background-color', 'border-color', 'border-width', 'border-style']);
+
+
+  // <l1-svg-pure>
+  // #323 Mermaid SVG sanitization policy. Mermaid emits presentation <style>
+  // rules, local marker/gradient ids and url(#...) fragment references. This
+  // block keeps only presentation CSS with local-fragment URLs and scopes every
+  // id/reference/selector to one SVG instance so styles cannot escape the SVG
+  // or collide across multiple rendered diagrams.
+  const SVG_SAFE_CSS_PROPERTIES = new Set([
+    'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity',
+    'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+    'stroke-miterlimit', 'opacity', 'color', 'font', 'font-size', 'font-family',
+    'font-weight', 'font-style', 'font-variant', 'font-stretch', 'letter-spacing',
+    'word-spacing', 'line-height', 'text-anchor', 'dominant-baseline', 'text-decoration',
+    'text-rendering', 'shape-rendering', 'paint-order', 'stop-color', 'stop-opacity',
+    'visibility', 'display', 'marker-start', 'marker-mid', 'marker-end', 'clip-rule',
+    'clip-path', 'mask', 'white-space',
+  ]);
+  const SVG_SAFE_CSS_CUSTOM_PROPERTY_RE = /^--mermaid-[a-z0-9-]+$/;
+  const SVG_CSS_LOCAL_URL_RE = /url\s*\(\s*(?:(["'])#([A-Za-z_][A-Za-z0-9_.:-]*)\1|#([A-Za-z_][A-Za-z0-9_.:-]*))\s*\)/gi;
+  const SVG_CSS_FORBIDDEN_TOKEN_RE = /(?:expression\(|javascript:|@import|behavior:|-moz-binding|https?:|data:|\/\/|@)/;
+
+  function svgScopePrefix(serial, scopeId) {
+    const safeId = String(scopeId ?? '').replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 48);
+    const numeric = Number.isFinite(serial) ? Math.max(1, Math.floor(serial)) : 1;
+    return 'l1svg-' + numeric + '-' + (safeId ? safeId + '-' : '');
+  }
+
+  function isSafeSvgId(value) {
+    return typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/.test(value);
+  }
+
+  function svgScopedId(id, scopePrefix) {
+    return isSafeSvgId(id) ? scopePrefix + id : '';
+  }
+
+  function splitCssTopLevel(input, separator) {
+    const parts = [];
+    let start = 0;
+    let quote = '';
+    let paren = 0;
+    let bracket = 0;
+    for (let index = 0; index < input.length; index += 1) {
+      const ch = input[index];
+      if (quote) {
+        if (ch === '\\') { index += 1; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') paren += 1;
+      else if (ch === ')' && paren > 0) paren -= 1;
+      else if (ch === '[') bracket += 1;
+      else if (ch === ']' && bracket > 0) bracket -= 1;
+      else if (ch === separator && paren === 0 && bracket === 0) {
+        parts.push(input.slice(start, index));
+        start = index + 1;
+      }
+    }
+    parts.push(input.slice(start));
+    return parts;
+  }
+
+  function stripSvgCssComments(input) {
+    let output = '';
+    let quote = '';
+    for (let index = 0; index < input.length; index += 1) {
+      const ch = input[index];
+      if (quote) {
+        output += ch;
+        if (ch === '\\') { output += input[index + 1] ?? ''; index += 1; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; output += ch; continue; }
+      if (ch === '/' && input[index + 1] === '*') {
+        const end = input.indexOf('*/', index + 2);
+        if (end < 0) return null;
+        index = end + 1;
+        continue;
+      }
+      output += ch;
+    }
+    return output;
+  }
+
+  function findSvgCssBlockClose(input, openIndex) {
+    let depth = 0;
+    let quote = '';
+    for (let index = openIndex; index < input.length; index += 1) {
+      const ch = input[index];
+      if (quote) {
+        if (ch === '\\') { index += 1; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return index;
+      }
+    }
+    return -1;
+  }
+
+  function findSvgCssOpenBrace(input, from) {
+    let quote = '';
+    for (let index = from; index < input.length; index += 1) {
+      const ch = input[index];
+      if (quote) {
+        if (ch === '\\') { index += 1; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '{') return index;
+      if (ch === '}') return -1;
+    }
+    return -1;
+  }
+
+  /** Validate one CSS value while allowing only local #id url() fragments. */
+  function scopeSvgCssValue(raw, scopePrefix = '') {
+    const value = String(raw ?? '').trim();
+    if (!value || value.length > 4096) return null;
+    if (/[\\<>\x60{}\x00-\x1f\x7f]/.test(value)) return null;
+    if (value.includes('/*') || value.includes('*/')) return null;
+    const compact = value.replace(/\s+/g, '').toLowerCase();
+    if (SVG_CSS_FORBIDDEN_TOKEN_RE.test(compact)) return null;
+    const withoutUrls = value.replace(SVG_CSS_LOCAL_URL_RE, '');
+    const compactWithout = withoutUrls.replace(/\s+/g, '').toLowerCase();
+    if (compactWithout.includes('url(')) return null;
+    if (/(?:var|calc|attr)\s*\(/i.test(withoutUrls)) return null;
+    return value.replace(SVG_CSS_LOCAL_URL_RE, (_match, _quote, bareId, unquotedId) => {
+      const id = bareId || unquotedId;
+      return 'url(#' + scopePrefix + id + ')';
+    }).trim();
+  }
+
+  /** Sanitize declarations for a style attribute or a CSS rule body. */
+  function sanitizeSvgCssDeclarations(declarationText, scopePrefix = '') {
+    const kept = [];
+    for (const part of splitCssTopLevel(String(declarationText ?? ''), ';')) {
+      const declaration = part.trim();
+      if (!declaration) continue;
+      const colon = declaration.indexOf(':');
+      if (colon <= 0) continue;
+      const prop = declaration.slice(0, colon).trim().toLowerCase();
+      if (!SVG_SAFE_CSS_PROPERTIES.has(prop) && !SVG_SAFE_CSS_CUSTOM_PROPERTY_RE.test(prop)) continue;
+      let value = declaration.slice(colon + 1).trim();
+      value = value.replace(/\s*!important\s*$/i, '');
+      if (!value) continue;
+      const safeValue = scopeSvgCssValue(value, scopePrefix);
+      if (safeValue === null) continue;
+      kept.push(prop + ': ' + safeValue);
+    }
+    return kept.join('; ');
+  }
+
+  /** Rewrite local marker/clip/mask url(#...) references with this SVG's ID scope. */
+  function scopeSvgFragmentUrls(raw, scopePrefix = '') {
+    const value = String(raw ?? '');
+    if (value.length > 8192) return null;
+    if (/[\x00-\x1f\x7f]/.test(value)) return null;
+    const withoutUrls = value.replace(SVG_CSS_LOCAL_URL_RE, '');
+    const compact = withoutUrls.replace(/\s+/g, '').toLowerCase();
+    if (SVG_CSS_FORBIDDEN_TOKEN_RE.test(compact)) return null;
+    if (compact.includes('url(')) return null;
+    return value.replace(SVG_CSS_LOCAL_URL_RE, (_match, _quote, bareId, unquotedId) => {
+      const id = bareId || unquotedId;
+      return 'url(#' + scopePrefix + id + ')';
+    });
+  }
+
+  /** Scope and validate a CSS selector list; every selector stays under the root svg. */
+  function scopeSvgCssSelectorList(selectorText, scopePrefix, rootScopedId) {
+    const kept = [];
+    const rootSelector = '#' + rootScopedId;
+    for (const rawPart of splitCssTopLevel(String(selectorText ?? ''), ',')) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      if (/[\\<>\x60{};@\x00-\x1f\x7f]/.test(part)) continue;
+      if (part.includes('/*') || part.includes('*/')) continue;
+      const compact = part.replace(/\s+/g, '').toLowerCase();
+      if (SVG_CSS_FORBIDDEN_TOKEN_RE.test(compact)) continue;
+      if (compact.includes('url(')) continue;
+      const mapped = part.replace(/#([A-Za-z_][A-Za-z0-9_.:-]*)/g, (_match, id) => '#' + scopePrefix + id);
+      const afterRoot = mapped.slice(rootSelector.length);
+      const startsWithRoot = mapped.startsWith(rootSelector)
+        && (afterRoot.length === 0 || !/[A-Za-z0-9_-]/.test(afterRoot[0]));
+      kept.push(startsWithRoot ? mapped : rootSelector + ' ' + mapped);
+    }
+    return kept.join(', ');
+  }
+
+  /**
+   * Parse top-level Mermaid <style> CSS into allowlisted presentation rules.
+   * At-rules (@import/@keyframes/@media/...) are dropped; each selector is scoped
+   * to rootScopedId and each local url(#...) is prefixed with scopePrefix.
+   */
+  function scopeSvgStyleText(cssText, scopePrefix, rootScopedId) {
+    if (!scopePrefix || !rootScopedId) return '';
+    const source = String(cssText ?? '');
+    if (!source || source.length > 200000) return '';
+    const stripped = stripSvgCssComments(source);
+    if (stripped === null || !stripped.trim()) return '';
+    const rules = [];
+    let index = 0;
+    while (index < stripped.length) {
+      while (index < stripped.length && /\s/.test(stripped[index])) index += 1;
+      if (index >= stripped.length) break;
+      if (stripped[index] === '@') {
+        // Drop both statement at-rules (@import ...;) and block at-rules
+        // (@keyframes/@media ... { ... }, including nested blocks).
+        let cursor = index + 1;
+        let quote = '';
+        let paren = 0;
+        for (; cursor < stripped.length; cursor += 1) {
+          const ch = stripped[cursor];
+          if (quote) {
+            if (ch === '\\') { cursor += 1; continue; }
+            if (ch === quote) quote = '';
+            continue;
+          }
+          if (ch === '"' || ch === "'") { quote = ch; continue; }
+          if (ch === '(') paren += 1;
+          else if (ch === ')' && paren > 0) paren -= 1;
+          if (paren === 0 && ch === ';') { cursor += 1; break; }
+          if (paren === 0 && ch === '{') {
+            const close = findSvgCssBlockClose(stripped, cursor);
+            cursor = close < 0 ? stripped.length : close + 1;
+            break;
+          }
+          if (paren === 0 && ch === '}') { cursor += 1; break; }
+        }
+        index = cursor;
+        continue;
+      }
+      const brace = findSvgCssOpenBrace(stripped, index);
+      if (brace < 0) break;
+      const close = findSvgCssBlockClose(stripped, brace);
+      if (close < 0) break;
+      const selectorText = stripped.slice(index, brace).trim();
+      const declarationText = stripped.slice(brace + 1, close);
+      index = close + 1;
+      if (!selectorText || selectorText.includes(';')) continue;
+      const safeSelector = scopeSvgCssSelectorList(selectorText, scopePrefix, rootScopedId);
+      if (!safeSelector) continue;
+      const safeDeclarations = sanitizeSvgCssDeclarations(declarationText, scopePrefix);
+      if (!safeDeclarations) continue;
+      rules.push(safeSelector + ' { ' + safeDeclarations + ' }');
+    }
+    return rules.join('\n');
+  }
+  // </l1-svg-pure>
+
   const vendorLoads = new Map();
 
   // <l1-katex-pure>
@@ -3064,19 +3321,100 @@
     }, { maxChars: SANITIZE_LIMITS.htmlChars, maxNodes: SANITIZE_LIMITS.maxNodes, allowStyle: false });
   }
 
+  let svgSanitizeSerial = 0;
+
+  /**
+   * Post-DOMPurify SVG pass. Ids are scoped to this render (markers/gradients remain
+   * referenceable and cannot collide across SVGs), local url(#...) attributes and
+   * style attributes are rewritten to the same scope, and <style> text is reduced
+   * to allowlisted presentation CSS scoped under this SVG's root id.
+   */
+  function applySvgSanitizeScope(template, scopePrefix) {
+    const fragment = template.content;
+    const elements = [...fragment.querySelectorAll('*')];
+    const rootSvg = elements.find((node) => node.tagName.toLowerCase() === 'svg') ?? null;
+    if (!rootSvg) return false;
+
+    const idMap = new Map();
+    const originalIds = [];
+    for (const node of elements) {
+      const rawId = node.getAttribute('id');
+      if (rawId === null) continue;
+      if (isSafeSvgId(rawId)) {
+        originalIds.push([node, rawId]);
+        if (!idMap.has(rawId)) idMap.set(rawId, svgScopedId(rawId, scopePrefix));
+      } else {
+        node.removeAttribute('id');
+      }
+    }
+    let rootOriginalId = null;
+    for (const [node, id] of originalIds) {
+      if (node === rootSvg) rootOriginalId = id;
+    }
+    const rootScopedId = (rootOriginalId !== null ? idMap.get(rootOriginalId) : '') || scopePrefix + 'root';
+    rootSvg.setAttribute('id', rootScopedId);
+    for (const [node, id] of originalIds) {
+      if (node === rootSvg) continue;
+      const scoped = idMap.get(id);
+      if (scoped) node.setAttribute('id', scoped);
+      else node.removeAttribute('id');
+    }
+
+    for (const node of elements) {
+      for (const attr of [...node.attributes]) {
+        const attrName = attr.name;
+        if (attrName === 'id') continue;
+        const lower = attrName.toLowerCase();
+        if (lower === 'xmlns') {
+          if (attr.value !== 'http://www.w3.org/2000/svg') node.removeAttribute(attrName);
+          continue;
+        }
+        if (lower.startsWith('on')) {
+          node.removeAttribute(attrName);
+          continue;
+        }
+        const scopedValue = scopeSvgFragmentUrls(attr.value, scopePrefix);
+        if (scopedValue === null) node.removeAttribute(attrName);
+        else if (scopedValue !== attr.value) node.setAttribute(attrName, scopedValue);
+      }
+    }
+
+    for (const styleNode of [...fragment.querySelectorAll('style')]) {
+      if (!rootSvg.contains(styleNode)) {
+        styleNode.remove();
+        continue;
+      }
+      const safeCss = scopeSvgStyleText(styleNode.textContent ?? '', scopePrefix, rootScopedId);
+      if (safeCss) styleNode.textContent = safeCss;
+      else styleNode.remove();
+    }
+    return true;
+  }
+
   // SVG-flavored sanitization for figure SVG and Mermaid output: strict whitelist
   // of SVG primitives/attributes (no foreignObject, script, event handlers or
   // external href) plus presentation-only inline style filtering.
-  function sanitizeSvg(svg) {
-    return sanitizeWithPolicy(svg, {
+  function sanitizeSvg(svg, scopeId) {
+    const scopePrefix = svgScopePrefix(++svgSanitizeSerial, scopeId);
+    const cleaned = sanitizeWithPolicy(svg, {
       ALLOWED_TAGS: SVG_ALLOWED_TAGS,
       ALLOWED_ATTR: SVG_ALLOWED_ATTR,
-      FORBID_TAGS: ['foreignObject', 'script', 'style', 'iframe', 'object', 'embed', 'audio', 'video'],
-      FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'href', 'onerror', 'onload', 'onclick', 'id', 'name'],
+      FORBID_TAGS: ['foreignObject', 'script', 'iframe', 'object', 'embed', 'audio', 'video'],
+      FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'href', 'onerror', 'onload', 'onclick', 'name'],
       ALLOW_DATA_ATTR: false,
       ALLOW_ARIA_ATTR: false,
       SAFE_FOR_TEMPLATES: true,
-    }, { maxChars: SANITIZE_LIMITS.svgChars, maxNodes: SANITIZE_LIMITS.maxNodes, allowStyle: true });
+    }, {
+      maxChars: SANITIZE_LIMITS.svgChars,
+      maxNodes: SANITIZE_LIMITS.maxNodes,
+      allowStyle: true,
+      cssSanitizer: (value) => sanitizeSvgCssDeclarations(value),
+    });
+    if (!cleaned) return '';
+    const template = document.createElement('template');
+    template.innerHTML = cleaned;
+    if (!applySvgSanitizeScope(template, scopePrefix)) return '';
+    return template.innerHTML;
   }
 
   // KaTeX output is treated as untrusted markup even with trust:false: allow only
@@ -3667,7 +4005,7 @@
       }
       let container;
       try {
-        const cleanSvg = sanitizeSvg(svgSource);
+        const cleanSvg = sanitizeSvg(svgSource, renderId);
         container = document.createElement('div');
         container.className = 'l1-diagram';
         container.innerHTML = typeof cleanSvg === 'string' ? cleanSvg : '';
