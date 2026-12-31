@@ -42,7 +42,7 @@
   // from the host page. Anchor tags remain as inline text.
   const HTML_ALLOWED_ATTR = ['title', 'alt', 'class', 'colspan', 'rowspan', 'start', 'lang', 'dir', 'src', 'width', 'height'];
   const SVG_ALLOWED_TAGS = ['svg', 'g', 'defs', 'marker', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'tspan', 'title', 'desc', 'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'pattern', 'use', 'symbol', 'image', 'style'];
-  const SVG_ALLOWED_ATTR = ['xmlns', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'transform', 'opacity', 'class', 'id', 'text-anchor', 'font-size', 'font-family', 'font-weight', 'font-style', 'dominant-baseline', 'preserveAspectRatio', 'marker-end', 'marker-start', 'marker-mid', 'markerWidth', 'markerHeight', 'markerUnits', 'refX', 'refY', 'orient', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility', 'display', 'shape-rendering', 'paint-order', 'aria-hidden', 'role', 'focusable', 'style'];
+  const SVG_ALLOWED_ATTR = ['xmlns', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'transform', 'opacity', 'class', 'id', 'text-anchor', 'font-size', 'font-family', 'font-weight', 'font-style', 'dominant-baseline', 'alignment-baseline', 'dx', 'dy', 'preserveAspectRatio', 'marker-end', 'marker-start', 'marker-mid', 'markerWidth', 'markerHeight', 'markerUnits', 'refX', 'refY', 'orient', 'clip-path', 'mask', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'patternUnits', 'visibility', 'display', 'shape-rendering', 'paint-order', 'aria-hidden', 'role', 'focusable', 'style'];
   // Inline CSS that may survive sanitization (SVG/Mermaid presentation only).
   // Position/z-index/cursor/etc. are intentionally absent: a payload must never
   // escape its declared rect with position:fixed (issue #97).
@@ -60,7 +60,8 @@
     'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
     'stroke-miterlimit', 'opacity', 'color', 'font', 'font-size', 'font-family',
     'font-weight', 'font-style', 'font-variant', 'font-stretch', 'letter-spacing',
-    'word-spacing', 'line-height', 'text-anchor', 'dominant-baseline', 'text-decoration',
+    'word-spacing', 'line-height', 'text-anchor', 'dominant-baseline', 'alignment-baseline',
+    'text-align', 'text-decoration',
     'text-rendering', 'shape-rendering', 'paint-order', 'stop-color', 'stop-opacity',
     'visibility', 'display', 'marker-start', 'marker-mid', 'marker-end', 'clip-rule',
     'clip-path', 'mask', 'white-space',
@@ -5208,7 +5209,10 @@
       const rect = node.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
       const component = state.components.get(componentId);
-      const dpr = layoutScale(component);
+      // WebView2 reports hit rects in viewport CSS pixels; convert with the real
+      // window DPR (not a caller-supplied component scale) so 125% DPI hook regions
+      // stay aligned with their physical-screen-pixel targets.
+      const dpr = window.devicePixelRatio || 1;
       // Partial occlusion (issues #97/#113): when the daemon clipped this component
       // to visibleRects, only report the intersection of each hit rect with the
       // visible fragments so occluded pixels do not steal clicks from the window
