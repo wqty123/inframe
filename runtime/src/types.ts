@@ -747,7 +747,23 @@ export type PaintBackgroundStatusInput =
       readonly eta_ms?: unknown;
     };
 
-export type PaintDiagramFormat = 'svg' | 'mermaid' | 'katex' | 'html_fragment';
+export const PAINT_DIAGRAM_LEGACY_FORMATS = ['svg', 'mermaid', 'katex', 'html_fragment'] as const;
+/** Built-in universal UI catalog types registered by the L1 host catalog (PR #350). */
+export const PAINT_UI_CATALOG_TYPES = [
+  'inline_mask_text',
+  'metric_strip',
+  'step_walkthrough',
+  'comparison_pair',
+  'key_value_grid',
+  'anchored_note',
+] as const;
+export type PaintUiCatalogType = (typeof PAINT_UI_CATALOG_TYPES)[number];
+/** Legacy vector formats plus the structured universal UI catalog transport. */
+export type PaintDiagramFormat =
+  | (typeof PAINT_DIAGRAM_LEGACY_FORMATS)[number]
+  | 'ui_catalog'
+  | 'ui-catalog'
+  | PaintUiCatalogType;
 export interface PaintDiagramFields {
   readonly format: PaintDiagramFormat;
   readonly content?: string;
