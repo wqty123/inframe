@@ -20,6 +20,8 @@ import {
 } from './ambient-typing-wire.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
+import type { Point } from './types.js';
+import type { SpatialInkStrokeIdentity, SpatialInkStrokeSample } from './one-euro-filter.js';
 import { clearSharedMemoryMappingCache, mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 // Re-import every protocol type the client implementation references.
 import {
@@ -3064,6 +3066,24 @@ export class Layer1RuntimeConnector {
     });
   }
 
+  /**
+   * #323 Spatial Ink consumer boundary: feed one ordered host stroke sample
+   * through the runtime-owned shared OneEuro filter. Malformed or replayed
+   * samples fail closed (null, state untouched); stroke end and pointer switch
+   * reset the next stroke to a fresh filter epoch.
+   */
+  pushSpatialInkStrokeSample(sample: SpatialInkStrokeSample): Point | null {
+    return this.runtime.spatialInkStrokeConsumer.consume(sample);
+  }
+
+  endSpatialInkStroke(strokeId?: SpatialInkStrokeIdentity): boolean {
+    return this.runtime.spatialInkStrokeConsumer.endStroke(strokeId);
+  }
+
+  resetSpatialInkStroke(): void {
+    this.runtime.spatialInkStrokeConsumer.reset();
+  }
+
   startPolling(): void {
     if (this.timer) return;
     this.refreshMonitorTopology(true);
@@ -3120,6 +3140,7 @@ export class Layer1RuntimeConnector {
     this.spatialInkWarmGeneration += 1;
     this.spatialInkWarmTokens.clear();
     this.spatialInkRoiCache.clear();
+    this.runtime.spatialInkStrokeConsumer.reset();
     // ADR-12: per-portal throttle bookkeeping is scoped to this connector lifetime.
     this.portalRefreshInFlight.clear();
     this.portalLastRefreshTs.clear();

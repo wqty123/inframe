@@ -215,3 +215,139 @@ export function smoothOneEuroStroke(
   const filter = new OneEuroFilter2D(resolved.minCutoff, resolved.beta, resolved.dCutoff);
   return samples.map((sample) => filter.filter(sample.x, sample.y, sample.tsMs));
 }
+
+
+/** Stable identity accepted at the runtime Spatial Ink ingress boundary. */
+export type SpatialInkStrokeIdentity = string | number;
+
+/** One ordered live Spatial Ink sample (host pointer coordinates + monotonic ms). */
+export interface SpatialInkStrokeSample extends OneEuroStrokeSample {
+  readonly strokeId: SpatialInkStrokeIdentity;
+  readonly pointerId: SpatialInkStrokeIdentity;
+}
+
+function normalizeSpatialInkIdentity(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed.length > 128 || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+    return 's:' + trimmed;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return 'n:' + value;
+  return null;
+}
+
+/**
+ * Stateful Spatial Ink consumer boundary: one long-lived 1€ filter per active
+ * stroke. A completed stroke, a different strokeId, or a pointer switch resets
+ * the filter state before the next accepted sample, so separate strokes never
+ * blend together. Non-finite coordinates/timestamps, malformed identities and
+ * non-increasing timestamps fail closed: consume() returns null and leaves the
+ * last stable filter state untouched.
+ */
+export class SpatialInkStrokeConsumer {
+  private readonly filter: OneEuroFilter2D;
+  private activeStrokeKey: string | null = null;
+  private activePointerKey: string | null = null;
+  private activeStrokeId: SpatialInkStrokeIdentity | null = null;
+  private activePointerId: SpatialInkStrokeIdentity | null = null;
+  private accepted = 0;
+  private rejected = 0;
+  private lastFilteredPoint: Point | null = null;
+
+  constructor(parameters: OneEuroFilterParameters = {}) {
+    const resolved = validateOneEuroParameters(parameters);
+    this.filter = new OneEuroFilter2D(resolved.minCutoff, resolved.beta, resolved.dCutoff);
+  }
+
+  /** Original identity of the current stroke, or null between strokes/reset. */
+  get strokeId(): SpatialInkStrokeIdentity | null {
+    return this.activeStrokeId;
+  }
+
+  /** Original identity of the pointer owning the current stroke, or null. */
+  get pointerId(): SpatialInkStrokeIdentity | null {
+    return this.activePointerId;
+  }
+
+  /** Latest filtered point for the active stroke (null before first sample / after end/reset). */
+  get lastPoint(): Point | null {
+    return this.lastFilteredPoint;
+  }
+
+  get acceptedSamples(): number {
+    return this.accepted;
+  }
+
+  get rejectedSamples(): number {
+    return this.rejected;
+  }
+
+  consume(sample: SpatialInkStrokeSample): Point | null {
+    if (sample === null || typeof sample !== 'object' || Array.isArray(sample)) {
+      this.rejected += 1;
+      return null;
+    }
+    const strokeKey = normalizeSpatialInkIdentity(sample.strokeId);
+    const pointerKey = normalizeSpatialInkIdentity(sample.pointerId);
+    if (
+      strokeKey === null || pointerKey === null
+      || !Number.isFinite(sample.x) || !Number.isFinite(sample.y) || !Number.isFinite(sample.tsMs)
+    ) {
+      this.rejected += 1;
+      return null;
+    }
+
+    const boundaryChanged = this.activeStrokeKey !== null
+      && (this.activeStrokeKey !== strokeKey || this.activePointerKey !== pointerKey);
+    if (this.activeStrokeKey === null || boundaryChanged) {
+      // New stroke, or same stroke id under a different pointer: never carry the
+      // previous stroke's derivative/cutoff state into this sample.
+      this.filter.reset();
+      this.activeStrokeKey = strokeKey;
+      this.activePointerKey = pointerKey;
+      this.activeStrokeId = sample.strokeId;
+      this.activePointerId = sample.pointerId;
+      this.lastFilteredPoint = null;
+    }
+
+    const filtered = this.filter.filter(sample.x, sample.y, sample.tsMs);
+    if (filtered === null) {
+      this.rejected += 1;
+      return null;
+    }
+    this.accepted += 1;
+    this.lastFilteredPoint = filtered;
+    return filtered;
+  }
+
+  /**
+   * End a stroke explicitly. A stale end event for another strokeId is ignored
+   * without disturbing the active stroke. Omit strokeId to end the active stroke.
+   */
+  endStroke(strokeId?: SpatialInkStrokeIdentity): boolean {
+    if (this.activeStrokeKey === null) return false;
+    if (strokeId !== undefined) {
+      const key = normalizeSpatialInkIdentity(strokeId);
+      if (key === null || key !== this.activeStrokeKey) return false;
+    }
+    this.filter.reset();
+    this.activeStrokeKey = null;
+    this.activePointerKey = null;
+    this.activeStrokeId = null;
+    this.activePointerId = null;
+    this.lastFilteredPoint = null;
+    return true;
+  }
+
+  /** Clear filter, boundary state, and per-session diagnostics counters. */
+  reset(): void {
+    this.filter.reset();
+    this.activeStrokeKey = null;
+    this.activePointerKey = null;
+    this.activeStrokeId = null;
+    this.activePointerId = null;
+    this.lastFilteredPoint = null;
+    this.accepted = 0;
+    this.rejected = 0;
+  }
+}

@@ -92,6 +92,7 @@ import { capturePriorityRank, type CapturePriorityHint } from './native-layer1.j
 import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens.js';
 import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
 import { searchHybridRecall, type HybridRecallVectorIndex } from './hybrid-recall.js';
+import { SpatialInkStrokeConsumer } from './one-euro-filter.js';
 import {
   LocalNmtTransformAdapter,
   LocalNmtWorkerClient,
@@ -968,6 +969,8 @@ export class NewtypeRuntime {
   readonly traces = new InteractionTraceRecorder();
   /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
   readonly transformSessions = new TransformSessionRegistry();
+  /** #323: stateful OneEuro Spatial Ink consumer boundary; resets on stroke end/pointer switch. */
+  readonly spatialInkStrokeConsumer = new SpatialInkStrokeConsumer();
   /** #323/#342: EN/JA overlay translation pipeline or cache-aware local NMT adapter. */
   readonly transformTranslation: TransformTranslationPipeline | LocalNmtTransformAdapter;
   /** #342: non-null when the runtime wired the local CTranslate2 NMT fast path. */
@@ -1749,6 +1752,9 @@ export class NewtypeRuntime {
     // per-session state; clear them on stop/reset while preserving subscribers.
     this.semanticPipe.clear();
     this.tableEditTracks.clear();
+    // #323: an in-flight Spatial Ink stroke is per-session state and must not
+    // carry filter derivative/timestamp state into the restarted runtime.
+    this.spatialInkStrokeConsumer.reset();
     // #237: transform sessions and the default-on consistency lens are per-session
     // state; dispose/clear them with the rest of the runtime state.
     this.transformSessions.disposeAll();
