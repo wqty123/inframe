@@ -1248,7 +1248,7 @@ unsafe fn hook_thread_main(generation: u64) {
         CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW,
         TranslateMessage, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
         PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
     };
 
@@ -1348,14 +1348,39 @@ unsafe fn hook_thread_main(generation: u64) {
                         // forward + swallow, same contract as clicks — zero focus
                         // change and the app beneath does not double-scroll. Outside
                         // regions it is genuine physical input and preempts as before.
+                        let delta = (hook.mouseData >> 16) as i16 as i32;
                         if l1_hit_swallow_allowed(hook.pt.x, hook.pt.y) {
-                            let delta = (hook.mouseData >> 16) as i16 as i32;
                             crate::webview2_layer::queue_mouse_forward_wheel(
                                 522, delta, hook.pt.x, hook.pt.y,
                             );
                             return LRESULT(1);
                         }
                         note_physical_input("mouse", "physical_mouse_button_or_wheel");
+                        // Generic non-ScrollPattern host fallback (issue #342 A2):
+                        // accumulate only when an anchored overlay is visible on the
+                        // window under the pointer; no-op after one atomic load otherwise.
+                        if crate::mousewheel_anchor::record_mouse_wheel_event(
+                            hook.pt.x,
+                            hook.pt.y,
+                            crate::mousewheel_anchor::WheelAxis::Vertical,
+                            delta,
+                        ) {
+                            crate::overlay::request_repaint();
+                        }
+                    }
+                    WM_MOUSEHWHEEL => {
+                        // The physical horizontal wheel is never swallowed by an L1
+                        // component; feed the same Model-Bound only anchor path.
+                        let delta = (hook.mouseData >> 16) as i16 as i32;
+                        note_physical_input("mouse", "physical_mouse_button_or_wheel");
+                        if crate::mousewheel_anchor::record_mouse_wheel_event(
+                            hook.pt.x,
+                            hook.pt.y,
+                            crate::mousewheel_anchor::WheelAxis::Horizontal,
+                            delta,
+                        ) {
+                            crate::overlay::request_repaint();
+                        }
                     }
                     WM_LBUTTONDOWN => {
                         // L1 hit-region routing (issue #81 upgrade A): physical clicks
