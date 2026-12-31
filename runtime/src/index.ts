@@ -71,6 +71,12 @@ export * from './visual-citation-bridge.js';
  */
 export * from './wallpaper-inpaint-worker.js';
 /**
+ * #342 Scenario G follow-up: IDesktopWallpaper locator with registry/
+ * TranscodedWallpaper fallback, deterministic local inpaint worker skeleton
+ * (mock fallback when local weights are absent), and stop/restore session.
+ */
+export * from './scenario-g-wallpaper-worker.js';
+/**
  * #237: APCA optical blend policy and host ink/scrim token derivation.
  * RgbTuple is intentionally not re-exported here because native-layer1 already
  * exposes the identical readonly-tuple alias (via layer1-client).
