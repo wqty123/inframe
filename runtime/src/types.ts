@@ -662,6 +662,18 @@ export interface OverlayStyle {
   readonly accentRgb?: readonly [number, number, number];
   /** Optional patch opacity (0..1) for the premultiplied-alpha compositor. */
   readonly opacity?: number;
+  /** Explicit background mask corner radius in physical px; 0 is a sharp corner. */
+  readonly borderRadius?: number;
+  /** Inner text inset on each side of a painted card, in physical px. */
+  readonly padding?: number;
+  /** Line height as a multiple of the resolved font size. */
+  readonly lineHeight?: number;
+  /** Extra glyph advance spacing in DIPs (negative values allowed). */
+  readonly letterSpacing?: number;
+  /** Card border stroke width in physical px; 0 or omitted draws no border. */
+  readonly borderWidth?: number;
+  /** Text alignment such as `justify`; omitted/other values keep leading alignment. */
+  readonly textAlign?: string;
 }
 
 export interface AnchoredRect {
@@ -688,6 +700,8 @@ export interface PaintAnchor {
   readonly hostKey?: string;
   /** Optional content fingerprint for immutable host identity (file/page hash). */
   readonly documentHash?: string;
+  /** Optional document/tab fingerprint scoping the anchor to one document on the HWND. */
+  readonly documentKey?: string;
 }
 
 /**
