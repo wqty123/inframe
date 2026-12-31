@@ -12,8 +12,9 @@ This file is the repository's factual inventory of third-party code that is vend
 | DOMPurify | 3.2.4 | Apache-2.0 OR MPL-2.0 | https://github.com/cure53/DOMPurify | `native/win-layer1/assets/l1-host/vendor/dompurify/LICENSE`; version and SHA-256 in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifact `native/win-layer1/assets/l1-host/vendor/dompurify/purify.min.js` |
 | KaTeX | 0.16.47 | MIT | https://github.com/KaTeX/KaTeX | `native/win-layer1/assets/l1-host/vendor/katex/LICENSE`; version in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifacts `native/win-layer1/assets/l1-host/vendor/katex/katex.min.js` and `katex.min.css` (+ fonts) |
 | mermaid | 11.17.2 | MIT | https://github.com/mermaid-js/mermaid | `native/win-layer1/assets/l1-host/vendor/mermaid/LICENSE`; version in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifact `native/win-layer1/assets/l1-host/vendor/mermaid/mermaid.min.js` |
+| perfect-freehand | 1.2.3 | MIT | https://github.com/steveruizok/perfect-freehand | `native/win-layer1/assets/l1-host/vendor/perfect-freehand/LICENSE`; version and SHA-256 in `native/win-layer1/assets/l1-host/vendor/versions.json`; artifact `native/win-layer1/assets/l1-host/vendor/perfect-freehand/index.mjs` |
 
-`native/win-layer1/assets/l1-host/vendor/versions.json` is the local version manifest for the L1-host vendor trio (DOMPurify also has its pinned SHA-256 there). `runtime/scripts/copy-vendor.mjs` copies the `runtime/src/vendor` floating-ui bundles, declarations, and license files into the build output.
+`native/win-layer1/assets/l1-host/vendor/versions.json` is the local version manifest for the L1-host vendor bundle (DOMPurify also has its pinned SHA-256 there). `runtime/scripts/copy-vendor.mjs` copies the `runtime/src/vendor` floating-ui bundles, declarations, and license files into the build output.
 
 ## Dynamically loaded dependencies (not vendored in this repository)
 

@@ -15,5 +15,14 @@
     "upstream": "https://github.com/bigskysoftware/idiomorph",
     "licenseFile": "vendor/idiomorph.LICENSE",
     "upstreamSha256": "37253342afcd1dbe82ff3537a8d09d5352992f995890f730b7060af157e92b56"
+  },
+  "perfect_freehand": {
+    "version": "1.2.3",
+    "license": "MIT",
+    "sha256": "f8e295b412c5d28ece0793c18c5f4c9b17b219304037bfcdcf55594bee483b80",
+    "upstreamSha256": "a02e221f71a757e46915a51d8f5ffc8d1788d9134e063b3edd21f429c973d46c",
+    "path": "vendor/perfect-freehand/index.mjs",
+    "upstream": "https://github.com/steveruizok/perfect-freehand",
+    "licenseFile": "vendor/perfect-freehand/LICENSE"
   }
 }
