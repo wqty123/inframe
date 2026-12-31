@@ -5,14 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  DEFAULT_CARGO_TARGET_DIR,
   PROTECTED_PIDS,
+  PROTECTED_PORTS,
+  REPO_ROOT,
   buildDevBuildArgs,
   buildDevBuildEnv,
   buildPipeRpcRequest,
   cargoConflictProcesses,
   createDebouncer,
+  defaultCargoTargetDir,
   defaultGnuLinkerPath,
   getEnvValue,
+  parsePositiveIntegerList,
   isIgnoredHostAssetPath,
   parseDevWatchArgs,
   parseRuntimeSnapshot,
@@ -28,24 +33,49 @@ import {
   withWebView2DebugPort,
 } from './dev_watch.mjs';
 
-const DEV_EXE = 'D:\\newtype-cache\\cargo-target\\debug\\win-layer1.exe';
-const RELEASE_EXE = 'D:\\newtype-cache\\cargo-target\\release\\win-layer1.exe';
+const TEST_TARGET_DIR = path.join(os.tmpdir(), 'newtype-dev-watch-test-target');
+const DEV_EXE = path.join(TEST_TARGET_DIR, 'debug', 'win-layer1.exe');
+const RELEASE_EXE = path.join(TEST_TARGET_DIR, 'release', 'win-layer1.exe');
 
-test('dev_watch CLI parses watch/signal/restart/dev/status and safe numeric options', () => {
-  assert.equal(parseDevWatchArgs([]).command, 'watch');
-  assert.equal(parseDevWatchArgs(['--once']).command, 'signal');
-  const dev = parseDevWatchArgs(['dev', '--debounce-ms=80', '--no-build', '--transport', 'cdp', '--target-dir', 'D:\\alt-target', '--wait-cargo-ms', '500']);
+test('dev_watch CLI parses commands/options and configures portable target/protection defaults', () => {
+  assert.deepEqual(PROTECTED_PIDS, [], 'no machine-specific PIDs are hardcoded');
+  assert.deepEqual(PROTECTED_PORTS, [39272]);
+  assert.equal(DEFAULT_CARGO_TARGET_DIR, defaultCargoTargetDir(process.env));
+  assert.equal(defaultCargoTargetDir({ CARGO_TARGET_DIR: 'C:\\custom-cache' }), 'C:\\custom-cache');
+  assert.equal(defaultCargoTargetDir({}), path.join(REPO_ROOT, 'native', 'win-layer1', 'target'));
+  assert.deepEqual(parsePositiveIntegerList('11, 22,11 33', 'id'), [11, 22, 33]);
+  assert.throws(() => parsePositiveIntegerList('bad', 'protected PID'), /protected PID/);
+  const defaults = parseDevWatchArgs([], {});
+  assert.equal(defaults.command, 'watch');
+  assert.equal(defaults.targetDir, defaultCargoTargetDir({}));
+  assert.equal(defaults.devExe, path.join(defaultCargoTargetDir({}), 'debug', 'win-layer1.exe'));
+  assert.deepEqual(defaults.protectedPids, []);
+  assert.deepEqual(defaults.protectedPorts, [39272]);
+  assert.equal(parseDevWatchArgs(['--once'], {}).command, 'signal');
+  const altTarget = path.join(os.tmpdir(), 'newtype-alt-target');
+  const dev = parseDevWatchArgs(['dev', '--debounce-ms=80', '--no-build', '--transport', 'cdp', '--target-dir', altTarget, '--wait-cargo-ms', '500'], {});
   assert.equal(dev.command, 'dev');
   assert.equal(dev.debounceMs, 80);
   assert.equal(dev.build, false);
   assert.equal(dev.transport, 'cdp');
-  assert.equal(dev.targetDir, 'D:\\alt-target');
-  assert.equal(dev.devExe, path.join('D:\\alt-target', 'debug', 'win-layer1.exe'));
-  assert.equal(dev.targetAssetsDir, path.join('D:\\alt-target', 'debug', 'assets', 'l1-host'));
+  assert.equal(dev.targetDir, altTarget);
+  assert.equal(dev.devExe, path.join(altTarget, 'debug', 'win-layer1.exe'));
+  assert.equal(dev.targetAssetsDir, path.join(altTarget, 'debug', 'assets', 'l1-host'));
   assert.equal(dev.waitCargoMs, 500);
-  assert.throws(() => parseDevWatchArgs(['watch', '--transport', 'magic']), /transport/);
-  assert.throws(() => parseDevWatchArgs(['watch', '--unknown-flag']), /unknown option/);
-  assert.throws(() => parseDevWatchArgs(['watch', '--debounce-ms', '0']), /positive/);
+  const envTarget = path.join(os.tmpdir(), 'newtype-env-target');
+  const envConfigured = parseDevWatchArgs([], {
+    CARGO_TARGET_DIR: envTarget, NEWTYPE_DEV_PROTECT_PIDS: '811, 822', NEWTYPE_DEV_PROTECT_PORTS: '3901,3902',
+  });
+  assert.equal(envConfigured.targetDir, envTarget);
+  assert.deepEqual(envConfigured.protectedPids, [811, 822]);
+  assert.deepEqual(envConfigured.protectedPorts, [3901, 3902]);
+  const cliProtection = parseDevWatchArgs(['watch', '--protect-pid', '333', '--protect-pid=444,555', '--protect-port', '39272', '--protect-port=39300,39301'], {});
+  assert.deepEqual(cliProtection.protectedPids, [333, 444, 555]);
+  assert.deepEqual(cliProtection.protectedPorts, [39272, 39300, 39301]);
+  assert.throws(() => parseDevWatchArgs(['watch', '--transport', 'magic'], {}), /transport/);
+  assert.throws(() => parseDevWatchArgs(['watch', '--unknown-flag'], {}), /unknown option/);
+  assert.throws(() => parseDevWatchArgs(['watch', '--debounce-ms', '0'], {}), /positive/);
+  assert.throws(() => parseDevWatchArgs(['watch', '--protect-pid', 'not-a-pid'], {}), /protected PID/);
 });
 
 test('debouncer coalesces a burst into one trailing callback and flush/cancel behave deterministically', () => {
@@ -144,20 +174,22 @@ test('process filtering selects only the debug dev executable and never a protec
       { Id: 8888, ProcessName: 'cargo', Path: 'C:\\cargo.exe' },
       { Id: 9999, ProcessName: 'rustc', Path: 'C:\\rustc.exe' },
     ],
-    protectedPortOwners: [40612],
+    protectedPortOwners: [901],
   }));
   assert.deepEqual(cargoConflictProcesses(snapshot).map((p) => p.pid), [8888, 9999]);
   const selected = selectDevInstance({ processes: snapshot.processes, devExe: DEV_EXE, protectedPortOwners: snapshot.protectedPortOwners });
   assert.equal(selected.ok, true);
   assert.equal(selected.pid, 7777);
   assert.equal(selectDevInstance({ processes: [{ pid: 1, name: 'win-layer1', executablePath: RELEASE_EXE }], devExe: DEV_EXE }).pid, null, 'release path is never a dev candidate');
-  const protectedResult = selectDevInstance({ processes: [{ pid: 40612, name: 'win-layer1', executablePath: DEV_EXE }], devExe: DEV_EXE });
+  const protectedResult = selectDevInstance({
+    processes: [{ pid: 811, name: 'win-layer1', executablePath: DEV_EXE }], devExe: DEV_EXE, protectedPids: [811],
+  });
   assert.equal(protectedResult.ok, false);
   assert.equal(protectedResult.code, 'protected-process');
   const portProtected = selectDevInstance({ processes: [{ pid: 555, name: 'win-layer1', executablePath: DEV_EXE }], devExe: DEV_EXE, protectedPortOwners: [555] });
   assert.equal(portProtected.ok, false);
   assert.equal(portProtected.code, 'protected-process');
-  assert.ok(PROTECTED_PIDS.includes(40612));
+  assert.deepEqual(PROTECTED_PIDS, [], 'protections are configuration, never machine-specific defaults');
   const ambiguous = selectDevInstance({ processes: [{ pid: 1, name: 'win-layer1', executablePath: DEV_EXE }, { pid: 2, name: 'win-layer1', executablePath: DEV_EXE }], devExe: DEV_EXE });
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.code, 'ambiguous-dev-instance');
@@ -170,18 +202,20 @@ test('process filtering selects only the debug dev executable and never a protec
 });
 
 test('dev build env keeps mingw64 ahead, disables dev debuginfo and uses the pinned GNU linker flags', () => {
-  const base = { Path: 'C:\\Windows;C:\\tools\\mingw64\\bin;C:\\other;bin', CARGO_TARGET_DIR: 'D:\\old-target', RUSTFLAGS: '-C target-cpu=native' };
-  const env = buildDevBuildEnv(base, { mingwBin: 'C:\\tools\\mingw64\\bin', linkerPath: 'C:\\rustup\\x86_64-w64-mingw32-gcc.exe', targetDir: 'D:\\newtype-cache\\cargo-target' });
+  const oldTarget = path.join(os.tmpdir(), 'newtype-old-target');
+  const customTarget = path.join(os.tmpdir(), 'newtype-custom-target');
+  const base = { Path: 'C:\\Windows;C:\\tools\\mingw64\\bin;C:\\other;bin', CARGO_TARGET_DIR: oldTarget, RUSTFLAGS: '-C target-cpu=native' };
+  const env = buildDevBuildEnv(base, { mingwBin: 'C:\\tools\\mingw64\\bin', linkerPath: 'C:\\rustup\\x86_64-w64-mingw32-gcc.exe', targetDir: customTarget });
   assert.equal(getEnvValue(env, 'PATH').split(';')[0], 'C:\\tools\\mingw64\\bin');
   assert.equal(getEnvValue(env, 'PATH').split(';').filter((entry) => /mingw64\\bin$/i.test(entry)).length, 1);
-  assert.equal(env.CARGO_TARGET_DIR, 'D:\\newtype-cache\\cargo-target');
+  assert.equal(env.CARGO_TARGET_DIR, customTarget);
   assert.equal(env.CARGO_BUILD_JOBS, '1');
   assert.equal(env.CARGO_PROFILE_DEV_DEBUG, '0');
   assert.equal(env.CARGO_INCREMENTAL, '1');
   assert.equal(env.RUSTFLAGS, '-C linker=C:\\rustup\\x86_64-w64-mingw32-gcc.exe');
   assert.equal(defaultGnuLinkerPath().includes('self-contained'), true);
   assert.match(defaultGnuLinkerPath(), /x86_64-w64-mingw32-gcc\.exe$/i);
-  const args = buildDevBuildArgs('D:\\repo\\native\\win-layer1\\Cargo.toml');
+  const args = buildDevBuildArgs(path.join(os.tmpdir(), 'repo', 'native', 'win-layer1', 'Cargo.toml'));
   assert.deepEqual(args.slice(0, 2), ['build', '--manifest-path']);
   assert.ok(args.includes('--profile') && args.includes('dev'));
   assert.ok(args.includes('--bin') && args.includes('win-layer1'));
