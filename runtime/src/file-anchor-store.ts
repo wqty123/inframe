@@ -1,15 +1,19 @@
 /**
  * Universal OS-layer file/document anchored persistence store (issue #237).
  *
+ * v2 layout: a lightweight summary/index manifest at filePath plus sharded
+ * per-file state sidecars under filePath.sidecars, hydrated on demand. Legacy
+ * v1 flat manifests are read and migrated on open.
+ *
  * Anchors persistent overlay/spatial/CoW state to an underlying document
  * identity instead of an ephemeral session. Supports normalized Windows and
  * POSIX paths, file:// URIs, optional content-hash identity fallback and
  * optional page/locator metadata. No scenario-specific logic and no MCP
  * primitive: startLayer1McpRuntime wires a durable store beside the unified
- * settings file; InframeRuntime exposes fileAnchor.* local act operations and
+ * settings file; NewtypeRuntime exposes fileAnchor.* local act operations and
  * opt-in observe.fileAnchor lookups through the existing tools.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
@@ -22,8 +26,12 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, posix as posixPath, win32 as winPath } from 'node:path';
 
-export const FILE_ANCHOR_STORE_SCHEMA_VERSION = 1 as const;
-export const FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS = 256;
+export const FILE_ANCHOR_STORE_SCHEMA_VERSION = 2 as const;
+/** Legacy flat-file schema; read and migrated once on open. */
+export const FILE_ANCHOR_STORE_LEGACY_SCHEMA_VERSION = 1 as const;
+/** Per-file sidecars remove the legacy 256-record default cap; explicit maxRecords still works. */
+export const FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS = Number.POSITIVE_INFINITY;
+/** @deprecated Legacy flat-store caps kept for API compatibility; sidecar storage does not enforce them. */
 export const FILE_ANCHOR_STORE_MAX_STATE_BYTES = 512 * 1024;
 export const FILE_ANCHOR_STORE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const FILE_ANCHOR_LOCATOR_MAX_CHARS = 256;
@@ -33,7 +41,7 @@ const DRIVE_ABSOLUTE_RE = /^[A-Za-z]:[\\/]/;
 const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
-/** Thrown for malformed anchor, state or store inputs; never for a corrupt on-disk file. */
+/** Thrown for malformed anchor/state/store inputs and for invalid on-demand sidecar payloads; manifest corruption is reported through loadStatus. */
 export class FileAnchorValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -372,15 +380,27 @@ export interface FileAnchorRecord {
   readonly updatedAt: number;
 }
 
+/** Lightweight manifest entry: lookup metadata only, with state loaded on demand. */
+export interface FileAnchorSummary {
+  readonly key: string;
+  readonly anchor: ResolvedFileAnchor;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly stateBytes: number;
+  readonly stateSha256: string;
+  /** POSIX-separated shard path relative to fileAnchorSidecarDirectory(filePath). */
+  readonly sidecar: string;
+}
+
 export type FileAnchorStatePatch = FileAnchorStateInput
   | ((state: FileAnchorState, record: FileAnchorRecord) => FileAnchorStateInput);
 
 export type FileAnchorStoreLoadStatus = 'missing' | 'loaded' | 'corrupt';
 
 export interface FileAnchorStoreOptions {
-  /** Path of the single versioned JSON store file. */
+  /** Path of the lightweight summary/index manifest; sidecars live under <filePath>.sidecars. */
   readonly filePath: string;
-  /** Bounded capacity; defaults to FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS (256). */
+  /** Optional bounded capacity; the default is unbounded (legacy 256-record cap removed). */
   readonly maxRecords?: number;
   /** Injectable monotonic/wall clock (ms) for deterministic timestamps and eviction. */
   readonly now?: () => number;
@@ -412,7 +432,7 @@ function cloneJsonValue(value: unknown, label: string, depth = 0, seen = new Set
   return out;
 }
 
-/** Validate + clone a state input; missing fields default safely. Rejects non-JSON values and oversize states. */
+/** Validate + clone a state input; missing fields default safely. Rejects non-JSON values. Sidecars allow states past the legacy flat byte cap. */
 export function normalizeFileAnchorState(input: FileAnchorStateInput | undefined): FileAnchorState {
   if (input === undefined) {
     return { overlayPatchRecords: [], spatialNotes: [], activeCowBranchRef: null };
@@ -445,10 +465,6 @@ export function normalizeFileAnchorState(input: FileAnchorStateInput | undefined
     spatialNotes: Object.freeze([...spatialNotes]),
     activeCowBranchRef,
   });
-  const bytes = Buffer.byteLength(JSON.stringify(state), 'utf8');
-  if (bytes > FILE_ANCHOR_STORE_MAX_STATE_BYTES) {
-    invalid(`file anchor state exceeds ${FILE_ANCHOR_STORE_MAX_STATE_BYTES} bytes`);
-  }
   return state;
 }
 
@@ -501,6 +517,55 @@ function parseStoredRecord(value: unknown): FileAnchorRecord {
   return Object.freeze({ key: anchor.key, anchor, state, createdAt, updatedAt });
 }
 
+function parseStoredSummary(value: unknown): FileAnchorSummary {
+  if (!isRecord(value)) invalid('stored file anchor summary must be an object');
+  const anchor = parseStoredAnchor(value.anchor);
+  if (value.key !== anchor.key) invalid('stored file anchor summary key does not match its anchor');
+  const createdAt = requireTimestamp(value.createdAt, 'createdAt');
+  const updatedAt = requireTimestamp(value.updatedAt, 'updatedAt');
+  if (updatedAt < createdAt) invalid('stored summary updatedAt must not precede createdAt');
+  if (typeof value.stateBytes !== 'number' || !Number.isSafeInteger(value.stateBytes) || value.stateBytes < 0) {
+    invalid('stored file anchor summary stateBytes must be a non-negative safe integer');
+  }
+  if (typeof value.stateSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(value.stateSha256)) {
+    invalid('stored file anchor summary stateSha256 must be 64 lowercase hex characters');
+  }
+  const expectedSidecar = fileAnchorSidecarRelativePath(anchor.key, value.stateSha256);
+  if (value.sidecar !== expectedSidecar) invalid('stored file anchor summary sidecar path is invalid');
+  return Object.freeze({
+    key: anchor.key,
+    anchor,
+    createdAt,
+    updatedAt,
+    stateBytes: value.stateBytes,
+    stateSha256: value.stateSha256,
+    sidecar: expectedSidecar,
+  });
+}
+
+function cloneFileAnchorSummary(summary: FileAnchorSummary): FileAnchorSummary {
+  return Object.freeze({ ...summary, anchor: cloneAnchor(summary.anchor) });
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+/** Root directory holding the sharded per-file state sidecars for a manifest filePath. */
+export function fileAnchorSidecarDirectory(filePath: string): string {
+  return join(dirname(filePath), basename(filePath) + '.sidecars');
+}
+
+function fileAnchorSidecarRelativePath(key: string, stateSha256: string): string {
+  const keyHash = sha256Hex(key);
+  return posixPath.join(keyHash.slice(0, 2), keyHash + '.' + stateSha256.slice(0, 20) + '.json');
+}
+
+function digestFileAnchorState(state: FileAnchorState): { stateBytes: number; stateSha256: string } {
+  const json = JSON.stringify(state);
+  return { stateBytes: Buffer.byteLength(json, 'utf8'), stateSha256: sha256Hex(json) };
+}
+
 function writeFileAtomically(filePath: string, contents: string): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tempPath = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
@@ -523,9 +588,10 @@ function writeFileAtomically(filePath: string, contents: string): void {
 
 export class FileAnchorStore {
   readonly filePath: string;
+  readonly sidecarDirectory: string;
   readonly maxRecords: number;
   private readonly now: () => number;
-  private recordsValue = new Map<string, FileAnchorRecord>();
+  private summariesValue = new Map<string, FileAnchorSummary>();
   private loadStatusValue: FileAnchorStoreLoadStatus = 'missing';
   private loadErrorValue: string | null = null;
 
@@ -539,12 +605,13 @@ export class FileAnchorStore {
       invalid('file anchor store maxRecords must be a positive integer');
     }
     this.filePath = options.filePath;
+    this.sidecarDirectory = fileAnchorSidecarDirectory(options.filePath);
     this.maxRecords = options.maxRecords ?? FILE_ANCHOR_STORE_DEFAULT_MAX_RECORDS;
     this.now = options.now ?? Date.now;
     this.loadFromDisk();
   }
 
-  /** Initial constructor load result; 'corrupt' means the file was ignored fail-open. */
+  /** Initial constructor load result; 'corrupt' means the manifest was ignored fail-open. */
   get loadStatus(): FileAnchorStoreLoadStatus {
     return this.loadStatusValue;
   }
@@ -554,12 +621,24 @@ export class FileAnchorStore {
   }
 
   get size(): number {
-    return this.recordsValue.size;
+    return this.summariesValue.size;
   }
 
-  /** All records in map/insertion order, cloned so callers cannot mutate the store. */
+  /** Lightweight summaries only; does not read any per-file state sidecar. */
+  listSummaries(): readonly FileAnchorSummary[] {
+    return [...this.summariesValue.values()].map((summary) => cloneFileAnchorSummary(summary));
+  }
+
+  /** Look up the lightweight manifest summary without loading full state. */
+  loadSummary(input: FileAnchorReference): FileAnchorSummary | undefined {
+    const anchor = resolveFileAnchorKey(input);
+    const summary = this.summariesValue.get(anchor.key);
+    return summary === undefined ? undefined : cloneFileAnchorSummary(summary);
+  }
+
+  /** All records, loading every state sidecar on demand (callers wanting summaries should use listSummaries). */
   list(): readonly FileAnchorRecord[] {
-    return [...this.recordsValue.values()].map((record) => cloneFileAnchorRecord(record));
+    return [...this.summariesValue.values()].map((summary) => cloneFileAnchorRecord(this.readRecord(summary)));
   }
 
   private timestamp(): number {
@@ -570,18 +649,18 @@ export class FileAnchorStore {
     return value;
   }
 
-  private evictToCapacity(records: Map<string, FileAnchorRecord>): void {
-    while (records.size > this.maxRecords) {
+  private evictToCapacity<T extends { updatedAt: number }>(summaries: Map<string, T>): void {
+    while (summaries.size > this.maxRecords) {
       let victimKey: string | undefined;
       let victimUpdatedAt = Infinity;
-      for (const [key, record] of records) {
-        if (record.updatedAt < victimUpdatedAt) {
-          victimUpdatedAt = record.updatedAt;
+      for (const [key, summary] of summaries) {
+        if (summary.updatedAt < victimUpdatedAt) {
+          victimUpdatedAt = summary.updatedAt;
           victimKey = key;
         }
       }
       if (victimKey === undefined) break;
-      records.delete(victimKey);
+      summaries.delete(victimKey);
     }
   }
 
@@ -600,58 +679,150 @@ export class FileAnchorStore {
       }
       return;
     }
-    if (Buffer.byteLength(raw, 'utf8') > FILE_ANCHOR_STORE_MAX_FILE_BYTES) {
-      this.loadStatusValue = 'corrupt';
-      this.loadErrorValue = 'file anchor store exceeds the maximum file size';
-      return;
-    }
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) invalid('store root must be an object');
+      if (parsed.schemaVersion === FILE_ANCHOR_STORE_LEGACY_SCHEMA_VERSION) {
+        if (!Array.isArray(parsed.records)) invalid('legacy store records must be an array');
+        const legacyRecords = new Map<string, FileAnchorRecord>();
+        for (const item of parsed.records) {
+          const record = parseStoredRecord(item);
+          if (legacyRecords.has(record.key)) invalid('duplicate file anchor record key: ' + record.key);
+          legacyRecords.set(record.key, record);
+        }
+        this.evictToCapacity(legacyRecords);
+        this.migrateLegacyFlatRecords(legacyRecords);
+        return;
+      }
       if (parsed.schemaVersion !== FILE_ANCHOR_STORE_SCHEMA_VERSION) {
-        invalid(`unsupported file anchor store schemaVersion: ${String(parsed.schemaVersion)}`);
+        invalid('unsupported file anchor store schemaVersion: ' + String(parsed.schemaVersion));
       }
-      if (!Array.isArray(parsed.records)) invalid('store records must be an array');
-      const next = new Map<string, FileAnchorRecord>();
+      if (!Array.isArray(parsed.records)) invalid('store summary records must be an array');
+      const summaries = new Map<string, FileAnchorSummary>();
       for (const item of parsed.records) {
-        const record = parseStoredRecord(item);
-        if (next.has(record.key)) invalid(`duplicate file anchor record key: ${record.key}`);
-        next.set(record.key, record);
+        const summary = parseStoredSummary(item);
+        if (summaries.has(summary.key)) invalid('duplicate file anchor summary key: ' + summary.key);
+        summaries.set(summary.key, summary);
       }
-      this.evictToCapacity(next);
-      this.recordsValue = next;
+      this.evictToCapacity(summaries);
+      this.summariesValue = summaries;
       this.loadStatusValue = 'loaded';
       this.loadErrorValue = null;
     } catch (error) {
-      this.recordsValue = new Map();
+      this.summariesValue = new Map();
       this.loadStatusValue = 'corrupt';
       this.loadErrorValue = error instanceof Error ? error.message : String(error);
     }
   }
 
-  private persist(records: Map<string, FileAnchorRecord>, savedAt: number): void {
-    const payload = {
-      schemaVersion: FILE_ANCHOR_STORE_SCHEMA_VERSION,
-      savedAt,
-      records: [...records.values()],
-    };
-    writeFileAtomically(this.filePath, JSON.stringify(payload, null, 2) + '\n');
-  }
-
-  private commit(records: Map<string, FileAnchorRecord>, savedAt: number): void {
-    this.persist(records, savedAt);
-    this.recordsValue = records;
-    // A successful write makes the on-disk state authoritative again, including
-    // after recovering from a missing/corrupt file at construction.
+  private migrateLegacyFlatRecords(records: Map<string, FileAnchorRecord>): void {
+    const summaries = new Map<string, FileAnchorSummary>();
+    const pending: Array<{ summary: FileAnchorSummary; state: FileAnchorState }> = [];
+    for (const record of records.values()) {
+      const digest = digestFileAnchorState(record.state);
+      const summary: FileAnchorSummary = Object.freeze({
+        key: record.key,
+        anchor: record.anchor,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        stateBytes: digest.stateBytes,
+        stateSha256: digest.stateSha256,
+        sidecar: fileAnchorSidecarRelativePath(record.key, digest.stateSha256),
+      });
+      summaries.set(record.key, summary);
+      pending.push({ summary, state: record.state });
+    }
+    // Write every per-file state sidecar before atomically replacing the flat
+    // manifest. A failed migration leaves the legacy file intact and retryable.
+    for (const item of pending) this.writeSidecar(item.summary, item.state);
+    this.persistManifest(summaries, this.timestamp());
+    this.summariesValue = summaries;
     this.loadStatusValue = 'loaded';
     this.loadErrorValue = null;
   }
 
-  /** Look up exactly by canonical key (no content-hash fallback; use rebind for that). */
+  private persistManifest(summaries: Map<string, FileAnchorSummary>, savedAt: number): void {
+    const payload = {
+      schemaVersion: FILE_ANCHOR_STORE_SCHEMA_VERSION,
+      savedAt,
+      records: [...summaries.values()].map((summary) => ({ ...summary })),
+    };
+    writeFileAtomically(this.filePath, JSON.stringify(payload, null, 2) + '\n');
+  }
+
+  private sidecarAbsolutePath(sidecar: string): string {
+    const segments = sidecar.split('/');
+    if (segments.length !== 2 || segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..' || segment.includes('\\'))) {
+      invalid('stored file anchor sidecar path is invalid');
+    }
+    return join(this.sidecarDirectory, ...segments);
+  }
+
+  private writeSidecar(summary: FileAnchorSummary, state: FileAnchorState): void {
+    const payload = {
+      schemaVersion: FILE_ANCHOR_STORE_SCHEMA_VERSION,
+      key: summary.key,
+      stateSha256: summary.stateSha256,
+      state,
+    };
+    writeFileAtomically(this.sidecarAbsolutePath(summary.sidecar), JSON.stringify(payload, null, 2) + '\n');
+  }
+
+  private readRecord(summary: FileAnchorSummary): FileAnchorRecord {
+    let raw: string;
+    try {
+      raw = readFileSync(this.sidecarAbsolutePath(summary.sidecar), 'utf8');
+    } catch (error) {
+      invalid('file anchor state sidecar is unreadable for ' + summary.key + ': ' + (error instanceof Error ? error.message : String(error)));
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      invalid('file anchor state sidecar is invalid JSON for ' + summary.key + ': ' + (error instanceof Error ? error.message : String(error)));
+    }
+    if (!isRecord(parsed)) invalid('file anchor state sidecar root must be an object');
+    if (parsed.schemaVersion !== FILE_ANCHOR_STORE_SCHEMA_VERSION) invalid('unsupported file anchor state sidecar schemaVersion');
+    if (parsed.key !== summary.key) invalid('file anchor state sidecar key does not match manifest');
+    if (parsed.stateSha256 !== summary.stateSha256) invalid('file anchor state sidecar digest does not match manifest');
+    const state = normalizeFileAnchorState(parsed.state as FileAnchorStateInput);
+    const digest = digestFileAnchorState(state);
+    if (digest.stateSha256 !== summary.stateSha256 || digest.stateBytes !== summary.stateBytes) {
+      invalid('file anchor state sidecar content does not match manifest digest');
+    }
+    return Object.freeze({
+      key: summary.key,
+      anchor: cloneAnchor(summary.anchor),
+      state,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+    });
+  }
+
+  private cleanupStaleSidecars(before: Map<string, FileAnchorSummary>, after: Map<string, FileAnchorSummary>): void {
+    const activeSidecars = new Set([...after.values()].map((summary) => summary.sidecar));
+    for (const old of before.values()) {
+      if (activeSidecars.has(old.sidecar)) continue;
+      try { rmSync(this.sidecarAbsolutePath(old.sidecar), { force: true }); } catch { /* best-effort stale sidecar cleanup */ }
+    }
+  }
+
+  private commit(next: Map<string, FileAnchorSummary>, savedAt: number): void {
+    this.persistManifest(next, savedAt);
+    const previous = this.summariesValue;
+    this.summariesValue = next;
+    // A successful write makes the on-disk manifest authoritative again, including
+    // after recovering from a missing/corrupt file at construction.
+    this.loadStatusValue = 'loaded';
+    this.loadErrorValue = null;
+    this.cleanupStaleSidecars(previous, next);
+  }
+
+  /** Load a full anchored record on demand, reading just that file's state sidecar. */
   load(input: FileAnchorReference): FileAnchorRecord | undefined {
     const anchor = resolveFileAnchorKey(input);
-    const record = this.recordsValue.get(anchor.key);
-    return record === undefined ? undefined : cloneFileAnchorRecord(record);
+    const summary = this.summariesValue.get(anchor.key);
+    return summary === undefined ? undefined : cloneFileAnchorRecord(this.readRecord(summary));
   }
 
   /** Create or replace the state for one anchored file/document. */
@@ -659,89 +830,118 @@ export class FileAnchorStore {
     const anchor = resolveFileAnchorKey(input);
     const normalizedState = normalizeFileAnchorState(state);
     const at = this.timestamp();
-    const existing = this.recordsValue.get(anchor.key);
-    const record: FileAnchorRecord = Object.freeze({
+    const existing = this.summariesValue.get(anchor.key);
+    const digest = digestFileAnchorState(normalizedState);
+    const summary: FileAnchorSummary = Object.freeze({
       key: anchor.key,
       anchor,
-      state: normalizedState,
       createdAt: existing?.createdAt ?? at,
       updatedAt: at,
+      stateBytes: digest.stateBytes,
+      stateSha256: digest.stateSha256,
+      sidecar: fileAnchorSidecarRelativePath(anchor.key, digest.stateSha256),
     });
-    const next = new Map(this.recordsValue);
+    const next = new Map(this.summariesValue);
     next.delete(anchor.key);
-    next.set(anchor.key, record);
+    next.set(anchor.key, summary);
     this.evictToCapacity(next);
+    this.writeSidecar(summary, normalizedState);
     this.commit(next, at);
-    return cloneFileAnchorRecord(record);
+    return cloneFileAnchorRecord({
+      key: summary.key,
+      anchor: summary.anchor,
+      state: normalizedState,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+    });
   }
 
   /** Partially update an existing record; returns undefined when the anchor is unknown. */
   update(input: FileAnchorReference, patch: FileAnchorStatePatch): FileAnchorRecord | undefined {
     const anchor = resolveFileAnchorKey(input);
-    const existing = this.recordsValue.get(anchor.key);
+    const existing = this.summariesValue.get(anchor.key);
     if (existing === undefined) return undefined;
-    const patchValue = typeof patch === 'function' ? patch(cloneFileAnchorRecord(existing).state, cloneFileAnchorRecord(existing)) : patch;
+    const existingRecord = this.readRecord(existing);
+    const patchValue = typeof patch === 'function' ? patch(cloneFileAnchorRecord(existingRecord).state, cloneFileAnchorRecord(existingRecord)) : patch;
     if (!isRecord(patchValue)) invalid('file anchor update patch must be an object or state callback');
     for (const key of Object.keys(patchValue)) {
       if (key !== 'overlayPatchRecords' && key !== 'spatialNotes' && key !== 'activeCowBranchRef') {
-        invalid(`unknown file anchor update field: ${key}`);
+        invalid('unknown file anchor update field: ' + key);
       }
     }
-    const merged: Record<string, unknown> = { ...existing.state };
+    const merged: Record<string, unknown> = { ...existingRecord.state };
     for (const key of ['overlayPatchRecords', 'spatialNotes', 'activeCowBranchRef'] as const) {
       const value = (patchValue as Record<string, unknown>)[key];
       if (value !== undefined) merged[key] = value;
     }
     const normalizedState = normalizeFileAnchorState(merged as FileAnchorStateInput);
     const at = this.timestamp();
-    const record: FileAnchorRecord = Object.freeze({
+    const digest = digestFileAnchorState(normalizedState);
+    const summary: FileAnchorSummary = Object.freeze({
       key: existing.key,
       anchor: existing.anchor,
-      state: normalizedState,
       createdAt: existing.createdAt,
       updatedAt: at,
+      stateBytes: digest.stateBytes,
+      stateSha256: digest.stateSha256,
+      sidecar: fileAnchorSidecarRelativePath(existing.key, digest.stateSha256),
     });
-    const next = new Map(this.recordsValue);
+    const next = new Map(this.summariesValue);
     next.delete(anchor.key);
-    next.set(anchor.key, record);
+    next.set(anchor.key, summary);
+    this.writeSidecar(summary, normalizedState);
     this.commit(next, at);
-    return cloneFileAnchorRecord(record);
+    return cloneFileAnchorRecord({
+      key: summary.key,
+      anchor: summary.anchor,
+      state: normalizedState,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+    });
   }
 
   /** Delete one anchored record by exact canonical key. */
   delete(input: FileAnchorReference): boolean {
     const anchor = resolveFileAnchorKey(input);
-    if (!this.recordsValue.has(anchor.key)) return false;
-    const next = new Map(this.recordsValue);
+    if (!this.summariesValue.has(anchor.key)) return false;
+    const next = new Map(this.summariesValue);
     next.delete(anchor.key);
     this.commit(next, this.timestamp());
     return true;
   }
 
-  /** All records carrying a matching content hash (normal order), for explicit inspection/rebinding. */
+  /** All summaries carrying a matching content hash, without loading their state sidecars. */
+  findSummariesByContentHash(contentHash: string): readonly FileAnchorSummary[] {
+    const hash = normalizeFileAnchorContentHash(contentHash) ?? invalid('contentHash is required');
+    return [...this.summariesValue.values()]
+      .filter((summary) => summary.anchor.contentHash === hash)
+      .map((summary) => cloneFileAnchorSummary(summary));
+  }
+
+  /** All full records carrying a matching content hash, loading matching sidecars on demand. */
   findByContentHash(contentHash: string): readonly FileAnchorRecord[] {
     const hash = normalizeFileAnchorContentHash(contentHash) ?? invalid('contentHash is required');
-    return [...this.recordsValue.values()]
-      .filter((record) => record.anchor.contentHash === hash)
-      .map((record) => cloneFileAnchorRecord(record));
+    return [...this.summariesValue.values()]
+      .filter((summary) => summary.anchor.contentHash === hash)
+      .map((summary) => cloneFileAnchorRecord(this.readRecord(summary)));
   }
 
   private uniqueHashCandidate(
     contentHash: string | undefined,
     locatorAnchor: ResolvedFileAnchor,
-  ): FileAnchorRecord | undefined {
+  ): FileAnchorSummary | undefined {
     if (contentHash === undefined) return undefined;
-    const candidates = [...this.recordsValue.values()].filter((record) =>
-      record.anchor.contentHash === contentHash
-      && record.anchor.page === locatorAnchor.page
-      && record.anchor.locator === locatorAnchor.locator);
+    const candidates = [...this.summariesValue.values()].filter((summary) =>
+      summary.anchor.contentHash === contentHash
+      && summary.anchor.page === locatorAnchor.page
+      && summary.anchor.locator === locatorAnchor.locator);
     return candidates.length === 1 ? candidates[0] : undefined;
   }
 
   /**
    * Rebind a record to a new path/URI after a move or rename. Path match is
    * tried first; when it misses, a unique content-hash candidate with the same
-   * page/locator is used as fallback. With one argument, `from` itself is the
+   * page/locator is used as fallback. With one argument, from itself is the
    * new anchor and the old record is found by its content hash. Returns
    * undefined when no unambiguous source exists. A conflicting occupied target
    * throws validation error (fail closed).
@@ -749,7 +949,7 @@ export class FileAnchorStore {
   rebind(from: FileAnchorReference, to?: FileAnchorReference): FileAnchorRecord | undefined {
     const target = resolveFileAnchorKey(to ?? from);
     const sourceAnchor = resolveFileAnchorKey(from);
-    let source = to === undefined ? undefined : this.recordsValue.get(sourceAnchor.key);
+    let source = to === undefined ? undefined : this.summariesValue.get(sourceAnchor.key);
     if (source === undefined) {
       source = this.uniqueHashCandidate(
         target.contentHash ?? sourceAnchor.contentHash,
@@ -764,22 +964,33 @@ export class FileAnchorStore {
       locator: target.locator ?? base.locator,
       contentHash: target.contentHash ?? base.contentHash,
     });
-    if (nextAnchor.key === source.key) return cloneFileAnchorRecord(source);
-    const occupying = this.recordsValue.get(nextAnchor.key);
-    if (occupying !== undefined) invalid(`file anchor rebind target already exists: ${nextAnchor.key}`);
+    if (nextAnchor.key === source.key) return cloneFileAnchorRecord(this.readRecord(source));
+    const occupying = this.summariesValue.get(nextAnchor.key);
+    if (occupying !== undefined) invalid('file anchor rebind target already exists: ' + nextAnchor.key);
+    const sourceRecord = this.readRecord(source);
     const at = this.timestamp();
-    const moved: FileAnchorRecord = Object.freeze({
+    const digest = digestFileAnchorState(sourceRecord.state);
+    const movedSummary: FileAnchorSummary = Object.freeze({
       key: nextAnchor.key,
       anchor: nextAnchor,
-      state: source.state,
-      createdAt: source.createdAt,
+      createdAt: sourceRecord.createdAt,
       updatedAt: at,
+      stateBytes: digest.stateBytes,
+      stateSha256: digest.stateSha256,
+      sidecar: fileAnchorSidecarRelativePath(nextAnchor.key, digest.stateSha256),
     });
-    const next = new Map(this.recordsValue);
+    const next = new Map(this.summariesValue);
     next.delete(source.key);
-    next.set(nextAnchor.key, moved);
+    next.set(nextAnchor.key, movedSummary);
     this.evictToCapacity(next);
+    this.writeSidecar(movedSummary, sourceRecord.state);
     this.commit(next, at);
-    return cloneFileAnchorRecord(moved);
+    return cloneFileAnchorRecord({
+      key: movedSummary.key,
+      anchor: movedSummary.anchor,
+      state: sourceRecord.state,
+      createdAt: movedSummary.createdAt,
+      updatedAt: movedSummary.updatedAt,
+    });
   }
 }
