@@ -6,6 +6,8 @@ export * from './desktop-window-probe.js';
 export * from './overlay.js';
 export * from './executor.js';
 export * from './ledger.js';
+/** #342 Scenario E: additive hybrid memory retrieval (FTS5 lexical + optional sqlite-vec RRF, pure-FTS5 fallback). */
+export * from './hybrid-recall.js';
 export * from './bridge.js';
 export * from './native-layer1.js';
 export * from './layer1-mcp.js';
