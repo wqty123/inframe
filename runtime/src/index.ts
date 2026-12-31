@@ -1,5 +1,7 @@
 export * from './types.js';
 export * from './attention.js';
+/** #323 bare-observe desktop window/UIA-text fallback probe and bounded builders. */
+export * from './desktop-window-probe.js';
 export * from './overlay.js';
 export * from './executor.js';
 export * from './ledger.js';

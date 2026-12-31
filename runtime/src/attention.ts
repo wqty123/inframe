@@ -2,6 +2,9 @@ import type {
   AttentionSignal,
   AttentionSpotlight,
   DeicticRef,
+  DesktopObservationFallback,
+  DesktopTextSummary,
+  DesktopWindowSummary,
   ExternalGazeSample,
   Fixation,
   FocusFrame,
@@ -975,6 +978,121 @@ export interface AttentionSpotlightInput {
   /** When true, fovea text/control entries carry `untrusted: true` *before* budgeting
    * so the hard token budget accounts for the prompt-injection boundary field. */
   readonly untrustedScreenText?: boolean;
+  /** #323 bare-observe fallback: bounded top-level desktop window enumeration. */
+  readonly desktopWindows?: readonly DesktopWindowSummary[];
+  readonly desktopTextSummary?: DesktopTextSummary;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Issue #323 - bounded, fail-soft bare-observe desktop fallback builders.
+ * These helpers are pure so the probe's raw Win32 rows can be sanitized and
+ * budgeted deterministically without touching the live desktop in unit tests.
+ * ------------------------------------------------------------------------- */
+
+export const BARE_OBSERVE_DESKTOP_WINDOW_LIMIT = 16;
+export const BARE_OBSERVE_DESKTOP_TITLE_LIMIT = 120;
+export const BARE_OBSERVE_TEXT_SUMMARY_LIMIT = 240;
+export const BARE_OBSERVE_DESKTOP_PROBE_BUDGET_MS = 50;
+
+export interface DesktopFallbackBuildOptions {
+  readonly maxWindows?: number;
+  readonly maxTitleChars?: number;
+  readonly maxSummaryChars?: number;
+}
+
+function boundedPositiveInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+export function sanitizeDesktopWindowTitle(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxChars);
+}
+
+/**
+ * Normalize raw Win32 window rows into a bounded, foreground-first list plus a
+ * lightweight title summary. Skips empty titles, invalid/non-positive rects,
+ * duplicate hwnds and non-finite handles. Input rows never need to be pre-sorted.
+ */
+export function buildBareObserveDesktopFallback(
+  rawWindows: readonly DesktopWindowSummary[],
+  options: DesktopFallbackBuildOptions = {},
+): DesktopObservationFallback {
+  const maxWindows = boundedPositiveInteger(options.maxWindows, BARE_OBSERVE_DESKTOP_WINDOW_LIMIT, 1, 64);
+  const maxTitleChars = boundedPositiveInteger(options.maxTitleChars, BARE_OBSERVE_DESKTOP_TITLE_LIMIT, 8, 512);
+  const maxSummaryChars = boundedPositiveInteger(options.maxSummaryChars, BARE_OBSERVE_TEXT_SUMMARY_LIMIT, 8, 2048);
+  if (!Array.isArray(rawWindows) || rawWindows.length === 0) {
+    return { windows: [], textSummary: null };
+  }
+  const byHwnd = new Map<number, DesktopWindowSummary>();
+  for (const raw of rawWindows) {
+    if (raw === null || typeof raw !== 'object') continue;
+    const hwnd = raw.hwnd;
+    if (!Number.isSafeInteger(hwnd) || hwnd <= 0) continue;
+    const title = sanitizeDesktopWindowTitle(raw.title, maxTitleChars);
+    if (title.length === 0) continue;
+    const rect = raw.rect;
+    if (rect === null || typeof rect !== 'object') continue;
+    if (!finiteNumber(rect.x) || !finiteNumber(rect.y) || !finiteNumber(rect.width) || !finiteNumber(rect.height)) continue;
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const normalized: DesktopWindowSummary = {
+      hwnd,
+      title,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      foreground: raw.foreground === true,
+      ...(finiteNumber(raw.processId) && raw.processId > 0 ? { processId: raw.processId } : {}),
+    };
+    const existing = byHwnd.get(hwnd);
+    if (existing === undefined || (normalized.foreground && !existing.foreground)) byHwnd.set(hwnd, normalized);
+  }
+  const valid = [...byHwnd.values()];
+  if (valid.length === 0) return { windows: [], textSummary: null };
+  const ordered = [...valid.filter((window) => window.foreground), ...valid.filter((window) => !window.foreground)];
+  const limited = ordered.slice(0, maxWindows);
+  const truncated = ordered.length > maxWindows;
+  const foreground = limited.find((window) => window.foreground);
+  const summaryParts = limited.slice(0, 8).map((window) => (window.foreground ? 'foreground: ' : '') + window.title);
+  let summaryText = summaryParts.join(' | ');
+  const summaryTruncated = summaryText.length > maxSummaryChars;
+  if (summaryTruncated) summaryText = summaryText.slice(0, maxSummaryChars).trimEnd();
+  const textSummary: DesktopTextSummary | null = summaryText.length === 0 ? null : {
+    source: 'window-titles',
+    text: summaryText,
+    windowCount: limited.length,
+    ...(foreground !== undefined ? { foregroundTitle: foreground.title, foregroundHwnd: foreground.hwnd } : {}),
+    ...(summaryTruncated ? { truncated: true as const } : {}),
+  };
+  return {
+    windows: limited,
+    textSummary,
+    ...(truncated ? { truncated: true as const } : {}),
+  };
+}
+
+/** Turn bounded desktop window rows into ordinary UIA window SceneCandidates. */
+export function bareObserveDesktopWindowCandidates(
+  windows: readonly DesktopWindowSummary[],
+): SceneCandidate[] {
+  const candidates: SceneCandidate[] = [];
+  if (!Array.isArray(windows)) return candidates;
+  for (const window of windows) {
+    if (window === null || typeof window !== 'object') continue;
+    if (!Number.isSafeInteger(window.hwnd) || window.hwnd <= 0) continue;
+    if (typeof window.title !== 'string' || window.title.length === 0) continue;
+    const rect = window.rect;
+    if (rect === null || typeof rect !== 'object') continue;
+    if (!finiteNumber(rect.x) || !finiteNumber(rect.y)) continue;
+    if (!finiteNumber(rect.width) || !finiteNumber(rect.height)) continue;
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    candidates.push({
+      id: 'desktop-window:' + window.hwnd,
+      kind: 'uia.window',
+      label: window.title,
+      box: rect,
+    });
+  }
+  return candidates;
 }
 
 /** Spatial Ink anchor carried in spatialInkPrompt/spatialInk.activated UI events. */
@@ -1486,6 +1604,8 @@ export function buildAttentionSpotlight(
   const spatialObjects = input.spatialObjects ?? [];
   const center = selectSpotlightFocus(input.focus, uiEvents);
   const groups = groupWindows(spatialObjects);
+  const desktopForeground = input.desktopWindows?.find((window) => window.foreground === true)
+    ?? input.desktopWindows?.[0];
 
   let windowCandidate: SceneCandidate | undefined;
   const candidateKindInfos = new Array<SpotlightKindInfo>(candidates.length);
@@ -1497,10 +1617,10 @@ export function buildAttentionSpotlight(
     if (!windowCandidate || rectArea(candidate.box) > rectArea(windowCandidate.box)) windowCandidate = candidate;
   }
   const mainGroup = input.hwnd !== undefined ? groups.find((group) => group.hwnd === input.hwnd) : undefined;
-  const windowBox = windowCandidate?.box ?? mainGroup?.windowBox;
-  const windowTitle = input.windowTitle ?? (windowCandidate ? normalizeUiaLabel(windowCandidate.label) : undefined) ?? mainGroup?.title;
+  const windowBox = desktopForeground?.rect ?? windowCandidate?.box ?? mainGroup?.windowBox;
+  const windowTitle = desktopForeground?.title ?? input.windowTitle ?? (windowCandidate ? normalizeUiaLabel(windowCandidate.label) : undefined) ?? mainGroup?.title;
   const windowApp = mainGroup?.app;
-  const hwnd = input.hwnd ?? mainGroup?.hwnd;
+  const hwnd = desktopForeground?.hwnd ?? input.hwnd ?? mainGroup?.hwnd;
   const margins = computeFreeMargins(windowBox, windowCandidate?.id, candidates, visualSamples);
 
   let scopeX = center.x;
@@ -1610,6 +1730,8 @@ export function buildAttentionSpotlight(
   const keptMargins = [...fittedParafovea.parafovea.window.freeMargins];
   const keptLandmarks = [...fittedParafovea.parafovea.landmarks];
   const keptWindows = [...fittedPeriphery.periphery.windows];
+  const keptDesktopWindows = input.desktopWindows !== undefined ? [...input.desktopWindows] : [];
+  let keptDesktopTextSummary: DesktopTextSummary | undefined = input.desktopTextSummary;
   let trimmed = fittedFovea.dropped || fittedParafovea.dropped || fittedPeriphery.dropped;
 
   let skeletonDropIndex = 0;
@@ -1653,6 +1775,16 @@ export function buildAttentionSpotlight(
         return true;
       }
     }
+    if (keptDesktopWindows.length > 0) {
+      keptDesktopWindows.pop();
+      trimmed = true;
+      return true;
+    }
+    if (keptDesktopTextSummary !== undefined) {
+      keptDesktopTextSummary = undefined;
+      trimmed = true;
+      return true;
+    }
     return false;
   };
   const rebuild = (): AttentionSpotlight => ({
@@ -1662,6 +1794,8 @@ export function buildAttentionSpotlight(
     fovea: { texts: [...keptTexts], controls: [...keptControls] },
     parafovea: { window: { ...skeletonKept, freeMargins: [...keptMargins] }, landmarks: [...keptLandmarks] },
     periphery: { windows: [...keptWindows] },
+    ...(keptDesktopWindows.length > 0 ? { desktopWindows: [...keptDesktopWindows] } : {}),
+    ...(keptDesktopTextSummary !== undefined ? { desktopTextSummary: keptDesktopTextSummary } : {}),
     ...(trimmed ? { truncated: true } : {}),
   });
 

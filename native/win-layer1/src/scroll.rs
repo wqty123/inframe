@@ -120,6 +120,76 @@ fn scroll_state_from_cached_pattern(
 #[cfg(windows)]
 const SCROLL_ANCESTOR_LIMIT: usize = 14;
 
+/// Maximum depth and node budget for the scrollable-descendant fallback walk.
+/// The upward point walk remains the primary path; this fallback only runs when it
+/// yields no usable scroll element and must never scan an entire dense UIA tree.
+const SCROLL_DESCENDANT_MAX_DEPTH: usize = 8;
+const SCROLL_DESCENDANT_MAX_NODES: usize = 128;
+
+/// Pick the nearest scrollable element in the point-derived host chain (primary path).
+#[cfg(windows)]
+fn first_scrollable_chain_index(flags: &[bool]) -> Option<usize> {
+    flags.iter().position(|flag| *flag)
+}
+
+/// Rank a scrollable descendant candidate. Document control types win over other
+/// controls; within the same class prefer a larger non-empty bounding rectangle and
+/// then a shallower node. Zero-size, non-scrollable, foreign-process and over-depth
+/// candidates are never eligible.
+fn scroll_descendant_rank(
+    is_document: bool,
+    has_scroll_pattern: bool,
+    width: i32,
+    height: i32,
+    same_process: bool,
+    depth: usize,
+) -> Option<(u8, u64, usize)> {
+    if !has_scroll_pattern || width <= 0 || height <= 0 || !same_process || depth == 0 || depth > SCROLL_DESCENDANT_MAX_DEPTH {
+        return None;
+    }
+    Some((
+        u8::from(is_document),
+        (width.max(0) as u64) * (height.max(0) as u64),
+        usize::MAX.saturating_sub(depth),
+    ))
+}
+
+/// Depth-first, pre-order descendant walk with hard depth and node-count caps.
+/// The caller supplies the real UIA first-child / next-sibling operations so the
+/// traversal policy itself stays testable without a live UIA host.
+fn traverse_scroll_descendants_bounded<T>(
+    root: &T,
+    mut first_child: impl FnMut(&T) -> Option<T>,
+    mut next_sibling: impl FnMut(&T) -> Option<T>,
+    max_depth: usize,
+    max_nodes: usize,
+    mut visit: impl FnMut(&T, usize),
+) {
+    if max_depth == 0 || max_nodes == 0 {
+        return;
+    }
+    let Some(first) = first_child(root) else { return; };
+    let mut stack: Vec<(T, usize)> = vec![(first, 1)];
+    let mut visited = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        if visited >= max_nodes {
+            break;
+        }
+        visited += 1;
+        visit(&node, depth);
+        // Push the sibling before the child so depth-first pre-order visits the
+        // child subtree first. Both operations are bounded by the two caps above.
+        if let Some(sibling) = next_sibling(&node) {
+            stack.push((sibling, depth));
+        }
+        if depth < max_depth {
+            if let Some(child) = first_child(&node) {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+}
+
 /// Both the automation runtime id AND the owning process must match the target hwnd
 /// (issue #95). A covering window can share a UIA provider shape or expose a stale
 /// runtime id; a PID mismatch must never contribute a foreign scrollbar reading to
@@ -318,6 +388,7 @@ fn scroll_cache_request(
     let request = automation.create_cache_request().ok()?;
     for property in [
         UIProperty::ProcessId,
+        UIProperty::ControlType,
         UIProperty::BoundingRectangle,
         UIProperty::ScrollHorizontalScrollPercent,
         UIProperty::ScrollVerticalScrollPercent,
@@ -897,7 +968,10 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
 }
 
 /// Find a scrollable element inside the host: client-center point hit, then an
-/// ancestor walk bounded by the host runtime id — mirrors the probe strategy.
+/// ancestor walk bounded by the host runtime id — mirrors the probe strategy. If
+/// that primary walk yields no scrollable element (for example a browser/PDF host
+/// whose scrollable Document is not on the point-derived chain), fall back to a
+/// bounded TreeScope::Descendants + depth/node-capped control-view walk.
 #[cfg(windows)]
 fn find_scrollable_element(
     automation: &uiautomation::UIAutomation,
@@ -910,14 +984,120 @@ fn find_scrollable_element(
     // may be accepted: a covering window's scrollbar at the same screen point must
     // never be attributed to the occluded host. The shared helper applies exactly the
     // same boundary validation as the point probe (issue #135 proposal 10).
-    let chain = host_scroll_ancestor_chain(automation, hwnd_value, host)?;
-    chain.into_iter().find(|element| {
-        element
-            .get_pattern::<UIScrollPattern>()
-            .ok()
-            .and_then(|pattern| scroll_state_from_pattern(&pattern))
-            .is_some()
-    })
+    if let Some(chain) = host_scroll_ancestor_chain(automation, hwnd_value, host) {
+        let flags: Vec<bool> = chain
+            .iter()
+            .map(|element| {
+                element
+                    .get_pattern::<UIScrollPattern>()
+                    .ok()
+                    .and_then(|pattern| scroll_state_from_pattern(&pattern))
+                    .is_some()
+            })
+            .collect();
+        if let Some(index) = first_scrollable_chain_index(&flags) {
+            return chain.into_iter().nth(index);
+        }
+    }
+    let host_process_id = host.get_process_id().unwrap_or(0) as u32;
+    find_scrollable_descendant(automation, host, host_process_id)
+}
+
+/// Rank one cached descendant candidate. The cache request covers ProcessId,
+/// ControlType, BoundingRectangle and the Scroll pattern; no live property RPC is
+/// made for candidates rejected by this score.
+#[cfg(windows)]
+fn cached_scroll_descendant_rank(
+    element: &uiautomation::UIElement,
+    host_process_id: u32,
+    depth: usize,
+) -> Option<(u8, u64, usize)> {
+    use uiautomation::patterns::UIScrollPattern;
+    use uiautomation::types::ControlType;
+
+    let pattern = element.get_cached_pattern::<UIScrollPattern>().ok()?;
+    scroll_state_from_cached_pattern(&pattern)?;
+    let rect = element.get_cached_bounding_rectangle().ok()?;
+    let process_id = element.get_cached_process_id().unwrap_or(0) as u32;
+    let same_process = host_process_id == 0 || process_id == host_process_id;
+    let is_document = matches!(element.get_cached_control_type(), Ok(ControlType::Document));
+    scroll_descendant_rank(
+        is_document,
+        true,
+        rect.get_width(),
+        rect.get_height(),
+        same_process,
+        depth,
+    )
+}
+
+#[cfg(windows)]
+fn record_scroll_descendant_candidate(
+    best: &mut Option<((u8, u64, usize), uiautomation::UIElement)>,
+    element: &uiautomation::UIElement,
+    host_process_id: u32,
+    depth: usize,
+) {
+    let Some(rank) = cached_scroll_descendant_rank(element, host_process_id, depth) else {
+        return;
+    };
+    if best.as_ref().map_or(true, |(current, _)| rank > *current) {
+        *best = Some((rank, element.clone()));
+    }
+}
+
+/// Bounded descendant fallback for hosts whose primary point-chain walk finds no
+/// scroll pattern (for example PDF/browser document panes below the host). It first
+/// asks UIA for Document-scoped descendants via TreeScope::Descendants, then uses a
+/// control-view walker with explicit depth and node caps for any remaining
+/// scroll-pattern element. Non-zero bounding rectangles and the host process are
+/// required, and Document candidates always outrank other control types.
+#[cfg(windows)]
+fn find_scrollable_descendant(
+    automation: &uiautomation::UIAutomation,
+    host: &uiautomation::UIElement,
+    host_process_id: u32,
+) -> Option<uiautomation::UIElement> {
+    use uiautomation::types::{ControlType, TreeScope, UIProperty};
+
+    let cache_request = scroll_cache_request(automation)?;
+    let mut best: Option<((u8, u64, usize), uiautomation::UIElement)> = None;
+    let document_condition = automation
+        .create_property_condition(
+            UIProperty::ControlType,
+            (ControlType::Document as i32).into(),
+            None,
+        )
+        .ok();
+    if let Some(condition) = document_condition.as_ref() {
+        if let Ok(documents) = host.find_all_build_cache(
+            TreeScope::Descendants,
+            condition,
+            &cache_request,
+        ) {
+            for document in documents.into_iter().take(SCROLL_DESCENDANT_MAX_NODES) {
+                record_scroll_descendant_candidate(&mut best, &document, host_process_id, 1);
+            }
+        }
+    }
+    if let Some((_, document)) = best.as_ref() {
+        return Some(document.clone());
+    }
+
+    let Ok(walker) = automation.get_control_view_walker() else {
+        return None;
+    };
+    traverse_scroll_descendants_bounded(
+        host,
+        |element| walker.get_first_child_build_cache(element, &cache_request).ok(),
+        |element| walker.get_next_sibling_build_cache(element, &cache_request).ok(),
+        SCROLL_DESCENDANT_MAX_DEPTH,
+        SCROLL_DESCENDANT_MAX_NODES,
+        |element, depth| {
+            record_scroll_descendant_candidate(&mut best, element, host_process_id, depth);
+        },
+    );
+    best.map(|(_, element)| element)
 }
 
 #[cfg(windows)]
@@ -946,8 +1126,10 @@ fn scroll_cache_writeback(hwnd_value: isize, state: Option<ScrollState>) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::{
-        no_scroll_backoff_ms, scroll_host_runtime_matches, scroll_state_from_values,
-        subscribed_sweep_due, SUBSCRIBED_SWEEP_INTERVAL,
+        first_scrollable_chain_index, no_scroll_backoff_ms, scroll_descendant_rank,
+        scroll_host_runtime_matches, scroll_state_from_values, subscribed_sweep_due,
+        traverse_scroll_descendants_bounded, SCROLL_DESCENDANT_MAX_DEPTH,
+        SCROLL_DESCENDANT_MAX_NODES, SUBSCRIBED_SWEEP_INTERVAL,
     };
     use std::time::{Duration, Instant as StdInstant};
 
@@ -1095,4 +1277,92 @@ mod tests {
         enforce_scroll_cache_bounds(&mut cache);
         assert_eq!(cache.entries.len(), SCROLL_CACHE_MAX_ENTRIES);
     }
+
+    #[test]
+    fn scrollable_primary_chain_picks_nearest_scrollable_ancestor() {
+        assert_eq!(first_scrollable_chain_index(&[]), None);
+        assert_eq!(first_scrollable_chain_index(&[false, false, false]), None);
+        assert_eq!(first_scrollable_chain_index(&[false, true, true]), Some(1));
+        assert_eq!(first_scrollable_chain_index(&[true, true]), Some(0));
+    }
+
+    #[test]
+    fn descendant_scroll_ranking_prefers_document_scrollables_with_nonzero_bounds() {
+        let document = scroll_descendant_rank(true, true, 100, 50, true, 2).expect("document candidate");
+        let larger_control = scroll_descendant_rank(false, true, 1000, 1000, true, 2).expect("control candidate");
+        assert_eq!(document, (1, 5_000, usize::MAX - 2));
+        assert!(document > larger_control, "Document control type outranks a larger non-document control");
+
+        let larger_document = scroll_descendant_rank(true, true, 200, 50, true, 2).unwrap();
+        assert!(larger_document > document, "within the same class the larger bounding rect wins");
+
+        assert!(scroll_descendant_rank(true, false, 100, 50, true, 2).is_none(), "no Scroll pattern");
+        assert!(scroll_descendant_rank(true, true, 0, 50, true, 2).is_none(), "zero-width rect");
+        assert!(scroll_descendant_rank(true, true, 100, 0, true, 2).is_none(), "zero-height rect");
+        assert!(scroll_descendant_rank(true, true, 100, 50, false, 2).is_none(), "foreign process");
+        assert!(scroll_descendant_rank(true, true, 100, 50, true, 0).is_none(), "root is not a descendant");
+        assert!(scroll_descendant_rank(true, true, 100, 50, true, SCROLL_DESCENDANT_MAX_DEPTH + 1).is_none(), "depth over cap");
+    }
+
+    #[test]
+    fn descendant_walker_is_bounded_by_depth_and_node_budget() {
+        use std::collections::HashMap;
+
+        // root(0) children 1,2,3; node 1 children 4,5; node 4 child 6.
+        let mut first: HashMap<i32, i32> = HashMap::new();
+        let mut next: HashMap<i32, i32> = HashMap::new();
+        first.insert(0, 1);
+        next.insert(1, 2);
+        next.insert(2, 3);
+        first.insert(1, 4);
+        next.insert(4, 5);
+        first.insert(4, 6);
+
+        let mut seen = Vec::new();
+        traverse_scroll_descendants_bounded(
+            &0,
+            |node| first.get(node).copied(),
+            |node| next.get(node).copied(),
+            2,
+            100,
+            |node, depth| seen.push((*node, depth)),
+        );
+        assert_eq!(seen, vec![(1, 1), (4, 2), (5, 2), (2, 1), (3, 1)]);
+        assert!(seen.iter().all(|(_, depth)| *depth <= 2));
+
+        let mut shallow = Vec::new();
+        traverse_scroll_descendants_bounded(
+            &0,
+            |node| first.get(node).copied(),
+            |node| next.get(node).copied(),
+            1,
+            100,
+            |node, depth| shallow.push((*node, depth)),
+        );
+        assert_eq!(shallow, vec![(1, 1), (2, 1), (3, 1)]);
+
+        let mut capped = Vec::new();
+        traverse_scroll_descendants_bounded(
+            &0,
+            |node| first.get(node).copied(),
+            |node| next.get(node).copied(),
+            SCROLL_DESCENDANT_MAX_DEPTH,
+            2,
+            |node, depth| capped.push((*node, depth)),
+        );
+        assert_eq!(capped, vec![(1, 1), (4, 2)]);
+        assert!(capped.len() <= 2);
+
+        let mut no_depth = Vec::new();
+        traverse_scroll_descendants_bounded(
+            &0,
+            |node| first.get(node).copied(),
+            |node| next.get(node).copied(),
+            0,
+            SCROLL_DESCENDANT_MAX_NODES,
+            |node, depth| no_depth.push((*node, depth)),
+        );
+        assert!(no_depth.is_empty(), "zero-depth traversal must not visit anything");
+    }
+
 }
