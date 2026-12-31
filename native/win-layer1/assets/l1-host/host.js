@@ -7893,6 +7893,18 @@
       case 'ping':
         post({ kind: 'pong', tsMs: tsMs() });
         break;
+      case 'newtype.dev.reload': {
+        // dev_watch host-asset hot reload fallback. Release daemons do not expose
+        // layer1.debugHostMessage; the primary path is a dev-only CDP port.
+        try {
+          const next = new URL(window.location.href);
+          next.searchParams.set('_newtype_dev_reload', String(Date.now()));
+          window.location.replace(next.toString());
+        } catch {
+          window.location.reload();
+        }
+        break;
+      }
       default:
         break;
     }
