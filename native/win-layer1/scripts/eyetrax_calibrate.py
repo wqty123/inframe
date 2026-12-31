@@ -1,14 +1,17 @@
 r"""Zero-window gaze calibration (issue #67 P0-3).
 
-Calibration targets are painted on Newtype's own borderless transparent overlay through
-the layer1 daemon pipe — no OpenCV window, no title bar, no taskbar entry, no focus
-stealing at any point (the "zero system window" red line). Feature extraction reuses the
-upstream EyeTrax pipeline unchanged; only the target presentation transport differs from
-upstream's cv2 fullscreen loop. Training is the upstream ridge regression closure
-(GazeEstimator.train) and persistence is upstream save_model().
+Calibration targets are painted through the layer1 daemon pipe on Newtype's
+hot-reloadable WebView2 host layer as high-contrast CSS bullseyes — no OpenCV
+window, no title bar, no taskbar entry, no focus stealing at any point (the
+"zero system window" red line). WebView2 is the presentation transport so target
+visibility is independent of the native DComp glint state path.
+Feature extraction reuses the upstream EyeTrax pipeline unchanged; only the
+target presentation transport differs from upstream's cv2 fullscreen loop.
+Training is the upstream ridge regression closure (GazeEstimator.train) and
+persistence is upstream save_model().
 
 Usage: py -3 eyetrax_calibrate.py [--points 9] [--daemon-pipe \\.\pipe\newtype-layer1-v2]
-Requires: daemon running, user looking at the pulsing glints as they appear.
+Requires: daemon running, user looking at the WebView2 bullseye targets as they appear.
 """
 from __future__ import annotations
 
@@ -32,6 +35,34 @@ PIPE_NAME = r'\\.\pipe\newtype-layer1-v2'
 SIDECAR_CONTROL_PIPE = r'\\.\pipe\newtype-eyetrax-camera'
 SIDECAR_CONTROL_ENV = 'NEWTYPE_EYETRAX_CAMERA_PIPE'
 GA_ROOT_SCREEN_FALLBACK = (0, 0, 1920, 1080)
+
+# WebView2-host calibration target (see host.js/host.css diagram.format). The
+# target is a circular CSS bullseye; this format token selects the host renderer
+# without adding a Rust paint kind. Keep target state in one upserted id so
+# consecutive points move in place instead of hide/remount flickering.
+CALIBRATION_TARGET_FORMAT = 'calibration_target'
+CALIBRATION_TARGET_SIZE_PX = 72
+CALIBRATION_TARGET_TTL_MS = 120_000
+CALIBRATION_TARGET_ID = 'gaze-cal-target'
+
+
+def calibration_target_paint_payload(x: int, y: int, target_id: str = CALIBRATION_TARGET_ID,
+                                     label: str = '') -> dict:
+    """Build one WebView2-owned bullseye upsert payload for a calibration point."""
+    half = CALIBRATION_TARGET_SIZE_PX // 2
+    return {
+        'op': 'upsert',
+        'id': target_id,
+        'kind': 'diagram',
+        'content': str(label).strip(),
+        'rect': {
+            'x': int(x) - half, 'y': int(y) - half,
+            'width': CALIBRATION_TARGET_SIZE_PX, 'height': CALIBRATION_TARGET_SIZE_PX,
+        },
+        'ttlMs': CALIBRATION_TARGET_TTL_MS,
+        'zIndex': 30_000,
+        'diagram': {'format': CALIBRATION_TARGET_FORMAT, 'content': ''},
+    }
 
 
 def _pipe_client():
@@ -64,10 +95,12 @@ def enable_per_monitor_v2_dpi_awareness() -> None:
 
 
 class OverlayTargets:
-    """Paints calibration targets through the layer1 daemon's borderless overlay.
+    """Paints WebView2-layer calibration bullseyes through the layer1 daemon.
 
-    Uses the shared bounded-timeout pipe_client.PipeClient (issue #121/#122/#123)
-    and closes its handle from close()/context-manager exit even when setup fails.
+    Each show() upserts the same target id (no hide between points), letting the
+    host reuse its DOM node and animate smooth target-to-target movement. close()
+    removes the target on both normal completion and every error path. Uses the
+    shared bounded-timeout pipe_client.PipeClient and always closes its handle.
     """
 
     def __init__(self, pipe_path: str, rpc_timeout_s: float = 2.0):
@@ -87,19 +120,10 @@ class OverlayTargets:
         except Exception as exc:
             raise RuntimeError(f'daemon RPC {method} failed: {exc}') from exc
 
-    def show(self, x: int, y: int, target_id: str = 'gaze-cal-target') -> None:
-        self.rpc('layer1.paint', {
-            'op': 'upsert',
-            'id': target_id,
-            'kind': 'glint',
-            'content': '',
-            'rect': {'x': int(x) - 28, 'y': int(y) - 28, 'width': 56, 'height': 56},
-            'ttlMs': 60_000,
-            'zIndex': 30_000,
-            'style': {'accentRgb': [255, 235, 80]},
-        })
+    def show(self, x: int, y: int, target_id: str = CALIBRATION_TARGET_ID, label: str = '') -> None:
+        self.rpc('layer1.paint', calibration_target_paint_payload(x, y, target_id, label))
 
-    def hide(self, target_id: str = 'gaze-cal-target') -> None:
+    def hide(self, target_id: str = CALIBRATION_TARGET_ID) -> None:
         try:
             self.rpc('layer1.paint', {'op': 'remove', 'id': target_id})
         except Exception:
@@ -416,10 +440,11 @@ def main() -> int:
         }), flush=True)
         all_X, all_y = [], []
         for index, (px, py) in enumerate(points):
-            targets.show(px, py)
+            # Same target id + Host DOM reuse: moving to the next point is a smooth
+            # upsert, not remove/recreate. close() removes it on completion/error.
+            targets.show(px, py, label=f'{index + 1}/{len(points)}')
             time.sleep(args.settle_ms / 1000.0)
             samples = collect_samples(estimator, cap, args.sample_ms / 1000.0)
-            targets.hide()
             print(json.dumps({'type': 'point', 'index': index, 'x': px, 'y': py, 'samples': len(samples)}), flush=True)
             if len(samples) < args.min_point_samples:
                 # Fail closed (issue #119): an under-sampled point (notably a corner)

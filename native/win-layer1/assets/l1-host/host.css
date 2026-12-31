@@ -2019,3 +2019,58 @@ input:focus-visible,
 #l1-root.l1-contrast-more .l1-chart-axis-label,
 #l1-root.l1-contrast-more .l1-chart-tooltip { fill: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb))) !important; }
 #l1-root.l1-contrast-more .l1-source { opacity: 1; }
+
+/* EyeTrax calibration bullseye (WebView2 layer). The calibration script uses
+   kind:"diagram" + diagram.format:"calibration_target" so target rendering is
+   hot-reloadable and independent of the native DComp glint. The target is a
+   pure CSS visual: pointer-transparent, non-draggable and outside hit regions.
+   Tweak the three --l1-calibration-* colors here without rebuilding Rust. */
+.l1-component.l1-type-calibration-target {
+  --l1-calibration-ink: #08090c;
+  --l1-calibration-paper: #ffffff;
+  --l1-calibration-accent: #ffd633;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: transparent;
+  pointer-events: none;
+  cursor: default;
+  text-shadow: none;
+  mix-blend-mode: normal;
+  transition: left 120ms cubic-bezier(.22, .8, .2, 1), top 120ms cubic-bezier(.22, .8, .2, 1);
+}
+.l1-component.l1-type-calibration-target > .l1-drag-handle {
+  display: none;
+}
+.l1-calibration-target {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle closest-side at 50% 50%,
+    var(--l1-calibration-ink) 0 9%,
+    var(--l1-calibration-paper) 9% 24%,
+    var(--l1-calibration-ink) 24% 33%,
+    var(--l1-calibration-accent) 33% 60%,
+    var(--l1-calibration-ink) 60% 70%,
+    var(--l1-calibration-paper) 70% 84%,
+    var(--l1-calibration-ink) 84% 94%,
+    var(--l1-calibration-paper) 94% 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .95), inset 0 0 0 3px var(--l1-calibration-ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .l1-component.l1-type-calibration-target { transition: none; }
+}
+#l1-root.l1-reduced-motion .l1-component.l1-type-calibration-target { transition: none; }
+@media (forced-colors: active) {
+  .l1-component.l1-type-calibration-target {
+    forced-color-adjust: none;
+    --l1-calibration-ink: CanvasText;
+    --l1-calibration-paper: Canvas;
+    --l1-calibration-accent: Highlight;
+  }
+  .l1-component.l1-type-calibration-target .l1-calibration-target {
+    box-shadow: inset 0 0 0 1px CanvasText;
+  }
+}

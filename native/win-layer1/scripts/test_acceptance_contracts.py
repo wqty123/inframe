@@ -172,6 +172,50 @@ class AcceptanceContractTests(unittest.TestCase):
                 refused.pause_camera()
             self.assertFalse(refused.paused)
 
+    def test_eyetrax_calibration_targets_use_webview2_bullseye_upserts_and_cleanup(self):
+        mod = load_module('eyetrax_calibrate_targets_under_test', SCRIPTS / 'eyetrax_calibrate.py')
+        calls = []
+        closed = []
+
+        class FakePipe:
+            def __init__(self, pipe_path, connect_timeout=0):
+                self.pipe_path = pipe_path
+            def rpc(self, method, params, timeout=None):
+                calls.append((method, params))
+                return {}
+            def close(self):
+                closed.append(True)
+
+        with mock.patch.object(mod, '_pipe_client', return_value=FakePipe):
+            targets = mod.OverlayTargets('dummy-pipe', rpc_timeout_s=0.2)
+            targets.show(100, 200, label='1/9')
+            targets.show(300, 400, label='2/9')
+            self.assertEqual([c[0] for c in calls], ['layer1.paint', 'layer1.paint'])
+            first, second = calls[0][1], calls[1][1]
+            self.assertEqual(first['op'], 'upsert')
+            self.assertEqual(first['id'], mod.CALIBRATION_TARGET_ID)
+            self.assertEqual(first['kind'], 'diagram')
+            self.assertEqual(first['diagram']['format'], 'calibration_target')
+            self.assertEqual(first['content'], '1/9')
+            self.assertEqual(first['rect'], {
+                'x': 100 - mod.CALIBRATION_TARGET_SIZE_PX // 2,
+                'y': 200 - mod.CALIBRATION_TARGET_SIZE_PX // 2,
+                'width': mod.CALIBRATION_TARGET_SIZE_PX,
+                'height': mod.CALIBRATION_TARGET_SIZE_PX,
+            })
+            self.assertEqual(second['id'], first['id'], 'next point upserts the same WebView2 target')
+            self.assertEqual(second['rect']['x'], 300 - mod.CALIBRATION_TARGET_SIZE_PX // 2)
+            self.assertEqual(second['rect']['y'], 400 - mod.CALIBRATION_TARGET_SIZE_PX // 2)
+            self.assertEqual(len(calls), 2, 'no hide/remove between calibration points')
+            targets.close()
+            self.assertEqual(calls[-1], ('layer1.paint', {'op': 'remove', 'id': mod.CALIBRATION_TARGET_ID}))
+            self.assertEqual(closed, [True])
+
+        src = read('eyetrax_calibrate.py')
+        self.assertNotIn("'kind': 'glint'", src)
+        self.assertNotIn('targets.hide()', src, 'main loop must move the shared target instead of hiding it')
+        self.assertIn('targets.close()', src)
+
     def test_visual_and_host_contract_tokens_are_current(self):
         visual = read('validate-visual-blending.py')
         self.assertNotIn('--l1-panel-rgb', visual)
