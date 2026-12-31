@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-using namespace inframe::hook;
+using namespace newtype::hook;
 
 namespace {
 

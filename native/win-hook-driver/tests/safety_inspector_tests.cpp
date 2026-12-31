@@ -5,7 +5,7 @@
 #  include <windows.h>
 #endif
 
-using namespace inframe::hook;
+using namespace newtype::hook;
 
 INF_TEST(decode_protection_level_types) {
     const ProtectionLevelInfo none = DecodeProtectionLevel(0x00);

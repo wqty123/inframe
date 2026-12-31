@@ -1,12 +1,15 @@
 #pragma once
 
-// Detour backend abstraction shared by L4 hook subsystems (M4-2).
-// Concrete MinHook / Microsoft Detours bindings implement IDetourBackend; the
-// header-only hook logic and tests use an in-memory fake backend.
+// Pluggable detour backend abstraction shared by L4 hook subsystems (M4-2).
+// Any backend can implement IDetourBackend. A host-supplied MinHook adapter maps
+// MH_Initialize/MH_CreateHook/MH_EnableHook/MH_DisableHook/MH_RemoveHook onto
+// Install/Remove/IsInstalled; no MinHook or Microsoft Detours library is
+// vendored or linked here. The header-only hook logic and tests use an in-memory
+// fake backend.
 
 #include <string>
 
-namespace inframe::hook {
+namespace newtype::hook {
 
 struct DetourTarget {
     std::string name;
@@ -27,4 +30,4 @@ public:
     virtual bool IsInstalled(void* target) const = 0;
 };
 
-} // namespace inframe::hook
+} // namespace newtype::hook

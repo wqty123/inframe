@@ -1,6 +1,6 @@
 #pragma once
 
-// inframe L4 Hook Safety Inspector (M4-1)
+// newtype L4 Hook Safety Inspector (M4-1)
 //
 // Mandatory fail-closed gate executed BEFORE any L4 DirectWrite / DXGI hook is
 // attached. Two layers:
@@ -31,6 +31,26 @@
 #  endif
 #  include <windows.h>
 #  include <tlhelp32.h>
+#endif
+
+#if defined(_WIN32)
+namespace newtype::hook::win32_detail {
+
+// MinGW/Wine SDKs may not expose these Windows 10 declarations yet. Resolve the
+// kernel32 exports dynamically so the fail-closed inspector remains buildable
+// on older SDKs; a missing export is reported as an inspection failure.
+struct ProcessProtectionLevelInformation {
+    DWORD ProtectionLevel = 0;
+};
+constexpr DWORD kProcessProtectionLevelInfoClass = 7; // Microsoft SDK enum value
+using GetProcessInformationFn = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID, DWORD);
+using QueryFullProcessImageNameWFn = BOOL(WINAPI*)(HANDLE, DWORD, LPWSTR, PDWORD);
+
+inline FARPROC LoadKernel32Export(const char* name) {
+    return GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name);
+}
+
+} // namespace newtype::hook::win32_detail
 #endif
 
 namespace newtype::hook {
@@ -220,8 +240,15 @@ public:
             if (error != nullptr) *error = "QueryProtectionLevel: invalid process handle";
             return false;
         }
-        PROCESS_PROTECTION_LEVEL_INFORMATION info{};
-        if (!GetProcessInformation(process, ProcessProtectionLevelInfo, &info, sizeof(info))) {
+        const auto get_information = reinterpret_cast<win32_detail::GetProcessInformationFn>(
+            win32_detail::LoadKernel32Export("GetProcessInformation"));
+        if (get_information == nullptr) {
+            if (error != nullptr) *error = "GetProcessInformation export unavailable";
+            return false;
+        }
+        win32_detail::ProcessProtectionLevelInformation info{};
+        if (!get_information(process, win32_detail::kProcessProtectionLevelInfoClass,
+                             &info, sizeof(info))) {
             if (error != nullptr) {
                 *error = "GetProcessInformation(ProcessProtectionLevelInfo) failed: win32=" +
                          std::to_string(static_cast<unsigned long>(GetLastError()));
@@ -271,7 +298,13 @@ public:
         }
         std::vector<wchar_t> buffer(32768, L'\0');
         DWORD length = static_cast<DWORD>(buffer.size());
-        if (!QueryFullProcessImageNameW(process, 0, buffer.data(), &length)) {
+        const auto query_image_name = reinterpret_cast<win32_detail::QueryFullProcessImageNameWFn>(
+            win32_detail::LoadKernel32Export("QueryFullProcessImageNameW"));
+        if (query_image_name == nullptr) {
+            if (error != nullptr) *error = "QueryFullProcessImageNameW export unavailable";
+            return false;
+        }
+        if (!query_image_name(process, 0, buffer.data(), &length)) {
             if (error != nullptr) {
                 *error = "QueryFullProcessImageNameW failed: win32=" +
                          std::to_string(static_cast<unsigned long>(GetLastError()));
