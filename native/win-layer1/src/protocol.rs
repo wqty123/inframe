@@ -513,8 +513,11 @@ pub struct LeaderPoint {
 
 /// Binds an overlay patch to a host window surface. `rect` is interpreted in the
 /// host client coordinate space; normalized coordinates are scaled by the live
-/// client size every time the host moves or resizes.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+/// client size every time the host moves or resizes. The optional
+/// `documentKey` (issue #323) scopes the anchor to one tab/document, so a tab
+/// switch on the same HWND hides the old document's overlays and restores them
+/// only when that document is active again; legacy producers omit it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PaintAnchor {
     pub hwnd: isize,
@@ -525,6 +528,10 @@ pub struct PaintAnchor {
     pub scroll_x_ratio: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_finite_f32")]
     pub scroll_y_ratio: Option<f32>,
+    /// Optional document fingerprint of the tab/document active when the
+    /// anchor was created. Absent keeps the legacy window-scoped behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

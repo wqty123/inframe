@@ -1697,6 +1697,7 @@ mod tests {
             coordinate_space: AnchorCoordinateSpace::ClientPixels,
             scroll_x_ratio: Some(0.25),
             scroll_y_ratio: Some(0.5),
+            document_key: None,
         };
         let client = Rect {
             x: 200,
@@ -1712,7 +1713,7 @@ mod tests {
                 width: 300,
                 height: 200,
             },
-            Some(anchor),
+            Some(anchor.clone()),
         );
         assert_eq!(
             resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0),
@@ -1725,7 +1726,7 @@ mod tests {
         );
 
         assert!(shift_patch_for_move(&mut patch, 40, -25, Some((1200, 800))));
-        let moved = patch.anchor.expect("anchor stays present");
+        let moved = patch.anchor.clone().expect("anchor stays present");
         assert_eq!(moved.rect.x, 140.0);
         assert_eq!(moved.rect.y, 25.0);
         // Width/height are never touched by a drag.
@@ -1775,6 +1776,7 @@ mod tests {
             coordinate_space: AnchorCoordinateSpace::ClientNormalized,
             scroll_x_ratio: Some(0.4),
             scroll_y_ratio: Some(0.6),
+            document_key: None,
         };
         let client = Rect {
             x: 200,
@@ -1800,10 +1802,10 @@ mod tests {
                 width: 300,
                 height: 200,
             },
-            Some(anchor),
+            Some(anchor.clone()),
         );
         assert!(shift_patch_for_move(&mut patch, 120, 40, Some((1200, 800))));
-        let moved = patch.anchor.expect("anchor stays present");
+        let moved = patch.anchor.clone().expect("anchor stays present");
         assert!((moved.rect.x - 0.35).abs() < 1e-6);
         assert!((moved.rect.y - 0.55).abs() < 1e-6);
         assert!((moved.rect.width - 0.25).abs() < 1e-6);
@@ -1836,6 +1838,7 @@ mod tests {
             coordinate_space: AnchorCoordinateSpace::ClientNormalized,
             scroll_x_ratio: None,
             scroll_y_ratio: None,
+            document_key: None,
         };
         let old_rect = Rect {
             x: 400,
@@ -1844,10 +1847,10 @@ mod tests {
             height: 200,
         };
         for client_size in [None, Some((0, 800)), Some((1200, 0))] {
-            let mut patch = drag_test_patch("card", old_rect, Some(anchor));
+            let mut patch = drag_test_patch("card", old_rect, Some(anchor.clone()));
             assert!(!shift_patch_for_move(&mut patch, 30, -20, client_size));
             // No division by zero: anchor untouched and finite; physical fallback moves.
-            let kept = patch.anchor.expect("anchor stays present");
+            let kept = patch.anchor.clone().expect("anchor stays present");
             assert_eq!(kept.rect.x, 0.5);
             assert_eq!(kept.rect.y, 0.5);
             assert!(kept.rect.x.is_finite() && kept.rect.y.is_finite());
@@ -1907,6 +1910,7 @@ mod tests {
             coordinate_space: AnchorCoordinateSpace::ClientPixels,
             scroll_x_ratio: Some(0.25),
             scroll_y_ratio: Some(0.25),
+            document_key: None,
         };
         let scrolled_client = Rect {
             x: 200,
@@ -1930,9 +1934,9 @@ mod tests {
             }
         );
 
-        let mut patch = drag_test_patch("card", before, Some(anchor));
+        let mut patch = drag_test_patch("card", before, Some(anchor.clone()));
         assert!(shift_patch_for_move(&mut patch, 80, -60, Some((1200, 800))));
-        let moved = patch.anchor.expect("anchor stays present");
+        let moved = patch.anchor.clone().expect("anchor stays present");
         assert_eq!(moved.scroll_x_ratio, Some(0.25));
         assert_eq!(moved.scroll_y_ratio, Some(0.25));
 
@@ -2245,6 +2249,7 @@ mod tests {
             hwnd: 42, rect: AnchoredRect { x: 0.5, y: 0.5, width: 0.25, height: 0.25 },
             coordinate_space: AnchorCoordinateSpace::ClientNormalized,
             scroll_x_ratio: None, scroll_y_ratio: None,
+            document_key: None,
         };
         assert_eq!(resolve_anchor_screen_rect(&anchor, client, 0.0, 0.0), Rect { x: 700, y: 600, width: 300, height: 200 });
         anchor.rect.x = f32::NAN;
@@ -4654,6 +4659,7 @@ mod platform {
     ) -> (Option<f32>, Option<f32>) {
         let anchor = patch
             .anchor
+            .as_ref()
             .expect("scroll baseline requires an anchored patch");
         if anchor.scroll_x_ratio.is_some() && anchor.scroll_y_ratio.is_some() {
             return (anchor.scroll_x_ratio, anchor.scroll_y_ratio);
@@ -4684,7 +4690,7 @@ mod platform {
     }
 
     fn resolved_patch_rect(patch: &OverlayPatch) -> Rect {
-        let Some(anchor) = patch.anchor else {
+        let Some(anchor) = patch.anchor.as_ref() else {
             return patch.rect;
         };
         let Some(client) = host_client_screen_rect(anchor.hwnd) else {
@@ -4718,11 +4724,11 @@ mod platform {
                 );
             }
         }
-        resolve_anchor_screen_rect(&anchor, client, scroll_dx, scroll_dy)
+        resolve_anchor_screen_rect(anchor, client, scroll_dx, scroll_dy)
     }
 
     fn resolved_leader_point(patch: &OverlayPatch, target: LeaderPoint) -> Option<(i32, i32)> {
-        let Some(anchor) = patch.anchor else {
+        let Some(anchor) = patch.anchor.as_ref() else {
             return Some((super::finite_round_i32(target.x)?, super::finite_round_i32(target.y)?));
         };
         let client = host_client_screen_rect(anchor.hwnd)?;
@@ -4886,7 +4892,7 @@ mod platform {
         }
     }
 
-    fn visible_host_rects(anchor: crate::protocol::PaintAnchor, overlay: HWND) -> Vec<Rect> {
+    fn visible_host_rects(anchor: &crate::protocol::PaintAnchor, overlay: HWND) -> Vec<Rect> {
         let target = hwnd_from_isize(anchor.hwnd);
         unsafe {
             if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
@@ -5162,6 +5168,7 @@ mod platform {
                 };
                 let live_client = patch
                     .anchor
+                    .as_ref()
                     .and_then(|anchor| host_client_screen_rect(anchor.hwnd))
                     .filter(|client| client.width > 0 && client.height > 0);
                 let shifted = shift_patch_for_move(
@@ -5208,6 +5215,7 @@ mod platform {
             if crate::webview2_layer::l1_owns_id(&patch.id) {
                 let visible_fragments: Vec<(i32, i32, i32, i32)> = patch
                     .anchor
+                    .as_ref()
                     .map(|anchor| {
                         visible_host_rects(anchor, hwnd)
                             .iter()
@@ -5251,7 +5259,7 @@ mod platform {
                     height: patch_rect.height + 90,
                 };
             }
-            if let Some(anchor) = patch.anchor {
+            if let Some(anchor) = patch.anchor.as_ref() {
                 for host_rect in visible_host_rects(anchor, hwnd) {
                     if let Some(part) = intersect_rect(patch_rect, host_rect) {
                         combine_rect_into_region(&mut region, part, origin_x, origin_y);
