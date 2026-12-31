@@ -384,12 +384,16 @@ test('prefers-contrast: more CSS fails blend/filter open and rises to solid APCA
   assert.ok(hostCss.includes('#l1-root.l1-contrast-more .l1-chart-axis-label,'));
   assert.ok(hostCss.includes('#l1-root.l1-contrast-more .l1-source { opacity: 1; }'));
 
-  const forced = atRuleBlocks('@media (forced-colors: active)').pop()!;
+  const forced = atRuleBlocks('@media (forced-colors: active)').find((block) =>
+    block.includes('--l1-apca-ink-rgb: initial !important;') && block.includes('text-shadow: none !important;'))!;
+  assert.ok(forced, 'missing global forced-colors APCA guard block');
   assert.ok(forced.includes('--l1-apca-scrim: transparent !important;'));
   assert.ok(forced.includes('--l1-apca-ink-rgb: initial !important;'));
   assert.ok(forced.includes('text-shadow: none !important;'));
   assert.ok(forced.includes('mix-blend-mode: normal !important;'));
-  const reduced = atRuleBlocks('@media (prefers-reduced-motion: reduce)').pop()!;
+  const reduced = atRuleBlocks('@media (prefers-reduced-motion: reduce)').find((block) =>
+    block.includes('--l1-optical-blend-mode: normal !important;') && block.includes('.l1-figure'))!;
+  assert.ok(reduced, 'missing global reduced-motion blend guard block');
   assert.ok(reduced.includes('--l1-optical-blend-mode: normal !important;'));
   assert.ok(hostCss.includes('.l1-visual-citation {\n  background: transparent;\n  border: 0;'));
 });

@@ -146,10 +146,14 @@ function cssBlockAt(start: number): string {
   throw new Error('unterminated CSS block');
 }
 
-function lastAtRuleBlock(header: string): string {
-  const index = hostCss.lastIndexOf(header);
-  assert.ok(index >= 0, 'missing CSS at-rule: ' + header);
-  return cssBlockAt(index);
+function lastAtRuleBlock(header: string, marker?: string): string {
+  let index = hostCss.lastIndexOf(header);
+  while (index >= 0) {
+    const block = cssBlockAt(index);
+    if (!marker || block.includes(marker)) return block;
+    index = hostCss.lastIndexOf(header, index - 1);
+  }
+  throw new Error('missing CSS at-rule: ' + header + (marker ? ' containing ' + marker : ''));
 }
 
 test('hostThemeSource merges top-level #257 tokens without mutating the persisted host snapshot', () => {
@@ -304,7 +308,7 @@ test('optical blend CSS targets only frameless figure/formula/annotation nodes a
 });
 
 test('forced-colors and reduced-motion guards force optical blending back to normal', () => {
-  const reduced = lastAtRuleBlock('@media (prefers-reduced-motion: reduce)');
+  const reduced = lastAtRuleBlock('@media (prefers-reduced-motion: reduce)', '.l1-figure');
   for (const token of [
     '.l1-component',
     '.l1-figure',
@@ -319,7 +323,7 @@ test('forced-colors and reduced-motion guards force optical blending back to nor
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion,\n#l1-root.l1-reduced-motion .l1-component,'));
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-ink-block { --l1-optical-blend-mode: normal !important; }'));
 
-  const forced = lastAtRuleBlock('@media (forced-colors: active)');
+  const forced = lastAtRuleBlock('@media (forced-colors: active)', '.l1-figure');
   for (const token of [
     '--l1-optical-blend-mode: normal !important;',
     'mix-blend-mode: normal !important;',

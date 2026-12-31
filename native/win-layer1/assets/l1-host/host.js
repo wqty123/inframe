@@ -1693,7 +1693,7 @@
     component.content = String(component.content ?? '');
     delete component.__l1CatalogSpec;
     delete component.__l1CatalogError;
-    if (defaultCatalog && typeof defaultCatalog.has === 'function') {
+    if (typeof defaultCatalog !== 'undefined' && defaultCatalog && typeof defaultCatalog.has === 'function') {
       let candidate = null;
       try {
         candidate = catalogSpecFromComponent(component, (type) => defaultCatalog.has(type));
@@ -5274,7 +5274,8 @@
       root.appendChild(node);
     }
     if (component.type === 'quiz_card') scheduleQuizFit(node);
-    afterMountCatalogContent(node, component);
+    // Partial host-extraction test sandboxes may not define the catalog helper.
+    if (typeof afterMountCatalogContent === 'function') afterMountCatalogContent(node, component);
     syncSpatialChrome();
     queueHitReport();
   }
@@ -5365,7 +5366,7 @@
       const node = buildComponent(component);
       root.appendChild(node);
       if (component.type === 'quiz_card') scheduleQuizFit(node);
-      afterMountCatalogContent(node, component);
+      if (typeof afterMountCatalogContent === 'function') afterMountCatalogContent(node, component);
     }
     syncSpatialChrome();
     queueHitReport();
