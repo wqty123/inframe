@@ -32,6 +32,7 @@ import type {
   VisualSample,
 } from './types.js';
 import type { SpatialObject } from './spatial.js';
+import { OneEuroFilter2D } from './one-euro-filter.js';
 
 /**
  * Bounded O(1) ring buffer so 120–250Hz gaze/pointer streams never trigger
@@ -91,67 +92,6 @@ export class RingBuffer<T> {
   }
 }
 
-/** Lightweight 1€ low-pass adaptive filter for 2D gaze coordinates. */
-export class OneEuroFilter2D {
-  private prevX: number | null = null;
-  private prevY: number | null = null;
-  private prevDx = 0;
-  private prevDy = 0;
-  private prevTs: TimestampMs | null = null;
-
-  constructor(
-    private readonly minCutoff = 1.0,
-    private readonly beta = 0.007,
-    private readonly dCutoff = 1.0,
-  ) {}
-
-  private alpha(cutoff: number, dtSec: number): number {
-    const tau = 1 / (2 * Math.PI * cutoff);
-    return 1 / (1 + tau / dtSec);
-  }
-
-  filter(x: number, y: number, ts: TimestampMs): Point | null {
-    // Fail closed on non-finite coordinates or timestamps: they must never enter
-    // the filter state (a single NaN would poison every later filtered sample).
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(ts)) return null;
-    if (this.prevX === null || this.prevY === null || this.prevTs === null) {
-      this.prevX = x;
-      this.prevY = y;
-      this.prevDx = 0;
-      this.prevDy = 0;
-      this.prevTs = ts;
-      return { x, y };
-    }
-    // Zero/negative dt or a rolled-back timestamp: ignore the sample and keep the
-    // last stable filtered state instead of resetting or dividing by zero.
-    if (ts <= this.prevTs) return null;
-    const dtSec = Math.max(1e-4, (ts - this.prevTs) / 1000);
-    const ad = this.alpha(this.dCutoff, dtSec);
-    const dx = (x - this.prevX) / dtSec;
-    const dy = (y - this.prevY) / dtSec;
-    this.prevDx = ad * dx + (1 - ad) * this.prevDx;
-    this.prevDy = ad * dy + (1 - ad) * this.prevDy;
-
-    const speed = Math.hypot(this.prevDx, this.prevDy);
-    const cutoff = this.minCutoff + this.beta * speed;
-    const a = this.alpha(cutoff, dtSec);
-    const fx = a * x + (1 - a) * this.prevX;
-    const fy = a * y + (1 - a) * this.prevY;
-
-    this.prevX = fx;
-    this.prevY = fy;
-    this.prevTs = ts;
-    return { x: fx, y: fy };
-  }
-
-  reset(): void {
-    this.prevX = null;
-    this.prevY = null;
-    this.prevDx = 0;
-    this.prevDy = 0;
-    this.prevTs = null;
-  }
-}
 
 /** Absolute hard ceiling for the adaptive fixation-dispersion threshold (#132 proposal 5). */
 export const IDT_ACI_HARD_MAX_PX = 90;
