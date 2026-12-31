@@ -191,6 +191,15 @@ def main():
         checks['hit_region_dpi_suite'] = False
         details['hitRegionDpiSuite'] = 'hit-region DPI suite or node executable not found'
 
+    catalog_wiring_suite = ROOT / 'scripts' / 'test-l1-catalog-wiring.mjs'
+    if node and catalog_wiring_suite.exists():
+        catalog_proc = subprocess.run([node, '--test', str(catalog_wiring_suite)], capture_output=True, text=True, timeout=60)
+        checks['catalog_wiring_suite'] = catalog_proc.returncode == 0
+        details['catalogWiringSuite'] = (catalog_proc.stderr or catalog_proc.stdout).strip()[-500:]
+    else:
+        checks['catalog_wiring_suite'] = False
+        details['catalogWiringSuite'] = 'catalog wiring suite or node executable not found'
+
     js_contract_tokens = (
         "kind: 'host_ready'",
         "case 'render'",
@@ -305,6 +314,24 @@ def main():
         and 'calibration_target' in protocol
     )
 
+    catalog_types = ('inline_mask_text', 'metric_strip', 'step_walkthrough', 'comparison_pair', 'key_value_grid', 'anchored_note')
+    checks['catalog_host_wiring_contract_tokens'] = (
+        all(token in js for token in (
+            "import('./components/index.mjs')",
+            'defaultCatalog.render(',
+            'patchElement(existing, node)',
+            'defaultCatalog.afterMount(',
+            'loadCatalogModule().then(start)',
+            'if (component.__l1CatalogSpec) return buildCatalogContent(component);',
+            "root.addEventListener('newtype:ui-action'",
+            'function forwardCatalogUiAction(',
+        ))
+        and all(type_name in js for type_name in catalog_types)
+        and '<link rel="stylesheet" href="./components/components.css">' in index
+        and 'ui_catalog' in protocol
+        and 'newtype.ui-action' in protocol
+    )
+
     protocol_tokens = (
         'host_ready',
         'lifecycle',
@@ -323,6 +350,8 @@ def main():
         'liveSurface',
         'surfaceMode',
         'spatialInkPrompt',
+        'ui_catalog',
+        'newtype.ui-action',
     )
     checks['protocol_contract_complete'] = all(token in protocol for token in protocol_tokens)
     checks['protocol_documents_paint_shape'] = '"kind": "render"' in protocol and '"component"' in protocol and 'rect' in protocol

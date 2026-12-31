@@ -206,6 +206,52 @@ These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-t
 
 `diagram.format:"calibration_target"` is a host-only rendering format layered on the existing `kind:"diagram"` paint operation (no new Rust paint kind or schema change). The calibration script uses the same target id for every point, so the host reuses the bullseye node on `upsert` and animates its `left`/`top` position; `remove` (on completion or error) removes it through the normal lifecycle envelope. `selector: .l1-type-calibration-target` is excluded from hit-region collection and does not accept pointer input.
 
+#### Universal UI component catalog transport (issue #342)
+
+The host loads the dependency-free ES module catalog from
+`./components/index.mjs` before posting `host_ready`, and links
+`./components/components.css` in `index.html`. Catalog payloads are structured JSON
+props (never hand-written HTML/CSS/SVG) and travel through the existing
+`kind:"diagram"` paint operation; no new Rust paint kind is required:
+
+```json
+{
+  "op": "upsert",
+  "id": "clause-7",
+  "kind": "diagram",
+  "content": "",
+  "rect": { "x": 840, "y": 420, "width": 520, "height": 64 },
+  "diagram": {
+    "format": "ui_catalog",
+    "content": "{\"type\":\"inline_mask_text\",\"props\":{\"text\":\"Replacement sentence\",\"fontSize\":20,\"borderRadius\":0}}"
+  }
+}
+```
+
+- `diagram.format:"ui_catalog"` is the envelope form; `content` is a JSON string
+  `{ "type": "<catalog type>", "props": { ... }, "surfaceId"?: "..." }`.
+- Alternatively a catalog type may be used directly as
+  `diagram.format:"inline_mask_text"` (or `metric_strip`, etc.) with
+  `diagram.content` containing that type's JSON props object.
+- `defaultCatalog.render(spec, context)` validates the props against the registry
+  schema. A valid catalog type replaces `component.type` so later same-type upserts
+  go through `patchElement(existing, nextSection)`, keeping the host section and
+  the catalog's root/text nodes in place. Unchanged nodes are not remounted.
+- `inline_mask_text` autoFit runs through `catalog.afterMount` after the component
+  is connected. It is pointer-transparent/print-like and supports only the tiny
+  safe inline markup documented in `components/README.md` (no innerHTML).
+- Registered starter widgets are `metric_strip`, `step_walkthrough`,
+  `comparison_pair`, `key_value_grid` and `anchored_note`. Widgets dispatch a
+  bubbling `newtype:ui-action` CustomEvent whose immutable `detail` is
+  `{ type:"newtype.ui-action", version:1, surfaceId, componentId, componentType, action, payload }`.
+  `host.js` forwards that detail through the normal `sendUiEvent` interaction path:
+  the page→daemon message carries `kind:"interaction"`, the same `cardId`/`action`
+  and `data: detail`. The daemon returns it as a normal `UiEvent`, preserving the
+  unified action envelope.
+- Unknown catalog types, invalid props, and malformed catalog JSON fail visibly as
+  the host's normal `l1-error` content; the legacy renderers and
+  `calibration_target` path are unchanged.
+
 ### 4.1 Live Surface (issue #91)
 
 A Live Surface is a `layer1.paint` operation (any of `upsert`/`begin`/`delta`/`ready`) carrying a `liveSurface` object. The host page compiles the `expression` once with its strict whitelist recursive-descent evaluator — never `new Function`/`eval` — and recomputes the curve inside the page on every slider drag or node move (local closed loop at display refresh, zero LLM round trips).
