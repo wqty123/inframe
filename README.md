@@ -155,6 +155,23 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 - Windows 10/11 + Rust stable toolchain（构建与运行 `native/win-layer1`）
 - 可选：`python` + `eyetrax`（启用摄像头眼动 sidecar）、`pdfium.dll`（缺失时自动回退至 `lopdf`）
 
+### 一键安装与启动（Windows）
+
+Windows 10/11 + PowerShell 5.1 用户可以从仓库根目录直接使用：
+
+```powershell
+.\scripts\install-newtype.cmd                 # 预检；缺失 runtime/dist 时自动 npm ci + npm run build
+.\scripts\install-newtype.cmd --desktop-shortcut  # 额外创建桌面快捷方式；默认创建开始菜单快捷方式
+.\scripts\start-newtype.cmd                  # 后台无窗口拉起 win-layer1 + runtime，并做健康自检
+.\scripts\start-newtype.cmd --status         # 输出 JSON 状态；健康时退出码 0
+.\scripts\start-newtype.cmd --open-settings  # 打开 loopback http://127.0.0.1:39271/settings
+.\scripts\start-newtype.cmd --stop           # 优雅停止：layer1.shutdown RPC + runtime shutdown 文件，确认无残留
+.\scripts\install-newtype.cmd --dry-run       # 预演，不写快捷方式、不构建、不启动
+.\scripts\install-newtype.cmd --uninstall [--purge-data]
+```
+
+安装器会检查 Node 22+、`runtime/dist`、`win-layer1.exe`、`assets/l1-host/index.html`、`WebView2Loader.dll` 与系统 WebView2 Runtime；缺失时给出中英文指向性错误（缺 Node runtime 会自动构建，缺 native 二进制不会偷偷替你 cargo build）。启动器使用 `-WindowStyle Hidden` 拉起 daemon 与 Node runtime，不留下常驻控制台黑窗，不抢焦点/鼠标，也不新增 MCP 原语；运行日志与 PID 在 `%LOCALAPPDATA%\Newtype\run\`。也可直接调用 `scripts/start-newtype.ps1 -Action status`（或 `-DryRun` / `-WhatIf`）。
+
 ### 1. 构建并测试 TypeScript Runtime
 
 ```bash
