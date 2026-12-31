@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-project(inframe_win_hook_driver LANGUAGES CXX)
+project(newtype_win_hook_driver LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Header-only L4 hook contracts + policy/watchdog logic.
 # Concrete MinHook/Detours linkage is supplied by the host through IDetourBackend.
-add_library(inframe_win_hook_headers INTERFACE)
-target_include_directories(inframe_win_hook_headers INTERFACE
+add_library(newtype_win_hook_headers INTERFACE)
+target_include_directories(newtype_win_hook_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 if(MSVC)

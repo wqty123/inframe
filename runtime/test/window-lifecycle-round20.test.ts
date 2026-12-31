@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import type { PaintUpsertOp, SceneCandidate } from '../src/types.js';
 
 /** Deterministic per-hwnd scene: one root container + two children. */
@@ -43,20 +43,20 @@ interface RuntimeInternals {
   readonly spatialSnapshotValue: unknown | null;
 }
 
-function graphInternals(rt: InframeRuntime): GraphInternals {
+function graphInternals(rt: NewtypeRuntime): GraphInternals {
   return rt.spatialObjects as unknown as GraphInternals;
 }
 
-function runtimeInternals(rt: InframeRuntime): RuntimeInternals {
+function runtimeInternals(rt: NewtypeRuntime): RuntimeInternals {
   return rt as unknown as RuntimeInternals;
 }
 
-function statsTuple(rt: InframeRuntime): Array<[number, number, boolean]> {
+function statsTuple(rt: NewtypeRuntime): Array<[number, number, boolean]> {
   return rt.spatialObjects.hwndIndexStats().map((stat) => [stat.hwnd, stat.objects, stat.indexed]);
 }
 
 test('window_closed evicts only the closed hwnd rbush bucket and keeps the live hwnd by reference', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(windowCandidates(101, 0), 101);
@@ -139,7 +139,7 @@ test('window_closed evicts only the closed hwnd rbush bucket and keeps the live 
 });
 
 test('window_closed cleans closed-hwnd overlay state, hwnd host mapping, branch cache and snapshot', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(windowCandidates(11, 0), 11);
@@ -174,7 +174,7 @@ test('window_closed cleans closed-hwnd overlay state, hwnd host mapping, branch 
 });
 
 test('window_closed reminder stays one-shot and the following idle observe stays minimal without backgroundJobs', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(windowCandidates(101, 0), 101);

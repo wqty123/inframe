@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 import type { LocalSlaObservation, ObserveResult } from '../src/index.js';
 
-const PROFILE_KEY = 'INFRAME_OBSERVE_PROFILE';
-const FORMAT_KEY = 'INFRAME_MCP_RESULT_FORMAT';
+const PROFILE_KEY = 'NEWTYPE_OBSERVE_PROFILE';
+const FORMAT_KEY = 'NEWTYPE_MCP_RESULT_FORMAT';
 
 function parseSseData(text: string): any {
   const line = text.split('\n').find((item) => item.startsWith('data: '));
@@ -17,7 +17,7 @@ async function callObserve(url: string, id: number): Promise<any> {
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({
       jsonrpc: '2.0', id, method: 'tools/call',
-      params: { name: 'inframe.observe', arguments: { viewMode: 'spotlight' } },
+      params: { name: 'newtype.observe', arguments: { viewMode: 'spotlight' } },
     }),
   });
   const text = await res.text();
@@ -31,7 +31,7 @@ async function callObserve(url: string, id: number): Promise<any> {
 test('round67 observe JSON tail serializes the result once and measures only profile-on jsonToolResult', async () => {
   const previousProfile = process.env[PROFILE_KEY];
   const previousFormat = process.env[FORMAT_KEY];
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   let captured: ObserveResult | null = null;
   const originalObserve = rt.observe.bind(rt);
@@ -40,7 +40,7 @@ test('round67 observe JSON tail serializes the result once and measures only pro
     return captured;
   };
   const observations: LocalSlaObservation[] = [];
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
   });
   const originalStringify = JSON.stringify;

@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_MAX_RETAINED_BACKGROUND_JOBS,
-  InframeRuntime,
-  startInframeMcpHttpServer,
+  NewtypeRuntime,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import { runActionPipeline } from '../src/mcp-transport.js';
 import type {
@@ -83,7 +83,7 @@ test('round22 runtime slaBudget bounds terminal background-job retention (defaul
   assert.equal(DEFAULT_MAX_RETAINED_BACKGROUND_JOBS, 64);
 
   // No slaBudget passed: the runtime still wires the default 64-terminal-job cap.
-  const rtDefault = new InframeRuntime({ permissionMode: 'full_access' });
+  const rtDefault = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rtDefault.start();
   try {
     for (let index = 0; index < 65; index += 1) {
@@ -101,7 +101,7 @@ test('round22 runtime slaBudget bounds terminal background-job retention (defaul
   // Explicit slaBudget.maxRetainedJobs is passed through to the tracker; running
   // jobs are never evicted by the terminal cap.
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, maxRetainedJobs: 2 },
   });
@@ -129,7 +129,7 @@ test('round22 runtime slaBudget bounds terminal background-job retention (defaul
 
 test('round22 8s background then 10s SLA_TIMEOUT aborts the pipeline: later steps stop, only the active lane rolls back', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 },
   });
@@ -147,17 +147,17 @@ test('round22 8s background then 10s SLA_TIMEOUT aborts the pipeline: later step
     },
     rollback: (opened) => { rollbacks.push(opened.id); },
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
     // Another lane's committed work must survive the abort.
-    const other = await callTool(handle.url, 1, 'inframe.act', {
+    const other = await callTool(handle.url, 1, 'newtype.act', {
       action: op('other-1'),
       laneId: 'hwnd:8202',
     });
     assert.equal(other.ok, true);
     assert.equal(rt.executor.committedCountFor('hwnd:8202'), 1);
 
-    const pendingResponse = callTool(handle.url, 2, 'inframe.act', {
+    const pendingResponse = callTool(handle.url, 2, 'newtype.act', {
       pipeline: [step('step-1'), step('slow-2'), step('never-3'), step('never-4')],
       laneId: 'hwnd:8201',
     });
@@ -195,12 +195,12 @@ test('round22 8s background then 10s SLA_TIMEOUT aborts the pipeline: later step
     assert.deepEqual(commits, ['other-1', 'step-1', 'slow-2']);
     assert.deepEqual(rollbacks, ['step-1', 'slow-2']);
 
-    const observed = await callTool(handle.url, 3, 'inframe.observe', {});
+    const observed = await callTool(handle.url, 3, 'newtype.observe', {});
     assert.equal(observed.backgroundJobs.length, 1);
     assert.equal(observed.backgroundJobs[0].jobId, backgrounded.jobId);
     assert.equal(observed.backgroundJobs[0].status, 'timed_out');
     assert.equal('ok' in observed.backgroundJobs[0], false);
-    const idle = await callTool(handle.url, 4, 'inframe.observe', {});
+    const idle = await callTool(handle.url, 4, 'newtype.observe', {});
     assert.equal('backgroundJobs' in idle, false);
   } finally {
     releaseSlow();
@@ -210,7 +210,7 @@ test('round22 8s background then 10s SLA_TIMEOUT aborts the pipeline: later step
 
 test('round22 tracker cancel aborts a backgrounded pipeline signal and clears only its lane', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 },
   });
@@ -228,9 +228,9 @@ test('round22 tracker cancel aborts a backgrounded pipeline signal and clears on
     },
     rollback: (opened) => { rollbacks.push(opened.id); },
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
-    const pendingResponse = callTool(handle.url, 1, 'inframe.act', {
+    const pendingResponse = callTool(handle.url, 1, 'newtype.act', {
       pipeline: [step('cancel-1'), step('cancel-2'), step('cancel-3')],
       laneId: 'hwnd:8301',
     });
@@ -260,7 +260,7 @@ test('round22 tracker cancel aborts a backgrounded pipeline signal and clears on
 });
 
 test('round22 runActionPipeline signal abort stops an awaiting step immediately and rolls back only its lane', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const commits: string[] = [];
@@ -331,7 +331,7 @@ test('round22 runActionPipeline signal abort stops an awaiting step immediately 
 });
 
 test('round22 AbortSignal interrupts an awaited expectation and rolls back that lane only', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   await rt.start();
   try {
     const commits: string[] = [];
@@ -373,7 +373,7 @@ test('round22 AbortSignal interrupts an awaited expectation and rolls back that 
 
 test('round22 10s hard timeout aborts a backgrounded single action and rolls back its lane', async () => {
   const clock = new ManualClock();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     permissionMode: 'full_access',
     slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 },
   });
@@ -391,9 +391,9 @@ test('round22 10s hard timeout aborts a backgrounded single action and rolls bac
     },
     rollback: (opened) => { rollbacks.push(opened.id); },
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
-    const pendingResponse = callTool(handle.url, 1, 'inframe.act', {
+    const pendingResponse = callTool(handle.url, 1, 'newtype.act', {
       action: op('single-slow'),
       laneId: 'hwnd:8401',
     });

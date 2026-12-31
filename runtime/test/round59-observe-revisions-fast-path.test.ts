@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime } from '../src/index.js';
+import { NewtypeRuntime } from '../src/index.js';
 import type { SceneCandidate, UiEvent } from '../src/types.js';
 
 type CountMap = Map<string, number>;
@@ -18,9 +18,9 @@ function bump(map: CountMap, field: string): void {
   map.set(field, (map.get(field) ?? 0) + 1);
 }
 
-function makeRuntime(): { rt: InframeRuntime; probe: ObserveProbe } {
+function makeRuntime(): { rt: NewtypeRuntime; probe: ObserveProbe } {
   const probe: ObserveProbe = { digest: new Map(), canonical: new Map(), fieldJson: new Map() };
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     observeDigestProbe: {
       onDigest: (field) => bump(probe.digest, field),
       onCanonicalValue: (field) => bump(probe.canonical, field),

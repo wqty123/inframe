@@ -242,7 +242,7 @@ mod win {
         let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<u64>();
         let spawned = std::thread::Builder::new()
-            .name("inframe-selection-uia".into())
+            .name("newtype-selection-uia".into())
             .spawn(move || {
                 let _exit = WorkerExitGuard(worker_id);
                 // One COM apartment for the worker's whole lifetime (issues #103/#104).

@@ -100,7 +100,7 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn hash_payload(payload: &ImagePayload) -> u64 {
-    let mut hash = hash_str("inframe.image");
+    let mut hash = hash_str("newtype.image");
     hash = hash_bytes(hash, &payload.width.to_le_bytes());
     hash = hash_bytes(hash, &payload.height.to_le_bytes());
     hash_bytes(hash, &payload.bgra)

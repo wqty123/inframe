@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime, isSpatialHostEventAction, spatialEditControlMessage } from '../src/bridge.js';
+import { NewtypeRuntime, isSpatialHostEventAction, spatialEditControlMessage } from '../src/bridge.js';
 import {
   DEFAULT_MAX_SNAPSHOTS,
   SpatialSnapshotStore,
@@ -13,8 +13,8 @@ function rect(x: number, y: number, width: number, height: number): Rect {
   return { x, y, width, height };
 }
 
-async function makeRuntime(maxSpatialSnapshots?: number): Promise<InframeRuntime> {
-  const runtime = new InframeRuntime(maxSpatialSnapshots === undefined ? {} : { maxSpatialSnapshots });
+async function makeRuntime(maxSpatialSnapshots?: number): Promise<NewtypeRuntime> {
+  const runtime = new NewtypeRuntime(maxSpatialSnapshots === undefined ? {} : { maxSpatialSnapshots });
   await runtime.start();
   runtime.paint({ op: 'upsert', id: 'title', rect: rect(10, 20, 100, 40), kind: 'text', content: 'Title' });
   runtime.paint({ op: 'upsert', id: 'chart', rect: rect(200, 100, 120, 80), kind: 'diagram', content: '<svg/>' });
@@ -218,7 +218,7 @@ test('spatial_delete removes the overlay layer and writes a CoW snapshot that ro
 
 test('spatial_edit toggle forwards the generic host control message through the bridge sink', async () => {
   const sent: Array<Readonly<Record<string, unknown>>> = [];
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   assert.equal(await runtime.setSpatialEdit(true), false);
   assert.equal(runtime.spatialEditActive, true);
@@ -242,7 +242,7 @@ test('spatial_edit toggle forwards the generic host control message through the 
 
 test('hostMessageSender option, async senders and maxSpatialSnapshots option are wired', async () => {
   const sent: Array<Readonly<Record<string, unknown>>> = [];
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     maxSpatialSnapshots: 4,
     hostMessageSender: async (message) => {
       await Promise.resolve();
@@ -291,7 +291,7 @@ test('multi-element spatial_transform is one atomic CoW snapshot and updates eve
 });
 
 test('spatialSnapshots seeds its baseline from the pre-event overlay when first read', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   runtime.paint({ op: 'upsert', id: 'chart', rect: rect(200, 100, 120, 80), kind: 'diagram', content: '<svg/>' });
   const target = rect(210, 110, 200, 120);

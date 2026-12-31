@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   TransformInterlayerSession,
   UNIVERSAL_MCP_TOOL_NAMES,
   WindowsLayer1IpcClient,
@@ -153,12 +153,12 @@ test('round85 transform sessions deliver canonical EN/JA/ZH targetLocale/remapLo
       painted.push(op);
     },
   } as unknown as Layer1Rpc;
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, rpc);
   try {
     assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
 
     const sessions = [

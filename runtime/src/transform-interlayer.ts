@@ -146,7 +146,7 @@ export interface TransformInterlayerSessionOptions {
 
 /** The transform state committed into the CoW snapshot payload. */
 export interface TransformInterlayerSnapshotPayload {
-  readonly kind: 'inframe.transform-interlayer';
+  readonly kind: 'newtype.transform-interlayer';
   readonly protocolVersion: typeof TRANSFORM_INTERLAYER_PROTOCOL_VERSION;
   readonly elementId: string;
   readonly sourceHwnd: number;
@@ -1094,7 +1094,7 @@ export class TransformInterlayerSession {
   get snapshotPayload(): TransformInterlayerSnapshotPayload | undefined {
     const payload = this.store.getObject(this.elementId)?.payload;
     if (payload === null || typeof payload !== 'object') return undefined;
-    if ((payload as { kind?: unknown }).kind !== 'inframe.transform-interlayer') return undefined;
+    if ((payload as { kind?: unknown }).kind !== 'newtype.transform-interlayer') return undefined;
     return payload as TransformInterlayerSnapshotPayload;
   }
 
@@ -1125,7 +1125,7 @@ export class TransformInterlayerSession {
 
   private payloadFor(): TransformInterlayerSnapshotPayload {
     return {
-      kind: 'inframe.transform-interlayer',
+      kind: 'newtype.transform-interlayer',
       protocolVersion: TRANSFORM_INTERLAYER_PROTOCOL_VERSION,
       elementId: this.elementId,
       sourceHwnd: this.sourceHwnd,

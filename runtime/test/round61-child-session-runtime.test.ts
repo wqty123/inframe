@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InframeRuntime, startInframeMcpHttpServer, createInframeMcpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer, createNewtypeMcpServer } from '../src/index.js';
 import type { ActionOp, RuntimeActionDriver, ChildSessionStatus, ChildSessionControlResult, ChildSessionLaunchOptIn } from '../src/index.js';
 import { buildActInputSchema, childSessionLaneTarget, type ChildSessionBridge } from '../src/mcp-transport.js';
 import { Layer1ChildSessionBridge, Layer1RpcError } from '../src/native-layer1.js';
@@ -68,28 +68,28 @@ test('round61 act schema adds childSession branches but preserves the original a
 });
 
 test('round61 launch/stop without a bridge returns child_session_not_wired and never invokes actionDriver', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   const driver = new RecordingDriver();
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver });
   try {
-    const launch = await callTool(handle.url, 1, 'inframe.act', {
+    const launch = await callTool(handle.url, 1, 'newtype.act', {
       action: action('cs-wire-launch', 'childSession.launch'), childSession: true,
     });
     assert.equal(launch.ok, false);
     assert.equal(launch.code, 'child_session_not_wired');
     assert.equal(launch.route, 'main_session_uia');
-    const stop = await callTool(handle.url, 2, 'inframe.act', {
+    const stop = await callTool(handle.url, 2, 'newtype.act', {
       action: action('cs-wire-stop', 'childSession.stop'), childSession: true,
     });
     assert.equal(stop.ok, false);
     assert.equal(stop.code, 'child_session_not_wired');
     assert.equal(stop.route, 'main_session_uia');
-    const noOptIn = await callTool(handle.url, 3, 'inframe.act', {
+    const noOptIn = await callTool(handle.url, 3, 'newtype.act', {
       action: action('cs-no-optin', 'childSession.launch'),
     });
     assert.equal(noOptIn.ok, false);
     assert.equal(noOptIn.code, 'child_session_opt_in_required');
-    const notWiredLane = await callTool(handle.url, 4, 'inframe.act', {
+    const notWiredLane = await callTool(handle.url, 4, 'newtype.act', {
       action: action('cs-wire-lane'), childSessionId: 7,
     });
     assert.equal(notWiredLane.ok, false);
@@ -100,7 +100,7 @@ test('round61 launch/stop without a bridge returns child_session_not_wired and n
 });
 
 test('round61 launch/stop go only through the bridge with explicit opt-in flags', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   const driver = new RecordingDriver();
   const calls: Array<{ kind: string; value: unknown }> = [];
   let current = makeStatus();
@@ -118,9 +118,9 @@ test('round61 launch/stop go only through the bridge with explicit opt-in flags'
     },
     observeState: () => undefined,
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver, childSessionBridge: bridge });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver, childSessionBridge: bridge });
   try {
-    const launched = await callTool(handle.url, 1, 'inframe.act', {
+    const launched = await callTool(handle.url, 1, 'newtype.act', {
       action: action('cs-launch', 'childSession.launch'), childSession: true,
     });
     assert.equal(launched.ok, true);
@@ -129,20 +129,20 @@ test('round61 launch/stop go only through the bridge with explicit opt-in flags'
     assert.deepEqual(calls[0], { kind: 'launch', value: { childSession: true, acceptUnverifiedSku: false } });
     assert.equal(driver.prepared.length, 0);
 
-    const accepted = await callTool(handle.url, 2, 'inframe.act', {
+    const accepted = await callTool(handle.url, 2, 'newtype.act', {
       action: action('cs-launch-sku', 'childSession.launch'), childSession: true, acceptUnverifiedSku: true,
     });
     assert.equal(accepted.ok, true);
     assert.deepEqual(calls[1], { kind: 'launch', value: { childSession: true, acceptUnverifiedSku: true } });
     assert.equal(driver.prepared.length, 0);
 
-    const nested = await callTool(handle.url, 3, 'inframe.act', {
+    const nested = await callTool(handle.url, 3, 'newtype.act', {
       childSession: { op: 'launch', optIn: { childSession: true } },
     });
     assert.equal(nested.ok, true);
     assert.deepEqual(calls[2], { kind: 'launch', value: { childSession: true, acceptUnverifiedSku: false } });
 
-    const stopped = await callTool(handle.url, 4, 'inframe.act', {
+    const stopped = await callTool(handle.url, 4, 'newtype.act', {
       action: action('cs-stop', 'childSession.stop', { reason: 'done' }), childSession: true,
     });
     assert.equal(stopped.ok, true);
@@ -155,7 +155,7 @@ test('round61 launch/stop go only through the bridge with explicit opt-in flags'
 });
 
 test('round61 childSessionId lanes require Active phase with a matching session and pre-scan pipelines', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
   const driver = new RecordingDriver();
   let current = activeStatus(7);
   let statusCalls = 0;
@@ -163,14 +163,14 @@ test('round61 childSessionId lanes require Active phase with a matching session 
     getStatus: async () => { statusCalls += 1; return current; },
     observeState: () => undefined,
   };
-  const handle = await startInframeMcpHttpServer(rt, { actionDriver: driver, childSessionBridge: bridge });
+  const handle = await startNewtypeMcpHttpServer(rt, { actionDriver: driver, childSessionBridge: bridge });
   try {
     // Plain lanes never call the bridge.
-    const plain = await callTool(handle.url, 1, 'inframe.act', { action: action('plain') });
+    const plain = await callTool(handle.url, 1, 'newtype.act', { action: action('plain') });
     assert.equal(plain.ok, true);
     assert.equal(statusCalls, 0);
 
-    const allowed = await callTool(handle.url, 2, 'inframe.act', { action: action('cs-ok'), childSessionId: 7 });
+    const allowed = await callTool(handle.url, 2, 'newtype.act', { action: action('cs-ok'), childSessionId: 7 });
     assert.equal(allowed.ok, true);
     assert.equal(statusCalls, 1);
     assert.equal(driver.prepared.length, 2);
@@ -178,24 +178,24 @@ test('round61 childSessionId lanes require Active phase with a matching session 
 
     const before = driver.prepared.length;
     current = makeStatus({ phase: 'launching', transportReachable: true, sessionId: null, launchAttempts: 1, reason: 'waiting for attach' });
-    const notActive = await callTool(handle.url, 3, 'inframe.act', { action: action('cs-launching'), childSessionId: 7 });
+    const notActive = await callTool(handle.url, 3, 'newtype.act', { action: action('cs-launching'), childSessionId: 7 });
     assert.equal(notActive.ok, false);
     assert.equal(notActive.code, 'child_session_lane_not_active');
     assert.equal(notActive.route, 'main_session_uia');
     assert.equal(driver.prepared.length, before);
 
     current = activeStatus(8);
-    const mismatch = await callTool(handle.url, 4, 'inframe.act', { action: action('cs-mismatch'), childSessionId: 7 });
+    const mismatch = await callTool(handle.url, 4, 'newtype.act', { action: action('cs-mismatch'), childSessionId: 7 });
     assert.equal(mismatch.ok, false);
     assert.equal(mismatch.code, 'child_session_lane_mismatch');
     assert.equal(driver.prepared.length, before);
 
     current = activeStatus(7);
-    const explicitLane = await callTool(handle.url, 5, 'inframe.act', { action: action('cs-explicit'), laneId: 'childSession:7' });
+    const explicitLane = await callTool(handle.url, 5, 'newtype.act', { action: action('cs-explicit'), laneId: 'childSession:7' });
     assert.equal(explicitLane.ok, true);
     assert.equal(rt.executor.committedCountFor('childSession:7'), 2);
 
-    const payloadLane = await callTool(handle.url, 6, 'inframe.act', {
+    const payloadLane = await callTool(handle.url, 6, 'newtype.act', {
       action: action('cs-payload', 'keyboard.press', { childSessionId: 7 }),
     });
     assert.equal(payloadLane.ok, true);
@@ -203,7 +203,7 @@ test('round61 childSessionId lanes require Active phase with a matching session 
 
     const beforePipeline = driver.prepared.length;
     const defaultBefore = rt.executor.committedCountFor('default');
-    const deniedPipeline = await callTool(handle.url, 7, 'inframe.act', {
+    const deniedPipeline = await callTool(handle.url, 7, 'newtype.act', {
       pipeline: [
         { action: action('p0') },
         { action: action('p1', 'keyboard.press', { childSessionId: 8 }) },
@@ -214,7 +214,7 @@ test('round61 childSessionId lanes require Active phase with a matching session 
     assert.equal(driver.prepared.length, beforePipeline);
     assert.equal(rt.executor.committedCountFor('default'), defaultBefore);
 
-    const spatialDenied = await callTool(handle.url, 8, 'inframe.act', {
+    const spatialDenied = await callTool(handle.url, 8, 'newtype.act', {
       action: action('cs-spatial', 'spatial.commit'), childSessionId: 7,
     });
     assert.equal(spatialDenied.ok, false);
@@ -225,7 +225,7 @@ test('round61 childSessionId lanes require Active phase with a matching session 
 
 test('round61 observe childSession field is optional, revision tracked, and zero-cost when absent', async () => {
   let state: ChildSessionStatus | undefined;
-  const rt = new InframeRuntime({ permissionMode: 'full_access', childSessionStatus: () => state });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access', childSessionStatus: () => state });
   await rt.start();
   try {
     const base = rt.observe({ viewMode: 'full' }, 1);
@@ -244,20 +244,20 @@ test('round61 observe childSession field is optional, revision tracked, and zero
   } finally { await rt.stop(); }
 
   // MCP bridge observeState path: idle undefined omits the field without calling getStatus.
-  const rt2 = new InframeRuntime({ permissionMode: 'full_access' });
+  const rt2 = new NewtypeRuntime({ permissionMode: 'full_access' });
   let statusCalls = 0;
   let observed: ChildSessionStatus | undefined;
   const bridge: ChildSessionBridge = {
     observeState: () => observed,
     getStatus: async () => { statusCalls += 1; return activeStatus(7); },
   };
-  const handle = await startInframeMcpHttpServer(rt2, { childSessionBridge: bridge });
+  const handle = await startNewtypeMcpHttpServer(rt2, { childSessionBridge: bridge });
   try {
-    const idle = await callTool(handle.url, 1, 'inframe.observe', { viewMode: 'spotlight' });
+    const idle = await callTool(handle.url, 1, 'newtype.observe', { viewMode: 'spotlight' });
     assert.equal(Object.hasOwn(idle, 'childSession'), false);
     assert.equal(statusCalls, 0, 'idle observe must not probe the child-session bridge');
     observed = activeStatus(7);
-    const live = await callTool(handle.url, 2, 'inframe.observe', { viewMode: 'spotlight' });
+    const live = await callTool(handle.url, 2, 'newtype.observe', { viewMode: 'spotlight' });
     assert.equal(live.childSession?.phase, 'active');
     assert.equal(live.childSession?.sessionId, 7);
     assert.equal(statusCalls, 0);
@@ -302,11 +302,11 @@ test('round61 Layer1ChildSessionBridge passes bool defaults and maps JSON-RPC ga
 });
 
 test('round61 keeps exactly four tools and child-session source uses no focus/cursor APIs', () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   for (const options of [{}, { childSessionBridge: { getStatus: async () => activeStatus(7) } }]) {
-    const server = createInframeMcpServer(rt, options);
+    const server = createNewtypeMcpServer(rt, options);
     assert.deepEqual(Object.keys((server as any)._registeredTools).sort(),
-      ['inframe.act', 'inframe.observe', 'inframe.paint', 'inframe.recall']);
+      ['newtype.act', 'newtype.observe', 'newtype.paint', 'newtype.recall']);
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const src = resolve(here, '..', '..', 'src');

@@ -558,8 +558,8 @@ const FOCUS_CODE_WINDOW: u8 = 4;
 const FOCUS_CODE_UNKNOWN: u8 = 5;
 
 /// Explicit native startup config env. Absent/false/anything-else means the
-/// gate stays disabled; `INFRAME_AMBIENT_TYPING_ENABLED=1|true|yes|on` opts in.
-pub const AMBIENT_TYPING_ENABLED_ENV: &str = "INFRAME_AMBIENT_TYPING_ENABLED";
+/// gate stays disabled; `NEWTYPE_AMBIENT_TYPING_ENABLED=1|true|yes|on` opts in.
+pub const AMBIENT_TYPING_ENABLED_ENV: &str = "NEWTYPE_AMBIENT_TYPING_ENABLED";
 
 /// IPC request body for `layer1.ambientTyping.setEnabled`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -611,7 +611,7 @@ const fn focus_kind_from_code(code: u8) -> Option<AmbientTypingFocusKind> {
     }
 }
 
-/// Parse the explicit `INFRAME_AMBIENT_TYPING_ENABLED` value. Only an explicit
+/// Parse the explicit `NEWTYPE_AMBIENT_TYPING_ENABLED` value. Only an explicit
 /// truthy setting opts in; absent, empty or anything else fails closed to false.
 pub fn parse_ambient_typing_enabled_env(raw: Option<&str>) -> bool {
     match raw.map(str::trim) {

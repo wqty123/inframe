@@ -4,17 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  INFRAME_RUNTIME_TOGGLE_KEYS,
-  InframeRuntime,
-  InframeSettingsStore,
+  NEWTYPE_RUNTIME_TOGGLE_KEYS,
+  NewtypeRuntime,
+  NewtypeSettingsStore,
   SETTINGS_PAGE_HTML,
   SettingsValidationError,
   consistentSettingsLiveFields,
   normalizePaintBackgroundMetadata,
   normalizePaintBackgroundStatus,
   normalizeRuntimeToggleSnapshot,
-  type InframeSettingKey,
-  type InframeSettingsSnapshot,
+  type NewtypeSettingKey,
+  type NewtypeSettingsSnapshot,
   type PaintOp,
   type Rect,
 } from '../src/index.js';
@@ -117,7 +117,7 @@ test('explicit degraded/backgroundJob metadata is normalized, alias-folded and i
 
 test('connector derive degraded/backgroundJob metadata from running background jobs and slaGuard threshold', async () => {
   const { clock, advance } = makeClock();
-  const runtime = new InframeRuntime({ slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 } });
+  const runtime = new NewtypeRuntime({ slaBudget: { clock, softDegradeMs: 8000, hardSlaMs: 10000 } });
   await runtime.start();
   const connector = new Layer1RuntimeConnector(runtime, { paint: async () => {} } as never);
   const op = plainPaint('sla-connector-card');
@@ -141,10 +141,10 @@ test('connector derive degraded/backgroundJob metadata from running background j
 });
 
 test('runtime toggles persist in the local settings file without env and survive a reopen', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-sla-settings-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-sla-settings-'));
   const filePath = join(dir, 'settings.json');
   try {
-    const store = new InframeSettingsStore({ filePath, env: {} });
+    const store = new NewtypeSettingsStore({ filePath, env: {} });
     assert.equal(store.snapshot().settings.gazeEnabled, true);
     const updated = await store.update({
       gazeEnabled: false,
@@ -152,7 +152,7 @@ test('runtime toggles persist in the local settings file without env and survive
       reflexInkEnabled: false,
       ambientTyping: false,
     });
-    for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) {
+    for (const key of NEWTYPE_RUNTIME_TOGGLE_KEYS) {
       assert.equal(updated.settings[key], false, key);
       assert.equal(updated.persisted[key], false, key);
       assert.equal(updated.sources[key], 'file', key);
@@ -163,7 +163,7 @@ test('runtime toggles persist in the local settings file without env and survive
       gazeEnabled: false, gazeSidecarEnabled: false, reflexInkEnabled: false, ambientTyping: false,
     });
     assert.deepEqual(guardView.appliedLive, []);
-    assert.deepEqual([...guardView.restartRequired], [...INFRAME_RUNTIME_TOGGLE_KEYS]);
+    assert.deepEqual([...guardView.restartRequired], [...NEWTYPE_RUNTIME_TOGGLE_KEYS]);
 
     const onDisk = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
     assert.equal(onDisk.version, 1);
@@ -172,19 +172,19 @@ test('runtime toggles persist in the local settings file without env and survive
     assert.equal(onDisk.reflexInkEnabled, false);
     assert.equal(onDisk.ambientTyping, false);
 
-    const reopened = new InframeSettingsStore({ filePath, env: {} });
-    for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) {
+    const reopened = new NewtypeSettingsStore({ filePath, env: {} });
+    for (const key of NEWTYPE_RUNTIME_TOGGLE_KEYS) {
       assert.equal(reopened.snapshot().settings[key], false, key);
       assert.equal(reopened.snapshot().sources[key], 'file', key);
     }
 
     // Next startup live applier accepts the four runtime toggles: appliedLive and
     // restartRequired stay disjoint and the guard reflects the canonical values.
-    const appliedSeen: InframeSettingKey[] = [];
+    const appliedSeen: NewtypeSettingKey[] = [];
     reopened.setLiveApplier((event) => {
-      const accepted: InframeSettingKey[] = [];
+      const accepted: NewtypeSettingKey[] = [];
       for (const key of event.changedFields) {
-        if ((INFRAME_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) {
+        if ((NEWTYPE_RUNTIME_TOGGLE_KEYS as readonly string[]).includes(key)) {
           accepted.push(key);
           appliedSeen.push(key);
         }
@@ -194,13 +194,13 @@ test('runtime toggles persist in the local settings file without env and survive
     const reenabled = await reopened.update({
       gazeEnabled: true, gazeSidecarEnabled: true, reflexInkEnabled: true, ambientTyping: true,
     });
-    assert.deepEqual(new Set(appliedSeen), new Set([...INFRAME_RUNTIME_TOGGLE_KEYS]));
-    assert.deepEqual(new Set(reenabled.appliedLiveFields), new Set([...INFRAME_RUNTIME_TOGGLE_KEYS]));
+    assert.deepEqual(new Set(appliedSeen), new Set([...NEWTYPE_RUNTIME_TOGGLE_KEYS]));
+    assert.deepEqual(new Set(reenabled.appliedLiveFields), new Set([...NEWTYPE_RUNTIME_TOGGLE_KEYS]));
     assert.deepEqual(reenabled.restartRequiredFields, []);
     const toggleView = normalizeRuntimeToggleSnapshot(reenabled);
-    assert.deepEqual([...toggleView.appliedLive], [...INFRAME_RUNTIME_TOGGLE_KEYS]);
+    assert.deepEqual([...toggleView.appliedLive], [...NEWTYPE_RUNTIME_TOGGLE_KEYS]);
     assert.deepEqual(toggleView.restartRequired, []);
-    for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) assert.equal(toggleView.settings[key], true, key);
+    for (const key of NEWTYPE_RUNTIME_TOGGLE_KEYS) assert.equal(toggleView.settings[key], true, key);
 
     // Strict boolean validation fails closed before any persistence.
     const bytesBefore = readFileSync(filePath, 'utf8');
@@ -212,7 +212,7 @@ test('runtime toggles persist in the local settings file without env and survive
 
     // The page exposes all four runtime toggles.
     const page = SETTINGS_PAGE_HTML;
-    for (const key of INFRAME_RUNTIME_TOGGLE_KEYS) assert.equal(page.includes('id="' + key + '"'), true, key);
+    for (const key of NEWTYPE_RUNTIME_TOGGLE_KEYS) assert.equal(page.includes('id="' + key + '"'), true, key);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -222,13 +222,13 @@ test('live/restart consistency guard removes overlaps and keeps only masked fiel
   const snapshot = {
     appliedLiveFields: ['gazeEnabled', 'ambientTyping', 'ambientTyping'],
     restartRequiredFields: ['ambientTyping', 'gazeSidecarEnabled', 'ambientMouse'],
-  } as unknown as InframeSettingsSnapshot;
+  } as unknown as NewtypeSettingsSnapshot;
   const guarded = consistentSettingsLiveFields(snapshot);
   assert.deepEqual(guarded.appliedLive, ['gazeEnabled']);
   assert.deepEqual(guarded.restartRequiredFields, ['ambientTyping', 'gazeSidecarEnabled', 'ambientMouse']);
   assert.equal(guarded.restartRequired, true);
   for (const key of guarded.appliedLive) assert.equal(guarded.restartRequiredFields.includes(key), false, key);
-  const clean = consistentSettingsLiveFields({ appliedLiveFields: [], restartRequiredFields: [] } as unknown as InframeSettingsSnapshot);
+  const clean = consistentSettingsLiveFields({ appliedLiveFields: [], restartRequiredFields: [] } as unknown as NewtypeSettingsSnapshot);
   assert.equal(clean.restartRequired, false);
   assert.deepEqual(clean.appliedLive, []);
 });

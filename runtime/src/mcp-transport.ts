@@ -1,3 +1,4 @@
+import './env-compat.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
@@ -11,7 +12,7 @@ import { ACT_ERROR_CODES } from './types.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
 import { LOCAL_OP_SLA_MS, withDeadline, type BackgroundJobProgress } from './sla-budget.js';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   isStrictIPv4LoopbackHost,
   isStrictLoopbackHost,
   isAllowedLoopbackOrigin,
@@ -30,11 +31,11 @@ import {
   type VisualCitationRequest,
   type VisualCitationResolveOptions,
 } from './visual-citation-bridge.js';
-import { InframeSettingsStore } from './settings.js';
+import { NewtypeSettingsStore } from './settings.js';
 import {
-  handleInframeSettingsRequest,
-  type InframeAmbientTypingControlClient,
-  type InframeSettingsStatusProvider,
+  handleNewtypeSettingsRequest,
+  type NewtypeAmbientTypingControlClient,
+  type NewtypeSettingsStatusProvider,
 } from './settings-http.js';
 import type {
   ActionOp,
@@ -55,10 +56,10 @@ import type {
 } from './types.js';
 
 export const UNIVERSAL_MCP_TOOL_NAMES = [
-  'inframe.observe',
-  'inframe.paint',
-  'inframe.act',
-  'inframe.recall',
+  'newtype.observe',
+  'newtype.paint',
+  'newtype.act',
+  'newtype.recall',
 ] as const;
 Object.freeze(UNIVERSAL_MCP_TOOL_NAMES);
 
@@ -104,8 +105,8 @@ function assertMcpInputBounds(value: unknown): void {
 }
 
 /** Per-runtime FIFO paint dispatch queue (issue #115). Streamable HTTP creates a fresh
- * McpServer per request, so the queue must outlive one registerInframeMcpTools call. */
-const paintDispatchChains = new WeakMap<InframeRuntime, Promise<void>>();
+ * McpServer per request, so the queue must outlive one registerNewtypeMcpTools call. */
+const paintDispatchChains = new WeakMap<NewtypeRuntime, Promise<void>>();
 
 /**
  * Round44: stateless Streamable HTTP constructs a fresh McpServer for every request
@@ -264,14 +265,14 @@ export class UnsupportedRuntimeActionDriver implements RuntimeActionDriver {
 /**
  * Permission/life-cycle gate for local `spatial.*` micro-ops, which mutate the runtime
  * directly and therefore bypass ReversibleExecutor. They must still obey the same
- * invariants as `inframe.act`: the runtime has to be ACTIVE (STOPPED/STARTING/PAUSED/
+ * invariants as `newtype.act`: the runtime has to be ACTIVE (STOPPED/STARTING/PAUSED/
  * STOPPING are rejected) and `read_only` denies every write — including side effects
  * such as `captureRoi` — before any state is touched.
  */
-export function assertSpatialActionPermitted(runtime: InframeRuntime, op: ActionOp): void {
+export function assertSpatialActionPermitted(runtime: NewtypeRuntime, op: ActionOp): void {
   const state = runtime.getState();
   if (state !== 'ACTIVE') {
-    throw new Error(`InframeRuntime is not ACTIVE (current state: ${state})`);
+    throw new Error(`NewtypeRuntime is not ACTIVE (current state: ${state})`);
   }
   if (runtime.executor.getPermissionMode() === 'read_only') {
     throw new ExecutorError('PERMISSION_DENIED', `Write actions are blocked in read_only mode (${op.kind})`);
@@ -287,7 +288,7 @@ function localDataActionFamily(kind: string): LocalDataActionFamily | null {
 }
 
 /** #237/#156: execute local state operations through inframe.act without adding MCP primitives. */
-function applyLocalDataAction(runtime: InframeRuntime, op: ActionOp, nowTs: number): unknown {
+function applyLocalDataAction(runtime: NewtypeRuntime, op: ActionOp, nowTs: number): unknown {
   const family = localDataActionFamily(op.kind);
   const payload = (op.payload ?? {}) as Record<string, unknown>;
   if (family === 'fileAnchor') {
@@ -372,7 +373,7 @@ const observeInputSchema = z.object({
     'Explicit long-poll wait (ms) for a new UI event before observe replies. Opt-in wait, not local latency: recommended default < 10_000 ms (the interactive SLA); the existing 30_000 ms maximum is unchanged.',
   ),
   longPoll: z.boolean().optional().describe(
-    'Explicit long-poll escape hatch: when true, waitForVoiceMs/waitForUiEventMs use the requested wait up to the existing 30_000 ms maximum instead of being clamped to the remaining hard interactive SLA. Equivalent to INFRAME_ALLOW_LONG_POLL=1.',
+    'Explicit long-poll escape hatch: when true, waitForVoiceMs/waitForUiEventMs use the requested wait up to the existing 30_000 ms maximum instead of being clamped to the remaining hard interactive SLA. Equivalent to NEWTYPE_ALLOW_LONG_POLL=1.',
   ),
   sinceTs: z.number().nonnegative().optional(),
   includeOverlays: z.boolean().optional(),
@@ -891,8 +892,8 @@ export function resolveActPolicy(policy: ActPolicy = {}): ResolvedActPolicy {
     return raw === undefined ? true : raw !== '0' && raw.toLowerCase() !== 'false';
   };
   return {
-    allowForeground: policy.allowForeground ?? envFlag('INFRAME_ACT_ALLOW_FOREGROUND'),
-    allowSystemInput: policy.allowSystemInput ?? envFlag('INFRAME_ACT_ALLOW_SYSTEM_INPUT'),
+    allowForeground: policy.allowForeground ?? envFlag('NEWTYPE_ACT_ALLOW_FOREGROUND'),
+    allowSystemInput: policy.allowSystemInput ?? envFlag('NEWTYPE_ACT_ALLOW_SYSTEM_INPUT'),
   };
 }
 
@@ -948,7 +949,7 @@ export function buildActInputSchema(policy: ActPolicy = {}) {
     if (hasAction === hasPipeline) {
       ctx.addIssue({
         code: 'custom',
-        message: 'inframe.act requires exactly one of action or pipeline',
+        message: 'newtype.act requires exactly one of action or pipeline',
         path: ['action'],
       });
     }
@@ -1011,7 +1012,7 @@ export type McpResultFormat = 'dual' | 'structured';
  * compatible dual serialization.
  */
 export function resolveMcpResultFormat(): McpResultFormat {
-  return process.env.INFRAME_MCP_RESULT_FORMAT === 'structured' ? 'structured' : 'dual';
+  return process.env.NEWTYPE_MCP_RESULT_FORMAT === 'structured' ? 'structured' : 'dual';
 }
 
 export interface JsonToolResult {
@@ -1057,7 +1058,7 @@ export function jsonToolResult(value: Record<string, unknown>): JsonToolResult {
 }
 
 /** Local MCP tool paths covered by the non-blocking SLA observation. */
-export type LocalSlaToolName = 'inframe.observe' | 'inframe.paint' | 'inframe.recall';
+export type LocalSlaToolName = 'newtype.observe' | 'newtype.paint' | 'newtype.recall';
 
 /**
  * One diagnostic timing sample from a local (non-long-poll) MCP tool path,
@@ -1074,7 +1075,7 @@ export interface LocalSlaObservation {
   /** Runtime hard interactive SLA (10_000ms by default). */
   readonly hardSlaMs: number;
   readonly withinHardSla: boolean;
-  /** Round55: only present when INFRAME_OBSERVE_PROFILE=1 for inframe.observe. */
+  /** Round55: only present when NEWTYPE_OBSERVE_PROFILE=1 for newtype.observe. */
   readonly spotlightMs?: number;
   readonly revisionsMs?: number;
   readonly assembleMs?: number;
@@ -1093,7 +1094,7 @@ export interface LocalSlaObservation {
 /// shaping always has headroom inside the 10s hard interactive SLA (ADR-15b).
 export const OBSERVE_RESPONSE_RESERVE_MS = 250;
 
-export interface InframeMcpServerOptions {
+export interface NewtypeMcpServerOptions {
   readonly serverName?: string;
   readonly serverVersion?: string;
   readonly actionDriver?: RuntimeActionDriver;
@@ -1104,7 +1105,7 @@ export interface InframeMcpServerOptions {
   /**
    * Optional local-only preparation hook (anchor adaptation / adaptive style) that must
    * run before the overlay state is updated. When supplied, `paintSink` becomes a pure
-   * fire-and-forget native dispatch and `inframe.paint` returns its slim ack without
+   * fire-and-forget native dispatch and `newtype.paint` returns its slim ack without
    * waiting for the daemon round-trip while preserving FIFO order (issue #115).
    */
   readonly preparePaint?: (op: PaintOp) => Promise<PaintOp> | PaintOp;
@@ -1136,7 +1137,7 @@ export interface InframeMcpServerOptions {
 }
 
 function observeLocalSla(
-  runtime: InframeRuntime,
+  runtime: NewtypeRuntime,
   tool: LocalSlaToolName,
   startedAt: number,
   observer: ((observation: LocalSlaObservation) => void) | undefined,
@@ -1308,7 +1309,7 @@ function abortSignalError(signal: AbortSignal): ActError {
 }
 
 function failedPipeline(
-  runtime: InframeRuntime,
+  runtime: NewtypeRuntime,
   code: string,
   message: string,
   completedSteps: number,
@@ -1397,7 +1398,7 @@ export function pipelineStepLaneId(
 
 /** Execute in an explicit lane while keeping runtime.act's active-state gate and ledger entry. */
 async function actInLane(
-  runtime: InframeRuntime,
+  runtime: NewtypeRuntime,
   action: ReversibleAction,
   withPreview: boolean,
   nowTs: number | undefined,
@@ -1424,7 +1425,7 @@ async function actInLane(
  * Success intentionally returns only {ok, completedSteps, finalRev}.
  */
 export async function runActionPipeline(
-  runtime: InframeRuntime,
+  runtime: NewtypeRuntime,
   actionDriver: RuntimeActionDriver,
   pipeline: readonly PipelineStep[],
   options: ActionPipelineOptions = {},
@@ -1698,7 +1699,7 @@ export async function runActionPipeline(
  * (generation bump + lane-scoped rollback) so a late commit cannot land.
  */
 async function actInLaneAbortable(
-  runtime: InframeRuntime,
+  runtime: NewtypeRuntime,
   actionDriver: RuntimeActionDriver,
   op: ActionOp,
   withPreview: boolean,
@@ -1905,16 +1906,16 @@ async function denyChildSessionLanes(
 }
 
 
-/** Mounts the four universal Inframe primitives onto an official MCP server instance. */
-export function registerInframeMcpTools(
+/** Mounts the four universal Newtype primitives onto an official MCP server instance. */
+export function registerNewtypeMcpTools(
   server: McpServer,
-  runtime: InframeRuntime,
-  options: InframeMcpServerOptions = {},
+  runtime: NewtypeRuntime,
+  options: NewtypeMcpServerOptions = {},
 ): void {
   const actionDriver = options.actionDriver ?? new UnsupportedRuntimeActionDriver();
   // Issue #114 Phase 2: capability policy shapes the model-visible act JSON Schema.
   const actInputSchema = cachedActInputSchema(options.actPolicy);
-  // Serialized native paint dispatch queue (issue #115): concurrent inframe.paint calls
+  // Serialized native paint dispatch queue (issue #115): concurrent newtype.paint calls
   // may be answered out of order by the MCP transport, but the daemon must observe them
   // in arrival order. Every sink invocation chains onto the previous one; failures are
   // isolated so one rejected dispatch cannot wedge the queue. Keyed by runtime because
@@ -1934,7 +1935,7 @@ export function registerInframeMcpTools(
   };
 
   server.registerTool(
-    'inframe.observe',
+    'newtype.observe',
     {
       title: 'Observe desktop focus and attention context',
       description: 'Resolve gaze/pointer/deictic attention and a token-budgeted three-ring spotlight (fovea/parafovea/periphery, default viewMode). Pass sinceRev from the previous rev to omit unchanged fields; showDiff returns only changed UIA nodes with stable handles; viewMode full returns complete PaintOps. waitForVoiceMs/waitForUiEventMs are explicit opt-in long-polls (recommended default under 10_000 ms); only the local, non-long-poll path is sampled against the interactive SLA.',
@@ -1946,12 +1947,12 @@ export function registerInframeMcpTools(
       assertMcpInputBounds(args);
       // Round39 ADR-8: sample the local-SLA start before any explicit wait. Without the
       // explicit long-poll escape, each requested wait is clamped to the remaining hard
-      // SLA; longPoll:true or INFRAME_ALLOW_LONG_POLL=1 keeps the requested wait up to
+      // SLA; longPoll:true or NEWTYPE_ALLOW_LONG_POLL=1 keeps the requested wait up to
       // the existing 30_000 ms schema maximum.
       const startedAt = runtime.slaGuard.now();
       const requestedWaitMs = args.waitForVoiceMs ?? 0;
       const requestedUiWaitMs = args.waitForUiEventMs ?? 0;
-      const allowLongPoll = args.longPoll === true || process.env.INFRAME_ALLOW_LONG_POLL === '1';
+      const allowLongPoll = args.longPoll === true || process.env.NEWTYPE_ALLOW_LONG_POLL === '1';
       let waitMs = requestedWaitMs;
       let uiWaitMs = requestedUiWaitMs;
       if (!allowLongPoll && (waitMs > 0 || uiWaitMs > 0)) {
@@ -2018,27 +2019,27 @@ export function registerInframeMcpTools(
       // deliberate waiting is never mistaken for SLA drift.
       const localObservePath = waitMs === 0 && uiWaitMs === 0;
       if (localObservePath && observeProfile !== null) {
-        // Round55 INFRAME_OBSERVE_PROFILE=1: measure only the serialization/schema
+        // Round55 NEWTYPE_OBSERVE_PROFILE=1: measure only the serialization/schema
         // projection tail, then attach it beside the existing SLA sample. Default
         // (profile off) keeps the exact prior order: sample then jsonToolResult.
         const jsonStart = performance.now();
         const jsonResult = jsonToolResult(result as unknown as Record<string, unknown>);
         const jsonToolResultMs = performance.now() - jsonStart;
-        observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation, {
+        observeLocalSla(runtime, 'newtype.observe', startedAt, options.onLocalSlaObservation, {
           observeProfile,
           jsonToolResultMs,
         });
         return jsonResult;
       }
       if (localObservePath) {
-        observeLocalSla(runtime, 'inframe.observe', startedAt, options.onLocalSlaObservation);
+        observeLocalSla(runtime, 'newtype.observe', startedAt, options.onLocalSlaObservation);
       }
       return jsonToolResult(result as unknown as Record<string, unknown>);
     },
   );
 
   server.registerTool(
-    'inframe.paint',
+    'newtype.paint',
     {
       title: 'Paint a transparent click-through desktop overlay',
       description: 'Apply an upsert/remove/clear_all overlay operation and return a slim ack: { ok, id, rev, activeCount } (id omitted for clear_all).',
@@ -2081,7 +2082,7 @@ export function registerInframeMcpTools(
         );
         const preparePaintTimedOut = preparedOutcome.status === 'timed_out';
         if (preparePaintTimedOut) {
-          console.warn(`[inframe.mcp] preparePaint exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
+          console.warn(`[newtype.mcp] preparePaint exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
         }
         const prepared = preparedOutcome.status === 'completed'
           ? (preparedOutcome.value ?? paintOp)
@@ -2089,7 +2090,7 @@ export function registerInframeMcpTools(
         const ack = runtime.paintFast(prepared, nowTs);
         // Native dispatch is ordered but does not block the model's ack.
         void dispatchPaintToSink(prepared).catch(() => {});
-        observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation, {
+        observeLocalSla(runtime, 'newtype.paint', startedAt, options.onLocalSlaObservation, {
           ...(preparePaintTimedOut ? { preparePaintTimedOut: true } : {}),
         });
         return jsonToolResult(ack as unknown as Record<string, unknown>);
@@ -2104,13 +2105,13 @@ export function registerInframeMcpTools(
       const sinkOutcome = await withDeadline(sinkPromise, remainingMs, { clock: runtime.slaGuard.clock });
       const legacyTimedOut = sinkOutcome.status === 'timed_out';
       if (legacyTimedOut) {
-        console.warn(`[inframe.mcp] legacy paint sink exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
+        console.warn(`[newtype.mcp] legacy paint sink exceeded the remaining hard SLA (${remainingMs}ms); applying the raw paint op`);
       }
       const effectiveOp = (
         sinkOutcome.status === 'completed' ? (sinkOutcome.value ?? paintOp) : paintOp
       ) as PaintOp;
       const ack = runtime.paintFast(effectiveOp, nowTs);
-      observeLocalSla(runtime, 'inframe.paint', startedAt, options.onLocalSlaObservation, {
+      observeLocalSla(runtime, 'newtype.paint', startedAt, options.onLocalSlaObservation, {
         ...(legacyTimedOut ? { legacyPaintSinkTimedOut: true } : {}),
       });
       return jsonToolResult(ack as unknown as Record<string, unknown>);
@@ -2119,7 +2120,7 @@ export function registerInframeMcpTools(
   );
 
   server.registerTool(
-    'inframe.act',
+    'newtype.act',
     {
       title: 'Execute a reversible desktop action',
       description: 'Execute a JSON-described action through the confirm_writes fail-closed reversible executor.',
@@ -2246,7 +2247,7 @@ export function registerInframeMcpTools(
         });
         return result as unknown as Record<string, unknown>;
       }
-      if (!action) throw new ActError('INVALID_ACTION', 'inframe.act requires exactly one of action or pipeline');
+      if (!action) throw new ActError('INVALID_ACTION', 'newtype.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
       let details: unknown;
       const localFamily = localDataActionFamily(op.kind);
@@ -2333,7 +2334,7 @@ export function registerInframeMcpTools(
             ...(payload.surfaceMode !== undefined ? { surfaceMode: payload.surfaceMode } : {}),
           });
           // Issue #115/#127: route spatial.* paint through the same ordered FIFO sink
-          // queue as inframe.paint. Calling paintSink directly bypassed the queue and
+          // queue as newtype.paint. Calling paintSink directly bypassed the queue and
           // let platform paints overtake or run concurrently with the main paint path.
           const sunk = await dispatchPaintToSink(parsed as PaintOp);
           runtime.paint((sunk ?? parsed) as PaintOp, nowTs);
@@ -2546,7 +2547,7 @@ export function registerInframeMcpTools(
   );
 
   server.registerTool(
-    'inframe.recall',
+    'newtype.recall',
     {
       title: 'Recall temporal and spatial interaction history',
       description: 'Query the local recall ledger by text, kind, time range, and limit.',
@@ -2562,19 +2563,19 @@ export function registerInframeMcpTools(
       // deliberately add no fake withDeadline/race wrapper. The bounded Round39 SLA
       // observation below still records every call, including those past the hard SLA.
       const entries = [...runtime.recall(query)];
-      observeLocalSla(runtime, 'inframe.recall', startedAt, options.onLocalSlaObservation);
+      observeLocalSla(runtime, 'newtype.recall', startedAt, options.onLocalSlaObservation);
       return jsonToolResult({ entries });
     },
   );
 }
 
-export function createInframeMcpServer(
-  runtime: InframeRuntime,
-  options: InframeMcpServerOptions = {},
+export function createNewtypeMcpServer(
+  runtime: NewtypeRuntime,
+  options: NewtypeMcpServerOptions = {},
 ): McpServer {
   const server = new McpServer(
     {
-      name: options.serverName ?? 'inframe-runtime',
+      name: options.serverName ?? 'newtype-runtime',
       version: options.serverVersion ?? '2.0.0',
     },
     {
@@ -2584,11 +2585,11 @@ export function createInframeMcpServer(
         : {}),
     },
   );
-  registerInframeMcpTools(server, runtime, options);
+  registerNewtypeMcpTools(server, runtime, options);
   return server;
 }
 
-async function startRuntimeIfNeeded(runtime: InframeRuntime, manageRuntime: boolean): Promise<boolean> {
+async function startRuntimeIfNeeded(runtime: NewtypeRuntime, manageRuntime: boolean): Promise<boolean> {
   if (!manageRuntime) return false;
   if (runtime.getState() === 'STOPPED') {
     await runtime.start();
@@ -2597,23 +2598,23 @@ async function startRuntimeIfNeeded(runtime: InframeRuntime, manageRuntime: bool
   return false;
 }
 
-export interface InframeMcpStdioServerHandle {
+export interface NewtypeMcpStdioServerHandle {
   readonly server: McpServer;
   readonly transport: StdioServerTransport;
   close(): Promise<void>;
 }
 
 /** Serves the four primitives over official MCP stdio transport. */
-export async function startInframeMcpStdioServer(
-  runtime: InframeRuntime,
-  options: InframeMcpServerOptions & {
+export async function startNewtypeMcpStdioServer(
+  runtime: NewtypeRuntime,
+  options: NewtypeMcpServerOptions & {
     readonly manageRuntime?: boolean;
     readonly input?: Readable;
     readonly output?: Writable;
   } = {},
-): Promise<InframeMcpStdioServerHandle> {
+): Promise<NewtypeMcpStdioServerHandle> {
   const startedHere = await startRuntimeIfNeeded(runtime, options.manageRuntime ?? true);
-  const server = createInframeMcpServer(runtime, options);
+  const server = createNewtypeMcpServer(runtime, options);
   const transport = new StdioServerTransport(options.input, options.output);
   await server.connect(transport);
   let closed = false;
@@ -2629,7 +2630,7 @@ export async function startInframeMcpStdioServer(
   };
 }
 
-export interface InframeMcpHttpServerOptions extends InframeMcpServerOptions {
+export interface NewtypeMcpHttpServerOptions extends NewtypeMcpServerOptions {
   /** Literal IPv4 loopback bind address. Defaults to 127.0.0.1; port defaults to ephemeral. */
   readonly host?: string;
   readonly port?: number;
@@ -2638,17 +2639,17 @@ export interface InframeMcpHttpServerOptions extends InframeMcpServerOptions {
   readonly responseMode?: 'auto' | 'sse' | 'json';
   readonly manageRuntime?: boolean;
   readonly maxRequestBodySize?: number;
-  /** Round70: local persistent settings source; defaults to ~/.inframe/settings.json. */
-  readonly settingsStore?: InframeSettingsStore;
+  /** Round70: local persistent settings source; defaults to ~/.newtype/settings.json. */
+  readonly settingsStore?: NewtypeSettingsStore;
   /** Round70: in-memory status snapshot for the settings page (no hot-path RPC). */
-  readonly getSettingsRuntimeStatus?: InframeSettingsStatusProvider;
+  readonly getSettingsRuntimeStatus?: NewtypeSettingsStatusProvider;
   /** #237: optional native ambient typing client mirrored when the settings page toggles ambientTyping. */
-  readonly ambientTypingClient?: InframeAmbientTypingControlClient;
+  readonly ambientTypingClient?: NewtypeAmbientTypingControlClient;
   /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
   readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
 }
 
-export interface InframeMcpHttpServerHandle {
+export interface NewtypeMcpHttpServerHandle {
   readonly server: NodeHttpServer;
   readonly mcpHandler: McpHttpHandler;
   readonly host: string;
@@ -2670,10 +2671,10 @@ function writeJsonError(res: import('node:http').ServerResponse, status: number,
 }
 
 /** Serves Streamable HTTP bound only to literal dotted-quad IPv4 loopback. */
-export async function startInframeMcpHttpServer(
-  runtime: InframeRuntime,
-  options: InframeMcpHttpServerOptions = {},
-): Promise<InframeMcpHttpServerHandle> {
+export async function startNewtypeMcpHttpServer(
+  runtime: NewtypeRuntime,
+  options: NewtypeMcpHttpServerOptions = {},
+): Promise<NewtypeMcpHttpServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
   const path = options.path ?? '/mcp';
@@ -2685,7 +2686,7 @@ export async function startInframeMcpHttpServer(
   }
 
   const startedHere = await startRuntimeIfNeeded(runtime, options.manageRuntime ?? true);
-  const mcpHandler = createMcpHandler(() => createInframeMcpServer(runtime, options), {
+  const mcpHandler = createMcpHandler(() => createNewtypeMcpServer(runtime, options), {
     legacy: options.legacy ?? 'stateless',
     ...(options.responseMode ? { responseMode: options.responseMode } : {}),
     ...(options.maxRequestBodySize ? { maxRequestBodySize: options.maxRequestBodySize } : {}),
@@ -2693,8 +2694,8 @@ export async function startInframeMcpHttpServer(
   const nodeHandler = toNodeHandler(mcpHandler, {
     ...(options.maxRequestBodySize ? { maxRequestBodySize: options.maxRequestBodySize } : {}),
   });
-  const settingsStore = options.settingsStore ?? new InframeSettingsStore({ env: process.env });
-  const getSettingsRuntimeStatus: InframeSettingsStatusProvider = options.getSettingsRuntimeStatus ?? (() => {
+  const settingsStore = options.settingsStore ?? new NewtypeSettingsStore({ env: process.env });
+  const getSettingsRuntimeStatus: NewtypeSettingsStatusProvider = options.getSettingsRuntimeStatus ?? (() => {
     const state = runtime.getState();
     return {
       daemon: {
@@ -2731,7 +2732,7 @@ export async function startInframeMcpHttpServer(
             writeJsonError(res, 403, 'forbidden_origin');
             return;
           }
-          await handleInframeSettingsRequest(req, res, {
+          await handleNewtypeSettingsRequest(req, res, {
             store: settingsStore,
             mcpPath: path,
             mcpHost: host,

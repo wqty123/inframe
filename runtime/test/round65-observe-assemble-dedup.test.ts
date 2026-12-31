@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, overlayStateHash } from '../src/index.js';
+import { NewtypeRuntime, overlayStateHash } from '../src/index.js';
 import type { ObserveResult, ObserveViewMode, OverlayHandle, PaintUpsertOp, Rect } from '../src/index.js';
 
 const RECT_A: Rect = { x: 10, y: 20, width: 30, height: 40 };
@@ -14,10 +14,10 @@ const ALPHA = upsert('alpha', 'A', RECT_A);
 const BETA = upsert('beta', 'B', RECT_B);
 const ALPHA_CHANGED = upsert('alpha', 'A changed', RECT_A);
 
-function makeRuntime(): { rt: InframeRuntime; hashes: string[]; handles: string[]; reset: () => void } {
+function makeRuntime(): { rt: NewtypeRuntime; hashes: string[]; handles: string[]; reset: () => void } {
   const hashes: string[] = [];
   const handles: string[] = [];
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     observeDigestProbe: {
       onOverlayStateHash: (op) => hashes.push(op.id),
       onOverlayHandle: (op) => handles.push(op.id),

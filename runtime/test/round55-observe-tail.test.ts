@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 import type { LocalSlaObservation } from '../src/index.js';
 import type { ExternalWindowActivity, SceneCandidate, UiEvent } from '../src/types.js';
 
@@ -22,14 +22,14 @@ function nonOverlayTotal(map: Counter): number {
 }
 
 function makeRuntime(): {
-  rt: InframeRuntime;
+  rt: NewtypeRuntime;
   digest: Counter;
   canonical: Counter;
   internals: ObserveInternals;
 } {
   const digest: Counter = new Map();
   const canonical: Counter = new Map();
-  const rt = new InframeRuntime({
+  const rt = new NewtypeRuntime({
     observeDigestProbe: {
       onDigest: (field) => count(digest, field),
       onCanonicalValue: (field) => count(canonical, field),
@@ -69,7 +69,7 @@ async function callObserve(url: string): Promise<any> {
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'inframe.observe', arguments: { viewMode: 'spotlight' } },
+      params: { name: 'newtype.observe', arguments: { viewMode: 'spotlight' } },
     }),
   });
   const text = await res.text();
@@ -177,21 +177,21 @@ test('round55 observe JSON prefilter skips unchanged 512-object payload work and
   }
 });
 
-test('round55 INFRAME_OBSERVE_PROFILE attaches stage timings to the existing SLA sample only', async () => {
-  const previous = process.env.INFRAME_OBSERVE_PROFILE;
-  process.env.INFRAME_OBSERVE_PROFILE = '1';
-  const rt = new InframeRuntime();
-  let handle: Awaited<ReturnType<typeof startInframeMcpHttpServer>> | undefined;
+test('round55 NEWTYPE_OBSERVE_PROFILE attaches stage timings to the existing SLA sample only', async () => {
+  const previous = process.env.NEWTYPE_OBSERVE_PROFILE;
+  process.env.NEWTYPE_OBSERVE_PROFILE = '1';
+  const rt = new NewtypeRuntime();
+  let handle: Awaited<ReturnType<typeof startNewtypeMcpHttpServer>> | undefined;
   try {
     await rt.start();
     const observations: LocalSlaObservation[] = [];
-    handle = await startInframeMcpHttpServer(rt, {
+    handle = await startNewtypeMcpHttpServer(rt, {
       onLocalSlaObservation: (observation) => observations.push(observation),
     });
     await callObserve(handle.url);
     assert.equal(observations.length, 1);
     const sample = observations[0]!;
-    assert.equal(sample.tool, 'inframe.observe');
+    assert.equal(sample.tool, 'newtype.observe');
     for (const key of ['spotlightMs', 'revisionsMs', 'assembleMs', 'clampMs', 'jsonToolResultMs'] as const) {
       const value = sample[key]!;
       assert.equal(typeof value, 'number', key + ' must be recorded when profiling is on');
@@ -202,12 +202,12 @@ test('round55 INFRAME_OBSERVE_PROFILE attaches stage timings to the existing SLA
   } finally {
     if (handle) await handle.close();
     await rt.stop();
-    if (previous === undefined) delete process.env.INFRAME_OBSERVE_PROFILE;
-    else process.env.INFRAME_OBSERVE_PROFILE = previous;
+    if (previous === undefined) delete process.env.NEWTYPE_OBSERVE_PROFILE;
+    else process.env.NEWTYPE_OBSERVE_PROFILE = previous;
   }
 
   // Profile off: the same runtime.observe path produces no timing observations.
-  const plain = new InframeRuntime();
+  const plain = new NewtypeRuntime();
   await plain.start();
   try {
     plain.observe({ viewMode: 'spotlight' }, Date.now());

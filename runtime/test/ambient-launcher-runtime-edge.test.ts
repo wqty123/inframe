@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   AMBIENT_DESKTOP_TYPING_MAX_FOCUS_KEY_CHARS,
   AmbientDesktopTypingLauncher,
-  InframeRuntime,
+  NewtypeRuntime,
   UNIVERSAL_MCP_TOOL_NAMES,
   type AmbientDesktopLauncherEvent,
 } from '../src/index.js';
@@ -18,7 +18,7 @@ interface RuntimeUiInternals {
   uiEventListeners: Set<unknown>;
   uiEvents: unknown[];
 }
-function internals(runtime: InframeRuntime): RuntimeUiInternals {
+function internals(runtime: NewtypeRuntime): RuntimeUiInternals {
   return runtime as unknown as RuntimeUiInternals;
 }
 
@@ -123,7 +123,7 @@ test('blank-desktop focus needs a present, valid focusKey to count as the same f
 });
 
 test('runtime dispatch is ACTIVE-only: stopping and stopped events are ignored with no residue', async () => {
-  const runtime = new InframeRuntime({ ambientDesktopLauncher: true });
+  const runtime = new NewtypeRuntime({ ambientDesktopLauncher: true });
   try {
     await runtime.start();
     runtime.dispatchAmbientDesktopEvent(focusBlank(1_000));
@@ -158,7 +158,7 @@ test('runtime dispatch is ACTIVE-only: stopping and stopped events are ignored w
 });
 
 test('rapid start/stop cycles and concurrent stop calls leave no capture or UI-event residue', async () => {
-  const runtime = new InframeRuntime({ ambientDesktopLauncher: { idleTimeoutMs: 5_000 } });
+  const runtime = new NewtypeRuntime({ ambientDesktopLauncher: { idleTimeoutMs: 5_000 } });
   try {
     for (let cycle = 0; cycle < 4; cycle += 1) {
       await runtime.start();
@@ -194,7 +194,7 @@ test('rapid start/stop cycles and concurrent stop calls leave no capture or UI-e
 });
 
 test('runtime waiters clean their timers/listeners and top-level MCP stays the four primitives', async () => {
-  const runtime = new InframeRuntime({ ambientDesktopLauncher: true });
+  const runtime = new NewtypeRuntime({ ambientDesktopLauncher: true });
   try {
     await runtime.start();
     const seq = runtime.latestUiEventSeq();
@@ -210,12 +210,12 @@ test('runtime waiters clean their timers/listeners and top-level MCP stays the f
     // Hostile event getters cannot escape the launcher event channel.
     const hostile = {};
     Object.defineProperty(hostile, 'type', { get(): never { throw new Error('hostile type getter'); } });
-    const holder: { outcome: ReturnType<InframeRuntime['dispatchAmbientDesktopEvent']> } = { outcome: null };
+    const holder: { outcome: ReturnType<NewtypeRuntime['dispatchAmbientDesktopEvent']> } = { outcome: null };
     assert.doesNotThrow(() => { holder.outcome = runtime.dispatchAmbientDesktopEvent(hostile as AmbientDesktopLauncherEvent); });
     assert.equal(holder.outcome?.swallow, false);
     assert.equal(runtime.ambientDesktopLauncher?.state, 'idle');
     assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
     assert.equal(UNIVERSAL_MCP_TOOL_NAMES.length, 4);
   } finally {

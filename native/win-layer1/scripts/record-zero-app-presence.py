@@ -1,6 +1,6 @@
 """Record a short zero-app-presence evidence video on Windows.
 
-The daemon must be running with INFRAME_OVERLAY_CAPTURE_VISIBLE=1 for this diagnostic so
+The daemon must be running with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1 for this diagnostic so
 screen capture can see overlay ink (production keeps WDA_EXCLUDEFROMCAPTURE). The probe
 paints a callout/glint/leader line, lets them expire, and records the desktop throughout;
 validate-zero-app-presence.py supplies the matching Win32 style/focus proof.
@@ -22,7 +22,7 @@ from pipe_client import PipeClient, install_json_excepthook
 install_json_excepthook('record-zero-app-presence.py')
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-WORK_ROOT = Path(os.environ.get('INFRAME_WORK_ROOT', str(REPO_ROOT.parent)))
+WORK_ROOT = Path(os.environ.get('NEWTYPE_WORK_ROOT', str(REPO_ROOT.parent)))
 
 
 def l1_structural_probe() -> dict:
@@ -83,7 +83,7 @@ def paint_probe(pipe, ttl_ms: int) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--output', default=str(WORK_ROOT / 'inframe-zero-presence.mp4'))
+    parser.add_argument('--output', default=str(WORK_ROOT / 'newtype-zero-presence.mp4'))
     parser.add_argument('--seconds', type=float, default=7.0)
     parser.add_argument('--fps', type=float, default=5.0)
     args = parser.parse_args()

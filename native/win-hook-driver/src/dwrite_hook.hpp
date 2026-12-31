@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace inframe::hook {
+namespace newtype::hook {
 
 struct ShadowLayoutEntry {
     uintptr_t original_layout_ptr = 0;
@@ -210,4 +210,4 @@ private:
     DWriteHookMetrics metrics_;
 };
 
-} // namespace inframe::hook
+} // namespace newtype::hook

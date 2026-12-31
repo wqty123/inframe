@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This file is the repository's factual inventory of third-party code that is vendored or loaded dynamically by inFrame. It records only components that actually exist in this checkout and the provenance files that currently ship with them. It is not a replacement for the project's root [MIT `LICENSE`](LICENSE), which is Copyright (c) 2026 wqty123.
+This file is the repository's factual inventory of third-party code that is vendored or loaded dynamically by newtype. It records only components that actually exist in this checkout and the provenance files that currently ship with them. It is not a replacement for the project's root [MIT `LICENSE`](LICENSE), which is Copyright (c) 2026 wqty123.
 
 ## Vendored components
 
@@ -20,7 +20,7 @@ This file is the repository's factual inventory of third-party code that is vend
 | Component | Version | License | Upstream source | Local license / provenance |
 | --- | --- | --- | --- | --- |
 | EyeTrax (`eyetrax` Python package) | Not pinned in this checkout (installed separately with pip) | MIT | https://github.com/ck-zhang/eyetrax | No vendored code or local license file; provenance `third_party/eyetrax-UPSTREAM.md`; loaded by the gaze sidecar |
-| PDFium (`pdfium.dll`) | Not pinned in this checkout (system library or `INFRAME_PDFIUM_LIBRARY`) | BSD-3-Clause | https://pdfium.googlesource.com/pdfium/ (mirror: https://github.com/PDFium/PDFium) | Not vendored; no local license file or binary in git. Dynamically loaded by `pdfium-render`; selection/loading in `native/win-layer1/src/document_text.rs` |
+| PDFium (`pdfium.dll`) | Not pinned in this checkout (system library or `NEWTYPE_PDFIUM_LIBRARY`) | BSD-3-Clause | https://pdfium.googlesource.com/pdfium/ (mirror: https://github.com/PDFium/PDFium) | Not vendored; no local license file or binary in git. Dynamically loaded by `pdfium-render`; selection/loading in `native/win-layer1/src/document_text.rs` |
 | `pdfium-render` Rust crate | 0.9.8 | MIT OR Apache-2.0 | https://github.com/ajrcarey/pdfium-render (crate: https://crates.io/crates/pdfium-render/0.9.8) | Not vendored; no local license file in this repository. Local version pin: `native/win-layer1/Cargo.lock` (`pdfium-render` 0.9.8) and optional dependency in `native/win-layer1/Cargo.toml`; crate license metadata is MIT OR Apache-2.0 |
 
 ## Notes

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import {
   Layer1RuntimeConnector,
   WindowsLayer1IpcClient,
@@ -281,7 +281,7 @@ test('buildSpatialInkRoiContext caps context lists and derives host bg from the 
   assert.equal(bare.latencyMs, 10);
 });
 test('spatialInk.activated warms a 512 ROI and spatialInkPrompt anchors get the ready context', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const observeRequests: NativeObserveRequest[] = [];
   const activationTs = Date.now();
@@ -383,7 +383,7 @@ test('spatialInk.activated warms a 512 ROI and spatialInkPrompt anchors get the 
 });
 
 test('spatial ink ROI converts page-space anchors with the virtual-desktop origin', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   let round = 0;
   const requests: NativeObserveRequest[] = [];
@@ -427,7 +427,7 @@ test('spatial ink ROI converts page-space anchors with the virtual-desktop origi
 });
 
 test('pending ROI warm never blocks submit and missing context keeps anchors intact', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const activationTs = Date.now();
   let resolveWarm!: (native: NativeObserveResult) => void;
@@ -501,7 +501,7 @@ test('pending ROI warm never blocks submit and missing context keeps anchors int
 });
 
 test('deictic segmentation persists validated contours as a segmentation.contours history blob', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const now = Date.now();
   const contours: MaskContour[] = [{ points: [500, 300, 560, 300, 560, 380, 500, 380], areaPixels: 4800 }];

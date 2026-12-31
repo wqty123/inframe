@@ -91,7 +91,7 @@ pub(crate) fn choose_svg_route(svg: &str, gpu_available: bool) -> SvgRenderRoute
 /// Explicit kill switch / A-B lever for the Direct2D SVG path. Unset means enabled
 /// (with automatic CPU fallback); 0/false/off/no forces the resvg rasterizer.
 fn gpu_svg_env_enabled() -> bool {
-    gpu_svg_flag_enabled(std::env::var("INFRAME_DIAGRAM_GPU").ok().as_deref())
+    gpu_svg_flag_enabled(std::env::var("NEWTYPE_DIAGRAM_GPU").ok().as_deref())
 }
 
 fn gpu_svg_flag_enabled(value: Option<&str>) -> bool {

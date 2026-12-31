@@ -1,7 +1,7 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
-import type { InframeRuntime, RuntimeActionDriver } from './bridge.js';
+import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, UiEvent } from './types.js';
 import type { PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
@@ -499,7 +499,7 @@ export interface NativeMonitorTopology {
 
 /**
  * newline-delimited JSON-RPC client for the Rust `win-layer1` daemon.
- * On Windows the default path is the local named pipe `\\.\pipe\inframe-layer1-v2`.
+ * On Windows the default path is the local named pipe `\\.\pipe\newtype-layer1-v2`.
  */
 export class WindowsLayer1IpcClient implements Layer1Rpc {
   private readonly pipePath: string;
@@ -1134,13 +1134,13 @@ export async function chooseWhitespaceRect(
   gap = 8,
 ): Promise<Rect> {
   const reference = {
-    inframeVirtual: true,
+    newtypeVirtual: true,
     width: anchor.width,
     height: anchor.height,
     rect: { x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height },
   };
   const floating = {
-    inframeVirtual: true,
+    newtypeVirtual: true,
     width: size.width,
     height: size.height,
   };
@@ -1159,7 +1159,7 @@ export async function chooseWhitespaceRect(
       width: typeof element?.width === 'number' ? element.width : 0,
       height: typeof element?.height === 'number' ? element.height : 0,
     }),
-    isElement: (value) => Boolean(value && typeof value === 'object' && (value as { inframeVirtual?: boolean }).inframeVirtual),
+    isElement: (value) => Boolean(value && typeof value === 'object' && (value as { newtypeVirtual?: boolean }).newtypeVirtual),
   };
   const placements: readonly Placement[] = ['right', 'left', 'bottom', 'top'];
   const overlapArea = (rect: Rect): number => {
@@ -1592,7 +1592,7 @@ export class Layer1RuntimeConnector {
   } | null = null;
 
   constructor(
-    readonly runtime: InframeRuntime,
+    readonly runtime: NewtypeRuntime,
     readonly client: Layer1Rpc,
     private readonly options: Layer1RuntimeConnectorOptions = {},
     backgroundClient?: Layer1Rpc,
@@ -2309,7 +2309,7 @@ export class Layer1RuntimeConnector {
     if (native.inputNacks?.length) {
       this.runtime.ingestInputNacks(native.inputNacks);
       // Preemption semantics are strictly split (issue #70): physical mouse motion and
-      // wheel exist ONLY to abort input automation (inframe.act / SendInput) — they must
+      // wheel exist ONLY to abort input automation (newtype.act / SendInput) — they must
       // never cancel passive visual streaming, or a user scrolling the PDF while a
       // diagram streams in would kill the render mid-flight. Even button presses must
       // not cancel: clicking a quiz option is exactly how the user engages with streamed

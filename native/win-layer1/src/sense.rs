@@ -714,7 +714,7 @@ mod platform {
         shared: Arc<CaptureShared>,
         last_heavy_frame_ms: Option<u64>,
         last_any_frame_ms: Option<u64>,
-        // Round86 opt-in idle-CPU diagnostics (enabled with INFRAME_WGC_DIAG=1).
+        // Round86 opt-in idle-CPU diagnostics (enabled with NEWTYPE_WGC_DIAG=1).
         diag_enabled: bool,
         diag_since_ms: u64,
         diag_total: u64,
@@ -775,7 +775,7 @@ mod platform {
                 shared: ctx.flags,
                 last_heavy_frame_ms: None,
                 last_any_frame_ms: None,
-                diag_enabled: std::env::var_os("INFRAME_WGC_DIAG").is_some(),
+                diag_enabled: std::env::var_os("NEWTYPE_WGC_DIAG").is_some(),
                 diag_since_ms: now_ms(),
                 diag_total: 0, diag_heavy: 0, diag_small: 0, diag_skipped: 0,
                 diag_area_sum: 0, diag_area_max: 0, diag_dirty_count_max: 0,
@@ -1799,14 +1799,14 @@ mod platform {
             };
             // No hard-coded global hotkey grabs: Alt+Space conflicts with the Windows
             // window menu and PowerToys Run. Reserved hotkeys are strictly opt-in via
-            // INFRAME_RESERVED_HOTKEY (values: "ctrl+alt+space"; more chords can be added
+            // NEWTYPE_RESERVED_HOTKEY (values: "ctrl+alt+space"; more chords can be added
             // here when a real product requirement appears).
-            let configured = std::env::var("INFRAME_RESERVED_HOTKEY")
+            let configured = std::env::var("NEWTYPE_RESERVED_HOTKEY")
                 .map(|value| value.trim().to_ascii_lowercase())
                 .unwrap_or_default();
             let mut labels = HashMap::new();
             if configured.is_empty() || configured == "none" {
-                tracing::info!("no reserved hotkey configured (INFRAME_RESERVED_HOTKEY unset); hotkey sensing inactive");
+                tracing::info!("no reserved hotkey configured (NEWTYPE_RESERVED_HOTKEY unset); hotkey sensing inactive");
             } else {
                 let fallback_trigger =
                     HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), Code::Space);
@@ -1820,7 +1820,7 @@ mod platform {
                         }
                     }
                 } else {
-                    tracing::warn!(value = %configured, "unsupported INFRAME_RESERVED_HOTKEY chord; ignoring");
+                    tracing::warn!(value = %configured, "unsupported NEWTYPE_RESERVED_HOTKEY chord; ignoring");
                 }
                 if labels.is_empty() {
                     tracing::warn!("no reserved hotkey could be registered; continuing with hotkey sensing degraded");
@@ -1979,7 +1979,7 @@ mod platform {
     /// ROI-first UIA collection. Instead of walking the desktop tree and filtering
     /// afterwards, resolve the deepest element at the ROI center and walk only its local subtree.
     fn is_own_overlay_node(node: &UiaNode) -> bool {
-        node.class_name == "inframe.layer1.overlay"
+        node.class_name == "newtype.layer1.overlay"
     }
 
     fn collect_uia_roi(

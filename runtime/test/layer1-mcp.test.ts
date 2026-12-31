@@ -69,7 +69,7 @@ function rpcPipe(handler: RpcHandler): { clientSide: Duplex; methods: string[] }
 }
 
 const ROI_DESCRIPTOR = {
-  name: 'Local\\inframe-roi-test',
+  name: 'Local\\newtype-roi-test',
   sizeBytes: 68,
   headerBytes: 64,
   width: 8,
@@ -81,7 +81,7 @@ const ROI_DESCRIPTOR = {
 };
 
 test('EyeTrax python probe prefers a repo-adjacent venv path', () => {
-  const root = mkdtempSync(join(tmpdir(), 'inframe-python-probe-'));
+  const root = mkdtempSync(join(tmpdir(), 'newtype-python-probe-'));
   try {
     const cwd = join(root, 'repo', 'runtime');
     const venvBin = process.platform === 'win32'
@@ -98,7 +98,7 @@ test('EyeTrax python probe prefers a repo-adjacent venv path', () => {
 });
 
 test('EyeTrax python probe returns a bare PATH command instead of a fake filesystem path', () => {
-  const root = mkdtempSync(join(tmpdir(), 'inframe-python-probe-empty-'));
+  const root = mkdtempSync(join(tmpdir(), 'newtype-python-probe-empty-'));
   try {
     const probed = probeEyetraxPython(root);
     assert.equal(/[\\/]/.test(probed), false, `expected bare command, got ${probed}`);
@@ -109,11 +109,11 @@ test('EyeTrax python probe returns a bare PATH command instead of a fake filesys
 
 test('EyeTrax python availability separates explicit paths from PATH commands', () => {
   assert.equal(eyetraxPythonAvailable(process.execPath), true);
-  assert.equal(eyetraxPythonAvailable(join(tmpdir(), 'definitely-missing-inframe-python')), false);
+  assert.equal(eyetraxPythonAvailable(join(tmpdir(), 'definitely-missing-newtype-python')), false);
 });
 
 test('startup failure after gaze sidecar spawn still reaps the sidecar', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-startup-cleanup-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-startup-cleanup-'));
   const scriptPath = join(dir, 'fake-sidecar.cjs');
   writeFileSync(scriptPath, `
     process.stdin.resume();
@@ -152,10 +152,10 @@ test('startup failure after gaze sidecar spawn still reaps the sidecar', async (
     }
   });
 
-  const previousPython = process.env.INFRAME_GAZE_PYTHON;
-  const previousScript = process.env.INFRAME_GAZE_SIDECAR_SCRIPT;
-  process.env.INFRAME_GAZE_PYTHON = process.execPath;
-  process.env.INFRAME_GAZE_SIDECAR_SCRIPT = scriptPath;
+  const previousPython = process.env.NEWTYPE_GAZE_PYTHON;
+  const previousScript = process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
+  process.env.NEWTYPE_GAZE_PYTHON = process.execPath;
+  process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = scriptPath;
   // This test exercises sidecar spawn/reap, not interpreter probing: the explicit
   // process.execPath does not import eyetrax, so stub the (cached) availability
   // probe as true until the startup-failure cleanup path is verified.
@@ -182,10 +182,10 @@ test('startup failure after gaze sidecar spawn still reaps the sidecar', async (
     }, 2_500);
     assert.equal(exited, true, `sidecar pid ${trackedPid} must not survive failed MCP startup`);
   } finally {
-    if (previousPython === undefined) delete process.env.INFRAME_GAZE_PYTHON;
-    else process.env.INFRAME_GAZE_PYTHON = previousPython;
-    if (previousScript === undefined) delete process.env.INFRAME_GAZE_SIDECAR_SCRIPT;
-    else process.env.INFRAME_GAZE_SIDECAR_SCRIPT = previousScript;
+    if (previousPython === undefined) delete process.env.NEWTYPE_GAZE_PYTHON;
+    else process.env.NEWTYPE_GAZE_PYTHON = previousPython;
+    if (previousScript === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
+    else process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = previousScript;
     clientSide.destroy();
     serverSide.destroy();
     setEyetraxPythonProbeForTests(null);
@@ -208,8 +208,8 @@ test('startLayer1McpRuntime routes a spatial.portal ROI capture over the backgro
   const control = rpcPipe(handler);
   const background = rpcPipe(handler);
   const transports: Duplex[] = [control.clientSide, background.clientSide];
-  const previousSidecar = process.env.INFRAME_GAZE_SIDECAR;
-  process.env.INFRAME_GAZE_SIDECAR = '0';
+  const previousSidecar = process.env.NEWTYPE_GAZE_SIDECAR;
+  process.env.NEWTYPE_GAZE_SIDECAR = '0';
   try {
     const handle = await startLayer1McpRuntime({
       transport: 'http',
@@ -229,7 +229,7 @@ test('startLayer1McpRuntime routes a spatial.portal ROI capture over the backgro
           id: 1,
           method: 'tools/call',
           params: {
-            name: 'inframe.act',
+            name: 'newtype.act',
             arguments: {
               action: {
                 id: 'portal-routing',
@@ -258,8 +258,8 @@ test('startLayer1McpRuntime routes a spatial.portal ROI capture over the backgro
       await handle.close();
     }
   } finally {
-    if (previousSidecar === undefined) delete process.env.INFRAME_GAZE_SIDECAR;
-    else process.env.INFRAME_GAZE_SIDECAR = previousSidecar;
+    if (previousSidecar === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR;
+    else process.env.NEWTYPE_GAZE_SIDECAR = previousSidecar;
     control.clientSide.destroy();
     background.clientSide.destroy();
   }
@@ -388,7 +388,7 @@ test('EyeTrax async probe requires the package for an existing explicit python p
 });
 
 test('an unavailable EyeTrax probe disables the sidecar without failing runtime startup', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-eyetrax-missing-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-eyetrax-missing-'));
   const scriptPath = join(dir, 'fake-sidecar.cjs');
   const marker = join(dir, 'spawned');
   writeFileSync(scriptPath, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'spawned'); process.stdin.resume(); setInterval(() => {}, 1000);`);
@@ -404,10 +404,10 @@ test('an unavailable EyeTrax probe disables the sidecar without failing runtime 
   const control = rpcPipe(handler);
   const background = rpcPipe(handler);
   const transports: Duplex[] = [control.clientSide, background.clientSide];
-  const previousPython = process.env.INFRAME_GAZE_PYTHON;
-  const previousScript = process.env.INFRAME_GAZE_SIDECAR_SCRIPT;
-  process.env.INFRAME_GAZE_PYTHON = 'python-eyetrax-missing';
-  process.env.INFRAME_GAZE_SIDECAR_SCRIPT = scriptPath;
+  const previousPython = process.env.NEWTYPE_GAZE_PYTHON;
+  const previousScript = process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
+  process.env.NEWTYPE_GAZE_PYTHON = 'python-eyetrax-missing';
+  process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = scriptPath;
   setEyetraxPythonProbeForTests(async () => false);
   try {
     const handle = await startLayer1McpRuntime({
@@ -426,10 +426,10 @@ test('an unavailable EyeTrax probe disables the sidecar without failing runtime 
       await handle.close();
     }
   } finally {
-    if (previousPython === undefined) delete process.env.INFRAME_GAZE_PYTHON;
-    else process.env.INFRAME_GAZE_PYTHON = previousPython;
-    if (previousScript === undefined) delete process.env.INFRAME_GAZE_SIDECAR_SCRIPT;
-    else process.env.INFRAME_GAZE_SIDECAR_SCRIPT = previousScript;
+    if (previousPython === undefined) delete process.env.NEWTYPE_GAZE_PYTHON;
+    else process.env.NEWTYPE_GAZE_PYTHON = previousPython;
+    if (previousScript === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
+    else process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = previousScript;
     setEyetraxPythonProbeForTests(null);
     control.clientSide.destroy();
     background.clientSide.destroy();

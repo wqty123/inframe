@@ -209,6 +209,6 @@ test('BackgroundJobTracker progress sanitization keeps non-finite eta and malfor
 
 test('the universal four MCP primitives stay unchanged', () => {
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
 });

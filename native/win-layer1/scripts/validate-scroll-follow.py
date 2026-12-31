@@ -1,6 +1,6 @@
 """Real Windows validation that anchored document ink follows host scrolling.
 
-Usage: start the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1, pass a visible scrollable
+Usage: start the daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1, pass a visible scrollable
 host HWND, then run `python validate-scroll-follow.py --hwnd <hwnd>`. The script temporarily
 scrolls the host by one percent and restores the original position.
 """
@@ -47,7 +47,7 @@ def pin_below_overlay():
     deadline = time.time() + 4
     overlay = 0
     while time.time() < deadline and not overlay:
-        overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+        overlay = win32gui.FindWindow('newtype.layer1.overlay', 'newtype layer1 overlay')
         if not overlay:
             time.sleep(0.1)
     if not overlay:

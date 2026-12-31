@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AmbientDesktopTypingLauncher,
-  InframeRuntime,
+  NewtypeRuntime,
   UNIVERSAL_MCP_TOOL_NAMES,
   normalizeCitationFocusEvent,
   type AmbientDesktopLauncherEvent,
@@ -17,7 +17,7 @@ interface RuntimeUiInternals {
   uiEvents: UiEvent[];
   uiEventSeq: number;
 }
-function internals(runtime: InframeRuntime): RuntimeUiInternals {
+function internals(runtime: NewtypeRuntime): RuntimeUiInternals {
   return runtime as unknown as RuntimeUiInternals;
 }
 
@@ -37,7 +37,7 @@ function hostCitationEnvelope(overrides: Record<string, unknown> = {}): Record<s
 }
 
 test('ambient launch and citation focus gate are inert by default without allocating launcher state', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   assert.equal(runtime.ambientDesktopLauncher, null);
   assert.equal(runtime.dispatchAmbientDesktopEvent({ type: 'focus', focus: BLANK, tsMs: 1 }), null);
   assert.equal(runtime.dispatchAmbientDesktopEvent({ type: 'key', key: 'a', text: 'a', tsMs: 2 }), null);
@@ -49,13 +49,13 @@ test('ambient launch and citation focus gate are inert by default without alloca
   assert.equal(internals(runtime).uiEvents.length, 1, 'ordinary UI events still ingest');
   assert.equal(internals(runtime).uiEventSeq, 1);
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
   await runtime.stop();
 });
 
 test('valid ambient typing intent is forwarded to ingestUiEvents and reaches observe', async () => {
-  const runtime = new InframeRuntime({ ambientDesktopLauncher: true });
+  const runtime = new NewtypeRuntime({ ambientDesktopLauncher: true });
   assert.ok(runtime.ambientDesktopLauncher instanceof AmbientDesktopTypingLauncher);
   await runtime.start();
   runtime.dispatchAmbientDesktopEvent({ type: 'focus', focus: BLANK, tsMs: 100 });
@@ -91,7 +91,7 @@ test('valid ambient typing intent is forwarded to ingestUiEvents and reaches obs
 });
 
 test('ambient launcher accepts options and stays fail-closed (zero-swallow) on editable, secure, IME and malformed input', async () => {
-  const runtime = new InframeRuntime({ ambientDesktopLauncher: { maxBufferChars: 4, idleTimeoutMs: 500 } });
+  const runtime = new NewtypeRuntime({ ambientDesktopLauncher: { maxBufferChars: 4, idleTimeoutMs: 500 } });
   await runtime.start();
   let outcome = runtime.dispatchAmbientDesktopEvent({
     type: 'focus', focus: { kind: 'editable', focusKey: 'editor' }, tsMs: 1,
@@ -146,7 +146,7 @@ test('ambient launcher accepts options and stays fail-closed (zero-swallow) on e
 });
 
 test('valid citation_focus envelope passes the fail-closed gate into observe untouched', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const envelope = hostCitationEnvelope();
   runtime.ingestUiEvents([envelope as unknown as UiEvent]);
@@ -166,7 +166,7 @@ test('valid citation_focus envelope passes the fail-closed gate into observe unt
 });
 
 test('malformed or conflicting citation_focus payloads are dropped silently without pollution', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   const internal = internals(runtime);
   const invalid: unknown[] = [

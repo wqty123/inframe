@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, buildAttentionSpotlight } from '../src/index.js';
+import { NewtypeRuntime, buildAttentionSpotlight } from '../src/index.js';
 import type { FocusFrame, SceneCandidate, SpatialObject, UiEvent, VisualSample } from '../src/index.js';
 
 // Captured from the pre-Round60 attention.ts implementation. JSON.stringify keeps
@@ -132,7 +132,7 @@ test('round60 focused window spotlight order, thresholds, margins and periphery 
 
 test('round60 runtime spotlight and full viewMode projections keep their existing distinct semantics', async () => {
   const { candidates, spatialObjects, uiEvents } = largeFixture();
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     rt.ingestSceneCandidates(candidates, 0x58a1);

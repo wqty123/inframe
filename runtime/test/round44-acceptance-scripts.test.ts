@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InframeRuntime } from '../src/index.js';
+import { NewtypeRuntime } from '../src/index.js';
 
 /** Same repo-root rule as round29: walk up from this test file, never process.cwd(). */
 function repoRootFromTestFile(): string {
@@ -22,8 +22,8 @@ const scriptsDir = resolve(repoRootFromTestFile(), 'native', 'win-layer1', 'scri
 test('round44 MCP validators request the full observe view wherever they require full-view fields', () => {
   for (const name of ['validate-latency-trace-mcp.py', 'validate-spatial-editing-mcp.py']) {
     const source = readFileSync(resolve(scriptsDir, name), 'utf8');
-    const observeCalls = [...source.matchAll(/tool\(\s*['"]inframe\.observe['"]\s*,\s*\{([^}]*)\}/g)];
-    assert.ok(observeCalls.length > 0, `${name} has no inframe.observe call`);
+    const observeCalls = [...source.matchAll(/tool\(\s*['"]newtype\.observe['"]\s*,\s*\{([^}]*)\}/g)];
+    assert.ok(observeCalls.length > 0, `${name} has no newtype.observe call`);
     for (const call of observeCalls) {
       assert.match(call[1] ?? '', /['"]viewMode['"]\s*:\s*['"]full['"]/, `${name} relies on full-view fields without viewMode=full`);
     }
@@ -51,7 +51,7 @@ test('round44 zero-app-presence accepts a top-level WebView2 window only under t
 });
 
 test('round44 full observe exposes the raw spatialObjects and latencyTraces that spotlight omits', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     runtime.paint({

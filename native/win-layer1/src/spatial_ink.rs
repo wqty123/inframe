@@ -7,8 +7,8 @@
 //! v1 input delivery: keys are forwarded to the L1 host page as JSON and the page
 //! maintains the text buffers (ASCII printable + editing keys).
 //! Submit chord and activation gesture are configurable (issue #96):
-//! `INFRAME_INK_SUBMIT` = `enter` (default) | `ctrl_enter`;
-//! `INFRAME_INK_TRIGGER` = `space_on_non_editable` (default) | `double_space` |
+//! `NEWTYPE_INK_SUBMIT` = `enter` (default) | `ctrl_enter`;
+//! `NEWTYPE_INK_TRIGGER` = `space_on_non_editable` (default) | `double_space` |
 //! `alt_space` | `off`. Both are resolved on the input side and echoed in every
 //! `ink_activate` message, together with the foreground host HWND.
 //!
@@ -822,7 +822,7 @@ pub fn start_focus_watcher() {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             if let Err(err) = std::thread::Builder::new()
-                .name("inframe-focus-watch".into())
+                .name("newtype-focus-watch".into())
                 .spawn(|| unsafe { focus_watch_thread_main() })
             {
                 tracing::warn!("failed to spawn foreground focus watcher: {err}");

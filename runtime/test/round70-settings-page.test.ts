@@ -6,20 +6,20 @@ import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import test from 'node:test';
 import {
-  DEFAULT_INFRAME_HTTP_PORT,
-  DEFAULT_INFRAME_SETTINGS,
-  INFRAME_SETTINGS_ENV_KEYS,
-  INFRAME_SETTINGS_KEYS,
-  InframeRuntime,
-  InframeSettingsStore,
+  DEFAULT_NEWTYPE_HTTP_PORT,
+  DEFAULT_NEWTYPE_SETTINGS,
+  NEWTYPE_SETTINGS_ENV_KEYS,
+  NEWTYPE_SETTINGS_KEYS,
+  NewtypeRuntime,
+  NewtypeSettingsStore,
   SettingsValidationError,
-  parseInframeSettingsPatch,
-  startInframeMcpHttpServer,
+  parseNewtypeSettingsPatch,
+  startNewtypeMcpHttpServer,
   startLayer1McpRuntime,
 } from '../src/index.js';
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'inframe-settings-round70-'));
+  return mkdtempSync(join(tmpdir(), 'newtype-settings-round70-'));
 }
 
 function tempFiles(dir: string): string[] {
@@ -95,19 +95,19 @@ test('round70 settings schema validation, atomic persistence, bad-file fallback 
   const dir = tempDir();
   const filePath = join(dir, 'settings.json');
   try {
-    const store = new InframeSettingsStore({ filePath, env: {} });
+    const store = new NewtypeSettingsStore({ filePath, env: {} });
     assert.equal(store.snapshot().loadStatus, 'missing');
-    assert.deepEqual(store.snapshot().settings, { ...DEFAULT_INFRAME_SETTINGS, httpPort: DEFAULT_INFRAME_HTTP_PORT });
-    assert.deepEqual(store.snapshot().persisted, DEFAULT_INFRAME_SETTINGS);
+    assert.deepEqual(store.snapshot().settings, { ...DEFAULT_NEWTYPE_SETTINGS, httpPort: DEFAULT_NEWTYPE_HTTP_PORT });
+    assert.deepEqual(store.snapshot().persisted, DEFAULT_NEWTYPE_SETTINGS);
     assert.equal(store.snapshot().sources.gazeEnabled, 'default');
     assert.equal(store.snapshot().restartRequired, false);
 
     // Strict schema: type, enum, unknown, read-only and empty patches fail closed.
-    assert.throws(() => parseInframeSettingsPatch({ gazeEnabled: 'yes' }), SettingsValidationError);
-    assert.throws(() => parseInframeSettingsPatch({ permissionMode: 'admin' }), SettingsValidationError);
-    assert.throws(() => parseInframeSettingsPatch({ unknownField: true }), SettingsValidationError);
-    assert.throws(() => parseInframeSettingsPatch({ httpPort: 4000 }), /read-only/);
-    assert.throws(() => parseInframeSettingsPatch({}), SettingsValidationError);
+    assert.throws(() => parseNewtypeSettingsPatch({ gazeEnabled: 'yes' }), SettingsValidationError);
+    assert.throws(() => parseNewtypeSettingsPatch({ permissionMode: 'admin' }), SettingsValidationError);
+    assert.throws(() => parseNewtypeSettingsPatch({ unknownField: true }), SettingsValidationError);
+    assert.throws(() => parseNewtypeSettingsPatch({ httpPort: 4000 }), /read-only/);
+    assert.throws(() => parseNewtypeSettingsPatch({}), SettingsValidationError);
 
     const changes: Array<{ gazeEnabled: boolean; permissionMode: string; restartRequired: boolean }> = [];
     const unsubscribe = store.onChange((snapshot) => {
@@ -150,18 +150,18 @@ test('round70 settings schema validation, atomic persistence, bad-file fallback 
     // Corrupt JSON and schema-invalid files fall back to built-in defaults without rewriting.
     const badJsonPath = join(dir, 'bad-json.json');
     writeFileSync(badJsonPath, '{not json', 'utf8');
-    const badJsonStore = new InframeSettingsStore({ filePath: badJsonPath, env: {} });
+    const badJsonStore = new NewtypeSettingsStore({ filePath: badJsonPath, env: {} });
     assert.equal(badJsonStore.snapshot().loadStatus, 'invalid_fallback');
     assert.match(badJsonStore.snapshot().loadError ?? '', /invalid JSON/);
-    assert.deepEqual(badJsonStore.snapshot().settings, { ...DEFAULT_INFRAME_SETTINGS, httpPort: DEFAULT_INFRAME_HTTP_PORT });
+    assert.deepEqual(badJsonStore.snapshot().settings, { ...DEFAULT_NEWTYPE_SETTINGS, httpPort: DEFAULT_NEWTYPE_HTTP_PORT });
     assert.equal(readFileSync(badJsonPath, 'utf8'), '{not json');
 
     const badSchemaPath = join(dir, 'bad-schema.json');
-    writeFileSync(badSchemaPath, JSON.stringify({ version: 1, ...DEFAULT_INFRAME_SETTINGS, permissionMode: 'root', extra: true }), 'utf8');
-    const badSchemaStore = new InframeSettingsStore({ filePath: badSchemaPath, env: {} });
+    writeFileSync(badSchemaPath, JSON.stringify({ version: 1, ...DEFAULT_NEWTYPE_SETTINGS, permissionMode: 'root', extra: true }), 'utf8');
+    const badSchemaStore = new NewtypeSettingsStore({ filePath: badSchemaPath, env: {} });
     assert.equal(badSchemaStore.snapshot().loadStatus, 'invalid_fallback');
     assert.match(badSchemaStore.snapshot().loadError ?? '', /invalid settings schema/);
-    assert.deepEqual(badSchemaStore.snapshot().persisted, DEFAULT_INFRAME_SETTINGS);
+    assert.deepEqual(badSchemaStore.snapshot().persisted, DEFAULT_NEWTYPE_SETTINGS);
 
     // A subsequent valid post heals the bad file atomically.
     const healed = await badJsonStore.update({ ambientMouse: false });
@@ -177,18 +177,18 @@ test('round70 environment variables act as startup defaults or explicit override
   const dir = tempDir();
   const filePath = join(dir, 'settings.json');
   try {
-    const seed = new InframeSettingsStore({ filePath, env: {} });
+    const seed = new NewtypeSettingsStore({ filePath, env: {} });
     await seed.update({ gazeEnabled: false, permissionMode: 'full_access', reflexInkEnabled: false });
 
     const env = {
-      [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '1',
-      [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: 'read_only',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientTyping]: '0',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientMouse]: 'no',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientClick]: 'yes',
-      [INFRAME_SETTINGS_ENV_KEYS.httpPort]: '41234',
+      [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '1',
+      [NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]: 'read_only',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientTyping]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientMouse]: 'no',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientClick]: 'yes',
+      [NEWTYPE_SETTINGS_ENV_KEYS.httpPort]: '41234',
     };
-    const overridden = new InframeSettingsStore({ filePath, env });
+    const overridden = new NewtypeSettingsStore({ filePath, env });
     const snap = overridden.snapshot();
     assert.equal(snap.settings.gazeEnabled, true, 'explicit env overrides persisted file');
     assert.equal(snap.settings.permissionMode, 'read_only');
@@ -203,14 +203,14 @@ test('round70 environment variables act as startup defaults or explicit override
     assert.deepEqual(new Set(snap.envOverrides), new Set(['gazeEnabled', 'permissionMode', 'ambientTyping', 'ambientMouse', 'ambientClick']));
     assert.equal(snap.persisted.gazeEnabled, false, 'env override does not rewrite persisted baseline');
 
-    const defaultsOnly = new InframeSettingsStore({ filePath, env, envPriority: 'default' });
+    const defaultsOnly = new NewtypeSettingsStore({ filePath, env, envPriority: 'default' });
     assert.equal(defaultsOnly.snapshot().settings.gazeEnabled, false, 'envPriority=default lets file win');
     assert.equal(defaultsOnly.snapshot().settings.permissionMode, 'full_access');
     assert.equal(defaultsOnly.snapshot().envOverrides.length, 0);
 
-    const noFile = new InframeSettingsStore({
+    const noFile = new NewtypeSettingsStore({
       filePath: join(dir, 'missing.json'),
-      env: { [INFRAME_SETTINGS_ENV_KEYS.reflexInkEnabled]: '0', [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '1' },
+      env: { [NEWTYPE_SETTINGS_ENV_KEYS.reflexInkEnabled]: '0', [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '1' },
     });
     assert.equal(noFile.snapshot().loadStatus, 'missing');
     assert.equal(noFile.snapshot().settings.reflexInkEnabled, false, 'env supplies initial default when no file exists');
@@ -224,15 +224,15 @@ test('round70 environment variables act as startup defaults or explicit override
 test('round70 loopback settings page/API security, persistence and MCP four-tool invariant', async () => {
   const dir = tempDir();
   const filePath = join(dir, 'settings.json');
-  const store = new InframeSettingsStore({ filePath, env: {} });
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt, {
+  const store = new NewtypeSettingsStore({ filePath, env: {} });
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt, {
     settingsStore: store,
     getSettingsRuntimeStatus: () => ({
       daemon: { state: 'ACTIVE', health: 'active', detail: 'round70 test' },
       activeOverlays: 3,
       activeOverlaysSampledAt: 1_234,
-      recentSla: [{ tool: 'inframe.observe', startedAt: 100, elapsedMs: 12.5, withinLocalSla: true, withinHardSla: true }],
+      recentSla: [{ tool: 'newtype.observe', startedAt: 100, elapsedMs: 12.5, withinLocalSla: true, withinHardSla: true }],
     }),
   });
   const base = `http://127.0.0.1:${handle.port}`;
@@ -245,7 +245,7 @@ test('round70 loopback settings page/API security, persistence and MCP four-tool
     assert.match(page.headers.get('content-type') ?? '', /text\/html/);
     assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'none'/);
     const html = await page.text();
-    assert.match(html, /inframe 设置/);
+    assert.match(html, /newtype 设置/);
     assert.match(html, /gazeEnabled/);
     assert.match(html, /复制配置/);
     assert.match(html, /Active overlay/);
@@ -257,13 +257,13 @@ test('round70 loopback settings page/API security, persistence and MCP four-tool
     assert.match(initial.headers.get('content-type') ?? '', /application\/json/);
     const initialJson = await initial.json() as any;
     assert.equal(initialJson.ok, true);
-    assert.deepEqual(initialJson.settings, { ...DEFAULT_INFRAME_SETTINGS, httpPort: handle.port });
+    assert.deepEqual(initialJson.settings, { ...DEFAULT_NEWTYPE_SETTINGS, httpPort: handle.port });
     assert.equal(initialJson.loadStatus, 'missing');
     assert.equal(initialJson.restartRequired, false);
     assert.equal(initialJson.mcp.endpoint, handle.url);
     assert.equal(initialJson.mcp.auth.mode, 'loopback-only');
     assert.equal(initialJson.mcp.auth.tokenRequired, false);
-    assert.equal(initialJson.mcp.clientConfig.mcpServers.inframe.url, handle.url);
+    assert.equal(initialJson.mcp.clientConfig.mcpServers.newtype.url, handle.url);
     assert.equal(initialJson.readOnly.httpPort.value, handle.port);
     assert.equal(initialJson.status.daemon.health, 'active');
     assert.equal(initialJson.status.activeOverlays, 3);
@@ -354,7 +354,7 @@ test('round70 loopback settings page/API security, persistence and MCP four-tool
     const list = await postMcp(handle.url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     assert.equal(list.res.status, 200);
     assert.deepEqual(list.json.result.tools.map((tool: { name: string }) => tool.name), [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
   } finally {
     await handle.close();
@@ -364,7 +364,7 @@ test('round70 loopback settings page/API security, persistence and MCP four-tool
 
 test('round70 persisted settings feed Layer1 runtime startup and settings URL', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
   await store.update({ gazeEnabled: false, reflexInkEnabled: false, permissionMode: 'read_only' });
   const rpcHandler = (method: string): unknown => {
     if (method === 'layer1.ai.status') {
@@ -378,8 +378,8 @@ test('round70 persisted settings feed Layer1 runtime startup and settings URL', 
   const control = rpcPipe(rpcHandler);
   const background = rpcPipe(rpcHandler);
   const transports: Duplex[] = [control, background];
-  const previousSidecar = process.env.INFRAME_GAZE_SIDECAR;
-  process.env.INFRAME_GAZE_SIDECAR = '0';
+  const previousSidecar = process.env.NEWTYPE_GAZE_SIDECAR;
+  process.env.NEWTYPE_GAZE_SIDECAR = '0';
   let handle: Awaited<ReturnType<typeof startLayer1McpRuntime>> | undefined;
   try {
     handle = await startLayer1McpRuntime({
@@ -407,8 +407,8 @@ test('round70 persisted settings feed Layer1 runtime startup and settings URL', 
     assert.equal(Array.isArray(payload.status.recentSla), true);
   } finally {
     if (handle) await handle.close();
-    if (previousSidecar === undefined) delete process.env.INFRAME_GAZE_SIDECAR;
-    else process.env.INFRAME_GAZE_SIDECAR = previousSidecar;
+    if (previousSidecar === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR;
+    else process.env.NEWTYPE_GAZE_SIDECAR = previousSidecar;
     control.destroy();
     background.destroy();
     rmSync(dir, { recursive: true, force: true });

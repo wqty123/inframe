@@ -1,4 +1,4 @@
-# Newtype (inframe)
+# Newtype
 
 **面向 PA（Personal Agent）的通用 OS 层语义介入基底（universal OS-level semantic interposition substrate）与全桌面环境式多模态接口（ambient multimodal interface）。**
 
@@ -6,7 +6,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 文档阅读、图解、表格、测验、原地翻译、游戏辅助等场景只作为验证通用原语的 **testbeds**，不是产品边界；不同场景必须从同一组原语自然涌现，不新增场景特化 hack。
 
-当前仓库与包名仍为 `inframe`（品牌重命名规划见 [#126](https://github.com/wqty123/inframe/issues/126)，将以独立改名 PR 执行；GitHub 仓库 slug 的远端改名需用户最终确认）。
+当前品牌标识、npm 包名与运行标识已迁移为 **Newtype** / `newtype`（改名追踪见 [#126](https://github.com/wqty123/inframe/issues/126)；GitHub 仓库 slug 仍是 `wqty123/inframe`，远端改名需用户最终确认）。旧名兼容与迁移步骤见 [`docs/MIGRATION-126.md`](docs/MIGRATION-126.md)。
 
 ---
 
@@ -14,10 +14,10 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 | MCP 原语 | 职责 |
 |---|---|
-| `inframe.observe` | 返回统一注意力快照：指针/眼动焦点、ROI 截屏、UIA/OCR/文档文本、语音/打字/空间墨迹事件、EVS 指代、局部预热上下文与 `sinceRev` 增量摘要 |
-| `inframe.paint` | 在屏幕坐标或锚定宿主窗口 `hwnd` 上渲染、流式更新（`begin/delta/ready/cancelled`）或清除无焦点覆盖层；随前台、遮挡、移动、最小化自动裁剪 |
-| `inframe.act` | 执行通用可逆 OS 原语（指针/键盘、UI/文件、系统 API、受控 Child Session 分支），受宿主侧权限策略、物理输入抢占（`input.nack`）与 LIFO 回滚约束 |
-| `inframe.recall` | 查询本地 SQLite 时空记忆（WAL + FTS5 + `EXCLUSIVE` 锁）、Spatial LayerFS 分支/提交/历史 blob 与紧凑预热上下文 |
+| `newtype.observe` | 返回统一注意力快照：指针/眼动焦点、ROI 截屏、UIA/OCR/文档文本、语音/打字/空间墨迹事件、EVS 指代、局部预热上下文与 `sinceRev` 增量摘要 |
+| `newtype.paint` | 在屏幕坐标或锚定宿主窗口 `hwnd` 上渲染、流式更新（`begin/delta/ready/cancelled`）或清除无焦点覆盖层；随前台、遮挡、移动、最小化自动裁剪 |
+| `newtype.act` | 执行通用可逆 OS 原语（指针/键盘、UI/文件、系统 API、受控 Child Session 分支），受宿主侧权限策略、物理输入抢占（`input.nack`）与 LIFO 回滚约束 |
+| `newtype.recall` | 查询本地 SQLite 时空记忆（WAL + FTS5 + `EXCLUSIVE` 锁）、Spatial LayerFS 分支/提交/历史 blob 与紧凑预热上下文 |
 
 ### 六条工程硬门禁
 
@@ -38,9 +38,9 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 #### 1. 通用 MCP 桥接与传输层
 - **4 个通用原语 + `stdio` / Streamable HTTP 双传输**：`runtime/src/layer1-mcp-main.ts`、`runtime/src/layer1-mcp.ts`、`runtime/src/mcp-transport.ts`。
-  - 默认 HTTP 地址：`http://127.0.0.1:39271/mcp`（可通过 `--port` / `INFRAME_MCP_PORT` 修改），`--stdio` 启用 stdio 模式（stdin 断开自动回收，避免僵尸进程）。
-  - 权限模式：`read_only`、`confirm_writes`（默认）、`full_access`（`--permission-mode` / `INFRAME_PERMISSION_MODE`）。
-  - 支持 `INFRAME_MCP_RESULT_FORMAT=structured` 切换结构化输出（默认 `dual` 兼容模式），`observe` schema 缓存与 `localSlaObservations` 有界诊断环（容量 32）。
+  - 默认 HTTP 地址：`http://127.0.0.1:39271/mcp`（可通过 `--port` / `NEWTYPE_MCP_PORT` 修改），`--stdio` 启用 stdio 模式（stdin 断开自动回收，避免僵尸进程）。
+  - 权限模式：`read_only`、`confirm_writes`（默认）、`full_access`（`--permission-mode` / `NEWTYPE_PERMISSION_MODE`）。
+  - 支持 `NEWTYPE_MCP_RESULT_FORMAT=structured` 切换结构化输出（默认 `dual` 兼容模式），`observe` schema 缓存与 `localSlaObservations` 有界诊断环（容量 32）。
 - **ACP 托管与子进程生命周期**：`runtime/src/acp.ts` 接入 `win-layer1` Job Object，监听与会话清理已收敛（测试：`runtime/test/acp.test.ts`、`runtime/test/round43-acp-hygiene.test.ts`）。
 
 #### 2. 多模态输入底座（随手打字、眼动、鼠标点击、语音、墨迹、上下文）
@@ -53,7 +53,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 #### 3. 合成覆盖层、文档解析与执行/记忆闭环
 - **Win32 覆盖层与合成管线**：`native/win-layer1/src/overlay.rs`、`overlay_d2d.rs`、`overlay_dcomp.rs`、`text_format_cache.rs`、`webview2_layer.rs`、`native/win-layer1/assets/l1-host/`（vendored DOMPurify 3.2.4 / KaTeX 0.16.47 / mermaid 11.17.2），包含预分类 outbox 与关键消息 Treiber 无锁回退栈（PR `#191`）、DComp VirtualSurface Shadow 观察（PR `#193`/`#199`）及显式 opt-in 的 VirtualTile Active fail-open 接缝（PR `#202`）。
-- **PDF 文本提取**：`native/win-layer1/src/document.rs`、`document_text.rs` 默认启用 `pdfium` feature（运行时动态加载 `pdfium.dll` / `INFRAME_PDFIUM_LIBRARY`），缺失或打开失败时自动回退至纯 Rust `lopdf`，可通过 `INFRAME_PDF_ENGINE=lopdf` 显式切换（PR `#194`）。
+- **PDF 文本提取**：`native/win-layer1/src/document.rs`、`document_text.rs` 默认启用 `pdfium` feature（运行时动态加载 `pdfium.dll` / `NEWTYPE_PDFIUM_LIBRARY`），缺失或打开失败时自动回退至纯 Rust `lopdf`，可通过 `NEWTYPE_PDF_ENGINE=lopdf` 显式切换（PR `#194`）。
 - **流式绘制与状态去重**：`runtime/src/bridge.ts`、`overlay.ts`、`trace.ts`、`sla-budget.ts` 实现 `observe` 流式规范化摘要（PR `#185`）、字段变更预过滤与 profile（PR `#201`/`#206`）、overlay 哈希去重与惰性句柄构建（PR `#214`）及可复现基准脚本 `runtime/scripts/bench-observe-tail.mjs`（PR `#204`）。
 - **生产接线模块（PR `#311`–`#314`）**：`runtime/src/semantic-pipe.ts`（Round73 正式接线）、`runtime/src/transform-interlayer.ts`、`runtime/src/consistency-lens.ts` 与 `runtime/src/language-policy.ts` 均已在 `runtime/src/index.ts` 与主运行时完成生产接线（不再标记为 `@experimental`）。顶层 MCP 仍仅暴露 4 个通用原语。
 - **可执行回滚与时空记忆**：`runtime/src/executor.ts`（`confirm_writes` + `input.nack` 拒提 + 车道空闲回收）、`ledger.ts`（SQLite WAL + FTS5 + `EXCLUSIVE` 锁）、`spatial.ts`、`spatial-layerfs.ts`（内容寻址分支/历史 blob）、`spatial-patch.ts`、`live-surface-state.ts`、`sqlite-startup.ts`。
@@ -70,12 +70,21 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ### B. 需显式开启（opt-in）的能力
 
-> #237/#156 生产接线：`ambient-desktop-launcher.ts`（`ambientTyping` 设置按需构造/热切换；启动和热生效经 `ambient-typing-wire.ts` 的校验控制面 RPC 同步原生 gate）、`file-anchor-store.ts`（`startLayer1McpRuntime` 默认在 settings 同目录创建 `file-anchors.json`；`inframe.act` 本地 `fileAnchor.*` 操作与 `observe.fileAnchor` 查询）、`developer-annotation-bundle.ts`（`InframeRuntime.developerAnnotationBuilder` + `inframe.act` 本地 `developerAnnotation.*` 操作；`commit`/`commitOnEnter` 校验后进入现有 uiEvents/ledger）。不新增 MCP 原语。
+> #237/#156 生产接线：`ambient-desktop-launcher.ts`（`ambientTyping` 设置按需构造/热切换；启动和热生效经 `ambient-typing-wire.ts` 的校验控制面 RPC 同步原生 gate）、`file-anchor-store.ts`（`startLayer1McpRuntime` 默认在 settings 同目录创建 `file-anchors.json`；`newtype.act` 本地 `fileAnchor.*` 操作与 `observe.fileAnchor` 查询）、`developer-annotation-bundle.ts`（`NewtypeRuntime.developerAnnotationBuilder` + `newtype.act` 本地 `developerAnnotation.*` 操作；`commit`/`commitOnEnter` 校验后进入现有 uiEvents/ledger）。不新增 MCP 原语。
 
+
+#### 实验性独立模块（源码已导出，但无默认生产接线）
+在 `runtime/src/index.ts` 中显式标记为 `@experimental Standalone module export`，`NewtypeRuntime` 默认不构造也不托管其生命周期：
+- `runtime/src/transform-interlayer.ts`：流式变换中间层与骨架标签缓存（PR `#210` 已补齐 `resetBuffer` 与 32 项 FIFO 缓存）。
+- `runtime/src/consistency-lens.ts`：一致性透镜与 `hoverEvidence` JSON 复用（PR `#209` 已合入，含 `round24`/`round28`/`proposal67` 单测）。
+
+> `runtime/src/semantic-pipe.ts` 已在 Round73 正式接线到生产 `NewtypeRuntime`（构造/窗口与 stop 生命周期、`paintSemanticPipe` 经 `newtype.paint` 投影、`table_edit` 回调校验；顶层 MCP 仍仅 4 个原语）。
+
+#### 需显式开启（opt-in）的能力
 - `VirtualTile` Active 合成路由（默认 Off，Shadow 为观察模式，PR `#202`）。
 - `ChildSessionBackend`（WTS 需显式 opt-in；Windows Home 需额外 `accept_unverified_sku`，且尚未完成真实 RDP 验收）。
-- `INFRAME_ACP_AGENT_COMMAND` 驱动的 ACP Agent 托管。
-- `INFRAME_OBSERVE_PROFILE=1` 分阶段延迟画像。
+- `NEWTYPE_ACP_AGENT_COMMAND` 驱动的 ACP Agent 托管。
+- `NEWTYPE_OBSERVE_PROFILE=1` 分阶段延迟画像。
 
 ---
 
@@ -91,7 +100,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 - **`HwndLifecycleBus` 统一（Proposal 68B）**：尚未将各子系统的 HWND 销毁与清理监听统一收敛到单一生命周期总线。
 - **剩余 P2 与审计池（`#89` / `#127` / `#129` / `#130`）**：包括性能/渲染后续项及历史分支高价值修复盘点。
 - **发布打包对齐**：提供与主线代码匹配的 `win-layer1.exe` 发布产物及一键安装流程。
-- **仓库与品牌改名（`#126`）**：`inframe` → `Newtype`（含 npm/Cargo 包名、Named Pipe、环境变量前缀、数据目录与文档引用），按计划放在核心收敛后统一执行。
+- **仓库与品牌改名（`#126`）**：`newtype` → `Newtype`（含 npm/Cargo 包名、Named Pipe、环境变量前缀、数据目录与文档引用），按计划放在核心收敛后统一执行。
 
 ---
 
@@ -103,12 +112,12 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 ├── plugin.manifest.json          # 插件元数据与入口声明
 ├── THIRD_PARTY_NOTICES.md        # 第三方 vendored 与动态加载依赖清单（#63）
 ├── LICENSE                       # MIT License (Copyright (c) 2026 wqty123)
-├── runtime/                      # @inframe/runtime (TypeScript, Node >= 22.5)
+├── runtime/                      # @newtype/runtime (TypeScript, Node >= 22.5)
 │   ├── src/
 │   │   ├── layer1-mcp-main.ts    # CLI 入口（--stdio / HTTP 39271 / 权限模式）
 │   │   ├── layer1-mcp.ts         # 连接 daemon、眼动 sidecar 与 MCP server
 │   │   ├── mcp-transport.ts      # 4 个通用 MCP 原语与 HTTP/stdio 传输
-│   │   ├── bridge.ts             # InframeRuntime 核心编排与摘要/去重
+│   │   ├── bridge.ts             # NewtypeRuntime 核心编排与摘要/去重
 │   │   ├── attention.ts          # 多模态注意力融合、EVS 与三圈层聚光灯
 │   │   ├── overlay.ts            # 覆盖层表面状态机
 │   │   ├── executor.ts           # 可逆动作执行器与物理抢占
@@ -182,7 +191,7 @@ npm test
 仅运行 `observe` 尾延迟离线基准（无需桌面环境）：
 
 ```bash
-npm --workspace @inframe/runtime run bench:observe-tail
+npm --workspace @newtype/runtime run bench:observe-tail
 ```
 
 ### 2. 构建 Native Windows Layer 1 守护进程
@@ -194,11 +203,11 @@ cargo test --lib --locked
 cargo build --release --locked
 ```
 
-> 若需要仅使用纯 Rust PDF 解析，可在运行时设置 `INFRAME_PDF_ENGINE=lopdf`。
+> 若需要仅使用纯 Rust PDF 解析，可在运行时设置 `NEWTYPE_PDF_ENGINE=lopdf`。
 
 ### 3. 挂载 MCP 服务
 
-先启动 `win-layer1.exe` 守护进程，再启动 `@inframe/runtime`：
+先启动 `win-layer1.exe` 守护进程，再启动 `@newtype/runtime`：
 
 - **Streamable HTTP（默认）**：监听 `http://127.0.0.1:39271/mcp`
 
@@ -213,14 +222,14 @@ cargo build --release --locked
   ```
 
 常用环境变量：
-- `INFRAME_PERMISSION_MODE`：`read_only` | `confirm_writes`（默认）| `full_access`
-- `INFRAME_MCP_PORT`：HTTP 监听端口（默认 `39271`）
-- `INFRAME_DATA_DIR`：SQLite 数据目录（默认 `~/.inframe`）
-- `INFRAME_GAZE=0` / `INFRAME_GAZE_SIDECAR=0`：禁用眼动 sidecar
-- `INFRAME_REFLEX_INK=0`：禁用自动 L0 glint / 认知提示
-- `INFRAME_MCP_RESULT_FORMAT=structured`：关闭兼容性的 `text` 副本，仅返回 `structuredContent`
-- `INFRAME_PDF_ENGINE=lopdf`：显式跳过 PDFium 动态加载
-- `INFRAME_OBSERVE_PROFILE=1`：开启 `observe` 分阶段耗时画像
+- `NEWTYPE_PERMISSION_MODE`：`read_only` | `confirm_writes`（默认）| `full_access`
+- `NEWTYPE_MCP_PORT`：HTTP 监听端口（默认 `39271`）
+- `NEWTYPE_DATA_DIR`：SQLite 数据目录（默认 `~/.newtype`）
+- `NEWTYPE_GAZE=0` / `NEWTYPE_GAZE_SIDECAR=0`：禁用眼动 sidecar
+- `NEWTYPE_REFLEX_INK=0`：禁用自动 L0 glint / 认知提示
+- `NEWTYPE_MCP_RESULT_FORMAT=structured`：关闭兼容性的 `text` 副本，仅返回 `structuredContent`
+- `NEWTYPE_PDF_ENGINE=lopdf`：显式跳过 PDFium 动态加载
+- `NEWTYPE_OBSERVE_PROFILE=1`：开启 `observe` 分阶段耗时画像
 
 ---
 

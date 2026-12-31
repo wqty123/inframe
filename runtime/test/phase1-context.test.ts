@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   buildAttentionSpotlight,
   estimateTokens,
   latestSpatialInkAnchor,
   selectSpotlightFocus,
   splitSpotlightBudget,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 import type {
   FocusFrame,
@@ -45,8 +45,8 @@ function focusFrame(overrides: Partial<FocusFrame> = {}): FocusFrame {
   };
 }
 
-async function seededRuntime(): Promise<InframeRuntime> {
-  const rt = new InframeRuntime();
+async function seededRuntime(): Promise<NewtypeRuntime> {
+  const rt = new NewtypeRuntime();
   await rt.start();
   rt.ingestSceneCandidates(CANDIDATES, HWND);
   rt.attention.ingest({ kind: 'gaze', x: 480, y: 320, confidence: 0.9, sigmaPx: 20, dwellMs: 120, ts: 980 });
@@ -74,8 +74,8 @@ function mcpRequest(id: number, method: string, params: unknown = {}) {
   return { jsonrpc: '2.0', id, method, params };
 }
 
-test('inframe.paint ack is slim: {ok,id,rev,activeCount}, monotonic rev, no overlay echo (issue #114)', async () => {
-  const rt = new InframeRuntime();
+test('newtype.paint ack is slim: {ok,id,rev,activeCount}, monotonic rev, no overlay echo (issue #114)', async () => {
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     const big = 'very long overlay content '.repeat(500);
@@ -404,11 +404,11 @@ test('estimateTokens is deterministic and CJK chars count as tokens', () => {
 });
 
 test('MCP observe/paint schemas accept the Phase 1 fields and reject invalid values', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt);
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     const painted = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'mcp-1', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'outline', content: 'mcp' } },
     }));
     assert.equal(painted.json.result.isError, undefined, JSON.stringify(painted.json.result));
@@ -420,7 +420,7 @@ test('MCP observe/paint schemas accept the Phase 1 fields and reject invalid val
     assert.equal(JSON.stringify(ack).includes('activeOverlays'), false);
 
     const observed = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.observe',
+      name: 'newtype.observe',
       arguments: { viewMode: 'spotlight', sinceRev: 0, tokenBudget: 400 },
     }));
     assert.equal(observed.json.result.isError, undefined, JSON.stringify(observed.json.result));
@@ -433,25 +433,25 @@ test('MCP observe/paint schemas accept the Phase 1 fields and reject invalid val
     assert.match((body.activeOverlays![0] as OverlayHandle).stateHash, /^[0-9a-f]{16}$/);
 
     const delta = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.observe', arguments: { viewMode: 'delta', sinceRev: body.rev },
+      name: 'newtype.observe', arguments: { viewMode: 'delta', sinceRev: body.rev },
     }));
     assert.equal(delta.json.result.isError, undefined, JSON.stringify(delta.json.result));
 
     const invalidMode = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-      name: 'inframe.observe', arguments: { viewMode: 'giant' },
+      name: 'newtype.observe', arguments: { viewMode: 'giant' },
     }));
     assert.equal(invalidMode.json.result.isError, true);
     const negativeRev = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
-      name: 'inframe.observe', arguments: { sinceRev: -1 },
+      name: 'newtype.observe', arguments: { sinceRev: -1 },
     }));
     assert.equal(negativeRev.json.result.isError, true);
     const zeroBudget = await postMcp(handle.url, mcpRequest(6, 'tools/call', {
-      name: 'inframe.observe', arguments: { tokenBudget: 0 },
+      name: 'newtype.observe', arguments: { tokenBudget: 0 },
     }));
     assert.equal(zeroBudget.json.result.isError, true);
 
     const full = await postMcp(handle.url, mcpRequest(7, 'tools/call', {
-      name: 'inframe.observe', arguments: { viewMode: 'full' },
+      name: 'newtype.observe', arguments: { viewMode: 'full' },
     }));
     assert.equal(full.json.result.isError, undefined, JSON.stringify(full.json.result));
     const fullBody = full.json.result.structuredContent as ObserveResult;

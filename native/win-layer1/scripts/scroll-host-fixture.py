@@ -79,13 +79,13 @@ cls.style = 0
 cls.lpfnWndProc = ctypes.cast(proc_ref, ctypes.c_void_p)
 cls.hInstance = hinst
 cls.hbrBackground = 6  # COLOR_WINDOW+1
-cls.lpszClassName = 'inframe.scroll.fixture'
+cls.lpszClassName = 'newtype.scroll.fixture'
 cls.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
 user32.RegisterClassW(ctypes.byref(cls))
 
-title = 'inframe scroll host fixture'
+title = 'newtype scroll host fixture'
 hwnd = user32.CreateWindowExW(
-    WS_EX_NOACTIVATE | WS_EX_TOPMOST, 'inframe.scroll.fixture', title,
+    WS_EX_NOACTIVATE | WS_EX_TOPMOST, 'newtype.scroll.fixture', title,
     WS_OVERLAPPEDWINDOW & ~WS_VISIBLE,
     900, 200, 420, 300,
     None, None, hinst, None,
@@ -110,7 +110,7 @@ if not edit:
 EM_LINESCROLL = 0x00B6
 user32.SendMessageW(edit, EM_LINESCROLL, 0, -100000)
 
-# Z-order contract: the fixture must sit directly BELOW the inframe overlay but above
+# Z-order contract: the fixture must sit directly BELOW the newtype overlay but above
 # the user's normal windows. Windows keeps topmost and non-topmost windows in separate
 # z-order bands, so a non-topmost fixture cannot actually be inserted beneath the
 # topmost overlay: it lands at the top of the normal band, still below unrelated
@@ -125,14 +125,14 @@ user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
 overlay = 0
 overlay_deadline = time.time() + 5
 while time.time() < overlay_deadline and not overlay:
-    overlay = win32gui.FindWindow('inframe.layer1.overlay', 'inframe layer1 overlay')
+    overlay = win32gui.FindWindow('newtype.layer1.overlay', 'newtype layer1 overlay')
     if not overlay:
         time.sleep(0.1)
 insert_after = overlay if overlay else win32con.HWND_TOPMOST
 win32gui.SetWindowPos(hwnd, insert_after, 900, 200, 420, 300,
                       win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
 user32.UpdateWindow(hwnd)
-hwnd_file = os.environ.get('INFRAME_SCROLL_HWND_FILE')
+hwnd_file = os.environ.get('NEWTYPE_SCROLL_HWND_FILE')
 if hwnd_file:
     Path(hwnd_file).write_text(str(hwnd))
 print(f'hwnd={hwnd}', flush=True)

@@ -1,8 +1,8 @@
 """Validate issue #67's zero-app-presence red line against the live Windows desktop.
 
-This is intentionally independent of pixels: it proves the Inframe overlay is a borderless
+This is intentionally independent of pixels: it proves the Newtype overlay is a borderless
 click-through popup with no shell chrome, no taskbar/Alt+Tab exposure, and no foreground
-focus theft, and it fails if Inframe-owned helper processes create console/OpenCV/cmd-like
+focus theft, and it fails if Newtype-owned helper processes create console/OpenCV/cmd-like
 visible windows while paint traffic is active.
 
 Run with the daemon and MCP already up (the acceptance orchestrator does this):
@@ -25,7 +25,7 @@ if _sys_dir not in sys.path:
 from pipe_client import PipeClient, install_json_excepthook
 install_json_excepthook('validate-zero-app-presence.py')
 
-OVERLAY_CLASS = 'inframe.layer1.overlay'
+OVERLAY_CLASS = 'newtype.layer1.overlay'
 
 WS_POPUP = 0x80000000
 WS_BORDER = 0x00800000
@@ -50,7 +50,7 @@ REQUIRED_OVERLAY_EX = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_
 # and SetRootVisualTarget (webview2_layer.rs), i.e. it is composited into the overlay's
 # DirectComposition visual tree instead of being a normal app control. WebView2 still
 # creates ONE top-level composition proxy window in its own msedgewebview2.exe process:
-# class Chrome_WidgetWin_1, titled "Inframe L1 Host". The embedder cannot turn that
+# class Chrome_WidgetWin_1, titled "Newtype L1 Host". The embedder cannot turn that
 # WebView2-owned window into a WS_CHILD or suppress it; the same Chrome_WidgetWin_1
 # composition proxy with ex-style 0x8280080 is reported by other composition-mode
 # hosts. (Microsoft's CreateCoreWebView2CompositionController docs only describe
@@ -64,7 +64,7 @@ REQUIRED_OVERLAY_EX = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_
 # taskbar/Alt+Tab eligibility) still fails the gate. There is no skip path.
 WEBVIEW2_PROXY_PROCESS = 'msedgewebview2.exe'
 WEBVIEW2_PROXY_CLASS = 'Chrome_WidgetWin_1'
-WEBVIEW2_PROXY_TITLE = 'Inframe L1 Host'
+WEBVIEW2_PROXY_TITLE = 'Newtype L1 Host'
 WEBVIEW2_PROXY_REQUIRED_EX = (
     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED
 )
@@ -100,7 +100,7 @@ ZERO_APP_REQUIRED_CHECKS = (
     'is_popup', 'no_shell_chrome_bits', 'required_ex_styles', 'not_appwindow',
     'overlay_window_present', 'foreground_unchanged_during_paint',
     'foreground_unchanged_after_expiry', 'no_forbidden_console_or_opencv_windows',
-    'no_new_inframe_shell_windows', 'l1_no_unexpected_top_level_webview_window',
+    'no_new_newtype_shell_windows', 'l1_no_unexpected_top_level_webview_window',
     'l1_webview2_proxy_required_ex_style', 'l1_webview2_proxy_no_appwindow',
     'l1_webview2_proxy_no_shell_chrome', 'l1_webview2_proxy_not_taskbar_alt_tab_eligible',
     'l1_child_windows_frameless', 'l1_host_frameless_css',
@@ -133,15 +133,15 @@ def process_cmdlines() -> dict:
         return {}
 
 
-def is_inframe_process(info: dict) -> bool:
+def is_newtype_process(info: dict) -> bool:
     haystack = f"{info.get('name', '')}\n{info.get('cmdline', '')}\n{info.get('exe', '')}".lower()
     return any(marker in haystack for marker in (
         'win-layer1.exe',
         'layer1-mcp',
         'eyetrax_sidecar',
         'eyetrax_calibrate',
-        'inframe-integrated',
-        '\\inframe\\',
+        'newtype-integrated',
+        '\\newtype\\',
     ))
 
 
@@ -174,7 +174,7 @@ def enum_visible_windows(processes: dict) -> list:
             'owner': owner,
             'parent': parent,
             'processName': proc.get('name', ''),
-            'inframeOwned': is_inframe_process(proc),
+            'newtypeOwned': is_newtype_process(proc),
         })
         return True
 
@@ -264,7 +264,7 @@ def is_webview2_composition_proxy(window: dict) -> bool:
     if not isinstance(window, dict):
         return False
     return (
-        bool(window.get('inframeOwned'))
+        bool(window.get('newtypeOwned'))
         and window.get('processName', '').lower() == WEBVIEW2_PROXY_PROCESS
         and window.get('className') == WEBVIEW2_PROXY_CLASS
         and window.get('title') == WEBVIEW2_PROXY_TITLE
@@ -366,7 +366,7 @@ def main() -> int:
         overlay_children = enum_child_windows(overlay['hwnd']) if overlay else []
         top_level_webview = [
             w for w in during
-            if overlay and w['hwnd'] != overlay['hwnd'] and w['inframeOwned']
+            if overlay and w['hwnd'] != overlay['hwnd'] and w['newtypeOwned']
             and ('chrome_widgetwin' in w['className'].lower()
                  or 'msedgewebview2' in w['processName'].lower()
                  or 'webview' in w['className'].lower())
@@ -392,20 +392,20 @@ def main() -> int:
             class_marker = window['className'].lower()
             title_marker = window['title'].lower()
             forbidden_class = any(marker in class_marker or marker in title_marker for marker in FORBIDDEN_WINDOW_MARKERS)
-            inframe_chrome = window['inframeOwned'] and (window['style'] & SHELL_CHROME_BITS) != 0
-            if forbidden_class or inframe_chrome:
+            newtype_chrome = window['newtypeOwned'] and (window['style'] & SHELL_CHROME_BITS) != 0
+            if forbidden_class or newtype_chrome:
                 if window['className'] == OVERLAY_CLASS:
                     continue
                 violations.append({
                     **window_public_shape(window),
-                    'reason': 'forbidden helper/console window class' if forbidden_class else 'inframe-owned window has shell chrome',
+                    'reason': 'forbidden helper/console window class' if forbidden_class else 'newtype-owned window has shell chrome',
                 })
 
         new_shell_windows = []
         for window in [*during, *after]:
             if window['hwnd'] in before_hwnds or window['className'] == OVERLAY_CLASS:
                 continue
-            if window['inframeOwned'] or any(marker in window['className'].lower() for marker in NEW_SHELL_WINDOW_MARKERS):
+            if window['newtypeOwned'] or any(marker in window['className'].lower() for marker in NEW_SHELL_WINDOW_MARKERS):
                 new_shell_windows.append(window_public_shape(window))
 
         checks = {
@@ -414,7 +414,7 @@ def main() -> int:
             'foreground_unchanged_during_paint': foreground_before == foreground_during,
             'foreground_unchanged_after_expiry': foreground_before == foreground_after,
             'no_forbidden_console_or_opencv_windows': not violations,
-            'no_new_inframe_shell_windows': not new_shell_windows,
+            'no_new_newtype_shell_windows': not new_shell_windows,
             # The WebView2-owned top-level composition proxy is architectural (see the
             # WEBVIEW2_PROXY_* comment above). It is accepted only when it is exactly the
             # Chrome_WidgetWin_1 composition proxy and satisfies the full non-activation /
@@ -460,7 +460,7 @@ def main() -> int:
                     'ICoreWebView2Environment3.CreateCoreWebView2CompositionController + '
                     'SetRootVisualTarget composites the L1 browser visual into the overlay DComp tree. '
                     'WebView2 still owns ONE top-level msedgewebview2.exe Chrome_WidgetWin_1 composition '
-                    'proxy window (title "Inframe L1 Host") that the embedder cannot make a WS_CHILD. '
+                    'proxy window (title "Newtype L1 Host") that the embedder cannot make a WS_CHILD. '
                     'It is accepted only with WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP|'
                     'WS_EX_LAYERED, without WS_EX_APPWINDOW or shell chrome, and not taskbar/Alt+Tab '
                     'eligible. Every other visible top-level WebView2 window fails the gate.'
@@ -527,7 +527,7 @@ def self_test() -> int:
         'hwnd': 1, 'pid': 2, 'title': WEBVIEW2_PROXY_TITLE, 'className': WEBVIEW2_PROXY_CLASS,
         'style': 0, 'exStyle': WEBVIEW2_PROXY_REQUIRED_EX,
         'owner': 0, 'parent': 0, 'processName': WEBVIEW2_PROXY_PROCESS,
-        'inframeOwned': True,
+        'newtypeOwned': True,
     }
     checks['validWebview2ProxyPasses'] = (
         is_webview2_composition_proxy(proxy) is True and webview2_proxy_style_failures(proxy) == []
@@ -546,7 +546,7 @@ def self_test() -> int:
         {**proxy, 'style': WS_CAPTION})
     checks['webview2ProxyWrongProcessRejected'] = is_webview2_composition_proxy({**proxy, 'processName': 'notepad.exe'}) is False
     checks['webview2ProxyWrongTitleRejected'] = is_webview2_composition_proxy({**proxy, 'title': 'other'}) is False
-    checks['webview2ProxyWrongOwnerRejected'] = is_webview2_composition_proxy({**proxy, 'inframeOwned': False}) is False
+    checks['webview2ProxyWrongOwnerRejected'] = is_webview2_composition_proxy({**proxy, 'newtypeOwned': False}) is False
 
     passed = all(value is True for value in checks.values())
     print(json.dumps({'selfTest': True, 'pass': passed, 'checks': checks}, ensure_ascii=False), flush=True)
@@ -554,7 +554,7 @@ def self_test() -> int:
 
 
 def _cli(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='InFrame zero-app-presence red-line validation')
+    parser = argparse.ArgumentParser(description='Newtype zero-app-presence red-line validation')
     parser.add_argument('--self-test', action='store_true',
                         help='run pure-memory style/gate contract checks without touching the desktop')
     args = parser.parse_args(argv)

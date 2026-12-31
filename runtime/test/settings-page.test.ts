@@ -4,7 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,7 +12,7 @@ import {
   DEFAULT_SETTINGS, PERMISSION_MODES, SETTINGS_KEYS, SettingsStore, SettingsValidationError,
   defaultSettingsPath, validateSettings, validateSettingsPatch,
 } from '../src/settings-store.js';
-import { InframeSettingsStore } from '../src/settings.js';
+import { NewtypeSettingsStore } from '../src/settings.js';
 import { settingsEnvWithCliPermissionMode } from '../src/settings-http.js';
 import { MCP_PRIMITIVES, SETTINGS_LOOPBACK_HOST, startSettingsServer } from '../src/settings-server.js';
 
@@ -46,7 +46,7 @@ test('settings store facade shares the canonical JSON source, validation, atomic
     assert.equal(raw.version, 1); assert.equal(raw.gazeEnabled, false); assert.equal(raw.permissionMode, 'read_only'); assert.equal(raw.mcpPort, 39321);
     assert.equal('gaze' in raw, false, 'canonical legacy schema remains the one on-disk shape');
     assert.deepEqual(readdirSync(join(dir, 'nested')), ['settings.json']);
-    const canonical = new InframeSettingsStore({ filePath, env: {} });
+    const canonical = new NewtypeSettingsStore({ filePath, env: {} });
     assert.equal(canonical.snapshot().settings.gazeEnabled, false); assert.equal(canonical.snapshot().mcpPort, 39321);
     assert.deepEqual(new SettingsStore({ legacyStore: canonical }).snapshot(), store.snapshot());
     off(); await store.update({ gaze: true }); assert.deepEqual(changes, [{ gaze: false, mcpPort: 39321 }]);
@@ -69,20 +69,20 @@ test('settings store facade shares the canonical JSON source, validation, atomic
     await corrupt.update({ gaze: false });
     assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).gazeEnabled, false);
     assert.equal(corrupt.loadStatus, 'loaded');
-    const customData = defaultSettingsPath({ INFRAME_DATA_DIR: join(dir, 'data') });
+    const customData = defaultSettingsPath({ NEWTYPE_DATA_DIR: join(dir, 'data') });
     assert.equal(customData, join(dir, 'data', 'settings.json'));
-    assert.ok(defaultSettingsPath({}).endsWith(join('.inframe', 'settings.json')));
+    assert.ok(defaultSettingsPath({}).endsWith(join('.newtype', 'settings.json')));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('CLI --permission-mode lock wins even with envPriority=default and is exposed honestly', async () => {
   const dir = tempDir(); const filePath = join(dir, 'settings.json');
   try {
-    const base = new InframeSettingsStore({ filePath, env: {} });
+    const base = new NewtypeSettingsStore({ filePath, env: {} });
     await base.update({ permissionMode: 'full_access' });
-    const env = settingsEnvWithCliPermissionMode({ INFRAME_PERMISSION_MODE: 'full_access' }, 'read_only');
-    assert.equal(env.INFRAME_PERMISSION_MODE, 'read_only');
-    const locked = new InframeSettingsStore({ filePath, env, envPriority: 'default' });
+    const env = settingsEnvWithCliPermissionMode({ NEWTYPE_PERMISSION_MODE: 'full_access' }, 'read_only');
+    assert.equal(env.NEWTYPE_PERMISSION_MODE, 'read_only');
+    const locked = new NewtypeSettingsStore({ filePath, env, envPriority: 'default' });
     const snap = locked.snapshot();
     assert.equal(snap.settings.permissionMode, 'read_only', 'explicit CLI lock outranks persisted full_access');
     assert.equal(snap.sources.permissionMode, 'env');
@@ -94,7 +94,7 @@ test('CLI --permission-mode lock wins even with envPriority=default and is expos
     assert.equal(updated.settings.gazeEnabled, false);
     assert.equal(called, 1, 'only unlocked gazeEnabled may be live-applied');
     assert.deepEqual(updated.cliLockedFields, ['permissionMode']);
-    const directLock = new InframeSettingsStore({ filePath, env: {}, cliPermissionMode: 'confirm_writes' });
+    const directLock = new NewtypeSettingsStore({ filePath, env: {}, cliPermissionMode: 'confirm_writes' });
     assert.equal(directLock.snapshot().settings.permissionMode, 'confirm_writes');
     assert.deepEqual(directLock.snapshot().cliLockedFields, ['permissionMode']);
     assert.throws(() => settingsEnvWithCliPermissionMode({}, 'root'), /invalid permission mode/);
@@ -111,7 +111,7 @@ test('on-demand loopback server uses the shared handler, unified page and legacy
     assert.equal(new URL(server.url).hostname, '127.0.0.1');
     const address = server.server.address(); assert.ok(address && typeof address === 'object'); assert.equal(address.address, '127.0.0.1');
     const page = await rawHttp(`${server.url}/settings`); assert.equal(page.status, 200); assert.match(String(page.headers['content-type']), /text\/html/);
-    for (const token of ['inframe 设置', 'gazeEnabled', '复制配置', 'Active overlay', 'appliedLive', 'restartRequiredFields', 'applied-live-note', 'effective-note', 'mcp-primitives', 'mcp-loopback', '已热生效', '需重启', 'MCP 原语', 'CLI locked']) assert.ok(page.body.includes(token), `missing ${token}`);
+    for (const token of ['newtype 设置', 'gazeEnabled', '复制配置', 'Active overlay', 'appliedLive', 'restartRequiredFields', 'applied-live-note', 'effective-note', 'mcp-primitives', 'mcp-loopback', '已热生效', '需重启', 'MCP 原语', 'CLI locked']) assert.ok(page.body.includes(token), `missing ${token}`);
     for (const forbidden of ['http://', 'https://', '<script src=', '@import']) assert.equal(page.body.includes(forbidden), false, forbidden);
     const root = await rawHttp(`${server.url}/`); assert.equal(root.status, 200); assert.equal(root.body, page.body);
     const initial = jsonBody(await rawHttp(`${server.url}/api/settings`));
@@ -133,7 +133,7 @@ test('on-demand loopback server uses the shared handler, unified page and legacy
     assert.equal(status.recentSlaLatencyMs, 12.5); assert.equal(status.auth.status, 'loopback-only');
     assert.equal(status.mcp.endpoint, 'http://127.0.0.1:41234/mcp');
     assert.deepEqual([...status.mcp.primitives], [...MCP_PRIMITIVES]);
-    assert.deepEqual([...MCP_PRIMITIVES], ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+    assert.deepEqual([...MCP_PRIMITIVES], ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
   } finally { await server.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -148,15 +148,15 @@ test('settings server reports provider failures and has no duplicate standalone 
 
 test('live MCP HTTP server serves the unified page plus /api/status and accepts PUT', async () => {
   const dir = tempDir();
-  const store = new InframeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt, { settingsStore: store });
+  const store = new NewtypeSettingsStore({ filePath: join(dir, 'settings.json'), env: {} });
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt, { settingsStore: store });
   const base = `http://127.0.0.1:${handle.port}`;
   try {
     const page = await fetch(handle.settingsUrl);
     assert.equal(page.status, 200);
     const html = await page.text();
-    assert.ok(html.includes('inframe 设置')); assert.ok(html.includes('CLI locked'));
+    assert.ok(html.includes('newtype 设置')); assert.ok(html.includes('CLI locked'));
     const root = await fetch(base + '/'); assert.equal(root.status, 200);
     const status = jsonBody(await rawHttp(base + '/api/status'));
     assert.equal(status.ok, true); assert.equal(typeof status.winLayer1.connected, 'boolean');
@@ -174,7 +174,7 @@ test('runtime CLI --settings launches the on-demand loopback page without daemon
   const dir = tempDir();
   const mainPath = fileURLToPath(new URL('../src/layer1-mcp-main.js', import.meta.url));
   const child = spawn(process.execPath, [mainPath, '--settings', '--settings-port', '0', '--permission-mode', 'read_only'], {
-    env: { ...process.env, INFRAME_DATA_DIR: dir, INFRAME_GAZE_SIDECAR: '0' },
+    env: { ...process.env, NEWTYPE_DATA_DIR: dir, NEWTYPE_GAZE_SIDECAR: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -184,7 +184,7 @@ test('runtime CLI --settings launches the on-demand loopback page without daemon
       timer.unref();
       child.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
-        const match = /inframe settings page \(on-demand loopback\): (\S+)/.exec(stderr);
+        const match = /newtype settings page \(on-demand loopback\): (\S+)/.exec(stderr);
         const url = match?.[1];
         if (url) { clearTimeout(timer); resolveReady(url); }
       });

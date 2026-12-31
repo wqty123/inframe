@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { SpatialSnapshotStore, compileSpatialPatch } from '../src/spatial-patch.js';
 import { TransformInterlayerSession } from '../src/transform-interlayer.js';
 import type { SpatialSnapshot } from '../src/spatial-patch.js';
@@ -13,8 +13,8 @@ function rect(x: number, y: number, width: number, height: number): Rect {
 const TITLE = rect(10, 20, 100, 40);
 const CHART = rect(200, 100, 120, 80);
 
-async function makeRuntime(): Promise<InframeRuntime> {
-  const runtime = new InframeRuntime();
+async function makeRuntime(): Promise<NewtypeRuntime> {
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   runtime.paint({ op: 'upsert', id: 'title', rect: TITLE, kind: 'text', content: 'Title' });
   runtime.paint({ op: 'upsert', id: 'chart', rect: CHART, kind: 'diagram', content: '<svg/>' });

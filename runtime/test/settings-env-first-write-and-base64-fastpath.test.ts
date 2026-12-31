@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  DEFAULT_INFRAME_SETTINGS,
-  INFRAME_SETTINGS_ENV_KEYS,
-  INFRAME_SETTINGS_VERSION,
-  InframeSettingsStore,
+  DEFAULT_NEWTYPE_SETTINGS,
+  NEWTYPE_SETTINGS_ENV_KEYS,
+  NEWTYPE_SETTINGS_VERSION,
+  NewtypeSettingsStore,
 } from '../src/settings.js';
 import {
   VISUAL_CITATION_MAX_DATA_URL_CHARS,
@@ -22,7 +22,7 @@ const PNG_BYTES = Buffer.from(PNG_DATA_URL.slice(PNG_DATA_URL.indexOf(',') + 1),
 const GIF_BYTES = Buffer.from(GIF_DATA_URL.slice(GIF_DATA_URL.indexOf(',') + 1), 'base64');
 
 function makeTempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'inframe-settings-env-first-write-'));
+  return mkdtempSync(join(tmpdir(), 'newtype-settings-env-first-write-'));
 }
 
 function base64Of(dataUrl: string): string {
@@ -31,7 +31,7 @@ function base64Of(dataUrl: string): string {
 
 // ---------------------------------------------------------------------------
 // settings.ts: first write with envPriority='default' must materialize the
-// env-derived effective defaults, not the hard-coded DEFAULT_INFRAME_SETTINGS.
+// env-derived effective defaults, not the hard-coded DEFAULT_NEWTYPE_SETTINGS.
 // ---------------------------------------------------------------------------
 
 test('first write with envPriority=default preserves unrelated env defaults and keeps restartRequired honest', async () => {
@@ -39,32 +39,32 @@ test('first write with envPriority=default preserves unrelated env defaults and 
   const filePath = join(dir, 'settings.json');
   try {
     const env: NodeJS.ProcessEnv = {
-      [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
-      [INFRAME_SETTINGS_ENV_KEYS.reflexInkEnabled]: '0',
-      [INFRAME_SETTINGS_ENV_KEYS.permissionMode]: 'read_only',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientMouse]: 'false',
+      [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.reflexInkEnabled]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]: 'read_only',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientMouse]: 'false',
     };
-    const store = new InframeSettingsStore({ filePath, env, envPriority: 'default' });
+    const store = new NewtypeSettingsStore({ filePath, env, envPriority: 'default' });
     const before = store.snapshot();
     assert.equal(before.loadStatus, 'missing');
-    assert.equal(before.settings.gazeEnabled, false, 'missing file + envPriority=default uses INFRAME_GAZE=0');
+    assert.equal(before.settings.gazeEnabled, false, 'missing file + envPriority=default uses NEWTYPE_GAZE=0');
     assert.equal(before.settings.reflexInkEnabled, false);
     assert.equal(before.settings.permissionMode, 'read_only');
     assert.equal(before.settings.ambientMouse, false);
     assert.equal(before.settings.ambientTyping, true);
     assert.equal(before.sources.gazeEnabled, 'env');
-    assert.equal(before.persisted.gazeEnabled, DEFAULT_INFRAME_SETTINGS.gazeEnabled,
+    assert.equal(before.persisted.gazeEnabled, DEFAULT_NEWTYPE_SETTINGS.gazeEnabled,
       'before the first write the missing-file snapshot still reports built-in persisted values');
     assert.equal(before.restartRequired, false);
 
     const updated = await store.update({ ambientTyping: false });
     assert.equal(updated.loadStatus, 'loaded');
-    // The bug: the first write spread DEFAULT_INFRAME_SETTINGS and reset these
+    // The bug: the first write spread DEFAULT_NEWTYPE_SETTINGS and reset these
     // untouched env defaults back to true.
-    assert.equal(updated.settings.gazeEnabled, false, 'INFRAME_GAZE=0 survives first write');
-    assert.equal(updated.settings.reflexInkEnabled, false, 'INFRAME_REFLEX_INK=0 survives first write');
-    assert.equal(updated.settings.permissionMode, 'read_only', 'INFRAME_PERMISSION_MODE survives first write');
-    assert.equal(updated.settings.ambientMouse, false, 'INFRAME_AMBIENT_MOUSE survives first write');
+    assert.equal(updated.settings.gazeEnabled, false, 'NEWTYPE_GAZE=0 survives first write');
+    assert.equal(updated.settings.reflexInkEnabled, false, 'NEWTYPE_REFLEX_INK=0 survives first write');
+    assert.equal(updated.settings.permissionMode, 'read_only', 'NEWTYPE_PERMISSION_MODE survives first write');
+    assert.equal(updated.settings.ambientMouse, false, 'NEWTYPE_AMBIENT_MOUSE survives first write');
     assert.equal(updated.settings.ambientTyping, false, 'patched key applies');
     assert.equal(updated.settings.ambientClick, true, 'unset env keeps built-in default');
     assert.deepEqual({ ...updated.persisted }, {
@@ -83,7 +83,7 @@ test('first write with envPriority=default preserves unrelated env defaults and 
     assert.deepEqual(updated.envOverrides, []);
 
     const onDisk = JSON.parse(readFileSync(filePath, 'utf8'));
-    assert.equal(onDisk.version, INFRAME_SETTINGS_VERSION);
+    assert.equal(onDisk.version, NEWTYPE_SETTINGS_VERSION);
     assert.equal(onDisk.gazeEnabled, false, 'the first persisted file keeps the env default');
     assert.equal(onDisk.reflexInkEnabled, false);
     assert.equal(onDisk.permissionMode, 'read_only');
@@ -108,10 +108,10 @@ test('first write after invalid_fallback materializes env defaults; explicit env
   try {
     writeFileSync(filePath, '{ not valid json', 'utf8');
     const env: NodeJS.ProcessEnv = {
-      [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientClick]: 'no',
+      [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientClick]: 'no',
     };
-    const store = new InframeSettingsStore({ filePath, env, envPriority: 'default' });
+    const store = new NewtypeSettingsStore({ filePath, env, envPriority: 'default' });
     const before = store.snapshot();
     assert.equal(before.loadStatus, 'invalid_fallback');
     assert.ok(before.loadError);
@@ -146,10 +146,10 @@ test('envPriority=override first write keeps env as a startup override instead o
   const filePath = join(dir, 'settings.json');
   try {
     const env: NodeJS.ProcessEnv = {
-      [INFRAME_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
-      [INFRAME_SETTINGS_ENV_KEYS.ambientClick]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.gazeEnabled]: '0',
+      [NEWTYPE_SETTINGS_ENV_KEYS.ambientClick]: '0',
     };
-    const store = new InframeSettingsStore({ filePath, env, envPriority: 'override' });
+    const store = new NewtypeSettingsStore({ filePath, env, envPriority: 'override' });
     assert.equal(store.snapshot().settings.gazeEnabled, false);
     assert.equal(store.snapshot().sources.gazeEnabled, 'env');
     const updated = await store.update({ ambientTyping: false });

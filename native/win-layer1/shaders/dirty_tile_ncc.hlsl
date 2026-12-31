@@ -1,4 +1,4 @@
-// inframe GPU 16x16 Dirty-Tile & Normalized Cross-Correlation (NCC) Compute Shader
+// newtype GPU 16x16 Dirty-Tile & Normalized Cross-Correlation (NCC) Compute Shader
 // Used by native/win-layer1 to keep 60fps scroll/zoom anchor tracking & OCR diffing
 // off the CPU (< 0.4ms per 1080p frame on integrated GPUs).
 //

@@ -1,7 +1,7 @@
-//! Inframe v2 Windows OS Layer 1 Daemon (`win-layer1`).
+//! Newtype v2 Windows OS Layer 1 Daemon (`win-layer1`).
 //!
 //! Exposes click-through overlay painting, WGC/UIA/OCR/hotkey sensing, and reversible OS
-//! actions over newline-delimited JSON-RPC on `\\.\pipe\inframe-layer1-v2`.
+//! actions over newline-delimited JSON-RPC on `\\.\pipe\newtype-layer1-v2`.
 
 // Zero-popup red line (issue #89 P0): release builds must be a GUI-subsystem
 // binary — without this, launching the daemon spawns a black console window.
@@ -10,6 +10,20 @@
 use std::sync::Arc;
 use win_layer1::ipc::{run_ipc_server, Layer1Daemon};
 use win_layer1::protocol::PIPE_NAME;
+
+/// #126 compatibility: copy legacy INFRAME_* variables to NEWTYPE_* when the new
+/// spelling is absent. The real environment is mutated before any subsystem reads it.
+fn install_legacy_env_aliases() {
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    for (key, value) in vars {
+        if let Some(suffix) = key.strip_prefix("INFRAME_") {
+            let target = format!("NEWTYPE_{suffix}");
+            if std::env::var_os(&target).is_none() {
+                std::env::set_var(target, value);
+            }
+        }
+    }
+}
 
 /// Parses `--parent-pid <pid>` / `--parent-pid=<pid>` (issue #110/#116).
 fn parse_parent_pid<I: IntoIterator<Item = String>>(args: I) -> Option<u32> {
@@ -27,6 +41,7 @@ fn parse_parent_pid<I: IntoIterator<Item = String>>(args: I) -> Option<u32> {
 
 #[tokio::main]
 async fn main() {
+    install_legacy_env_aliases();
     // DPI awareness must be process-wide before any coordinate query. The overlay thread
     // repeats this defensively, but capture/UIA/hotkey threads can start racing it, so the
     // binary entrypoint establishes PerMonitorV2 first: every Win32 rect, UIA bounding box
@@ -93,7 +108,7 @@ async fn main() {
     // while the daemon process stayed alive (the recurring dead-pipe ghost on hardware).
     let ipc_daemon = daemon.clone();
     let ipc = std::thread::Builder::new()
-        .name("inframe-ipc".into())
+        .name("newtype-ipc".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

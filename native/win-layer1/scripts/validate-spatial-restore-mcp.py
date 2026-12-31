@@ -1,6 +1,6 @@
 """End-to-end MCP + native visual validation for Spatial LayerFS rewind.
 
-Run the daemon with INFRAME_OVERLAY_CAPTURE_VISIBLE=1. The production daemon still hides
+Run the daemon with NEWTYPE_OVERLAY_CAPTURE_VISIBLE=1. The production daemon still hides
 overlay ink from capture; this diagnostic override exists solely for pixel acceptance tests.
 """
 import ctypes, json, sys, time, urllib.request, urllib.error
@@ -53,7 +53,7 @@ def center_color():
 def redish(c): return c[0] > c[2]+25
 def blueish(c): return c[2] > c[0]+25
 def paint(content,bg):
-    return tool('inframe.paint',{'op':{
+    return tool('newtype.paint',{'op':{
         'op':'upsert','id':'spatial-restore-visual','kind':'callout','content':content,
         'rect':{'x':X,'y':Y,'width':W,'height':H},'ttlMs':20000,
         'style':{'backgroundRgb':bg,'textRgb':[20,20,20]},
@@ -62,9 +62,9 @@ def paint(content,bg):
 
 rpc('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'spatial-visual-validation','version':'1'}})
 try:
-    tool('inframe.paint',{'op':{'op':'clear_all'}})
+    tool('newtype.paint',{'op':{'op':'clear_all'}})
     paint('first',[250,80,80])
-    tool('inframe.act',{'action':{'id':'commit-base','kind':'spatial.commit','summary':'commit base','irreversible':False,'payload':{'hostKey':HOST,'label':'base'}}})
+    tool('newtype.act',{'action':{'id':'commit-base','kind':'spatial.commit','summary':'commit base','irreversible':False,'payload':{'hostKey':HOST,'label':'base'}}})
     # Measure three independent ephemeral-edit rewinds and use the median. One cold
     # sample is dominated by transient desktop/HTTP scheduling noise in the full
     # acceptance suite; the UX requirement is sustained sub-100ms restoration.
@@ -74,7 +74,7 @@ try:
         time.sleep(.15)
         before=center_color()
         started=time.perf_counter()
-        details,rewind_rpc_ms=tool('inframe.act',{'action':{'id':f'rewind-visual-{trial}','kind':'spatial.rewind','summary':'rewind visual note','irreversible':False,'payload':{'hostKey':HOST,'steps':1}}})
+        details,rewind_rpc_ms=tool('newtype.act',{'action':{'id':f'rewind-visual-{trial}','kind':'spatial.rewind','summary':'rewind visual note','irreversible':False,'payload':{'hostKey':HOST,'steps':1}}})
         rewind_total_ms=(time.perf_counter()-started)*1000
         # Flip-model swapchains composite asynchronously after the RPC. Measure the
         # actual first visible restored frame instead of requiring pigment at RPC return
@@ -112,7 +112,7 @@ try:
     first=trials[0]
     result={'pass':all(checks.values()),'checks':checks,'rewindRpcMs':first['rewindRpcMs'],'rewindTotalMs':first['rewindTotalMs'],'rewindMedianMs':round(median_ms,3),'rewindTrialsMs':[trial['rewindTotalMs'] for trial in trials],'firstRedTrialsMs':[trial['firstRedMs'] for trial in trials],'colors':{'second':first['before'],'immediate':first['immediate'],'settled':first['settled']}}
 finally:
-    try: tool('inframe.paint',{'op':{'op':'clear_all'}})
+    try: tool('newtype.paint',{'op':{'op':'clear_all'}})
     except Exception: pass
 print(json.dumps(result,indent=2))
 raise SystemExit(0 if result.get('pass') else 1)

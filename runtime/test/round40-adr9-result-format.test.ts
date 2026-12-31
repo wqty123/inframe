@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, startInframeMcpHttpServer } from '../src/index.js';
+import { NewtypeRuntime, startNewtypeMcpHttpServer } from '../src/index.js';
 import { jsonToolResult, resolveMcpResultFormat } from '../src/mcp-transport.js';
 
-const ENV_KEY = 'INFRAME_MCP_RESULT_FORMAT';
+const ENV_KEY = 'NEWTYPE_MCP_RESULT_FORMAT';
 
 function restoreEnv(previous: string | undefined): void {
   if (previous === undefined) delete process.env[ENV_KEY];
@@ -37,7 +37,7 @@ function assertDualResult(result: any, expected: Record<string, unknown>): void 
   });
 }
 
-test('round40 ADR-9 jsonToolResult defaults to dual and reads INFRAME_MCP_RESULT_FORMAT per call', () => {
+test('round40 ADR-9 jsonToolResult defaults to dual and reads NEWTYPE_MCP_RESULT_FORMAT per call', () => {
   const previous = process.env[ENV_KEY];
   const value = { ok: true, rev: 7, nested: { list: [1, 'two', null], flags: [true, false] } };
   try {
@@ -77,11 +77,11 @@ test('round40 ADR-9 jsonToolResult defaults to dual and reads INFRAME_MCP_RESULT
   }
 });
 
-test('round40 ADR-9 real inframe.recall tools/call path honors dual, structured, and fallback per call', async () => {
+test('round40 ADR-9 real newtype.recall tools/call path honors dual, structured, and fallback per call', async () => {
   const previous = process.env[ENV_KEY];
   delete process.env[ENV_KEY];
-  const rt = new InframeRuntime({ permissionMode: 'full_access' });
-  const handle = await startInframeMcpHttpServer(rt);
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access' });
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     rt.ledger.append({
       ts: 1_000,
@@ -99,30 +99,30 @@ test('round40 ADR-9 real inframe.recall tools/call path honors dual, structured,
     assert.equal(expected.entries.length, 2);
 
     // Unset: backward-compatible dual text block plus structuredContent.
-    const defaultResult = await callToolResult(handle.url, 1, 'inframe.recall', { limit: 5 });
+    const defaultResult = await callToolResult(handle.url, 1, 'newtype.recall', { limit: 5 });
     assertDualResult(defaultResult, expected);
 
     // Structured: content is an empty array and structuredContent is complete/deep equal.
     process.env[ENV_KEY] = 'structured';
-    const structuredResult = await callToolResult(handle.url, 2, 'inframe.recall', { limit: 5 });
+    const structuredResult = await callToolResult(handle.url, 2, 'newtype.recall', { limit: 5 });
     assert.deepEqual(structuredResult, { content: [], structuredContent: expected });
     assert.equal(structuredResult.content.length, 0);
     assert.deepEqual(structuredResult.structuredContent, expected);
 
     // Explicit dual and invalid values must restore the exact legacy result shape.
     process.env[ENV_KEY] = 'dual';
-    assertDualResult(await callToolResult(handle.url, 3, 'inframe.recall', { limit: 5 }), expected);
+    assertDualResult(await callToolResult(handle.url, 3, 'newtype.recall', { limit: 5 }), expected);
     process.env[ENV_KEY] = 'invalid-format';
-    assertDualResult(await callToolResult(handle.url, 4, 'inframe.recall', { limit: 5 }), expected);
+    assertDualResult(await callToolResult(handle.url, 4, 'newtype.recall', { limit: 5 }), expected);
 
     // The env is sampled per call on the same live server, not cached at registration.
     process.env[ENV_KEY] = 'structured';
-    assert.deepEqual(await callToolResult(handle.url, 5, 'inframe.recall', { limit: 5 }), {
+    assert.deepEqual(await callToolResult(handle.url, 5, 'newtype.recall', { limit: 5 }), {
       content: [],
       structuredContent: expected,
     });
     delete process.env[ENV_KEY];
-    assertDualResult(await callToolResult(handle.url, 6, 'inframe.recall', { limit: 5 }), expected);
+    assertDualResult(await callToolResult(handle.url, 6, 'newtype.recall', { limit: 5 }), expected);
   } finally {
     restoreEnv(previous);
     await handle.close();

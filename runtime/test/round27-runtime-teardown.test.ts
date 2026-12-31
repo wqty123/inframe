@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
-import type { InframeRuntimeOptions } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
+import type { NewtypeRuntimeOptions } from '../src/bridge.js';
 import { ConsistencyLens } from '../src/consistency-lens.js';
 import type { ClaimRecord } from '../src/consistency-lens.js';
 import { SemanticPipeBuffer } from '../src/semantic-pipe.js';
@@ -50,7 +50,7 @@ function payload(pipeId: string, sourceHwnd: number): SemanticPipePayload {
   };
 }
 
-function closeWindow(rt: InframeRuntime, hwnd: number, tsMs = 1): void {
+function closeWindow(rt: NewtypeRuntime, hwnd: number, tsMs = 1): void {
   rt.ingestExternalWindowActivity([{ hwnd, reason: 'window_closed', tsMs }]);
 }
 
@@ -76,22 +76,22 @@ class ManualClock implements SlaClock {
 }
 
 test('round73 semanticPipe is production-owned, cleared on stop, and remains non-DI', async () => {
-  const bare = new InframeRuntime();
+  const bare = new NewtypeRuntime();
   assert.equal(Object.hasOwn(bare, 'semanticPipe'), true);
   // #237: promoted production wiring — the transform registry and consistency lens are owned.
   assert.equal(Object.hasOwn(bare, 'transformSessions'), true);
   assert.equal(Object.hasOwn(bare, 'consistencyLens'), true);
   assert.equal(bare.consistencyLens instanceof ConsistencyLens, true);
   const bareKeys = Object.keys(bare).sort();
-  const hasPipeOwner = (rt: InframeRuntime): boolean => Object.values(rt).some((value) => value instanceof SemanticPipeBuffer);
+  const hasPipeOwner = (rt: NewtypeRuntime): boolean => Object.values(rt).some((value) => value instanceof SemanticPipeBuffer);
   assert.equal(hasPipeOwner(bare), true);
   const owned = bare.semanticPipe;
   owned.write(payload('owned-pipe', B_HWND));
   assert.equal(owned.size, 1);
 
   // semanticPipe remains non-DI: direct importers cannot override the owned buffer.
-  // @ts-expect-error semanticPipe DI was removed from InframeRuntimeOptions
-  const rejectedSemanticPipe: InframeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer({ capacity: 4, ttlMs: 60_000, now: () => 0 }) };
+  // @ts-expect-error semanticPipe DI was removed from NewtypeRuntimeOptions
+  const rejectedSemanticPipe: NewtypeRuntimeOptions = { semanticPipe: new SemanticPipeBuffer({ capacity: 4, ttlMs: 60_000, now: () => 0 }) };
   void rejectedSemanticPipe;
 
   // stop() clears the runtime-owned per-session payloads while keeping the owner stable.
@@ -110,7 +110,7 @@ test('round73 semanticPipe is production-owned, cleared on stop, and remains non
 
 test('round27 semanticPipe evictHwnd only evicts the closed hwnd, preserving other payload and binding identity', () => {
   const pipe = new SemanticPipeBuffer({ capacity: 8, ttlMs: 60_000, now: () => 0 });
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   pipe.write(payload('a-pipe', A_HWND));
   const bStored = pipe.write(payload('b-pipe', B_HWND));
   const cStored = pipe.write(payload('c-pipe', B_HWND));
@@ -167,7 +167,7 @@ test('round27 stop() cancels active background jobs; module-level disposeAll/cle
     ],
   });
   const pipe = new SemanticPipeBuffer({ capacity: 8, ttlMs: 60_000, now: () => 0 });
-  const rt = new InframeRuntime({ slaBudget: { clock } });
+  const rt = new NewtypeRuntime({ slaBudget: { clock } });
   await rt.start();
 
   const shared = new SpatialSnapshotStore([snapshot('shared-card')], { maxSnapshots: 4 });
@@ -250,7 +250,7 @@ test('round27 repeated start/stop cycles do not leak runtime background-job stat
   const registry = new TransformSessionRegistry();
   const lens = new ConsistencyLens();
   const pipe = new SemanticPipeBuffer({ capacity: 4, ttlMs: 60_000, now: () => 0 });
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
 
   const seed = (suffix: string): void => {
     const store = new SpatialSnapshotStore([snapshot('card-' + suffix)], { maxSnapshots: 4 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { runActionPipeline, buildActInputSchema, actErrorCodeFromError } from '../src/mcp-transport.js';
 import type { ActionOp, PipelineStep, RuntimeActionDriver, SceneCandidate } from '../src/index.js';
 
@@ -18,7 +18,7 @@ class Recorder implements RuntimeActionDriver {
 
 const act = (id: string): ActionOp => ({ id, kind: 'keyboard.press', summary: `step ${id}`, payload: { keys: 'a' } });
 const step = (id: string, extra: Omit<PipelineStep, 'action'> = {}): PipelineStep => ({ action: act(id), ...extra });
-const activeRuntime = () => new InframeRuntime({ permissionMode: 'full_access' });
+const activeRuntime = () => new NewtypeRuntime({ permissionMode: 'full_access' });
 
 test('bounded pipeline success returns exactly {ok, completedSteps, finalRev} and runs steps in order', async () => {
   const rt = activeRuntime(); await rt.start();

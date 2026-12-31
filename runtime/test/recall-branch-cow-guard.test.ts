@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   InMemorySpatialLayerFS,
-  InframeRuntime,
+  NewtypeRuntime,
   SPATIAL_BRANCH_NAME_MAX_CHARS,
   UNIVERSAL_MCP_TOOL_NAMES,
   isValidSpatialBranchName,
@@ -147,7 +147,7 @@ test('branch() refuses an existing destination so a fork cannot clobber main or 
 });
 
 test('runtime branch/mount/rewind reject malformed names and cursors without touching the active branch or overlay', async () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint(annotated('seed', 'S'), 1000);
@@ -190,7 +190,7 @@ test('runtime branch/mount/rewind reject malformed names and cursors without tou
     assert.equal(runtime.spatialLayerFS.status(HOST, 'main')?.entries.some((entry) => entry.entryId === 'child-only'), false);
     assert.equal(runtime.spatialLayerFS.status(HOST, 'child')?.entries.some((entry) => entry.entryId === 'child-only'), true);
     assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
   } finally {
     await runtime.stop();

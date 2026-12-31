@@ -159,7 +159,7 @@ test('stdout scan limit falls back/clamps for non-finite or out-of-range maxLine
 });
 
 test('stale child stdout after stop/restart is ignored and repeated stop/start is idempotent', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-gaze-finite-edge-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-gaze-finite-edge-'));
   const scriptPath = join(dir, 'fake-sidecar.cjs');
   writeFileSync(scriptPath, "process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); setInterval(() => {}, 1000);");
   const samples: GazeSidecarSample[] = [];

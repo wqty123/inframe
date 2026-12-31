@@ -2,7 +2,7 @@
 //! per-monitor, so ROIs touching non-captured monitors are blind spots. BitBlt
 //! reads the DWM-composited virtual screen directly in exactly our paint
 //! coordinate space (physical px, virtual origin). Display affinity is
-//! respected — the overlay stays invisible unless INFRAME_OVERLAY_CAPTURE_VISIBLE.
+//! respected — the overlay stays invisible unless NEWTYPE_OVERLAY_CAPTURE_VISIBLE.
 
 pub struct BgraFrame {
     pub width: u32,

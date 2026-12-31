@@ -17,10 +17,10 @@
 //!     the same trait if pdfium's text quality proves insufficient.
 //!   * Chosen first: `pdfium-render` is enabled by default through the
 //!     `pdfium` cargo feature (dynamic libloading, so no native SDK is needed
-//!     to build). `INFRAME_PDF_ENGINE=auto` (default) probes the runtime
+//!     to build). `NEWTYPE_PDF_ENGINE=auto` (default) probes the runtime
 //!     library; absent `pdfium.dll` or a probe failure falls back to lopdf
-//!     cleanly. `INFRAME_PDF_ENGINE=lopdf` is the pure-Rust kill switch and
-//!     `INFRAME_PDFIUM_LIBRARY` overrides the DLL path. `--no-default-features`
+//!     cleanly. `NEWTYPE_PDF_ENGINE=lopdf` is the pure-Rust kill switch and
+//!     `NEWTYPE_PDFIUM_LIBRARY` overrides the DLL path. `--no-default-features`
 //!     remains a valid offline build.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -650,7 +650,7 @@ impl PdfBackend for FallbackBackend {
     }
 }
 
-/// `INFRAME_PDF_ENGINE` override for the PDF text backend.
+/// `NEWTYPE_PDF_ENGINE` override for the PDF text backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PdfEngineChoice {
     /// pdfium when this build has it and it loads, otherwise lopdf.
@@ -677,7 +677,7 @@ pub const PDF_BACKEND_UNAVAILABLE_CODE: &str = "pdf_backend_unavailable";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfBackendStatus {
-    /// `INFRAME_PDF_ENGINE` selection after default/unknown normalization.
+    /// `NEWTYPE_PDF_ENGINE` selection after default/unknown normalization.
     pub requested: String,
     /// The engine actually serving document text now: `pdfium` or `lopdf`.
     pub active: String,
@@ -755,7 +755,7 @@ fn choose_pdf_backend(
     }
 }
 
-/// Parses `INFRAME_PDF_ENGINE`: "lopdf" / "pdfium" / "auto" (case-insensitive,
+/// Parses `NEWTYPE_PDF_ENGINE`: "lopdf" / "pdfium" / "auto" (case-insensitive,
 /// surrounding whitespace ignored). Absent or unknown values mean auto so a
 /// typo never breaks text extraction.
 fn pdf_engine_choice(raw: Option<&str>) -> PdfEngineChoice {
@@ -782,7 +782,7 @@ fn selected_pdf_backend() -> &'static SelectedPdfBackend {
 /// Process-wide backend selection for builds without the pdfium feature.
 #[cfg(not(feature = "pdfium"))]
 fn select_pdf_backend() -> SelectedPdfBackend {
-    let choice = pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref());
+    let choice = pdf_engine_choice(std::env::var("NEWTYPE_PDF_ENGINE").ok().as_deref());
     let (_, mut status) = choose_pdf_backend(choice, false);
     if choice != PdfEngineChoice::Lopdf {
         status.reason = Some(format!(
@@ -802,7 +802,7 @@ fn select_pdf_backend() -> SelectedPdfBackend {
 /// document through `FallbackBackend`.
 #[cfg(feature = "pdfium")]
 fn select_pdf_backend() -> SelectedPdfBackend {
-    let choice = pdf_engine_choice(std::env::var("INFRAME_PDF_ENGINE").ok().as_deref());
+    let choice = pdf_engine_choice(std::env::var("NEWTYPE_PDF_ENGINE").ok().as_deref());
     if choice == PdfEngineChoice::Lopdf {
         let (_, status) = choose_pdf_backend(choice, false);
         return SelectedPdfBackend { backend: Box::new(LopdfBackend), status };
@@ -831,7 +831,7 @@ fn select_pdf_backend() -> SelectedPdfBackend {
     }
 }
 
-/// Process-wide selected PDF backend. The `INFRAME_PDF_ENGINE` override is
+/// Process-wide selected PDF backend. The `NEWTYPE_PDF_ENGINE` override is
 /// read once; restart the daemon to switch engines.
 fn default_pdf_backend() -> &'static dyn PdfBackend {
     selected_pdf_backend().backend.as_ref()
@@ -877,7 +877,7 @@ mod pdfium_backend {
     fn shared_pdfium() -> Result<&'static Pdfium, String> {
         static PDFIUM: OnceLock<Result<PdfiumHandle, String>> = OnceLock::new();
         match PDFIUM.get_or_init(|| {
-            let configured = std::env::var("INFRAME_PDFIUM_LIBRARY")
+            let configured = std::env::var("NEWTYPE_PDFIUM_LIBRARY")
                 .ok()
                 .filter(|path| !path.trim().is_empty());
             let bindings = match configured {
@@ -1757,7 +1757,7 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "inframe-doctext-{}-{tag}-{sequence}.pdf",
+            "newtype-doctext-{}-{tag}-{sequence}.pdf",
             std::process::id()
         ))
     }

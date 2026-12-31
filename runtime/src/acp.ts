@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { PermissionMode } from './types.js';
-import type { InframeMcpHttpServerHandle } from './bridge.js';
+import type { NewtypeMcpHttpServerHandle } from './bridge.js';
 import { isStrictLoopbackHost } from './bridge.js';
 
 /** ACP protocol version implemented by this client (Agent Client Protocol v1). */
@@ -49,7 +49,7 @@ export class AcpError extends Error {
 }
 
 /**
- * Parses INFRAME_ACP_AGENT_ARGS. A JSON string array is the canonical, lossless form
+ * Parses NEWTYPE_ACP_AGENT_ARGS. A JSON string array is the canonical, lossless form
  * (issue #117); otherwise a quote-aware shell-like split is used so quoted paths with
  * spaces survive instead of the old `.split(' ')` tearing them apart. Backslashes in
  * unquoted Windows paths stay literal unless they escape whitespace, a quote, or
@@ -62,11 +62,11 @@ export function parseAcpAgentArgs(raw: string | undefined): string[] {
     try {
       const parsed: unknown = JSON.parse(text);
       if (!Array.isArray(parsed) || !parsed.every((entry) => typeof entry === 'string')) {
-        throw new Error('INFRAME_ACP_AGENT_ARGS JSON must be an array of strings');
+        throw new Error('NEWTYPE_ACP_AGENT_ARGS JSON must be an array of strings');
       }
       return [...(parsed as string[])];
     } catch (err) {
-      if (err instanceof Error && err.message.startsWith('INFRAME_ACP_AGENT_ARGS JSON')) throw err;
+      if (err instanceof Error && err.message.startsWith('NEWTYPE_ACP_AGENT_ARGS JSON')) throw err;
       // Not valid JSON: fall through to quote-aware splitting.
     }
   }
@@ -123,7 +123,7 @@ export function parseAcpAgentArgs(raw: string | undefined): string[] {
     started = true;
     index += 1;
   }
-  if (quote) throw new Error('INFRAME_ACP_AGENT_ARGS has an unterminated quote');
+  if (quote) throw new Error('NEWTYPE_ACP_AGENT_ARGS has an unterminated quote');
   if (started) args.push(current);
   return args;
 }
@@ -715,11 +715,11 @@ export function createAcpStdioTransport(options: AcpStdioTransportOptions): AcpT
   return new AcpProcessTransport(options);
 }
 
-export function defaultInframeMcpCliPath(): string {
+export function defaultNewtypeMcpCliPath(): string {
   return fileURLToPath(new URL('./layer1-mcp-main.js', import.meta.url));
 }
 
-export interface InframeAcpMcpStdioConfigOptions {
+export interface NewtypeAcpMcpStdioConfigOptions {
   readonly command?: string;
   readonly cliPath?: string;
   readonly name?: string;
@@ -727,37 +727,37 @@ export interface InframeAcpMcpStdioConfigOptions {
   readonly permissionMode?: PermissionMode;
 }
 
-export function buildInframeAcpMcpStdioConfig(options: InframeAcpMcpStdioConfigOptions = {}): AcpMcpStdioServer {
+export function buildNewtypeAcpMcpStdioConfig(options: NewtypeAcpMcpStdioConfigOptions = {}): AcpMcpStdioServer {
   const command = options.command ?? process.execPath;
-  const cliPath = options.cliPath ?? defaultInframeMcpCliPath();
+  const cliPath = options.cliPath ?? defaultNewtypeMcpCliPath();
   if (typeof command !== 'string' || command.length === 0 || !isAbsolute(command)) {
-    throw new AcpError('ACP_INVALID_PARAMS', 'Inframe MCP stdio command must be an absolute executable path');
+    throw new AcpError('ACP_INVALID_PARAMS', 'Newtype MCP stdio command must be an absolute executable path');
   }
   if (typeof cliPath !== 'string' || cliPath.length === 0 || !isAbsolute(cliPath)) {
-    throw new AcpError('ACP_INVALID_PARAMS', 'Inframe MCP CLI path must be absolute');
+    throw new AcpError('ACP_INVALID_PARAMS', 'Newtype MCP CLI path must be absolute');
   }
   const merged: Record<string, string> = { ...(options.env ?? {}) };
-  if (merged.INFRAME_PERMISSION_MODE === undefined) {
-    merged.INFRAME_PERMISSION_MODE = options.permissionMode ?? 'confirm_writes';
+  if (merged.NEWTYPE_PERMISSION_MODE === undefined) {
+    merged.NEWTYPE_PERMISSION_MODE = options.permissionMode ?? 'confirm_writes';
   }
   const env: AcpEnvVariable[] = [];
   for (const [name, value] of Object.entries(merged)) env.push({ name, value });
   return {
-    name: options.name ?? 'inframe',
+    name: options.name ?? 'newtype',
     command,
     args: [cliPath, '--stdio'],
     env,
   };
 }
 
-export interface InframeAcpMcpHttpConfigOptions {
+export interface NewtypeAcpMcpHttpConfigOptions {
   readonly name?: string;
   readonly headers?: Readonly<Record<string, string>>;
 }
 
-export function buildInframeAcpMcpHttpConfig(
-  server: InframeMcpHttpServerHandle,
-  options: InframeAcpMcpHttpConfigOptions = {},
+export function buildNewtypeAcpMcpHttpConfig(
+  server: NewtypeMcpHttpServerHandle,
+  options: NewtypeAcpMcpHttpConfigOptions = {},
 ): AcpMcpHttpServer {
   let parsed: URL;
   try {
@@ -775,7 +775,7 @@ export function buildInframeAcpMcpHttpConfig(
   for (const [name, value] of Object.entries(options.headers ?? {})) headers.push({ name, value });
   return {
     type: 'http',
-    name: options.name ?? 'inframe',
+    name: options.name ?? 'newtype',
     url: server.url,
     headers,
   };
@@ -1228,7 +1228,7 @@ export class AcpClient {
     const request: AcpInitializeRequest = {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities,
-      clientInfo: this.options.clientInfo ?? { name: 'inframe', version: '2.0.0' },
+      clientInfo: this.options.clientInfo ?? { name: 'newtype', version: '2.0.0' },
     };
     const result = await this.request<unknown>('initialize', request);
     if (!isRecord(result) || typeof result.protocolVersion !== 'number') {

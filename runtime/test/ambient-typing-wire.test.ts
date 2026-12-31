@@ -40,7 +40,7 @@ test('ambient typing wire contract mirrors Rust PR265 method names and keeps 4 M
     assert.equal(isAmbientTypingFocusKind(value), false, String(value));
   }
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-    'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+    'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
   ]);
   assert.equal(UNIVERSAL_MCP_TOOL_NAMES.length, 4);
 });

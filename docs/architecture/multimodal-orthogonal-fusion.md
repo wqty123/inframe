@@ -2,7 +2,7 @@
 
 ## 1. The Orthogonal 3-Axis Composition Principle
 
-Every scenario in `inframe` (Scenarios A–G and future extensions) MUST decouple **how the user points**, **how the user expresses intent**, and **what action executes**. No scenario is hard-wired to a single modality.
+Every scenario in `newtype` (Scenarios A–G and future extensions) MUST decouple **how the user points**, **how the user expresses intent**, and **what action executes**. No scenario is hard-wired to a single modality.
 
 ```
 [Axis 1: Targeting / Attention]     [Axis 2: Activation / Intent]     [Axis 3: Action / Surface]
@@ -54,6 +54,6 @@ $$P(o_i \mid E_{\text{gaze}}, E_{\text{ptr}}, E_{\text{lang}}) \propto P_{\text{
    - Dispatch `(originalWallpaperPath, garmentMask, "change clothing color to purple; preserve lighting, folds, and all other pixels")` to the configured image-editing agent or local inpainting worker.
    - Render a flicker-free Layer 1 preview or apply immediately with a subtle auto-fading `"已换装 · 撤销"` micro-pill.
 4. **Non-Destructive Commit & Recall Ledger Rollback**:
-   - Save the edited image as a new file under `inframe` assets (never overwrite the user's original wallpaper file).
+   - Save the edited image as a new file under `newtype` assets (never overwrite the user's original wallpaper file).
    - Record `{ previousWallpaperPath, previousHash, newWallpaperPath, monitorId }` in the **Recall Ledger**.
    - Apply via `IDesktopWallpaper::SetWallpaper` (fallback: `SystemParametersInfoW(SPI_SETDESKWALLPAPER)`). Saying `"还是原来好看，改回去"` restores the original file immediately.

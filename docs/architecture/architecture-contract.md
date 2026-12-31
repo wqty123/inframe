@@ -1,24 +1,24 @@
-# inframe 总体架构契约与接口规范（Architecture Contract v1）
+# newtype 总体架构契约与接口规范（Architecture Contract v1）
 
-> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\inframe-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
+> **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\newtype-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
 
-本规范冻结 `inframe` 的全局分层边界、依赖方向（DAG）、错误码体系、能力协商与跨进程 IPC 契约。后续 P1–P5 所有 TypeScript 包与 Rust/C++ 原生驱动必须严格遵守本契约，**不允许跨层反向依赖或绕过接口的静默降级**。
+本规范冻结 `newtype` 的全局分层边界、依赖方向（DAG）、错误码体系、能力协商与跨进程 IPC 契约。后续 P1–P5 所有 TypeScript 包与 Rust/C++ 原生驱动必须严格遵守本契约，**不允许跨层反向依赖或绕过接口的静默降级**。
 
 ## 1. 六边形分层与依赖 DAG
 
 ```text
-Layer A: @inframe/core-types   （零依赖契约层：所有 Port、DTO、ErrorCode、IPC 信封）
+Layer A: @newtype/core-types   （零依赖契约层：所有 Port、DTO、ErrorCode、IPC 信封）
            │
 Layer B: Domain Engines        （纯逻辑与状态机，仅依赖 core-types，不碰任何 OS/DOM API）
-         ├── @inframe/attention-bus
-         ├── @inframe/trigger-router
-         ├── @inframe/anchor-tracker
-         ├── @inframe/surface-renderer
-         ├── @inframe/policy-router
-         ├── @inframe/agent-bridge
-         └── @inframe/ledger-store
+         ├── @newtype/attention-bus
+         ├── @newtype/trigger-router
+         ├── @newtype/anchor-tracker
+         ├── @newtype/surface-renderer
+         ├── @newtype/policy-router
+         ├── @newtype/agent-bridge
+         └── @newtype/ledger-store
            │
-Layer C: Orchestration         （@inframe/plugin-entry：生命周期状态机与依赖注入装配）
+Layer C: Orchestration         （@newtype/plugin-entry：生命周期状态机与依赖注入装配）
            │
 Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义的 Port）
          ├── DSH / Chromium Host Adapter（P1）
@@ -27,11 +27,11 @@ Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义�
 ```
 
 **三条硬规则**：
-1. **依赖单向性**：Layer B 彼此之间默认零耦合，只通过 `@inframe/core-types` 通信，由 `@inframe/plugin-entry` 统一编排。
+1. **依赖单向性**：Layer B 彼此之间默认零耦合，只通过 `@newtype/core-types` 通信，由 `@newtype/plugin-entry` 统一编排。
 2. **端口与适配器分离**：任何涉及 DOM、SQLite、WGC、Win32、DXGI 或云端 HTTP 的实现都必须藏在 Port 接口背后，确保全链路可在无 UI / 无 GPU 环境下做确定性单测。
-3. **显式失败（Result 契约）**：跨边界调用统一返回 `Result<T, InframeError>`，禁止吞掉异常或私自退回低深度渲染。
+3. **显式失败（Result 契约）**：跨边界调用统一返回 `Result<T, NewtypeError>`，禁止吞掉异常或私自退回低深度渲染。
 
-## 2. 统一错误码体系（`InframeErrorCode`）
+## 2. 统一错误码体系（`NewtypeErrorCode`）
 
 | 域 | 错误码 | 含义与上层处理策略 |
 |---|---|---|
@@ -43,7 +43,7 @@ Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义�
 | **Policy** | `POLICY_CONFLICT` | 多条持久 Policy 在同一作用域产生冲突，需按优先级裁决并可解释 |
 | **Policy** | `POLICY_EXCLUDE_PROTECTED` | 目标命中硬排除保护集（如 `password_field` / `editable_input`），强制跳过 |
 | **Agent** | `AGENT_ADAPTER_NOT_FOUND` / `AGENT_UPSTREAM_ERROR` | BYOK 适配器缺失或上游模型调用失败 |
-| **IPC** | `IPC_DISCONNECTED` / `IPC_TIMEOUT` | 与 `inframe-daemon` 命名管道断开或超时 |
+| **IPC** | `IPC_DISCONNECTED` / `IPC_TIMEOUT` | 与 `newtype-daemon` 命名管道断开或超时 |
 
 ## 3. 能力声明与权限租约（Lease）
 
@@ -53,6 +53,6 @@ Layer D: Host & Native Drivers （可替换适配器，实现 core-types 定义�
 
 ## 4. TypeScript Core ↔ Native Daemon IPC 规范
 
-- **传输层**：当前主线 `runtime/src/native-layer1.ts` 使用 Windows Named Pipe **`\\.\pipe\inframe-layer1-v2`**（取代历史草稿 `\\.\pipe\inframe-v1-<pid>`），每帧采用 4 字节大端长度前缀 + UTF-8 JSON-RPC 2.0 载荷。
+- **传输层**：当前主线 `runtime/src/native-layer1.ts` 使用 Windows Named Pipe **`\\.\pipe\newtype-layer1-v2`**（取代历史草稿 `\\.\pipe\inframe-v1-<pid>`），每帧采用 4 字节大端长度前缀 + UTF-8 JSON-RPC 2.0 载荷。
 - **显存零拷贝**：WGC 画面帧严禁跨进程传像素字节，仅通过 `GpuTextureRef` 传递共享句柄与 `LUID`。
 - **Schema 文件**：`native/protocol/ipc-v1.schema.json` 仍保留在仓库中作为历史/参考契约。

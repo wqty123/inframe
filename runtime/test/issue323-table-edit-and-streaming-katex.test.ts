@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as vm from 'node:vm';
-import { InframeRuntime, parseTableEditEvent, startInframeMcpHttpServer, type Rect, type UiEvent } from '../src/index.js';
+import { NewtypeRuntime, parseTableEditEvent, startNewtypeMcpHttpServer, type Rect, type UiEvent } from '../src/index.js';
 
 const HOST_URL = new URL('../../../native/win-layer1/assets/l1-host/host.js', import.meta.url);
 const hostJs = readFileSync(HOST_URL, 'utf8');
@@ -43,7 +43,7 @@ test('#323 Slice 2: actual host producer payload round-trips through runtime tab
   assert.deepEqual(Object.keys(wire.data).sort(), ['cell','editId','overlayId','previousValue','rev','source','tsMs']);
   assert.equal('rowIndex' in wire, false); assert.equal('columnIndex' in wire, false);
   const parsed = parseTableEditEvent(wire); assert.equal(parsed.ok, true);
-  const rt = new InframeRuntime(); await rt.start(); const callbacks: any[] = []; rt.onTableEdit((event) => callbacks.push(event));
+  const rt = new NewtypeRuntime(); await rt.start(); const callbacks: any[] = []; rt.onTableEdit((event) => callbacks.push(event));
   try {
     rt.paint({ op: 'upsert', id: 'tbl-323', rect: { x: 0, y: 0, width: 400, height: 120 } as Rect, kind: 'text', content: 'table',
       table: { columns: ['Name', 'Score'], rows: [['Ada', '95'], ['Bob', '88']], sortable: true, editable: true } });
@@ -72,19 +72,19 @@ async function callMcp(url: string, id: number, name: string, args: unknown): Pr
   return msg.result?.structuredContent ?? JSON.parse(msg.result?.content?.[0]?.text ?? '{}');
 }
 
-test('#323 streaming KaTeX: inframe.paint begin/delta/ready accepts deltas without repeated format and accumulates exact source', async () => {
-  const rt = new InframeRuntime(); const server = await startInframeMcpHttpServer(rt);
+test('#323 streaming KaTeX: newtype.paint begin/delta/ready accepts deltas without repeated format and accumulates exact source', async () => {
+  const rt = new NewtypeRuntime(); const server = await startNewtypeMcpHttpServer(rt);
   try {
     const rect = { x: 20, y: 30, width: 480, height: 180 };
-    const begin = await callMcp(server.url, 1, 'inframe.paint', { op: { op: 'begin', streamId: 'math-323', rect, kind: 'diagram', content: '', diagram: { format: 'katex', content: '' } } });
+    const begin = await callMcp(server.url, 1, 'newtype.paint', { op: { op: 'begin', streamId: 'math-323', rect, kind: 'diagram', content: '', diagram: { format: 'katex', content: '' } } });
     assert.equal(begin.ok, true);
     assert.equal(rt.overlay.get('math-323')?.diagram?.format, 'katex');
-    const first = await callMcp(server.url, 2, 'inframe.paint', { op: { op: 'delta', streamId: 'math-323', diagram: { contentDelta: '\\frac{' } } });
+    const first = await callMcp(server.url, 2, 'newtype.paint', { op: { op: 'delta', streamId: 'math-323', diagram: { contentDelta: '\\frac{' } } });
     assert.equal(first.ok, true);
     assert.equal(rt.overlay.get('math-323')?.diagram?.content, '\\frac{');
-    await callMcp(server.url, 3, 'inframe.paint', { op: { op: 'delta', streamId: 'math-323', diagram: { contentDelta: 'a}{b}' } } });
+    await callMcp(server.url, 3, 'newtype.paint', { op: { op: 'delta', streamId: 'math-323', diagram: { contentDelta: 'a}{b}' } } });
     assert.equal(rt.overlay.get('math-323')?.diagram?.content, '\\frac{a}{b}');
-    const ready = await callMcp(server.url, 4, 'inframe.paint', { op: { op: 'ready', streamId: 'math-323', diagram: { contentDelta: '}' } } });
+    const ready = await callMcp(server.url, 4, 'newtype.paint', { op: { op: 'ready', streamId: 'math-323', diagram: { contentDelta: '}' } } });
     assert.equal(ready.ok, true);
     const final = rt.overlay.get('math-323');
     assert.equal(final?.diagram?.format, 'katex'); assert.equal(final?.diagram?.content, '\\frac{a}{b}}');

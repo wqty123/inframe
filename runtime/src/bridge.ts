@@ -1,3 +1,4 @@
+import './env-compat.js';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createServer, type Server as NodeHttpServer } from 'node:http';
@@ -730,7 +731,7 @@ function spatialHostEventPayload(event: UiEvent): Record<string, unknown> | unde
 }
 
 /** Normalized, validated table_edit callback delivered to production subscribers. */
-export interface InframeTableEditEvent {
+export interface NewtypeTableEditEvent {
   readonly overlayId: string;
   /** Revision the host page rendered and edited against. */
   readonly rev: number;
@@ -746,7 +747,7 @@ export interface InframeTableEditEvent {
   readonly tsMs: number;
 }
 
-export type InframeTableEditListener = (event: InframeTableEditEvent) => void;
+export type NewtypeTableEditListener = (event: NewtypeTableEditEvent) => void;
 
 interface TableEditTrack {
   rev: number;
@@ -754,7 +755,7 @@ interface TableEditTrack {
   edits: Map<string, string>;
 }
 
-export interface InframeRuntimeOptions {
+export interface NewtypeRuntimeOptions {
   readonly permissionMode?: PermissionMode;
   readonly onConfirmWrite?: ConfirmWriteHandler;
   readonly ledger?: RecallLedger;
@@ -767,7 +768,7 @@ export interface InframeRuntimeOptions {
   /** Optional runtime → L1 host control-message sink; can also be set via setHostMessageSender. */
   readonly hostMessageSender?: HostMessageSender;
   /** Round17 interactive SLA: soft/hard thresholds and an injectable clock/timer seam. */
-  readonly slaBudget?: InframeRuntimeSlaBudgetOptions;
+  readonly slaBudget?: NewtypeRuntimeSlaBudgetOptions;
   /** Round55 diagnostics-only injection: count digest/canonical work without changing the wire. */
   readonly observeDigestProbe?: ObserveDigestProbe;
   /** Round61: optional sync read-only child-session state; undefined omits the observe field. */
@@ -822,7 +823,7 @@ export interface ObserveProfileTimings {
 }
 
 /** Round22: interactive SLA budget plus bounded terminal background-job retention. */
-export interface InframeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions {
+export interface NewtypeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions {
   /**
    * Maximum terminal (completed/failed/timed_out) background jobs retained for a
    * later observe acknowledgement (default 64). Oldest terminal jobs are evicted
@@ -835,10 +836,10 @@ export interface InframeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions
 export const DEFAULT_MAX_RETAINED_BACKGROUND_JOBS = 64;
 
 /**
- * Unified Inframe v2 Runtime exposing the 4 universal primitives (`observe`, `paint`,
+ * Unified Newtype v2 Runtime exposing the 4 universal primitives (`observe`, `paint`,
  * `act`, `recall`) to any Agent via MCP / ACP.
  */
-export class InframeRuntime {
+export class NewtypeRuntime {
   readonly attention = new AttentionEngine();
   readonly overlay = new OverlaySurfaceManager();
   private readonly overlayEvictionWired = (() => {
@@ -881,7 +882,7 @@ export class InframeRuntime {
   /** Round73: production-owned cross-window semantic payload buffer (issue #156). */
   readonly semanticPipe: SemanticPipeBuffer;
   private readonly tableEditTracks = new Map<string, TableEditTrack>();
-  private readonly tableEditListeners = new Set<InframeTableEditListener>();
+  private readonly tableEditListeners = new Set<NewtypeTableEditListener>();
 
   /** CoW snapshot history for the overlay list (L1 spatial edit bridge, issue #156). */
   private spatialSnapshotValue: SpatialSnapshotStore | null = null;
@@ -939,7 +940,7 @@ export class InframeRuntime {
   /** Last UIA scene snapshot for the runtime-side `showDiff` structural diff. */
   private uiaDiffSnapshot: readonly SceneCandidate[] | undefined;
 
-  constructor(options: InframeRuntimeOptions = {}) {
+  constructor(options: NewtypeRuntimeOptions = {}) {
     this.executor = new ReversibleExecutor({
       permissionMode: options.permissionMode ?? 'confirm_writes',
       onConfirmWrite: options.onConfirmWrite,
@@ -1352,10 +1353,10 @@ export class InframeRuntime {
 
   async start(): Promise<void> {
     if (this.state !== 'STOPPED') {
-      throw new Error(`Cannot start InframeRuntime from state ${this.state}`);
+      throw new Error(`Cannot start NewtypeRuntime from state ${this.state}`);
     }
     this.state = 'STARTING';
-    this.sessionToken = `inframe_${randomUUID()}`;
+    this.sessionToken = `newtype_${randomUUID()}`;
     this.state = 'ACTIVE';
   }
 
@@ -1595,7 +1596,7 @@ export class InframeRuntime {
     return this.stateRev;
   }
 
-  /** Round55: consume optional INFRAME_OBSERVE_PROFILE=1 stage timings (null when off). */
+  /** Round55: consume optional NEWTYPE_OBSERVE_PROFILE=1 stage timings (null when off). */
   takeObserveProfileTimings(): ObserveProfileTimings | null {
     const timings = this.lastObserveProfile;
     this.lastObserveProfile = null;
@@ -1656,7 +1657,7 @@ export class InframeRuntime {
 
   assertActive(): void {
     if (this.state !== 'ACTIVE') {
-      throw new Error(`InframeRuntime is not ACTIVE (current state: ${this.state})`);
+      throw new Error(`NewtypeRuntime is not ACTIVE (current state: ${this.state})`);
     }
   }
 
@@ -2270,7 +2271,7 @@ export class InframeRuntime {
       if (oldest === undefined) break;
       track.edits.delete(oldest);
     }
-    const callback: InframeTableEditEvent = {
+    const callback: NewtypeTableEditEvent = {
       overlayId: edit.overlayId,
       rev: edit.rev,
       nextRev,
@@ -2393,14 +2394,14 @@ export class InframeRuntime {
     });
   }
 
-  /** Primitive 1: `inframe.observe` */
+  /** Primitive 1: `newtype.observe` */
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
     // Hash memo is scoped to this synchronous observe: one op identity hashes at
     // most once across field digests, change detection, revs refresh and assembly.
     // Lazy allocation keeps the zero-overlay idle bench path allocation-free.
     this.overlayStateHashCache = undefined;
-    const profileEnabled = process.env.INFRAME_OBSERVE_PROFILE === '1';
+    const profileEnabled = process.env.NEWTYPE_OBSERVE_PROFILE === '1';
     this.lastObserveProfile = null;
     if (req.intent) {
       this.attention.bindUtterance(req.intent, req.spokenTs ?? nowTs);
@@ -3007,7 +3008,7 @@ export class InframeRuntime {
   }
 
   /** Subscribe to accepted §6 table_edit callbacks. Returns an unsubscribe function. */
-  onTableEdit(listener: InframeTableEditListener): () => void {
+  onTableEdit(listener: NewtypeTableEditListener): () => void {
     this.tableEditListeners.add(listener);
     return () => { this.tableEditListeners.delete(listener); };
   }
@@ -3019,7 +3020,7 @@ export class InframeRuntime {
 
   /**
    * Round73 production projection: materialize a semantic-pipe payload through
-   * primitive 2 (`inframe.paint`) as an overlay component. No new MCP tool.
+   * primitive 2 (`newtype.paint`) as an overlay component. No new MCP tool.
    */
   paintSemanticPipe(pipeId: string, options: SemanticPipeOverlayOptions = {}): PaintUpsertOp | undefined {
     this.assertActive();
@@ -3030,7 +3031,7 @@ export class InframeRuntime {
     return patch;
   }
 
-  /** Primitive 2: `inframe.paint` */
+  /** Primitive 2: `newtype.paint` */
   paint(op: PaintOp, nowTs = Date.now()): readonly PaintOp[] {
     this.applyPaint(op, nowTs);
     return this.overlay.listActive(nowTs);
@@ -3166,7 +3167,7 @@ export class InframeRuntime {
     return true;
   }
 
-  /** Primitive 3: `inframe.act`. wallpaper.inpaint is planned by the Scenario G coordinator. */
+  /** Primitive 3: `newtype.act`. wallpaper.inpaint is planned by the Scenario G coordinator. */
   async act(action: ReversibleAction, withPreview = false, nowTs = Date.now(), signal?: AbortSignal): Promise<void> {
     this.assertActive();
     if (action.op.kind === WALLPAPER_INPAINT_ACTION_KIND) {
@@ -3301,7 +3302,7 @@ export class InframeRuntime {
     });
   }
 
-  /** Primitive 4: `inframe.recall` */
+  /** Primitive 4: `newtype.recall` */
   recall(query: RecallQuery): readonly RecallEntry[] {
     this.assertActive();
     if (query.kind === 'spatial_workspace' || query.kind === 'spatial_branch') {

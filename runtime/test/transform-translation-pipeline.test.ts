@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { TransformCache, createTransformCacheKey } from '../src/transform-cache.js';
 import {
   TransformTranslationError,
@@ -254,7 +254,7 @@ test('translation pipeline maps provider failures, invalid output, timeout and c
 test('runtime translateTransformOverlay applies overlay ops end-to-end for EN->JA, reuses transform_cache, and gates policy-excluded surfaces', async () => {
   const provider = recordingProvider();
   const cache = new TransformCache();
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     languagePolicy: { id: 'runtime-en-ja', targetLanguage: 'ja', enabled: true },
     transformTranslation: { provider, cache, timeoutMs: 1000 },
   });
@@ -309,7 +309,7 @@ test('runtime translateTransformOverlay applies overlay ops end-to-end for EN->J
 
 test('runtime explicit targetLocale supports JA->EN when language policy is disabled; missing provider rolls back the overlay and fails loudly', async () => {
   const provider = recordingProvider();
-  const runtime = new InframeRuntime({ transformTranslation: { provider, cache: new TransformCache() } });
+  const runtime = new NewtypeRuntime({ transformTranslation: { provider, cache: new TransformCache() } });
   await runtime.start();
   try {
     await expectTranslationError(
@@ -328,7 +328,7 @@ test('runtime explicit targetLocale supports JA->EN when language policy is disa
     await runtime.stop();
   }
 
-  const bare = new InframeRuntime({ languagePolicy: { targetLanguage: 'ja', enabled: true } });
+  const bare = new NewtypeRuntime({ languagePolicy: { targetLanguage: 'ja', enabled: true } });
   await bare.start();
   try {
     await expectTranslationError(

@@ -84,7 +84,7 @@ test('InMemoryRecallLedger fails closed without mutation for malformed queries a
 });
 
 test('SQLite ledger rejects malformed windows/limits/text/kind without any SQLite statement', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-recall-edge-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-recall-edge-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   const ledger = await openSqliteRecallLedger(dbPath);
   try {

@@ -1,7 +1,7 @@
 {
-  "id": "inframe.screen-layer",
+  "id": "newtype.screen-layer",
   "version": "2.0.0",
-  "displayName": "inframe",
+  "displayName": "Newtype",
   "description": "Agent-agnostic Layer 1 screen companion with first-class attention input, in-place rendering, and persistent visual policies.",
   "runtime": {
     "lifecycle": "bound_to_agent",

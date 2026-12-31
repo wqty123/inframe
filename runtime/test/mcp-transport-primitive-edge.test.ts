@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   UNIVERSAL_MCP_TOOL_NAMES,
   jsonToolResult,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/index.js';
 
 interface RpcResponse {
@@ -40,11 +40,11 @@ function assertNoStackLeak(response: RpcResponse): void {
 }
 
 test('top-level tool registry is frozen at exactly the four primitives and unknown tools fail closed', async () => {
-  const expected = ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall'];
+  const expected = ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall'];
   assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], expected);
   assert.equal(Object.isFrozen(UNIVERSAL_MCP_TOOL_NAMES), true, 'universal names are locked');
-  const runtime = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(runtime);
+  const runtime = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     const list = await rawRpc(handle.url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const names = list.json.result.tools.map((tool: { name: string }) => tool.name);
@@ -53,7 +53,7 @@ test('top-level tool registry is frozen at exactly the four primitives and unkno
     assert.equal(list.json.result.tools.length, 4);
 
     let id = 2;
-    for (const name of ['inframe.delete', 'inframe.observe ', 'INF...', 'inframe.paint.extra', '__proto__']) {
+    for (const name of ['newtype.delete', 'newtype.observe ', 'INF...', 'newtype.paint.extra', '__proto__']) {
       const bad = await callTool(handle.url, id++, name, {});
       assert.equal(bad.json.error?.code, -32602, name);
       assert.match(bad.json.error.message, /not found|disabled/i, name);
@@ -63,7 +63,7 @@ test('top-level tool registry is frozen at exactly the four primitives and unkno
     assert.ok(badNameType.json.error || badNameType.json.result?.isError === true);
 
     // The transport is still healthy after rejections.
-    const ok = await callTool(handle.url, id++, 'inframe.observe', {});
+    const ok = await callTool(handle.url, id++, 'newtype.observe', {});
     assert.equal(ok.json.result.isError, undefined);
     assert.ok(ok.json.result.structuredContent);
   } finally {
@@ -72,21 +72,21 @@ test('top-level tool registry is frozen at exactly the four primitives and unkno
 });
 
 test('non-object, null or malformed arguments are strictly rejected without transport poisoning', async () => {
-  const runtime = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(runtime);
+  const runtime = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     let id = 1;
     for (const args of [null, [], 'text', 7, true]) {
-      const bad = await callTool(handle.url, id++, 'inframe.observe', args);
+      const bad = await callTool(handle.url, id++, 'newtype.observe', args);
       assert.equal(bad.json.error?.code, -32602, String(args));
       assert.match(bad.json.error.message, /Invalid tools\/call request|expected record/i, String(args));
       assertNoStackLeak(bad);
     }
-    const unknownField = await callTool(handle.url, id++, 'inframe.observe', { bogus: true });
+    const unknownField = await callTool(handle.url, id++, 'newtype.observe', { bogus: true });
     assert.equal(unknownField.json.result.isError, true);
     assert.match(unknownField.json.result.content[0].text, /Input validation error/);
 
-    const ok = await callTool(handle.url, id++, 'inframe.observe', {});
+    const ok = await callTool(handle.url, id++, 'newtype.observe', {});
     assert.equal(ok.json.result.isError, undefined);
   } finally {
     await handle.close();
@@ -94,20 +94,20 @@ test('non-object, null or malformed arguments are strictly rejected without tran
 });
 
 test('oversized strings, deeply nested payloads, invalid nowTs and malformed trace hints fail closed with no stack', async () => {
-  const runtime = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(runtime);
+  const runtime = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     let id = 1;
     const paintOp = { op: 'upsert', id: 'mcp-edge', rect: { x: 1, y: 2, width: 10, height: 10 }, kind: 'text', content: 'ok' };
 
-    const hugeContent = await callTool(handle.url, id++, 'inframe.paint', { op: { ...paintOp, content: 'x'.repeat(40_000) } });
+    const hugeContent = await callTool(handle.url, id++, 'newtype.paint', { op: { ...paintOp, content: 'x'.repeat(40_000) } });
     assert.equal(hugeContent.json.result.isError, true);
     assert.match(hugeContent.json.result.content[0].text, /Invalid input|too_big|exceeds/i);
     assertNoStackLeak(hugeContent);
 
     let deep: unknown = 'leaf';
     for (let i = 0; i < 40; i += 1) deep = [deep];
-    const deepAct = await callTool(handle.url, id++, 'inframe.act', {
+    const deepAct = await callTool(handle.url, id++, 'newtype.act', {
       action: { id: 'deep-1', kind: 'desktop_op', summary: 'deep', payload: { nested: deep } },
     });
     assert.equal(deepAct.json.result.isError, true);
@@ -115,7 +115,7 @@ test('oversized strings, deeply nested payloads, invalid nowTs and malformed tra
     assertNoStackLeak(deepAct);
 
     for (const nowTs of [-1, 1e20, 1e300]) {
-      const bad = await callTool(handle.url, id++, 'inframe.paint', { op: paintOp, nowTs });
+      const bad = await callTool(handle.url, id++, 'newtype.paint', { op: paintOp, nowTs });
       assert.equal(bad.json.result.isError, true, 'nowTs ' + nowTs);
       assertNoStackLeak(bad);
     }
@@ -125,7 +125,7 @@ test('oversized strings, deeply nested payloads, invalid nowTs and malformed tra
       { bogus: 1 }, [], 'trace',
     ];
     for (const trace of malformedTraces) {
-      const bad = await callTool(handle.url, id++, 'inframe.act', {
+      const bad = await callTool(handle.url, id++, 'newtype.act', {
         action: { id: 'trace-1', kind: 'desktop_op', summary: 'x' }, trace,
       });
       assert.equal(bad.json.result.isError, true, JSON.stringify(trace));
@@ -134,11 +134,11 @@ test('oversized strings, deeply nested payloads, invalid nowTs and malformed tra
 
     // None of the rejected calls mutated the overlay or wedged the transport.
     assert.equal(runtime.overlay.activeCount(1000), 0);
-    const ok = await callTool(handle.url, id++, 'inframe.paint', { op: paintOp });
+    const ok = await callTool(handle.url, id++, 'newtype.paint', { op: paintOp });
     assert.equal(ok.json.result.isError, undefined);
     assert.equal(ok.json.result.structuredContent.ok, true);
 
-    const recallOverlong = await callTool(handle.url, id++, 'inframe.recall', { text: 'x'.repeat(300) });
+    const recallOverlong = await callTool(handle.url, id++, 'newtype.recall', { text: 'x'.repeat(300) });
     assert.equal(recallOverlong.json.result.isError, true);
     assertNoStackLeak(recallOverlong);
   } finally {
@@ -147,16 +147,16 @@ test('oversized strings, deeply nested payloads, invalid nowTs and malformed tra
 });
 
 test('handler-thrown errors and unserializable results are reported safely without stack leakage', async () => {
-  const runtime = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(runtime);
+  const runtime = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
-    const thrown = await callTool(handle.url, 1, 'inframe.act', {
+    const thrown = await callTool(handle.url, 1, 'newtype.act', {
       action: { id: 'no-driver', kind: 'desktop_op', summary: 'x' },
     });
     assert.equal(thrown.json.result.isError, true);
     assert.match(thrown.json.result.content[0].text, /No RuntimeActionDriver/);
     assertNoStackLeak(thrown);
-    const healthy = await callTool(handle.url, 2, 'inframe.observe', {});
+    const healthy = await callTool(handle.url, 2, 'newtype.observe', {});
     assert.equal(healthy.json.result.isError, undefined);
     const list = await rawRpc(handle.url, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
     assert.equal(list.json.result.tools.length, 4);

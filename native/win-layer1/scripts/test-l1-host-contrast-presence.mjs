@@ -211,14 +211,14 @@ test('presence: state normalisation accepts active/listening/processing and fall
 });
 
 test('presence: state/config/event hooks gate the root class and data attribute', () => {
-  assert.ok(hostJs.includes("window.addEventListener('inframe-presence'"));
+  assert.ok(hostJs.includes("window.addEventListener('newtype-presence'"));
   assert.ok(hostJs.includes("root.classList.toggle('l1-presence-' + state, state === activeState);"));
   assert.ok(hostJs.includes('root.dataset.presence = activeState;'));
   assert.ok(hostJs.includes('delete root.dataset.presence;'));
   assert.ok(functionBody('setAmbientPresence').includes('normalizePresenceState(state)'));
   assert.ok(functionBody('configureAmbientPresence').includes('ambientPresenceEnabled = Boolean(options.enabled)'));
 
-  const apiStart = hostJs.indexOf('window.__inframeL1Host = {');
+  const apiStart = hostJs.indexOf('window.__newtypeL1Host = {');
   assert.ok(apiStart >= 0);
   const api = hostJs.slice(apiStart);
   assert.ok(api.includes('presence: {'));

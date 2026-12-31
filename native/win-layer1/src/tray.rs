@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicIsize, Ordering}};
 use std::time::Duration;
 
-pub const TRAY_DISABLE_ENV: &str = "INFRAME_TRAY_DISABLED";
-pub const TRAY_MODE_ENV: &str = "INFRAME_TRAY";
+pub const TRAY_DISABLE_ENV: &str = "NEWTYPE_TRAY_DISABLED";
+pub const TRAY_MODE_ENV: &str = "NEWTYPE_TRAY";
 pub const TRAY_ACTION_OPEN_SETTINGS: u32 = 1201;
 pub const TRAY_ACTION_EXIT: u32 = 1202;
 pub const TRAY_AUTO_ALLOW_ALIAS: &str = "auto_allow";
@@ -159,12 +159,13 @@ pub fn read_tray_settings_file(path: &Path) -> TrayMenuState {
 }
 
 pub fn tray_settings_path() -> PathBuf {
-    let data_dir = std::env::var("INFRAME_DATA_DIR").ok().filter(|v| !v.trim().is_empty());
-    let base = data_dir.map(PathBuf::from).unwrap_or_else(|| {
-        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".inframe")
-    });
-    base.join("settings.json")
+    let data_dir = std::env::var("NEWTYPE_DATA_DIR").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("INFRAME_DATA_DIR").ok().filter(|v| !v.trim().is_empty()));
+    if let Some(dir) = data_dir { return PathBuf::from(dir).join("settings.json"); }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
+    let primary = PathBuf::from(&home).join(".newtype").join("settings.json");
+    let legacy = PathBuf::from(&home).join(".inframe").join("settings.json");
+    if !primary.exists() && legacy.exists() { legacy } else { primary }
 }
 
 pub fn settings_object_for_state(state: &TrayMenuState) -> Value {
@@ -228,7 +229,7 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Opti
 pub fn load_tray_menu_state(port_override: Option<u16>) -> TrayMenuState {
     let path = tray_settings_path();
     let mut file_state = read_tray_settings_file(&path);
-    let port = port_override.or_else(|| std::env::var("INFRAME_MCP_PORT").ok().and_then(|v| v.trim().parse::<u16>().ok())).unwrap_or(file_state.mcp_port);
+    let port = port_override.or_else(|| std::env::var("NEWTYPE_MCP_PORT").ok().and_then(|v| v.trim().parse::<u16>().ok())).or_else(|| std::env::var("INFRAME_MCP_PORT").ok().and_then(|v| v.trim().parse::<u16>().ok())).unwrap_or(file_state.mcp_port);
     file_state.mcp_port = port;
     if let Some((200, body)) = http_request(port, "GET", "/api/settings", None) {
         if let Some(mut state) = parse_api_settings_json(&body) {
@@ -293,7 +294,7 @@ mod win32 {
             if unsafe { GetShellWindow().0.is_null() } { return Ok(None); }
             if let Ok(mut cb) = EXIT_CALLBACK.lock() { *cb = Some(on_exit); }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-            let join = std::thread::Builder::new().name("inframe-tray".into()).spawn(move || {
+            let join = std::thread::Builder::new().name("newtype-tray".into()).spawn(move || {
                 // tray_thread_main consumes this sender for its one-shot ack
                 // (Ok right after NIM_ADD, or Err on a startup failure).
                 let outcome = unsafe { tray_thread_main(tx) };
@@ -329,7 +330,7 @@ mod win32 {
 
     unsafe fn tray_thread_main(tx: std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
         let mut tx = Some(tx);
-        let class = wide("InframeTrayQuickSettingsHost");
+        let class = wide("NewtypeTrayQuickSettingsHost");
         let title = wide("Newtype Tray Host");
         let module = match GetModuleHandleW(PCWSTR::null()) {
             Ok(module) => module,

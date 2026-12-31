@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   ConsistencyLens,
-  InframeRuntime,
+  NewtypeRuntime,
   LANGUAGE_POLICY_DEFAULT_EXCLUDES,
   TransformSessionRegistry,
   evaluateGlobalLanguagePolicy,
@@ -34,11 +34,11 @@ function enabledPolicy(targetLanguage: string, extra: Partial<GlobalLanguagePoli
   return policy;
 }
 
-test('promoted production exports are wired into InframeRuntime', () => {
-  const runtime = new InframeRuntime();
+test('promoted production exports are wired into NewtypeRuntime', () => {
+  const runtime = new NewtypeRuntime();
   assert.ok(runtime.transformSessions instanceof TransformSessionRegistry);
   assert.ok(runtime.consistencyLens instanceof ConsistencyLens, 'consistency lens is default-on production wiring');
-  assert.equal(new InframeRuntime({ consistencyLens: false }).consistencyLens, null, 'explicit false still opts out');
+  assert.equal(new NewtypeRuntime({ consistencyLens: false }).consistencyLens, null, 'explicit false still opts out');
   assert.equal(runtime.getLanguagePolicy(), null, 'global language policy is opt-in');
   assert.equal(typeof ConsistencyLens, 'function');
   assert.equal(typeof evaluateGlobalLanguagePolicy, 'function');
@@ -50,7 +50,7 @@ test('promoted production exports are wired into InframeRuntime', () => {
 });
 
 test('default-safe gating: no policy or lens state is active without explicit opt-in', () => {
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   const disabled = runtime.evaluateLanguagePolicySurface('text');
   assert.equal(disabled.apply, false);
   assert.equal(disabled.reason, 'disabled');
@@ -59,12 +59,12 @@ test('default-safe gating: no policy or lens state is active without explicit op
   assert.equal(runtime.transformSessions.size, 0);
 
   // Supplying a rule without enabled:true is still inert (strict opt-in).
-  const unenabled = new InframeRuntime({ languagePolicy: { targetLanguage: 'zh' } });
+  const unenabled = new NewtypeRuntime({ languagePolicy: { targetLanguage: 'zh' } });
   assert.equal(unenabled.getLanguagePolicy()?.enabled, false);
   assert.equal(unenabled.evaluateLanguagePolicySurface('text').apply, false);
   assert.equal(unenabled.openLanguagePolicyTransformSession(TARGET), null);
 
-  const optedIn = new InframeRuntime({ consistencyLens: true });
+  const optedIn = new NewtypeRuntime({ consistencyLens: true });
   assert.ok(optedIn.consistencyLens instanceof ConsistencyLens);
 });
 
@@ -121,7 +121,7 @@ test('global language policy excludes code, terminal and password surfaces by de
 });
 
 test('runtime language policy gates session creation and can be replaced or cleared', () => {
-  const runtime = new InframeRuntime({ languagePolicy: { targetLanguage: 'zh', enabled: true } });
+  const runtime = new NewtypeRuntime({ languagePolicy: { targetLanguage: 'zh', enabled: true } });
   const allowed = runtime.evaluateLanguagePolicySurface('text');
   assert.equal(allowed.apply, true);
   assert.equal(allowed.targetLocale, 'zh-CN');
@@ -143,7 +143,7 @@ test('runtime language policy gates session creation and can be replaced or clea
 });
 
 test('runtime lifecycle evicts transform sessions and consistency claims by hwnd and on reset', () => {
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     languagePolicy: { targetLanguage: 'zh', enabled: true },
     consistencyLens: true,
   });

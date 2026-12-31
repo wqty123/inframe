@@ -133,7 +133,7 @@ afterEach(() => {
 });
 
 test('scanSharedMemoryWithRetry re-runs scanFn after a mid-scan seqlock +2 change and recovers', () => {
-  const { memory, descriptor, dv } = makeSharedMemory('Local\\inframe-r30-midscan', 7);
+  const { memory, descriptor, dv } = makeSharedMemory('Local\\newtype-r30-midscan', 7);
   const view = viewFor(memory, descriptor, 2);
   let scanCalls = 0;
   const result = scanSharedMemoryWithRetry(
@@ -157,7 +157,7 @@ test('scanSharedMemoryWithRetry re-runs scanFn after a mid-scan seqlock +2 chang
 });
 
 test('scanSharedMemoryWithRetry rejects an already-superseded view without running scanFn', () => {
-  const { memory, descriptor, dv } = makeSharedMemory('Local\\inframe-r30-preset', 7);
+  const { memory, descriptor, dv } = makeSharedMemory('Local\\newtype-r30-preset', 7);
   const view = viewFor(memory, descriptor, 2);
   dv.setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 4, true);
   let scanCalls = 0;
@@ -177,7 +177,7 @@ test('scanSharedMemoryWithRetry rejects an already-superseded view without runni
 });
 
 test('scanSharedMemoryWithRetry stops at the attempt budget instead of spinning', () => {
-  const { memory, descriptor, dv } = makeSharedMemory('Local\\inframe-r30-churn', 7);
+  const { memory, descriptor, dv } = makeSharedMemory('Local\\newtype-r30-churn', 7);
   const view = viewFor(memory, descriptor, 2);
   let scanCalls = 0;
   assert.throws(
@@ -197,7 +197,7 @@ test('scanSharedMemoryWithRetry stops at the attempt budget instead of spinning'
 });
 
 test('mask8RleFromSharedPayload re-runs its scan when the seqlock changes mid-scan', () => {
-  const { memory, descriptor, dv } = makeSharedMemory('Local\\inframe-r30-mask-retry', 7);
+  const { memory, descriptor, dv } = makeSharedMemory('Local\\newtype-r30-mask-retry', 7);
   const base = viewFor(memory, descriptor, 2);
   let payloadReads = 0;
   const view: SharedMemoryView = {
@@ -227,7 +227,7 @@ test('mask8RleFromSharedPayload re-runs its scan when the seqlock changes mid-sc
 test('a stale descriptor throws STALE_FRAME without releasing the healthy cached mapping', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  const { memory, descriptor, dv } = makeSharedMemory('Local\\inframe-r30-stale', 500);
+  const { memory, descriptor, dv } = makeSharedMemory('Local\\newtype-r30-stale', 500);
   fake.setSection(descriptor.name, memory);
   const first = await openValidatedWindowsSharedMemory(descriptor, 'mask8');
   assert.equal(fake.stats.openCalls, 1);
@@ -267,7 +267,7 @@ test('structural corruption (magic/version/bounds) unmaps, closes and clears the
     clearSharedMemoryMappingCache();
     const fake = createFakeKernel32();
     setSharedMemoryKernel32ApiForTests(fake.api);
-    const { memory, descriptor, dv } = makeSharedMemory(`Local\\inframe-r30-corrupt-${label}`, 600);
+    const { memory, descriptor, dv } = makeSharedMemory(`Local\\newtype-r30-corrupt-${label}`, 600);
     fake.setSection(descriptor.name, memory);
     await openValidatedWindowsSharedMemory(descriptor, 'mask8');
     corrupt(dv);

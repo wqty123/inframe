@@ -392,7 +392,7 @@ pub struct BeginUiElementBoundary {
     pub tracked: bool,
     /// Value the adapter stores into `*pbShow`. Always `false`: the OS floating
     /// candidate window is suppressed on every Begin so it cannot paint outside
-    /// the frameless overlay; Inframe renders
+    /// the frameless overlay; Newtype renders
     /// [`CandidateWindowTracker::candidates`] itself.
     pub pb_show: bool,
 }
@@ -590,7 +590,7 @@ impl CandidateWindowTracker {
     /// `ITfUIElementSink::BeginUIElement(id, pbShow)` boundary: admit the element
     /// and hand the adapter the value to store into `*pbShow`. That value is
     /// always `false` so TSF never draws its own floating candidate window;
-    /// Inframe renders `candidates()` frameless beside the placement instead.
+    /// Newtype renders `candidates()` frameless beside the placement instead.
     pub fn begin_ui_element_boundary(&mut self, id: u32) -> BeginUiElementBoundary {
         let tracked = self.begin_ui_element(id);
         BeginUiElementBoundary { tracked, pb_show: false }

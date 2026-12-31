@@ -637,7 +637,7 @@ fn scroll_probe_pool_dispatch(hwnd_value: isize) {
                             // cached so the caller retries on the next staleness window.
                             let state = std::panic::catch_unwind(|| query_scroll_state(hwnd))
                                 .unwrap_or_else(|_| {
-                                    eprintln!("[inframe-layer1] scroll probe worker panicked for hwnd {hwnd:#x}");
+                                    eprintln!("[newtype-layer1] scroll probe worker panicked for hwnd {hwnd:#x}");
                                     None
                                 });
                             scroll_cache_writeback(hwnd, state);
@@ -705,7 +705,7 @@ fn ensure_scroll_subscription(hwnd_value: isize) {
     let sender = SCROLL_SUBMIT.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<isize>(64);
         std::thread::Builder::new()
-            .name("inframe-scroll-events".to_string())
+            .name("newtype-scroll-events".to_string())
             .spawn(move || scroll_subscription_thread(rx))
             .expect("scroll subscription thread spawn");
         tx
@@ -887,10 +887,10 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
                 }
             }
             Ok(Err(e)) => eprintln!(
-                "[inframe-layer1] scroll subscription for hwnd {hwnd_value:#x}: {e}"
+                "[newtype-layer1] scroll subscription for hwnd {hwnd_value:#x}: {e}"
             ),
             Err(_) => eprintln!(
-                "[inframe-layer1] scroll subscription panicked for hwnd {hwnd_value:#x}"
+                "[newtype-layer1] scroll subscription panicked for hwnd {hwnd_value:#x}"
             ),
         }
     }

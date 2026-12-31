@@ -363,7 +363,7 @@ test('payload validation rejects malformed or internally inconsistent bundles', 
   assert.deepEqual(validateDeveloperAnnotationBundle(valid), valid);
 
   const wrongKind = mutatedPayload();
-  wrongKind.kind = 'inframe.wrong';
+  wrongKind.kind = 'newtype.wrong';
   assert.throws(() => validateDeveloperAnnotationBundle(wrongKind), /kind/);
 
   const wrongVersion = mutatedPayload();

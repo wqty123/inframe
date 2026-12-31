@@ -961,7 +961,7 @@ mod platform {
         let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<UiaJob>(1);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let spawned = std::thread::Builder::new()
-            .name("inframe-uia-act".to_string())
+            .name("newtype-uia-act".to_string())
             .spawn(move || uia_worker_main(job_rx, ready_tx));
         match spawned {
             Ok(_) => {

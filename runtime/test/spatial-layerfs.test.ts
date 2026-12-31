@@ -41,7 +41,7 @@ test('Spatial LayerFS branches and deduplicates identical content commits', () =
 });
 
 test('SQLite Spatial LayerFS durably remounts committed branches', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   try {
     const firstStore = await openSqliteSpatialLayerFS(dbPath);
@@ -72,8 +72,8 @@ test('Spatial LayerFS content addressing dedupes unchanged snapshots across time
 });
 
 test('mounting a spatial branch replaces visible overlays from the prior branch', async () => {
-  const { InframeRuntime } = await import('../src/bridge.js');
-  const runtime = new InframeRuntime();
+  const { NewtypeRuntime } = await import('../src/bridge.js');
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint({
@@ -98,9 +98,9 @@ test('mounting a spatial branch replaces visible overlays from the prior branch'
   }
 });
 
-test('InframeRuntime tracks paint in Spatial LayerFS and rewinds visible overlay state', async () => {
-  const { InframeRuntime } = await import('../src/bridge.js');
-  const runtime = new InframeRuntime();
+test('NewtypeRuntime tracks paint in Spatial LayerFS and rewinds visible overlay state', async () => {
+  const { NewtypeRuntime } = await import('../src/bridge.js');
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint({
@@ -125,8 +125,8 @@ test('InframeRuntime tracks paint in Spatial LayerFS and rewinds visible overlay
 });
 
 test('Spatial LayerFS restoration notifies the platform overlay sink in order', async () => {
-  const { InframeRuntime } = await import('../src/bridge.js');
-  const runtime = new InframeRuntime();
+  const { NewtypeRuntime } = await import('../src/bridge.js');
+  const runtime = new NewtypeRuntime();
   const forwarded: PaintOp[] = [];
   runtime.setSpatialOverlayListener(async (op) => {
     forwarded.push(op);
@@ -155,7 +155,7 @@ test('Spatial LayerFS restoration notifies the platform overlay sink in order', 
 });
 
 test('SQLite LayerFS enforces optimistic state versions and paginates deduped history blobs', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-state-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-state-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   const first = await openSqliteSpatialLayerFS(dbPath);
   const created = first.updateStateOptimistic('pdf:test', 'main', { summary: 'v1', roiHash: 'a' }, 0, 100);
@@ -182,8 +182,8 @@ test('SQLite LayerFS enforces optimistic state versions and paginates deduped hi
 
 
 test('document fingerprints take precedence over title-derived host keys', async () => {
-  const { InframeRuntime } = await import('../src/bridge.js');
-  const runtime = new InframeRuntime();
+  const { NewtypeRuntime } = await import('../src/bridge.js');
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     runtime.paint({

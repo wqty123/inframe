@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   TABLE_EDIT_MAX_ID_CHARS,
   TABLE_EDIT_MAX_SOURCE_CHARS,
   TABLE_EDIT_MAX_VALUE_CHARS,
   UNIVERSAL_MCP_TOOL_NAMES,
   parseTableEditEvent,
-  type InframeTableEditEvent,
+  type NewtypeTableEditEvent,
   type Rect,
   type UiEvent,
 } from '../src/index.js';
@@ -39,8 +39,8 @@ function editEvent(payload: Record<string, unknown>, mode: 'data' | 'flattened' 
   } as unknown as UiEvent;
 }
 
-async function startTableRuntime(): Promise<InframeRuntime> {
-  const rt = new InframeRuntime();
+async function startTableRuntime(): Promise<NewtypeRuntime> {
+  const rt = new NewtypeRuntime();
   await rt.start();
   rt.paint({
     op: 'upsert',
@@ -175,12 +175,12 @@ test('round84 parseTableEditEvent enforces complete bounded and well-formed Unic
 
 test('round84 runtime consumes table_edit with dedupe, stale-rev protection, mirror and empty-clear', async () => {
   const rt = await startTableRuntime();
-  const callbacks: InframeTableEditEvent[] = [];
+  const callbacks: NewtypeTableEditEvent[] = [];
   const unsubscribe = rt.onTableEdit((event) => callbacks.push(event));
   try {
     assert.equal(rt.tableEditRevision('tbl'), 0);
     assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
 
     const first = {

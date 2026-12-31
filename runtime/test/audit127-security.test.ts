@@ -10,11 +10,11 @@ import {
   parseAcpAgentArgs,
   readCliOptionValue,
 } from '../src/acp.js';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { ExecutorError } from '../src/executor.js';
 import {
   assertSpatialActionPermitted,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
 } from '../src/mcp-transport.js';
 import {
   SHARED_MEMORY_MAGIC,
@@ -54,8 +54,8 @@ function mcpRequest(id: number, method: string, params: unknown = {}) {
 // ---------------------------------------------------------------------------
 
 test('observe output schema accepts spatialInkPrompt, liveSurface state/dissolved, table_edit and chart_interact uiEvents', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt);
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     const now = Date.now();
     rt.ingestUiEvents([
@@ -70,7 +70,7 @@ test('observe output schema accepts spatialInkPrompt, liveSurface state/dissolve
       { cardId: 'tbl-1', action: 'table_edit', data: { rowIndex: 0, columnIndex: 1, value: '42' }, tsMs: now },
       { cardId: 'chart-1', action: 'chart_interact', data: { pointIndex: 2, value: 7 }, tsMs: now },
     ]);
-    const res = await postMcp(handle.url, mcpRequest(1, 'tools/call', { name: 'inframe.observe', arguments: {} }));
+    const res = await postMcp(handle.url, mcpRequest(1, 'tools/call', { name: 'newtype.observe', arguments: {} }));
     assert.equal(res.res.status, 200);
     assert.equal(res.json.result.isError, undefined, JSON.stringify(res.json.result));
     const actions = res.json.result.structuredContent.uiEvents.map((event: { action: string }) => event.action);
@@ -84,8 +84,8 @@ test('observe output schema accepts spatialInkPrompt, liveSurface state/dissolve
 });
 
 test('paint schema accepts liveSurface, surfaceMode, opacity and quiz answer fields across upsert/begin/delta/ready', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt);
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt);
   try {
     const liveSurface = {
       expression: 'a*x+b',
@@ -102,7 +102,7 @@ test('paint schema accepts liveSurface, surfaceMode, opacity and quiz answer fie
     };
     const geometry = { x: 1, y: 2, width: 100, height: 80 };
     const upsert = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: {
         op: {
           op: 'upsert', id: 'ls-1', rect: geometry, kind: 'callout', content: 'live',
@@ -124,12 +124,12 @@ test('paint schema accepts liveSurface, surfaceMode, opacity and quiz answer fie
     assert.equal(stored.quiz?.explanation, 'arithmetic');
 
     const begin = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'begin', streamId: 's-ls', rect: geometry, kind: 'callout', content: 'x', liveSurface, surfaceMode: 'margin' } },
     }));
     assert.equal(begin.json.result.isError, undefined, JSON.stringify(begin.json.result));
     const delta = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'delta', streamId: 's-ls', liveSurface: { expression: 'x^2' }, surfaceMode: 'replace_in_place', ttlMs: 5000, quiz } },
     }));
     assert.equal(delta.json.result.isError, undefined, JSON.stringify(delta.json.result));
@@ -138,7 +138,7 @@ test('paint schema accepts liveSurface, surfaceMode, opacity and quiz answer fie
     assert.equal(afterDelta?.surfaceMode, 'replace_in_place');
     assert.deepEqual(afterDelta?.quiz?.correctIds, ['a']);
     const ready = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'ready', streamId: 's-ls', liveSurface, surfaceMode: 'replace_in_place', quiz } },
     }));
     assert.equal(ready.json.result.isError, undefined, JSON.stringify(ready.json.result));
@@ -151,11 +151,11 @@ test('paint schema accepts liveSurface, surfaceMode, opacity and quiz answer fie
   }
 });
 
-test('inframe.paint returns a slim ack without waiting for native dispatch while keeping FIFO order (issue #115)', async () => {
-  const rt = new InframeRuntime();
+test('newtype.paint returns a slim ack without waiting for native dispatch while keeping FIFO order (issue #115)', async () => {
+  const rt = new NewtypeRuntime();
   const dispatched: string[] = [];
   let releaseFirst: (() => void) | undefined;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     preparePaint: (op) => {
       if (op.op !== 'upsert') return op;
       return { ...op, content: `${op.content}:prepared` };
@@ -171,7 +171,7 @@ test('inframe.paint returns a slim ack without waiting for native dispatch while
   try {
     const started = Date.now();
     const first = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'first', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'one' } },
     }));
     assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));
@@ -184,7 +184,7 @@ test('inframe.paint returns a slim ack without waiting for native dispatch while
 
     // Second paint is answered immediately too; its sink queues behind the blocked first one.
     const second = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'second', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'two' } },
     }));
     assert.equal(second.json.result.isError, undefined, JSON.stringify(second.json.result));
@@ -202,13 +202,13 @@ test('inframe.paint returns a slim ack without waiting for native dispatch while
 });
 
 test('combined paintSink without preparePaint still applies the adapted op before acknowledging', async () => {
-  const rt = new InframeRuntime();
-  const handle = await startInframeMcpHttpServer(rt, {
+  const rt = new NewtypeRuntime();
+  const handle = await startNewtypeMcpHttpServer(rt, {
     paintSink: (op) => (op.op === 'upsert' ? { ...op, content: `${op.content}:adapted` } : op),
   });
   try {
     const res = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'legacy', rect: { x: 0, y: 0, width: 10, height: 10 }, kind: 'text', content: 'raw' } },
     }));
     assert.equal(res.json.result.isError, undefined, JSON.stringify(res.json.result));
@@ -219,11 +219,11 @@ test('combined paintSink without preparePaint still applies the adapted op befor
   }
 });
 
-test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blocks concurrent paint acks (issue #127)', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+test('spatial.* paint dispatch shares the newtype.paint FIFO queue and never blocks concurrent paint acks (issue #127)', async () => {
+  const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes' });
   const dispatched: string[] = [];
   let releaseFirst: (() => void) | undefined;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     preparePaint: (op) => op,
     paintSink: async (op) => {
       const id = 'id' in op ? op.id : op.op === 'clear_all' ? 'clear_all' : op.streamId;
@@ -241,7 +241,7 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
     assert.equal(rt.getState(), 'ACTIVE');
     // 'first' occupies the FIFO queue's head with a blocked native sink.
     const first = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'first', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'one' } },
     }));
     assert.equal(first.json.result.isError, undefined, JSON.stringify(first.json.result));
@@ -251,7 +251,7 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
     // queue behind 'first' through dispatchPaintToSink instead of calling the sink
     // directly (which used to bypass FIFO and overtake queued paints).
     const spatialPromise = postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: {
           id: 'spatial-live-1', kind: 'spatial.live_surface', summary: 'mount live surface',
@@ -262,11 +262,11 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(dispatched, [], 'spatial.* sink must wait behind the blocked first paint');
 
-    // A concurrent inframe.paint must still acknowledge immediately (slim ack) even
+    // A concurrent newtype.paint must still acknowledge immediately (slim ack) even
     // though both earlier sink jobs are blocked/queued ahead of it.
     const started = Date.now();
     const second = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'second', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'two' } },
     }));
     assert.ok(Date.now() - started < 1000, 'concurrent paint ack must not wait for blocked/spatial native dispatch');
@@ -290,10 +290,10 @@ test('spatial.* paint dispatch shares the inframe.paint FIFO queue and never blo
 });
 
 test('mcp paint pins an explicit interaction id and carries it through the FIFO sink (#105/#121)', async () => {
-  const rt = new InframeRuntime();
+  const rt = new NewtypeRuntime();
   rt.traces.beginCapture(1, 12, 3, Date.now());
   const seen: Array<string | undefined> = [];
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     preparePaint: (op) => op,
     paintSink: async () => {
       seen.push(rt.traces.currentInteractionId());
@@ -301,7 +301,7 @@ test('mcp paint pins an explicit interaction id and carries it through the FIFO 
   });
   try {
     const res = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: {
         op: { op: 'upsert', id: 'traced', rect: { x: 1, y: 2, width: 30, height: 20 }, kind: 'callout', content: 'x' },
         trace: { t_prefill: 5, t_decode: 6, fresh_prefill_tokens: 7, cached_prefill_tokens: 8 },
@@ -324,9 +324,9 @@ test('mcp paint pins an explicit interaction id and carries it through the FIFO 
 });
 
 test('spatial actions are denied under read_only before any captureRoi or mutation', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'read_only' });
+  const rt = new NewtypeRuntime({ permissionMode: 'read_only' });
   let captureCalls = 0;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     captureRoi: () => {
       captureCalls += 1;
       return { name: 'Local\\roi', sizeBytes: 68, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 1 };
@@ -334,7 +334,7 @@ test('spatial actions are denied under read_only before any captureRoi or mutati
   });
   try {
     const portal = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: {
           id: 'ro-portal', kind: 'spatial.portal', summary: 'should be denied',
@@ -348,7 +348,7 @@ test('spatial actions are denied under read_only before any captureRoi or mutati
     assert.equal(rt.overlay.get('p-ro'), undefined);
 
     const hide = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: { action: { id: 'ro-hide', kind: 'spatial.hide', summary: 'deny hide', payload: { id: 'x' } } },
     }));
     assert.equal(hide.json.result.isError, true);
@@ -359,9 +359,9 @@ test('spatial actions are denied under read_only before any captureRoi or mutati
 });
 
 test('spatial actions are denied while PAUSED and remain allowed under ACTIVE confirm_writes', async () => {
-  const rt = new InframeRuntime({ permissionMode: 'confirm_writes' });
+  const rt = new NewtypeRuntime({ permissionMode: 'confirm_writes' });
   let captureCalls = 0;
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     captureRoi: () => {
       captureCalls += 1;
       return { name: 'Local\\roi', sizeBytes: 68, headerBytes: 64, width: 1, height: 1, originX: 0, originY: 0, format: 'bgra8', frameSeq: 1 };
@@ -371,7 +371,7 @@ test('spatial actions are denied while PAUSED and remain allowed under ACTIVE co
     rt.pause();
     assert.equal(rt.getState(), 'PAUSED');
     const paused = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: {
           id: 'paused-portal', kind: 'spatial.portal', summary: 'should be denied while paused',
@@ -385,7 +385,7 @@ test('spatial actions are denied while PAUSED and remain allowed under ACTIVE co
     assert.equal(rt.overlay.get('p-paused'), undefined);
 
     const pausedWrite = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: { action: { id: 'paused-state', kind: 'spatial.state_update', summary: 'deny state write', payload: { hostKey: 'h', expectedVersion: 0, state: { a: 1 } } } },
     }));
     assert.equal(pausedWrite.json.result.isError, true);
@@ -394,7 +394,7 @@ test('spatial actions are denied while PAUSED and remain allowed under ACTIVE co
     rt.resume();
     assert.equal(rt.getState(), 'ACTIVE');
     const portal = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.act',
+      name: 'newtype.act',
       arguments: {
         action: {
           id: 'active-portal', kind: 'spatial.portal', summary: 'allowed under confirm_writes',
@@ -412,12 +412,12 @@ test('spatial actions are denied while PAUSED and remain allowed under ACTIVE co
 });
 
 test('assertSpatialActionPermitted rejects STOPPED runtime and read_only with ExecutorError', async () => {
-  const stopped = new InframeRuntime({ permissionMode: 'full_access' });
+  const stopped = new NewtypeRuntime({ permissionMode: 'full_access' });
   const op = { id: 'a', kind: 'spatial.move', summary: 'move' };
   assert.throws(() => assertSpatialActionPermitted(stopped, op), /not ACTIVE/);
   await stopped.start();
   assert.doesNotThrow(() => assertSpatialActionPermitted(stopped, op));
-  const readOnly = new InframeRuntime({ permissionMode: 'read_only' });
+  const readOnly = new NewtypeRuntime({ permissionMode: 'read_only' });
   await readOnly.start();
   assert.throws(
     () => assertSpatialActionPermitted(readOnly, op),
@@ -509,7 +509,7 @@ async function startAcpHarness(clientOptions: ConstructorParameters<typeof AcpCl
 }
 
 test('ACP fs/read_text_file and fs/write_text_file confine real paths to session roots', async () => {
-  const base = mkdtempSync(join(tmpdir(), 'inframe-acp-path-'));
+  const base = mkdtempSync(join(tmpdir(), 'newtype-acp-path-'));
   const root = join(base, 'project');
   const outside = join(base, 'outside');
   mkdirSync(root);
@@ -663,7 +663,7 @@ function makeSharedMemoryView(options: {
   const payload = new Uint8Array(memory, 64, payloadBytes);
   if (options.payload) payload.set(options.payload);
   const descriptor: NativeSharedMemoryDescriptor = {
-    name: 'Local\\inframe-test',
+    name: 'Local\\newtype-test',
     sizeBytes: memory.byteLength,
     headerBytes: 64,
     width: options.width,

@@ -191,7 +191,7 @@ afterEach(() => {
 test('validated reads reuse one cached mapping per descriptor name without reopening', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  const { memory, descriptor } = makeSharedMemory('Local\\inframe-cache-hit', 41);
+  const { memory, descriptor } = makeSharedMemory('Local\\newtype-cache-hit', 41);
   fake.setSection(descriptor.name, memory);
 
   const first = await openValidatedWindowsSharedMemory(descriptor, 'mask8');
@@ -222,7 +222,7 @@ test('repeated reads across all fourteen cache slots do not leak handles', async
   setSharedMemoryKernel32ApiForTests(fake.api);
   assert.equal(SHARED_MEMORY_MAPPING_CACHE_LIMIT, 14);
   const slots = Array.from({ length: SHARED_MEMORY_MAPPING_CACHE_LIMIT }, (_, i) => {
-    const slot = makeSharedMemory(`Local\\inframe-slot-${i}`, 100 + i);
+    const slot = makeSharedMemory(`Local\\newtype-slot-${i}`, 100 + i);
     fake.setSection(slot.descriptor.name, slot.memory);
     return slot;
   });
@@ -260,7 +260,7 @@ test('round38 ADR-7: 14 distinct mappings cache without eviction and the 15th LR
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
   const slots = Array.from({ length: SHARED_MEMORY_MAPPING_CACHE_LIMIT }, (_, i) => {
-    const slot = makeSharedMemory(`Local\\inframe-lru-${i}`, 200 + i);
+    const slot = makeSharedMemory(`Local\\newtype-lru-${i}`, 200 + i);
     fake.setSection(slot.descriptor.name, slot.memory);
     return slot;
   });
@@ -273,7 +273,7 @@ test('round38 ADR-7: 14 distinct mappings cache without eviction and the 15th LR
   const evictedRecord = fake.mapRecords.find((record) => record.name === slots[1]!.descriptor.name);
   assert.ok(evictedRecord);
   // The 15th distinct mapping must LRU-evict exactly one entry (slot 1).
-  const fifteenth = makeSharedMemory('Local\\inframe-lru-14', 214);
+  const fifteenth = makeSharedMemory('Local\\newtype-lru-14', 214);
   fake.setSection(fifteenth.descriptor.name, fifteenth.memory);
   await openValidatedWindowsSharedMemory(fifteenth.descriptor, 'mask8');
 
@@ -299,7 +299,7 @@ test('round38 ADR-7: 14 distinct mappings cache without eviction and the 15th LR
 test('clear releases every cached handle pair once and a reconnect opens a fresh mapping', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  const names = ['Local\\inframe-reconnect-a', 'Local\\inframe-reconnect-b'];
+  const names = ['Local\\newtype-reconnect-a', 'Local\\newtype-reconnect-b'];
   const initial = names.map((name, i) => {
     const slot = makeSharedMemory(name, 300 + i);
     fake.setSection(name, slot.memory);
@@ -338,7 +338,7 @@ test('clear releases every cached handle pair once and a reconnect opens a fresh
 test('a stale cached descriptor raises STALE_FRAME while the healthy mapping stays cached', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  const { memory, descriptor } = makeSharedMemory('Local\\inframe-revalidate', 500);
+  const { memory, descriptor } = makeSharedMemory('Local\\newtype-revalidate', 500);
   fake.setSection(descriptor.name, memory);
   const initial = await openValidatedWindowsSharedMemory(descriptor, 'mask8');
 
@@ -365,7 +365,7 @@ test('a stale cached descriptor raises STALE_FRAME while the healthy mapping sta
 });
 
 test('assertSharedMemoryFrameStable retries a transient in-flight seqlock and succeeds', () => {
-  const { memory, descriptor } = makeSharedMemory('Local\\inframe-retry', 7, { seqlock: 2 });
+  const { memory, descriptor } = makeSharedMemory('Local\\newtype-retry', 7, { seqlock: 2 });
   const view = viewFor(memory, descriptor, 2);
   new DataView(memory).setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 3, true);
   let retries = 0;
@@ -384,7 +384,7 @@ test('assertSharedMemoryFrameStable retries a transient in-flight seqlock and su
 });
 
 test('assertSharedMemoryFrameStable fails after three attempts when the seqlock never settles', () => {
-  const { memory, descriptor } = makeSharedMemory('Local\\inframe-retry-fail', 7, { seqlock: 2 });
+  const { memory, descriptor } = makeSharedMemory('Local\\newtype-retry-fail', 7, { seqlock: 2 });
   const view = viewFor(memory, descriptor, 2);
   new DataView(memory).setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 3, true);
   const seen: number[] = [];
@@ -403,7 +403,7 @@ test('assertSharedMemoryFrameStable fails after three attempts when the seqlock 
 });
 
 test('a republished even generation is rejected after retries instead of accepted as stable', () => {
-  const { memory, descriptor } = makeSharedMemory('Local\\inframe-retry-republished', 7, { seqlock: 2 });
+  const { memory, descriptor } = makeSharedMemory('Local\\newtype-retry-republished', 7, { seqlock: 2 });
   const view = viewFor(memory, descriptor, 2);
   new DataView(memory).setUint32(SHARED_MEMORY_SEQLOCK_OFFSET, 3, true);
   let retries = 0;
@@ -423,7 +423,7 @@ test('a republished even generation is rejected after retries instead of accepte
 test('ring slot reuse with a smaller payload reuses the cached view while growth remaps', async () => {
   const fake = createFakeKernel32();
   setSharedMemoryKernel32ApiForTests(fake.api);
-  const name = 'Local\\inframe-slot-reuse';
+  const name = 'Local\\newtype-slot-reuse';
   const initialPayload = new Array<number>(32).fill(0);
   initialPayload[0] = 1;
   const initial = makeSharedMemory(name, 700, { width: 16, height: 2, payload: initialPayload });

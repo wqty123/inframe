@@ -19,7 +19,7 @@ use crate::protocol::InputNackEvent;
 /// input and *other* automation software: the LLMHF_INJECTED flag alone cannot make that
 /// distinction and is not even guaranteed on every injection path.
 #[cfg(windows)]
-pub const INFRAME_INJECTED_TAG: usize = 0x494E_4652; // "INFR"
+pub const NEWTYPE_INJECTED_TAG: usize = 0x494E_4652; // "INFR"
 
 #[cfg(windows)]
 static EVENT_TX: Mutex<Option<mpsc::Sender<InputNackEvent>>> = Mutex::new(None);
@@ -198,7 +198,7 @@ static SWALLOWED_KEYS: KeySwallowMap = KeySwallowMap::new();
 /// Spatial Ink trigger policy (issue #96). `SpaceOnNonEditable` is the default
 /// (`space` is accepted as an alias), `double_space` needs two Space presses
 /// inside `DOUBLE_SPACE_WINDOW_MS`, `alt_space` requires Alt, and `off` disables
-/// keyboard activation. Resolved once from `INFRAME_INK_TRIGGER` — the hook
+/// keyboard activation. Resolved once from `NEWTYPE_INK_TRIGGER` — the hook
 /// must never call `std::env::var` per keystroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InkTriggerMode {
@@ -243,18 +243,18 @@ static INK_TRIGGER: OnceLock<InkTriggerMode> = OnceLock::new();
 
 fn ink_trigger_mode() -> InkTriggerMode {
     *INK_TRIGGER.get_or_init(|| {
-        resolve_ink_trigger(&std::env::var("INFRAME_INK_TRIGGER").unwrap_or_default())
+        resolve_ink_trigger(&std::env::var("NEWTYPE_INK_TRIGGER").unwrap_or_default())
     })
 }
 
 /// Public wire helper for `ink_activate` (issue #96): the resolved
-/// `INFRAME_INK_TRIGGER` policy as `space_on_non_editable`, `double_space`,
+/// `NEWTYPE_INK_TRIGGER` policy as `space_on_non_editable`, `double_space`,
 /// `alt_space` or `off`.
 pub fn ink_trigger_mode_wire() -> &'static str {
     ink_trigger_mode().wire()
 }
 
-/// ADR-2b emergency kill-switch: `INFRAME_DISABLE_LL_HOOK_SWALLOW=1` makes
+/// ADR-2b emergency kill-switch: `NEWTYPE_DISABLE_LL_HOOK_SWALLOW=1` makes
 /// every low-level-hook swallow decision fail open (all physical input passes
 /// through untouched) for real-machine debugging. Resolved once and warmed in
 /// `InputPreemptionMonitor::start`, so the hook path never reads the env.
@@ -273,7 +273,7 @@ fn ll_hook_swallow_disabled() -> bool {
         return true;
     }
     *LL_HOOK_SWALLOW_KILL.get_or_init(|| {
-        std::env::var("INFRAME_DISABLE_LL_HOOK_SWALLOW")
+        std::env::var("NEWTYPE_DISABLE_LL_HOOK_SWALLOW")
             .map(|value| value.trim() == "1")
             .unwrap_or(false)
     })
@@ -318,7 +318,7 @@ pub struct LlHookLatencySnapshot {
 /// microseconds; a single severe stall (>250ms by default) or 3 consecutive
 /// slow callbacks (>50ms) arms a short pass-through window. During that window
 /// the hook procs return `CallNextHookEx` unconditionally instead of swallowing
-/// physical input. The existing `INFRAME_DISABLE_LL_HOOK_SWALLOW` kill-switch
+/// physical input. The existing `NEWTYPE_DISABLE_LL_HOOK_SWALLOW` kill-switch
 /// remains a separate, earlier branch and the highest priority fail-open path.
 pub struct LlHookLatencyWatchdog {
     warn_us: u64,
@@ -705,7 +705,7 @@ fn resolve_ink_submit(raw: &str) -> InkSubmitKey {
 
 fn ink_submit_key() -> InkSubmitKey {
     *INK_SUBMIT.get_or_init(|| {
-        resolve_ink_submit(&std::env::var("INFRAME_INK_SUBMIT").unwrap_or_default())
+        resolve_ink_submit(&std::env::var("NEWTYPE_INK_SUBMIT").unwrap_or_default())
     })
 }
 
@@ -1230,7 +1230,7 @@ fn spawn_hook_thread() -> Result<(), String> {
     }
     let generation = HOOK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let join = std::thread::Builder::new()
-        .name("inframe-input-hooks".into())
+        .name("newtype-input-hooks".into())
         .spawn(move || unsafe { hook_thread_main(generation) })
         .map_err(|err| format!("failed to spawn input hook thread: {err}"))?;
     *slot = Some(HookThread { generation, join });
@@ -1279,7 +1279,7 @@ unsafe fn hook_thread_main(generation: u64) {
             let message = wparam.0 as u32;
             // Precise self-injection filtering: events carrying the daemon's own
             // dwExtraInfo tag are always synthetic-ours regardless of flag quirks.
-            let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
+            let is_self_injected = hook.dwExtraInfo == NEWTYPE_INJECTED_TAG;
             // Driver-injected events arrive flag-clean like real hardware; the
             // per-DEVICE booking tells our own injections apart (issue #111/#125).
             // Mouse strokes only consume the mouse gate and expire within microseconds.
@@ -1462,7 +1462,7 @@ unsafe fn hook_thread_main(generation: u64) {
             let vk = hook.vkCode;
             // Same precise self-injection filter as the mouse hook: synthetic keys
             // carrying the daemon tag must never be misread as physical preemption.
-            let is_self_injected = hook.dwExtraInfo == INFRAME_INJECTED_TAG;
+            let is_self_injected = hook.dwExtraInfo == NEWTYPE_INJECTED_TAG;
             let is_key_message = matches!(
                 message,
                 WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
@@ -1715,7 +1715,7 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
-                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                    dwExtraInfo: NEWTYPE_INJECTED_TAG,
                 },
             },
         };
@@ -1731,7 +1731,7 @@ pub fn inject_mouse_move_tagged(x: i32, y: i32) -> Result<(), String> {
 /// Tagged mouse click injection (issue #78): enigo's raw SendInput carries no
 /// dwExtraInfo marker, so daemon-driven clicks were indistinguishable from physical
 /// user input and self-triggered input.nack preemption. Every injected event must carry
-/// INFRAME_INJECTED_TAG so the LL hooks filter it out.
+/// NEWTYPE_INJECTED_TAG so the LL hooks filter it out.
 #[cfg(windows)]
 pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
     if crate::input_backends::interception_available() {
@@ -1761,7 +1761,7 @@ pub fn inject_mouse_click_tagged(button: &str) -> Result<(), String> {
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: INFRAME_INJECTED_TAG,
+                dwExtraInfo: NEWTYPE_INJECTED_TAG,
             },
         },
     };
@@ -1799,7 +1799,7 @@ pub fn inject_scroll_tagged(delta_y: i32, delta_x: i32) -> Result<(), String> {
                     mouseData: delta_y as u32,
                     dwFlags: MOUSEEVENTF_WHEEL,
                     time: 0,
-                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                    dwExtraInfo: NEWTYPE_INJECTED_TAG,
                 },
             },
         });
@@ -1814,7 +1814,7 @@ pub fn inject_scroll_tagged(delta_y: i32, delta_x: i32) -> Result<(), String> {
                     mouseData: delta_x as u32,
                     dwFlags: MOUSEEVENTF_HWHEEL,
                     time: 0,
-                    dwExtraInfo: INFRAME_INJECTED_TAG,
+                    dwExtraInfo: NEWTYPE_INJECTED_TAG,
                 },
             },
         });
@@ -1861,7 +1861,7 @@ pub fn inject_key_scancode_tagged(scan: u16, e0: bool, up: bool) -> Result<(), S
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: INFRAME_INJECTED_TAG,
+                dwExtraInfo: NEWTYPE_INJECTED_TAG,
             },
         },
     };
@@ -1909,7 +1909,7 @@ pub fn inject_mouse_button_tagged(button: &str, down: bool) -> Result<(), String
                 mouseData: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: INFRAME_INJECTED_TAG,
+                dwExtraInfo: NEWTYPE_INJECTED_TAG,
             },
         },
     };
@@ -2023,7 +2023,7 @@ fn inject_text_unicode_tagged(text: &str) -> Result<(), String> {
                             wScan: unit,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: INFRAME_INJECTED_TAG,
+                            dwExtraInfo: NEWTYPE_INJECTED_TAG,
                         },
                     },
                 });

@@ -11,7 +11,7 @@ import {
 } from '../src/file-anchor-store.js';
 
 function withTempDir(run: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'inframe-file-anchor-store-'));
+  const dir = mkdtempSync(join(tmpdir(), 'newtype-file-anchor-store-'));
   try {
     run(dir);
   } finally {

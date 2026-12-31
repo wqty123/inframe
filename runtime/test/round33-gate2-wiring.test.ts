@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   Layer1RuntimeConnector,
   SHARED_MEMORY_KIND_AND_FLAGS_OFFSET,
   SHARED_MEMORY_MAGIC,
@@ -57,14 +57,14 @@ function makeRpc(observe: () => NativeObserveResult): Layer1Rpc {
     }),
     segmentPointShared: async () => ({
       shared: {
-        name: 'Local\\inframe-round33-mask', sizeBytes: 128, headerBytes: 64, width: 1, height: 1,
+        name: 'Local\\newtype-round33-mask', sizeBytes: 128, headerBytes: 64, width: 1, height: 1,
         originX: 0, originY: 0, format: 'mask8', frameSeq: 0,
       },
       predictedIou: 0,
       foregroundPixels: 1,
     }),
     captureRoi: async () => ({
-      name: 'Local\\inframe-round33-roi', sizeBytes: 128, headerBytes: 64, width: 1, height: 1,
+      name: 'Local\\newtype-round33-roi', sizeBytes: 128, headerBytes: 64, width: 1, height: 1,
       originX: 0, originY: 0, format: 'bgra8', frameSeq: 0,
     }),
     detectElements: async () => [],
@@ -97,7 +97,7 @@ function observeFrame(
 }
 
 test('round33 syncOnce feeds capture/top-level QPC ticks into LatencyTrace.qpcStageSpansMs', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     let next: NativeObserveResult = observeFrame(0, {});
@@ -135,7 +135,7 @@ test('round33 syncOnce feeds capture/top-level QPC ticks into LatencyTrace.qpcSt
 });
 
 test('round33 missing or invalid QPC fields omit qpcStageSpansMs without changing capture_qpc_ms', async () => {
-  const runtime = new InframeRuntime({ permissionMode: 'full_access' });
+  const runtime = new NewtypeRuntime({ permissionMode: 'full_access' });
   await runtime.start();
   try {
     let next: NativeObserveResult = observeFrame(0, {});
@@ -206,7 +206,7 @@ function buildHeader(options: {
   dv.setUint32(SHARED_MEMORY_METADATA_RESERVED_OFFSET, options.reserved ?? 0, true);
   new Uint8Array(memory, 64).set(payload);
   const descriptor: NativeSharedMemoryDescriptor = {
-    name: options.name ?? 'Local\\inframe-round33-shm',
+    name: options.name ?? 'Local\\newtype-round33-shm',
     sizeBytes: memory.byteLength,
     headerBytes: 64,
     width: 4,
@@ -325,7 +325,7 @@ test('round33 metadata parse is inside the seqlock retry loop and torn tails are
 test('round33 validated opens expose metadata sampled in their seqlock-stable window', async () => {
   clearSharedMemoryMappingCache();
   const { memory, descriptor } = buildHeader({
-    name: 'Local\\inframe-round33-open',
+    name: 'Local\\newtype-round33-open',
     frameSeq: 5n,
     seqlock: 2,
     qpcTick: 0x1234_5678_9abcn,

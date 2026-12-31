@@ -40,7 +40,7 @@ const assertQuery = (ledger: RecallLedger, entries: readonly RecallEntry[], q: R
 };
 
 test('#147: 5,000 mixed entries, 1-2 char Chinese gram queries and hot ring memory hits', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-ledger147-big-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-big-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     const ledger = await openSqliteRecallLedger(dbPath);
@@ -112,7 +112,7 @@ test('#147: 5,000 mixed entries, 1-2 char Chinese gram queries and hot ring memo
 });
 
 test('#147: auto-migrates an old database and backfills the Chinese gram index', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-ledger147-migrate-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-migrate-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   try {
     const { DatabaseSync } = await import('node:sqlite');
@@ -168,7 +168,7 @@ test('#147: auto-migrates an old database and backfills the Chinese gram index',
 });
 
 test('#147: sliding ring preserves SQL order across timestamp ties and reopens', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-ledger147-ring-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-ring-'));
   const dbPath = path.join(dir, 'recall.sqlite');
   const queries: RecallQuery[] = [
     { limit: 50 }, { limit: 50, offset: 10 }, { limit: 50, offset: 334 }, { limit: 50, offset: 350 },

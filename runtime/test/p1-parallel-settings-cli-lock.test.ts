@@ -4,17 +4,17 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { settingsEnvWithCliPermissionMode } from '../src/settings-http.js';
-import { InframeSettingsStore } from '../src/settings.js';
+import { NewtypeSettingsStore } from '../src/settings.js';
 
 test('P1 settings: CLI --permission-mode is a locked override that a settings save cannot change', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-p1-settings-cli-lock-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-p1-settings-cli-lock-'));
   try {
-    const env = { INFRAME_PERMISSION_MODE: 'full_access' } as NodeJS.ProcessEnv;
-    const store = new InframeSettingsStore({
+    const env = { NEWTYPE_PERMISSION_MODE: 'full_access' } as NodeJS.ProcessEnv;
+    const store = new NewtypeSettingsStore({
       env: settingsEnvWithCliPermissionMode(env, 'read_only'),
       filePath: path.join(dir, 'settings.json'),
     });
-    assert.equal(env.INFRAME_PERMISSION_MODE, 'full_access', 'the input env is not mutated');
+    assert.equal(env.NEWTYPE_PERMISSION_MODE, 'full_access', 'the input env is not mutated');
     const initial = store.snapshot();
     assert.equal(initial.settings.permissionMode, 'read_only', 'the CLI value wins over the env value');
     assert.equal(initial.sources.permissionMode, 'env', 'the CLI lock is surfaced like an env lock');
@@ -34,7 +34,7 @@ test('P1 settings: CLI --permission-mode is a locked override that a settings sa
 });
 
 test('P1 settings: no CLI value leaves the permission-mode env untouched', () => {
-  const env = { INFRAME_PERMISSION_MODE: 'confirm_writes' } as NodeJS.ProcessEnv;
+  const env = { NEWTYPE_PERMISSION_MODE: 'confirm_writes' } as NodeJS.ProcessEnv;
   assert.equal(settingsEnvWithCliPermissionMode(env, undefined), env);
-  assert.equal(settingsEnvWithCliPermissionMode(env, 'read_only').INFRAME_PERMISSION_MODE, 'read_only');
+  assert.equal(settingsEnvWithCliPermissionMode(env, 'read_only').NEWTYPE_PERMISSION_MODE, 'read_only');
 });

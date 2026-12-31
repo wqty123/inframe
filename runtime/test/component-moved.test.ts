@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { InframeRuntime, OverlaySurfaceManager, parseComponentMovedData } from '../src/index.js';
+import { NewtypeRuntime, OverlaySurfaceManager, parseComponentMovedData } from '../src/index.js';
 import type { ComponentMovedData, PaintAnchor, PaintUpsertOp, Rect, UiEvent } from '../src/types.js';
 
 const HWND = 4242;
@@ -78,7 +78,7 @@ function projectPatchRect(
 
 describe('issue #99 — runtime component_moved geometry', () => {
   it('adopts the daemon-enriched rect + anchor, keeps anchor identity/scroll ratios and all patch fields', async () => {
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint(anchoredQuiz(), 1000);
@@ -146,7 +146,7 @@ describe('issue #99 — runtime component_moved geometry', () => {
   });
 
   it('a shifted anchor resolves to the new position after scroll and host layout moves (no snapback)', async () => {
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint(anchoredQuiz(), 1000);
@@ -234,7 +234,7 @@ describe('issue #99 — runtime component_moved geometry', () => {
   });
 
   it('persists an unanchored move to the screen workspace and ignores malformed move payloads', async () => {
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint({ op: 'upsert', id: 'text-1', rect: { x: 10, y: 20, width: 300, height: 80 }, kind: 'text', content: 'note' }, 1000);
@@ -265,7 +265,7 @@ describe('issue #99 — runtime component_moved geometry', () => {
   });
 
   it('keeps moved geometry when the workspace is committed and remounted (later layout restore)', async () => {
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint(anchoredQuiz(), 1000);
@@ -294,7 +294,7 @@ describe('issue #99 — runtime component_moved geometry', () => {
     // Runtime has no hit-region registry: the host's `hit_regions` WebMessage is handled
     // directly by native webview2_layer.rs and is not touched here. What runtime owns is
     // the uiEvent channel, so pin that a move is never swallowed and waiters still wake.
-    const runtime = new InframeRuntime();
+    const runtime = new NewtypeRuntime();
     await runtime.start();
     try {
       runtime.paint(anchoredQuiz(), 1000);

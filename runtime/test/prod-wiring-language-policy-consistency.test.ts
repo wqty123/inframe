@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ConsistencyLens,
-  InframeRuntime,
+  NewtypeRuntime,
   LANGUAGE_POLICY_DEFAULT_EXCLUDES,
   UNIVERSAL_MCP_TOOL_NAMES,
   compileLanguagePolicyPrompt,
   normalizeGlobalLanguagePolicy,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
   type ClaimRecord,
 } from '../src/index.js';
 
@@ -70,7 +70,7 @@ test('natural-language policy compiler parses EN/JA/ZH targets deterministically
 });
 
 test('runtime defaults to a consistency lens and its string/prompt language policy is applied across observe and paint', async () => {
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     permissionMode: 'full_access',
     languagePolicy: 'Translate all interface text to Japanese; never translate code, terminals, passwords or formulas.',
   });
@@ -148,7 +148,7 @@ test('runtime defaults to a consistency lens and its string/prompt language poli
 });
 
 test('disabled language policy stays inert and the default consistency lens passes conflicts plus annotation ops through observe', async () => {
-  const disabled = new InframeRuntime({ languagePolicy: { targetLanguage: 'ja' } });
+  const disabled = new NewtypeRuntime({ languagePolicy: { targetLanguage: 'ja' } });
   await disabled.start();
   try {
     assert.equal(disabled.getLanguagePolicy()?.enabled, false);
@@ -159,7 +159,7 @@ test('disabled language policy stays inert and the default consistency lens pass
     await disabled.stop();
   }
 
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   try {
     const lens = runtime.consistencyLens;
@@ -183,7 +183,7 @@ test('disabled language policy stays inert and the default consistency lens pass
     // Resolving the conflicting value removes the field on the next observe.
     lens.addClaim(claim({ claimId: 'b', numericValue: 10, normalizedText: '10', qpcTick: 3 }));
     assert.equal(runtime.observe({}, 1_002).spotlight?.consistency, undefined);
-    const off = new InframeRuntime({ consistencyLens: false });
+    const off = new NewtypeRuntime({ consistencyLens: false });
     assert.equal(off.consistencyLens, null, 'explicit false remains an opt-out');
   } finally {
     await runtime.stop();
@@ -191,41 +191,41 @@ test('disabled language policy stays inert and the default consistency lens pass
 });
 
 test('MCP exposes exactly four primitives with unchanged input schemas and carries policy/consistency metadata through spotlight', async () => {
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     permissionMode: 'full_access',
     languagePolicy: 'Translate UI text to Japanese; do not translate code, terminal or passwords.',
   });
   runtime.consistencyLens!.addClaim(claim({ claimId: 'mcp-a', numericValue: 10, normalizedText: '10' }));
   runtime.consistencyLens!.addClaim(claim({ claimId: 'mcp-b', numericValue: 20, normalizedText: '20' }));
-  const handle = await startInframeMcpHttpServer(runtime);
+  const handle = await startNewtypeMcpHttpServer(runtime);
   try {
     const list = await postMcp(handle.url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const tools = list.result.tools as Array<{ name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] } }>;
     assert.deepEqual(tools.map((tool) => tool.name), [...UNIVERSAL_MCP_TOOL_NAMES]);
     assert.equal(tools.length, 4);
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
-    assert.deepEqual(byName.get('inframe.paint')?.inputSchema.required, ['op']);
-    for (const name of ['inframe.observe', 'inframe.act', 'inframe.recall']) {
+    assert.deepEqual(byName.get('newtype.paint')?.inputSchema.required, ['op']);
+    for (const name of ['newtype.observe', 'newtype.act', 'newtype.recall']) {
       assert.equal(byName.get(name)?.inputSchema.required, undefined, name + ' keeps no new required fields');
     }
-    assert.ok(byName.get('inframe.observe')?.inputSchema.properties?.sinceRev !== undefined);
-    assert.ok(byName.get('inframe.observe')?.inputSchema.properties?.tokenBudget !== undefined);
-    assert.ok(byName.get('inframe.act')?.inputSchema.properties?.pipeline !== undefined);
-    assert.ok(byName.get('inframe.recall')?.inputSchema.properties?.limit !== undefined);
+    assert.ok(byName.get('newtype.observe')?.inputSchema.properties?.sinceRev !== undefined);
+    assert.ok(byName.get('newtype.observe')?.inputSchema.properties?.tokenBudget !== undefined);
+    assert.ok(byName.get('newtype.act')?.inputSchema.properties?.pipeline !== undefined);
+    assert.ok(byName.get('newtype.recall')?.inputSchema.properties?.limit !== undefined);
     for (const tool of tools) {
       const properties = tool.inputSchema.properties ?? {};
       assert.equal('languagePolicy' in properties, false, 'no new policy input on ' + tool.name);
       assert.equal('consistencyLens' in properties, false, 'no new consistency input on ' + tool.name);
     }
 
-    const observed = await callTool(handle.url, 2, 'inframe.observe', {});
+    const observed = await callTool(handle.url, 2, 'newtype.observe', {});
     assert.equal(observed.isError, undefined, 'output schema validation accepts policy/consistency inside spotlight');
     const structured = observed.structuredContent;
     assert.equal(structured.spotlight.languagePolicy.targetLanguage, 'ja');
     assert.equal(structured.spotlight.consistency.conflictCount, 1);
     assert.ok(structured.spotlight.consistency.annotations.length > 0);
 
-    const painted = await callTool(handle.url, 3, 'inframe.paint', {
+    const painted = await callTool(handle.url, 3, 'newtype.paint', {
       op: {
         op: 'upsert', id: 'mcp-plain', rect: { x: 1, y: 1, width: 100, height: 30 }, kind: 'text', content: 'Hello',
         semantics: { role: 'annotation', parameters: {} },
@@ -233,7 +233,7 @@ test('MCP exposes exactly four primitives with unchanged input schemas and carri
     });
     assert.equal(painted.isError, undefined);
     assert.equal(runtime.overlay.get('mcp-plain')?.semantics?.parameters?.targetLocale, 'ja-JP');
-    const excluded = await callTool(handle.url, 4, 'inframe.paint', {
+    const excluded = await callTool(handle.url, 4, 'newtype.paint', {
       op: {
         op: 'upsert', id: 'mcp-code', rect: { x: 1, y: 40, width: 100, height: 30 }, kind: 'text', content: 'let x = 1',
         semantics: { role: 'annotation', parameters: { surfaceKind: 'code_block', targetLocale: 'ja-JP' } },

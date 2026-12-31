@@ -33,7 +33,7 @@
 #  include <tlhelp32.h>
 #endif
 
-namespace inframe::hook {
+namespace newtype::hook {
 
 enum class HookDecision : uint8_t {
     AllowWhitelisted = 0,
@@ -358,4 +358,4 @@ inline const char* HookDecisionName(HookDecision decision) {
     return "Unknown";
 }
 
-} // namespace inframe::hook
+} // namespace newtype::hook

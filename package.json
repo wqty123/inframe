@@ -1,5 +1,5 @@
 {
-  "name": "inframe",
+  "name": "newtype",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -10,8 +10,8 @@
     "runtime"
   ],
   "scripts": {
-    "build": "npm --workspace @inframe/runtime run build",
-    "test:only": "npm --workspace @inframe/runtime run test:only",
+    "build": "npm --workspace @newtype/runtime run build",
+    "test:only": "npm --workspace @newtype/runtime run test:only",
     "test": "npm run build && npm run test:only"
   },
   "devDependencies": {

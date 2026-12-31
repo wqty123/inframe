@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
 import {
   BoundedLocalSlaObservationRing,
-  InframeRuntime,
+  NewtypeRuntime,
   LOCAL_OP_SLA_MS,
   LOCAL_SLA_OBSERVATION_RING_CAPACITY,
   UNIVERSAL_MCP_TOOL_NAMES,
-  startInframeMcpHttpServer,
+  startNewtypeMcpHttpServer,
   startLayer1McpRuntime,
   withDeadline,
 } from '../src/index.js';
@@ -252,7 +252,7 @@ test('round39 withDeadline times out immediately for non-positive budgets and pr
 
 test('round39 observe waits clamp to the remaining hard SLA unless longPoll or env escape', async () => {
   const clock = new AdvancingClock();
-  const rt = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 500 } });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 500 } });
   await rt.start();
   const observations: LocalSlaObservation[] = [];
   const voiceWaits: number[] = [];
@@ -273,7 +273,7 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     sawLongPollInRequest = request !== undefined && 'longPoll' in (request as object);
     return originalObserve(request, nowTs);
   };
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
   });
   try {
@@ -281,22 +281,22 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     const names = list.result.tools.map((tool: { name: string }) => tool.name);
     assert.deepEqual(names, [...UNIVERSAL_MCP_TOOL_NAMES]);
     assert.equal(names.length, 4);
-    const observeTool = list.result.tools.find((tool: { name: string }) => tool.name === 'inframe.observe');
+    const observeTool = list.result.tools.find((tool: { name: string }) => tool.name === 'newtype.observe');
     assert.equal(observeTool.inputSchema.properties.longPoll.type, 'boolean');
     assert.equal(observeTool.inputSchema.properties.waitForVoiceMs.maximum, 30_000);
 
-    await callTool(handle.url, 2, 'inframe.observe', { waitForVoiceMs: 5000 });
+    await callTool(handle.url, 2, 'newtype.observe', { waitForVoiceMs: 5000 });
     assert.deepEqual(voiceWaits, [250]);
     assert.equal(uiWaits.length, 0);
     assert.equal(observations.length, 0);
     assert.ok(nowCallsAtFirstWait > 0, 'startedAt must be sampled before the wait begins');
     assert.equal(sawLongPollInRequest, false);
 
-    await callTool(handle.url, 3, 'inframe.observe', { waitForUiEventMs: 4000 });
+    await callTool(handle.url, 3, 'newtype.observe', { waitForUiEventMs: 4000 });
     assert.deepEqual(uiWaits, [250]);
     assert.equal(observations.length, 0);
 
-    await callTool(handle.url, 4, 'inframe.observe', { waitForVoiceMs: 5000, waitForUiEventMs: 4000 });
+    await callTool(handle.url, 4, 'newtype.observe', { waitForVoiceMs: 5000, waitForUiEventMs: 4000 });
     assert.deepEqual(voiceWaits, [250, 250]);
     assert.deepEqual(uiWaits, [250, 250]);
 
@@ -304,38 +304,38 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
     const originalElapsedSince = rt.slaGuard.elapsedSince.bind(rt.slaGuard);
     rt.slaGuard.elapsedSince = () => 300;
     try {
-      await callTool(handle.url, 5, 'inframe.observe', { waitForUiEventMs: 5000 });
+      await callTool(handle.url, 5, 'newtype.observe', { waitForUiEventMs: 5000 });
     } finally {
       rt.slaGuard.elapsedSince = originalElapsedSince;
     }
     assert.deepEqual(uiWaits, [250, 250], '300ms elapsed leaves 200ms minus the 250ms reserve: a zero wait is not started');
     assert.equal(observations.length, 1, 'a wait clamped to zero by the reserve is a local path');
 
-    await callTool(handle.url, 6, 'inframe.observe', { waitForVoiceMs: 5000, longPoll: true });
+    await callTool(handle.url, 6, 'newtype.observe', { waitForVoiceMs: 5000, longPoll: true });
     assert.equal(voiceWaits[2], 5000);
     assert.equal(sawLongPollInRequest, false, 'longPoll must be stripped before runtime.observe');
 
-    await callTool(handle.url, 7, 'inframe.observe', { waitForUiEventMs: 4000, longPoll: true });
+    await callTool(handle.url, 7, 'newtype.observe', { waitForUiEventMs: 4000, longPoll: true });
     assert.equal(uiWaits[2], 4000);
 
-    const previousAllow = process.env.INFRAME_ALLOW_LONG_POLL;
-    process.env.INFRAME_ALLOW_LONG_POLL = '1';
+    const previousAllow = process.env.NEWTYPE_ALLOW_LONG_POLL;
+    process.env.NEWTYPE_ALLOW_LONG_POLL = '1';
     try {
-      await callTool(handle.url, 8, 'inframe.observe', { waitForVoiceMs: 5000 });
+      await callTool(handle.url, 8, 'newtype.observe', { waitForVoiceMs: 5000 });
       assert.equal(voiceWaits[3], 5000);
     } finally {
-      if (previousAllow === undefined) delete process.env.INFRAME_ALLOW_LONG_POLL;
-      else process.env.INFRAME_ALLOW_LONG_POLL = previousAllow;
+      if (previousAllow === undefined) delete process.env.NEWTYPE_ALLOW_LONG_POLL;
+      else process.env.NEWTYPE_ALLOW_LONG_POLL = previousAllow;
     }
 
-    await callTool(handle.url, 9, 'inframe.observe', { waitForVoiceMs: 5000 });
+    await callTool(handle.url, 9, 'newtype.observe', { waitForVoiceMs: 5000 });
     assert.equal(voiceWaits[4], 250);
     assert.equal(observations[1], undefined, 'long-poll wait paths remain excluded from local SLA samples');
 
     const startedAt = clock.now();
-    await callTool(handle.url, 10, 'inframe.observe', {});
+    await callTool(handle.url, 10, 'newtype.observe', {});
     assert.equal(observations.length, 2);
-    assert.equal(observations[1]!.tool, 'inframe.observe');
+    assert.equal(observations[1]!.tool, 'newtype.observe');
     assert.equal(observations[1]!.startedAt, startedAt);
     assert.equal(observations[1]!.elapsedMs, 0);
     assert.equal(observations[1]!.localSlaMs, LOCAL_OP_SLA_MS);
@@ -348,19 +348,19 @@ test('round39 observe waits clamp to the remaining hard SLA unless longPoll or e
   }
 });
 
-test('round39 inframe.recall emits its local SLA observation', async () => {
+test('round39 newtype.recall emits its local SLA observation', async () => {
   const clock = new AdvancingClock();
-  const rt = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 500 } });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 500 } });
   await rt.start();
   const observations: LocalSlaObservation[] = [];
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
   });
   try {
-    const recall = await callTool(handle.url, 1, 'inframe.recall', { limit: 5 });
+    const recall = await callTool(handle.url, 1, 'newtype.recall', { limit: 5 });
     assert.deepEqual(Object.keys(recall), ['entries']);
     assert.equal(observations.length, 1);
-    assert.equal(observations[0]!.tool, 'inframe.recall');
+    assert.equal(observations[0]!.tool, 'newtype.recall');
     assert.equal(observations[0]!.startedAt, clock.now());
     assert.equal(observations[0]!.elapsedMs, 0);
     assert.equal(observations[0]!.withinLocalSla, true);
@@ -374,7 +374,7 @@ test('round39 inframe.recall emits its local SLA observation', async () => {
 
 test('round39 paint preparePaint timeout applies and dispatches the raw op with a diagnostic', async () => {
   const clock = new AdvancingClock();
-  const rt = new InframeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 100 } });
+  const rt = new NewtypeRuntime({ permissionMode: 'full_access', slaBudget: { clock, hardSlaMs: 100 } });
   await rt.start();
   const observations: LocalSlaObservation[] = [];
   const sinkContents: string[] = [];
@@ -385,7 +385,7 @@ test('round39 paint preparePaint timeout applies and dispatches the raw op with 
   let prepareStarted = false;
   let resolvePrepare: (op: any) => void = () => {};
   const pendingPrepare = new Promise<any>((resolve) => { resolvePrepare = resolve; });
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     onLocalSlaObservation: (observation) => observations.push(observation),
     preparePaint: (op) => {
       prepareCalls += 1;
@@ -405,7 +405,7 @@ test('round39 paint preparePaint timeout applies and dispatches the raw op with 
       op: 'upsert', id: 'round39-timeout', kind: 'text',
       rect: { x: 0, y: 0, width: 10, height: 10 }, content: 'raw',
     };
-    const pendingResponse = callTool(handle.url, 1, 'inframe.paint', { op: rawOp });
+    const pendingResponse = callTool(handle.url, 1, 'newtype.paint', { op: rawOp });
     await waitFor(() => prepareStarted);
     assert.ok(clock.timers.size >= 1, 'the preparePaint deadline timer must be armed');
     clock.advance(100);
@@ -421,7 +421,7 @@ test('round39 paint preparePaint timeout applies and dispatches the raw op with 
     await waitFor(() => sinkContents.length === 1);
     assert.deepEqual(sinkContents, ['raw']);
     await waitFor(() => observations.length === 1);
-    assert.equal(observations[0]!.tool, 'inframe.paint');
+    assert.equal(observations[0]!.tool, 'newtype.paint');
     assert.equal(observations[0]!.preparePaintTimedOut, true);
     assert.equal(observations[0]!.elapsedMs, 100);
     assert.equal(observations[0]!.withinHardSla, false);
@@ -437,7 +437,7 @@ test('round39 paint preparePaint timeout applies and dispatches the raw op with 
 
     // Normal completion clears the deadline timer and applies the adapted op.
     const fastOp = { ...rawOp, id: 'round39-fast', content: 'fast-raw' };
-    const fastAck = await callTool(handle.url, 2, 'inframe.paint', { op: fastOp });
+    const fastAck = await callTool(handle.url, 2, 'newtype.paint', { op: fastOp });
     assert.equal(fastAck.ok, true);
     assert.equal(fastAck.id, 'round39-fast');
     assert.equal(rt.overlay.get('round39-fast')?.content, 'fast-adapted');
@@ -451,7 +451,7 @@ test('round39 paint preparePaint timeout applies and dispatches the raw op with 
     const rejectedRaw = { ...rawOp, id: 'round39-rejected' };
     const rejected = await postMcp(handle.url, {
       jsonrpc: '2.0', id: 3, method: 'tools/call',
-      params: { name: 'inframe.paint', arguments: { op: rejectedRaw } },
+      params: { name: 'newtype.paint', arguments: { op: rejectedRaw } },
     });
     assert.equal(rejected.result.isError, true);
     assert.match(rejected.result.content[0].text, /preparePaint failed early/);
@@ -499,7 +499,7 @@ test('round39 startLayer1McpRuntime records local SLA observations in the 32-ent
   try {
     assert.ok(handle.url);
     for (let i = 0; i < 35; i += 1) {
-      const observed = await callTool(handle.url, i + 1, 'inframe.observe', {});
+      const observed = await callTool(handle.url, i + 1, 'newtype.observe', {});
       assert.equal(typeof observed.ts, 'number');
     }
     assert.equal(callerCalls, 35);
@@ -508,7 +508,7 @@ test('round39 startLayer1McpRuntime records local SLA observations in the 32-ent
     assert.equal(handle.localSlaObservations.length, 32);
     const snapshot = handle.localSlaObservations.snapshot();
     assert.equal(snapshot.length, 32);
-    assert.deepEqual(snapshot.map((observation) => observation.tool), Array(32).fill('inframe.observe'));
+    assert.deepEqual(snapshot.map((observation) => observation.tool), Array(32).fill('newtype.observe'));
     assert.equal(snapshot[0], forwarded[3], 'oldest entries are evicted first');
     assert.equal(snapshot[31], forwarded[34], 'the newest observation is retained last');
     assert.equal(snapshot.includes(forwarded[0]!), false);

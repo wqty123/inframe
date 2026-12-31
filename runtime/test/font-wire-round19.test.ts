@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { InframeRuntime } from '../src/bridge.js';
-import { startInframeMcpHttpServer } from '../src/mcp-transport.js';
+import { NewtypeRuntime } from '../src/bridge.js';
+import { startNewtypeMcpHttpServer } from '../src/mcp-transport.js';
 import { OverlaySurfaceManager } from '../src/overlay.js';
 import { InMemorySpatialLayerFS } from '../src/spatial-layerfs.js';
 import type { PaintOp } from '../src/types.js';
@@ -30,16 +30,16 @@ function mcpRequest(id: number, method: string, params: unknown = {}) {
   return { jsonrpc: '2.0', id, method, params };
 }
 
-test('Round19 inframe.paint accepts optional font fields on upsert/begin/delta/ready and forwards them unchanged', async () => {
-  const rt = new InframeRuntime();
+test('Round19 newtype.paint accepts optional font fields on upsert/begin/delta/ready and forwards them unchanged', async () => {
+  const rt = new NewtypeRuntime();
   const dispatched: PaintOp[] = [];
-  const handle = await startInframeMcpHttpServer(rt, {
+  const handle = await startNewtypeMcpHttpServer(rt, {
     paintSink: (op) => { dispatched.push(op); },
   });
   try {
     // upsert: all four optional font fields survive the zod parse, runtime state and native sink.
     const upsert = await postMcp(handle.url, mcpRequest(1, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'font-upsert', rect, kind: 'text', content: 'styled', ...styled } },
     }));
     assert.equal(upsert.json.result.isError, undefined, JSON.stringify(upsert.json.result));
@@ -60,7 +60,7 @@ test('Round19 inframe.paint accepts optional font fields on upsert/begin/delta/r
 
     // begin/delta/ready: font fields ride the streaming wire shape and merge like other rich fields.
     const begin = await postMcp(handle.url, mcpRequest(2, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'begin', streamId: 'font-stream', rect, kind: 'text', content: 'a', fontSize: 16, fontFamily: 'Georgia' } },
     }));
     assert.equal(begin.json.result.isError, undefined, JSON.stringify(begin.json.result));
@@ -68,7 +68,7 @@ test('Round19 inframe.paint accepts optional font fields on upsert/begin/delta/r
     assert.equal(rt.overlay.get('font-stream')?.fontFamily, 'Georgia');
 
     const delta = await postMcp(handle.url, mcpRequest(3, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'delta', streamId: 'font-stream', contentDelta: 'b', fontWeight: 600, fontItalic: true } },
     }));
     assert.equal(delta.json.result.isError, undefined, JSON.stringify(delta.json.result));
@@ -81,7 +81,7 @@ test('Round19 inframe.paint accepts optional font fields on upsert/begin/delta/r
     assert.equal(afterDelta.fontItalic, true);
 
     const ready = await postMcp(handle.url, mcpRequest(4, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'ready', streamId: 'font-stream', fontSize: 21.5, fontFamily: 'Consolas' } },
     }));
     assert.equal(ready.json.result.isError, undefined, JSON.stringify(ready.json.result));
@@ -106,7 +106,7 @@ test('Round19 inframe.paint accepts optional font fields on upsert/begin/delta/r
 
     // Legacy no-style paints keep the exact pre-Round17 wire and runtime shape.
     const legacy = await postMcp(handle.url, mcpRequest(5, 'tools/call', {
-      name: 'inframe.paint',
+      name: 'newtype.paint',
       arguments: { op: { op: 'upsert', id: 'font-legacy', rect, kind: 'text', content: 'plain' } },
     }));
     assert.equal(legacy.json.result.isError, undefined, JSON.stringify(legacy.json.result));

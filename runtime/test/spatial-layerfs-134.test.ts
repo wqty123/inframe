@@ -24,7 +24,7 @@ class ProbeSpatialLayerFS extends InMemorySpatialLayerFS {
 }
 
 test('SQLite entry-level dedupe: 50 large cards, 100 single-card commits', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-dedupe-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-dedupe-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   const hostKey = 'dedupe-host';
   const host = { hostKey };
@@ -118,7 +118,7 @@ test('Spatial LayerFS merge reports delete/modify conflicts without losing data'
   assert.equal(contentOf(store.status(hostKey, 'main')!.entries, 'b'), 'B0');
 });
 test('SQLite 3-way merge commit persists entry manifests and reloads', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-merge-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-merge-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   const hostKey = 'sqlite-merge-host';
   const host = { hostKey };
@@ -149,7 +149,7 @@ test('SQLite 3-way merge commit persists entry manifests and reloads', async () 
 });
 
 test('SQLite Spatial LayerFS keeps reading legacy entries_json commits and migrates spatial_objects', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-legacy-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-legacy-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   try {
     const { DatabaseSync } = await import('node:sqlite');
@@ -339,7 +339,7 @@ test('historyBlobs LRU evicts cold payloads and SQLite reloads them on demand', 
   assert.equal(memory.getHistoryBlob(b.blobHash), undefined); // no durable backing store in memory
   assert.equal(memory.cacheKeys().length, 2);
 
-  const dir = mkdtempSync(path.join(tmpdir(), 'inframe-layerfs-lru-'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'newtype-layerfs-lru-'));
   const dbPath = path.join(dir, 'spatial.sqlite');
   try {
     const store = await openSqliteSpatialLayerFS(dbPath, { maxHistoryBlobCache: 2 });

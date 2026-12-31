@@ -39,10 +39,10 @@ use crate::ime_candidate::{
 /// simulated keyboard/mouse input and no desktop switch in this path.
 pub const HOST_ZERO_FOCUS_CONTRACT: &str = "TSF thread-local COM activation only: no Win32 foreground activation, no synthetic input, no desktop switch; candidate state never outlives an inactive host";
 
-/// Emergency rollback switch (default on). `INFRAME_TSF_HOST=0` never touches
+/// Emergency rollback switch (default on). `NEWTYPE_TSF_HOST=0` never touches
 /// the TSF host, leaves the existing ASCII/Unicode ink path in place, and makes
 /// initialization report an unavailable health reason instead of throwing.
-pub const TSF_HOST_ENV: &str = "INFRAME_TSF_HOST";
+pub const TSF_HOST_ENV: &str = "NEWTYPE_TSF_HOST";
 
 pub fn tsf_host_enabled_from(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0") | Some("false") | Some("off") | Some("no"))
@@ -572,7 +572,7 @@ impl<B: TsfHostBackend> TsfHost<B> {
             TsfHostPhase::Uninitialized => {}
         }
         if !enabled {
-            self.health = TsfHostHealth::unavailable("disabled by INFRAME_TSF_HOST=0 (emergency rollback)");
+            self.health = TsfHostHealth::unavailable("disabled by NEWTYPE_TSF_HOST=0 (emergency rollback)");
             self.candidate_tracker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1651,7 +1651,7 @@ mod tests {
         let (mut host, trace) = test_host(None);
         assert!(!host.initialize_with_switch(false));
         assert_eq!(host.phase(), TsfHostPhase::Unavailable);
-        assert!(host.health().reason.as_deref().unwrap().contains("INFRAME_TSF_HOST=0"));
+        assert!(host.health().reason.as_deref().unwrap().contains("NEWTYPE_TSF_HOST=0"));
         assert!(trace.lock().unwrap().is_empty(), "disabled host must never touch COM");
         assert_eq!(host.route_key_event(true), TsfKeyDelivery::Passthrough);
     }

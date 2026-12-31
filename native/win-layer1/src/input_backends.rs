@@ -226,18 +226,18 @@ mod imp {
 
     /// Opt-in gate (issue #89 P1): kernel-driver injection is compliance-sensitive
     /// (LGPL userspace library; third-party driver fingerprinting), so it stays OFF
-    /// unless INFRAME_DRIVER_INJECTION=1 is set explicitly.
+    /// unless NEWTYPE_DRIVER_INJECTION=1 is set explicitly.
     fn driver_injection_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var("INFRAME_DRIVER_INJECTION")
+            std::env::var("NEWTYPE_DRIVER_INJECTION")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "on" | "ON"))
                 .unwrap_or(false)
         })
     }
 
     /// True when the Interception filter driver is installed, the userspace
-    /// library loaded successfully, and INFRAME_DRIVER_INJECTION opt-in is set.
+    /// library loaded successfully, and NEWTYPE_DRIVER_INJECTION opt-in is set.
     pub fn interception_available() -> bool {
         driver_injection_enabled() && api().is_some()
     }

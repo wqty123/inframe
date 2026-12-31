@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   SemanticPipeBuffer,
   TABLE_EDIT_MAX_VALUE_CHARS,
   UNIVERSAL_MCP_TOOL_NAMES,
   escapeTableEditTextForHtml,
   normalizeTableEditValue,
   parseTableEditEvent,
-  type InframeTableEditEvent,
+  type NewtypeTableEditEvent,
   type Rect,
   type SemanticPipePayload,
   type UiEvent,
@@ -46,8 +46,8 @@ function editEvent(payload: Record<string, unknown>, mode: 'data' | 'flattened' 
   } as UiEvent;
 }
 
-async function startTableRuntime(editable = true): Promise<InframeRuntime> {
-  const rt = new InframeRuntime();
+async function startTableRuntime(editable = true): Promise<NewtypeRuntime> {
+  const rt = new NewtypeRuntime();
   await rt.start();
   rt.paint({
     op: 'upsert',
@@ -64,8 +64,8 @@ async function startTableRuntime(editable = true): Promise<InframeRuntime> {
   return rt;
 }
 
-test('round73 semantic pipe is production-wired and projects a structured table through inframe.paint', async () => {
-  const rt = new InframeRuntime();
+test('round73 semantic pipe is production-wired and projects a structured table through newtype.paint', async () => {
+  const rt = new NewtypeRuntime();
   await rt.start();
   try {
     assert.equal(rt.semanticPipe instanceof SemanticPipeBuffer, true);
@@ -109,7 +109,7 @@ test('round73 semantic pipe is production-wired and projects a structured table 
     assert.equal(rt.semanticPipe.size, 0);
     assert.deepEqual(rt.semanticPipe.snapshot().dropBindings, []);
     assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], [
-      'inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall',
+      'newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall',
     ]);
   } finally {
     if (rt.getState() !== 'STOPPED') await rt.stop();
@@ -118,7 +118,7 @@ test('round73 semantic pipe is production-wired and projects a structured table 
 
 test('round73 table_edit callback is revision-safe, idempotent, bounds-checked and XSS-safe', async () => {
   const rt = await startTableRuntime();
-  const callbacks: InframeTableEditEvent[] = [];
+  const callbacks: NewtypeTableEditEvent[] = [];
   const unsubscribe = rt.onTableEdit((event) => callbacks.push(event));
   try {
     assert.equal(rt.tableEditRevision('tbl'), 0);

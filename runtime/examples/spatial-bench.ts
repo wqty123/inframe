@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { InframeRuntime } from '../src/bridge.js';
+import { NewtypeRuntime } from '../src/bridge.js';
 import { openSqliteSpatialLayerFS } from '../src/spatial-layerfs.js';
 import type { PaintOp } from '../src/types.js';
 
@@ -10,7 +10,7 @@ function msSince(start: number): number {
   return Number((performance.now() - start).toFixed(3));
 }
 
-const dir = mkdtempSync(path.join(tmpdir(), 'inframe-spatial-bench-'));
+const dir = mkdtempSync(path.join(tmpdir(), 'newtype-spatial-bench-'));
 try {
   const dbPath = path.join(dir, 'spatial.sqlite');
   const host = { hostKey: 'pdf:sha256:bench', fingerprint: 'bench' };
@@ -35,7 +35,7 @@ try {
   const mountMs = msSince(mountStart);
   reopened.close();
 
-  const runtime = new InframeRuntime();
+  const runtime = new NewtypeRuntime();
   await runtime.start();
   runtime.paint(patch, 1300);
   const moveStart = performance.now();

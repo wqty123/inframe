@@ -12,7 +12,7 @@ except Exception:
     pass
 
 root=tk.Tk()
-title=f'inframe-nack-host-{int(time.time()*1000)}'
+title=f'newtype-nack-host-{int(time.time()*1000)}'
 root.title(title)
 root.geometry('320x220+520+320')
 root.withdraw()

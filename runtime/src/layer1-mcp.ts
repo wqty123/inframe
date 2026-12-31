@@ -1,22 +1,23 @@
+import './env-compat.js';
 import type {
-  InframeRuntimeOptions,
-  InframeMcpHttpServerHandle,
-  InframeMcpStdioServerHandle,
+  NewtypeRuntimeOptions,
+  NewtypeMcpHttpServerHandle,
+  NewtypeMcpStdioServerHandle,
   LocalSlaObservation,
 } from './bridge.js';
 import {
-  InframeRuntime,
+  NewtypeRuntime,
   compileLanguagePolicyPrompt,
-  startInframeMcpHttpServer,
-  startInframeMcpStdioServer,
-  type InframeMcpServerOptions,
+  startNewtypeMcpHttpServer,
+  startNewtypeMcpStdioServer,
+  type NewtypeMcpServerOptions,
 } from './bridge.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
-import { InframeSettingsStore, type InframeSettingKey, type InframeSettingsLiveApplier } from './settings.js';
+import { NewtypeSettingsStore, type NewtypeSettingKey, type NewtypeSettingsLiveApplier } from './settings.js';
 import { FileAnchorStore } from './file-anchor-store.js';
 
 function isBareCommand(executable: string): boolean {
@@ -308,10 +309,10 @@ export interface Layer1McpRuntimeOptions {
   /** Round70: override/initial value for the gaze sidecar (settings/env apply when omitted). */
   readonly gazeSidecarEnabled?: boolean;
   /** Round70: injectable local persisted settings store (tests / custom data dir). */
-  readonly settingsStore?: InframeSettingsStore;
-  readonly runtime?: InframeRuntimeOptions;
+  readonly settingsStore?: NewtypeSettingsStore;
+  readonly runtime?: NewtypeRuntimeOptions;
   readonly client?: WindowsLayer1IpcClientOptions;
-  readonly server?: Omit<InframeMcpServerOptions, 'actionDriver' | 'paintSink'>;
+  readonly server?: Omit<NewtypeMcpServerOptions, 'actionDriver' | 'paintSink'>;
   readonly transport?: 'http' | 'stdio';
   readonly host?: string;
   readonly port?: number;
@@ -322,7 +323,7 @@ export interface Layer1McpRuntimeOptions {
 }
 
 export interface Layer1McpRuntimeHandle {
-  readonly runtime: InframeRuntime;
+  readonly runtime: NewtypeRuntime;
   readonly client: WindowsLayer1IpcClient;
   readonly connector: Layer1RuntimeConnector;
   readonly transport: 'http' | 'stdio';
@@ -330,13 +331,13 @@ export interface Layer1McpRuntimeHandle {
   /** Round70: on-demand loopback settings page URL (HTTP transport only). */
   readonly settingsUrl?: string;
   /** Round70: local persistent settings source (in-memory snapshot + change seam). */
-  readonly settingsStore: InframeSettingsStore;
+  readonly settingsStore: NewtypeSettingsStore;
   /** #237: production file-anchor store, rooted beside the unified settings file. */
-  readonly fileAnchorStore: InframeRuntime['fileAnchorStore'];
+  readonly fileAnchorStore: NewtypeRuntime['fileAnchorStore'];
   /** #237: production blank-desktop launcher, enabled from the ambientTyping setting. */
-  readonly ambientDesktopLauncher: InframeRuntime['ambientDesktopLauncher'];
+  readonly ambientDesktopLauncher: NewtypeRuntime['ambientDesktopLauncher'];
   /** #156/#237: production developer F12 annotation builder. */
-  readonly developerAnnotationBuilder: InframeRuntime['developerAnnotationBuilder'];
+  readonly developerAnnotationBuilder: NewtypeRuntime['developerAnnotationBuilder'];
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
   /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
@@ -357,14 +358,14 @@ export async function startLayer1McpRuntime(
   );
   const callerLocalSlaObserver = options.server?.onLocalSlaObservation;
   // Round70: one cached settings load at startup; env still overrides the file.
-  const settingsStore = options.settingsStore ?? new InframeSettingsStore({ env: process.env });
+  const settingsStore = options.settingsStore ?? new NewtypeSettingsStore({ env: process.env });
   const initialSettings = settingsStore.snapshot().settings;
   const gazeEnabled = options.gaze ?? initialSettings.gazeEnabled;
   const reflexInkEnabled = options.reflexInk ?? initialSettings.reflexInkEnabled;
   const sidecarEnabled = options.gazeSidecarEnabled ?? initialSettings.gazeSidecarEnabled;
   const envLanguagePolicyPrompt = options.runtime?.languagePolicy === undefined
     && options.runtime?.languagePolicyPrompt === undefined
-    ? process.env.INFRAME_LANGUAGE_POLICY
+    ? process.env.NEWTYPE_LANGUAGE_POLICY
     : undefined;
   const envLanguagePolicy = envLanguagePolicyPrompt !== undefined && envLanguagePolicyPrompt.trim().length > 0
     ? compileLanguagePolicyPrompt(envLanguagePolicyPrompt)
@@ -377,7 +378,7 @@ export async function startLayer1McpRuntime(
   const ambientLauncherOption = options.runtime?.ambientDesktopLauncher !== undefined
     ? options.runtime.ambientDesktopLauncher
     : initialSettings.ambientTyping;
-  const runtime = new InframeRuntime({
+  const runtime = new NewtypeRuntime({
     ...options.runtime,
     fileAnchorStore,
     ambientDesktopLauncher: ambientLauncherOption,
@@ -407,15 +408,15 @@ export async function startLayer1McpRuntime(
       console.error(`[layer1-mcp] spatial overlay sync failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   });
-  let transportHandle: InframeMcpHttpServerHandle | InframeMcpStdioServerHandle | null = null;
+  let transportHandle: NewtypeMcpHttpServerHandle | NewtypeMcpStdioServerHandle | null = null;
   let gazeSidecar: GazeSidecar | null = null;
   let detachLiveSettings: (() => void) | null = null;
   // Round76: persisted POST /api/settings hot-applies the switches that have a
   // real active runtime consumer. Unsupported switches stay restartRequired.
   // #237: ambientTyping is hot-applied through the Layer 1 control plane and is
   // acknowledged only when the native gate returns the requested enabled state.
-  const liveSettingsApplier: InframeSettingsLiveApplier = async (event) => {
-    const applied: InframeSettingKey[] = [];
+  const liveSettingsApplier: NewtypeSettingsLiveApplier = async (event) => {
+    const applied: NewtypeSettingKey[] = [];
     for (const key of event.changedFields) {
       if (key === 'gazeEnabled') {
         connector.setGazeEnabled(event.next.settings.gazeEnabled);
@@ -445,7 +446,7 @@ export async function startLayer1McpRuntime(
   };
   detachLiveSettings = settingsStore.setLiveApplier(liveSettingsApplier);
   const sidecarDisabled = !gazeEnabled || !sidecarEnabled
-    || process.env.INFRAME_GAZE_SIDECAR === '0' || options.gaze === false;
+    || process.env.NEWTYPE_GAZE_SIDECAR === '0' || options.gaze === false;
   try {
     if (options.validateConnection ?? true) {
       await client.aiStatus();
@@ -475,7 +476,7 @@ export async function startLayer1McpRuntime(
       // tracking with zero diagnostics. Resolve against import.meta.url like
       // every other module asset instead.
       const moduleDir = fileURLToPath(new URL('.', import.meta.url));
-      const pythonExe = process.env.INFRAME_GAZE_PYTHON
+      const pythonExe = process.env.NEWTYPE_GAZE_PYTHON
         ?? await probeEyetraxPythonAsync(moduleDir);
       // The compiled file lives at dist/src/layer1-mcp.js in the repo layout but
       // flattening/packaging can shift the relative depth — probe upward.
@@ -485,7 +486,7 @@ export async function startLayer1McpRuntime(
         join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
       ];
       const fallbackScript = join(moduleDir, '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py');
-      const scriptPath = process.env.INFRAME_GAZE_SIDECAR_SCRIPT
+      const scriptPath = process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT
         ?? scriptCandidates.find((candidate) => existsSync(candidate))
         ?? fallbackScript;
       const scriptExists = existsSync(scriptPath);
@@ -529,7 +530,7 @@ export async function startLayer1McpRuntime(
     // Round61: inject the Layer1 child-session control bridge through the same
     // options captured by the stateless MCP server; tools remain the same four.
     const childSessionBridge = options.server?.childSessionBridge ?? new Layer1ChildSessionBridge(client);
-    const serverOptions: InframeMcpServerOptions = {
+    const serverOptions: NewtypeMcpServerOptions = {
       ...options.server,
       actionDriver,
       childSessionBridge,
@@ -560,12 +561,12 @@ export async function startLayer1McpRuntime(
     };
     const transport = options.transport ?? 'http';
     if (transport === 'stdio') {
-      transportHandle = await startInframeMcpStdioServer(runtime, {
+      transportHandle = await startNewtypeMcpStdioServer(runtime, {
         ...serverOptions,
         manageRuntime: false,
       });
     } else {
-      transportHandle = await startInframeMcpHttpServer(runtime, {
+      transportHandle = await startNewtypeMcpHttpServer(runtime, {
         ...serverOptions,
         manageRuntime: false,
         settingsStore,

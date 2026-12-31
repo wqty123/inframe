@@ -67,50 +67,50 @@ impl AiServiceConfig {
     /// values always win. This keeps a model-less daemon useful for overlay/UIA/OCR while
     /// making a provisioned Windows host end-to-end without code changes.
     pub fn from_env() -> Self {
-        let model_dir = std::env::var_os("INFRAME_MODEL_DIR").map(PathBuf::from);
+        let model_dir = std::env::var_os("NEWTYPE_MODEL_DIR").map(PathBuf::from);
         let asr = SherpaAsrConfig {
             library_path: std::env::var_os(crate::ai::SHERPA_LIBRARY_ENV)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "sherpa-onnx-c-api.dll")),
-            encoder_path: std::env::var_os("INFRAME_ASR_ENCODER")
+            encoder_path: std::env::var_os("NEWTYPE_ASR_ENCODER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "encoder.onnx")),
-            decoder_path: std::env::var_os("INFRAME_ASR_DECODER")
+            decoder_path: std::env::var_os("NEWTYPE_ASR_DECODER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "decoder.onnx")),
-            joiner_path: std::env::var_os("INFRAME_ASR_JOINER")
+            joiner_path: std::env::var_os("NEWTYPE_ASR_JOINER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "joiner.onnx")),
-            tokens_path: std::env::var_os("INFRAME_ASR_TOKENS")
+            tokens_path: std::env::var_os("NEWTYPE_ASR_TOKENS")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "tokens.txt")),
-            provider: std::env::var("INFRAME_ASR_PROVIDER")
+            provider: std::env::var("NEWTYPE_ASR_PROVIDER")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| SherpaAsrConfig::default().provider),
             ..SherpaAsrConfig::default()
         };
         let vad = SherpaSileroVadConfig {
-            model_path: std::env::var_os("INFRAME_VAD_MODEL")
+            model_path: std::env::var_os("NEWTYPE_VAD_MODEL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "silero_vad.onnx")),
-            provider: std::env::var("INFRAME_ASR_PROVIDER")
+            provider: std::env::var("NEWTYPE_ASR_PROVIDER")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| SherpaSileroVadConfig::default().provider),
             ..SherpaSileroVadConfig::default()
         };
         let mobile_sam = MobileSamConfig {
-            encoder_path: std::env::var_os("INFRAME_MOBILESAM_ENCODER")
+            encoder_path: std::env::var_os("NEWTYPE_MOBILESAM_ENCODER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.encoder.onnx")),
-            decoder_path: std::env::var_os("INFRAME_MOBILESAM_DECODER")
+            decoder_path: std::env::var_os("NEWTYPE_MOBILESAM_DECODER")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "mobilesam.decoder.onnx")),
             ..MobileSamConfig::default()
         };
         let omni_parser = OmniParserConfig {
-            model_path: std::env::var_os("INFRAME_OMNIPARSER_MODEL")
+            model_path: std::env::var_os("NEWTYPE_OMNIPARSER_MODEL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| model_path(model_dir.as_ref(), "omniparser-v2.onnx")),
             ..OmniParserConfig::default()
@@ -136,8 +136,8 @@ impl AiServiceConfig {
         Self {
             onnx,
             model_dir,
-            enable_asr: env_truthy("INFRAME_ASR_ENABLED").unwrap_or(asr_models_present),
-            enable_vision: env_truthy("INFRAME_VISION_ENABLED").unwrap_or(vision_models_present),
+            enable_asr: env_truthy("NEWTYPE_ASR_ENABLED").unwrap_or(asr_models_present),
+            enable_vision: env_truthy("NEWTYPE_VISION_ENABLED").unwrap_or(vision_models_present),
             asr,
             vad,
             mobile_sam,
@@ -1107,7 +1107,7 @@ fn run_asr_pipeline(
     use ringbuf::traits::{Consumer, Producer, Split};
 
     let mut asr = SherpaStreamingAsr::create(api, &config.asr)?;
-    let vad_enabled = env_truthy("INFRAME_VAD_ENABLED").unwrap_or(true);
+    let vad_enabled = env_truthy("NEWTYPE_VAD_ENABLED").unwrap_or(true);
     let mut vad = if vad_enabled && config.vad.model_path.is_file() {
         match SherpaSileroVad::create(api, &config.vad) {
             Ok(vad) => {
@@ -1134,7 +1134,7 @@ fn run_asr_pipeline(
     // WASAPI shared-mode devices often use very small interrupt periods. A modest fixed
     // input buffer keeps bursty capture rescheduling from dropping audio while staying
     // around 20ms at common 48kHz microphone rates; deployments can tune it explicitly.
-    let buffer_frames = std::env::var("INFRAME_MIC_BUFFER_FRAMES")
+    let buffer_frames = std::env::var("NEWTYPE_MIC_BUFFER_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|frames| *frames >= 256)

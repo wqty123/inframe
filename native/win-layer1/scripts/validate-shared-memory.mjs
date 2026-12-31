@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { openValidatedWindowsSharedMemory } from '../../../runtime/dist/src/shared-memory.js';
 
-const pipePath = '\\\\.\\pipe\\inframe-layer1-v2';
+const pipePath = '\\\\.\\pipe\\newtype-layer1-v2';
 const socket = net.createConnection(pipePath);
 await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
 let socketError = null;

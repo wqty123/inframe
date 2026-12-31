@@ -266,7 +266,7 @@ test('round78 consistency lens folds numeric/currency/unit/percent/CJK boundarie
   const overlong = 'x'.repeat(CONSISTENCY_MAX_TEXT_CHARS + 1);
   assert.throws(() => new ConsistencyLens().addClaim(claim({ claimId: 'over:a', subjectKey: 'over', normalizedText: overlong })), RangeError);
 
-  assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], ['inframe.observe', 'inframe.paint', 'inframe.act', 'inframe.recall']);
+  assert.deepEqual([...UNIVERSAL_MCP_TOOL_NAMES], ['newtype.observe', 'newtype.paint', 'newtype.act', 'newtype.recall']);
   for (const name of ['transform-interlayer.ts', 'consistency-lens.ts']) {
     const source = readFileSync(new URL('../../src/' + name, import.meta.url), 'utf8');
     assert.equal(/SetForegroundWindow|SetCursorPos|SendInput|window\.focus|\.focus\s*\(/.test(source), false, name + ' must stay focus/preemption-free');

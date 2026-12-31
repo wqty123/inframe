@@ -227,11 +227,11 @@ mod platform {
     /// Capability token the host page announces in host_ready.capabilities and
     /// the `additionalDataAsJson` marker it matches on `sharedbufferreceived`.
     const L1_SHARED_BUFFER_CAPABILITY: &str = "shared_buffer";
-    const L1_SHARED_BUFFER_MARKER: &str = "inframeL1SharedBuffer";
+    const L1_SHARED_BUFFER_MARKER: &str = "newtypeL1SharedBuffer";
 
     /// Stable origin for the bundled host bundle. A `.invalid` name is reserved
     /// by RFC 6761, so it can never resolve to a real site (no DNS stall / leak).
-    const L1_HOST_VIRTUAL_HOSTNAME: &str = "inframe.l1-host.invalid";
+    const L1_HOST_VIRTUAL_HOSTNAME: &str = "newtype.l1-host.invalid";
     const L1_HOST_PLACEHOLDER_URL: &str =
         "data:text/html,<html><body style='background:transparent'></body></html>";
 
@@ -933,10 +933,10 @@ mod platform {
     static CRITICAL_FALLBACK_ENQUEUES: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
 
-    /// Rollback switch: `INFRAME_OUTBOX_CRITICAL_FALLBACK=0` restores the old
+    /// Rollback switch: `NEWTYPE_OUTBOX_CRITICAL_FALLBACK=0` restores the old
     /// drop-under-contention behavior for emergency rollback/tests. Default is on.
     fn critical_fallback_enabled() -> bool {
-        std::env::var_os("INFRAME_OUTBOX_CRITICAL_FALLBACK").map_or(true, |value| value != "0")
+        std::env::var_os("NEWTYPE_OUTBOX_CRITICAL_FALLBACK").map_or(true, |value| value != "0")
     }
 
     /// Push one critical item with a CAS loop (lock-free; callers are the LL hooks
@@ -1364,8 +1364,8 @@ mod platform {
         // executable, which is read-only under Program Files and lock-conflicts across
         // concurrent test runs.
         let udf = std::env::var("LOCALAPPDATA")
-            .map(|dir| format!("{dir}\\Inframe\\WebView2"))
-            .unwrap_or_else(|_| "C:\\Temp\\Inframe\\WebView2".to_string());
+            .map(|dir| format!("{dir}\\Newtype\\WebView2"))
+            .unwrap_or_else(|_| "C:\\Temp\\Newtype\\WebView2".to_string());
         let udf_wide = wide(&udf);
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |error_code, environment| {
@@ -1568,7 +1568,7 @@ mod platform {
 
             // Reverse channel (issue #79): the host page posts component interactions
             // (quiz answers, slider drags, hit-region reports) as JSON web messages;
-            // forward them into the shared uiEvents queue consumed by inframe.observe.
+            // forward them into the shared uiEvents queue consumed by newtype.observe.
             // The handler must stay alive for the WebView's lifetime — leak it with the
             // layer, same as the controller.
             let handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
@@ -2315,7 +2315,7 @@ mod platform {
         #[test]
         fn critical_fallback_env_zero_restores_counted_drop() {
             let _scope = OutboxTestScope::new();
-            let key = "INFRAME_OUTBOX_CRITICAL_FALLBACK";
+            let key = "NEWTYPE_OUTBOX_CRITICAL_FALLBACK";
             let previous = std::env::var_os(key);
             std::env::set_var(key, "0");
             let before_drops = outbox_drop_count();
@@ -2582,7 +2582,7 @@ mod platform {
         #[test]
         fn virtual_host_landing_url_is_https_with_reserved_invalid_tld() {
             let url = l1_host_virtual_url(L1_HOST_VIRTUAL_HOSTNAME);
-            assert_eq!(url, "https://inframe.l1-host.invalid/index.html");
+            assert_eq!(url, "https://newtype.l1-host.invalid/index.html");
             assert!(L1_HOST_VIRTUAL_HOSTNAME.ends_with(".invalid"));
             assert!(!L1_HOST_VIRTUAL_HOSTNAME.contains('/'));
             assert!(!url.contains('\\'));

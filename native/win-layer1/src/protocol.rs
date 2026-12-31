@@ -221,7 +221,9 @@ pub const METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT: &str = "layer1.scenarioB.hook
 pub const METHOD_SCENARIO_B_TRANSLATE: &str = "layer1.scenarioB.translate";
 
 
-pub const PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
+pub const PIPE_NAME: &str = r"\\.\pipe\newtype-layer1-v2";
+/// #126 one-release compatibility alias: the renamed daemon still accepts old runtime clients.
+pub const LEGACY_PIPE_NAME: &str = r"\\.\pipe\inframe-layer1-v2";
 
 /// Cached Windows `QueryPerformanceFrequency` (ticks per second).
 ///
@@ -2258,9 +2260,9 @@ mod tests {
             let line = line.strip_prefix('\'')?;
             line.strip_suffix("',")
         }).collect();
-        assert_eq!(names, vec!["inframe.observe", "inframe.paint", "inframe.act", "inframe.recall"]);
+        assert_eq!(names, vec!["newtype.observe", "newtype.paint", "newtype.act", "newtype.recall"]);
         assert_eq!(names.len(), 4);
-        let short: Vec<&str> = names.iter().map(|name| name.strip_prefix("inframe.").unwrap()).collect();
+        let short: Vec<&str> = names.iter().map(|name| name.strip_prefix("newtype.").unwrap()).collect();
         assert_eq!(short, vec!["observe", "paint", "act", "recall"]);
     }
 }

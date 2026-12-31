@@ -1,5 +1,6 @@
+import { applyLegacyEnvAliases } from './env-compat.js';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -7,23 +8,23 @@ import { z } from 'zod';
 import type { PermissionMode } from './types.js';
 
 /** Round70: versioned local settings file written atomically by the loopback settings page. */
-export const INFRAME_SETTINGS_VERSION = 1;
-export const INFRAME_SETTINGS_FILE_NAME = 'settings.json';
-export const DEFAULT_INFRAME_HTTP_PORT = 39271;
+export const NEWTYPE_SETTINGS_VERSION = 1;
+export const NEWTYPE_SETTINGS_FILE_NAME = 'settings.json';
+export const DEFAULT_NEWTYPE_HTTP_PORT = 39271;
 
 /** Environment variables remain startup defaults or explicit overrides (existing scripts keep working). */
-export const INFRAME_SETTINGS_ENV_KEYS = {
-  gazeEnabled: 'INFRAME_GAZE',
-  gazeSidecarEnabled: 'INFRAME_GAZE_SIDECAR',
-  reflexInkEnabled: 'INFRAME_REFLEX_INK',
-  ambientTyping: 'INFRAME_AMBIENT_TYPING',
-  ambientMouse: 'INFRAME_AMBIENT_MOUSE',
-  ambientClick: 'INFRAME_AMBIENT_CLICK',
-  permissionMode: 'INFRAME_PERMISSION_MODE',
-  httpPort: 'INFRAME_MCP_PORT',
+export const NEWTYPE_SETTINGS_ENV_KEYS = {
+  gazeEnabled: 'NEWTYPE_GAZE',
+  gazeSidecarEnabled: 'NEWTYPE_GAZE_SIDECAR',
+  reflexInkEnabled: 'NEWTYPE_REFLEX_INK',
+  ambientTyping: 'NEWTYPE_AMBIENT_TYPING',
+  ambientMouse: 'NEWTYPE_AMBIENT_MOUSE',
+  ambientClick: 'NEWTYPE_AMBIENT_CLICK',
+  permissionMode: 'NEWTYPE_PERMISSION_MODE',
+  httpPort: 'NEWTYPE_MCP_PORT',
 } as const;
 
-export const INFRAME_SETTINGS_KEYS = [
+export const NEWTYPE_SETTINGS_KEYS = [
   'gazeEnabled',
   'gazeSidecarEnabled',
   'reflexInkEnabled',
@@ -33,12 +34,12 @@ export const INFRAME_SETTINGS_KEYS = [
   'permissionMode',
 ] as const;
 
-export type InframeSettingKey = typeof INFRAME_SETTINGS_KEYS[number];
-export type InframePermissionMode = PermissionMode;
-export type InframeSettingsEnvPriority = 'override' | 'default';
+export type NewtypeSettingKey = typeof NEWTYPE_SETTINGS_KEYS[number];
+export type NewtypePermissionMode = PermissionMode;
+export type NewtypeSettingsEnvPriority = 'override' | 'default';
 
 /** Non-enumerable marker used to carry an explicit CLI lock without mutating the real env. */
-const CLI_PERMISSION_LOCK_KEY = Symbol.for('inframe.settings.cliPermissionMode');
+const CLI_PERMISSION_LOCK_KEY = Symbol.for('newtype.settings.cliPermissionMode');
 const PERMISSION_MODE_VALUES = ['read_only', 'confirm_writes', 'full_access'] as const;
 
 export function markCliPermissionModeEnv(
@@ -48,37 +49,37 @@ export function markCliPermissionModeEnv(
   if (!(PERMISSION_MODE_VALUES as readonly string[]).includes(cliPermissionMode)) {
     throw new RangeError(`invalid permission mode: ${cliPermissionMode}`);
   }
-  const copy: NodeJS.ProcessEnv = { ...env, INFRAME_PERMISSION_MODE: cliPermissionMode };
+  const copy: NodeJS.ProcessEnv = { ...env, NEWTYPE_PERMISSION_MODE: cliPermissionMode };
   Object.defineProperty(copy, CLI_PERMISSION_LOCK_KEY, { value: cliPermissionMode, enumerable: false });
   return copy;
 }
 
-function cliPermissionLockFromEnv(env: NodeJS.ProcessEnv): InframePermissionMode | undefined {
+function cliPermissionLockFromEnv(env: NodeJS.ProcessEnv): NewtypePermissionMode | undefined {
   const value = (env as unknown as Record<symbol, unknown>)[CLI_PERMISSION_LOCK_KEY];
   return typeof value === 'string' && (PERMISSION_MODE_VALUES as readonly string[]).includes(value)
-    ? value as InframePermissionMode
+    ? value as NewtypePermissionMode
     : undefined;
 }
-export type InframeSettingSource = 'env' | 'file' | 'default';
-export type InframeSettingsLoadStatus = 'missing' | 'loaded' | 'invalid_fallback';
+export type NewtypeSettingSource = 'env' | 'file' | 'default';
+export type NewtypeSettingsLoadStatus = 'missing' | 'loaded' | 'invalid_fallback';
 
-export interface InframeWritableSettings {
+export interface NewtypeWritableSettings {
   readonly gazeEnabled: boolean;
   readonly gazeSidecarEnabled: boolean;
   readonly reflexInkEnabled: boolean;
   readonly ambientTyping: boolean;
   readonly ambientMouse: boolean;
   readonly ambientClick: boolean;
-  readonly permissionMode: InframePermissionMode;
+  readonly permissionMode: NewtypePermissionMode;
 }
 
-export interface InframeSettings extends InframeWritableSettings {
-  /** Read-only display: determined by --port / INFRAME_MCP_PORT; changes apply next start. */
+export interface NewtypeSettings extends NewtypeWritableSettings {
+  /** Read-only display: determined by --port / NEWTYPE_MCP_PORT; changes apply next start. */
   readonly httpPort: number;
 }
 
 /** Built-in fail-closed defaults: preserve current startup behavior when no file/env exists. */
-export const DEFAULT_INFRAME_SETTINGS: InframeWritableSettings = Object.freeze({
+export const DEFAULT_NEWTYPE_SETTINGS: NewtypeWritableSettings = Object.freeze({
   gazeEnabled: true,
   gazeSidecarEnabled: true,
   reflexInkEnabled: true,
@@ -88,43 +89,43 @@ export const DEFAULT_INFRAME_SETTINGS: InframeWritableSettings = Object.freeze({
   permissionMode: 'confirm_writes' as const,
 });
 
-export interface InframeSettingsSnapshot {
+export interface NewtypeSettingsSnapshot {
   /** Effective values after env/file/default precedence, including read-only httpPort. */
-  readonly settings: InframeSettings;
+  readonly settings: NewtypeSettings;
   /** Values stored in the local file (defaults when the file is missing/invalid). */
-  readonly persisted: InframeWritableSettings;
-  readonly sources: Readonly<Record<InframeSettingKey, InframeSettingSource>>;
+  readonly persisted: NewtypeWritableSettings;
+  readonly sources: Readonly<Record<NewtypeSettingKey, NewtypeSettingSource>>;
   /** Effective keys currently sourced from an environment variable. */
-  readonly envOverrides: readonly InframeSettingKey[];
+  readonly envOverrides: readonly NewtypeSettingKey[];
   readonly httpPortSource: 'env' | 'default' | 'option';
-  readonly envPriority: InframeSettingsEnvPriority;
-  readonly loadStatus: InframeSettingsLoadStatus;
+  readonly envPriority: NewtypeSettingsEnvPriority;
+  readonly loadStatus: NewtypeSettingsLoadStatus;
   readonly loadError: string | null;
   readonly filePath: string;
   /** Writable fields whose effective value differs from the running/applied baseline. */
   readonly restartRequired: boolean;
-  readonly restartRequiredFields: readonly InframeSettingKey[];
+  readonly restartRequiredFields: readonly NewtypeSettingKey[];
   /** Writable fields applied live through a registered runtime applier (never env-locked). */
-  readonly appliedLiveFields: readonly InframeSettingKey[];
+  readonly appliedLiveFields: readonly NewtypeSettingKey[];
   /** Fields locked by an explicit CLI option (currently only permissionMode). */
-  readonly cliLockedFields: readonly InframeSettingKey[];
+  readonly cliLockedFields: readonly NewtypeSettingKey[];
   /** Persisted MCP port (next startup); kept separate from the read-only effective httpPort. */
   readonly mcpPort: number;
   readonly mcpPortSource: 'file' | 'default';
 }
 
-export interface InframeSettingsStoreOptions {
+export interface NewtypeSettingsStoreOptions {
   readonly filePath?: string;
   /** Injectable for tests; production reads process.env. */
   readonly env?: NodeJS.ProcessEnv;
   /** override: env > file > defaults. default: file > env > defaults. */
-  readonly envPriority?: InframeSettingsEnvPriority;
+  readonly envPriority?: NewtypeSettingsEnvPriority;
   /** Explicit startup port (e.g. --port) for read-only display. */
   readonly httpPort?: number;
   /** Optional live-apply hook; see setLiveApplier() for the runtime-owned wiring seam. */
-  readonly liveApplier?: InframeSettingsLiveApplier;
+  readonly liveApplier?: NewtypeSettingsLiveApplier;
   /** Explicit CLI lock; normally propagated via settingsEnvWithCliPermissionMode. */
-  readonly cliPermissionMode?: InframePermissionMode;
+  readonly cliPermissionMode?: NewtypePermissionMode;
 }
 
 export class SettingsValidationError extends Error {
@@ -138,7 +139,7 @@ export class SettingsValidationError extends Error {
 
 const permissionModeSchema = z.enum(['read_only', 'confirm_writes', 'full_access']);
 const persistedSettingsSchema = z.object({
-  version: z.literal(INFRAME_SETTINGS_VERSION),
+  version: z.literal(NEWTYPE_SETTINGS_VERSION),
   gazeEnabled: z.boolean(),
   gazeSidecarEnabled: z.boolean(),
   reflexInkEnabled: z.boolean(),
@@ -165,30 +166,30 @@ const settingsPatchSchema = rawSettingsPatchSchema.refine(
   { message: 'at least one setting is required' },
 );
 
-export type InframeSettingsPatch = z.infer<typeof rawSettingsPatchSchema>;
+export type NewtypeSettingsPatch = z.infer<typeof rawSettingsPatchSchema>;
 
-export interface InframeSettingsLiveApplyEvent {
-  readonly patch: InframeSettingsPatch;
+export interface NewtypeSettingsLiveApplyEvent {
+  readonly patch: NewtypeSettingsPatch;
   /** Effective writable fields changed by this update and eligible for live application. */
-  readonly changedFields: readonly InframeSettingKey[];
-  readonly previous: InframeSettingsSnapshot;
+  readonly changedFields: readonly NewtypeSettingKey[];
+  readonly previous: NewtypeSettingsSnapshot;
   /** Effective snapshot after persistence, before acknowledgement. */
-  readonly next: InframeSettingsSnapshot;
+  readonly next: NewtypeSettingsSnapshot;
 }
 
 /** Apply hot-capable switches to the active runtime; return the keys actually applied. */
-export type InframeSettingsLiveApplier = (
-  event: InframeSettingsLiveApplyEvent,
-) => readonly InframeSettingKey[] | Promise<readonly InframeSettingKey[]>;
+export type NewtypeSettingsLiveApplier = (
+  event: NewtypeSettingsLiveApplyEvent,
+) => readonly NewtypeSettingKey[] | Promise<readonly NewtypeSettingKey[]>;
 
 function zodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => `${issue.path.length > 0 ? issue.path.join('.') : '(root)'}: ${issue.message}`);
 }
 
 /** Strict patch validation for POST /api/settings (unknown keys, wrong types and empty patches fail). */
-export function parseInframeSettingsPatch(input: unknown): InframeSettingsPatch {
+export function parseNewtypeSettingsPatch(input: unknown): NewtypeSettingsPatch {
   if (input !== null && typeof input === 'object' && !Array.isArray(input) && Object.prototype.hasOwnProperty.call(input, 'httpPort')) {
-    throw new SettingsValidationError('httpPort is read-only; use --port or INFRAME_MCP_PORT and restart', [
+    throw new SettingsValidationError('httpPort is read-only; use --port or NEWTYPE_MCP_PORT and restart', [
       'httpPort: read-only (changes apply on next start)',
     ]);
   }
@@ -214,20 +215,27 @@ function parsePort(raw: string | undefined): number | undefined {
 }
 
 function resolveSettingsFilePath(env: NodeJS.ProcessEnv): string {
-  const dataDir = env.INFRAME_DATA_DIR?.trim() || join(homedir(), '.inframe');
-  return join(dataDir, INFRAME_SETTINGS_FILE_NAME);
+  const explicitDir = env.NEWTYPE_DATA_DIR?.trim();
+  if (explicitDir) return join(explicitDir, NEWTYPE_SETTINGS_FILE_NAME);
+  const home = homedir();
+  const newPath = join(home, '.newtype', NEWTYPE_SETTINGS_FILE_NAME);
+  const legacyPath = join(home, '.inframe', NEWTYPE_SETTINGS_FILE_NAME);
+  // #126 compatibility: keep using an existing legacy settings file until the
+  // user migrates it; a fresh install always uses ~/.newtype.
+  if (!existsSync(newPath) && existsSync(legacyPath)) return legacyPath;
+  return newPath;
 }
 
-function isSettingKey(key: string): key is InframeSettingKey {
-  return (INFRAME_SETTINGS_KEYS as readonly string[]).includes(key);
+function isSettingKey(key: string): key is NewtypeSettingKey {
+  return (NEWTYPE_SETTINGS_KEYS as readonly string[]).includes(key);
 }
 
-interface ParsedInframeSettingsFile {
-  readonly settings: InframeWritableSettings;
+interface ParsedNewtypeSettingsFile {
+  readonly settings: NewtypeWritableSettings;
   readonly mcpPort: number;
 }
 
-function parsePersistedFile(raw: string): ParsedInframeSettingsFile {
+function parsePersistedFile(raw: string): ParsedNewtypeSettingsFile {
   let json: unknown;
   try {
     json = JSON.parse(raw);
@@ -238,20 +246,20 @@ function parsePersistedFile(raw: string): ParsedInframeSettingsFile {
   if (!parsed.success) throw new Error(`invalid settings schema: ${zodIssues(parsed.error).join('; ')}`);
   const { version: _version, mcpPort, ...settings } = parsed.data;
   return {
-    settings: Object.freeze(settings) as InframeWritableSettings,
-    mcpPort: mcpPort ?? DEFAULT_INFRAME_HTTP_PORT,
+    settings: Object.freeze(settings) as NewtypeWritableSettings,
+    mcpPort: mcpPort ?? DEFAULT_NEWTYPE_HTTP_PORT,
   };
 }
 
-function serializePersistedSettings(settings: InframeWritableSettings, mcpPort: number): string {
-  return `${JSON.stringify({ version: INFRAME_SETTINGS_VERSION, ...settings, mcpPort }, null, 2)}\n`;
+function serializePersistedSettings(settings: NewtypeWritableSettings, mcpPort: number): string {
+  return `${JSON.stringify({ version: NEWTYPE_SETTINGS_VERSION, ...settings, mcpPort }, null, 2)}\n`;
 }
 
 /** temp + fsync + same-directory rename so readers never observe a partially written JSON file. */
 async function writeSettingsFileAtomically(
   filePath: string,
-  settings: InframeWritableSettings,
-  mcpPort: number = DEFAULT_INFRAME_HTTP_PORT,
+  settings: NewtypeWritableSettings,
+  mcpPort: number = DEFAULT_NEWTYPE_HTTP_PORT,
 ): Promise<void> {
   const directory = dirname(filePath);
   await mkdir(directory, { recursive: true });
@@ -278,33 +286,34 @@ async function writeSettingsFileAtomically(
  * cached snapshot); writes are serialized and atomic; change listeners provide the seam
  * for future hot application without touching disk on every tool call.
  */
-export class InframeSettingsStore {
+export class NewtypeSettingsStore {
   readonly filePath: string;
-  readonly envPriority: InframeSettingsEnvPriority;
+  readonly envPriority: NewtypeSettingsEnvPriority;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly envValues: Partial<InframeWritableSettings>;
-  private readonly cliPermissionLock: InframePermissionMode | undefined;
-  private mcpPortValue: number = DEFAULT_INFRAME_HTTP_PORT;
+  private readonly envValues: Partial<NewtypeWritableSettings>;
+  private readonly cliPermissionLock: NewtypePermissionMode | undefined;
+  private mcpPortValue: number = DEFAULT_NEWTYPE_HTTP_PORT;
   private readonly configuredHttpPort: number;
   private readonly httpPortSource: 'env' | 'default' | 'option';
-  private persisted: InframeWritableSettings;
+  private persisted: NewtypeWritableSettings;
   private hasFileValues = false;
-  private loadStatus: InframeSettingsLoadStatus = 'missing';
+  private loadStatus: NewtypeSettingsLoadStatus = 'missing';
   private loadError: string | null = null;
-  private appliedSettings: InframeWritableSettings;
-  private snapshotValue!: InframeSettingsSnapshot;
-  private liveApplier: InframeSettingsLiveApplier | null;
-  private readonly appliedLiveFieldSet = new Set<InframeSettingKey>();
-  private readonly listeners = new Set<(snapshot: InframeSettingsSnapshot) => void>();
+  private appliedSettings: NewtypeWritableSettings;
+  private snapshotValue!: NewtypeSettingsSnapshot;
+  private liveApplier: NewtypeSettingsLiveApplier | null;
+  private readonly appliedLiveFieldSet = new Set<NewtypeSettingKey>();
+  private readonly listeners = new Set<(snapshot: NewtypeSettingsSnapshot) => void>();
   private writeChain: Promise<void> = Promise.resolve();
 
-  constructor(options: InframeSettingsStoreOptions = {}) {
+  constructor(options: NewtypeSettingsStoreOptions = {}) {
     this.env = options.env ?? process.env;
+    applyLegacyEnvAliases(this.env);
     this.envPriority = options.envPriority ?? 'override';
     this.filePath = options.filePath ?? resolveSettingsFilePath(this.env);
     this.cliPermissionLock = options.cliPermissionMode ?? cliPermissionLockFromEnv(this.env);
     this.envValues = this.readEnvValues();
-    const envPort = parsePort(this.env[INFRAME_SETTINGS_ENV_KEYS.httpPort]);
+    const envPort = parsePort(this.env[NEWTYPE_SETTINGS_ENV_KEYS.httpPort]);
     if (options.httpPort !== undefined && Number.isInteger(options.httpPort) && options.httpPort >= 0 && options.httpPort <= 65535) {
       this.configuredHttpPort = options.httpPort;
       this.httpPortSource = 'option';
@@ -312,10 +321,10 @@ export class InframeSettingsStore {
       this.configuredHttpPort = envPort;
       this.httpPortSource = 'env';
     } else {
-      this.configuredHttpPort = DEFAULT_INFRAME_HTTP_PORT;
+      this.configuredHttpPort = DEFAULT_NEWTYPE_HTTP_PORT;
       this.httpPortSource = 'default';
     }
-    this.persisted = DEFAULT_INFRAME_SETTINGS;
+    this.persisted = DEFAULT_NEWTYPE_SETTINGS;
     this.readInitialFile();
     this.appliedSettings = this.effectiveWritableSettings();
     this.liveApplier = options.liveApplier ?? null;
@@ -323,18 +332,18 @@ export class InframeSettingsStore {
   }
 
   /** Cached in-memory view; safe to call on the hot path (no file I/O, no RPC). */
-  snapshot(): InframeSettingsSnapshot {
+  snapshot(): NewtypeSettingsSnapshot {
     return this.snapshotValue;
   }
 
   /** Subscribe to successful persisted updates. Returns an unsubscribe function. */
-  onChange(listener: (snapshot: InframeSettingsSnapshot) => void): () => void {
+  onChange(listener: (snapshot: NewtypeSettingsSnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
 
   /** Register (or clear) the runtime live-apply hook; returns a safe disposer. */
-  setLiveApplier(applier: InframeSettingsLiveApplier | null): () => void {
+  setLiveApplier(applier: NewtypeSettingsLiveApplier | null): () => void {
     const previous = this.liveApplier;
     this.liveApplier = applier;
     return () => {
@@ -343,8 +352,8 @@ export class InframeSettingsStore {
   }
 
   /** Mark the current effective writable values as applied (manual acknowledgement seam). */
-  acknowledgeApplied(settings: Partial<InframeWritableSettings> = this.effectiveWritableSettings()): void {
-    const applied: { -readonly [K in InframeSettingKey]?: InframeWritableSettings[K] } = { ...this.appliedSettings };
+  acknowledgeApplied(settings: Partial<NewtypeWritableSettings> = this.effectiveWritableSettings()): void {
+    const applied: { -readonly [K in NewtypeSettingKey]?: NewtypeWritableSettings[K] } = { ...this.appliedSettings };
     for (const [key, value] of Object.entries(settings)) {
       if (isSettingKey(key) && value !== undefined) {
         applied[key] = value as never;
@@ -356,22 +365,22 @@ export class InframeSettingsStore {
   }
 
   /** Validate, serialize and atomically persist a partial update, apply live hooks, then notify listeners. */
-  async update(input: unknown): Promise<InframeSettingsSnapshot> {
-    const patch = parseInframeSettingsPatch(input);
-    const work = async (): Promise<InframeSettingsSnapshot> => {
+  async update(input: unknown): Promise<NewtypeSettingsSnapshot> {
+    const patch = parseNewtypeSettingsPatch(input);
+    const work = async (): Promise<NewtypeSettingsSnapshot> => {
       const previous = this.snapshotValue;
       // First write with envPriority='default': env values are the effective
       // startup defaults while no file exists. Materialize that effective
       // baseline (env defaults + built-in defaults for unset keys) instead of
-      // expanding the hard-coded DEFAULT_INFRAME_SETTINGS and silently wiping
-      // unrelated env defaults such as INFRAME_GAZE=0. Keeping the baseline
+      // expanding the hard-coded DEFAULT_NEWTYPE_SETTINGS and silently wiping
+      // unrelated env defaults such as NEWTYPE_GAZE=0. Keeping the baseline
       // equal to the already-applied env-derived values also avoids a false
       // restartRequired flag for untouched keys.
-      const baseline: InframeWritableSettings = !this.hasFileValues && this.envPriority === 'default'
+      const baseline: NewtypeWritableSettings = !this.hasFileValues && this.envPriority === 'default'
         ? this.effectiveWritableSettings()
         : this.persisted;
       const { mcpPort, ...writablePatch } = patch;
-      const next: InframeWritableSettings = Object.freeze({ ...baseline, ...writablePatch });
+      const next: NewtypeWritableSettings = Object.freeze({ ...baseline, ...writablePatch });
       const nextMcpPort = mcpPort ?? this.mcpPortValue;
       await writeSettingsFileAtomically(this.filePath, next, nextMcpPort);
       this.persisted = next;
@@ -381,11 +390,11 @@ export class InframeSettingsStore {
       this.loadError = null;
       const beforeApply = this.buildSnapshot();
       // Env-sourced values are startup-locked and are never sent to the live applier.
-      const changedFields = INFRAME_SETTINGS_KEYS.filter((key) =>
+      const changedFields = NEWTYPE_SETTINGS_KEYS.filter((key) =>
         patch[key] !== undefined
         && beforeApply.sources[key] !== 'env'
         && beforeApply.settings[key] !== this.appliedSettings[key]);
-      const appliedKeys: InframeSettingKey[] = [];
+      const appliedKeys: NewtypeSettingKey[] = [];
       if (this.liveApplier !== null && changedFields.length > 0) {
         try {
           const result = await this.liveApplier({
@@ -395,7 +404,7 @@ export class InframeSettingsStore {
             next: beforeApply,
           });
           if (Array.isArray(result)) {
-            const seen = new Set<InframeSettingKey>();
+            const seen = new Set<NewtypeSettingKey>();
             for (const key of result) {
               if (typeof key === 'string' && isSettingKey(key) && changedFields.includes(key) && !seen.has(key)) {
                 seen.add(key);
@@ -408,7 +417,7 @@ export class InframeSettingsStore {
         }
       }
       if (appliedKeys.length > 0) {
-        const applied: { -readonly [K in InframeSettingKey]?: InframeWritableSettings[K] } = { ...this.appliedSettings };
+        const applied: { -readonly [K in NewtypeSettingKey]?: NewtypeWritableSettings[K] } = { ...this.appliedSettings };
         for (const key of appliedKeys) {
           applied[key] = beforeApply.settings[key] as never;
           this.appliedLiveFieldSet.add(key);
@@ -426,14 +435,14 @@ export class InframeSettingsStore {
     return operation;
   }
 
-  private readEnvValues(): Partial<InframeWritableSettings> {
-    const values: { -readonly [K in InframeSettingKey]?: InframeWritableSettings[K] } = {};
-    for (const key of INFRAME_SETTINGS_KEYS) {
+  private readEnvValues(): Partial<NewtypeWritableSettings> {
+    const values: { -readonly [K in NewtypeSettingKey]?: NewtypeWritableSettings[K] } = {};
+    for (const key of NEWTYPE_SETTINGS_KEYS) {
       if (key === 'permissionMode') {
-        const raw = this.env[INFRAME_SETTINGS_ENV_KEYS.permissionMode]?.trim();
+        const raw = this.env[NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]?.trim();
         if (raw && (raw === 'read_only' || raw === 'confirm_writes' || raw === 'full_access')) values.permissionMode = raw;
       } else {
-        const parsed = parseEnvBoolean(this.env[INFRAME_SETTINGS_ENV_KEYS[key]]);
+        const parsed = parseEnvBoolean(this.env[NEWTYPE_SETTINGS_ENV_KEYS[key]]);
         if (parsed !== undefined) values[key] = parsed;
       }
     }
@@ -464,17 +473,17 @@ export class InframeSettingsStore {
       this.loadError = null;
     } catch (error) {
       // Fail closed: keep built-in defaults, never crash startup on a corrupt local file.
-      this.persisted = DEFAULT_INFRAME_SETTINGS;
-      this.mcpPortValue = DEFAULT_INFRAME_HTTP_PORT;
+      this.persisted = DEFAULT_NEWTYPE_SETTINGS;
+      this.mcpPortValue = DEFAULT_NEWTYPE_HTTP_PORT;
       this.hasFileValues = false;
       this.loadStatus = 'invalid_fallback';
       this.loadError = error instanceof Error ? error.message : String(error);
     }
   }
 
-  private effectiveWritableSettings(): InframeWritableSettings {
-    const values: Record<InframeSettingKey, boolean | InframePermissionMode> = { ...DEFAULT_INFRAME_SETTINGS };
-    for (const key of INFRAME_SETTINGS_KEYS) {
+  private effectiveWritableSettings(): NewtypeWritableSettings {
+    const values: Record<NewtypeSettingKey, boolean | NewtypePermissionMode> = { ...DEFAULT_NEWTYPE_SETTINGS };
+    for (const key of NEWTYPE_SETTINGS_KEYS) {
       const envValue = this.envValues[key];
       if (key === 'permissionMode' && this.cliPermissionLock !== undefined) {
         values[key] = this.cliPermissionLock;
@@ -486,14 +495,14 @@ export class InframeSettingsStore {
         values[key] = envValue;
       }
     }
-    return Object.freeze(values) as InframeWritableSettings;
+    return Object.freeze(values) as NewtypeWritableSettings;
   }
 
-  private buildSnapshot(): InframeSettingsSnapshot {
+  private buildSnapshot(): NewtypeSettingsSnapshot {
     const effective = this.effectiveWritableSettings();
-    const sources: { -readonly [K in InframeSettingKey]: InframeSettingSource } = { ...({} as Record<InframeSettingKey, InframeSettingSource>) };
-    const envOverrides: InframeSettingKey[] = [];
-    for (const key of INFRAME_SETTINGS_KEYS) {
+    const sources: { -readonly [K in NewtypeSettingKey]: NewtypeSettingSource } = { ...({} as Record<NewtypeSettingKey, NewtypeSettingSource>) };
+    const envOverrides: NewtypeSettingKey[] = [];
+    for (const key of NEWTYPE_SETTINGS_KEYS) {
       const envValue = this.envValues[key];
       if (key === 'permissionMode' && this.cliPermissionLock !== undefined) {
         sources[key] = 'env';
@@ -510,10 +519,10 @@ export class InframeSettingsStore {
         sources[key] = 'default';
       }
     }
-    const restartRequiredFields = INFRAME_SETTINGS_KEYS.filter((key) => effective[key] !== this.appliedSettings[key]);
-    const appliedLiveFields = INFRAME_SETTINGS_KEYS.filter((key) =>
+    const restartRequiredFields = NEWTYPE_SETTINGS_KEYS.filter((key) => effective[key] !== this.appliedSettings[key]);
+    const appliedLiveFields = NEWTYPE_SETTINGS_KEYS.filter((key) =>
       this.appliedLiveFieldSet.has(key) && !restartRequiredFields.includes(key));
-    const cliLockedFields: InframeSettingKey[] = this.cliPermissionLock !== undefined ? ['permissionMode'] : [];
+    const cliLockedFields: NewtypeSettingKey[] = this.cliPermissionLock !== undefined ? ['permissionMode'] : [];
     return Object.freeze({
       settings: Object.freeze({ ...effective, httpPort: this.configuredHttpPort }),
       persisted: this.persisted,
