@@ -146,6 +146,6 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans
-          arguments: --all-features --config ${{ github.workspace }}/native/win-layer1/deny.toml
+          arguments: --all-features --config native/win-layer1/deny.toml
           manifest-path: native/win-layer1/Cargo.toml
           log-level: warn
