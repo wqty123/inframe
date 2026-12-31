@@ -643,6 +643,21 @@ export interface ExternalWindowActivity {
   readonly tsMs?: number;
 }
 
+/**
+ * Minimal per-window snapshot emitted by Layer1 observe. Used by the runtime
+ * HwndLifecycleBus to derive focus, move/resize and document/tab-switch edges.
+ * Geometry is in host-client pixels; documentKey is native WindowInfo.documentKey.
+ */
+export interface WindowLifecycleSnapshot {
+  readonly hwnd: number;
+  readonly title?: string;
+  readonly clientX?: number;
+  readonly clientY?: number;
+  readonly clientWidth?: number;
+  readonly clientHeight?: number;
+  readonly documentKey?: string;
+}
+
 /** Zero-copy BGRA image source published by native Layer 1 shared memory. */
 export interface PaintImageSource {
   readonly name: string;

@@ -2358,6 +2358,9 @@ export class Layer1RuntimeConnector {
       this.rememberWindowInfoHot(native.foregroundWindow.hwnd, native.foregroundWindow);
     }
     this.maybeAutoMountSpatialHost(native);
+    // #342/#156: foreground WindowInfo drives the runtime HwndLifecycleBus's
+    // focus/move/tab-switch edges; close/focus-lost activity still arrives below.
+    this.runtime.ingestForegroundWindow(native.foregroundWindow, native.tsMs);
     if (native.capture) {
       if (
         this.pendingAppResponseAt !== null &&

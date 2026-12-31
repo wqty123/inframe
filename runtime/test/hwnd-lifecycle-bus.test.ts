@@ -32,7 +32,7 @@ test('typed focus/move/tab-switch/close subscriptions receive only their event t
 
   assert.equal(bus.emit({ type: 'focus', hwnd: 10, previousHwnd: 9, tsMs: 1 }), true);
   assert.equal(bus.emit({ type: 'move', hwnd: 10, bounds: { x: 1, y: 2, width: 100, height: 50 }, tsMs: 2 }), true);
-  assert.equal(bus.emit('tab-switch', { hwnd: 10, tabId: 'tab-b', title: ' B ', tsMs: 3 }), true);
+  assert.equal(bus.emit('tab-switch', { hwnd: 10, tabId: 'tab-b', title: ' B ', documentKey: ' doc:10 ', tsMs: 3 }), true);
   assert.equal(bus.emit({ type: 'close', hwnd: 10, reason: 'window_closed', tsMs: 4 }), true);
 
   assert.equal(focus.length, 1);
@@ -42,6 +42,7 @@ test('typed focus/move/tab-switch/close subscriptions receive only their event t
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0]?.tabId, 'tab-b');
   assert.equal(tabs[0]?.title, 'B');
+  assert.equal(tabs[0]?.documentKey, 'doc:10');
   assert.equal(closes.length, 1);
   assert.equal(closes[0]?.reason, 'window_closed');
   assert.deepEqual(all.map((event) => event.type), ['focus', 'move', 'tab-switch', 'close']);
@@ -92,15 +93,16 @@ test('dedupe collapses content-identical events but delivers focus switches, cha
   assert.equal(bus.emit(move(1, 0, 0, 100, 100)), true);
   assert.equal(bus.emit(move(1, 0, 0, 100, 100, 20)), false);
   assert.equal(bus.emit(move(1, 0, 0, 101, 100)), true);
-  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't1', title: 'same' }), true);
-  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't1', title: 'same', tsMs: 22 }), false);
-  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't2', title: 'same' }), true);
+  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't1', title: 'same', documentKey: 'doc:a' }), true);
+  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't1', title: 'same', documentKey: 'doc:a', tsMs: 22 }), false);
+  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't1', title: 'same', documentKey: 'doc:b' }), true, 'changed documentKey is a tab-switch edge');
+  assert.equal(bus.emit({ type: 'tab-switch', hwnd: 1, tabId: 't2', title: 'same', documentKey: 'doc:b' }), true);
   assert.equal(bus.emit({ type: 'close', hwnd: 1 }), true);
   assert.equal(bus.emit({ type: 'close', hwnd: 1, tsMs: 30 }), false);
 
-  assert.deepEqual(seen, ['1', '1', '2', '1', 'move:0x100', 'move:0x101', 'tab:t1:same', 'tab:t2:same', 'close:1']);
+  assert.deepEqual(seen, ['1', '1', '2', '1', 'move:0x100', 'move:0x101', 'tab:t1:same', 'tab:t1:same', 'tab:t2:same', 'close:1']);
   const stats = bus.stats();
-  assert.equal(stats.acceptedEvents, 9);
+  assert.equal(stats.acceptedEvents, 10);
   assert.equal(stats.deduplicatedEvents, 4);
   assert.equal(stats.invalidEvents, 0);
   assert.equal(stats.closedWindows, 1);
@@ -111,6 +113,18 @@ test('dedupe collapses content-identical events but delivers focus switches, cha
   assert.equal(noDedupe.emit({ type: 'focus', hwnd: 1 }), true);
   assert.equal(noDedupe.emit({ type: 'focus', hwnd: 1 }), true);
   assert.equal(count, 2);
+});
+
+test('a reopened HWND can close again after a fresh lifecycle edge while immediate duplicate closes stay collapsed', () => {
+  const bus = new HwndLifecycleBus();
+  const closes: number[] = [];
+  bus.onClose((event) => closes.push(event.hwnd));
+
+  assert.equal(bus.emit({ type: 'close', hwnd: 31 }), true);
+  assert.equal(bus.emit({ type: 'close', hwnd: 31 }), false, 'immediate duplicate close is deduplicated');
+  assert.equal(bus.emit({ type: 'focus', hwnd: 31 }), true, 'reopened HWND can publish a fresh focus edge');
+  assert.equal(bus.emit({ type: 'close', hwnd: 31 }), true, 'second close after reuse cleans the reopened window');
+  assert.deepEqual(closes, [31, 31]);
 });
 
 test('malformed inputs are rejected without throwing and without listener delivery', () => {
@@ -129,6 +143,7 @@ test('malformed inputs are rejected without throwing and without listener delive
     { type: 'move', hwnd: 2, bounds: { x: 0, y: 0, width: -1, height: 1 } },
     { type: 'move', hwnd: 2, bounds: { x: Number.NaN, y: 0, width: 1, height: 1 } },
     { type: 'tab-switch', hwnd: 2, tabId: 7 },
+    { type: 'tab-switch', hwnd: 2, documentKey: 7 },
     { type: 'close', hwnd: 2, reason: 12 },
     { type: 'bogus', hwnd: 2 },
   ];

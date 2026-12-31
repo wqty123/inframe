@@ -684,6 +684,8 @@ export interface NativeWindowInfo {
   readonly clientHeight?: number;
   readonly documentUri?: string;
   readonly documentHash?: string;
+  /** Opaque document-scoped anchor key (hash when available, otherwise URI). */
+  readonly documentKey?: string;
   readonly scrollXRatio?: number;
   readonly scrollYRatio?: number;
   readonly scrollXViewPercent?: number;
