@@ -1,8 +1,8 @@
 #pragma once
 
-// Optional whitelisted L4 DXGI `IDXGISwapChain::Present` hook subsystem (M4-2,
-// Scenario B non-anti-cheat Japanese games). Installs the Present detour via an
-// injected `IDetourBackend`; can render an overlay on the same frame. Detaches
+// Universal DXGI `IDXGISwapChain::Present` hook subsystem (M4-2). Installs the
+// Present detour via an injected `IDetourBackend`; can render an overlay on the
+// same frame after the explicit host safety gate. Detaches
 // cleanly on agent stop (Scenario F) and participates in the 1-second host
 // heartbeat watchdog (`IHookSubsystem`), which auto-runs
 // `RollbackAll() + DetachCleanly()` on disconnect.

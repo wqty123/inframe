@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace inframe::test {
+namespace newtype::test {
 
 struct TestCase {
     const char* name;
@@ -49,16 +49,16 @@ inline int RunAll() {
     return failed_tests == 0 ? 0 : 1;
 }
 
-} // namespace inframe::test
+} // namespace newtype::test
 
 #define INF_TEST(name)                                                              \
     static void name();                                                             \
-    static ::inframe::test::Registrar inframe_reg_##name(#name, &name);             \
+    static ::newtype::test::Registrar newtype_reg_##name(#name, &name);             \
     static void name()
 
 #define REQUIRE(cond)                                                               \
     do {                                                                            \
         if (!(cond)) {                                                              \
-            ::inframe::test::ReportFailure(__FILE__, __LINE__, #cond);              \
+            ::newtype::test::ReportFailure(__FILE__, __LINE__, #cond);              \
         }                                                                           \
     } while (0)

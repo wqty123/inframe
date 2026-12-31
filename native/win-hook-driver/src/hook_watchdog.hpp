@@ -2,17 +2,17 @@
 
 // 1-second host heartbeat watchdog for L4 hook drivers (M4-2).
 //
-// When the inframe host stops sending heartbeats (agent crash, disconnect,
+// When the newtype host stops sending heartbeats (agent crash, disconnect,
 // stdio EOF), `HookWatchdogCoordinator::Tick(now_ms)` auto-runs
 // `RollbackAll()` on every registered subsystem and then `DetachCleanly()` on
-// every subsystem, in registration order, returning the game to its original
-// rendering path. Timeout defaults to 1000 ms and is injectable for tests.
+// every subsystem, in registration order, returning the target surface to its
+// original rendering path. Timeout defaults to 1000 ms and is injectable for tests.
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace inframe::hook {
+namespace newtype::hook {
 
 /// Optional whitelisted L4 hook group (e.g. DirectWrite shadow cache, DXGI Present).
 class IHookSubsystem {
@@ -156,4 +156,4 @@ private:
     bool torn_down_ = false;
 };
 
-} // namespace inframe::hook
+} // namespace newtype::hook

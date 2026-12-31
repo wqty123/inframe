@@ -1,70 +1,105 @@
-# Scenario B native hook driver + local NMT boundary (issue #323)
+# newtype win-hook-driver — universal OS-layer hook boundary
 
-This directory is the native L3/L4 hook-driver boundary for **Scenario B** (Japanese game / Galgame in-place translation). It is deliberately separate from Scenario G (`IDesktopWallpaper` / inpainting): nothing here touches wallpaper or image generation.
+This directory is the native L3/L4 hook boundary for the newtype universal OS
+layer. It captures text **before rasterization** through public OS interfaces
+(DirectWrite) and samples the **DXGI Present** frame boundary. The same contract
+applies to every app or surface on Windows: there are no per-title profiles,
+game-specific offsets, code signatures, window fingerprints, or executable-name
+branches in the hook logic. An explicit target whitelist is data supplied by the
+host safety gate, not compiled-in game knowledge.
 
-## Layout
+The primitive is deliberately header-only and dependency-free where possible:
+a host injects a detour backend (for example a MinHook adapter) and implements
+sink/worker boundaries locally. Nothing here installs a hook by itself or
+vendors MinHook/Detours.
 
-- `src/safety_inspector.hpp` — portable `HookDecision` policy plus Win32 process inspection: PS protection level decoding (PPL and Protected), Toolhelp32 loaded-module enumeration, anti-cheat/system-critical checks. Any inspection failure returns `DenyInspectionFailed` (fail-closed).
-- `src/detour.hpp` — `IDetourBackend` injected by the host (MinHook/Detours implementation is not vendored here).
-- `src/dwrite_hook.hpp` — L4 DirectWrite text boundary: `CreateTextLayout` / `DrawTextLayout` shadow-layout mapping, `DWriteHook` subsystem and `IHookSubsystem` implementation.
-- `src/dxgi_present_hook.hpp` — L4 DXGI `Present` boundary for same-frame overlay drawing and clean detach.
-- `src/hook_watchdog.hpp` — 1-second host-heartbeat watchdog: on stale heartbeat it runs `RollbackAll()` for every registered subsystem and then `DetachCleanly()` exactly once (idempotent).
-- `tests/` — header-only C++ tests for safety policy, watchdog, DirectWrite and DXGI hook lifecycles.
-- `CMakeLists.txt` — C++20 interface library plus CTest executable (requires CMake and a Windows C++20 toolchain on the host).
+## Universal capture contract
 
-## L3 / L4 boundary contract
+### 1. Pre-rasterization text (DirectWrite)
 
-The Rust host/API side lives in `native/win-layer1/src/scenario_b.rs`; the IPC methods are registered in `protocol.rs`, `ipc.rs` and `native/protocol/ipc-v1.schema.json`.
+- Hooks: DirectWrite CreateTextLayout / DrawTextLayout targets are registered
+  on DWriteHook through the pluggable IDetourBackend.
+- Contract: src/os_layer_capture.hpp defines PreRasterTextBoundary,
+  PreRasterTextObservation, and IPreRasterTextSink.
+- An observation carries frame_index, capture_sequence, boundary, layout_handle,
+  the source UTF-16 text, an optional BCP-47 locale, and the shadow flag. The
+  host-owned replacement layout is marked shadow so its DrawTextLayout output is
+  never re-captured.
+- src/dwrite_hook.hpp owns the original -> shadow layout map and rolls it back
+  instantly to the original rendering path.
 
-- **L3 engine text** (`engine_text_l3`): reseller-free, non-anti-cheat game-engine text boundary (Unity/Unreal text path). It is still subject to the same SafetyInspector and explicit whitelist gates.
-- **L4 DirectWrite text** (`direct_write_text_l4`): shadow-layout boundary described by `dwrite_hook.hpp`.
-- **L4 DXGI Present** (`dxgi_present_l4`): same-frame overlay boundary described by `dxgi_present_hook.hpp`.
+### 2. Frame clock (DXGI Present)
 
-Neither the engine hook nor MinHook/Detours linkage is silently emulated here. `scenarioB.hookDriver.preflight` reports only config preflight, with `attached: false`; a driver/SDK is required to attach for real. No hook is reported attached from configuration alone.
+- Hook: the DXGI swap-chain Present target (D3D11 or D3D12) is registered on
+  DxgiPresentHook through the same IDetourBackend.
+- Contract: FrameClock accepts monotonic QPC ticks from the Present boundary and
+  returns FrameClockSample {frame_index, qpc_ticks, qpc_frequency, delta_ms}.
+  IFrameClockSink receives each sample. The clock is pure C++ and testable without
+  Win32; no game-specific timer or wall-clock heuristic is involved.
+- The host pairs pre-raster text observations with the latest frame index for
+  same-frame translation and overlay ordering.
 
-### IPC methods
+### 3. Safety gate and watchdog
 
-All are normal `layer1.*` JSON-RPC methods on the existing named pipe:
+- src/safety_inspector.hpp is mandatory before attaching any hook: it inspects
+  the explicit target, fails closed on inspection failure, and denies
+  Protected/ProtectedLight processes, anti-cheat modules, and system-critical
+  processes. PS_PROTECTION is decoded and normalized from Win32 query results.
+- src/hook_watchdog.hpp implements the 1-second host heartbeat watchdog:
+  RollbackAll() then DetachCleanly() exactly once per registered subsystem on
+  host loss/disconnect.
+- src/detour.hpp is the backend boundary: IDetourBackend / DetourTarget. A
+  MinHook-backed implementation maps MH_Initialize, MH_CreateHook,
+  MH_EnableHook, MH_DisableHook and MH_RemoveHook to this interface; no MinHook
+  library or prebuilt DLL is included.
 
-- `layer1.scenarioB.status` — returns `{scenario:"B", hookDriver:{preflightReady,attached,errors,...}, localNmt:{available,errors,...}}`. `attached` is always `false` in this contract; status never lies about hook attachment.
-- `layer1.scenarioB.hookDriver.preflight` — validates driver DLL, explicit target PID/image, and L3/L4 boundary. Returns `{preflightReady:true, attached:false, ...}` on success; otherwise JSON-RPC error `-32082` with structured `error.data = {code,message}`.
-- `layer1.scenarioB.translate` — params `{items:[{id,text,sourceLang,targetLang,domainHint?}]}`. It requires the configured local quantized NMT worker and returns `{translations:[{id,text}]}`; a missing runtime/model/quantization is a structured `-32082` error, never source-text echo.
+### 4. Local quantized NMT boundary
 
-### Hook driver environment
+- src/local_nmt_interface.hpp defines ILocalQuantizedNmtBackend and the pure
+  batch request/response types for a local worker adapter.
+- Supported backend kinds at the boundary include CTranslate2 and OPUS-MT;
+  descriptors carry model_id and a quantization label (for example int8/int4/q4).
+  Implementations are host-supplied and local-only: there is no cloud/remote
+  fallback, no fake identity echo, and a missing model/worker must be reported as
+  a structured error.
+- The Rust-side Scenario B adapter and NDJSON worker protocol remain in
+  native/win-layer1/src/scenario_b.rs; legacy host integration details are in
+  [docs/scenario-b-host-integration.md](docs/scenario-b-host-integration.md).
 
-| Variable | Meaning |
-|---|---|
-| `INFRAME_HOOK_DRIVER_DLL` | Path to the built native win-hook-driver DLL (must exist; no fallback driver) |
-| `INFRAME_HOOK_TARGET_PID` | Positive explicit target PID |
-| `INFRAME_HOOK_TARGET_EXE` | Explicit whitelisted target image basename (e.g. `game.exe`) |
-| `INFRAME_HOOK_BOUNDARY` | `engine_text_l3`, `direct_write_text_l4`, or `dxgi_present_l4` |
+## Files
 
-Before a real attach the driver must run `SafetyInspector::InspectProcess(pid, explicitly_whitelisted)` and `Evaluate()` AND `SafetyInspector::EvaluatePid` must not return a deny. It must also register with `HookWatchdogCoordinator`, send a heartbeat every <1000 ms, and run rollback+detach on timeout.
+- src/os_layer_capture.hpp — pre-raster text sink, FrameClock, frame sink.
+- src/local_nmt_interface.hpp — CTranslate2/OPUS-MT local NMT boundary.
+- src/safety_inspector.hpp — fail-closed policy and Win32 inspection.
+- src/detour.hpp — pluggable IDetourBackend.
+- src/dwrite_hook.hpp — DirectWrite shadow-layout hook subsystem.
+- src/dxgi_present_hook.hpp — DXGI Present hook subsystem.
+- src/hook_watchdog.hpp — heartbeat-driven rollback/detach coordinator.
+- shaders/dirty_tile_ncc.hlsl — salvaged GPU dirty-tile/NCC compute helper.
+- tests/ — header-only unit tests (safety, watchdog, DirectWrite/DXGI,
+  frame-clock/capture/NMT interfaces).
+- CMakeLists.txt — C++20 interface library, test executable and CTest.
 
-## Local quantized NMT fast path
+## Salvage provenance (issue 130)
 
-The adapter is `native/win-layer1/src/scenario_b.rs::LocalNmtFastPath`. It checks files and configuration before any spawn; no model means no translation:
+The requested files were located on branch salvage/review-rework-20261224 at
+commit 419968da7503f78bd915d351fdd2717edbeb7545: dirty_tile_ncc.hlsl,
+safety_inspector.hpp, detour.hpp, hook_watchdog.hpp, and the associated tests
+and CMake skeleton. No requested file was missing. Main already carried newer
+revisions of the safety/decoder/DirectWrite/DXGI work, so this port keeps those
+fixes, normalizes the namespace and CMake names, adds the universal capture/NMT
+interface boundary, and places the salvaged shader beside the driver (the
+canonical shader under native/win-layer1 is left untouched).
 
-| Variable | Meaning |
-|---|---|
-| `INFRAME_LOCAL_NMT_RUNTIME` | Path to the native NMT-worker executable (headless, no console window) |
-| `INFRAME_LOCAL_NMT_MODEL` | Installed quantized model file or CTranslate2/ONNX model directory |
-| `INFRAME_LOCAL_NMT_MODEL_ID` | Stable model/quantization cache identity |
-| `INFRAME_LOCAL_NMT_QUANTIZATION` | Required quantized descriptor (`q4…`, `q5…`, `q6…`, `q8…`, `int4…`, `int8…`) |
+## Build and static checks (no Cargo)
 
-The runtime is invoked with `--model <path> --model-id <id> --quantization <value>`. One NDJSON request is written to stdin:
+~~~powershell
+cmake -S native/win-hook-driver -B build/hook-driver -DBUILD_TESTING=ON
+cmake --build build/hook-driver --config Debug
+ctest --test-dir build/hook-driver --output-on-failure
+~~~
 
-```json
-{"id":"scenario-b-1","type":"translate_batch","modelId":"...","items":[{"id":"line-1","text":"おはよう","sourceLang":"ja","targetLang":"zh-CN","domainHint":"game_dialogue"}]}
-```
-
-It must write one stdout JSON frame with the same `id`: `{"id":"scenario-b-1","type":"result","translations":{"line-1":"早上好"}}` or `{"id":"scenario-b-1","type":"error","code":"...","message":"..."}`. Diagnostics go to stderr only. Every requested id must be present and non-empty; a missing translation is `NmtWorkerProtocolError`, never an identity fallback. Only pairs `ja->zh-CN` and `en->zh-CN` are accepted.
-
-## Host requirements for live Japanese game / Galgame testing
-
-- Windows 10/11 x64 (matching the target game architecture).
-- A legally supplied, explicitly whitelisted non-anti-cheat Japanese game/Galgame executable and test window; its PID and image basename set as `INFRAME_HOOK_TARGET_PID` / `INFRAME_HOOK_TARGET_EXE`.
-- A real built `inframe-hook-driver.dll` from this directory with a MinHook/Detours `IDetourBackend` and the target-specific L3/L4 detours supplied; `INFRAME_HOOK_DRIVER_DLL` points to it. This repository port supplies the safety/detour/watchdog/DirectWrite header contracts, not a prebuilt DLL or MinHook library.
-- A working Windows C++20 toolchain (MSVC or Clang) and CMake to compile the C++ tests; `dxc`/`fxc` for HLSL validation.
-- For live translation: a local quantized NMT worker executable and an installed quantized model/runtime (e.g. CTranslate2 int8, ONNX quantized model, or a llama.cpp NMT GGUF) with the four `INFRAME_LOCAL_NMT_*` variables; a GPU/CPU runtime compatible with that worker is a host prerequisite. The adapter intentionally has no cloud/remote fallback and no fake echo.
-- For the full hook evidence: MSVC/MinHook build, active SafetyInspector gate on the selected PID, real DirectWrite Layout/Draw observations, 1s watchdog rollback/detach, and a Japanese locale/font if the game requires it.
+The C++ tests are gated by BUILD_TESTING and run without the Rust toolchain.
+For the salvaged shader, compile with a Windows SDK shader compiler
+(dxc/fxc: cs_5_0, entry point CSMain). CMake tracks it as a source-only custom
+target because this interface library does not require an HLSL compiler.
