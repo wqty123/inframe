@@ -1169,6 +1169,51 @@
 
   // </l1-stream-status-pure>
 
+  // <l1-idiomorph-stream-pure>
+  // #342 A2: after the initial skeleton-to-body settle, body-to-body stream deltas
+  // morph the already-painted section in place instead of replacing the whole
+  // block. Keep lifecycle-bound/interactive renderers on the remount path: their
+  // event listeners and observers are attached per fresh node by buildContent().
+  const IDIOMORPH_UNSAFE_STREAM_SELECTOR = 'button, input, textarea, select, a[href], canvas, svg, img, [contenteditable="true"], [data-hit-action], [data-l1-ui-component], [data-ui-key], .l1-math, .l1-math-inline, .l1-mermaid, .l1-live-surface, .l1-stream-skeleton';
+
+  function streamMorphAllowed(component) {
+    return Boolean(component && component.__l1StreamMorph === true && component.__l1StreamSkeleton !== true);
+  }
+
+  function streamMorphHasManagedState(scope) {
+    if (!scope || typeof scope !== 'object') return true;
+    if (typeof scope.__l1Dispose === 'function') return true;
+    if (typeof scope.querySelector === 'function' && scope.querySelector(IDIOMORPH_UNSAFE_STREAM_SELECTOR)) return true;
+    if (typeof scope.querySelectorAll === 'function') {
+      for (const node of scope.querySelectorAll('*')) {
+        if (node && typeof node.__l1Dispose === 'function') return true;
+      }
+    }
+    return false;
+  }
+
+  function streamMorphSafe(existing, nextNode) {
+    if (!existing || !nextNode) return false;
+    if (existing.dataset && existing.dataset.streamState === 'skeleton') return false;
+    if (streamMorphHasManagedState(existing) || streamMorphHasManagedState(nextNode)) return false;
+    return true;
+  }
+
+  function morphStreamingSection(existing, nextNode) {
+    if (typeof Idiomorph === 'undefined' || !Idiomorph || typeof Idiomorph.morph !== 'function') return false;
+    try {
+      Idiomorph.morph(existing, nextNode, {
+        morphStyle: 'outerHTML',
+        restoreFocus: true,
+        ignoreActiveValue: true,
+      });
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+  // </l1-idiomorph-stream-pure>
+
 
   function hostLanguageTag(value) {
     if (typeof value !== 'string') return undefined;
@@ -5268,6 +5313,22 @@
           return;
         }
       }
+      // #342 A2 Idiomorph path: token deltas after the body settle reuse the
+      // existing section/text nodes. typeof guards keep legacy partial-host VM
+      // tests green when they extract mountComponent without loading the vendor.
+      if (typeof Idiomorph !== 'undefined' && Idiomorph && typeof Idiomorph.morph === 'function'
+        && typeof streamMorphAllowed === 'function' && typeof streamMorphSafe === 'function'
+        && typeof morphStreamingSection === 'function'
+        && streamMorphAllowed(component) && streamMorphSafe(existing, node)
+        && morphStreamingSection(existing, node)) {
+        if (typeof applyComponentTheme === 'function') applyComponentTheme(existing, component);
+        if (typeof applyPosition === 'function') applyPosition(existing, component);
+        if (typeof applyStoredLayoutState === 'function') applyStoredLayoutState(existing, component);
+        if (typeof afterMountCatalogContent === 'function') afterMountCatalogContent(existing, component);
+        queueHitReport();
+        syncSpatialChrome();
+        return;
+      }
       disposeComponentObservers(existing);
       existing.replaceWith(node);
     } else {
@@ -5299,6 +5360,9 @@
       return;
     }
     const merged = mergeStreamingComponent(rawComponent);
+    // #342 A2: only the explicit streaming lifecycle may take the Idiomorph
+    // in-place morph route; ordinary upserts keep the existing remount path.
+    merged.__l1StreamMorph = op === 'begin' || op === 'delta' || op === 'ready';
     mountComponent(merged);
   }
 

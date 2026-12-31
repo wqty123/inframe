@@ -44,6 +44,8 @@ def main():
         VENDOR / 'mermaid' / 'LICENSE',
         VENDOR / 'dompurify' / 'purify.min.js',
         VENDOR / 'dompurify' / 'LICENSE',
+        VENDOR / 'idiomorph.min.js',
+        VENDOR / 'idiomorph.LICENSE',
     ]
     checks['required_files_exist'] = all(path.exists() and path.stat().st_size > 0 for path in required_files)
     missing = [str(path.relative_to(HOST)) for path in required_files if not path.exists()]
@@ -64,8 +66,19 @@ def main():
     checks['licenses_mit'] = 'MIT' in (VENDOR / 'katex' / 'LICENSE').read_text(encoding='utf-8', errors='ignore') and 'MIT' in (VENDOR / 'mermaid' / 'LICENSE').read_text(encoding='utf-8', errors='ignore')
 
     versions = json.loads((VENDOR / 'versions.json').read_text(encoding='utf-8'))
-    checks['versions_recorded'] = bool(versions.get('katex')) and bool(versions.get('mermaid'))
+    checks['versions_recorded'] = bool(versions.get('katex')) and bool(versions.get('mermaid')) and bool(versions.get('idiomorph'))
     details['versions'] = versions
+
+    idiomorph_js = (VENDOR / 'idiomorph.min.js').read_text(encoding='utf-8')
+    idiomorph_license = (VENDOR / 'idiomorph.LICENSE').read_text(encoding='utf-8')
+    checks['idiomorph_vendor_0bsd'] = (
+        'var Idiomorph=' in idiomorph_js
+        and '0BSD' in idiomorph_js[:300]
+        and 'bigskysoftware/idiomorph' in idiomorph_js[:300]
+        and 'Zero-Clause BSD' in idiomorph_license
+        and versions.get('idiomorph', {}).get('license') == '0BSD'
+        and versions.get('idiomorph', {}).get('version') == '0.9.0'
+    )
 
     font_refs = sorted(set(re.findall(r'fonts/([^)\'\"]+?\.woff2)', katex_css)))
     font_dir = VENDOR / 'katex' / 'fonts'
@@ -200,6 +213,15 @@ def main():
         checks['catalog_wiring_suite'] = False
         details['catalogWiringSuite'] = 'catalog wiring suite or node executable not found'
 
+    idiomorph_streaming_suite = ROOT / 'scripts' / 'test-l1-idiomorph-streaming.mjs'
+    if node and idiomorph_streaming_suite.exists():
+        idiomorph_proc = subprocess.run([node, '--test', str(idiomorph_streaming_suite)], capture_output=True, text=True, timeout=60)
+        checks['idiomorph_streaming_suite'] = idiomorph_proc.returncode == 0
+        details['idiomorphStreamingSuite'] = (idiomorph_proc.stderr or idiomorph_proc.stdout).strip()[-500:]
+    else:
+        checks['idiomorph_streaming_suite'] = False
+        details['idiomorphStreamingSuite'] = 'Idiomorph streaming suite or node executable not found'
+
     js_contract_tokens = (
         "kind: 'host_ready'",
         "case 'render'",
@@ -332,6 +354,25 @@ def main():
         and 'newtype.ui-action' in protocol
     )
 
+    checks['idiomorph_streaming_contract_tokens'] = (
+        all(token in js for token in (
+            "typeof Idiomorph !== 'undefined'",
+            'Idiomorph.morph(existing, nextNode, {',
+            "morphStyle: 'outerHTML'",
+            'restoreFocus: true',
+            'ignoreActiveValue: true',
+            'function streamMorphSafe(',
+            'function morphStreamingSection(',
+            'component.__l1StreamMorph === true',
+            "merged.__l1StreamMorph = op === 'begin' || op === 'delta' || op === 'ready'",
+            'morphStreamingSection(existing, node)',
+        ))
+        and '<script src="./vendor/idiomorph.min.js" defer></script>' in index
+        and index.index('./vendor/idiomorph.min.js') < index.index('./host.js')
+        and 'var Idiomorph=' in idiomorph_js
+        and 'Idiomorph' in protocol
+    )
+
     protocol_tokens = (
         'host_ready',
         'lifecycle',
@@ -352,6 +393,7 @@ def main():
         'spatialInkPrompt',
         'ui_catalog',
         'newtype.ui-action',
+        'Idiomorph',
     )
     checks['protocol_contract_complete'] = all(token in protocol for token in protocol_tokens)
     checks['protocol_documents_paint_shape'] = '"kind": "render"' in protocol and '"component"' in protocol and 'rect' in protocol
