@@ -5,7 +5,7 @@ This directory is the native L3/L4 hook-driver boundary for **Scenario B** (Japa
 ## Layout
 
 - `src/safety_inspector.hpp` — portable `HookDecision` policy plus Win32 process inspection: PS protection level decoding (PPL and Protected), Toolhelp32 loaded-module enumeration, anti-cheat/system-critical checks. Any inspection failure returns `DenyInspectionFailed` (fail-closed).
-- `src/detour.hpp` — `IDetourBackend` injected by the host (MinHook/Detours implementation is not vendored here).
+- `src/detour.hpp` — `IDetourBackend` injected by the host. `src/minhook_detours_backend.hpp` is the opt-in adapter over m417z/minhook-detours (pinned v1.0.7; CMake option default OFF, not vendored).
 - `src/dwrite_hook.hpp` — L4 DirectWrite text boundary: `CreateTextLayout` / `DrawTextLayout` shadow-layout mapping, `DWriteHook` subsystem and `IHookSubsystem` implementation.
 - `src/dxgi_present_hook.hpp` — L4 DXGI `Present` boundary for same-frame overlay drawing and clean detach.
 - `src/hook_watchdog.hpp` — 1-second host-heartbeat watchdog: on stale heartbeat it runs `RollbackAll()` for every registered subsystem and then `DetachCleanly()` exactly once (idempotent).
@@ -20,7 +20,7 @@ The Rust host/API side lives in `native/win-layer1/src/scenario_b.rs`; the IPC m
 - **L4 DirectWrite text** (`direct_write_text_l4`): shadow-layout boundary described by `dwrite_hook.hpp`.
 - **L4 DXGI Present** (`dxgi_present_l4`): same-frame overlay boundary described by `dxgi_present_hook.hpp`.
 
-Neither the engine hook nor MinHook/Detours linkage is silently emulated here. `scenarioB.hookDriver.preflight` reports only config preflight, with `attached: false`; a driver/SDK is required to attach for real. No hook is reported attached from configuration alone.
+Neither the engine hook nor MinHook/Detours linkage is silently emulated here. An opt-in MinHook-Detours `IDetourBackend` adapter is available when `NEWTYPE_WIN_HOOK_DRIVER_ENABLE_MINHOOK_DETOURS=ON`; the default build does not fetch/link it. `scenarioB.hookDriver.preflight` reports only config preflight, with `attached: false`; a driver/SDK is required to attach for real. No hook is reported attached from configuration alone.
 
 ### IPC methods
 
@@ -62,9 +62,9 @@ It must write one stdout JSON frame with the same `id`: `{"id":"scenario-b-1","t
 
 ## Host requirements for live Japanese game / Galgame testing
 
-- Windows 10/11 x64 (matching the target game architecture).
+- Windows 10/11 x64 or ARM64 (matching the target game architecture).
 - A legally supplied, explicitly whitelisted non-anti-cheat Japanese game/Galgame executable and test window; its PID and image basename set as `INFRAME_HOOK_TARGET_PID` / `INFRAME_HOOK_TARGET_EXE`.
-- A real built `inframe-hook-driver.dll` from this directory with a MinHook/Detours `IDetourBackend` and the target-specific L3/L4 detours supplied; `INFRAME_HOOK_DRIVER_DLL` points to it. This repository port supplies the safety/detour/watchdog/DirectWrite header contracts, not a prebuilt DLL or MinHook library.
+- A real built `inframe-hook-driver.dll` from this directory with a MinHook/Detours `IDetourBackend` and the target-specific L3/L4 detours supplied; `INFRAME_HOOK_DRIVER_DLL` points to it. This repository port supplies the safety/detour/watchdog/DirectWrite header contracts and the opt-in MinHook-Detours adapter (`docs/minhook-detours-backend.md`), not a prebuilt DLL.
 - A working Windows C++20 toolchain (MSVC or Clang) and CMake to compile the C++ tests; `dxc`/`fxc` for HLSL validation.
 - For live translation: a local quantized NMT worker executable and an installed quantized model/runtime (e.g. CTranslate2 int8, ONNX quantized model, or a llama.cpp NMT GGUF) with the four `INFRAME_LOCAL_NMT_*` variables; a GPU/CPU runtime compatible with that worker is a host prerequisite. The adapter intentionally has no cloud/remote fallback and no fake echo.
-- For the full hook evidence: MSVC/MinHook build, active SafetyInspector gate on the selected PID, real DirectWrite Layout/Draw observations, 1s watchdog rollback/detach, and a Japanese locale/font if the game requires it.
+- For the full hook evidence: MSVC build with `NEWTYPE_WIN_HOOK_DRIVER_ENABLE_MINHOOK_DETOURS=ON` (x64 or ARM64 matching the target), active SafetyInspector gate on the selected PID, real DirectWrite Layout/Draw observations, 1s watchdog rollback/detach, and a Japanese locale/font if the game requires it.

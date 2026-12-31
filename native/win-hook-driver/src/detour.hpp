@@ -1,11 +1,11 @@
 #pragma once
 
 // Pluggable detour backend abstraction shared by L4 hook subsystems (M4-2).
-// Any backend can implement IDetourBackend. A host-supplied MinHook adapter maps
-// MH_Initialize/MH_CreateHook/MH_EnableHook/MH_DisableHook/MH_RemoveHook onto
-// Install/Remove/IsInstalled; no MinHook or Microsoft Detours library is
-// vendored or linked here. The header-only hook logic and tests use an in-memory
-// fake backend.
+// Any backend can implement IDetourBackend. minhook_detours_backend.hpp is the
+// opt-in adapter over m417z/minhook-detours (MH_Initialize/MH_CreateHook/
+// MH_EnableHook/MH_DisableHook/MH_RemoveHook -> Install/Remove/IsInstalled).
+// The default header-only build downloads/links no hook library and its tests
+// use an in-memory fake backend.
 
 #include <string>
 
