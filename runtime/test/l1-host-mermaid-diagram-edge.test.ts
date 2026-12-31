@@ -569,7 +569,10 @@ test('Mermaid fallback CSS stays frameless, bounded and forced-colors safe; no f
     assert.ok(fallbackBlock.includes(token), 'missing frameless Mermaid fallback CSS: ' + token);
   }
   assert.doesNotMatch(fallbackBlock, /animation\s*:|transition\s*:/);
-  const forcedStart = hostCss.lastIndexOf('@media (forced-colors: active) {');
+  const inkResetAt = hostCss.indexOf('--l1-apca-ink-rgb: initial !important;');
+  assert.ok(inkResetAt >= 0, 'missing global forced-colors APCA ink reset');
+  const forcedStart = hostCss.lastIndexOf('@media (forced-colors: active) {', inkResetAt);
+  assert.ok(forcedStart >= 0, 'missing global forced-colors media block');
   const forcedTail = hostCss.slice(forcedStart);
   assert.ok(forcedTail.includes('.l1-mermaid-fallback'));
   assert.ok(forcedTail.includes('CanvasText !important'));

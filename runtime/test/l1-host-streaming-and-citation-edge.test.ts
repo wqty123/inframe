@@ -742,14 +742,15 @@ function atRuleBlocks(header: string): string[] {
   return blocks;
 }
 
-function lastAtRuleBlock(header: string): string {
+function lastAtRuleBlock(header: string, marker?: string): string {
   const blocks = atRuleBlocks(header);
-  assert.ok(blocks.length > 0, 'missing CSS at-rule: ' + header);
-  return blocks[blocks.length - 1]!;
+  const matching = marker ? blocks.filter((block) => block.includes(marker)) : blocks;
+  assert.ok(matching.length > 0, 'missing CSS at-rule: ' + header + (marker ? ' containing ' + marker : ''));
+  return matching[matching.length - 1]!;
 }
 
 test('reduced-motion and forced-colors media gates fail legacy figure/citation image blends open', () => {
-  const reduced = lastAtRuleBlock('@media (prefers-reduced-motion: reduce)');
+  const reduced = lastAtRuleBlock('@media (prefers-reduced-motion: reduce)', '.l1-figure img.blend-invert');
   for (const token of [
     '.l1-figure img.blend-invert',
     '.l1-figure img.blend-multiply',
@@ -758,7 +759,7 @@ test('reduced-motion and forced-colors media gates fail legacy figure/citation i
     '.l1-visual-citation',
   ]) assert.ok(reduced.includes(token), 'missing reduced-motion image blend guard: ' + token);
 
-  const forced = lastAtRuleBlock('@media (forced-colors: active)');
+  const forced = lastAtRuleBlock('@media (forced-colors: active)', '--l1-apca-scrim: transparent !important;');
   for (const token of [
     '--l1-apca-scrim: transparent !important;',
     '--l1-apca-ink-rgb: initial !important;',
