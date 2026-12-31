@@ -217,6 +217,8 @@ function createStreamHarness(): StreamHarness {
   const sandbox: any = {
     state,
     root,
+    // #350: normalizeComponent now reads the page-global catalog; this VM slice has no catalog loader.
+    defaultCatalog: null,
     isPlainObject,
     document: { createElement: (tag: string): FakeNode => new FakeNode(tag) },
     el: fakeEl,
@@ -264,6 +266,7 @@ function createStreamHarness(): StreamHarness {
     functionSource('buildBackgroundStatus'),
     functionSource('buildComponent'),
     functionSource('mountComponent'),
+    functionSource('afterMountCatalogContent'),
     functionSource('renderIncoming'),
     functionSource('removeComponent'),
     functionSource('clearComponents'),

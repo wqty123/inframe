@@ -578,7 +578,8 @@ function createMathStreamMergeHarness() {
   const streamEnd = hostJs.indexOf('// </l1-stream-status-pure>', streamStart);
   assert.ok(streamStart >= 0 && streamEnd > streamStart, 'missing l1-stream-status-pure block');
   const state = { components: new Map<string, any>() };
-  const ctx: any = { state, isPlainObject: (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value) };
+  // #350: normalizeComponent now reads the page-global catalog; this VM slice has no catalog loader.
+  const ctx: any = { state, defaultCatalog: null, isPlainObject: (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value) };
   vm.createContext(ctx);
   vm.runInContext([
     hostJs.slice(streamStart, streamEnd),

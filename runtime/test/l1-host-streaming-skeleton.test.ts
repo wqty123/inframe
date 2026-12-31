@@ -177,6 +177,8 @@ function createStreamHarness(): StreamHarness {
   const context = vm.createContext({
     state,
     root,
+    // #350: normalizeComponent now reads the page-global catalog; this VM slice has no catalog loader.
+    defaultCatalog: null,
     isPlainObject,
     CSS: { escape: (value: string): string => String(value) },
     interactiveTypes: new Set(['quiz_card', 'chart', 'table', 'live_surface']),
@@ -223,6 +225,7 @@ function createStreamHarness(): StreamHarness {
     functionSource('buildBackgroundStatus'),
     functionSource('buildComponent'),
     functionSource('mountComponent'),
+    functionSource('afterMountCatalogContent'),
     functionSource('renderIncoming'),
   ].join('\n');
   vm.runInContext(code, context);
