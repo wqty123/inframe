@@ -22,6 +22,7 @@ This file is the repository's factual inventory of third-party code that is vend
 | EyeTrax (`eyetrax` Python package) | Not pinned in this checkout (installed separately with pip) | MIT | https://github.com/ck-zhang/eyetrax | No vendored code or local license file; provenance `third_party/eyetrax-UPSTREAM.md`; loaded by the gaze sidecar |
 | PDFium (`pdfium.dll`) | Not pinned in this checkout (system library or `NEWTYPE_PDFIUM_LIBRARY`) | BSD-3-Clause | https://pdfium.googlesource.com/pdfium/ (mirror: https://github.com/PDFium/PDFium) | Not vendored; no local license file or binary in git. Dynamically loaded by `pdfium-render`; selection/loading in `native/win-layer1/src/document_text.rs` |
 | `pdfium-render` Rust crate | 0.9.8 | MIT OR Apache-2.0 | https://github.com/ajrcarey/pdfium-render (crate: https://crates.io/crates/pdfium-render/0.9.8) | Not vendored; no local license file in this repository. Local version pin: `native/win-layer1/Cargo.lock` (`pdfium-render` 0.9.8) and optional dependency in `native/win-layer1/Cargo.toml`; crate license metadata is MIT OR Apache-2.0 |
+| sqlite-vec (`sqlite-vec` npm package + platform `vec0` extension) | 0.1.9 | MIT OR Apache-2.0 | https://github.com/asg017/sqlite-vec | Not vendored; resolved at runtime by the optional dependency `runtime/package.json` (`optionalDependencies`) and loaded through `node:sqlite` `loadExtension` in `runtime/src/hybrid-recall.ts` (graceful pure-FTS5 fallback when absent) |
 
 ## Notes
 
