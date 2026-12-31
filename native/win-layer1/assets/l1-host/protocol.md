@@ -200,8 +200,11 @@ The page infers the renderer in this priority order:
 | `mermaid` | `diagram.format:"mermaid"` | Mermaid `securityLevel:"strict"`; async render failures fall back to source text plus an error |
 | `html_fragment` | `diagram.format:"html_fragment"` | Conservative local sanitizer removes scripts/iframes/objects/embeds/event-handler attributes/`srcdoc`/javascript URLs |
 | `live_surface` | `liveSurface` | Issue #91: parametric curve recomputed locally in the page at display refresh. `liveSurface` = `{ expression?, xRange?: [min,max], sliders?: [{id,label?,min?,max?,step?,value?}], nodes?: [{id,x,y,label?}] }`. No new `kind` is needed — presence of `liveSurface` selects this renderer |
+| `calibration-target` | `diagram.format:"calibration_target"` (with `kind:"diagram"`) | WebView2-only EyeTrax calibration bullseye. CSS-rendered, pointer-transparent and excluded from hit regions; same-id `upsert` reuses the DOM node so consecutive points move smoothly via the CSS left/top transition. Optional top-level `content` is a short accessibility label. No new Rust paint kind is required |
 
 These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-transport.ts` and Rust contracts `QuizDeckPayload`, `ChartPayload`, `TablePayload`, `FigurePayload`, and `LiveSurfacePayload` in `native/win-layer1/src/protocol.rs`. `correctIds`, `hint`, `explanation`, `xCategories`, `liveSurface`, `surfaceMode`, and `opacity` are part of the widened contract (issue #109/#124); the runtime schema, the Rust `PaintOperation` enum, and this document must stay in lockstep.
+
+`diagram.format:"calibration_target"` is a host-only rendering format layered on the existing `kind:"diagram"` paint operation (no new Rust paint kind or schema change). The calibration script uses the same target id for every point, so the host reuses the bullseye node on `upsert` and animates its `left`/`top` position; `remove` (on completion or error) removes it through the normal lifecycle envelope. `selector: .l1-type-calibration-target` is excluded from hit-region collection and does not accept pointer input.
 
 ### 4.1 Live Surface (issue #91)
 

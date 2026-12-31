@@ -1558,6 +1558,7 @@
     const diagram = component.diagram;
     if (diagram && diagram.format) {
       const format = String(diagram.format).toLowerCase();
+      if (format === 'calibration_target') return 'calibration-target';
       if (format === 'mermaid') return 'mermaid';
       if (format === 'katex') return 'math';
       if (format === 'html_fragment') return 'html_fragment';
@@ -4103,6 +4104,26 @@
     return wrap;
   }
 
+  function calibrationTargetAriaLabel(component) {
+    const suffix = String(component.content ?? '').trim().replace(/\s+/g, ' ').slice(0, 48);
+    return suffix ? 'Eye calibration target ' + suffix : 'Eye calibration target';
+  }
+
+  // WebView2-rendered EyeTrax calibration bullseye. The calibration script sends
+  // kind:'diagram' with diagram.format:'calibration_target'; this renderer lives
+  // in the hot-reloadable host layer and is independent of the native DComp glint.
+  function renderCalibrationTarget(component) {
+    const target = el('div', 'l1-calibration-target');
+    target.setAttribute('role', 'img');
+    target.setAttribute('aria-label', calibrationTargetAriaLabel(component));
+    return target;
+  }
+
+  function updateCalibrationTarget(existing, component) {
+    const target = existing.querySelector('.l1-calibration-target');
+    if (target) target.setAttribute('aria-label', calibrationTargetAriaLabel(component));
+  }
+
   function renderText(component) {
     const node = el('div', 'l1-body-text l1-surface');
     appendRichText(node, String(component.content ?? '').slice(0, SANITIZE_LIMITS.textChars));
@@ -4788,6 +4809,8 @@
           post({ kind: 'render_error', id: String(component.id ?? ''), error: String(err && err.message ? err.message : err), stack: String(err && err.stack ? err.stack : '').slice(0, 400) });
           throw err;
         }
+      case 'calibration-target':
+        return renderCalibrationTarget(component);
       case 'diagram':
         if (component.diagram?.format === 'mermaid') return renderMermaid(component);
         if (component.diagram?.format === 'katex') return renderMath(component);
@@ -5024,9 +5047,20 @@
       && (spatial.marquee || spatial.resize || spatial.adjust)) abortSpatialGestures();
     if (componentDrag && componentDrag.component && componentDrag.component.id === component.id) cancelComponentDrag();
     state.components.set(component.id, component);
-    const node = buildComponent(component);
     const selector = `[data-component-id="${CSS.escape(component.id)}"]`;
     const existing = root.querySelector(selector);
+    if (existing && component.type === 'calibration-target' && existing.dataset.componentType === 'calibration-target') {
+      // WebView2 calibration bullseye: reuse the same node on every upsert so
+      // target-to-target moves animate via CSS instead of a remove/remount flicker.
+      applyComponentTheme(existing, component);
+      applyPosition(existing, component);
+      applyStoredLayoutState(existing, component);
+      updateCalibrationTarget(existing, component);
+      queueHitReport();
+      syncSpatialChrome();
+      return;
+    }
+    const node = buildComponent(component);
     if (existing) {
       // Streaming math keeps the component root and math wrapper identity stable;
       // only the typeset content is swapped as KaTeX input grows (protocol §3.1).
@@ -5205,6 +5239,9 @@
       // occluded) and would otherwise keep stealing clicks over the host window.
       if (componentNode.classList.contains('is-layout-hidden')) continue;
       if (componentNode.closest('.is-layout-hidden')) continue;
+      // Calibration bullseyes are visual-only: they must not publish a dragable
+      // component_frame hit region or intercept pointer input during calibration.
+      if (componentNode.classList.contains('l1-type-calibration-target')) continue;
       const componentId = componentNode.dataset.componentId ?? '';
       // Issue #99: EVERY component is a drag source, so every component must
       // report its frame. The LL hook only forwards pointer input inside a
@@ -8021,7 +8058,7 @@
     installDemo();
     post({
       kind: 'host_ready',
-      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'shared_buffer', 'spatial_edit'],
+      capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'calibration_target', 'shared_buffer', 'spatial_edit'],
       coordinateSpace: 'physicalScreenPixels',
       tsMs: tsMs(),
     });

@@ -300,3 +300,28 @@ test('presence: CSS is a 2px pointer-events-free breathing edge cue with idle op
 test('syntax: host.js parses as a classic script', () => {
   assert.doesNotThrow(() => new vm.Script(hostJs, { filename: 'host.js' }));
 });
+
+test('calibration target: diagram.format maps to the WebView2-owned bullseye renderer', () => {
+  const context = vm.createContext({});
+  vm.runInContext(functionBody('inferType') + '\n;globalThis.__api = { inferType };', context);
+  assert.equal(context.__api.inferType({ kind: 'diagram', diagram: { format: 'calibration_target' } }), 'calibration-target');
+  assert.equal(context.__api.inferType({ kind: 'diagram', diagram: { format: 'mermaid' } }), 'mermaid');
+  assert.equal(context.__api.inferType({ kind: 'diagram', diagram: { format: 'calibration_target' } }) === 'calibration-target', true);
+  assert.ok(functionBody('buildContent').includes('case \'calibration-target\':\n        return renderCalibrationTarget(component);'));
+});
+
+test('calibration target: upserts reuse DOM, stay frameless, pointer-transparent and outside hit regions', () => {
+  const mount = functionBody('mountComponent');
+  assert.ok(mount.includes("component.type === 'calibration-target'"));
+  assert.ok(mount.includes('existing.dataset.componentType === \'calibration-target\''));
+  assert.ok(mount.includes('updateCalibrationTarget(existing, component);'));
+  assert.ok(mount.includes('applyPosition(existing, component);'));
+  assert.ok(functionBody('collectHitRegions').includes("classList.contains('l1-type-calibration-target')"));
+  assert.ok(hostCss.includes('.l1-component.l1-type-calibration-target'));
+  assert.ok(hostCss.includes('min-width: 0;'));
+  assert.ok(hostCss.includes('pointer-events: none;'));
+  assert.ok(hostCss.includes('radial-gradient(circle closest-side at 50% 50%,'));
+  assert.ok(hostCss.includes('--l1-calibration-accent: #ffd633;'));
+  assert.ok(hostCss.includes('transition: left 120ms'));
+  assert.ok(hostJs.includes("capabilities: ['quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment', 'live_surface', 'calibration_target',"));
+});

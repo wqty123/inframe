@@ -269,6 +269,23 @@ def main():
 
     component_tokens = ('quiz_card', 'chart', 'table', 'figure', 'math', 'mermaid', 'html_fragment')
     checks['component_renderers_present'] = all(token in js for token in component_tokens)
+    checks['calibration_target_contract_tokens'] = (
+        all(token in js for token in (
+            "format === 'calibration_target'",
+            "return 'calibration-target'",
+            'function renderCalibrationTarget(',
+            'function updateCalibrationTarget(',
+            "component.type === 'calibration-target'",
+            "classList.contains('l1-type-calibration-target')",
+        ))
+        and all(token in css for token in (
+            '.l1-component.l1-type-calibration-target',
+            '.l1-calibration-target',
+            '--l1-calibration-accent: #ffd633;',
+            'transition: left 120ms',
+        ))
+        and 'calibration_target' in protocol
+    )
 
     protocol_tokens = (
         'host_ready',
