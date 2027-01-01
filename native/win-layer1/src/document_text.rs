@@ -874,7 +874,7 @@ mod pdfium_backend {
     unsafe impl Send for PdfiumHandle {}
     unsafe impl Sync for PdfiumHandle {}
 
-    fn shared_pdfium() -> Result<&'static Pdfium, String> {
+    pub(super) fn shared_pdfium() -> Result<&'static Pdfium, String> {
         static PDFIUM: OnceLock<Result<PdfiumHandle, String>> = OnceLock::new();
         match PDFIUM.get_or_init(|| {
             let configured = std::env::var("NEWTYPE_PDFIUM_LIBRARY")
@@ -1006,6 +1006,14 @@ mod pdfium_backend {
             Ok(Arc::new(PdfiumDocument { document }))
         }
     }
+}
+
+/// Shared PDFium handle for other native PDF producers (for example
+/// `document_vectors`).  Reusing the one process-wide `Pdfium` instance is
+/// required because pdfium-render refuses a second binding initialisation.
+#[cfg(feature = "pdfium")]
+pub(crate) fn shared_pdfium() -> Result<&'static pdfium_render::prelude::Pdfium, String> {
+    pdfium_backend::shared_pdfium()
 }
 
 /// Extracts the text layer of a local PDF. `pages` are 1-based; an empty list
