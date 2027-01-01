@@ -29,7 +29,7 @@ ipc.rs parse/validate
   -> 成功: region_dirty=true -> refresh_overlay_region -> present_frame -> glint_frame_end -> flush_commit (device.Commit)
 ```
 
-失败路径：无 DComp pipeline、`trigger_at` 的校验/COM 错误都以带上下文的字符串返回（`ring {i} SetContent(shared ring texture) failed: HRESULT`、`ring {i} ... failed` 等），controller 立即 `dissolve_on_input_nack` + root opacity 0，且不会写入 window region/唤醒提示；不存在静默成功。
+失败路径：无 DComp pipeline、`trigger_at` 的校验/COM 错误都以带上下文的字符串返回（`ring {i} SetContent(shared ring texture) failed: HRESULT`、`ring {i} ... failed` 等），controller 立即 `dissolve_on_input_nack` + root opacity 0，且不会写入 window region/唤醒提示；不存在静默成功。对已激活波的重新 trigger 失败也会走这条溶解路径：`trigger_at` 的 `controller.trigger` 错误会先 dissolve，`DcompPipeline::trigger_awakening_wave` 的 Err 分支无条件 `mark_commit_pending()`，overlay 命令处理器即使收到 Err 也置 `region_dirty=true`，确保旧的已提交 opacity 被下一帧 0 覆盖。IPC 还会在 f64→f32 转换后重新校验有限且 >0，拒绝 `1e-45` 这类下溢成 0 的值。
 
 `SetContent` 的绑定对象现在是 `IDCompositionDevice2::CreateSurface` 返回的 `IDCompositionSurface`（不是容易被误用成无效内容的裸对象），一次创建、一次 `SetContent` 绑定所有 ring visual。
 

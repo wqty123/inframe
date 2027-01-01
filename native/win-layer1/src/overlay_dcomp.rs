@@ -2234,20 +2234,31 @@ impl DcompPipeline {
             }
             self.awakening_wave = Some(wave);
         }
-        let gen = self
+        let wave = self
             .awakening_wave
             .as_mut()
-            .expect("awakening wave initialized")
-            .trigger_at(
-                &self.device,
-                center_x,
-                center_y,
-                max_radius_px,
-                stagger_s,
-                ring_duration_s,
-            )?;
-        self.mark_commit_pending();
-        Ok(gen)
+            .expect("awakening wave initialized");
+        match wave.trigger_at(
+            &self.device,
+            center_x,
+            center_y,
+            max_radius_px,
+            stagger_s,
+            ring_duration_s,
+        ) {
+            Ok(gen) => {
+                self.mark_commit_pending();
+                Ok(gen)
+            }
+            Err(err) => {
+                // Trigger_at updates the controller/root opacity to fail closed, but
+                // its error return alone leaves the previous committed wave visible.
+                // Commit the opacity-0 write (and make the caller redraw the region).
+                let _ = wave.dissolve_on_input_nack();
+                self.mark_commit_pending();
+                Err(err)
+            }
+        }
     }
 
     /// #374 P-3 production wiring: snap awakening root Visual opacity to 0.0 for
@@ -5206,10 +5217,15 @@ impl DcompAwakeningWave {
         stagger_s: f32,
         ring_duration_s: f32,
     ) -> Result<u64, String> {
-        let gen = self
-            .controller
-            .trigger(max_radius_px, stagger_s, ring_duration_s)
-            .map_err(str::to_owned)?;
+        let gen = match self.controller.trigger(max_radius_px, stagger_s, ring_duration_s) {
+            Ok(gen) => gen,
+            Err(err) => {
+                // A rejected plan (including a previous wave still alive) must not
+                // leave the old committed root visible after a failed trigger.
+                let _ = self.dissolve_on_input_nack();
+                return Err(err.to_owned());
+            }
+        };
         let placements = match build_awakening_ring_placements(
             self.controller.rings(),
             center_x,

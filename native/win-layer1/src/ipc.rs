@@ -877,11 +877,21 @@ fn overlay_awakening_request(
             if total_ms > 10_000.0 {
                 return Err(bad("total awakening wave duration must not exceed 10000 ms"));
             }
-            Ok(AwakeningRequest::Trigger {
-                max_radius_px: max_radius as f32,
-                stagger_s: (stagger_ms / 1000.0) as f32,
-                ring_duration_s: (ring_duration_ms / 1000.0) as f32,
-            })
+            let max_radius_px = max_radius as f32;
+            let stagger_s = (stagger_ms / 1000.0) as f32;
+            let ring_duration_s = (ring_duration_ms / 1000.0) as f32;
+            if !max_radius_px.is_finite()
+                || max_radius_px <= 0.0
+                || !stagger_s.is_finite()
+                || stagger_s <= 0.0
+                || !ring_duration_s.is_finite()
+                || ring_duration_s <= 0.0
+            {
+                return Err(bad(
+                    "numeric values must remain finite and positive after f32 conversion",
+                ));
+            }
+            Ok(AwakeningRequest::Trigger { max_radius_px, stagger_s, ring_duration_s })
         }
         "dissolve" | "cancel" => {
             if wire.max_radius_px.is_some()
@@ -5528,6 +5538,8 @@ mod ambient_typing_ipc_tests {
             serde_json::json!({"action": "trigger", "maxRadiusPx": 4097}),
             serde_json::json!({"action": "trigger", "staggerMs": -1}),
             serde_json::json!({"action": "trigger", "ringDurationMs": 9000}),
+            serde_json::json!({"action": "trigger", "staggerMs": 1e-45}),
+            serde_json::json!({"action": "trigger", "ringDurationMs": 1e-45}),
             serde_json::json!({"action": "trigger", "reason": "input.nack"}),
             serde_json::json!({"action": "dissolve", "maxRadiusPx": 1500}),
             serde_json::json!({"action": "status", "reason": "x"}),

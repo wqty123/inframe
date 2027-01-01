@@ -4900,11 +4900,12 @@ mod platform {
                         region_dirty = true;
                     }
                     OverlayCommand::Awakening { request, reply } => {
+                        let is_status = matches!(&request, AwakeningRequest::Status);
                         let result = apply_awakening_request(hwnd, state_ptr, request);
-                        if let Ok(outcome) = result.as_ref() {
-                            if outcome.action != "status" {
-                                region_dirty = true;
-                            }
+                        if !is_status {
+                            // Even a failed trigger clears the awakening region and
+                            // commits a fail-closed root opacity; force the redraw.
+                            region_dirty = true;
                         }
                         let _ = reply.send(result);
                     }
