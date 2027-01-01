@@ -451,14 +451,54 @@ pub struct Layer1Daemon {
     /// disconnect can never tear down another client's in-flight state.
     #[cfg(windows)]
     next_client_id: AtomicU64,
-    /// `client_id` of the connection that last claimed drag/ink interaction state
-    /// (0 = unowned). Disconnect cleanup only resets input capture when it matches.
+    /// Active pipe `client_id`s that have claimed L1/act interaction state (Refs #373).
+    /// Disconnect cleanup resets global drag/ink/hit-region capture only when the last
+    /// owning control client disconnects — never when an unowned/read-only connection
+    /// closes or while a sibling control client remains connected.
     #[cfg(windows)]
-    interaction_owner: AtomicU64,
+    interaction_owners: InteractionOwners,
     last_emitted_pointer: Mutex<Option<(i32, i32, u64)>>,
     /// Issue #90 Round61: lazily owned real lifecycle + off-thread supervisor.
     /// It is created only by a child-session RPC; read-only observe never touches it.
     child_session: Mutex<Option<crate::child_session_runtime::ChildSessionRuntime>>,
+}
+
+/// Tracks pipe connections that own active L1/act interaction capture state (Refs #373).
+#[derive(Debug, Default)]
+struct InteractionOwners {
+    owners: Mutex<std::collections::HashSet<u64>>,
+}
+
+impl InteractionOwners {
+    fn new() -> Self {
+        Self {
+            owners: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    fn claim(&self, client_id: u64) {
+        if client_id == 0 {
+            return;
+        }
+        if let Ok(mut owners) = self.owners.lock() {
+            owners.insert(client_id);
+        }
+    }
+
+    /// Removes `client_id` and returns `true` iff `client_id` was an active owner and
+    /// no other owning client remains connected. Read-only / unowned disconnects
+    /// (`was_owner == false`) always return `false`, even when `owners` is empty.
+    fn release_and_should_reset(&self, client_id: u64) -> bool {
+        if client_id == 0 {
+            return false;
+        }
+        if let Ok(mut owners) = self.owners.lock() {
+            let was_owner = owners.remove(&client_id);
+            was_owner && owners.is_empty()
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1178,7 +1218,7 @@ impl Layer1Daemon {
             #[cfg(windows)]
             next_client_id: AtomicU64::new(1),
             #[cfg(windows)]
-            interaction_owner: AtomicU64::new(0),
+            interaction_owners: InteractionOwners::new(),
             last_emitted_pointer: Mutex::new(None),
             child_session: Mutex::new(None),
         })
@@ -2321,21 +2361,19 @@ impl Layer1Daemon {
         )
     }
 
-    /// Records `client_id` as the owner of drag/ink interaction state. Connectionless
-    /// callers (client id 0) never take ownership.
+    /// Records `client_id` as an active owner of L1/act interaction state.
+    /// Connectionless callers (client id 0) never take ownership.
     #[cfg(windows)]
     fn claim_interaction_owner(&self, client_id: u64) {
-        if client_id != 0 {
-            self.interaction_owner
-                .store(client_id, Ordering::Release);
-        }
+        self.interaction_owners.claim(client_id);
     }
 
-    /// Reclaims everything owned by a disconnected pipe connection (issue #97/#98):
-    /// only that connection's prepared tokens are discarded from the executor, and
-    /// drag/ink capture state is reset only when this connection owned it — another
-    /// client's in-flight actions and drags are untouched. Returns the number of
-    /// prepared tokens reclaimed.
+    /// Reclaims everything owned by a disconnected pipe connection (issue #97/#98,
+    /// Refs #373): only that connection's prepared tokens are discarded from the
+    /// executor, and global drag/ink/hit-region capture state is reset only when
+    /// this connection was the LAST active interaction owner. Read-only/background
+    /// connections (even when no owner is registered) and sibling control clients
+    /// never trigger a spurious reset. Returns the number of prepared tokens reclaimed.
     #[cfg(windows)]
     fn release_client_session(&self, client_id: u64) -> usize {
         let mut released_tokens = Vec::new();
@@ -2352,18 +2390,11 @@ impl Layer1Daemon {
         for token in &released_tokens {
             self.actions.discard(token);
         }
-        let owner = self.interaction_owner.load(Ordering::Acquire);
-        if owner == client_id || owner == 0 {
+        if self.interaction_owners.release_and_should_reset(client_id) {
             crate::input_preemption::reset_interaction_capture_state();
             if crate::spatial_ink::ink_active() {
                 crate::spatial_ink::ink_deactivate();
             }
-            let _ = self.interaction_owner.compare_exchange(
-                owner,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
         }
         released_tokens.len()
     }
@@ -4591,12 +4622,15 @@ mod platform {
         // disconnects — crash, restart, or clean exit — the kernel reaps them all
         // in the same instant. No polling, no powershell, no zombies.
         let child_job = crate::host::create_child_job().ok().map(Arc::new);
-        // Graceful disconnect degradation (issue #97): any exit path — client crash,
-        // write timeout, read error, panic-unwind through ? — must return the host to
-        // 100% native input pass-through for the state this connection owned. Hit
-        // regions are NOT cleared here: they mirror on-screen components, which are
-        // durable spatial artifacts by design — a runtime restart rebinds them rather
-        // than ghosting.
+        // Graceful disconnect degradation (issue #97 / ADR-2b / Refs #373): any exit
+        // path — client crash, write timeout, read error, panic-unwind through ? —
+        // discards this connection's prepared tokens, and when this connection was the
+        // LAST active interaction owner, invokes `reset_interaction_capture_state()`
+        // (clearing transient drag/swallow/pointer capture, active spatial ink, and
+        // stale ADR-2b hit regions so orphaned overlays never keep eating clicks).
+        // Read-only/background pipe disconnects and non-final concurrent owners leave
+        // live hit regions and capture state untouched; a reconnecting runtime re-syncs
+        // L1 hit regions on reconnect.
         struct DisconnectCleanup {
             daemon: Arc<Layer1Daemon>,
             client_id: u64,
@@ -5159,6 +5193,22 @@ mod ambient_typing_ipc_tests {
         assert!(!l1_render_component_payload(&serde_json::json!({
             "kind": "text", "content": "plain"
         })));
+    }
+
+    #[test]
+    fn interaction_owners_ignore_unowned_disconnects_and_reset_only_after_last_owner() {
+        let tracker = InteractionOwners::new();
+        tracker.claim(0);
+        assert!(!tracker.release_and_should_reset(0));
+        assert!(!tracker.release_and_should_reset(42));
+
+        tracker.claim(1);
+        assert!(!tracker.release_and_should_reset(99));
+
+        tracker.claim(2);
+        assert!(!tracker.release_and_should_reset(1));
+        assert!(tracker.release_and_should_reset(2));
+        assert!(!tracker.release_and_should_reset(2));
     }
 }
 

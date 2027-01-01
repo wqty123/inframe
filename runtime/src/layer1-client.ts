@@ -1678,6 +1678,14 @@ export class Layer1RuntimeConnector {
   private readonly hostClientGeometryByHwnd = new Map<number, { x: number; y: number; width: number; height: number; tsMs: number }>();
   private lastForegroundHostKey: string | null = null;
   private previousPointerLeftDown = false;
+  /** Refs #373: tracks foreground host scroll ratios to emit production scroll & scroll_hesitation signals. */
+  private foregroundScrollTracker: {
+    hwnd: number;
+    scrollXRatio: number;
+    scrollYRatio: number;
+    lastScrollTsMs: number;
+    hesitationReported: boolean;
+  } | null = null;
   private readonly portalRefreshInFlight = new Set<string>();
   private readonly portalLastRefreshTs = new Map<string, number>();
   /** Last time a portal capture failure was warned about, keyed by portal id. */
@@ -1789,6 +1797,50 @@ export class Layer1RuntimeConnector {
     const bottom = Math.min(bounds.originY + bounds.height, rect.y + rect.height);
     if (right <= left || bottom <= top) return null;
     return { x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) };
+  }
+
+  private ingestForegroundScrollSignals(info: NativeWindowInfo | undefined, tsMs: number): void {
+    if (!info || !Number.isSafeInteger(info.hwnd) || info.hwnd <= 0) return;
+    if (info.scrollXRatio === undefined && info.scrollYRatio === undefined) return;
+    const sx = typeof info.scrollXRatio === 'number' && Number.isFinite(info.scrollXRatio) ? info.scrollXRatio : 0;
+    const sy = typeof info.scrollYRatio === 'number' && Number.isFinite(info.scrollYRatio) ? info.scrollYRatio : 0;
+    const prev = this.foregroundScrollTracker;
+    if (!prev || prev.hwnd !== info.hwnd) {
+      this.foregroundScrollTracker = {
+        hwnd: info.hwnd,
+        scrollXRatio: sx,
+        scrollYRatio: sy,
+        lastScrollTsMs: 0,
+        hesitationReported: true,
+      };
+      return;
+    }
+    const dx = sx - prev.scrollXRatio;
+    const dy = sy - prev.scrollYRatio;
+    if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) {
+      this.foregroundScrollTracker = {
+        hwnd: info.hwnd,
+        scrollXRatio: sx,
+        scrollYRatio: sy,
+        lastScrollTsMs: tsMs,
+        hesitationReported: false,
+      };
+      this.runtime.ingestAttentionSignal({
+        kind: 'scroll',
+        ts: tsMs,
+        deltaX: dx,
+        deltaY: dy,
+      });
+      return;
+    }
+    if (!prev.hesitationReported && prev.lastScrollTsMs > 0 && tsMs - prev.lastScrollTsMs >= 600) {
+      this.foregroundScrollTracker = { ...prev, hesitationReported: true };
+      this.runtime.ingestAttentionSignal({
+        kind: 'scroll_hesitation',
+        ts: prev.lastScrollTsMs,
+        dwellMs: tsMs - prev.lastScrollTsMs,
+      });
+    }
   }
 
   private rememberHostClientGeometry(info: NativeWindowInfo | undefined): void {
@@ -2363,6 +2415,7 @@ export class Layer1RuntimeConnector {
     // #342/#156: foreground WindowInfo drives the runtime HwndLifecycleBus's
     // focus/move/tab-switch edges; close/focus-lost activity still arrives below.
     this.runtime.ingestForegroundWindow(native.foregroundWindow, native.tsMs);
+    this.ingestForegroundScrollSignals(native.foregroundWindow, native.tsMs);
     if (native.capture) {
       if (
         this.pendingAppResponseAt !== null &&

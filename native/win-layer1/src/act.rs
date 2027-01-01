@@ -1369,31 +1369,112 @@ mod platform {
         key_scan(name)
     }
 
-    /// Press a key chord like "ctrl+c" or "alt+tab": modifiers down, main key tap,
-    /// modifiers up — hardware-level through the backend ladder.
+    /// RAII key-up guard for `execute_key_chord_with` (Refs #373): once any modifier or
+    /// main key-down succeeds, every exit path — mid-chord `input.nack` preemption,
+    /// backend error, or panic unwinding — releases all pressed keys in reverse (LIFO)
+    /// order so Ctrl/Alt/Shift/Win can never remain stuck down on the host desktop.
     #[cfg(windows)]
-    fn execute_key_chord(spec: &str) -> Result<(), String> {
-        let parts: Vec<&str> = spec.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    struct KeyReleaseGuard<F: FnMut(u16, bool, bool) -> Result<(), String>> {
+        pressed: Vec<(u16, bool)>,
+        inject: F,
+    }
+
+    #[cfg(windows)]
+    impl<F: FnMut(u16, bool, bool) -> Result<(), String>> KeyReleaseGuard<F> {
+        fn new(inject: F) -> Self {
+            Self {
+                pressed: Vec::new(),
+                inject,
+            }
+        }
+
+        fn press(&mut self, scan: u16, e0: bool) -> Result<(), String> {
+            (self.inject)(scan, e0, false)?;
+            self.pressed.push((scan, e0));
+            Ok(())
+        }
+
+        /// Releases the most recently pressed key. On failure the key remains queued so
+        /// `Drop` retries once while unwinding through the remaining modifiers.
+        fn release_top(&mut self) -> Result<(), String> {
+            let Some(&(scan, e0)) = self.pressed.last() else {
+                return Ok(());
+            };
+            (self.inject)(scan, e0, true)?;
+            self.pressed.pop();
+            Ok(())
+        }
+
+        /// Releases all remaining pressed keys in LIFO order. A failure on one key does
+        /// not short-circuit releasing the rest; the first error is returned.
+        fn release_all(mut self) -> Result<(), String> {
+            let mut first_err: Option<String> = None;
+            while let Some((scan, e0)) = self.pressed.pop() {
+                if let Err(err) = (self.inject)(scan, e0, true) {
+                    tracing::warn!(scan, e0, error = %err, "failed to release chord key");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl<F: FnMut(u16, bool, bool) -> Result<(), String>> Drop for KeyReleaseGuard<F> {
+        fn drop(&mut self) {
+            while let Some((scan, e0)) = self.pressed.pop() {
+                if let Err(err) = (self.inject)(scan, e0, true) {
+                    tracing::warn!(
+                        scan,
+                        e0,
+                        error = %err,
+                        "failed to release chord key during abort/unwind"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn execute_key_chord_with<F>(spec: &str, inject: F) -> Result<(), String>
+    where
+        F: FnMut(u16, bool, bool) -> Result<(), String>,
+    {
+        let parts: Vec<&str> = spec
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
         if parts.is_empty() {
             return Err("keyboard.press keys spec is empty".into());
         }
         let (main, modifiers) = parts.split_last().unwrap();
-        let mut mod_scans = Vec::new();
+        let mut mod_scans = Vec::with_capacity(modifiers.len());
         for modifier in modifiers {
             let scan = modifier_scan(modifier)
                 .ok_or_else(|| format!("unknown modifier key: {modifier}"))?;
             mod_scans.push(scan);
         }
         let (scan, e0) = key_scan(main).ok_or_else(|| format!("unknown key: {main}"))?;
-        for (mod_scan, mod_e0) in &mod_scans {
-            crate::input_preemption::inject_key_scancode_tagged(*mod_scan, *mod_e0, false)?;
+        let mut guard = KeyReleaseGuard::new(inject);
+        for &(mod_scan, mod_e0) in &mod_scans {
+            guard.press(mod_scan, mod_e0)?;
         }
-        crate::input_preemption::inject_key_scancode_tagged(scan, e0, false)?;
-        crate::input_preemption::inject_key_scancode_tagged(scan, e0, true)?;
-        for (mod_scan, mod_e0) in mod_scans.iter().rev() {
-            crate::input_preemption::inject_key_scancode_tagged(*mod_scan, *mod_e0, true)?;
-        }
-        Ok(())
+        guard.press(scan, e0)?;
+        guard.release_top()?;
+        guard.release_all()
+    }
+
+    /// Press a key chord like "ctrl+c" or "alt+tab": modifiers down, main key tap,
+    /// modifiers up — hardware-level through the backend ladder.
+    #[cfg(windows)]
+    fn execute_key_chord(spec: &str) -> Result<(), String> {
+        execute_key_chord_with(spec, crate::input_preemption::inject_key_scancode_tagged)
     }
 
     /// Borrow-and-return physical click: the cursor is moved, clicked, and restored in a
@@ -1776,6 +1857,128 @@ mod platform {
                 let prepared = with_prepared_target_hwnd(&irreversible_op(kind, payload));
                 assert_eq!(payload_isize(&prepared, "targetHwnd"), Some(42), "{kind}");
             }
+        }
+
+        #[test]
+        fn execute_key_chord_presses_and_releases_modifiers_in_lifo_order() {
+            let mut events = Vec::new();
+            execute_key_chord_with("ctrl+shift+win+f1", |scan, e0, up| {
+                events.push((scan, e0, up));
+                Ok(())
+            })
+            .expect("valid chord must succeed");
+            assert_eq!(
+                events,
+                vec![
+                    (0x1D, false, false),
+                    (0x2A, false, false),
+                    (0x5B, true, false),
+                    (0x3B, false, false),
+                    (0x3B, false, true),
+                    (0x5B, true, true),
+                    (0x2A, false, true),
+                    (0x1D, false, true),
+                ]
+            );
+        }
+
+        #[test]
+        fn execute_key_chord_releases_pressed_keys_on_mid_chord_error() {
+            let mut events = Vec::new();
+            let err = execute_key_chord_with("ctrl+alt+del", |scan, e0, up| {
+                events.push((scan, e0, up));
+                if scan == 0x38 && !up {
+                    return Err("input.nack: physical preempt".into());
+                }
+                Ok(())
+            })
+            .expect_err("2nd modifier failure must propagate");
+            assert!(err.contains("input.nack"));
+            assert_eq!(
+                events,
+                vec![
+                    (0x1D, false, false),
+                    (0x38, false, false),
+                    (0x1D, false, true),
+                ]
+            );
+
+            let mut events = Vec::new();
+            let mut f1_up_attempts = 0;
+            let err = execute_key_chord_with("ctrl+alt+f1", |scan, e0, up| {
+                events.push((scan, e0, up));
+                if scan == 0x3B && up {
+                    f1_up_attempts += 1;
+                    if f1_up_attempts == 1 {
+                        return Err("transient key-up failure".into());
+                    }
+                }
+                Ok(())
+            })
+            .expect_err("initial main key-up error must surface");
+            assert!(err.contains("transient key-up failure"));
+            assert_eq!(
+                events,
+                vec![
+                    (0x1D, false, false),
+                    (0x38, false, false),
+                    (0x3B, false, false),
+                    (0x3B, false, true),
+                    (0x3B, false, true),
+                    (0x38, false, true),
+                    (0x1D, false, true),
+                ]
+            );
+        }
+
+        #[test]
+        fn execute_key_chord_continues_releasing_remaining_modifiers_when_one_release_fails() {
+            let mut events = Vec::new();
+            let err = execute_key_chord_with("ctrl+alt+f1", |scan, e0, up| {
+                events.push((scan, e0, up));
+                if scan == 0x38 && up {
+                    return Err("alt release failed".into());
+                }
+                Ok(())
+            })
+            .expect_err("modifier release error must propagate");
+            assert_eq!(err, "alt release failed");
+            assert_eq!(
+                events,
+                vec![
+                    (0x1D, false, false),
+                    (0x38, false, false),
+                    (0x3B, false, false),
+                    (0x3B, false, true),
+                    (0x38, false, true),
+                    (0x1D, false, true),
+                ]
+            );
+        }
+
+        #[test]
+        fn execute_key_chord_guard_releases_pressed_keys_on_panic_unwind() {
+            let events = std::sync::Mutex::new(Vec::new());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = execute_key_chord_with("ctrl+shift+f1", |scan, e0, up| {
+                    events.lock().unwrap().push((scan, e0, up));
+                    if scan == 0x3B && !up {
+                        panic!("simulated backend panic after modifiers pressed");
+                    }
+                    Ok(())
+                });
+            }));
+            assert!(outcome.is_err(), "panic must unwind");
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    (0x1D, false, false),
+                    (0x2A, false, false),
+                    (0x3B, false, false),
+                    (0x2A, false, true),
+                    (0x1D, false, true),
+                ]
+            );
         }
     }
 }

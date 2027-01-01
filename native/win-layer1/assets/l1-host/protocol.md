@@ -8,20 +8,26 @@ Implementation: `native/win-layer1/assets/l1-host/index.html` + `host.js` + `hos
 
 The daemon hosts this page through `ICoreWebView2CompositionController` inside the overlay DComp visual tree. Messages travel over `window.chrome.webview`:
 
-- daemon → page: `PostWebMessageAsJson`, received through `chrome.webview.addEventListener('message', ...)`;
+- daemon → page (control / small JSON `<= 32 KiB`): `PostWebMessageAsJson`, received through `chrome.webview.addEventListener('message', ...)`;
+- daemon → page (large UTF-8 JSON `> 32 KiB`, `L1_SHARED_BUFFER_THRESHOLD = 32768`): `ICoreWebView2Environment12::CreateSharedBuffer` + `ICoreWebView2_17::PostSharedBufferToScript` (`COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY`) with `additionalData: { "newtypeL1SharedBuffer": 1, "byteLength": <n> }`. The page listens on `sharedbufferreceived`, validates `byteLength`, UTF-8 decodes the payload into the normal `handleMessage` pipeline, and calls `chrome.webview.releaseBuffer(buffer)` in a `finally` block (while the daemon promptly calls `ICoreWebView2SharedBuffer::Close()`);
 - page → daemon: `chrome.webview.postMessage(object)`.
 
-All JSON keys are camelCase. `protocolVersion` is `1` on page-originated messages. The page never requires network access; KaTeX, Mermaid, and KaTeX fonts are vendored under `vendor/`.
+All JSON keys are camelCase. `protocolVersion` is `1` on page-originated messages. The page never requires network access; KaTeX, Mermaid, DOMPurify, Idiomorph, perfect-freehand, and KaTeX fonts are vendored under `vendor/`.
 
 ## 2. Readiness gate (required)
 
-As soon as `host.js` has installed its message listener, the page posts:
+As soon as `host.js` has installed its `message` and `sharedbufferreceived` listeners (and imported the UI catalog + freehand stroke modules), the page posts:
 
 ```json
 {
   "kind": "host_ready",
   "protocolVersion": 1,
-  "capabilities": ["quiz_card", "chart", "table", "figure", "math", "mermaid", "html_fragment", "live_surface", "spatial_ink"],
+  "capabilities": [
+    "quiz_card", "chart", "table", "figure", "math", "mermaid", "html_fragment",
+    "live_surface", "calibration_target", "inline_mask_text", "metric_strip",
+    "step_walkthrough", "comparison_pair", "key_value_grid", "anchored_note",
+    "shared_buffer", "spatial_edit", "spatial_ink_freehand"
+  ],
   "coordinateSpace": "physicalScreenPixels",
   "tsMs": 1760000000000
 }
@@ -218,7 +224,7 @@ These payloads intentionally mirror the runtime zod schema in `runtime/src/mcp-t
 
 `diagram.format:"calibration_target"` is a host-only rendering format layered on the existing `kind:"diagram"` paint operation (no new Rust paint kind or schema change). The calibration script uses the same target id for every point, so the host reuses the bullseye node on `upsert` and animates its `left`/`top` position; `remove` (on completion or error) removes it through the normal lifecycle envelope. `selector: .l1-type-calibration-target` is excluded from hit-region collection and does not accept pointer input.
 
-#### Universal UI component catalog transport (issue #342)
+### 4.0 Universal UI component catalog transport (issue #342)
 
 The host loads the dependency-free ES module catalog from
 `./components/index.mjs` before posting `host_ready`, and links
@@ -398,6 +404,26 @@ snapshot (generic + left/right Ctrl) mirrored so a Ctrl held across activation i
 seen by the page on the first forwarded key; `shift` is also mirrored through
 synthetic VK 16 transitions. No focus change is involved.
 
+Committed text fragments from the native TSF host (or synthetic/micro-bar commits)
+arrive as daemon → page `ink_text` messages:
+
+```json
+{ "kind": "ink_text", "text": "中文或短语" }
+```
+
+`ink_text` appends plain text (clamped to the per-block character budget, never
+`innerHTML`) to the newest open Spatial Ink block, leaving the normal `enter` /
+`ctrl_enter` submit chord (`spatialInkPrompt`) in charge of submission.
+
+`ink_state` is the symmetric page → daemon lifecycle acknowledgement:
+
+- `{ "kind": "ink_state", "active": true }` is posted once when `ink_activate`
+  transitions the page from `0` to `1` active ink block (subsequent multi-anchor
+  blocks while already active do not re-emit `active: true`);
+- `{ "kind": "ink_state", "active": false }` is posted whenever the last block is
+  removed (submit, Esc undo of the final block, window blur, `ink_deactivate`,
+  `clear_all`, or `renderAll`), keeping `spatial_ink::ink_set_active` synchronized.
+
 **IME boundary (honest):** v1 is ASCII + `ink_key` JSON only. It does **not** claim
 Chinese input-method (IME/TSF) support: composition and candidate windows still need
 a native TSF `ITfThreadMgr` / `ITfUIElementSink` bridge (`SetCompositionWindow`),
@@ -442,7 +468,7 @@ Optional page-side message `ink_stroke` (`spatial_ink_stroke` is a tolerant alia
 
 #### Free drag → `component_moved` (page → daemon → overlay → uiEvent)
 
-Every L1 component is draggable from its blank/title ink area (a restrained hover grip is optional); interactive controls (`button`, inputs, `[data-hit-action]`, live-surface nodes/sliders) keep their own pointer handling. During the drag the page only applies a local `translate3d` transform, so focus stays on the host and the existing `L1_DRAG_ACTIVE` capture path keeps delivering pointer moves. On pointerup the page commits the fallback drag delta into its DOM/layout base, refreshes hit regions immediately, and posts one flattened `component_moved` interaction; the DOM stays at the dropped position until the daemon `layout_sync` arrives.
+Every L1 component mounts a hover-only `.l1-drag-handle` grip (`aria-hidden="true"`) and is draggable from its blank/title ink area or `.l1-drag-handle`; interactive controls (`button`, inputs, `[data-hit-action]`, live-surface nodes/sliders) keep their own pointer handling. Pointer movement stays inert until displacement reaches `COMPONENT_DRAG_SLOP = 2` CSS pixels so clicks never jitter into accidental drags. During the drag the page only applies a local `translate3d` transform, so focus stays on the host and the existing `L1_DRAG_ACTIVE` capture path keeps delivering pointer moves. On pointerup the page commits the fallback drag delta into its DOM/layout base, arms a stale-`layout_sync` drop guard for `PENDING_DROP_TTL_MS = 1500` ms (ignoring pre-writeback `layout_sync` frames that still report the pre-drop coordinates until the shifted rect arrives or the TTL expires), refreshes hit regions immediately, and posts one flattened `component_moved` interaction.
 
 ```json
 {
@@ -717,6 +743,6 @@ Every interactive component emits a `component_frame` region covering its full i
 
 - `index.html` has a restrictive CSP: self-only scripts/fonts, no network connections, no objects/forms/base URL, images limited to `'self'`, `data:`, and `blob:` URLs (zero-copy shared-memory images are handed to the page as blobs).
 - No CDN or remote URL is referenced by the host implementation.
-- KaTeX 0.16.47 and Mermaid 11.17.2 are vendored with their MIT licenses in `vendor/`; exact versions are recorded in `vendor/versions.json`.
+- KaTeX 0.16.47 (MIT), Mermaid 11.17.2 (MIT), DOMPurify 3.2.4 (Apache-2.0 OR MPL-2.0), Idiomorph 0.9.0 (0BSD), and perfect-freehand 1.2.3 (MIT) are vendored offline in `vendor/`; exact versions and license paths are recorded in `vendor/versions.json` and `THIRD_PARTY_NOTICES.md`.
 - User/agent-supplied HTML is sanitized before insertion; SVG strings supplied as figures are rendered through an image data URL rather than inline script-capable SVG.
 - The host does not access the network, filesystem, clipboard, or host application DOM.

@@ -21,6 +21,7 @@ import {
 } from './bridge.js';
 import type { ObserveProfileTimings } from './bridge.js';
 import { chooseAutoPlacementRect } from './layer1-client.js';
+import { validateWindowThousandthsAction } from './window-thousandths.js';
 import {
   VISUAL_CITATION_MAX_ALT_CHARS,
   VISUAL_CITATION_MAX_CAPTION_CHARS,
@@ -282,11 +283,12 @@ export function assertSpatialActionPermitted(runtime: NewtypeRuntime, op: Action
   }
 }
 
-type LocalDataActionFamily = 'fileAnchor' | 'developerAnnotation';
+type LocalDataActionFamily = 'fileAnchor' | 'developerAnnotation' | 'workingState';
 
 function localDataActionFamily(kind: string): LocalDataActionFamily | null {
   if (kind.startsWith('fileAnchor.') || kind.startsWith('anchor.')) return 'fileAnchor';
   if (kind.startsWith('developerAnnotation.') || kind.startsWith('annotation.')) return 'developerAnnotation';
+  if (kind.startsWith('workingState.')) return 'workingState';
   return null;
 }
 
@@ -294,6 +296,40 @@ function localDataActionFamily(kind: string): LocalDataActionFamily | null {
 function applyLocalDataAction(runtime: NewtypeRuntime, op: ActionOp, nowTs: number): unknown {
   const family = localDataActionFamily(op.kind);
   const payload = (op.payload ?? {}) as Record<string, unknown>;
+  if (family === 'workingState') {
+    const mode = op.kind.slice(op.kind.indexOf('.') + 1);
+    const kernel = runtime.workingStateKernel;
+    if (mode === 'get' || mode === 'snapshot') return { workingState: kernel.snapshot() };
+    if (mode === 'setGoal') {
+      const goal = payload.goal === null ? null : typeof payload.goal === 'string' ? payload.goal : null;
+      return { workingState: kernel.setGoal(goal, nowTs) };
+    }
+    if (mode === 'pin') {
+      if (typeof payload.id !== 'string' || typeof payload.label !== 'string') {
+        throw new Error('workingState.pin requires string payload.id and payload.label');
+      }
+      return {
+        workingState: kernel.pinEntity(
+          {
+            id: payload.id,
+            label: payload.label,
+            ...(typeof payload.substrate === 'string' ? { substrate: payload.substrate } : {}),
+            ...(typeof payload.nodeId === 'string' ? { nodeId: payload.nodeId } : {}),
+          },
+          nowTs,
+        ),
+      };
+    }
+    if (mode === 'unpin') {
+      if (typeof payload.id !== 'string') throw new Error('workingState.unpin requires string payload.id');
+      return { workingState: kernel.unpinEntity(payload.id, nowTs) };
+    }
+    if (mode === 'clear') {
+      kernel.clear();
+      return { workingState: kernel.snapshot() };
+    }
+    throw new Error(`Unsupported workingState operation "${op.kind}"`);
+  }
   if (family === 'fileAnchor') {
     const store = runtime.fileAnchorStore;
     if (store === null) throw new Error('fileAnchor action requested but no FileAnchorStore is wired');
@@ -402,6 +438,8 @@ const observeInputSchema = z.object({
   includeDeveloperAnnotation: z.boolean().optional(),
   /** Opt-in compact safe/free-region hints (never added to default spotlight budget). */
   includePlacementHints: z.boolean().optional(),
+  /** #114 / Refs #373: opt-in structured Working State Kernel (<300 tokens). */
+  includeWorkingState: z.boolean().optional(),
 }).strict();
 
 const childSessionStatusSchema = z.object({
@@ -544,9 +582,10 @@ const observeOutputSchema = z.object({
   }).strict().optional(),
   // Round61: read-only child-session state; absent by default and absent at idle.
   childSession: childSessionStatusSchema.optional(),
-  // #237/#156 opt-in local state readouts.
+  // #237/#156/#114 opt-in local state readouts.
   fileAnchor: z.unknown().optional(),
   developerAnnotation: z.unknown().optional(),
+  workingState: z.unknown().optional(),
 }).strict();
 
 const rgbSchema = z.tuple([z.number().int().min(0).max(255), z.number().int().min(0).max(255), z.number().int().min(0).max(255)]);
@@ -2391,6 +2430,9 @@ export function registerNewtypeMcpTools(
         }
       }
       if (pipeline !== undefined) {
+        for (const step of pipeline) {
+          validateWindowThousandthsAction(step.action);
+        }
         const result = await runActionPipeline(runtime, actionDriver, pipeline, {
           ...(withPreview !== undefined ? { withPreview } : {}),
           ...(nowTs !== undefined ? { nowTs } : {}),
@@ -2406,6 +2448,7 @@ export function registerNewtypeMcpTools(
       }
       if (!action) throw new ActError('INVALID_ACTION', 'newtype.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
+      validateWindowThousandthsAction(op);
       let details: unknown;
       const localFamily = localDataActionFamily(op.kind);
       if (localFamily !== null) {

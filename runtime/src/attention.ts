@@ -1,6 +1,8 @@
 import type {
   AttentionSignal,
   AttentionSpotlight,
+  ScrollAttentionSignal,
+  ScrollHesitationAttentionSignal,
   DeicticRef,
   DesktopObservationFallback,
   DesktopTextSummary,
@@ -345,35 +347,14 @@ export interface AttentionEngineOptions {
   readonly scrollBlockageDwellMs?: number;
 }
 
-/**
- * Scroll activity channel (#132 proposals 4/5): emitted for wheel/touch/keyboard
- * scrolling. `deltaX`/`deltaY` are optional; a signal with both deltas explicitly
- * set to zero is treated as a no-op and does not reset the scroll-dwell timer.
- */
-export interface ScrollAttentionSignal {
-  readonly kind: 'scroll';
-  readonly ts: TimestampMs;
-  readonly deltaX?: number;
-  readonly deltaY?: number;
-}
+export type { ScrollAttentionSignal, ScrollHesitationAttentionSignal } from './types.js';
 
 /**
- * Scroll-hesitation channel (#132 proposals 4/5): reports how long the viewport
- * has stayed at the same scroll offset. When `dwellMs` is omitted, the engine
- * derives the dwell from the elapsed time since `ts`. Any later scroll activity
- * invalidates the report.
+ * AttentionEngine input union (Refs #373): `AttentionSignal` now canonically
+ * includes `scroll` and `scroll_hesitation`; keep `AttentionSignalInput` alias
+ * for backward compatibility.
  */
-export interface ScrollHesitationAttentionSignal {
-  readonly kind: 'scroll_hesitation';
-  readonly ts: TimestampMs;
-  readonly dwellMs?: number;
-}
-
-/**
- * AttentionEngine input union: every existing channel from types.ts plus the
- * gaze-free scroll fallback channels introduced in #132.
- */
-export type AttentionSignalInput = AttentionSignal | ScrollAttentionSignal | ScrollHesitationAttentionSignal;
+export type AttentionSignalInput = AttentionSignal;
 
 /** Evidence family that produced (or best explained) the blockage result. */
 export type CognitiveBlockageSource = 'gaze' | 'scroll' | 'pointer' | 'none';

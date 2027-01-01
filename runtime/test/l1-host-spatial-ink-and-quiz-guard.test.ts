@@ -312,9 +312,19 @@ test('spatial ink attaches temporary window listeners only while blocks are acti
   assert.equal(h.root.childNodes.length, 1);
   assert.ok(h.root.childNodes[0]!.classList.contains('l1-ink-block'));
   assert.ok(h.root.childNodes[0]!.childNodes[1]!.className.includes('l1-ink-caret'));
+  assert.equal(
+    h.posts.filter((message) => message.kind === 'ink_state' && message.active === true).length,
+    1,
+    '0->1 block activation posts symmetric ink_state active:true once',
+  );
 
   h.api.inkActivate({ x: 500, y: 420, submitKey: 'enter', hostHwnd: 131082 });
   assert.equal(h.api.inkState.blocks.length, 2);
+  assert.equal(
+    h.posts.filter((message) => message.kind === 'ink_state' && message.active === true).length,
+    1,
+    '1->2 multi-anchor activation does not duplicate ink_state active:true',
+  );
   assert.equal(h.window.count(), 5, 'second block reuses the attached listener set');
   assert.equal(h.api.inkState.blocks[0].node.classList.contains('is-pending'), true);
   const firstNode = h.api.inkState.blocks[0].node;

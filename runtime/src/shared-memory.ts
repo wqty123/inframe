@@ -242,10 +242,14 @@ function registerSharedMemoryExitHook(): void {
   process.once('exit', () => clearSharedMemoryMappingCache());
 }
 
-/** Reads the native seqlock counter from the reserved header bytes (32-bit LE). */
+/**
+ * Reads the native seqlock counter from the reserved header bytes (32-bit LE).
+ * Uses `Atomics.load` over the 4-byte-aligned header word for acquire ordering
+ * parity across x86_64 and ARM64 Windows (Refs #373).
+ */
 export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
   if (memory.byteLength < SHARED_MEMORY_SEQLOCK_OFFSET + 4) return 0;
-  return new DataView(memory).getUint32(SHARED_MEMORY_SEQLOCK_OFFSET, true);
+  return Atomics.load(new Uint32Array(memory, SHARED_MEMORY_SEQLOCK_OFFSET, 1), 0);
 }
 
 /**
@@ -445,8 +449,9 @@ export async function openWindowsSharedMemory(
   const section = mapSharedMemorySection(kernel32, descriptor);
   let header: SharedMemoryHeader;
   let metadata: SharedMemoryFrameMetadata;
+  let seqlock: number;
   try {
-    ({ header, metadata } = readStableSharedMemoryHeader(section.memory));
+    ({ header, metadata, seqlock } = readStableSharedMemoryHeader(section.memory));
     if (header.payloadBytes + descriptor.headerBytes > section.memory.byteLength) {
       throw new Error(`shared memory payload length ${header.payloadBytes} exceeds mapping ${section.memory.byteLength}`);
     }
@@ -461,6 +466,7 @@ export async function openWindowsSharedMemory(
     descriptor,
     header,
     metadata,
+    seqlock,
     memory: section.memory,
     payload: new Uint8Array(section.memory, descriptor.headerBytes, header.payloadBytes),
     close: () => {
@@ -485,6 +491,7 @@ interface MappedSharedMemorySection {
 function readStableSharedMemoryHeader(memory: ArrayBuffer): {
   readonly header: SharedMemoryHeader;
   readonly metadata: SharedMemoryFrameMetadata;
+  readonly seqlock: number;
 } {
   let lastError: Error | undefined;
   for (let attempt = 1; attempt <= SHARED_MEMORY_STABILITY_ATTEMPTS; attempt += 1) {
@@ -494,7 +501,7 @@ function readStableSharedMemoryHeader(memory: ArrayBuffer): {
       continue;
     }
     const { header, metadata } = parseSharedMemoryHeaderSnapshot(memory);
-    if (readSharedMemorySeqlock(memory) === before) return { header, metadata };
+    if (readSharedMemorySeqlock(memory) === before) return { header, metadata, seqlock: before };
     lastError = new Error('shared memory frame was republished while opening (torn read)');
   }
   throw lastError ?? new Error('shared memory frame stability check failed');
