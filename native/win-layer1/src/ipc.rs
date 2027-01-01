@@ -22,6 +22,7 @@ use crate::protocol::{
     METHOD_AMBIENT_TYPING_SET_FOCUS, METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS,
     METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED,
     METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT, METHOD_SCENARIO_B_STATUS, METHOD_SCENARIO_B_TRANSLATE,
+    METHOD_OVERLAY_AWAKENING,
 };
 use crate::shared_memory::SharedMemoryFrameMetadata;
 use crate::child_session_backend::{BackendGateError, ChildSessionLaunchOptIn, LaunchGateCode};
@@ -814,6 +815,154 @@ fn overlay_capture_visible_rpc_result(
     }
 }
 
+/// #374 P-3: wire shape for the controlled `layer1.overlay.awakening` RPC.
+/// Strict types + unknown-field rejection keeps malformed requests fail-closed.
+#[cfg(windows)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OverlayAwakeningWireParams {
+    action: String,
+    #[serde(default)]
+    max_radius_px: Option<f64>,
+    #[serde(default)]
+    stagger_ms: Option<f64>,
+    #[serde(default)]
+    ring_duration_ms: Option<f64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// #374 P-3: validate the awakening RPC into a typed overlay-thread request.
+/// Every wrong type/range and any unknown action returns Err before IPC touches
+/// the overlay thread; defaults only fill omitted numeric knobs on `trigger`.
+#[cfg(windows)]
+fn overlay_awakening_request(
+    params: &Value,
+) -> Result<crate::overlay::AwakeningRequest, String> {
+    use crate::overlay::AwakeningRequest;
+    use crate::overlay_dcomp::{
+        AWAKENING_DEFAULT_MAX_RADIUS_PX, AWAKENING_DEFAULT_RING_DURATION_S,
+        AWAKENING_DEFAULT_RINGS, AWAKENING_DEFAULT_STAGGER_S, AWAKENING_WAVE_MAX_RADIUS_PX,
+    };
+    let wire: OverlayAwakeningWireParams = serde_json::from_value(params.clone())
+        .map_err(|e| format!("invalid layer1.overlay.awakening params: {e}"))?;
+    let bad = |detail: &str| format!("invalid layer1.overlay.awakening params: {detail}");
+    match wire.action.as_str() {
+        "trigger" => {
+            if wire.reason.is_some() {
+                return Err(bad("reason is only valid for dissolve"));
+            }
+            let max_radius = wire
+                .max_radius_px
+                .unwrap_or(f64::from(AWAKENING_DEFAULT_MAX_RADIUS_PX));
+            if !max_radius.is_finite()
+                || max_radius <= 0.0
+                || max_radius > f64::from(AWAKENING_WAVE_MAX_RADIUS_PX)
+            {
+                return Err(bad("maxRadiusPx must be finite and in (0, maxWaveRadius]"));
+            }
+            let stagger_ms = wire
+                .stagger_ms
+                .unwrap_or(f64::from(AWAKENING_DEFAULT_STAGGER_S) * 1000.0);
+            if !stagger_ms.is_finite() || stagger_ms <= 0.0 || stagger_ms > 2_000.0 {
+                return Err(bad("staggerMs must be finite and in (0, 2000]"));
+            }
+            let ring_duration_ms = wire
+                .ring_duration_ms
+                .unwrap_or(f64::from(AWAKENING_DEFAULT_RING_DURATION_S) * 1000.0);
+            if !ring_duration_ms.is_finite() || ring_duration_ms <= 0.0 || ring_duration_ms > 5_000.0 {
+                return Err(bad("ringDurationMs must be finite and in (0, 5000]"));
+            }
+            let total_ms = (AWAKENING_DEFAULT_RINGS as f64 - 1.0) * stagger_ms + ring_duration_ms;
+            if total_ms > 10_000.0 {
+                return Err(bad("total awakening wave duration must not exceed 10000 ms"));
+            }
+            Ok(AwakeningRequest::Trigger {
+                max_radius_px: max_radius as f32,
+                stagger_s: (stagger_ms / 1000.0) as f32,
+                ring_duration_s: (ring_duration_ms / 1000.0) as f32,
+            })
+        }
+        "dissolve" | "cancel" => {
+            if wire.max_radius_px.is_some()
+                || wire.stagger_ms.is_some()
+                || wire.ring_duration_ms.is_some()
+            {
+                return Err(bad("numeric trigger fields are not valid for dissolve"));
+            }
+            let reason = wire.reason.unwrap_or_else(|| "rpc".to_string());
+            if reason.is_empty() || reason.len() > 200 {
+                return Err(bad("reason must be a non-empty string of at most 200 bytes"));
+            }
+            Ok(AwakeningRequest::Dissolve { reason })
+        }
+        "status" => {
+            if wire.max_radius_px.is_some()
+                || wire.stagger_ms.is_some()
+                || wire.ring_duration_ms.is_some()
+                || wire.reason.is_some()
+            {
+                return Err(bad("status takes no extra fields"));
+            }
+            Ok(AwakeningRequest::Status)
+        }
+        other => Err(bad(&format!("unknown action {other:?}"))),
+    }
+}
+
+/// #374 P-3: structural JSON answer. The `texture` block makes the slimmed
+/// one-sheet budget (512x512x4 = 1 MiB, hard budget 4 MiB) and the offset/scale
+/// math direct outputs for smoke and unit verification.
+#[cfg(windows)]
+fn overlay_awakening_outcome_value(outcome: &crate::overlay::AwakeningOutcome) -> Value {
+    let placements: Vec<Value> = outcome
+        .placements
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "ringIndex": p.ring_index,
+                "scale": p.scale,
+                "offsetX": p.offset_x,
+                "offsetY": p.offset_y,
+                "outerRadiusPx": p.outer_radius_px,
+                "innerRadiusPx": p.inner_radius_px,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "action": outcome.action,
+        "changed": outcome.changed,
+        "available": outcome.available,
+        "active": outcome.active,
+        "generation": outcome.generation,
+        "ringCount": outcome.ring_count,
+        "center": { "x": outcome.center_x, "y": outcome.center_y },
+        "maxRadiusPx": outcome.max_radius_px,
+        "durationMs": outcome.duration_ms,
+        "texture": {
+            "dimensionPx": outcome.texture_dim_px,
+            "bytes": outcome.texture_bytes,
+            "budgetBytes": outcome.texture_budget_bytes,
+            "format": "premultipliedBGRA",
+            "baseOuterRadiusPx": crate::overlay_dcomp::AWAKENING_RING_TEXTURE_OUTER_RADIUS_PX,
+            "localCenterPx": crate::overlay_dcomp::AWAKENING_RING_TEXTURE_CENTER_PX,
+            "innerRatio": crate::overlay_dcomp::AWAKENING_RING_INNER_RATIO,
+        },
+        "scaleRule": "offset=(center-localCenter)/scale; localCenter=256; scale=outer/baseOuter; DComp applies its scale transform after offset",
+        "placements": placements,
+    })
+}
+
+#[cfg(windows)]
+fn overlay_awakening_rpc_result(
+    params: &Value,
+    overlay: &crate::overlay::OverlayHandle,
+) -> Result<Value, String> {
+    let request = overlay_awakening_request(params)?;
+    let outcome = overlay.awakening(request)?;
+    Ok(overlay_awakening_outcome_value(&outcome))
+}
 fn layer1_state_value(snapshot: &crate::overlay::OverlayStateSnapshot) -> Value {
     let components: Vec<Value> = snapshot.components.iter().map(|component| {
         let bounds = serde_json::json!({
@@ -1276,6 +1425,7 @@ impl Layer1Daemon {
         {
             let overlay_sender = overlay.command_sender();
             let last_cancel_ms = Arc::new(AtomicU64::new(0));
+            let awakening_sender = overlay_sender.clone();
             crate::input_preemption::set_physical_input_cancel_callback(Arc::new(move || {
                 let now = crate::overlay::now_ms();
                 let last = last_cancel_ms.load(Ordering::Relaxed);
@@ -1284,6 +1434,21 @@ impl Layer1Daemon {
                 }
                 last_cancel_ms.store(now, Ordering::Relaxed);
                 let _ = overlay_sender.send(crate::overlay::OverlayCommand::CancelEphemeral);
+            }));
+            let last_awakening_nack_ms = Arc::new(AtomicU64::new(0));
+            crate::input_preemption::set_physical_input_nack_callback(Arc::new(move || {
+                // #374 P-3: only wake the overlay while a wave may be on screen;
+                // otherwise this hook stays a cheap relaxed atomic read.
+                if !crate::overlay::awakening_wave_active() {
+                    return;
+                }
+                let now = crate::overlay::now_ms();
+                let last = last_awakening_nack_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(last) < 8 {
+                    return;
+                }
+                last_awakening_nack_ms.store(now, Ordering::Relaxed);
+                awakening_sender.dissolve_awakening_async();
             }));
         }
         Ok(Self {
@@ -1398,6 +1563,15 @@ impl Layer1Daemon {
             return match overlay_capture_visible_rpc_result(
                 &request.method, &request.params, &self.overlay,
             ) {
+                Ok(value) => RpcResponse::ok(id, value),
+                Err(message) => RpcResponse::err(id, -32602, message),
+            };
+        }
+        #[cfg(windows)]
+        if request.method.as_str() == METHOD_OVERLAY_AWAKENING {
+            // #374 P-3: controlled DComp awakening-wave entry; only the overlay
+            // thread touches the DirectComposition pipeline, never this RPC thread.
+            return match overlay_awakening_rpc_result(&request.params, &self.overlay) {
                 Ok(value) => RpcResponse::ok(id, value),
                 Err(message) => RpcResponse::err(id, -32602, message),
             };
@@ -5316,6 +5490,90 @@ mod ambient_typing_ipc_tests {
         assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({})).is_err());
         assert!(parse_overlay_capture_visible_enabled(&serde_json::json!({"enabled": "true"})).is_err());
         assert!(!crate::overlay::overlay_capture_visible());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_awakening_rpc_contract_is_explicit_and_reports_texture_budget() {
+        use crate::overlay::{AwakeningOutcome, AwakeningRequest};
+        assert_eq!(METHOD_OVERLAY_AWAKENING, "layer1.overlay.awakening");
+
+        match overlay_awakening_request(&serde_json::json!({"action": "trigger"})).unwrap() {
+            AwakeningRequest::Trigger { max_radius_px, stagger_s, ring_duration_s } => {
+                assert!((max_radius_px - 1500.0).abs() < 1e-3);
+                assert!((stagger_s - 0.045).abs() < 1e-5);
+                assert!((ring_duration_s - 0.36).abs() < 1e-5);
+            }
+            other => panic!("expected trigger, got {other:?}"),
+        }
+        assert_eq!(
+            overlay_awakening_request(&serde_json::json!({"action": "status"})).unwrap(),
+            AwakeningRequest::Status
+        );
+        assert_eq!(
+            overlay_awakening_request(&serde_json::json!({"action": "dissolve", "reason": "input.nack"})).unwrap(),
+            AwakeningRequest::Dissolve { reason: "input.nack".to_string() }
+        );
+        assert_eq!(
+            overlay_awakening_request(&serde_json::json!({"action": "cancel"})).unwrap(),
+            AwakeningRequest::Dissolve { reason: "rpc".to_string() }
+        );
+
+        // Malformed types/ranges/unknown actions fail closed before the overlay thread.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"action": "boom"}),
+            serde_json::json!({"action": "trigger", "maxRadiusPx": "1500"}),
+            serde_json::json!({"action": "trigger", "maxRadiusPx": 0}),
+            serde_json::json!({"action": "trigger", "maxRadiusPx": 4097}),
+            serde_json::json!({"action": "trigger", "staggerMs": -1}),
+            serde_json::json!({"action": "trigger", "ringDurationMs": 9000}),
+            serde_json::json!({"action": "trigger", "reason": "input.nack"}),
+            serde_json::json!({"action": "dissolve", "maxRadiusPx": 1500}),
+            serde_json::json!({"action": "status", "reason": "x"}),
+            serde_json::json!({"action": "status", "unexpected": true}),
+        ] {
+            assert!(overlay_awakening_request(&bad).is_err(), "must reject {bad}");
+        }
+
+        // Structural output: the one shared texture budget and the offset/scale math
+        // are emitted as plain JSON, so smoke scripts need not trust comments.
+        let plan = crate::overlay_dcomp::build_awakening_wave_plan(5, 1500.0, 0.045, 0.36).unwrap();
+        let placements = crate::overlay_dcomp::build_awakening_ring_placements(&plan, 640.0, 360.0).unwrap();
+        let outcome = AwakeningOutcome {
+            action: "trigger".to_string(),
+            changed: true,
+            available: true,
+            active: true,
+            generation: 3,
+            ring_count: placements.len(),
+            center_x: 640.0,
+            center_y: 360.0,
+            max_radius_px: 1500.0,
+            duration_ms: 540,
+            texture_dim_px: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_DIM_PX,
+            texture_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BYTES,
+            texture_budget_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+            placements,
+        };
+        let value = overlay_awakening_outcome_value(&outcome);
+        assert_eq!(value["texture"]["dimensionPx"], 512);
+        assert_eq!(value["texture"]["bytes"], 1_048_576);
+        assert_eq!(value["texture"]["budgetBytes"], 4 * 1024 * 1024);
+        assert!(value["texture"]["bytes"].as_u64().unwrap() <= 4 * 1024 * 1024);
+        assert!((value["texture"]["innerRatio"].as_f64().unwrap() - 0.72).abs() < 1e-6);
+        assert_eq!(value["texture"]["localCenterPx"], 256.0);
+        assert_eq!(value["ringCount"], 5);
+        assert_eq!(value["placements"].as_array().unwrap().len(), 5);
+        assert!(value["scaleRule"].as_str().unwrap().contains("offset=(center-localCenter)/scale"));
+        // First placement is the innermost ring (outer 403.1 px); scale = outer/baseOuter.
+        let first_scale = value["placements"][0]["scale"].as_f64().unwrap();
+        let first_outer = value["placements"][0]["outerRadiusPx"].as_f64().unwrap();
+        let base_outer = value["texture"]["baseOuterRadiusPx"].as_f64().unwrap();
+        assert!((first_scale - first_outer / base_outer).abs() < 1e-6);
+        let first_offset = value["placements"][0]["offsetX"].as_f64().unwrap();
+        let expected_offset = (640.0 - 256.0) / first_scale;
+        assert!((first_offset - expected_offset).abs() < 1e-3);
     }
 
     #[test]

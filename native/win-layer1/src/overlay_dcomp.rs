@@ -34,8 +34,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
     IDCompositionDevice2, IDCompositionDevice3, IDCompositionEffectGroup,
-    IDCompositionGaussianBlurEffect, IDCompositionTarget, IDCompositionVirtualSurface,
-    IDCompositionVisual,
+    IDCompositionGaussianBlurEffect, IDCompositionScaleTransform, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionTransform, IDCompositionVirtualSurface, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2263,6 +2263,12 @@ impl DcompPipeline {
         Ok(dissolved)
     }
 
+    /// #374 P-3: structural snapshot of the shared-texture awakening wave for
+    /// the controlled IPC RPC (texture bytes/budget and scale/offset placements).
+    pub fn awakening_snapshot(&self) -> Option<AwakeningWaveSnapshot> {
+        self.awakening_wave.as_ref().map(DcompAwakeningWave::snapshot)
+    }
+
     /// Flush the one deferred DirectComposition commit for this frame. Returns false
     /// when the commit failed (device lost).
     fn flush_commit(&mut self) -> bool {
@@ -4404,17 +4410,22 @@ mod tests {
         assert!(build_awakening_wave_plan(5, 0.0, 0.045, 0.36).is_err());
         assert!(build_awakening_wave_plan(5, f32::NAN, 0.045, 0.36).is_err());
         assert!(build_awakening_wave_plan(5, 1500.0, -0.01, 0.36).is_err());
+        assert!(build_awakening_wave_plan(5, AWAKENING_WAVE_MAX_RADIUS_PX + 1.0, 0.045, 0.36).is_err());
 
         for count in AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS {
             let plan = build_awakening_wave_plan(count, 1500.0, 0.045, 0.36).unwrap();
             assert_eq!(plan.len(), count);
-            assert_eq!(plan[0].inner_radius_px, 0.0);
+            // The single shared texture is an annulus: every ring (including ring 0)
+            // must stay an annulus at the same inner/outer ratio.
+            assert!(plan[0].inner_radius_px > 0.0, "shared annulus texture keeps a real hole");
+            assert!((plan[0].inner_radius_px - plan[0].outer_radius_px * AWAKENING_RING_INNER_RATIO).abs() < 1e-3);
             assert!((plan[count - 1].outer_radius_px - 1500.0).abs() < 1e-3);
             for i in 0..count {
                 assert!(plan[i].outer_radius_px > plan[i].inner_radius_px);
+                assert!((plan[i].inner_radius_px - plan[i].outer_radius_px * AWAKENING_RING_INNER_RATIO).abs() < 1e-2);
                 assert!(plan[i].peak_opacity > 0.0 && plan[i].peak_opacity <= 1.0);
                 if i > 0 {
-                    assert!((plan[i].inner_radius_px - plan[i - 1].outer_radius_px).abs() < 1e-3);
+                    assert!((plan[i].inner_radius_px - plan[i - 1].outer_radius_px).abs() < 1e-2);
                     assert!(plan[i].delay_s > plan[i - 1].delay_s, "each ring must stagger strictly later");
                 }
             }
@@ -4429,6 +4440,7 @@ mod tests {
         assert!(ctrl.is_active());
         assert_eq!(ctrl.root_opacity(), 1.0);
         assert_eq!(ctrl.rings().len(), AWAKENING_DEFAULT_RINGS);
+        assert!(ctrl.total_duration_ms() > 0);
 
         // input.nack immediately snaps root Visual opacity to 0.0 (1-frame dissolve).
         assert!(ctrl.dissolve_on_input_nack());
@@ -4463,39 +4475,84 @@ mod tests {
     }
 
     #[test]
-    fn p3_ring_surface_specs_align_concentric_bands_within_surface_budget() {
+    fn p3_shared_ring_texture_keeps_scale_offset_math_and_4mib_budget() {
         let center = (640.0f32, 360.0f32);
+        let texture = AwakeningRingTextureSpec::shared();
+        assert_eq!(texture.dimension_px, 512);
+        assert_eq!(
+            u64::from(texture.dimension_px) * u64::from(texture.dimension_px) * 4,
+            texture.bytes()
+        );
+        assert_eq!(texture.bytes(), AWAKENING_RING_TEXTURE_BYTES);
+        assert_eq!(AWAKENING_RING_TEXTURE_BYTES, 1_048_576, "one 512x512 BGRA surface = 1 MiB");
+        assert!(AWAKENING_RING_TEXTURE_BYTES <= AWAKENING_RING_TEXTURE_BUDGET_BYTES);
+        assert!(AWAKENING_RING_TEXTURE_BUDGET_BYTES <= 4 * 1024 * 1024);
+        println!(
+            "awakening shared ring texture budget: {} bytes ({:.2} MiB) <= {} bytes ({:.2} MiB)",
+            AWAKENING_RING_TEXTURE_BYTES,
+            AWAKENING_RING_TEXTURE_BYTES as f64 / (1024.0 * 1024.0),
+            AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+            AWAKENING_RING_TEXTURE_BUDGET_BYTES as f64 / (1024.0 * 1024.0),
+        );
+        assert!(texture.local_center_px > texture.outer_radius_px);
+        assert!(texture.outer_radius_px - texture.inner_radius_px > 1.0);
+        assert_eq!(texture.local_center_px, 256.0);
+
         for count in AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS {
             let plan = build_awakening_wave_plan(count, 1500.0, 0.045, 0.36).unwrap();
-            let specs = build_awakening_ring_surface_specs(&plan, center.0, center.1).unwrap();
-            assert_eq!(specs.len(), count);
-            for (i, (ring, spec)) in plan.iter().zip(&specs).enumerate() {
-                assert_eq!(spec.ring_index, i);
-                assert_eq!(spec.width, spec.height, "ring surfaces stay square");
-                assert!(spec.width >= (ring.outer_radius_px * 2.0).ceil() as u32);
-                assert!(spec.width <= AWAKENING_RING_SURFACE_MAX_DIM_PX);
-                assert!((spec.ellipse_radius_px - (ring.inner_radius_px + ring.outer_radius_px) * 0.5).abs() < 1e-4);
-                assert!((spec.stroke_width_px - (ring.outer_radius_px - ring.inner_radius_px)).abs() < 1e-4);
-                assert!((spec.offset_x + spec.local_center_x - center.0).abs() < 1e-3);
-                assert!((spec.offset_y + spec.local_center_y - center.1).abs() < 1e-3);
+            let placements = build_awakening_ring_placements(&plan, center.0, center.1).unwrap();
+            assert_eq!(placements.len(), count);
+            for (i, (ring, placement)) in plan.iter().zip(&placements).enumerate() {
+                assert_eq!(placement.ring_index, i);
+                let expected_scale = ring.outer_radius_px / texture.outer_radius_px;
+                assert!((placement.scale - expected_scale).abs() < 1e-4);
+                // DComp applies the scale about the texture centre after OffsetX/Y.
+                // Therefore offset = (wave_center - local_center) / scale.
+                let expected_offset_x = (center.0 - texture.local_center_px) / placement.scale;
+                let expected_offset_y = (center.1 - texture.local_center_px) / placement.scale;
+                assert!((placement.offset_x - expected_offset_x).abs() < 1e-3);
+                assert!((placement.offset_y - expected_offset_y).abs() < 1e-3);
+                // The texture centre maps to the wave centre after offset-then-scale.
+                let mapped_center = awakening_texture_point_to_overlay(
+                    placement,
+                    texture.local_center_px,
+                    texture.local_center_px,
+                );
+                assert!((mapped_center.0 - center.0).abs() < 1e-3);
+                assert!((mapped_center.1 - center.1).abs() < 1e-3);
+                // The shared outer ring edge maps exactly to ring.outer_radius_px.
+                let mapped_outer = awakening_texture_point_to_overlay(
+                    placement,
+                    texture.local_center_px + texture.outer_radius_px,
+                    texture.local_center_px,
+                );
+                assert!((mapped_outer.0 - (center.0 + ring.outer_radius_px)).abs() < 1e-2);
+                assert!((mapped_outer.1 - center.1).abs() < 1e-2);
+                assert!((placement.outer_radius_px - ring.outer_radius_px).abs() < 1e-3);
+                assert!((placement.inner_radius_px - ring.inner_radius_px).abs() < 1e-3);
             }
-            assert!(specs.windows(2).all(|pair| pair[0].width < pair[1].width));
-            let bytes: u64 = specs.iter().map(|s| u64::from(s.width) * u64::from(s.height) * 4).sum();
+            assert!(placements.windows(2).all(|pair| pair[0].scale < pair[1].scale));
+            // One shared texture for the whole wave. Old per-ring full-diameter
+            // surfaces needed 75.7 MiB for 5 rings at 1500 px.
+            let total_bytes: u64 = texture.bytes();
+            assert_eq!(total_bytes, AWAKENING_RING_TEXTURE_BYTES);
             assert!(
-                bytes <= 96 * 1024 * 1024,
-                "full-surface clear stays under the measured 4-6 ring envelope: {bytes}"
+                total_bytes <= AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+                "shared texture stays within the 4 MiB budget: {total_bytes}"
             );
         }
-        assert!(build_awakening_ring_surface_specs(
+        assert!(build_awakening_ring_placements(
             &build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 1500.0, 0.045, 0.36).unwrap(),
             f32::NAN,
             0.0
         ).is_err());
-        assert!(build_awakening_ring_surface_specs(
-            &build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 3000.0, 0.045, 0.36).unwrap(),
-            center.0,
-            center.1
-        ).is_err(), "oversized texture requests fail before allocation");
+        let mut oversized = build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 1500.0, 0.045, 0.36).unwrap();
+        for ring in &mut oversized {
+            ring.outer_radius_px = AWAKENING_WAVE_MAX_RADIUS_PX + 1.0;
+            ring.inner_radius_px = ring.outer_radius_px * AWAKENING_RING_INNER_RATIO;
+        }
+        assert!(build_awakening_ring_placements(&oversized, center.0, center.1).is_err(),
+            "oversized scale requests fail before allocation");
     }
 }
 
@@ -4507,17 +4564,36 @@ pub const AWAKENING_MIN_RINGS: usize = 4;
 pub const AWAKENING_MAX_RINGS: usize = 6;
 /// Default ring count (5 concentric bands).
 pub const AWAKENING_DEFAULT_RINGS: usize = 5;
-/// Extra transparent padding around each ring's square virtual surface so the
-/// antialiased outer edge is never clipped by the surface bounds.
-pub const AWAKENING_RING_SURFACE_PADDING_PX: u32 = 2;
-/// Hard ceiling for one ring surface dimension. At the 1500 px test radius the
-/// full-surface clears allocate about 75.7 MiB of premultiplied BGRA for five
-/// rings (64.5-86.9 MiB for 4-6 rings); the compositor-only path still avoids
-/// per-frame CPU repaint, and sparse tile updates can shrink this later.
-pub const AWAKENING_RING_SURFACE_MAX_DIM_PX: u32 = 4096;
-/// Warm attention accent for the ring bands. The visual owns opacity; this RGB
-/// is its colour, drawn once into each ring's own DComp surface.
+/// #374 P-3 slim: one reusable antialiased ring texture replaces the old 4-6
+/// per-ring full-diameter virtual surfaces (5 rings at 1500 px ~75.7 MiB).
+pub const AWAKENING_RING_TEXTURE_DIM_PX: u32 = 512;
+/// Transparent margin (px) around the ring inside its texture so the
+/// antialiased outer edge is never clipped when DComp scales it up.
+pub const AWAKENING_RING_TEXTURE_PADDING_PX: u32 = 8;
+/// Thickness ratio of the shared ring: inner radius = outer radius * this.
+pub const AWAKENING_RING_INNER_RATIO: f32 = 0.72;
+/// Shared texture centre and base annulus radii, in texture-local pixels.
+pub const AWAKENING_RING_TEXTURE_CENTER_PX: f32 = AWAKENING_RING_TEXTURE_DIM_PX as f32 * 0.5;
+pub const AWAKENING_RING_TEXTURE_OUTER_RADIUS_PX: f32 =
+    AWAKENING_RING_TEXTURE_CENTER_PX - AWAKENING_RING_TEXTURE_PADDING_PX as f32;
+pub const AWAKENING_RING_TEXTURE_INNER_RADIUS_PX: f32 =
+    AWAKENING_RING_TEXTURE_OUTER_RADIUS_PX * AWAKENING_RING_INNER_RATIO;
+/// One 512x512 premultiplied BGRA shared surface = 1 MiB; the hard budget is
+/// 4 MiB. The old per-ring virtual surfaces allocated 64.5-86.9 MiB at 1500 px.
+pub const AWAKENING_RING_TEXTURE_BYTES: u64 =
+    AWAKENING_RING_TEXTURE_DIM_PX as u64 * AWAKENING_RING_TEXTURE_DIM_PX as u64 * 4;
+pub const AWAKENING_RING_TEXTURE_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum accepted wave radius. Larger values fail before any DComp call.
+pub const AWAKENING_WAVE_MAX_RADIUS_PX: f32 = 4096.0;
+/// RPC defaults for the production wake-up wave (1500 px, 45 ms stagger,
+/// 360 ms per ring).
+pub const AWAKENING_DEFAULT_MAX_RADIUS_PX: f32 = 1500.0;
+pub const AWAKENING_DEFAULT_STAGGER_S: f32 = 0.045;
+pub const AWAKENING_DEFAULT_RING_DURATION_S: f32 = 0.36;
+/// Warm attention accent for the ring bands. All ring visuals share the same
+/// painted texture; the root effect owns the 1-frame dissolve opacity.
 pub const AWAKENING_RING_RGB: [u8; 3] = [255, 235, 80];
+const _: () = assert!(AWAKENING_RING_TEXTURE_BYTES <= AWAKENING_RING_TEXTURE_BUDGET_BYTES);
 
 /// Parameters for one concentric ring-band DComp Visual with its own staggered
 /// `IDCompositionAnimation` opacity curve executed entirely on the iGPU compositor.
@@ -4547,6 +4623,9 @@ pub fn build_awakening_wave_plan(
     if !max_radius_px.is_finite() || max_radius_px <= 0.0 {
         return Err("max_radius_px must be finite and positive");
     }
+    if max_radius_px > AWAKENING_WAVE_MAX_RADIUS_PX {
+        return Err("max_radius_px exceeds AWAKENING_WAVE_MAX_RADIUS_PX");
+    }
     if !stagger_s.is_finite() || stagger_s <= 0.0 {
         return Err("stagger_s must be finite and positive");
     }
@@ -4554,18 +4633,18 @@ pub fn build_awakening_wave_plan(
         return Err("ring_duration_s must be finite and positive");
     }
 
-    let band_width = max_radius_px / ring_count as f32;
     let fade_in_s = ring_duration_s * 0.25;
     let hold_s = ring_duration_s * 0.25;
     let fade_out_s = ring_duration_s * 0.50;
     let mut rings = Vec::with_capacity(ring_count);
     for i in 0..ring_count {
-        let inner_radius_px = band_width * i as f32;
-        let outer_radius_px = if i + 1 == ring_count {
-            max_radius_px
-        } else {
-            band_width * (i + 1) as f32
-        };
+        // Geometric band radii: outer[i] = max * ratio^(n-1-i), so
+        // inner[i] = outer[i] * ratio == outer[i-1]. The 4-6 concentric
+        // bands tile exactly while every ring reuses the one fixed-ratio
+        // annulus texture via a DComp scale transform (no per-ring surface).
+        let outer_radius_px = max_radius_px
+            * AWAKENING_RING_INNER_RATIO.powi((ring_count - 1 - i) as i32);
+        let inner_radius_px = outer_radius_px * AWAKENING_RING_INNER_RATIO;
         let falloff = 1.0 - (i as f32 / ring_count as f32) * 0.35;
         rings.push(AwakeningRingPlan {
             ring_index: i,
@@ -4616,6 +4695,21 @@ impl AwakeningWaveController {
 
     pub fn rings(&self) -> &[AwakeningRingPlan] {
         &self.rings
+    }
+
+    /// Wall-clock span of the slowest ring's full opacity curve, used to bound
+    /// the temporary window region and the status snapshot.
+    pub fn total_duration_ms(&self) -> u64 {
+        let total_s = self
+            .rings
+            .iter()
+            .map(|ring| ring.delay_s + ring.fade_in_s + ring.hold_s + ring.fade_out_s)
+            .fold(0.0f32, f32::max);
+        if total_s.is_finite() && total_s > 0.0 {
+            (total_s * 1000.0).ceil() as u64
+        } else {
+            0
+        }
     }
 
     pub fn trigger(
@@ -4712,39 +4806,77 @@ fn awakening_ring_segments(
     (segs, t3)
 }
 
-/// One ring band's premultiplied virtual-surface layout and D2D stroke geometry.
-/// Every ring surface is square and sized to just its own outer diameter; the
-/// per-visual `offset_x`/`offset_y` keeps all surfaces concentric around the
-/// wave centre without making each ring a full-diameter texture.
+/// Geometry of the single shared, antialiased ring texture. Every ring visual
+/// binds this same 512x512 premultiplied BGRA surface; only its DComp scale
+/// transform differs per ring (4-6 concentric bands never allocate per-ring
+/// full-diameter surfaces again).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AwakeningRingSurfaceSpec {
-    pub ring_index: usize,
-    pub width: u32,
-    pub height: u32,
-    pub offset_x: f32,
-    pub offset_y: f32,
-    pub local_center_x: f32,
-    pub local_center_y: f32,
-    pub ellipse_radius_px: f32,
-    pub stroke_width_px: f32,
+pub struct AwakeningRingTextureSpec {
+    pub dimension_px: u32,
+    pub local_center_px: f32,
+    pub outer_radius_px: f32,
+    pub inner_radius_px: f32,
 }
 
-/// Convert the validated concentric ring plan into per-ring surface geometry.
-/// `center_x`/`center_y` are overlay-window pixels (the same space as the DComp
-/// root visual). The hard dimension cap prevents an unbounded radius request
-/// from trying to allocate an impossible DComp texture.
-pub fn build_awakening_ring_surface_specs(
+impl AwakeningRingTextureSpec {
+    pub fn shared() -> Self {
+        Self {
+            dimension_px: AWAKENING_RING_TEXTURE_DIM_PX,
+            local_center_px: AWAKENING_RING_TEXTURE_CENTER_PX,
+            outer_radius_px: AWAKENING_RING_TEXTURE_OUTER_RADIUS_PX,
+            inner_radius_px: AWAKENING_RING_TEXTURE_INNER_RADIUS_PX,
+        }
+    }
+
+    /// Premultiplied BGRA byte count of this one texture (512x512x4 = 1 MiB).
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.dimension_px) * u64::from(self.dimension_px) * 4
+    }
+
+    pub fn stroke_width_px(&self) -> f32 {
+        self.outer_radius_px - self.inner_radius_px
+    }
+
+    pub fn ellipse_radius_px(&self) -> f32 {
+        (self.outer_radius_px + self.inner_radius_px) * 0.5
+    }
+}
+
+/// Per-ring DComp `IDCompositionScaleTransform` + visual offset placement.
+///
+/// DComp applies the visual's `Transform` AFTER `OffsetX`/`OffsetY`. With
+/// `scale = ring.outer_radius_px / shared_texture.outer_radius_px` and
+/// `offset = (wave_center - local_center) / scale`, a texture-local point p
+/// maps to `wave_center + scale * (p - local_center)`: the shared texture's
+/// centre lands on the wave centre and its outer ring edge lands exactly on
+/// `wave_center +/- ring.outer_radius_px`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AwakeningRingPlacement {
+    pub ring_index: usize,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub outer_radius_px: f32,
+    pub inner_radius_px: f32,
+}
+
+/// Convert a validated geometric ring plan into per-ring scale/offset
+/// placements for the ONE shared ring texture. The fixed annulus ratio means
+/// a plan whose band ratios differ cannot be represented and fails closed
+/// before any DComp call touches the compositor tree.
+pub fn build_awakening_ring_placements(
     plan: &[AwakeningRingPlan],
     center_x: f32,
     center_y: f32,
-) -> Result<Vec<AwakeningRingSurfaceSpec>, &'static str> {
+) -> Result<Vec<AwakeningRingPlacement>, &'static str> {
     if !center_x.is_finite() || !center_y.is_finite() {
         return Err("awakening wave center must be finite");
     }
     if plan.is_empty() {
         return Err("awakening wave ring plan is empty");
     }
-    let mut specs = Vec::with_capacity(plan.len());
+    let texture = AwakeningRingTextureSpec::shared();
+    let mut placements = Vec::with_capacity(plan.len());
     for ring in plan {
         let outer = ring.outer_radius_px;
         let inner = ring.inner_radius_px;
@@ -4756,50 +4888,65 @@ pub fn build_awakening_ring_surface_specs(
         {
             return Err("awakening ring requires 0 <= inner < outer");
         }
-        let doubled = outer * 2.0;
-        if !doubled.is_finite()
-            || doubled > (AWAKENING_RING_SURFACE_MAX_DIM_PX - AWAKENING_RING_SURFACE_PADDING_PX) as f32
-        {
-            return Err("awakening ring surface exceeds max texture size");
+        if outer > AWAKENING_WAVE_MAX_RADIUS_PX {
+            return Err("awakening ring outer radius exceeds max texture scale");
         }
-        let width = (doubled.ceil() as u32).saturating_add(AWAKENING_RING_SURFACE_PADDING_PX);
-        if width > AWAKENING_RING_SURFACE_MAX_DIM_PX {
-            return Err("awakening ring surface exceeds max texture size");
+        let expected_inner = outer * AWAKENING_RING_INNER_RATIO;
+        if (inner - expected_inner).abs() > 1e-2 {
+            return Err("awakening ring plan must use the shared annulus ratio");
         }
-        let local_center = width as f32 * 0.5;
-        specs.push(AwakeningRingSurfaceSpec {
+        let scale = outer / texture.outer_radius_px;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("awakening ring scale must be finite and positive");
+        }
+        let offset_x = (center_x - texture.local_center_px) / scale;
+        let offset_y = (center_y - texture.local_center_px) / scale;
+        if !offset_x.is_finite() || !offset_y.is_finite() {
+            return Err("awakening ring offset must be finite");
+        }
+        placements.push(AwakeningRingPlacement {
             ring_index: ring.ring_index,
-            width,
-            height: width,
-            offset_x: center_x - local_center,
-            offset_y: center_y - local_center,
-            local_center_x: local_center,
-            local_center_y: local_center,
-            ellipse_radius_px: (inner + outer) * 0.5,
-            stroke_width_px: outer - inner,
+            scale,
+            offset_x,
+            offset_y,
+            outer_radius_px: outer,
+            inner_radius_px: inner,
         });
     }
-    Ok(specs)
+    Ok(placements)
 }
 
-/// Paint one ring band into its own DComp virtual surface. The transparent
-/// field around the band is deliberate: the root visual owns the wave offset
-/// and each ring's effect group owns its staggered opacity animation, so the
-/// compositor never has to redraw pixels per frame.
-unsafe fn paint_awakening_ring_surface(
-    surface: &IDCompositionVirtualSurface,
-    spec: &AwakeningRingSurfaceSpec,
+/// Map a texture-local point through the exact offset-then-scale transform
+/// programmed into DComp (scale centred on `AWAKENING_RING_TEXTURE_CENTER_PX`).
+/// Shared by the unit tests so the scale/offset math is asserted, not implied.
+pub fn awakening_texture_point_to_overlay(
+    placement: &AwakeningRingPlacement,
+    local_x: f32,
+    local_y: f32,
+) -> (f32, f32) {
+    let c = AWAKENING_RING_TEXTURE_CENTER_PX;
+    let scaled = |local: f32, offset: f32| c + placement.scale * (local + offset - c);
+    (scaled(local_x, placement.offset_x), scaled(local_y, placement.offset_y))
+}
+
+/// Paint the ONE shared ring once (antialiased D2D ellipse stroke) into a
+/// 512x512 premultiplied DComp surface. All ring visuals bind this surface;
+/// their compositor-side transforms/opacity animations do the rest, so there
+/// is no per-frame CPU repaint.
+unsafe fn paint_awakening_ring_texture(
+    surface: &IDCompositionSurface,
+    spec: &AwakeningRingTextureSpec,
 ) -> Result<(), String> {
     let update = RECT {
         left: 0,
         top: 0,
-        right: spec.width as i32,
-        bottom: spec.height as i32,
+        right: spec.dimension_px as i32,
+        bottom: spec.dimension_px as i32,
     };
     let mut offset = POINT::default();
     let dxgi_surface: IDXGISurface = surface
         .BeginDraw(Some(&update as *const RECT), &mut offset)
-        .map_err(|e| format!("ring {} BeginDraw failed: {e}", spec.ring_index))?;
+        .map_err(|e| format!("awakening ring texture BeginDraw failed: {e}"))?;
     let drawn = (|| -> windows::core::Result<()> {
         let context = D2D1CreateDeviceContext(&dxgi_surface, None)?;
         context.SetDpi(96.0, 96.0);
@@ -4818,42 +4965,67 @@ unsafe fn paint_awakening_ring_surface(
         let brush = context.CreateSolidColorBrush(&color, None)?;
         let ellipse = D2D1_ELLIPSE {
             point: Vector2 {
-                x: spec.local_center_x,
-                y: spec.local_center_y,
+                x: spec.local_center_px,
+                y: spec.local_center_px,
             },
-            radiusX: spec.ellipse_radius_px,
-            radiusY: spec.ellipse_radius_px,
+            radiusX: spec.ellipse_radius_px(),
+            radiusY: spec.ellipse_radius_px(),
         };
-        context.DrawEllipse(&ellipse, &brush, spec.stroke_width_px, None);
+        context.DrawEllipse(&ellipse, &brush, spec.stroke_width_px(), None);
         context.EndDraw(None, None)?;
         Ok(())
     })();
     let ended = surface.EndDraw();
-    drawn.map_err(|e| format!("ring {} D2D paint failed: {e}", spec.ring_index))?;
-    ended.map_err(|e| format!("ring {} EndDraw failed: {e}", spec.ring_index))?;
+    drawn.map_err(|e| format!("awakening ring texture D2D paint failed: {e}"))?;
+    ended.map_err(|e| format!("awakening ring texture EndDraw failed: {e}"))?;
     Ok(())
+}
+
+/// Snapshot of the DComp awakening wave exposed to the controlled IPC RPC. The
+/// texture byte fields are the structural output that pins the slimmed budget
+/// (512x512x4 = 1,048,576 bytes <= 4 MiB).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AwakeningWaveSnapshot {
+    pub active: bool,
+    pub generation: u64,
+    pub ring_count: usize,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub max_radius_px: f32,
+    pub texture_dim_px: u32,
+    pub texture_bytes: u64,
+    pub texture_budget_bytes: u64,
+    pub duration_ms: u64,
+    pub placements: Vec<AwakeningRingPlacement>,
 }
 
 pub struct DcompAwakeningWave {
     pub root_visual: IDCompositionVisual,
     pub root_effect: IDCompositionEffectGroup,
-    /// Each child ring visual holds its own premultiplied virtual surface (built
-    /// once here, then only opacity/offset animations run on the compositor).
+    /// Each child ring visual binds the SAME single ring texture; it carries no
+    /// surface allocation of its own. Per-ring sizing is GPU scale transform.
     pub ring_visuals: Vec<IDCompositionVisual>,
-    /// Keeps the composition surfaces alive for as long as their visuals bind them.
-    pub ring_surfaces: Vec<IDCompositionVirtualSurface>,
+    /// The one reusable premultiplied ring texture (512x512 = 1 MiB).
+    pub ring_texture: IDCompositionSurface,
     pub ring_animations: Vec<IDCompositionAnimation>,
-    /// Radius bits whose ring surfaces are currently painted and bound.
-    ring_surface_radius_bits: Option<u32>,
+    /// Per-ring GPU scale transform (SetScaleX/SetScaleY about texture centre).
+    pub ring_transforms: Vec<IDCompositionScaleTransform>,
+    /// Per-ring scale/offset actually programmed for the current generation.
+    pub placements: Vec<AwakeningRingPlacement>,
+    pub center_x: f32,
+    pub center_y: f32,
     pub controller: AwakeningWaveController,
 }
 
 impl DcompAwakeningWave {
-    /// Allocate the root visual + `ring_count` (`4..=6`) distinct child ring visuals.
+    /// Allocate the root visual, `4..=6` ring visuals, one shared 512x512 ring
+    /// texture, and one compositor scale transform per ring. `SetContent` binds
+    /// the shared sheet (turn any HRESULT into a clear error; callers fail closed).
     pub fn new(device: &IDCompositionDevice, ring_count: usize) -> Result<Self, String> {
         if !(AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS).contains(&ring_count) {
             return Err("awakening wave requires 4..=6 ring visuals".into());
         }
+        let texture_spec = AwakeningRingTextureSpec::shared();
         unsafe {
             let root_visual = device
                 .CreateVisual()
@@ -4866,86 +5038,135 @@ impl DcompAwakeningWave {
                 .and_then(|()| root_visual.SetEffect(&root_effect))
                 .map_err(|e| format!("attach root opacity failed: {e}"))?;
 
+            let device2: IDCompositionDevice2 = device
+                .cast()
+                .map_err(|e| format!("awakening wave needs IDCompositionDevice2: {e}"))?;
+            let ring_texture = device2
+                .CreateSurface(
+                    texture_spec.dimension_px,
+                    texture_spec.dimension_px,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .map_err(|e| format!("awakening shared ring texture CreateSurface failed: {e}"))?;
+            paint_awakening_ring_texture(&ring_texture, &texture_spec)?;
+            let content: windows::core::IUnknown = ring_texture
+                .cast()
+                .map_err(|e| format!("awakening shared ring texture content cast failed: {e}"))?;
+
             let mut ring_visuals = Vec::with_capacity(ring_count);
             let mut ring_animations = Vec::with_capacity(ring_count);
-            for _ in 0..ring_count {
+            let mut ring_transforms = Vec::with_capacity(ring_count);
+            for i in 0..ring_count {
                 let rv = device
                     .CreateVisual()
-                    .map_err(|e| format!("CreateVisual(ring) failed: {e}"))?;
+                    .map_err(|e| format!("CreateVisual(ring {i}) failed: {e}"))?;
                 let anim = device
                     .CreateAnimation()
-                    .map_err(|e| format!("CreateAnimation(ring) failed: {e}"))?;
+                    .map_err(|e| format!("CreateAnimation(ring {i}) failed: {e}"))?;
                 let eff = device
                     .CreateEffectGroup()
-                    .map_err(|e| format!("CreateEffectGroup(ring) failed: {e}"))?;
+                    .map_err(|e| format!("CreateEffectGroup(ring {i}) failed: {e}"))?;
                 eff.SetOpacity2(0.0)
                     .and_then(|()| rv.SetEffect(&eff))
-                    .and_then(|()| root_visual.AddVisual(&rv, false, None))
-                    .map_err(|e| format!("attach ring visual failed: {e}"))?;
+                    .map_err(|e| format!("ring {i} initial opacity effect failed: {e}"))?;
+                rv.SetContent(&content).map_err(|e| {
+                    format!("ring {i} SetContent(shared ring texture) failed: {e}")
+                })?;
+                let transform = device
+                    .CreateScaleTransform()
+                    .map_err(|e| format!("ring {i} CreateScaleTransform failed: {e}"))?;
+                transform
+                    .SetCenterX2(texture_spec.local_center_px)
+                    .and_then(|()| transform.SetCenterY2(texture_spec.local_center_px))
+                    .and_then(|()| transform.SetScaleX2(1.0))
+                    .and_then(|()| transform.SetScaleY2(1.0))
+                    .map_err(|e| format!("ring {i} initial scale transform failed: {e}"))?;
+                let transform_ref: IDCompositionTransform = transform
+                    .cast()
+                    .map_err(|e| format!("ring {i} scale transform cast failed: {e}"))?;
+                rv.SetTransform(&transform_ref)
+                    .map_err(|e| format!("ring {i} SetTransform failed: {e}"))?;
+                root_visual
+                    .AddVisual(&rv, false, None)
+                    .map_err(|e| format!("ring {i} AddVisual failed: {e}"))?;
                 ring_visuals.push(rv);
                 ring_animations.push(anim);
+                ring_transforms.push(transform);
             }
 
             Ok(Self {
                 root_visual,
                 root_effect,
                 ring_visuals,
-                ring_surfaces: Vec::new(),
+                ring_texture,
                 ring_animations,
-                ring_surface_radius_bits: None,
+                ring_transforms,
+                placements: Vec::new(),
+                center_x: 0.0,
+                center_y: 0.0,
                 controller: AwakeningWaveController::new(ring_count),
             })
         }
     }
 
-    /// Create, paint, and `SetContent`-bind one DComp virtual surface per ring.
-    /// Surfaces are rebuilt only when `max_radius_px` changes; a pure centre move
-    /// just re-offsets the already-bound visuals.
-    fn bind_ring_surfaces(
-        &mut self,
-        device: &IDCompositionDevice,
-        specs: &[AwakeningRingSurfaceSpec],
-        max_radius_px: f32,
-    ) -> Result<(), String> {
-        if specs.len() != self.ring_visuals.len() {
-            return Err("awakening ring surface count does not match ring visuals".into());
-        }
-        if self.ring_surface_radius_bits != Some(max_radius_px.to_bits())
-            || self.ring_surfaces.len() != specs.len()
+    /// Program each ring's GPU scale/offset as the shared texture is reused
+    /// for its target band. Center is set once in `new`; every trigger updates
+    /// only SetScaleX2/SetScaleY2 and the visual offsets (compositor properties).
+    fn apply_ring_placements(&mut self, placements: &[AwakeningRingPlacement]) -> Result<(), String> {
+        if placements.len() != self.ring_visuals.len()
+            || self.ring_transforms.len() != self.ring_visuals.len()
         {
-            let device2: IDCompositionDevice2 = device
-                .cast()
-                .map_err(|e| format!("awakening wave needs IDCompositionDevice2: {e}"))?;
-            let mut surfaces = Vec::with_capacity(specs.len());
-            for (i, spec) in specs.iter().enumerate() {
-                let surface = unsafe {
-                    device2.CreateVirtualSurface(
-                        spec.width,
-                        spec.height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    )
-                }
-                .map_err(|e| format!("ring {i} CreateVirtualSurface failed: {e}"))?;
-                unsafe { paint_awakening_ring_surface(&surface, spec)? };
-                let content: windows::core::IUnknown = surface
-                    .cast()
-                    .map_err(|e| format!("ring {i} surface content cast failed: {e}"))?;
-                unsafe { self.ring_visuals[i].SetContent(&content) }
-                    .map_err(|e| format!("ring {i} SetContent failed: {e}"))?;
-                surfaces.push(surface);
-            }
-            self.ring_surfaces = surfaces;
-            self.ring_surface_radius_bits = Some(max_radius_px.to_bits());
+            return Err("awakening ring placement count does not match ring visuals".into());
         }
-        unsafe {
-            for (i, spec) in specs.iter().enumerate() {
-                self.ring_visuals[i]
-                    .SetOffsetX2(spec.offset_x)
-                    .map_err(|e| format!("ring {i} SetOffsetX2 failed: {e}"))?;
-                self.ring_visuals[i]
-                    .SetOffsetY2(spec.offset_y)
-                    .map_err(|e| format!("ring {i} SetOffsetY2 failed: {e}"))?;
+        for (i, placement) in placements.iter().enumerate() {
+            let transform = &self.ring_transforms[i];
+            unsafe {
+                transform
+                    .SetScaleX2(placement.scale)
+                    .and_then(|()| transform.SetScaleY2(placement.scale))
+                    .and_then(|()| self.ring_visuals[i].SetOffsetX2(placement.offset_x))
+                    .and_then(|()| self.ring_visuals[i].SetOffsetY2(placement.offset_y))
+                    .map_err(|e| format!("ring {i} awakening scale/offset failed: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Program each ring's independent staggered `IDCompositionAnimation`
+    /// opacity curve. All of this executes on the iGPU compositor thread.
+    fn program_ring_animations(&self, device: &IDCompositionDevice) -> Result<(), String> {
+        for (i, ring) in self.controller.rings().iter().enumerate() {
+            let anim = &self.ring_animations[i];
+            let rv = &self.ring_visuals[i];
+            let (segments, end_offset) = awakening_ring_segments(
+                f64::from(ring.delay_s),
+                ring.fade_in_s,
+                ring.hold_s,
+                ring.fade_out_s,
+                ring.peak_opacity,
+            );
+            unsafe {
+                let mut res = anim.Reset();
+                for seg in segments {
+                    res = res.and_then(|()| {
+                        anim.AddCubic(
+                            seg.begin_offset,
+                            seg.constant,
+                            seg.linear,
+                            seg.quadratic,
+                            seg.cubic,
+                        )
+                    });
+                }
+                res.and_then(|()| anim.End(end_offset, 0.0))
+                    .map_err(|e| format!("ring {i} animation curve failed: {e}"))?;
+                let eff = device
+                    .CreateEffectGroup()
+                    .map_err(|e| format!("ring {i} CreateEffectGroup failed: {e}"))?;
+                eff.SetOpacity(anim)
+                    .and_then(|()| rv.SetEffect(&eff))
+                    .map_err(|e| format!("ring {i} SetEffect failed: {e}"))?;
             }
         }
         Ok(())
@@ -4972,10 +5193,10 @@ impl DcompAwakeningWave {
         )
     }
 
-    /// Trigger at an explicit overlay-window centre. The five ring-band
-    /// virtual surfaces are painted once and `SetContent`-bound to their child
-    /// visuals before the staggered opacity animations start; their rects stay
-    /// concentric through `SetOffsetX2`/`SetOffsetY2`.
+    /// Trigger at an explicit overlay-window centre: validate the 4-6 ring plan,
+    /// reuse the one shared ring texture via per-ring scale transforms, start the
+    /// staggered opacity animations, then reveal the root. Any failure dissolves
+    /// the root opacity to 0.0 so a partially configured wave can never show.
     pub fn trigger_at(
         &mut self,
         device: &IDCompositionDevice,
@@ -4989,54 +5210,32 @@ impl DcompAwakeningWave {
             .controller
             .trigger(max_radius_px, stagger_s, ring_duration_s)
             .map_err(str::to_owned)?;
-        let specs = match build_awakening_ring_surface_specs(self.controller.rings(), center_x, center_y) {
-            Ok(specs) => specs,
+        let placements = match build_awakening_ring_placements(
+            self.controller.rings(),
+            center_x,
+            center_y,
+        ) {
+            Ok(placements) => placements,
             Err(err) => {
-                self.controller.dissolve_on_input_nack();
+                let _ = self.dissolve_on_input_nack();
                 return Err(err.into());
             }
         };
-        if let Err(err) = self.bind_ring_surfaces(device, &specs, max_radius_px) {
-            self.controller.dissolve_on_input_nack();
-            let _ = unsafe { self.root_effect.SetOpacity2(0.0) };
+        if let Err(err) = self.apply_ring_placements(&placements) {
+            let _ = self.dissolve_on_input_nack();
             return Err(err);
         }
-        unsafe {
-            self.root_effect
-                .SetOpacity2(1.0)
-                .map_err(|e| format!("root SetOpacity(1.0) failed: {e}"))?;
-            for (i, ring) in self.controller.rings().iter().enumerate() {
-                let anim = &self.ring_animations[i];
-                let rv = &self.ring_visuals[i];
-                let (segments, end_offset) = awakening_ring_segments(
-                    f64::from(ring.delay_s),
-                    ring.fade_in_s,
-                    ring.hold_s,
-                    ring.fade_out_s,
-                    ring.peak_opacity,
-                );
-                let mut res = anim.Reset();
-                for seg in segments {
-                    res = res.and_then(|()| {
-                        anim.AddCubic(
-                            seg.begin_offset,
-                            seg.constant,
-                            seg.linear,
-                            seg.quadratic,
-                            seg.cubic,
-                        )
-                    });
-                }
-                res.and_then(|()| anim.End(end_offset, 0.0))
-                    .map_err(|e| format!("ring {i} animation curve failed: {e}"))?;
-                let eff = device
-                    .CreateEffectGroup()
-                    .map_err(|e| format!("ring {i} CreateEffectGroup failed: {e}"))?;
-                eff.SetOpacity(anim)
-                    .and_then(|()| rv.SetEffect(&eff))
-                    .map_err(|e| format!("ring {i} SetEffect failed: {e}"))?;
-            }
+        if let Err(err) = self.program_ring_animations(device) {
+            let _ = self.dissolve_on_input_nack();
+            return Err(err);
         }
+        if let Err(e) = unsafe { self.root_effect.SetOpacity2(1.0) } {
+            let _ = self.dissolve_on_input_nack();
+            return Err(format!("root SetOpacity(1.0) failed: {e}"));
+        }
+        self.placements = placements;
+        self.center_x = center_x;
+        self.center_y = center_y;
         Ok(gen)
     }
 
@@ -5052,5 +5251,29 @@ impl DcompAwakeningWave {
                 .map_err(|e| format!("root dissolve SetOpacity(0.0) failed: {e}"))?;
         }
         Ok(true)
+    }
+
+    /// Structural snapshot for the controlled RPC: explicitly exposes the single
+    /// texture dimension/bytes/budget plus the scale/offset placements.
+    pub fn snapshot(&self) -> AwakeningWaveSnapshot {
+        let max_radius_px = self
+            .controller
+            .rings()
+            .last()
+            .map(|ring| ring.outer_radius_px)
+            .unwrap_or(0.0);
+        AwakeningWaveSnapshot {
+            active: self.controller.is_active(),
+            generation: self.controller.generation(),
+            ring_count: self.ring_visuals.len(),
+            center_x: self.center_x,
+            center_y: self.center_y,
+            max_radius_px,
+            texture_dim_px: AWAKENING_RING_TEXTURE_DIM_PX,
+            texture_bytes: AWAKENING_RING_TEXTURE_BYTES,
+            texture_budget_bytes: AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+            duration_ms: self.controller.total_duration_ms(),
+            placements: self.placements.clone(),
+        }
     }
 }
