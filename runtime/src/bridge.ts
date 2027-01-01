@@ -23,6 +23,11 @@ import {
   checkNodeTargetFreshness,
   type NodeTargetRef,
 } from './living-node.js';
+import {
+  buildReopenGlintPaintOp,
+  reanchorPinnedSpans,
+  type PinnedSpanReanchorResult,
+} from './file-anchor-store.js';
 import { collectBareObserveDesktopFallback } from './desktop-window-probe.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import {
@@ -2865,6 +2870,29 @@ export class NewtypeRuntime {
       currentTileHash !== undefined &&
       entry.tileHash !== currentTileHash;
     checkNodeTargetFreshness(target, entry.epoch, tileHashChanged, this.stateRev);
+  }
+
+  /**
+   * #374 P-6: Load persisted `pinnedSpans` for `anchor`, re-anchor against the
+   * reopened `documentText`, and emit a lightweight `kind: 'glint'` overlay via
+   * `paintFast` when at least one span exists.
+   */
+  emitReopenGlintHint(
+    anchor: FileAnchorReference,
+    documentText: string,
+    clientWidth: number,
+    clientHeight: number,
+    nowTs = Date.now(),
+  ): { readonly results: readonly PinnedSpanReanchorResult[]; readonly emitted: boolean } {
+    if (this.fileAnchorStore === null) return { results: [], emitted: false };
+    const record = this.fileAnchorStore.load(anchor);
+    const spans = record?.state.pinnedSpans;
+    if (!record || !spans || spans.length === 0) return { results: [], emitted: false };
+    const results = reanchorPinnedSpans(spans, documentText);
+    const glint = buildReopenGlintPaintOp(record.key, results, clientWidth, clientHeight);
+    if (glint === null) return { results, emitted: false };
+    this.paintFast(glint, nowTs);
+    return { results, emitted: true };
   }
 
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {

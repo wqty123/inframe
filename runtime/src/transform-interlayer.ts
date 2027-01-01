@@ -1,6 +1,21 @@
 import type { PaintOp, PaintUpsertOp, Rect, SpatialPaintSemantics } from './types.js';
 import { SpatialSnapshotStore, normalizeRect, rectsEqual } from './spatial-patch.js';
 import type { OverlayObjectSnapshot, SpatialSnapshotStoreOptions } from './spatial-patch.js';
+import { planNodeToChartTransform, type AsyncChartExtractionPlan } from './multimodal-gates.js';
+import type { Substrate } from './living-node.js';
+
+/**
+ * #374 P-5 production hook: enforce honest async extraction skeletons for
+ * `substrate: 'pixel'` (and other non-vector substrates) before starting a
+ * transform interlayer session targeting a chart.
+ */
+export function planTransformInterlayerChart(
+  nodeId: string,
+  sourceSubstrate: Substrate,
+  jobId: string,
+): AsyncChartExtractionPlan {
+  return planNodeToChartTransform(nodeId, sourceSubstrate, jobId);
+}
 
 /**
  * Per-store reference counts for an original-version pin shared by transform
