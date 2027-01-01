@@ -2430,6 +2430,8 @@ export class Layer1RuntimeConnector {
     // focus/move/tab-switch edges; close/focus-lost activity still arrives below.
     this.runtime.ingestForegroundWindow(native.foregroundWindow, native.tsMs);
     this.runtime.ingestTsfHostStatus(native.tsfHost);
+    // #374 follow-up: optional T0 classification snapshot drives node.peel textureTile derivation.
+    this.runtime.ingestTileFieldStats(native.tileFieldStats);
     this.ingestForegroundScrollSignals(native.foregroundWindow, native.tsMs);
     if (native.capture) {
       if (
