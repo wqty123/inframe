@@ -19,6 +19,8 @@ import {
   type AmbientTypingStatus,
 } from './ambient-typing-wire.js';
 import type { ChildSessionBridge } from './mcp-transport.js';
+import type { DocumentVectorsRequest } from './document-vectors-client.js';
+import type { PdfVectorPageSource } from './pdf-vector-adapter.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import type { Point } from './types.js';
 import type { SpatialInkStrokeIdentity, SpatialInkStrokeSample } from './one-euro-filter.js';
@@ -579,6 +581,16 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
   /** PDF text-layer direct read (issue #89 P2): exact text without OCR. */
   async documentText(params: { path?: string; uri?: string; pages?: number[] }): Promise<DocumentTextResult> {
     return (await this.call('layer1.documentText', params)) as DocumentTextResult;
+  }
+
+  /**
+   * #374 follow-up: PDF source vector stream for one page from the native
+   * pdfium producer (layer1.documentVectors). The result is the raw
+   * PdfVectorPageSource JSON; DocumentVectorsClient validates requests,
+   * enforces budgets and feeds it to PdfVectorStreamAdapter.
+   */
+  async documentVectors(params: DocumentVectorsRequest): Promise<PdfVectorPageSource> {
+    return (await this.call('layer1.documentVectors', params)) as PdfVectorPageSource;
   }
 
   async windowInfo(hwnd: number): Promise<NativeWindowInfo> {

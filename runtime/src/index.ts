@@ -140,3 +140,5 @@ export * from './multimodal-gates.js';
 /** #374: source-neutral document vector-stream contract and PDF source vector adapter. */
 export * from './document-vector-stream.js';
 export * from './pdf-vector-adapter.js';
+/** #374 follow-up: lightweight layer1.documentVectors RPC client bridge feeding PdfVectorStreamAdapter. */
+export * from './document-vectors-client.js';
