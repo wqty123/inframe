@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDeviceContext, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush,
+    D2D1CreateDeviceContext, D2D1_ELLIPSE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect,
+    ID2D1SolidColorBrush,
     CLSID_D2D1GaussianBlur, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
@@ -2222,6 +2223,8 @@ impl DcompPipeline {
         stagger_s: f32,
         ring_duration_s: f32,
     ) -> Result<u64, String> {
+        let center_x = self.width as f32 * 0.5;
+        let center_y = self.height as f32 * 0.5;
         if self.awakening_wave.is_none() {
             let wave = DcompAwakeningWave::new(&self.device, AWAKENING_DEFAULT_RINGS)?;
             unsafe {
@@ -2235,7 +2238,14 @@ impl DcompPipeline {
             .awakening_wave
             .as_mut()
             .expect("awakening wave initialized")
-            .trigger(&self.device, max_radius_px, stagger_s, ring_duration_s)?;
+            .trigger_at(
+                &self.device,
+                center_x,
+                center_y,
+                max_radius_px,
+                stagger_s,
+                ring_duration_s,
+            )?;
         self.mark_commit_pending();
         Ok(gen)
     }
@@ -4451,6 +4461,42 @@ mod tests {
         // Second nack is a safe idempotent no-op.
         assert!(!ctrl.dissolve_on_input_nack());
     }
+
+    #[test]
+    fn p3_ring_surface_specs_align_concentric_bands_within_surface_budget() {
+        let center = (640.0f32, 360.0f32);
+        for count in AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS {
+            let plan = build_awakening_wave_plan(count, 1500.0, 0.045, 0.36).unwrap();
+            let specs = build_awakening_ring_surface_specs(&plan, center.0, center.1).unwrap();
+            assert_eq!(specs.len(), count);
+            for (i, (ring, spec)) in plan.iter().zip(&specs).enumerate() {
+                assert_eq!(spec.ring_index, i);
+                assert_eq!(spec.width, spec.height, "ring surfaces stay square");
+                assert!(spec.width >= (ring.outer_radius_px * 2.0).ceil() as u32);
+                assert!(spec.width <= AWAKENING_RING_SURFACE_MAX_DIM_PX);
+                assert!((spec.ellipse_radius_px - (ring.inner_radius_px + ring.outer_radius_px) * 0.5).abs() < 1e-4);
+                assert!((spec.stroke_width_px - (ring.outer_radius_px - ring.inner_radius_px)).abs() < 1e-4);
+                assert!((spec.offset_x + spec.local_center_x - center.0).abs() < 1e-3);
+                assert!((spec.offset_y + spec.local_center_y - center.1).abs() < 1e-3);
+            }
+            assert!(specs.windows(2).all(|pair| pair[0].width < pair[1].width));
+            let bytes: u64 = specs.iter().map(|s| u64::from(s.width) * u64::from(s.height) * 4).sum();
+            assert!(
+                bytes <= 96 * 1024 * 1024,
+                "full-surface clear stays under the measured 4-6 ring envelope: {bytes}"
+            );
+        }
+        assert!(build_awakening_ring_surface_specs(
+            &build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 1500.0, 0.045, 0.36).unwrap(),
+            f32::NAN,
+            0.0
+        ).is_err());
+        assert!(build_awakening_ring_surface_specs(
+            &build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 3000.0, 0.045, 0.36).unwrap(),
+            center.0,
+            center.1
+        ).is_err(), "oversized texture requests fail before allocation");
+    }
 }
 
 // ---- #374 P-3: Concentric 4-6 ring DComp awakening wave & 1-frame input.nack dissolve ----
@@ -4461,6 +4507,17 @@ pub const AWAKENING_MIN_RINGS: usize = 4;
 pub const AWAKENING_MAX_RINGS: usize = 6;
 /// Default ring count (5 concentric bands).
 pub const AWAKENING_DEFAULT_RINGS: usize = 5;
+/// Extra transparent padding around each ring's square virtual surface so the
+/// antialiased outer edge is never clipped by the surface bounds.
+pub const AWAKENING_RING_SURFACE_PADDING_PX: u32 = 2;
+/// Hard ceiling for one ring surface dimension. At the 1500 px test radius the
+/// full-surface clears allocate about 75.7 MiB of premultiplied BGRA for five
+/// rings (64.5-86.9 MiB for 4-6 rings); the compositor-only path still avoids
+/// per-frame CPU repaint, and sparse tile updates can shrink this later.
+pub const AWAKENING_RING_SURFACE_MAX_DIM_PX: u32 = 4096;
+/// Warm attention accent for the ring bands. The visual owns opacity; this RGB
+/// is its colour, drawn once into each ring's own DComp surface.
+pub const AWAKENING_RING_RGB: [u8; 3] = [255, 235, 80];
 
 /// Parameters for one concentric ring-band DComp Visual with its own staggered
 /// `IDCompositionAnimation` opacity curve executed entirely on the iGPU compositor.
@@ -4654,12 +4711,140 @@ fn awakening_ring_segments(
     });
     (segs, t3)
 }
+
+/// One ring band's premultiplied virtual-surface layout and D2D stroke geometry.
+/// Every ring surface is square and sized to just its own outer diameter; the
+/// per-visual `offset_x`/`offset_y` keeps all surfaces concentric around the
+/// wave centre without making each ring a full-diameter texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AwakeningRingSurfaceSpec {
+    pub ring_index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub local_center_x: f32,
+    pub local_center_y: f32,
+    pub ellipse_radius_px: f32,
+    pub stroke_width_px: f32,
+}
+
+/// Convert the validated concentric ring plan into per-ring surface geometry.
+/// `center_x`/`center_y` are overlay-window pixels (the same space as the DComp
+/// root visual). The hard dimension cap prevents an unbounded radius request
+/// from trying to allocate an impossible DComp texture.
+pub fn build_awakening_ring_surface_specs(
+    plan: &[AwakeningRingPlan],
+    center_x: f32,
+    center_y: f32,
+) -> Result<Vec<AwakeningRingSurfaceSpec>, &'static str> {
+    if !center_x.is_finite() || !center_y.is_finite() {
+        return Err("awakening wave center must be finite");
+    }
+    if plan.is_empty() {
+        return Err("awakening wave ring plan is empty");
+    }
+    let mut specs = Vec::with_capacity(plan.len());
+    for ring in plan {
+        let outer = ring.outer_radius_px;
+        let inner = ring.inner_radius_px;
+        if !outer.is_finite()
+            || !inner.is_finite()
+            || outer <= 0.0
+            || inner < 0.0
+            || inner >= outer
+        {
+            return Err("awakening ring requires 0 <= inner < outer");
+        }
+        let doubled = outer * 2.0;
+        if !doubled.is_finite()
+            || doubled > (AWAKENING_RING_SURFACE_MAX_DIM_PX - AWAKENING_RING_SURFACE_PADDING_PX) as f32
+        {
+            return Err("awakening ring surface exceeds max texture size");
+        }
+        let width = (doubled.ceil() as u32).saturating_add(AWAKENING_RING_SURFACE_PADDING_PX);
+        if width > AWAKENING_RING_SURFACE_MAX_DIM_PX {
+            return Err("awakening ring surface exceeds max texture size");
+        }
+        let local_center = width as f32 * 0.5;
+        specs.push(AwakeningRingSurfaceSpec {
+            ring_index: ring.ring_index,
+            width,
+            height: width,
+            offset_x: center_x - local_center,
+            offset_y: center_y - local_center,
+            local_center_x: local_center,
+            local_center_y: local_center,
+            ellipse_radius_px: (inner + outer) * 0.5,
+            stroke_width_px: outer - inner,
+        });
+    }
+    Ok(specs)
+}
+
+/// Paint one ring band into its own DComp virtual surface. The transparent
+/// field around the band is deliberate: the root visual owns the wave offset
+/// and each ring's effect group owns its staggered opacity animation, so the
+/// compositor never has to redraw pixels per frame.
+unsafe fn paint_awakening_ring_surface(
+    surface: &IDCompositionVirtualSurface,
+    spec: &AwakeningRingSurfaceSpec,
+) -> Result<(), String> {
+    let update = RECT {
+        left: 0,
+        top: 0,
+        right: spec.width as i32,
+        bottom: spec.height as i32,
+    };
+    let mut offset = POINT::default();
+    let dxgi_surface: IDXGISurface = surface
+        .BeginDraw(Some(&update as *const RECT), &mut offset)
+        .map_err(|e| format!("ring {} BeginDraw failed: {e}", spec.ring_index))?;
+    let drawn = (|| -> windows::core::Result<()> {
+        let context = D2D1CreateDeviceContext(&dxgi_surface, None)?;
+        context.SetDpi(96.0, 96.0);
+        context.SetTransform(&windows_numerics::Matrix3x2::translation(
+            -(offset.x as f32),
+            -(offset.y as f32),
+        ));
+        context.BeginDraw();
+        context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        let color = D2D1_COLOR_F {
+            r: f32::from(AWAKENING_RING_RGB[0]) / 255.0,
+            g: f32::from(AWAKENING_RING_RGB[1]) / 255.0,
+            b: f32::from(AWAKENING_RING_RGB[2]) / 255.0,
+            a: 1.0,
+        };
+        let brush = context.CreateSolidColorBrush(&color, None)?;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 {
+                x: spec.local_center_x,
+                y: spec.local_center_y,
+            },
+            radiusX: spec.ellipse_radius_px,
+            radiusY: spec.ellipse_radius_px,
+        };
+        context.DrawEllipse(&ellipse, &brush, spec.stroke_width_px, None);
+        context.EndDraw(None, None)?;
+        Ok(())
+    })();
+    let ended = surface.EndDraw();
+    drawn.map_err(|e| format!("ring {} D2D paint failed: {e}", spec.ring_index))?;
+    ended.map_err(|e| format!("ring {} EndDraw failed: {e}", spec.ring_index))?;
+    Ok(())
+}
+
 pub struct DcompAwakeningWave {
     pub root_visual: IDCompositionVisual,
     pub root_effect: IDCompositionEffectGroup,
-    /// NOTE: `SetContent(...)` ring bitmap/surface binding is pending live visual wiring.
+    /// Each child ring visual holds its own premultiplied virtual surface (built
+    /// once here, then only opacity/offset animations run on the compositor).
     pub ring_visuals: Vec<IDCompositionVisual>,
+    /// Keeps the composition surfaces alive for as long as their visuals bind them.
+    pub ring_surfaces: Vec<IDCompositionVirtualSurface>,
     pub ring_animations: Vec<IDCompositionAnimation>,
+    /// Radius bits whose ring surfaces are currently painted and bound.
+    ring_surface_radius_bits: Option<u32>,
     pub controller: AwakeningWaveController,
 }
 
@@ -4705,17 +4890,97 @@ impl DcompAwakeningWave {
                 root_visual,
                 root_effect,
                 ring_visuals,
+                ring_surfaces: Vec::new(),
                 ring_animations,
+                ring_surface_radius_bits: None,
                 controller: AwakeningWaveController::new(ring_count),
             })
         }
     }
 
+    /// Create, paint, and `SetContent`-bind one DComp virtual surface per ring.
+    /// Surfaces are rebuilt only when `max_radius_px` changes; a pure centre move
+    /// just re-offsets the already-bound visuals.
+    fn bind_ring_surfaces(
+        &mut self,
+        device: &IDCompositionDevice,
+        specs: &[AwakeningRingSurfaceSpec],
+        max_radius_px: f32,
+    ) -> Result<(), String> {
+        if specs.len() != self.ring_visuals.len() {
+            return Err("awakening ring surface count does not match ring visuals".into());
+        }
+        if self.ring_surface_radius_bits != Some(max_radius_px.to_bits())
+            || self.ring_surfaces.len() != specs.len()
+        {
+            let device2: IDCompositionDevice2 = device
+                .cast()
+                .map_err(|e| format!("awakening wave needs IDCompositionDevice2: {e}"))?;
+            let mut surfaces = Vec::with_capacity(specs.len());
+            for (i, spec) in specs.iter().enumerate() {
+                let surface = unsafe {
+                    device2.CreateVirtualSurface(
+                        spec.width,
+                        spec.height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    )
+                }
+                .map_err(|e| format!("ring {i} CreateVirtualSurface failed: {e}"))?;
+                unsafe { paint_awakening_ring_surface(&surface, spec)? };
+                let content: windows::core::IUnknown = surface
+                    .cast()
+                    .map_err(|e| format!("ring {i} surface content cast failed: {e}"))?;
+                unsafe { self.ring_visuals[i].SetContent(&content) }
+                    .map_err(|e| format!("ring {i} SetContent failed: {e}"))?;
+                surfaces.push(surface);
+            }
+            self.ring_surfaces = surfaces;
+            self.ring_surface_radius_bits = Some(max_radius_px.to_bits());
+        }
+        unsafe {
+            for (i, spec) in specs.iter().enumerate() {
+                self.ring_visuals[i]
+                    .SetOffsetX2(spec.offset_x)
+                    .map_err(|e| format!("ring {i} SetOffsetX2 failed: {e}"))?;
+                self.ring_visuals[i]
+                    .SetOffsetY2(spec.offset_y)
+                    .map_err(|e| format!("ring {i} SetOffsetY2 failed: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Program each ring's independent staggered `IDCompositionAnimation` opacity
     /// curve and reveal the root visual (`SetOpacity(1.0)`). Caller calls `device.Commit()`.
+    /// This root-origin overload centres the wave at `(max_radius_px, max_radius_px)`;
+    /// the pipeline uses [`Self::trigger_at`] with its actual window centre.
     pub fn trigger(
         &mut self,
         device: &IDCompositionDevice,
+        max_radius_px: f32,
+        stagger_s: f32,
+        ring_duration_s: f32,
+    ) -> Result<u64, String> {
+        self.trigger_at(
+            device,
+            max_radius_px,
+            max_radius_px,
+            max_radius_px,
+            stagger_s,
+            ring_duration_s,
+        )
+    }
+
+    /// Trigger at an explicit overlay-window centre. The five ring-band
+    /// virtual surfaces are painted once and `SetContent`-bound to their child
+    /// visuals before the staggered opacity animations start; their rects stay
+    /// concentric through `SetOffsetX2`/`SetOffsetY2`.
+    pub fn trigger_at(
+        &mut self,
+        device: &IDCompositionDevice,
+        center_x: f32,
+        center_y: f32,
         max_radius_px: f32,
         stagger_s: f32,
         ring_duration_s: f32,
@@ -4724,6 +4989,18 @@ impl DcompAwakeningWave {
             .controller
             .trigger(max_radius_px, stagger_s, ring_duration_s)
             .map_err(str::to_owned)?;
+        let specs = match build_awakening_ring_surface_specs(self.controller.rings(), center_x, center_y) {
+            Ok(specs) => specs,
+            Err(err) => {
+                self.controller.dissolve_on_input_nack();
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = self.bind_ring_surfaces(device, &specs, max_radius_px) {
+            self.controller.dissolve_on_input_nack();
+            let _ = unsafe { self.root_effect.SetOpacity2(0.0) };
+            return Err(err);
+        }
         unsafe {
             self.root_effect
                 .SetOpacity2(1.0)
