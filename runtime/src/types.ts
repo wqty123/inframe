@@ -571,8 +571,10 @@ export interface ObserveResult {
   readonly childSession?: ChildSessionStatus;
   /** #237: optional document-anchored state record when requested with fileAnchor. */
   readonly fileAnchor?: import('./file-anchor-store.js').FileAnchorRecord | null;
-  /** #156/#237: optional latest Enter-committed developer annotation bundle. */
+  /** #156/#237: optional latest committed developer annotation bundle. */
   readonly developerAnnotation?: import('./developer-annotation-bundle.js').DeveloperAnnotationBundlePayload | null;
+  /** #374 P-1b: node/object ids removed since `sinceRev` (omitted when empty). */
+  readonly removedIds?: readonly string[];
 }
 
 /**
@@ -944,6 +946,8 @@ interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly backgroundJob?: PaintBackgroundStatusInput;
   /** Snake-case alias normalized to `backgroundJob` by the layer1-client. */
   readonly background_job?: PaintBackgroundStatusInput;
+  /** #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`. */
+  readonly target?: import('./living-node.js').NodeTargetRef;
 }
 
 export type PaintUpsertOp = {
@@ -1038,6 +1042,8 @@ export interface ActionOp {
   readonly targetKind?: string;
   readonly irreversible?: boolean;
   readonly payload?: Readonly<Record<string, unknown>>;
+  /** #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`. */
+  readonly target?: import('./living-node.js').NodeTargetRef;
 }
 
 /** Issue #114 Phase 2: bounded declarative action pipeline. */

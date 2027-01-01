@@ -882,6 +882,25 @@ impl StaleNodeErrorPayload {
     }
 }
 
+/// #374 P-1b: reject writes targeting a stale epoch or changed tile hash.
+/// Never silently applies old coordinates.
+pub fn check_node_target_freshness(
+    target: &NodeTargetRef,
+    current_epoch: u64,
+    tile_hash_changed: bool,
+    latest_rev: u64,
+) -> Result<(), StaleNodeErrorPayload> {
+    if target.expected_epoch < current_epoch || tile_hash_changed {
+        return Err(StaleNodeErrorPayload::new(
+            target.node_id.clone(),
+            target.expected_epoch,
+            current_epoch,
+            latest_rev,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum PaintOperation {
@@ -931,6 +950,9 @@ pub enum PaintOperation {
         font_family: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         semantics: Option<PaintSemantics>,
+        /// #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<NodeTargetRef>,
     },
     Begin {
         stream_id: String,
@@ -1844,6 +1866,9 @@ pub struct ActionOp {
     pub irreversible: bool,
     #[serde(default)]
     pub payload: Map<String, Value>,
+    /// #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<NodeTargetRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1961,6 +1986,7 @@ mod tests {
             font_italic: None,
             font_family: None,
             semantics: None,
+            target: None,
         };
         let json = serde_json::to_value(&op).unwrap();
         assert_eq!(json["op"], "upsert");
@@ -1995,6 +2021,7 @@ mod tests {
             font_italic: None,
             font_family: None,
             semantics: None,
+            target: None,
         };
         let camel_json = serde_json::to_value(&camel).unwrap();
         assert_eq!(camel_json["zIndex"], 1);
@@ -2778,5 +2805,17 @@ mod tests {
             "currentEpoch": 2,
             "latestRev": 3
         })).is_err());
+
+        // #374 P-1b: check_node_target_freshness rejects stale epoch or changed tile hash.
+        assert!(check_node_target_freshness(&target, 42, false, 7).is_ok());
+        assert!(check_node_target_freshness(&target, 41, false, 7).is_ok());
+        let stale_epoch_err = check_node_target_freshness(&target, 43, false, 7).unwrap_err();
+        assert_eq!(stale_epoch_err.code, E_STALE_NODE);
+        assert_eq!(stale_epoch_err.expected_epoch, 42);
+        assert_eq!(stale_epoch_err.current_epoch, 43);
+        assert_eq!(stale_epoch_err.latest_rev, 7);
+        let stale_tile_err = check_node_target_freshness(&target, 42, true, 8).unwrap_err();
+        assert_eq!(stale_tile_err.code, E_STALE_NODE);
+        assert_eq!(stale_tile_err.latest_rev, 8);
     }
 }

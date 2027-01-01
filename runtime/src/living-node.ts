@@ -506,3 +506,138 @@ export function physicalRectToNormRect(
     h: rh / ch,
   });
 }
+
+// ---- #374 P-1b: E_STALE_NODE freshness guard, single retry, & local router ----
+
+/**
+ * Verify that a write target's `expectedEpoch` is not older than `currentEpoch`
+ * and its underlying tile hash has not changed. Throws `StaleNodeError` on mismatch
+ * so stale coordinates are never silently applied.
+ */
+export function checkNodeTargetFreshness(
+  target: NodeTargetRef,
+  currentEpoch: number,
+  tileHashChanged: boolean,
+  latestRev: number,
+): void {
+  const validTarget = validateNodeTargetRef(target);
+  const validCurrent = assertValidLivingNodeEpoch(currentEpoch, 'currentEpoch');
+  if (typeof latestRev !== 'number' || !Number.isSafeInteger(latestRev) || latestRev < 0) {
+    throw new RangeError(`latestRev must be a non-negative safe integer, got ${String(latestRev)}`);
+  }
+  if (validTarget.expectedEpoch < validCurrent || tileHashChanged) {
+    throw new StaleNodeError({
+      nodeId: validTarget.nodeId,
+      expectedEpoch: validTarget.expectedEpoch,
+      currentEpoch: validCurrent,
+      latestRev,
+    });
+  }
+}
+
+export interface StaleNodeRetryOptions<T> {
+  readonly target: NodeTargetRef;
+  readonly attempt: (target: NodeTargetRef) => Promise<T> | T;
+  /** Called once with the stale error's `latestRev` to fetch an updated target via `observe({ sinceRev })`. */
+  readonly refreshTarget: (err: StaleNodeError) => Promise<NodeTargetRef | null> | NodeTargetRef | null;
+}
+
+/**
+ * Execute a node-targeted operation with at most ONE automatic retry on `E_STALE_NODE`.
+ * If the refresh returns `null` or the retry also fails with `E_STALE_NODE`, throws.
+ */
+export async function withStaleNodeRetryOnce<T>(options: StaleNodeRetryOptions<T>): Promise<T> {
+  try {
+    return await options.attempt(options.target);
+  } catch (err) {
+    if (!(err instanceof StaleNodeError)) throw err;
+    const refreshed = await options.refreshTarget(err);
+    if (refreshed === null) throw err;
+    const validRefreshed = validateNodeTargetRef(refreshed);
+    return await options.attempt(validRefreshed);
+  }
+}
+
+export type LocalDeterministicCommandWord = '撤销' | '关闭' | '剥离' | '恢复';
+
+export interface LocalDeterministicCommandRoute {
+  readonly tool: 'newtype.act';
+  readonly kind: 'history.undo' | 'overlay.close' | 'node.peel' | 'node.restore';
+  readonly command: LocalDeterministicCommandWord;
+}
+
+const LOCAL_COMMAND_ROUTES: ReadonlyMap<string, LocalDeterministicCommandRoute> = new Map([
+  ['撤销', { tool: 'newtype.act', kind: 'history.undo', command: '撤销' }],
+  ['关闭', { tool: 'newtype.act', kind: 'overlay.close', command: '关闭' }],
+  ['剥离', { tool: 'newtype.act', kind: 'node.peel', command: '剥离' }],
+  ['恢复', { tool: 'newtype.act', kind: 'node.restore', command: '恢复' }],
+]);
+
+export interface RoutedNodeEntry {
+  readonly nodeId: string;
+  readonly epoch: number;
+  readonly normRect: NormRect;
+  readonly anchor: PaintAnchor;
+  readonly tileHash?: string;
+}
+
+/**
+ * Zero-inference local deterministic router (design target `<0.5ms`, benchmarked
+ * separately — do not claim unmeasured timings):
+ * 1) `nodeId -> normRect/anchor` lookup with optional `epoch` freshness guard.
+ * 2) Exact command words (`撤销` / `关闭` / `剥离` / `恢复`) mapped directly to primitives.
+ */
+export class LocalDeterministicRouter {
+  private readonly nodes = new Map<string, RoutedNodeEntry>();
+
+  get size(): number {
+    return this.nodes.size;
+  }
+
+  register(entry: RoutedNodeEntry): void {
+    const validEpoch = assertValidLivingNodeEpoch(entry.epoch, 'epoch');
+    const validNormRect = validateNormRect(entry.normRect);
+    const validAnchor = validatePaintAnchorWire(entry.anchor);
+    if (typeof entry.nodeId !== 'string' || entry.nodeId.length === 0) {
+      throw new TypeError('entry.nodeId must be a non-empty string');
+    }
+    this.nodes.set(entry.nodeId, {
+      nodeId: entry.nodeId,
+      epoch: validEpoch,
+      normRect: validNormRect,
+      anchor: validAnchor,
+      ...(entry.tileHash !== undefined ? { tileHash: entry.tileHash } : {}),
+    });
+  }
+
+  remove(nodeId: string): boolean {
+    return this.nodes.delete(nodeId);
+  }
+
+  clear(): void {
+    this.nodes.clear();
+  }
+
+  lookupNode(
+    nodeId: string,
+    expectedEpoch?: number,
+    latestRev = 0,
+    currentTileHash?: string,
+  ): RoutedNodeEntry | undefined {
+    const entry = this.nodes.get(nodeId);
+    if (entry === undefined) return undefined;
+    if (expectedEpoch !== undefined) {
+      const tileHashChanged =
+        entry.tileHash !== undefined &&
+        currentTileHash !== undefined &&
+        entry.tileHash !== currentTileHash;
+      checkNodeTargetFreshness({ nodeId, expectedEpoch }, entry.epoch, tileHashChanged, latestRev);
+    }
+    return entry;
+  }
+
+  routeCommandWord(rawInput: string): LocalDeterministicCommandRoute | null {
+    if (typeof rawInput !== 'string') return null;
+    return LOCAL_COMMAND_ROUTES.get(rawInput.trim()) ?? null;
+  }
+}

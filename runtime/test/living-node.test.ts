@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   E_STALE_NODE,
   LIVING_NODE_MAX_EPOCH,
+  LocalDeterministicRouter,
+  NewtypeRuntime,
   StaleNodeError,
   UNIVERSAL_MCP_TOOL_NAMES,
   assertValidLivingNodeEpoch,
+  checkNodeTargetFreshness,
   createLivingNode,
   isStaleNodeErrorPayload,
   isValidLivingNodeEpoch,
@@ -17,6 +20,7 @@ import {
   validateNodeTargetRef,
   validateNormRect,
   validatePinnedSpan,
+  withStaleNodeRetryOnce,
   type LivingNodeWire,
   type SpatialObject,
 } from '../src/index.js';
@@ -202,4 +206,111 @@ test('#374 P-1a: E_STALE_NODE payload guard, NodeTargetRef, and MCP 4-primitive 
     'newtype.recall',
   ]);
   assert.equal(UNIVERSAL_MCP_TOOL_NAMES.length, 4);
+});
+
+test('#374 P-1b: checkNodeTargetFreshness, withStaleNodeRetryOnce (max 1 retry), and LocalDeterministicRouter', async () => {
+  // Freshness checks
+  assert.doesNotThrow(() => checkNodeTargetFreshness({ nodeId: 'n1', expectedEpoch: 5 }, 5, false, 10));
+  assert.doesNotThrow(() => checkNodeTargetFreshness({ nodeId: 'n1', expectedEpoch: 6 }, 5, false, 10));
+  assert.throws(
+    () => checkNodeTargetFreshness({ nodeId: 'n1', expectedEpoch: 4 }, 5, false, 10),
+    (err: unknown) =>
+      err instanceof StaleNodeError &&
+      err.code === E_STALE_NODE &&
+      err.expectedEpoch === 4 &&
+      err.currentEpoch === 5 &&
+      err.latestRev === 10,
+  );
+  assert.throws(
+    () => checkNodeTargetFreshness({ nodeId: 'n1', expectedEpoch: 5 }, 5, true, 11),
+    (err: unknown) => err instanceof StaleNodeError && err.latestRev === 11,
+  );
+
+  // Retry once succeeds
+  let attempts = 0;
+  let refreshes = 0;
+  const result = await withStaleNodeRetryOnce({
+    target: { nodeId: 'n1', expectedEpoch: 1 },
+    attempt: (target) => {
+      attempts += 1;
+      if (target.expectedEpoch < 2) {
+        throw new StaleNodeError({ nodeId: target.nodeId, expectedEpoch: target.expectedEpoch, currentEpoch: 2, latestRev: 9 });
+      }
+      return 'ok';
+    },
+    refreshTarget: (err) => {
+      refreshes += 1;
+      assert.equal(err.latestRev, 9);
+      return { nodeId: err.nodeId, expectedEpoch: err.currentEpoch };
+    },
+  });
+  assert.equal(result, 'ok');
+  assert.equal(attempts, 2);
+  assert.equal(refreshes, 1);
+
+  // Retry once strictly caps at 2 total attempts even if still stale
+  attempts = 0;
+  refreshes = 0;
+  await assert.rejects(
+    () =>
+      withStaleNodeRetryOnce({
+        target: { nodeId: 'n1', expectedEpoch: 1 },
+        attempt: (target) => {
+          attempts += 1;
+          throw new StaleNodeError({ nodeId: target.nodeId, expectedEpoch: target.expectedEpoch, currentEpoch: 99, latestRev: 12 });
+        },
+        refreshTarget: (err) => {
+          refreshes += 1;
+          return { nodeId: err.nodeId, expectedEpoch: 2 };
+        },
+      }),
+    StaleNodeError,
+  );
+  assert.equal(attempts, 2);
+  assert.equal(refreshes, 1);
+
+  // LocalDeterministicRouter
+  const router = new LocalDeterministicRouter();
+  router.register({
+    nodeId: 'n1',
+    epoch: 7,
+    normRect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 },
+    anchor: { hwnd: 42, rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 }, coordinateSpace: 'clientNormalized' },
+    tileHash: 'hash-a',
+  });
+  assert.equal(router.lookupNode('n1', 7, 1, 'hash-a')?.epoch, 7);
+  assert.throws(() => router.lookupNode('n1', 6, 1, 'hash-a'), StaleNodeError);
+  assert.throws(() => router.lookupNode('n1', 7, 1, 'hash-b'), StaleNodeError);
+  assert.equal(router.lookupNode('missing'), undefined);
+
+  assert.deepEqual(router.routeCommandWord('撤销'), { tool: 'newtype.act', kind: 'history.undo', command: '撤销' });
+  assert.deepEqual(router.routeCommandWord(' 关闭 '), { tool: 'newtype.act', kind: 'overlay.close', command: '关闭' });
+  assert.deepEqual(router.routeCommandWord('剥离'), { tool: 'newtype.act', kind: 'node.peel', command: '剥离' });
+  assert.deepEqual(router.routeCommandWord('恢复'), { tool: 'newtype.act', kind: 'node.restore', command: '恢复' });
+  assert.equal(router.routeCommandWord('请帮我把这段文字翻译一下'), null);
+});
+
+test('#374 P-1b: NewtypeRuntime enforces E_STALE_NODE and emits incremental removedIds on sinceRev', async () => {
+  const runtime = new NewtypeRuntime({ bareObserveDesktopProbe: null });
+  await runtime.start();
+  try {
+    const base = runtime.observe({ viewMode: 'spotlight' }, 1000);
+    runtime.registerNodeEpoch('node-a', 10, 'tile-1');
+    assert.doesNotThrow(() => runtime.verifyNodeTarget({ nodeId: 'node-a', expectedEpoch: 10 }, 'tile-1'));
+    assert.throws(() => runtime.verifyNodeTarget({ nodeId: 'node-a', expectedEpoch: 9 }, 'tile-1'), StaleNodeError);
+    assert.throws(() => runtime.verifyNodeTarget({ nodeId: 'node-a', expectedEpoch: 10 }, 'tile-2'), StaleNodeError);
+
+    // Quiet sinceRev stays minimal (no removedIds when nothing removed)
+    const revBefore = runtime.stateRevision;
+    const quiet = runtime.observe({ viewMode: 'spotlight', sinceRev: revBefore }, 1001);
+    assert.deepEqual(Object.keys(quiet).sort(), ['rev', 'ts', 'viewMode']);
+
+    // Removing a node surfaces removedIds on sinceRev
+    assert.equal(runtime.removeNodeEpoch('node-a'), true);
+    const delta = runtime.observe({ viewMode: 'spotlight', sinceRev: revBefore }, 1002);
+    assert.deepEqual(delta.removedIds, ['node-a']);
+    assert.ok(base.rev >= 0);
+  } finally {
+    await runtime.stop();
+  }
 });

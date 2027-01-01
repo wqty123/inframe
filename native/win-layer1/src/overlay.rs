@@ -1538,6 +1538,7 @@ mod tests {
             font_italic: None,
             font_family: None,
             semantics: None,
+            target: None,
             },
         );
         apply_patch_operation(
@@ -1567,6 +1568,7 @@ mod tests {
             font_italic: None,
             font_family: None,
             semantics: None,
+            target: None,
             },
         );
         assert_eq!(patches.len(), 1);
