@@ -131,6 +131,8 @@ export * from './window-thousandths.js';
 export * from './working-state-kernel.js';
 /** #374 P-1a: LivingNode 7-field contract, Client Area [0,1] rounding, and E_STALE_NODE types. */
 export * from './living-node.js';
+/** #374 follow-up: T0 TileField background classification -> node.peel textureTile derivation. */
+export * from './tile-field-stats.js';
 /** #374 macro adapter 1: generic Web MV3 capture / injection / structure extraction protocol, bridge and manifest validation. */
 export * from './web-mv3/index.js';
 /** #374 P-5: push-to-talk voice, gaze confidence gate, TSF/IME micro-input bar, async pixel->chart plan. */

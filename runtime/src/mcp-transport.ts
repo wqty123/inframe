@@ -61,6 +61,11 @@ import type {
   PipelineOnFail,
   SceneCandidate,
 } from './types.js';
+import {
+  readNodePeelTextureTileOverride,
+  resolveNodePeelTextureTile,
+  type T0TileFieldRegionStats,
+} from './tile-field-stats.js';
 
 export const UNIVERSAL_MCP_TOOL_NAMES = [
   'newtype.observe',
@@ -1353,6 +1358,14 @@ export interface NewtypeMcpServerOptions {
     bbox: Rect,
     textureTile: boolean,
   ) => Promise<BackdropSynthesisResult> | BackdropSynthesisResult;
+  /**
+   * #374 follow-up: optional T0 TileField background classification for a node
+   * region. When omitted, node.peel asks runtime.tileFieldStatsForRegion().
+   * Missing/invalid stats fall back to textureTile=false (solid/plane path).
+   */
+  readonly tileFieldStats?: (
+    region: Rect,
+  ) => T0TileFieldRegionStats | null | undefined | Promise<T0TileFieldRegionStats | null | undefined>;
   readonly maxToolInputElements?: number;
   /** Issue #114 Phase 2: dynamic act schema policy (defaults allow both). */
   readonly actPolicy?: ActPolicy;
@@ -2180,6 +2193,11 @@ export function registerNewtypeMcpTools(
    * LivingNode's screen bbox, capture a padded ROI, synthesize its clean backdrop
    * through native `bg_sampler::synthesize_clean_backdrop`, then paint the opaque
    * replacement patch through the normal ordered paint sink.
+   *
+   * textureTile precedence: explicit payload (textureTile/isTextureTile, true or
+   * false) > T0 TileField region classification > safe fallback false. The T0
+   * path only supplies a routing hint; unavailable stats never fabricate pixels
+   * or a texture result.
    */
   const executeNodePeel = async (op: ActionOp, nowTs: number): Promise<Record<string, unknown>> => {
     assertSpatialActionPermitted(runtime, op);
@@ -2195,7 +2213,25 @@ export function registerNewtypeMcpTools(
     if (options.captureRoi === undefined || options.synthesizeBackdrop === undefined) {
       throw new Error('node.peel requires captureRoi and synthesizeBackdrop wiring');
     }
-    const textureTile = payload.textureTile === true || payload.isTextureTile === true;
+    // #374 follow-up: explicit payload flags win; otherwise derive from the T0
+    // TileField classification of the node's screen region; unavailable stats
+    // safely fall back to the solid/plane path (never invent a texture result).
+    const explicitTextureTile = readNodePeelTextureTileOverride(payload);
+    let tileFieldStats: T0TileFieldRegionStats | null | undefined;
+    if (explicitTextureTile === undefined) {
+      try {
+        tileFieldStats = options.tileFieldStats
+          ? await options.tileFieldStats(node.box)
+          : runtime.tileFieldStatsForRegion(node.box);
+      } catch {
+        tileFieldStats = null; // a classification source failure must not break peeling
+      }
+    }
+    const textureDecision = resolveNodePeelTextureTile({
+      ...(explicitTextureTile !== undefined ? { explicit: explicitTextureTile } : {}),
+      stats: tileFieldStats,
+    });
+    const textureTile = textureDecision.textureTile;
     // The periodic-texture path needs its 128px context margin; the solid/plane
     // ring path needs only the 8px sampling ring. Round outward to integer pixels.
     const margin = textureTile ? 128 : 8;
@@ -2224,13 +2260,18 @@ export function registerNewtypeMcpTools(
     const summary = { method: result.method, width: result.width, height: result.height };
     if (result.shared === undefined) {
       // GhostSlotFallback has no synthesized pixels. Do not paint a fake image patch.
-      return { peeled: false, nodeId: targetNodeId, ...summary, reason: 'ghost_slot_fallback' };
+      return {
+        peeled: false, nodeId: targetNodeId, ...summary, reason: 'ghost_slot_fallback',
+        textureTile, textureTileSource: textureDecision.source, textureTileReason: textureDecision.reason,
+      };
     }
     const paintId = typeof payload.paintId === 'string' && payload.paintId.length > 0
       ? payload.paintId
       : `peel:${targetNodeId}`;
     const parameters: Record<string, number | string | boolean> = {
       peelOf: targetNodeId,
+      peelTextureTile: textureTile,
+      peelTextureTileSource: textureDecision.source,
       backdropMethod: result.method,
       backdropRmse255: result.rmse255,
       backdropInlierRate: result.inlierRate,
@@ -2260,6 +2301,9 @@ export function registerNewtypeMcpTools(
       nodeId: targetNodeId,
       paintId,
       ...summary,
+      textureTile,
+      textureTileSource: textureDecision.source,
+      textureTileReason: textureDecision.reason,
       ...(result.periodPx === undefined ? {} : { periodPx: [...result.periodPx] }),
     };
   };

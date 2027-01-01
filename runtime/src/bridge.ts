@@ -24,6 +24,11 @@ import {
   type NodeTargetRef,
 } from './living-node.js';
 import {
+  t0TileFieldRegionStats,
+  type T0TileFieldRegionStats,
+  type T0TileFieldSnapshot,
+} from './tile-field-stats.js';
+import {
   buildReopenGlintPaintOp,
   reanchorPinnedSpans,
   type PinnedSpanReanchorResult,
@@ -1090,6 +1095,8 @@ export class NewtypeRuntime {
   private lastSceneHwnd: number | undefined;
   /** Round50/#374 P-5: latest native TSF host diagnostics ingested from layer1 observe. */
   private lastTsfHostStatus: TsfHostStatus | undefined;
+  /** #374: latest T0 TileField background classification snapshot (metadata only, no pixels). */
+  private lastTileFieldSnapshot: T0TileFieldSnapshot | undefined;
   /** #342/#156: one owned HwndLifecycleBus per active session, reused by all window edges. */
   private hwndLifecycleBusValue: HwndLifecycleBus;
   private lastForegroundHwnd: number | undefined;
@@ -1762,6 +1769,7 @@ export class NewtypeRuntime {
     this.lastSceneHwnd = undefined;
     this.lastForegroundHwnd = undefined;
     this.lastTsfHostStatus = undefined;
+    this.lastTileFieldSnapshot = undefined;
     this.windowLifecycleSnapshots.clear();
     this.uiEvents.length = 0;
     this.voiceEvents.length = 0;
@@ -1839,6 +1847,30 @@ export class NewtypeRuntime {
   /** Round50/#374 P-5: ingest native TSF host diagnostics; no OS/focus API is touched. */
   ingestTsfHostStatus(status: TsfHostStatus | undefined): void {
     this.lastTsfHostStatus = status;
+  }
+
+  /**
+   * #374 follow-up: ingest the latest T0 TileField classification snapshot
+   * (row-major kinds only; no pixel payload). Callers pass undefined when T0 is
+   * unavailable so node.peel falls back safely instead of reusing a stale field.
+   */
+  ingestTileFieldStats(snapshot: T0TileFieldSnapshot | undefined): void {
+    this.lastTileFieldSnapshot = snapshot;
+  }
+
+  /** Latest ingested T0 snapshot for diagnostics/tests; undefined when absent. */
+  latestTileFieldStats(): T0TileFieldSnapshot | undefined {
+    return this.lastTileFieldSnapshot;
+  }
+
+  /**
+   * #374 follow-up: background classification statistics for the tiles that
+   * intersect a screen-space node box. null when no T0 snapshot is available or
+   * the snapshot/region is malformed/empty (the safe fallback path).
+   */
+  tileFieldStatsForRegion(region: Rect): T0TileFieldRegionStats | null {
+    if (this.lastTileFieldSnapshot === undefined) return null;
+    return t0TileFieldRegionStats(this.lastTileFieldSnapshot, region);
   }
 
   ingestForegroundWindow(snapshot: WindowLifecycleSnapshot | undefined, tsMs = Date.now()): void {
