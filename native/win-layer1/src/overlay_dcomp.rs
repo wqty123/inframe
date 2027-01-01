@@ -32,8 +32,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
-    IDCompositionDevice2, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
-    IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual,
+    IDCompositionDevice2, IDCompositionDevice3, IDCompositionEffectGroup,
+    IDCompositionGaussianBlurEffect, IDCompositionTarget, IDCompositionVirtualSurface,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -4342,4 +4343,306 @@ mod tests {
         assert!(!glint_translation_fast_path_allowed(true, false, false));
     }
 
+    #[test]
+    fn p3_awakening_wave_enforces_4_to_6_ring_bands_stagger_and_1_frame_nack_dissolve() {
+        // Strictly reject <4 (no single-surface fake stagger) and >6 rings.
+        assert!(build_awakening_wave_plan(1, 1500.0, 0.045, 0.36).is_err());
+        assert!(build_awakening_wave_plan(3, 1500.0, 0.045, 0.36).is_err());
+        assert!(build_awakening_wave_plan(7, 1500.0, 0.045, 0.36).is_err());
+        assert!(build_awakening_wave_plan(5, 0.0, 0.045, 0.36).is_err());
+        assert!(build_awakening_wave_plan(5, f32::NAN, 0.045, 0.36).is_err());
+        assert!(build_awakening_wave_plan(5, 1500.0, -0.01, 0.36).is_err());
+
+        for count in AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS {
+            let plan = build_awakening_wave_plan(count, 1500.0, 0.045, 0.36).unwrap();
+            assert_eq!(plan.len(), count);
+            assert_eq!(plan[0].inner_radius_px, 0.0);
+            assert!((plan[count - 1].outer_radius_px - 1500.0).abs() < 1e-3);
+            for i in 0..count {
+                assert!(plan[i].outer_radius_px > plan[i].inner_radius_px);
+                assert!(plan[i].peak_opacity > 0.0 && plan[i].peak_opacity <= 1.0);
+                if i > 0 {
+                    assert!((plan[i].inner_radius_px - plan[i - 1].outer_radius_px).abs() < 1e-3);
+                    assert!(plan[i].delay_s > plan[i - 1].delay_s, "each ring must stagger strictly later");
+                }
+            }
+        }
+
+        // Controller triggers with root_opacity=1.0 and dissolves in 1 frame on input.nack.
+        let mut ctrl = AwakeningWaveController::new(AWAKENING_DEFAULT_RINGS);
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.root_opacity(), 0.0);
+        let gen1 = ctrl.trigger(1500.0, 0.045, 0.36).unwrap();
+        assert_eq!(gen1, 1);
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.root_opacity(), 1.0);
+        assert_eq!(ctrl.rings().len(), AWAKENING_DEFAULT_RINGS);
+
+        // input.nack immediately snaps root Visual opacity to 0.0 (1-frame dissolve).
+        assert!(ctrl.dissolve_on_input_nack());
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.root_opacity(), 0.0);
+        // Second nack is a safe idempotent no-op.
+        assert!(!ctrl.dissolve_on_input_nack());
+    }
+}
+
+// ---- #374 P-3: Concentric 4-6 ring DComp awakening wave & 1-frame input.nack dissolve ----
+
+/// Minimum concentric ring-band DComp Visuals (single-surface fake stagger is forbidden).
+pub const AWAKENING_MIN_RINGS: usize = 4;
+/// Maximum concentric ring-band DComp Visuals.
+pub const AWAKENING_MAX_RINGS: usize = 6;
+/// Default ring count (5 concentric bands).
+pub const AWAKENING_DEFAULT_RINGS: usize = 5;
+
+/// Parameters for one concentric ring-band DComp Visual with its own staggered
+/// `IDCompositionAnimation` opacity curve executed entirely on the iGPU compositor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AwakeningRingPlan {
+    pub ring_index: usize,
+    pub inner_radius_px: f32,
+    pub outer_radius_px: f32,
+    pub delay_s: f32,
+    pub fade_in_s: f32,
+    pub hold_s: f32,
+    pub fade_out_s: f32,
+    pub peak_opacity: f32,
+}
+
+/// Build a validated `4..=6` concentric ring-band awakening wave plan.
+/// Rejects `<4` (no single-surface fake stagger), `>6`, and non-finite/negative params.
+pub fn build_awakening_wave_plan(
+    ring_count: usize,
+    max_radius_px: f32,
+    stagger_s: f32,
+    ring_duration_s: f32,
+) -> Result<Vec<AwakeningRingPlan>, &'static str> {
+    if !(AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS).contains(&ring_count) {
+        return Err("awakening wave requires 4..=6 distinct ring-band DComp Visuals");
+    }
+    if !max_radius_px.is_finite() || max_radius_px <= 0.0 {
+        return Err("max_radius_px must be finite and positive");
+    }
+    if !stagger_s.is_finite() || stagger_s <= 0.0 {
+        return Err("stagger_s must be finite and positive");
+    }
+    if !ring_duration_s.is_finite() || ring_duration_s <= 0.0 {
+        return Err("ring_duration_s must be finite and positive");
+    }
+
+    let band_width = max_radius_px / ring_count as f32;
+    let fade_in_s = ring_duration_s * 0.25;
+    let hold_s = ring_duration_s * 0.25;
+    let fade_out_s = ring_duration_s * 0.50;
+    let mut rings = Vec::with_capacity(ring_count);
+    for i in 0..ring_count {
+        let inner_radius_px = band_width * i as f32;
+        let outer_radius_px = if i + 1 == ring_count {
+            max_radius_px
+        } else {
+            band_width * (i + 1) as f32
+        };
+        let falloff = 1.0 - (i as f32 / ring_count as f32) * 0.35;
+        rings.push(AwakeningRingPlan {
+            ring_index: i,
+            inner_radius_px,
+            outer_radius_px,
+            delay_s: stagger_s * i as f32,
+            fade_in_s,
+            hold_s,
+            fade_out_s,
+            peak_opacity: falloff.clamp(0.1, 1.0),
+        });
+    }
+    Ok(rings)
+}
+
+/// Pure state controller for the concentric awakening wave & 1-frame `input.nack` dissolve.
+#[derive(Debug, Clone)]
+pub struct AwakeningWaveController {
+    ring_count: usize,
+    active: bool,
+    root_opacity: f32,
+    generation: u64,
+    rings: Vec<AwakeningRingPlan>,
+}
+
+impl AwakeningWaveController {
+    pub fn new(ring_count: usize) -> Self {
+        Self {
+            ring_count: ring_count.clamp(AWAKENING_MIN_RINGS, AWAKENING_MAX_RINGS),
+            active: false,
+            root_opacity: 0.0,
+            generation: 0,
+            rings: Vec::new(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn root_opacity(&self) -> f32 {
+        self.root_opacity
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn rings(&self) -> &[AwakeningRingPlan] {
+        &self.rings
+    }
+
+    pub fn trigger(
+        &mut self,
+        max_radius_px: f32,
+        stagger_s: f32,
+        ring_duration_s: f32,
+    ) -> Result<u64, &'static str> {
+        let plan = build_awakening_wave_plan(
+            self.ring_count,
+            max_radius_px,
+            stagger_s,
+            ring_duration_s,
+        )?;
+        self.rings = plan;
+        self.active = true;
+        self.root_opacity = 1.0;
+        self.generation = self.generation.saturating_add(1);
+        Ok(self.generation)
+    }
+
+    /// Snap root Visual opacity to `0.0` so DComp dissolves all rings in 1 frame
+    /// when physical input triggers `input.nack` (no background thread cancellation).
+    pub fn dissolve_on_input_nack(&mut self) -> bool {
+        if !self.active && self.root_opacity == 0.0 {
+            return false;
+        }
+        self.active = false;
+        self.root_opacity = 0.0;
+        true
+    }
+}
+
+/// Hardware DirectComposition tree holding `4..=6` distinct concentric ring-band
+/// visuals under one `root_visual` + `root_effect`. Each ring owns an independent
+/// `IDCompositionAnimation` opacity curve executed on the iGPU compositor
+/// (zero per-frame CPU repaint; `input.nack` sets `root_effect.SetOpacity(0.0)`
+/// for 1-frame dissolve).
+pub struct DcompAwakeningWave {
+    pub root_visual: IDCompositionVisual,
+    pub root_effect: IDCompositionEffectGroup,
+    pub ring_visuals: Vec<IDCompositionVisual>,
+    pub ring_animations: Vec<IDCompositionAnimation>,
+    pub controller: AwakeningWaveController,
+}
+
+impl DcompAwakeningWave {
+    /// Allocate the root visual + `ring_count` (`4..=6`) distinct child ring visuals.
+    pub fn new(device: &IDCompositionDevice, ring_count: usize) -> Result<Self, String> {
+        if !(AWAKENING_MIN_RINGS..=AWAKENING_MAX_RINGS).contains(&ring_count) {
+            return Err("awakening wave requires 4..=6 ring visuals".into());
+        }
+        unsafe {
+            let root_visual = device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual(root) failed: {e}"))?;
+            let root_effect = device
+                .CreateEffectGroup()
+                .map_err(|e| format!("CreateEffectGroup(root) failed: {e}"))?;
+            root_effect
+                .SetOpacity2(0.0)
+                .and_then(|()| root_visual.SetEffect(&root_effect))
+                .map_err(|e| format!("attach root opacity failed: {e}"))?;
+
+            let mut ring_visuals = Vec::with_capacity(ring_count);
+            let mut ring_animations = Vec::with_capacity(ring_count);
+            for _ in 0..ring_count {
+                let rv = device
+                    .CreateVisual()
+                    .map_err(|e| format!("CreateVisual(ring) failed: {e}"))?;
+                let anim = device
+                    .CreateAnimation()
+                    .map_err(|e| format!("CreateAnimation(ring) failed: {e}"))?;
+                let eff = device
+                    .CreateEffectGroup()
+                    .map_err(|e| format!("CreateEffectGroup(ring) failed: {e}"))?;
+                eff.SetOpacity2(0.0)
+                    .and_then(|()| rv.SetEffect(&eff))
+                    .and_then(|()| root_visual.AddVisual(&rv, false, None))
+                    .map_err(|e| format!("attach ring visual failed: {e}"))?;
+                ring_visuals.push(rv);
+                ring_animations.push(anim);
+            }
+
+            Ok(Self {
+                root_visual,
+                root_effect,
+                ring_visuals,
+                ring_animations,
+                controller: AwakeningWaveController::new(ring_count),
+            })
+        }
+    }
+
+    /// Program each ring's independent staggered `IDCompositionAnimation` opacity
+    /// curve and reveal the root visual (`SetOpacity(1.0)`). Caller calls `device.Commit()`.
+    pub fn trigger(
+        &mut self,
+        device: &IDCompositionDevice,
+        max_radius_px: f32,
+        stagger_s: f32,
+        ring_duration_s: f32,
+    ) -> Result<u64, String> {
+        let gen = self
+            .controller
+            .trigger(max_radius_px, stagger_s, ring_duration_s)
+            .map_err(str::to_owned)?;
+        unsafe {
+            self.root_effect
+                .SetOpacity2(1.0)
+                .map_err(|e| format!("root SetOpacity(1.0) failed: {e}"))?;
+            for (i, ring) in self.controller.rings().iter().enumerate() {
+                let anim = &self.ring_animations[i];
+                let rv = &self.ring_visuals[i];
+                let t0 = f64::from(ring.delay_s);
+                let t1 = t0 + f64::from(ring.fade_in_s);
+                let t2 = t1 + f64::from(ring.hold_s);
+                let t3 = t2 + f64::from(ring.fade_out_s);
+                let peak = ring.peak_opacity;
+                let fade_in_slope = peak / ring.fade_in_s.max(1e-4);
+                let fade_out_slope = -peak / ring.fade_out_s.max(1e-4);
+                anim.Reset()
+                    .and_then(|()| anim.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0))
+                    .and_then(|()| anim.AddCubic(t0, 0.0, fade_in_slope, 0.0, 0.0))
+                    .and_then(|()| anim.AddCubic(t1, peak, 0.0, 0.0, 0.0))
+                    .and_then(|()| anim.AddCubic(t2, peak, fade_out_slope, 0.0, 0.0))
+                    .and_then(|()| anim.End(t3, 0.0))
+                    .map_err(|e| format!("ring {i} animation curve failed: {e}"))?;
+                let eff = device
+                    .CreateEffectGroup()
+                    .map_err(|e| format!("ring {i} CreateEffectGroup failed: {e}"))?;
+                eff.SetOpacity(anim)
+                    .and_then(|()| rv.SetEffect(&eff))
+                    .map_err(|e| format!("ring {i} SetEffect failed: {e}"))?;
+            }
+        }
+        Ok(gen)
+    }
+
+    /// Instant 1-frame dissolve on `input.nack`: sets root Visual opacity to `0.0`.
+    /// Caller commits the DComp device to present the dissolve on the next VSync.
+    pub fn dissolve_on_input_nack(&mut self) -> Result<bool, String> {
+        if !self.controller.dissolve_on_input_nack() {
+            return Ok(false);
+        }
+        unsafe {
+            self.root_effect
+                .SetOpacity2(0.0)
+                .map_err(|e| format!("root dissolve SetOpacity(0.0) failed: {e}"))?;
+        }
+        Ok(true)
+    }
 }
