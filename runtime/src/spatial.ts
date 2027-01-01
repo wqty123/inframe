@@ -1,6 +1,16 @@
 import RBush from 'rbush';
 import type { BBox } from 'rbush';
 import type { PaintOp, PaintUpsertOp, Point, Rect, SceneCandidate, TimestampMs } from './types.js';
+export type {
+  LivingNode,
+  LivingNodeTier,
+  LivingNodeWire,
+  NormRect,
+  OpacityReason,
+  PinnedSpan,
+  Substrate,
+  Writability,
+} from './living-node.js';
 
 export interface SpatialObjectRelations {
   readonly insideOf?: string;

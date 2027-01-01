@@ -553,6 +553,335 @@ pub struct PaintAnchor {
     pub document_key: Option<String>,
 }
 
+// ---- #374 P-1a: LivingNode 7-field cross-substrate contract ----
+//
+// Mirrored in TypeScript: `runtime/src/living-node.ts`.
+// Does NOT add any MCP primitive (control plane remains strictly 4 tools).
+
+/// Maximum frame epoch aligned with `capture_stream::GENERATION_EPOCH_MAX`
+/// (`(1u64 << 48) - 1 = 281_474_976_710_655`), fitting losslessly in a JS safe integer.
+pub const LIVING_NODE_MAX_EPOCH: u64 = (1u64 << 48) - 1;
+
+/// Structured rejection code emitted when a node write references a stale epoch or tile hash.
+pub const E_STALE_NODE: &str = "E_STALE_NODE";
+
+const NORM_RECT_EDGE_EPSILON: f64 = 1e-5;
+
+fn deserialize_living_node_epoch<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    if value <= LIVING_NODE_MAX_EPOCH {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "living node epoch exceeds 48-bit JS safe integer limit",
+        ))
+    }
+}
+
+fn deserialize_living_node_tier<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u8::deserialize(deserializer)?;
+    if value <= 2 {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("living node tier must be 0, 1, or 2"))
+    }
+}
+
+fn deserialize_stale_node_code<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value == E_STALE_NODE {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("stale node error code must be E_STALE_NODE"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Substrate {
+    Dom,
+    Pdf,
+    Uia,
+    Dwrite,
+    Ocr,
+    Pixel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Writability {
+    Native,
+    Overlay,
+    Readonly,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OpacityReason {
+    Drm,
+    Protected,
+    Sandboxed,
+}
+
+/// Client-area normalized rectangle in `[0.0, 1.0]` (excluding DWM shadow and
+/// title bar, computed via `GetClientRect` + `ClientToScreen`).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NormRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_px: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NormRectWire {
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    x: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    y: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    w: f32,
+    #[serde(deserialize_with = "deserialize_finite_f32")]
+    h: f32,
+    #[serde(default, deserialize_with = "deserialize_optional_finite_f32")]
+    baseline: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_optional_finite_f32")]
+    font_px: Option<f32>,
+}
+
+fn validate_norm_rect(rect: &NormRect) -> Result<(), &'static str> {
+    for value in [rect.x, rect.y, rect.w, rect.h] {
+        if !value.is_finite() {
+            return Err("normRect contains a non-finite value");
+        }
+        if !(0.0..=1.0).contains(&value) {
+            return Err("normRect coordinate must be within [0.0, 1.0]");
+        }
+    }
+    if f64::from(rect.x) + f64::from(rect.w) > 1.0 + NORM_RECT_EDGE_EPSILON {
+        return Err("normRect x + w exceeds 1.0");
+    }
+    if f64::from(rect.y) + f64::from(rect.h) > 1.0 + NORM_RECT_EDGE_EPSILON {
+        return Err("normRect y + h exceeds 1.0");
+    }
+    if let Some(baseline) = rect.baseline {
+        if !baseline.is_finite() || baseline < 0.0 {
+            return Err("normRect.baseline must be finite and non-negative");
+        }
+    }
+    if let Some(font_px) = rect.font_px {
+        if !font_px.is_finite() || font_px <= 0.0 {
+            return Err("normRect.fontPx must be finite and positive");
+        }
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for NormRect {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = NormRectWire::deserialize(deserializer)?;
+        let rect = Self {
+            x: if wire.x == 0.0 { 0.0 } else { wire.x },
+            y: if wire.y == 0.0 { 0.0 } else { wire.y },
+            w: if wire.w == 0.0 { 0.0 } else { wire.w },
+            h: if wire.h == 0.0 { 0.0 } else { wire.h },
+            baseline: wire.baseline.map(|v| if v == 0.0 { 0.0 } else { v }),
+            font_px: wire.font_px,
+        };
+        validate_norm_rect(&rect).map_err(serde::de::Error::custom)?;
+        Ok(rect)
+    }
+}
+
+impl NormRect {
+    /// Convert normalized client-area coordinates to rounded physical pixels
+    /// using edge rounding to avoid 1px seams/blur at fractional DPI (e.g. 125%).
+    pub fn to_physical_rect(self, client_width: f64, client_height: f64) -> Result<Rect, &'static str> {
+        validate_norm_rect(&self)?;
+        if !client_width.is_finite() || !client_height.is_finite() || client_width <= 0.0 || client_height <= 0.0 {
+            return Err("client area dimensions must be finite and positive");
+        }
+        let left = (f64::from(self.x) * client_width).round();
+        let top = (f64::from(self.y) * client_height).round();
+        let right = ((f64::from(self.x) + f64::from(self.w)) * client_width).round();
+        let bottom = ((f64::from(self.y) + f64::from(self.h)) * client_height).round();
+        if left < f64::from(i32::MIN)
+            || top < f64::from(i32::MIN)
+            || right > f64::from(i32::MAX)
+            || bottom > f64::from(i32::MAX)
+        {
+            return Err("physical rect exceeds i32 coordinate range");
+        }
+        let x = left as i32;
+        let y = top as i32;
+        let width = (right - left).max(0.0) as i32;
+        let height = (bottom - top).max(0.0) as i32;
+        Ok(Rect { x, y, width, height })
+    }
+
+    /// Convert a physical client-area pixel rect into normalized `[0.0, 1.0]` coordinates.
+    pub fn from_physical_rect(rect: Rect, client_width: f64, client_height: f64) -> Result<Self, &'static str> {
+        if !client_width.is_finite() || !client_height.is_finite() || client_width <= 0.0 || client_height <= 0.0 {
+            return Err("client area dimensions must be finite and positive");
+        }
+        if rect.x < 0 || rect.y < 0 || rect.width < 0 || rect.height < 0 {
+            return Err("physical rect components must be non-negative");
+        }
+        let rx = f64::from(rect.x);
+        let ry = f64::from(rect.y);
+        let rw = f64::from(rect.width);
+        let rh = f64::from(rect.height);
+        if rx + rw > client_width || ry + rh > client_height {
+            return Err("physical rect exceeds client area dimensions");
+        }
+        let norm = Self {
+            x: (rx / client_width) as f32,
+            y: (ry / client_height) as f32,
+            w: (rw / client_width) as f32,
+            h: (rh / client_height) as f32,
+            baseline: None,
+            font_px: None,
+        };
+        validate_norm_rect(&norm)?;
+        Ok(norm)
+    }
+}
+
+/// W3C Web Annotation Data Model selector subset for durable re-anchoring.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedSpan {
+    pub quote_exact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub norm_fallback: Option<NormRect>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedSpanWire {
+    quote_exact: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    suffix: Option<String>,
+    #[serde(default)]
+    start_offset: Option<u64>,
+    #[serde(default)]
+    end_offset: Option<u64>,
+    #[serde(default)]
+    page_index: Option<u32>,
+    #[serde(default)]
+    norm_fallback: Option<NormRect>,
+}
+
+impl<'de> Deserialize<'de> for PinnedSpan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PinnedSpanWire::deserialize(deserializer)?;
+        if wire.quote_exact.is_empty() {
+            return Err(serde::de::Error::custom("pinnedSpan.quoteExact must be non-empty"));
+        }
+        if let (Some(start), Some(end)) = (wire.start_offset, wire.end_offset) {
+            if end < start {
+                return Err(serde::de::Error::custom("pinnedSpan.endOffset must be >= startOffset"));
+            }
+        }
+        Ok(Self {
+            quote_exact: wire.quote_exact,
+            prefix: wire.prefix,
+            suffix: wire.suffix,
+            start_offset: wire.start_offset,
+            end_offset: wire.end_offset,
+            page_index: wire.page_index,
+            norm_fallback: wire.norm_fallback,
+        })
+    }
+}
+
+/// Rust mirror of TS `LivingNodeWire` (`runtime/src/living-node.ts`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LivingNodeWire {
+    pub node_id: String,
+    #[serde(deserialize_with = "deserialize_living_node_epoch")]
+    pub epoch: u64,
+    pub substrate: Substrate,
+    pub norm_rect: NormRect,
+    pub anchor: PaintAnchor,
+    pub writable: Writability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_spans: Vec<PinnedSpan>,
+    #[serde(deserialize_with = "deserialize_living_node_tier")]
+    pub tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<OpacityReason>,
+}
+
+/// Optimistic concurrency guard carried by `paint` / `act` writes targeting a node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTargetRef {
+    pub node_id: String,
+    #[serde(deserialize_with = "deserialize_living_node_epoch")]
+    pub expected_epoch: u64,
+}
+
+/// Structured `E_STALE_NODE` error payload returned when `expectedEpoch` is stale.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleNodeErrorPayload {
+    #[serde(deserialize_with = "deserialize_stale_node_code")]
+    pub code: String,
+    pub node_id: String,
+    #[serde(deserialize_with = "deserialize_living_node_epoch")]
+    pub expected_epoch: u64,
+    #[serde(deserialize_with = "deserialize_living_node_epoch")]
+    pub current_epoch: u64,
+    pub latest_rev: u64,
+}
+
+impl StaleNodeErrorPayload {
+    pub fn new(node_id: impl Into<String>, expected_epoch: u64, current_epoch: u64, latest_rev: u64) -> Self {
+        Self {
+            code: E_STALE_NODE.to_owned(),
+            node_id: node_id.into(),
+            expected_epoch,
+            current_epoch,
+            latest_rev,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum PaintOperation {
@@ -2320,5 +2649,134 @@ mod tests {
         assert_eq!(names.len(), 4);
         let short: Vec<&str> = names.iter().map(|name| name.strip_prefix("newtype.").unwrap()).collect();
         assert_eq!(short, vec!["observe", "paint", "act", "recall"]);
+    }
+
+    #[test]
+    fn living_node_contract_round_trips_and_enforces_epoch_and_norm_rect_guards() {
+        // Must match capture_stream::GENERATION_EPOCH_MAX (48-bit JS safe integer).
+        assert_eq!(LIVING_NODE_MAX_EPOCH, crate::capture_stream::GENERATION_EPOCH_MAX);
+        assert_eq!(LIVING_NODE_MAX_EPOCH, 281_474_976_710_655);
+
+        let sample = serde_json::json!({
+            "nodeId": "uia:4242:btn-save",
+            "epoch": 42,
+            "substrate": "uia",
+            "normRect": { "x": 0.125, "y": 0.25, "w": 0.5, "h": 0.125, "baseline": 0.02, "fontPx": 14.0 },
+            "anchor": {
+                "hwnd": 4242,
+                "rect": { "x": 0.125, "y": 0.25, "width": 0.5, "height": 0.125 },
+                "coordinateSpace": "clientNormalized",
+                "scrollXRatio": 0.0,
+                "scrollYRatio": 0.25,
+                "documentKey": "doc:readme.md"
+            },
+            "writable": "overlay",
+            "pinnedSpans": [{
+                "quoteExact": "Screen Awakening",
+                "prefix": "implement ",
+                "suffix": " contract",
+                "startOffset": 10,
+                "endOffset": 26,
+                "pageIndex": 0,
+                "normFallback": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.05 }
+            }],
+            "tier": 1,
+            "opacity": "sandboxed"
+        });
+        let decoded: LivingNodeWire = serde_json::from_value(sample.clone()).expect("valid LivingNodeWire");
+        let reencoded = serde_json::to_value(&decoded).expect("serialize LivingNodeWire");
+        let redecoded: LivingNodeWire = serde_json::from_value(reencoded.clone()).expect("round-trip LivingNodeWire");
+        assert_eq!(decoded, redecoded);
+        assert_eq!(reencoded["nodeId"], "uia:4242:btn-save");
+        assert_eq!(reencoded["epoch"], 42);
+        assert_eq!(reencoded["substrate"], "uia");
+        assert_eq!(reencoded["writable"], "overlay");
+        assert_eq!(reencoded["tier"], 1);
+        assert_eq!(reencoded["opacity"], "sandboxed");
+
+        // Omitted optional fields stay absent when empty/None.
+        let minimal_json = serde_json::json!({
+            "nodeId": "ocr:1:line-0",
+            "epoch": LIVING_NODE_MAX_EPOCH,
+            "substrate": "ocr",
+            "normRect": { "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0 },
+            "anchor": { "hwnd": 1, "rect": { "x": 0.0, "y": 0.0, "width": 2560.0, "height": 1600.0 } },
+            "writable": "readonly",
+            "tier": 0
+        });
+        let minimal: LivingNodeWire = serde_json::from_value(minimal_json).unwrap();
+        let minimal_out = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_out.get("pinnedSpans").is_none());
+        assert!(minimal_out.get("opacity").is_none());
+
+        // 2560x1600 @ 125% DPI physical pixel edge rounding (zero seam across adjacent thirds).
+        let t1 = NormRect { x: 0.0, y: 0.0, w: 1.0 / 3.0, h: 0.5, baseline: None, font_px: None }
+            .to_physical_rect(2560.0, 1600.0).unwrap();
+        let t2 = NormRect { x: 1.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5, baseline: None, font_px: None }
+            .to_physical_rect(2560.0, 1600.0).unwrap();
+        let t3 = NormRect { x: 2.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5, baseline: None, font_px: None }
+            .to_physical_rect(2560.0, 1600.0).unwrap();
+        assert_eq!(t1.x + t1.width, t2.x);
+        assert_eq!(t2.x + t2.width, t3.x);
+        assert_eq!(t3.x + t3.width, 2560);
+        let phys = Rect { x: 320, y: 200, width: 640, height: 400 };
+        let norm = NormRect::from_physical_rect(phys, 2560.0, 1600.0).unwrap();
+        assert_eq!(norm.to_physical_rect(2560.0, 1600.0).unwrap(), phys);
+
+        // Reject NaN/Infinity-narrowed floats (1e39 -> inf in f32), OOB coords, bad enums/epochs/tiers.
+        for bad_rect in [
+            serde_json::json!({ "x": 1e39, "y": 0.0, "w": 0.1, "h": 0.1 }),
+            serde_json::json!({ "x": -0.01, "y": 0.0, "w": 0.1, "h": 0.1 }),
+            serde_json::json!({ "x": 0.6, "y": 0.0, "w": 0.5, "h": 0.1 }),
+            serde_json::json!({ "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1, "baseline": -1.0 }),
+            serde_json::json!({ "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1, "fontPx": 0.0 }),
+            serde_json::json!({ "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1, "fontPx": 1e39 }),
+        ] {
+            assert!(serde_json::from_value::<NormRect>(bad_rect).is_err());
+        }
+        assert!(serde_json::from_value::<NormRect>(serde_json::json!({
+            "x": "NaN", "y": 0.0, "w": 0.1, "h": 0.1
+        })).is_err());
+        assert!(NormRect { x: f32::NAN, y: 0.0, w: 0.1, h: 0.1, baseline: None, font_px: None }
+            .to_physical_rect(2560.0, 1600.0).is_err());
+        assert!(NormRect { x: f32::INFINITY, y: 0.0, w: 0.1, h: 0.1, baseline: None, font_px: None }
+            .to_physical_rect(2560.0, 1600.0).is_err());
+
+        let mut bad_epoch = sample.clone();
+        bad_epoch["epoch"] = serde_json::json!(LIVING_NODE_MAX_EPOCH + 1);
+        assert!(serde_json::from_value::<LivingNodeWire>(bad_epoch).is_err());
+
+        let mut bad_tier = sample.clone();
+        bad_tier["tier"] = serde_json::json!(3);
+        assert!(serde_json::from_value::<LivingNodeWire>(bad_tier).is_err());
+
+        assert!(serde_json::from_value::<PinnedSpan>(serde_json::json!({ "quoteExact": "" })).is_err());
+        assert!(serde_json::from_value::<PinnedSpan>(serde_json::json!({
+            "quoteExact": "abc", "startOffset": 10, "endOffset": 5
+        })).is_err());
+
+        // NodeTargetRef & StaleNodeErrorPayload.
+        let target: NodeTargetRef = serde_json::from_value(serde_json::json!({
+            "nodeId": "uia:4242:btn-save",
+            "expectedEpoch": 42
+        })).unwrap();
+        assert_eq!(target.expected_epoch, 42);
+        assert!(serde_json::from_value::<NodeTargetRef>(serde_json::json!({
+            "nodeId": "uia:4242:btn-save",
+            "expectedEpoch": LIVING_NODE_MAX_EPOCH + 1
+        })).is_err());
+
+        let stale = StaleNodeErrorPayload::new("uia:4242:btn-save", 3, 5, 12);
+        let stale_json = serde_json::to_value(&stale).unwrap();
+        assert_eq!(stale_json["code"], E_STALE_NODE);
+        let stale_rt: StaleNodeErrorPayload = serde_json::from_value(stale_json).unwrap();
+        assert_eq!(stale_rt, stale);
+        assert!(serde_json::from_value::<StaleNodeErrorPayload>(serde_json::json!({
+            "code": "OTHER",
+            "nodeId": "n",
+            "expectedEpoch": 1,
+            "currentEpoch": 2,
+            "latestRev": 3
+        })).is_err());
     }
 }
