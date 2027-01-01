@@ -498,6 +498,7 @@ mod platform {
             let mut saw_even = false;
             let mut last_before = 0u32;
             let mut last_after = 0u32;
+            let mut bytes = vec![0u8; self.size];
             for _ in 0..attempts {
                 let before = self.seqlock_load(Ordering::Acquire);
                 last_before = before;
@@ -506,7 +507,6 @@ mod platform {
                     continue;
                 }
                 saw_even = true;
-                let mut bytes = vec![0u8; self.size];
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.view.Value.cast::<u8>(),

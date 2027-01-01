@@ -3123,14 +3123,14 @@ export class NewtypeRuntime {
     // envelope (spotlight rings + untrustedScreenContent + overlays + workspaces + diffs) to
     // SPOTLIGHT_DEFAULT_TOKEN_BUDGET (400) so untrustedScreenContent can never blow a default
     // observe past 400 tokens, while preserving explicit caller opt-ins (fileAnchor,
-    // developerAnnotation, placementHints, workingState), active policy/consistency lens
-    // annotations, and live user interaction uiEvents.
+    // developerAnnotation, placementHints, workingState) and active policy/consistency lens
+    // annotations.
     let finalResult: Record<string, unknown>;
     if (req.tokenBudget !== undefined) {
       finalResult = clampObserveEnvelopeToBudget(result, req.tokenBudget);
     } else if (viewMode === 'spotlight') {
       const preservedOptIns: Record<string, unknown> = {};
-      for (const optKey of ['fileAnchor', 'developerAnnotation', 'placementHints', 'workingState', 'uiEvents'] as const) {
+      for (const optKey of ['fileAnchor', 'developerAnnotation', 'placementHints', 'workingState'] as const) {
         if (optKey in result && result[optKey] !== undefined) {
           preservedOptIns[optKey] = result[optKey];
         }
