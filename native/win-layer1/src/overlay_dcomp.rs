@@ -1846,6 +1846,8 @@ pub struct DcompPipeline {
     /// rendered once into a small standalone swapchain mounted here, and the breathing
     /// pulse is a GPU-side sinusoidal opacity animation — zero CPU repaints per breath.
     glint_visual: Option<IDCompositionVisual>,
+    /// #374 P-3: 4-6 concentric ring-band DComp Visuals with staggered opacity animations.
+    awakening_wave: Option<DcompAwakeningWave>,
     /// Held so the compositor animation stays alive even though Rust never reads it.
     #[allow(dead_code)]
     glint_animation: Option<IDCompositionAnimation>,
@@ -2183,6 +2185,7 @@ impl DcompPipeline {
             dxgi_factory: factory,
             d3d_unknown,
             glint_visual,
+            awakening_wave: None,
             glint_animation,
             glint_swapchain: None,
             glint_frame_latency: None,
@@ -2209,6 +2212,45 @@ impl DcompPipeline {
     /// Mark the compositor tree dirty; the single device.Commit() happens at frame end.
     fn mark_commit_pending(&mut self) {
         self.commit_pending = true;
+    }
+
+    /// #374 P-3 production wiring: lazily allocate 4-6 concentric ring-band DComp
+    /// Visuals and trigger staggered `IDCompositionAnimation` opacity curves.
+    pub fn trigger_awakening_wave(
+        &mut self,
+        max_radius_px: f32,
+        stagger_s: f32,
+        ring_duration_s: f32,
+    ) -> Result<u64, String> {
+        if self.awakening_wave.is_none() {
+            let wave = DcompAwakeningWave::new(&self.device, AWAKENING_DEFAULT_RINGS)?;
+            unsafe {
+                self.visual
+                    .AddVisual(&wave.root_visual, true, self.l1_visual.as_ref())
+                    .map_err(|e| format!("AddVisual(awakening_wave) failed: {e}"))?;
+            }
+            self.awakening_wave = Some(wave);
+        }
+        let gen = self
+            .awakening_wave
+            .as_mut()
+            .expect("awakening wave initialized")
+            .trigger(&self.device, max_radius_px, stagger_s, ring_duration_s)?;
+        self.mark_commit_pending();
+        Ok(gen)
+    }
+
+    /// #374 P-3 production wiring: snap awakening root Visual opacity to 0.0 for
+    /// 1-frame dissolve on physical `input.nack` preemption.
+    pub fn dissolve_awakening_on_input_nack(&mut self) -> Result<bool, String> {
+        let Some(wave) = self.awakening_wave.as_mut() else {
+            return Ok(false);
+        };
+        let dissolved = wave.dissolve_on_input_nack()?;
+        if dissolved {
+            self.mark_commit_pending();
+        }
+        Ok(dissolved)
     }
 
     /// Flush the one deferred DirectComposition commit for this frame. Returns false

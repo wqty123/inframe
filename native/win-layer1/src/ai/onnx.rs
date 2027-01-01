@@ -181,11 +181,17 @@ impl OnnxRuntimeHost {
 }
 
 fn onnx_intra_threads() -> usize {
+    let cap = recommended_ort_intra_op_threads(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4),
+    );
     std::env::var("NEWTYPE_ONNX_INTRA_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|threads| *threads > 0)
         .unwrap_or(2)
+        .min(cap)
 }
 
 /// Build a session from `model_path`, optionally serializing ORT's optimized graph

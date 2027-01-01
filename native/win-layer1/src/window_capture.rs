@@ -420,11 +420,14 @@ mod platform {
     struct WindowCaptureHandler {
         state: Arc<WindowCaptureState>,
         pool: super::FrameBufferPool,
+        tile_field: crate::tile_field::TileField,
     }
 
     pub struct WindowCaptureState {
         pub latest: Mutex<Option<WindowFrame>>,
         pub frame_seq: AtomicU64,
+        /// #374 P-2: split staging readback vs CPU tile stats/hash timings from latest frame.
+        pub last_tile_timings: Mutex<Option<crate::tile_field::TileUpdateTimings>>,
     }
 
     impl GraphicsCaptureApiHandler for WindowCaptureHandler {
@@ -435,6 +438,7 @@ mod platform {
             Ok(Self {
                 state: ctx.flags,
                 pool: super::FrameBufferPool::new(),
+                tile_field: crate::tile_field::TileField::new(0, 0),
             })
         }
 
@@ -504,6 +508,7 @@ mod platform {
                     // D3D row pitch (issue #93). `as_nopadding_buffer` compacted
                     // a padded frame into a temporary Vec and `to_vec` copied it
                     // a second time.
+                    let readback_start = std::time::Instant::now();
                     let copied = match frame.buffer() {
                         Ok(mut buffer) => {
                             let row_pitch = buffer.row_pitch() as usize;
@@ -518,16 +523,18 @@ mod platform {
                         }
                         Err(_) => false,
                     };
+                    let staging_readback_us = readback_start.elapsed().as_micros() as u64;
                     if !copied {
                         // Keep the previous published frame intact; invalidate
                         // so the next frame does a full copy.
                         self.pool.invalidate();
                         return Ok(());
                     }
-                    self.publish_frame(slot, width, height);
+                    self.publish_frame(slot, width, height, &[], staging_readback_us);
                 }
                 super::CopyPlan::Rects(rects) => {
                     let slot = self.pool.acquire_for_rects(width, height);
+                    let readback_start = std::time::Instant::now();
                     let mut copied = true;
                     for rect in &rects {
                         match frame.buffer_crop(
@@ -557,11 +564,13 @@ mod platform {
                             }
                         }
                     }
+                    let staging_readback_us = readback_start.elapsed().as_micros() as u64;
                     if !copied {
                         self.pool.invalidate();
                         return Ok(());
                     }
-                    self.publish_frame(slot, width, height);
+                    let dirty_slice = dirty.as_deref().unwrap_or(&[]);
+                    self.publish_frame(slot, width, height, dirty_slice, staging_readback_us);
                 }
             }
             Ok(())
@@ -569,18 +578,38 @@ mod platform {
     }
 
     impl WindowCaptureHandler {
-        /// Bump `frame_seq`, publish the acquired slot, and swap the latest
-        /// frame under the lock in one place (full and per-rect paths).
-        fn publish_frame(&mut self, slot: usize, width: u32, height: u32) {
+        /// Bump `frame_seq`, update T0 `TileField` with split readback/CPU timings,
+        /// publish the acquired slot, and swap the latest frame under the lock.
+        fn publish_frame(
+            &mut self,
+            slot: usize,
+            width: u32,
+            height: u32,
+            dirty_rects: &[super::DirtyRect],
+            staging_readback_us: u64,
+        ) {
             let seq = self.state.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let now_ms = crate::overlay::now_ms();
             let bgra = self.pool.publish(slot);
+            self.tile_field.resize(width, height);
+            let timings = self.tile_field.update_bgra_frame(
+                bgra.as_ref(),
+                (width as usize).saturating_mul(4),
+                dirty_rects,
+                staging_readback_us,
+                false,
+                now_ms,
+            );
+            if let Ok(mut last_t) = self.state.last_tile_timings.lock() {
+                *last_t = Some(timings);
+            }
             if let Ok(mut latest) = self.state.latest.lock() {
                 *latest = Some(WindowFrame {
                     width,
                     height,
                     bgra,
                     frame_seq: seq,
-                    captured_at_ms: crate::overlay::now_ms(),
+                    captured_at_ms: now_ms,
                 });
             }
         }
@@ -630,6 +659,7 @@ mod platform {
         let state = Arc::new(WindowCaptureState {
             latest: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
+            last_tile_timings: Mutex::new(None),
         });
         let settings = Settings::new(
             window,
