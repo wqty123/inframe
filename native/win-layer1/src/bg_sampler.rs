@@ -599,4 +599,516 @@ mod tests {
         assert!(large.alpha <= body.alpha);
         assert!(large.meets_target && body.meets_target);
     }
+
+    #[test]
+    fn p4_clean_backdrop_solid_median_trims_2px_aa_halo() {
+        let w = 64u32;
+        let h = 64u32;
+        let stride = (w * 4) as usize;
+        // Pure warm paper background (RGB 246, 244, 238).
+        let mut bgra = vec![0u8; stride * h as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 238; px[1] = 244; px[2] = 246; px[3] = 255;
+        }
+        // Contaminate target bbox [20..44, 20..44] + 1px AA halo around it.
+        for y in 19..45 {
+            for x in 19..45 {
+                let off = y * stride + x * 4;
+                bgra[off] = 10; bgra[off + 1] = 10; bgra[off + 2] = 10;
+            }
+        }
+        let res = synthesize_clean_backdrop(&bgra, w, h, stride, (20, 20, 24, 24), false).unwrap();
+        assert_eq!(res.method, BackdropMethod::SolidMedian);
+        assert_eq!(res.rmse_255, 0.0);
+        assert_eq!(res.inlier_rate, 1.0);
+        assert_eq!(&res.patch_bgra[0..4], &[238, 244, 246, 255]);
+    }
+
+    #[test]
+    fn p4_clean_backdrop_plane_fit_reconstructs_linear_gradient() {
+        let w = 80u32;
+        let h = 80u32;
+        let stride = (w * 4) as usize;
+        let mut bgra = vec![0u8; stride * h as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                let r = (40.0 + x as f32 * 2.0) as u8;
+                let g = (80.0 + y as f32 * 1.5) as u8;
+                let b = (200.0 - x as f32 * 1.0) as u8;
+                bgra[off] = b; bgra[off + 1] = g; bgra[off + 2] = r; bgra[off + 3] = 255;
+            }
+        }
+        let res = synthesize_clean_backdrop(&bgra, w, h, stride, (24, 24, 32, 32), false).unwrap();
+        assert_eq!(res.method, BackdropMethod::LinearPlane);
+        assert!(res.rmse_255 < BACKDROP_PLANE_RMSE_MAX_255);
+        assert!(res.inlier_rate > BACKDROP_PLANE_INLIER_MIN);
+        // Check center pixel (40, 40) -> local (16, 16)
+        let center_off = (16 * 32 + 16) * 4;
+        assert!(res.patch_bgra[center_off + 2].abs_diff(120) <= 1);
+        assert!(res.patch_bgra[center_off + 1].abs_diff(140) <= 1);
+        assert!(res.patch_bgra[center_off].abs_diff(160) <= 1);
+    }
+
+    #[test]
+    fn p4_clean_backdrop_periodic_texture_and_ghost_fallback_no_lama() {
+        let w = 96u32;
+        let h = 96u32;
+        let stride = (w * 4) as usize;
+        // Checkerboard with exact period 16px (8px bright, 8px dark).
+        let mut tex = vec![0u8; stride * h as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                let v = if ((x / 8) + (y / 8)) % 2 == 0 { 220u8 } else { 120u8 };
+                tex[off] = v; tex[off + 1] = v; tex[off + 2] = v; tex[off + 3] = 255;
+            }
+        }
+        // When T0 did NOT flag texture, falls back cleanly to GhostSlotFallback (no LaMa).
+        let non_tex = synthesize_clean_backdrop(&tex, w, h, stride, (32, 32, 24, 24), false).unwrap();
+        assert_eq!(non_tex.method, BackdropMethod::GhostSlotFallback);
+        assert!(non_tex.patch_bgra.is_empty());
+
+        // When T0 flagged texture, detects period 16 and synthesizes periodic patch.
+        let syn = synthesize_clean_backdrop(&tex, w, h, stride, (32, 32, 24, 24), true).unwrap();
+        assert_eq!(syn.method, BackdropMethod::PeriodicTexture);
+        assert!(syn.autocorr_peak >= BACKDROP_TEXTURE_AUTOCORR_MIN);
+        assert!(syn.period_px.is_some());
+        assert_eq!(syn.patch_bgra.len(), 24 * 24 * 4);
+    }
+}
+
+// ---- #374 P-4: v1 Clean Backdrop Synthesis (no LaMa) ----
+//
+// Supports only two deterministic CPU paths before falling back explicitly to a
+// frosted/dimmed dashed ghost slot:
+// 1) Solid median / least-squares RGB plane fit (target <1 ms CPU, 待实测).
+// 2) Periodic texture synthesis via normalized autocorrelation (target 5-80 ms
+//    CPU, 待实测; aborts at 80 ms budget or peak < 0.55).
+
+use std::time::Instant;
+
+/// Outer sampling ring width (px) around target bbox.
+pub const BACKDROP_RING_OUTER_PX: u32 = 8;
+/// Inner halo trim (px) excluded to reject AA / ClearType text fringe.
+pub const BACKDROP_RING_TRIM_PX: u32 = 2;
+/// Max channel IQR below which background is treated as flat solid color.
+pub const BACKDROP_FLAT_IQR_THRESHOLD: u8 = 4;
+/// Normalized residual ceiling for RGB plane fit (`RMSE < 6/255`).
+pub const BACKDROP_PLANE_RMSE_MAX_255: f32 = 6.0;
+/// Required inlier fraction (`> 80%`) for RGB plane fit acceptance.
+pub const BACKDROP_PLANE_INLIER_MIN: f32 = 0.80;
+/// Minimum autocorrelation peak (`>= 0.55`) to accept periodic texture synthesis.
+pub const BACKDROP_TEXTURE_AUTOCORR_MIN: f32 = 0.55;
+/// Search bounds for dominant texture period `(Px, Py)` in pixels.
+pub const BACKDROP_TEXTURE_MIN_PERIOD_PX: u32 = 8;
+pub const BACKDROP_TEXTURE_MAX_PERIOD_PX: u32 = 128;
+/// Linear edge feathering width (px) for synthesized texture patches.
+pub const BACKDROP_TEXTURE_FEATHER_PX: u32 = 4;
+/// Hard CPU budget (ms) for periodic texture synthesis before fallback.
+pub const BACKDROP_TEXTURE_BUDGET_MS: u64 = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMethod {
+    SolidMedian,
+    LinearPlane,
+    PeriodicTexture,
+    /// Explicit v1 fallback (frosted/dimmed + dashed outline placeholder; no LaMa).
+    GhostSlotFallback,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanBackdropResult {
+    pub method: BackdropMethod,
+    pub width: u32,
+    pub height: u32,
+    /// Synthesized BGRA patch (`width * height * 4`), empty on `GhostSlotFallback`.
+    pub patch_bgra: Vec<u8>,
+    /// Plane-fit normalized residual on `0..=255` scale (0 for solid median).
+    pub rmse_255: f32,
+    /// Fraction of ring samples within `6/255` residual.
+    pub inlier_rate: f32,
+    /// Detected texture period `(px, py)` when `method == PeriodicTexture`.
+    pub period_px: Option<(u32, u32)>,
+    /// Peak normalized autocorrelation score `[0, 1]`.
+    pub autocorr_peak: f32,
+    pub elapsed_us: u64,
+}
+
+struct RingSample {
+    x: f64,
+    y: f64,
+    rgb: [u8; 3],
+}
+
+fn channel_iqr(mut vals: Vec<u8>) -> u8 {
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    let q1 = vals[vals.len() / 4];
+    let q3 = vals[(vals.len() * 3) / 4];
+    q3.saturating_sub(q1)
+}
+
+fn channel_median(mut vals: Vec<u8>) -> u8 {
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+/// Solve 3x3 symmetric linear system `A * [a, b, c]^T = rhs` via Gaussian elimination.
+fn solve_3x3(mut a: [[f64; 3]; 3], mut rhs: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for row in (col + 1)..3 {
+            let v = a[row][col].abs();
+            if v > best {
+                best = v;
+                pivot = row;
+            }
+        }
+        if best < 1e-9 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            rhs.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag;
+            for k in col..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            rhs[row] -= factor * rhs[col];
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for row in (0..3).rev() {
+        let mut sum = rhs[row];
+        for k in (row + 1)..3 {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+    }
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+fn fit_channel_plane(samples: &[RingSample], ch: usize) -> Option<[f64; 3]> {
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut sx = 0.0;
+    let mut syy = 0.0;
+    let mut sy = 0.0;
+    let sn = samples.len() as f64;
+    let mut sxz = 0.0;
+    let mut syz = 0.0;
+    let mut sz = 0.0;
+    for s in samples {
+        let z = f64::from(s.rgb[ch]);
+        sxx += s.x * s.x;
+        sxy += s.x * s.y;
+        sx += s.x;
+        syy += s.y * s.y;
+        sy += s.y;
+        sxz += s.x * z;
+        syz += s.y * z;
+        sz += z;
+    }
+    let mat = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, sn]];
+    solve_3x3(mat, [sxz, syz, sz])
+}
+
+/// Find dominant 1D autocorrelation period in `[min_p, max_p]` for a grayscale patch.
+fn best_1d_period(gray: &[f32], w: usize, h: usize, along_x: bool) -> (u32, f32) {
+    if w == 0 || h == 0 {
+        return (0, 0.0);
+    }
+    let mean: f32 = gray.iter().sum::<f32>() / gray.len() as f32;
+    let var: f32 = gray.iter().map(|&v| (v - mean) * (v - mean)).sum();
+    if var < 1e-3 {
+        return (0, 0.0);
+    }
+    let max_dim = if along_x { w } else { h };
+    let max_p = (BACKDROP_TEXTURE_MAX_PERIOD_PX as usize).min(max_dim / 2);
+    let min_p = BACKDROP_TEXTURE_MIN_PERIOD_PX as usize;
+    if max_p < min_p {
+        return (0, 0.0);
+    }
+    let mut best_p = 0u32;
+    let mut best_score = 0.0f32;
+    for p in min_p..=max_p {
+        let mut acc = 0.0f32;
+        let mut norm_a = 0.0f32;
+        let mut norm_b = 0.0f32;
+        if along_x {
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..(w - p) {
+                    let a = gray[row + x] - mean;
+                    let b = gray[row + x + p] - mean;
+                    acc += a * b;
+                    norm_a += a * a;
+                    norm_b += b * b;
+                }
+            }
+        } else {
+            for y in 0..(h - p) {
+                let row_a = y * w;
+                let row_b = (y + p) * w;
+                for x in 0..w {
+                    let a = gray[row_a + x] - mean;
+                    let b = gray[row_b + x] - mean;
+                    acc += a * b;
+                    norm_a += a * a;
+                    norm_b += b * b;
+                }
+            }
+        }
+        let denom = (norm_a * norm_b).sqrt();
+        if denom > 1e-6 {
+            let score = acc / denom;
+            if score > best_score {
+                best_score = score;
+                best_p = p as u32;
+            }
+        }
+    }
+    (best_p, best_score)
+}
+
+/// Synthesize a v1 clean backdrop patch for `bbox = (x, y, bw, bh)` without `LaMa`.
+/// Falls back cleanly to `BackdropMethod::GhostSlotFallback` whenever fitting gates fail.
+pub fn synthesize_clean_backdrop(
+    bgra: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    stride_bytes: usize,
+    bbox: (u32, u32, u32, u32),
+    is_texture_tile: bool,
+) -> Option<CleanBackdropResult> {
+    let start = Instant::now();
+    let (bx, by, bw, bh) = bbox;
+    if frame_w == 0 || frame_h == 0 || bw == 0 || bh == 0 {
+        return None;
+    }
+    if stride_bytes < (frame_w as usize).saturating_mul(4)
+        || bgra.len() < stride_bytes.saturating_mul(frame_h as usize)
+    {
+        return None;
+    }
+    if bx.saturating_add(bw) > frame_w || by.saturating_add(bh) > frame_h {
+        return None;
+    }
+
+    // 1. Gather outer +8px sampling ring excluding inner 2px AA/text halo.
+    let ox0 = bx.saturating_sub(BACKDROP_RING_OUTER_PX);
+    let oy0 = by.saturating_sub(BACKDROP_RING_OUTER_PX);
+    let ox1 = bx.saturating_add(bw).saturating_add(BACKDROP_RING_OUTER_PX).min(frame_w);
+    let oy1 = by.saturating_add(bh).saturating_add(BACKDROP_RING_OUTER_PX).min(frame_h);
+    let tx0 = bx.saturating_sub(BACKDROP_RING_TRIM_PX);
+    let ty0 = by.saturating_sub(BACKDROP_RING_TRIM_PX);
+    let tx1 = bx.saturating_add(bw).saturating_add(BACKDROP_RING_TRIM_PX).min(frame_w);
+    let ty1 = by.saturating_add(bh).saturating_add(BACKDROP_RING_TRIM_PX).min(frame_h);
+
+    let mut samples = Vec::new();
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in oy0..oy1 {
+        let row_off = (y as usize) * stride_bytes;
+        for x in ox0..ox1 {
+            if x >= tx0 && x < tx1 && y >= ty0 && y < ty1 {
+                continue;
+            }
+            let off = row_off + (x as usize) * 4;
+            let b = bgra[off];
+            let g = bgra[off + 1];
+            let r = bgra[off + 2];
+            samples.push(RingSample {
+                x: x as f64 - bx as f64,
+                y: y as f64 - by as f64,
+                rgb: [r, g, b],
+            });
+            rs.push(r);
+            gs.push(g);
+            bs.push(b);
+        }
+    }
+
+    if samples.len() < 8 {
+        return Some(CleanBackdropResult {
+            method: BackdropMethod::GhostSlotFallback,
+            width: bw,
+            height: bh,
+            patch_bgra: Vec::new(),
+            rmse_255: 0.0,
+            inlier_rate: 0.0,
+            period_px: None,
+            autocorr_peak: 0.0,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
+
+    // 2. Solid flat color check via IQR.
+    let max_iqr = channel_iqr(rs.clone())
+        .max(channel_iqr(gs.clone()))
+        .max(channel_iqr(bs.clone()));
+    if max_iqr <= BACKDROP_FLAT_IQR_THRESHOLD {
+        let mr = channel_median(rs);
+        let mg = channel_median(gs);
+        let mb = channel_median(bs);
+        let mut patch = vec![0u8; (bw as usize) * (bh as usize) * 4];
+        for px in patch.chunks_exact_mut(4) {
+            px[0] = mb;
+            px[1] = mg;
+            px[2] = mr;
+            px[3] = 255;
+        }
+        return Some(CleanBackdropResult {
+            method: BackdropMethod::SolidMedian,
+            width: bw,
+            height: bh,
+            patch_bgra: patch,
+            rmse_255: 0.0,
+            inlier_rate: 1.0,
+            period_px: None,
+            autocorr_peak: 0.0,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        });
+    }
+
+    // 3. Least-squares RGB plane fit (`RMSE < 6/255` and inlier `> 80%`).
+    if let (Some(pr), Some(pg), Some(pb)) = (
+        fit_channel_plane(&samples, 0),
+        fit_channel_plane(&samples, 1),
+        fit_channel_plane(&samples, 2),
+    ) {
+        let mut sq_err = 0.0f64;
+        let mut inliers = 0usize;
+        for s in &samples {
+            let er = pr[0] * s.x + pr[1] * s.y + pr[2] - f64::from(s.rgb[0]);
+            let eg = pg[0] * s.x + pg[1] * s.y + pg[2] - f64::from(s.rgb[1]);
+            let eb = pb[0] * s.x + pb[1] * s.y + pb[2] - f64::from(s.rgb[2]);
+            sq_err += (er * er + eg * eg + eb * eb) / 3.0;
+            if er.abs().max(eg.abs()).max(eb.abs()) <= f64::from(BACKDROP_PLANE_RMSE_MAX_255) {
+                inliers += 1;
+            }
+        }
+        let rmse = (sq_err / samples.len() as f64).sqrt() as f32;
+        let inlier_rate = inliers as f32 / samples.len() as f32;
+        if rmse < BACKDROP_PLANE_RMSE_MAX_255 && inlier_rate > BACKDROP_PLANE_INLIER_MIN {
+            let mut patch = vec![0u8; (bw as usize) * (bh as usize) * 4];
+            for y in 0..bh {
+                for x in 0..bw {
+                    let fx = x as f64;
+                    let fy = y as f64;
+                    let r = (pr[0] * fx + pr[1] * fy + pr[2]).round().clamp(0.0, 255.0) as u8;
+                    let g = (pg[0] * fx + pg[1] * fy + pg[2]).round().clamp(0.0, 255.0) as u8;
+                    let b = (pb[0] * fx + pb[1] * fy + pb[2]).round().clamp(0.0, 255.0) as u8;
+                    let off = ((y as usize) * (bw as usize) + (x as usize)) * 4;
+                    patch[off] = b;
+                    patch[off + 1] = g;
+                    patch[off + 2] = r;
+                    patch[off + 3] = 255;
+                }
+            }
+            return Some(CleanBackdropResult {
+                method: BackdropMethod::LinearPlane,
+                width: bw,
+                height: bh,
+                patch_bgra: patch,
+                rmse_255: rmse,
+                inlier_rate,
+                period_px: None,
+                autocorr_peak: 0.0,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+    }
+
+    // 4. Periodic texture synthesis (ONLY when T0 classified tile as `texture`).
+    if is_texture_tile && start.elapsed().as_millis() as u64 <= BACKDROP_TEXTURE_BUDGET_MS {
+        let tw = frame_w as usize;
+        let th = frame_h as usize;
+        let mut gray = vec![0.0f32; tw * th];
+        for y in 0..th {
+            let row = y * stride_bytes;
+            for x in 0..tw {
+                let off = row + x * 4;
+                gray[y * tw + x] = 0.114 * f32::from(bgra[off])
+                    + 0.587 * f32::from(bgra[off + 1])
+                    + 0.299 * f32::from(bgra[off + 2]);
+            }
+        }
+        let (px, sx) = best_1d_period(&gray, tw, th, true);
+        let (py, sy) = best_1d_period(&gray, tw, th, false);
+        let peak = sx.max(sy);
+        if peak >= BACKDROP_TEXTURE_AUTOCORR_MIN
+            && px > 0
+            && py > 0
+            && (start.elapsed().as_millis() as u64) <= BACKDROP_TEXTURE_BUDGET_MS
+        {
+            let mut patch = vec![0u8; (bw as usize) * (bh as usize) * 4];
+            let feather = BACKDROP_TEXTURE_FEATHER_PX;
+            for y in 0..bh {
+                for x in 0..bw {
+                    // Phase-aligned tile lookup from outside target bbox.
+                    let mut src_x = (bx + x) % px;
+                    let mut src_y = (by + y) % py;
+                    if src_x >= frame_w {
+                        src_x = 0;
+                    }
+                    if src_y >= frame_h {
+                        src_y = 0;
+                    }
+                    let src_off = (src_y as usize) * stride_bytes + (src_x as usize) * 4;
+                    let dst_off = ((y as usize) * (bw as usize) + (x as usize)) * 4;
+                    // Linear 4px edge alpha feathering.
+                    let edge_dist = x.min(y).min(bw - 1 - x).min(bh - 1 - y);
+                    let alpha = if edge_dist < feather {
+                        ((edge_dist + 1) as f32 / (feather + 1) as f32 * 255.0).round() as u8
+                    } else {
+                        255
+                    };
+                    patch[dst_off] = bgra[src_off];
+                    patch[dst_off + 1] = bgra[src_off + 1];
+                    patch[dst_off + 2] = bgra[src_off + 2];
+                    patch[dst_off + 3] = alpha;
+                }
+            }
+            return Some(CleanBackdropResult {
+                method: BackdropMethod::PeriodicTexture,
+                width: bw,
+                height: bh,
+                patch_bgra: patch,
+                rmse_255: 0.0,
+                inlier_rate: 1.0,
+                period_px: Some((px, py)),
+                autocorr_peak: peak,
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
+        }
+    }
+
+    // 5. Explicit v1 fallback (frosted/dimmed dashed ghost slot; no LaMa).
+    Some(CleanBackdropResult {
+        method: BackdropMethod::GhostSlotFallback,
+        width: bw,
+        height: bh,
+        patch_bgra: Vec::new(),
+        rmse_255: 0.0,
+        inlier_rate: 0.0,
+        period_px: None,
+        autocorr_peak: 0.0,
+        elapsed_us: start.elapsed().as_micros() as u64,
+    })
 }
