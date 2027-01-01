@@ -1124,6 +1124,19 @@ export interface RecallQuery {
 /** Marching Squares contour returned by native segmentation (issue #89 P2.3).
  * `points` is a flat even-length `[x0,y0,x1,y1,...]` screen-space vertex list;
  * `areaPixels` is the contour area in physical pixels. */
+export type {
+  LivingNode,
+  LivingNodeTier,
+  LivingNodeWire,
+  NodeTargetRef,
+  NormRect,
+  OpacityReason,
+  PinnedSpan,
+  StaleNodeErrorPayload,
+  Substrate,
+  Writability,
+} from './living-node.js';
+
 export interface MaskContour {
   readonly points: readonly number[];
   readonly areaPixels: number;

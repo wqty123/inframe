@@ -129,3 +129,5 @@ export * from './ambient-typing-wire.js';
 export * from './window-thousandths.js';
 /** #114 / Refs #373: <300-token structured Working State Kernel. */
 export * from './working-state-kernel.js';
+/** #374 P-1a: LivingNode 7-field contract, Client Area [0,1] rounding, and E_STALE_NODE types. */
+export * from './living-node.js';
