@@ -2,7 +2,7 @@ import './env-compat.js';
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server as NodeHttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import { McpServer, createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
+import { McpServer, createMcpHandler, preloadSchemas, type McpHttpHandler } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
@@ -2950,6 +2950,90 @@ export function createNewtypeMcpServer(
   return server;
 }
 
+const MCP_JSON_SCHEMA_PARAMS = { target: 'draft-2020-12' } as const;
+
+function warmStandardJsonSchema(schema: unknown, io: 'input' | 'output'): void {
+  try {
+    const std = (schema as { readonly '~standard'?: { readonly jsonSchema?: Record<string, ((params?: unknown) => unknown) | undefined> } } | undefined)?.['~standard'];
+    const derive = std?.jsonSchema?.[io];
+    if (typeof derive === 'function') derive(MCP_JSON_SCHEMA_PARAMS);
+  } catch {
+    // Prewarm is advisory only: it must never break server startup.
+  }
+}
+
+async function warmStandardSchemaValidate(schema: unknown, value: unknown): Promise<void> {
+  try {
+    const validate = (schema as { readonly '~standard'?: { readonly validate?: (input: unknown) => unknown } } | undefined)?.['~standard']?.validate;
+    if (typeof validate === 'function') await validate(value);
+  } catch {
+    // Validation mismatch here is irrelevant: this is a best-effort JIT warm-up.
+  }
+}
+
+/**
+ * #374 MCP latency: stateless HTTP builds a fresh McpServer per request. The zod
+ * -> JSON Schema conversions and SDK wire schemas are process-wide memoized pure
+ * caches; warm them (plus one throwaway runtime observe/recall path) before the
+ * listener returns so the first initialize/tools/list/newtype.observe after
+ * 'listening' does not pay the lazy setup charged to the first real request.
+ * Best-effort only: warm-up failures never block or alter server startup.
+ */
+export async function prewarmNewtypeMcpPaths(
+  runtime: NewtypeRuntime,
+  options: NewtypeMcpServerOptions = {},
+): Promise<void> {
+  try { preloadSchemas(); } catch { /* prewarm is best-effort */ }
+  try {
+    const warmServer = createNewtypeMcpServer(runtime, options);
+    const tools = (warmServer as unknown as {
+      _registeredTools?: Record<string, { inputSchema?: unknown; outputSchema?: unknown }>;
+    })._registeredTools ?? {};
+    for (const tool of Object.values(tools)) {
+      warmStandardJsonSchema(tool.inputSchema, 'input');
+      warmStandardJsonSchema(tool.outputSchema, 'output');
+    }
+  } catch { /* prewarm is best-effort */ }
+  const warm = new NewtypeRuntime();
+  try {
+    await warm.start();
+    const warmObserve = warm.observe({});
+    warm.observe({});
+    const warmRecall = { entries: [...warm.recall({ limit: 1 })] };
+    jsonToolResult(warmObserve as unknown as Record<string, unknown>);
+    await warmStandardSchemaValidate(observeInputSchema, {});
+    await warmStandardSchemaValidate(observeOutputSchema, warmObserve);
+    await warmStandardSchemaValidate(recallInputSchema, {});
+    await warmStandardSchemaValidate(recallOutputSchema, warmRecall);
+  } catch { /* prewarm is best-effort */ }
+  finally {
+    try { await warm.stop(); } catch { /* prewarm is best-effort */ }
+  }
+}
+
+async function prewarmNewtypeMcpHttpEndpoint(url: string): Promise<void> {
+  const warmRequests: Record<string, unknown>[] = [
+    {
+      jsonrpc: '2.0', id: 0, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'newtype-startup-prewarm', version: '1.0.0' } },
+    },
+    { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+  ];
+  for (const body of warmRequests) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(5000),
+      });
+      await response.arrayBuffer();
+    } catch {
+      return; // advisory only; never fail or delay server start on a warm miss
+    }
+  }
+}
+
 async function startRuntimeIfNeeded(runtime: NewtypeRuntime, manageRuntime: boolean): Promise<boolean> {
   if (!manageRuntime) return false;
   if (runtime.getState() === 'STOPPED') {
@@ -2999,6 +3083,8 @@ export interface NewtypeMcpHttpServerOptions extends NewtypeMcpServerOptions {
   readonly legacy?: 'stateless' | 'reject';
   readonly responseMode?: 'auto' | 'sse' | 'json';
   readonly manageRuntime?: boolean;
+  /** Warm MCP schema/JIT caches before returning so the first request after listen is not cold. Default true. */
+  readonly prewarm?: boolean;
   readonly maxRequestBodySize?: number;
   /** Round70: local persistent settings source; defaults to ~/.newtype/settings.json. */
   readonly settingsStore?: NewtypeSettingsStore;
@@ -3047,6 +3133,8 @@ export async function startNewtypeMcpHttpServer(
   }
 
   const startedHere = await startRuntimeIfNeeded(runtime, options.manageRuntime ?? true);
+  const shouldPrewarm = options.prewarm !== false;
+  if (shouldPrewarm) await prewarmNewtypeMcpPaths(runtime, options);
   const mcpHandler = createMcpHandler(() => createNewtypeMcpServer(runtime, options), {
     legacy: options.legacy ?? 'stateless',
     ...(options.responseMode ? { responseMode: options.responseMode } : {}),
@@ -3134,6 +3222,8 @@ export async function startNewtypeMcpHttpServer(
     server.close();
     throw new Error('MCP HTTP server did not bind a TCP port');
   }
+  const url = `http://${host}:${address.port}${path}`;
+  if (shouldPrewarm) await prewarmNewtypeMcpHttpEndpoint(url);
 
   let closed = false;
   const close = async (): Promise<void> => {
@@ -3157,7 +3247,7 @@ export async function startNewtypeMcpHttpServer(
     host,
     port: address.port,
     path,
-    url: `http://${host}:${address.port}${path}`,
+    url,
     settingsUrl: `http://${host}:${address.port}/settings`,
     close,
   };

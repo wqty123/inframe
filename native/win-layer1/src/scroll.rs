@@ -957,11 +957,23 @@ fn scroll_subscription_thread(rx: std::sync::mpsc::Receiver<isize>) {
                     set.insert(hwnd_value);
                 }
             }
-            Ok(Err(e)) => eprintln!(
-                "[newtype-layer1] scroll subscription for hwnd {hwnd_value:#x}: {e}"
+            // #374 log noise: the common 'no scrollable element' outcome is expected
+            // for ordinary windows and is probed repeatedly (30 s/hwnd dedupe in
+            // ensure_scroll_subscription). Keep it at debug level instead of writing
+            // the same stderr line every 30 s; real subscription failures and panics
+            // stay visible at warn/error (tracing goes to stdout, filtered by RUST_LOG).
+            Ok(Err(e)) if e == "no scrollable element under host" => tracing::debug!(
+                hwnd = format_args!("{hwnd_value:#x}"),
+                "scroll subscription skipped: no scrollable element under host"
             ),
-            Err(_) => eprintln!(
-                "[newtype-layer1] scroll subscription panicked for hwnd {hwnd_value:#x}"
+            Ok(Err(e)) => tracing::warn!(
+                hwnd = format_args!("{hwnd_value:#x}"),
+                error = %e,
+                "scroll subscription failed"
+            ),
+            Err(_) => tracing::error!(
+                hwnd = format_args!("{hwnd_value:#x}"),
+                "scroll subscription panicked"
             ),
         }
     }

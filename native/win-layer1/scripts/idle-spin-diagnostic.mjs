@@ -185,6 +185,55 @@ function latencySummary(samples) {
   return { minMs: rounded(Math.min(...samples)), p50Ms: rounded(pct(samples, 0.5)), p95Ms: rounded(pct(samples, 0.95)), maxMs: rounded(Math.max(...samples)), samples: samples.length };
 }
 
+function stripAnsi(text) {
+  return String(text).replace(/\u001b\[[0-9;]*m/g, '');
+}
+
+/** Parse one `wgc idle diagnostics` tracing line (fields may be quoted or bare). */
+function parseWgcDiagLine(line) {
+  if (!line.includes('wgc idle diagnostics')) return null;
+  const field = (name) => {
+    const match = new RegExp('(?:^|\\s)' + name + '=(?:"([^"]*)"|(\\S+))').exec(line);
+    return match ? (match[1] ?? match[2]) : null;
+  };
+  const num = (name) => {
+    const raw = field(name);
+    if (raw === null) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  };
+  const frames = num('frames'), heavy = num('heavy'), small = num('small'), skipped = num('skipped');
+  if (frames === null || heavy === null || small === null || skipped === null) return null;
+  // Rust <=84f emits frames/skipped but not an explicit accepted field.
+  const accepted = Math.max(0, frames - skipped);
+  return { frames, heavy, small, skipped, accepted, acceptedFpsApprox: Number((accepted / 2).toFixed(3)) };
+}
+
+function wgcDiagnosticSummary(events, idleStartWall, idleEndWall) {
+  const windows = events.map((event) => ({
+    atWallMs: event.atWallMs,
+    phase: idleStartWall > 0 && event.atWallMs >= idleStartWall
+      ? (event.atWallMs <= idleEndWall ? 'idle' : 'postIdle')
+      : 'preIdle',
+    frames: event.frames, heavy: event.heavy, small: event.small, skipped: event.skipped,
+    accepted: event.accepted, acceptedFpsApprox: event.acceptedFpsApprox,
+  }));
+  const idle = windows.filter((w) => w.phase === 'idle');
+  const accepted = idle.reduce((sum, w) => sum + w.accepted, 0);
+  const fps = idle.map((w) => w.acceptedFpsApprox);
+  return {
+    method: 'accepted = frames - skipped; acceptedFpsApprox = accepted / 2 (Rust log window is >=2000ms)',
+    windows,
+    idle: {
+      windowCount: idle.length,
+      acceptedFrames: accepted,
+      acceptedFpsMeanApprox: idle.length > 0 ? Number((accepted / (idle.length * 2)).toFixed(3)) : null,
+      acceptedFpsMinApprox: idle.length > 0 ? Math.min(...fps) : null,
+      acceptedFpsMaxApprox: idle.length > 0 ? Math.max(...fps) : null,
+    },
+  };
+}
+
 async function main() {
   const report = { pass: false, durationSeconds, thresholds: { maxCpuRate, maxPipeP95Ms, maxObserveFirstMs }, checks: {} };
   if (!(durationSeconds >= 30 && durationSeconds <= 60)) throw new Error('--duration-seconds must be 30..60 for this diagnostic');
@@ -205,12 +254,33 @@ async function main() {
   let forcedKill = false;
   let ownedDescendantsBeforeShutdown = [];
   let stderrTail = '';
+  let stdoutTail = '';
+  let wgcLineBuffer = '';
+  const wgcEvents = [];
+  let idleWindowStartWall = 0;
+  let idleWindowEndWall = 0;
+  const wgcDiagRequested = Object.keys(process.env).some((key) => key.toUpperCase() === 'NEWTYPE_WGC_DIAG');
+  const wgcRustLog = wgcDiagRequested ? 'warn,win_layer1::sense::platform=info' : 'warn';
   try {
     const spawnStarted = Date.now();
-    child = spawn(executable, [], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: { ...process.env, RUST_LOG: 'warn' } });
+    child = spawn(executable, [], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, RUST_LOG: wgcRustLog, ...(wgcDiagRequested ? { NO_COLOR: '1' } : {}) } });
     const childPid = child.pid;
     report.daemonPid = childPid;
-    child.stderr.on('data', (data) => { stderrTail = (stderrTail + data.toString()).slice(-16000); });
+    child.stderr.on('data', (data) => { stderrTail = (stderrTail + stripAnsi(data.toString())).slice(-16000); });
+    child.stdout.on('data', (data) => {
+      const text = stripAnsi(data.toString());
+      stdoutTail = (stdoutTail + text).slice(-16000);
+      wgcLineBuffer += text;
+      for (;;) {
+        const newline = wgcLineBuffer.indexOf('\n');
+        if (newline < 0) break;
+        const line = wgcLineBuffer.slice(0, newline);
+        wgcLineBuffer = wgcLineBuffer.slice(newline + 1);
+        const parsed = parseWgcDiagLine(line);
+        if (parsed !== null) wgcEvents.push({ atWallMs: Date.now(), ...parsed });
+      }
+      if (wgcLineBuffer.length > 16000) wgcLineBuffer = wgcLineBuffer.slice(-16000);
+    });
     const exitPromise = new Promise((resolveExit) => child.once('exit', (code, signal) => resolveExit({ code, signal })));
     pipe = await connectPipe(9000);
     report.startupReadyMs = Date.now() - spawnStarted;
@@ -227,6 +297,7 @@ async function main() {
     if (!startSample) throw new Error('daemon exited before idle measurement started');
     const samples = [startSample];
     const idleStartWall = Date.now();
+    idleWindowStartWall = idleStartWall;
     const targetEnd = idleStartWall + durationSeconds * 1000;
     while (Date.now() < targetEnd - 1000) {
       await sleep(Math.min(5000, Math.max(50, targetEnd - Date.now() - 1000)));
@@ -237,6 +308,7 @@ async function main() {
     await sleep(Math.max(0, targetEnd - Date.now()));
     const endSample = sampleProcess(childPid);
     if (!endSample) throw new Error('daemon exited before idle measurement end');
+    idleWindowEndWall = endSample.at;
     samples.push(endSample);
     const measuredWallSeconds = (endSample.at - startSample.at) / 1000;
     const cpuDelta = endSample.cpuSeconds - startSample.cpuSeconds;
@@ -321,6 +393,9 @@ async function main() {
     pass: shutdownRequested && !forcedKill && afterDaemons.length === 0 && lingeringOwned.length === 0,
   };
   report.checks.cleanShutdownAndZeroLingering = report.cleanup.pass;
+  report.wgcDiagnostics = wgcDiagnosticSummary(wgcEvents, idleWindowStartWall, idleWindowEndWall);
+  if (wgcDiagRequested) report.checks.wgcDiagnosticsCaptured = report.wgcDiagnostics.idle.windowCount > 0;
+  report.stdoutTail = stdoutTail;
   report.pass = Object.values(report.checks).every(Boolean);
   report.stderrTail = report.stderrTail || stderrTail;
   console.log(JSON.stringify(report, null, 2));

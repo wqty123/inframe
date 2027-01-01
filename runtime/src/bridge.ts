@@ -964,6 +964,9 @@ export interface NewtypeRuntimeSlaBudgetOptions extends InteractiveBudgetOptions
 /** Default cap for terminal background jobs kept for one observe acknowledgement. */
 export const DEFAULT_MAX_RETAINED_BACKGROUND_JOBS = 64;
 
+/** #374 MCP observe latency: rapid observe bursts reuse one synchronous bare-desktop enumeration for this TTL. */
+export const BARE_OBSERVE_DESKTOP_CACHE_TTL_MS = 250;
+
 /**
  * Unified Newtype v2 Runtime exposing the 4 universal primitives (`observe`, `paint`,
  * `act`, `recall`) to any Agent via MCP / ACP.
@@ -1051,6 +1054,8 @@ export class NewtypeRuntime {
   private sceneCandidates: readonly SceneCandidate[] = [];
   /** #323: bare-observe desktop enumeration fallback (null disables; default is the Win32 probe). */
   private readonly bareObserveDesktopProbe: BareObserveDesktopProbe | null;
+  /** #374: last bare-desktop fallback with its nowTs; avoids repeat synchronous EnumWindows per observe. */
+  private bareDesktopFallbackCache: { readonly value: DesktopObservationFallback; readonly tsMs: number } | null = null;
   private visualSamples: readonly import('./types.js').VisualSample[] = [];
   private speculativeContext: SpeculativeLocalContext | undefined;
   private state: RuntimeState = 'STOPPED';
@@ -1762,6 +1767,7 @@ export class NewtypeRuntime {
     this.lastSceneHwnd = undefined;
     this.lastForegroundHwnd = undefined;
     this.lastTsfHostStatus = undefined;
+    this.bareDesktopFallbackCache = null;
     this.windowLifecycleSnapshots.clear();
     this.uiEvents.length = 0;
     this.voiceEvents.length = 0;
@@ -2927,7 +2933,14 @@ export class NewtypeRuntime {
     // existing sceneCandidates remain 100% authoritative and never trigger the probe.
     if (req.candidates === undefined && this.sceneCandidates.length === 0 && this.bareObserveDesktopProbe !== null) {
       try {
-        const fallback = this.bareObserveDesktopProbe();
+        const cached = this.bareDesktopFallbackCache;
+        let fallback: DesktopObservationFallback;
+        if (cached !== null && nowTs >= cached.tsMs && nowTs - cached.tsMs < BARE_OBSERVE_DESKTOP_CACHE_TTL_MS) {
+          fallback = cached.value;
+        } else {
+          fallback = this.bareObserveDesktopProbe();
+          this.bareDesktopFallbackCache = { value: fallback, tsMs: nowTs };
+        }
         if (fallback !== null && typeof fallback === 'object' && Array.isArray(fallback.windows) && fallback.windows.length > 0) {
           const automaticCandidates = bareObserveDesktopWindowCandidates(fallback.windows);
           if (automaticCandidates.length > 0) {
