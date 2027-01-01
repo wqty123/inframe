@@ -1114,6 +1114,8 @@ export interface RecallEntry {
   readonly text: string;
   readonly region?: Rect;
   readonly metadata?: Readonly<Record<string, unknown>>;
+  /** #374 P-1c: optional W3C selector re-anchor status on document reopen. */
+  readonly reanchorStatus?: 'exact' | 'position' | 'approximate' | 'unresolved';
 }
 
 export interface RecallQuery {
@@ -1125,6 +1127,8 @@ export interface RecallQuery {
   readonly offset?: number;
   /** Optional semantic query embedding; used only by an available HybridRecallVectorIndex. */
   readonly queryVector?: readonly number[];
+  /** #374 P-1c: optional W3C annotation selectors for recall matching. */
+  readonly pinnedSpans?: readonly import('./living-node.js').PinnedSpan[];
 }
 
 /** Marching Squares contour returned by native segmentation (issue #89 P2.3).

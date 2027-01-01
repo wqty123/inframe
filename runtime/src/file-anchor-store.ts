@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, posix as posixPath, win32 as winPath } from 'node:path';
+import { validatePinnedSpan, type NormRect, type PinnedSpan } from './living-node.js';
 
 export const FILE_ANCHOR_STORE_SCHEMA_VERSION = 2 as const;
 /** Legacy flat-file schema; read and migrated once on open. */
@@ -364,12 +365,190 @@ export interface FileAnchorStateInput {
   readonly overlayPatchRecords?: readonly FileAnchorJsonValue[];
   readonly spatialNotes?: readonly FileAnchorJsonValue[];
   readonly activeCowBranchRef?: string | null;
+  /** #374 P-1c / P-6: W3C annotation selectors for durable re-anchoring on reopen. */
+  readonly pinnedSpans?: readonly PinnedSpan[];
 }
 
 export interface FileAnchorState {
   readonly overlayPatchRecords: readonly FileAnchorJsonValue[];
   readonly spatialNotes: readonly FileAnchorJsonValue[];
   readonly activeCowBranchRef: string | null;
+  readonly pinnedSpans?: readonly PinnedSpan[];
+}
+
+export type ReanchorStatus = 'exact' | 'position' | 'approximate' | 'unresolved';
+
+export interface PinnedSpanReanchorResult {
+  readonly span: PinnedSpan;
+  readonly reanchorStatus: ReanchorStatus;
+  readonly startOffset?: number;
+  readonly endOffset?: number;
+  readonly normRect?: NormRect;
+  readonly editDistance?: number;
+}
+
+export interface ReopenGlintHintSummary {
+  readonly count: number;
+  readonly exactCount: number;
+  readonly positionCount: number;
+  readonly approximateCount: number;
+  readonly unresolvedCount: number;
+  readonly needsConfirmation: boolean;
+}
+
+/** Bounded Levenshtein distance for W3C TextPositionSelector drift checking. */
+function levenshteinDistance(a: string, b: string, maxLimit: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxLimit) return maxLimit + 1;
+  const m = a.length;
+  const n = b.length;
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = curr[0]!;
+    for (let j = 1; j <= n; j++) {
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(
+        prev[j]! + 1,
+        curr[j - 1]! + 1,
+        prev[j - 1]! + cost,
+      );
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxLimit) return maxLimit + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n]!;
+}
+
+/**
+ * #374 P-1c / P-6: Re-anchor a W3C `PinnedSpan` against reopened document text:
+ * 1) `TextQuoteSelector` (`prefix + quoteExact + suffix`, then exact `quoteExact`).
+ * 2) `TextPositionSelector` + Levenshtein edit-distance verification.
+ * 3) `normFallback` marked `reanchorStatus: 'approximate'` for user confirmation.
+ * 4) `unresolved` when none match.
+ */
+export function reanchorPinnedSpan(
+  rawSpan: PinnedSpan,
+  documentText: string,
+  maxEditDistanceRatio = 0.25,
+): PinnedSpanReanchorResult {
+  const span = validatePinnedSpan(rawSpan);
+  const text = typeof documentText === 'string' ? documentText : '';
+  const prefix = span.prefix ?? '';
+  const suffix = span.suffix ?? '';
+
+  // 1a. Full context match: prefix + quoteExact + suffix (disambiguates duplicates).
+  if (prefix.length > 0 || suffix.length > 0) {
+    const composite = prefix + span.quoteExact + suffix;
+    const idx = text.indexOf(composite);
+    if (idx !== -1) {
+      const startOffset = idx + prefix.length;
+      return {
+        span,
+        reanchorStatus: 'exact',
+        startOffset,
+        endOffset: startOffset + span.quoteExact.length,
+        editDistance: 0,
+      };
+    }
+  }
+
+  // 1b. Exact quote match (choose closest to previous startOffset when duplicated).
+  let exactIdx = text.indexOf(span.quoteExact);
+  if (exactIdx !== -1) {
+    if (span.startOffset !== undefined) {
+      let bestIdx = exactIdx;
+      let bestDist = Math.abs(exactIdx - span.startOffset);
+      let next = text.indexOf(span.quoteExact, exactIdx + 1);
+      while (next !== -1) {
+        const dist = Math.abs(next - span.startOffset);
+        if (dist < bestDist) {
+          bestIdx = next;
+          bestDist = dist;
+        }
+        next = text.indexOf(span.quoteExact, next + 1);
+      }
+      exactIdx = bestIdx;
+    }
+    return {
+      span,
+      reanchorStatus: 'exact',
+      startOffset: exactIdx,
+      endOffset: exactIdx + span.quoteExact.length,
+      editDistance: 0,
+    };
+  }
+
+  // 2. TextPositionSelector + bounded edit distance.
+  if (
+    span.startOffset !== undefined &&
+    span.endOffset !== undefined &&
+    span.startOffset <= text.length &&
+    span.endOffset <= text.length &&
+    span.endOffset >= span.startOffset
+  ) {
+    const candidate = text.slice(span.startOffset, span.endOffset);
+    const maxAllowed = Math.max(1, Math.ceil(span.quoteExact.length * Math.max(0, maxEditDistanceRatio)));
+    const dist = levenshteinDistance(span.quoteExact, candidate, maxAllowed);
+    if (dist <= maxAllowed) {
+      return {
+        span,
+        reanchorStatus: 'position',
+        startOffset: span.startOffset,
+        endOffset: span.endOffset,
+        editDistance: dist,
+      };
+    }
+  }
+
+  // 3. Fallback to normalized rect, marked approximate for user confirmation.
+  if (span.normFallback !== undefined) {
+    return {
+      span,
+      reanchorStatus: 'approximate',
+      normRect: span.normFallback,
+    };
+  }
+
+  return { span, reanchorStatus: 'unresolved' };
+}
+
+export function reanchorPinnedSpans(
+  spans: readonly PinnedSpan[],
+  documentText: string,
+  maxEditDistanceRatio = 0.25,
+): PinnedSpanReanchorResult[] {
+  return spans.map((span) => reanchorPinnedSpan(span, documentText, maxEditDistanceRatio));
+}
+
+/** #374 P-6: Compact summary for reopen-file glint hint (zero clutter when empty). */
+export function buildReopenGlintHintSummary(
+  results: readonly PinnedSpanReanchorResult[],
+): ReopenGlintHintSummary {
+  let exactCount = 0;
+  let positionCount = 0;
+  let approximateCount = 0;
+  let unresolvedCount = 0;
+  for (const r of results) {
+    if (r.reanchorStatus === 'exact') exactCount += 1;
+    else if (r.reanchorStatus === 'position') positionCount += 1;
+    else if (r.reanchorStatus === 'approximate') approximateCount += 1;
+    else unresolvedCount += 1;
+  }
+  return {
+    count: results.length,
+    exactCount,
+    positionCount,
+    approximateCount,
+    unresolvedCount,
+    needsConfirmation: approximateCount > 0 || unresolvedCount > 0,
+  };
 }
 
 export interface FileAnchorRecord {
@@ -439,15 +618,25 @@ export function normalizeFileAnchorState(input: FileAnchorStateInput | undefined
   }
   if (!isRecord(input)) invalid('file anchor state must be an object');
   for (const key of Object.keys(input)) {
-    if (key !== 'overlayPatchRecords' && key !== 'spatialNotes' && key !== 'activeCowBranchRef') {
+    if (key !== 'overlayPatchRecords' && key !== 'spatialNotes' && key !== 'activeCowBranchRef' && key !== 'pinnedSpans') {
       invalid(`unknown file anchor state field: ${key}`);
     }
   }
   const rawPatches = (input as Record<string, unknown>).overlayPatchRecords;
   const rawNotes = (input as Record<string, unknown>).spatialNotes;
   const rawBranch = (input as Record<string, unknown>).activeCowBranchRef;
+  const rawPinned = (input as Record<string, unknown>).pinnedSpans;
   if (rawPatches !== undefined && !Array.isArray(rawPatches)) invalid('overlayPatchRecords must be an array');
   if (rawNotes !== undefined && !Array.isArray(rawNotes)) invalid('spatialNotes must be an array');
+  if (rawPinned !== undefined && !Array.isArray(rawPinned)) invalid('pinnedSpans must be an array');
+  let pinnedSpans: readonly PinnedSpan[] | undefined;
+  if (Array.isArray(rawPinned) && rawPinned.length > 0) {
+    try {
+      pinnedSpans = Object.freeze(rawPinned.map((item) => Object.freeze(validatePinnedSpan(item))));
+    } catch (error) {
+      invalid(`pinnedSpans invalid: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   let activeCowBranchRef: string | null = null;
   if (rawBranch !== undefined && rawBranch !== null) {
     if (typeof rawBranch !== 'string') invalid('activeCowBranchRef must be a string or null');
@@ -464,6 +653,7 @@ export function normalizeFileAnchorState(input: FileAnchorStateInput | undefined
     overlayPatchRecords: Object.freeze([...overlayPatchRecords]),
     spatialNotes: Object.freeze([...spatialNotes]),
     activeCowBranchRef,
+    ...(pinnedSpans !== undefined ? { pinnedSpans } : {}),
   });
   return state;
 }
@@ -480,6 +670,7 @@ export function cloneFileAnchorRecord(record: FileAnchorRecord): FileAnchorRecor
       overlayPatchRecords: record.state.overlayPatchRecords.map((value) => cloneJsonValue(value, 'state')),
       spatialNotes: record.state.spatialNotes.map((value) => cloneJsonValue(value, 'state')),
       activeCowBranchRef: record.state.activeCowBranchRef,
+      ...(record.state.pinnedSpans !== undefined ? { pinnedSpans: Object.freeze(record.state.pinnedSpans.map((s) => Object.freeze({ ...s }))) } : {}),
     }),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
