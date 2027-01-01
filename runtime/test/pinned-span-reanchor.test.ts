@@ -7,6 +7,7 @@ import {
   FileAnchorStore,
   UNIVERSAL_MCP_TOOL_NAMES,
   buildReopenGlintHintSummary,
+  buildReopenGlintPaintOp,
   normalizeFileAnchorState,
   reanchorPinnedSpan,
   reanchorPinnedSpans,
@@ -95,4 +96,62 @@ test('#374 P-1c: FileAnchorStore persists and reloads pinnedSpans without breaki
   const legacy = normalizeFileAnchorState({ overlayPatchRecords: [] });
   assert.equal('pinnedSpans' in legacy, false);
   assert.equal(UNIVERSAL_MCP_TOOL_NAMES.length, 4);
+});
+
+test('#374 P-6: reopen-file glint hint & document rewrite end-to-end re-anchoring', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'newtype-p6-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const store = new FileAnchorStore({ filePath: path.join(tmpDir, 'anchors.json') });
+
+  const spans: PinnedSpan[] = [
+    {
+      quoteExact: 'low latency first',
+      prefix: 'Principle: ',
+      suffix: ' on CPU',
+      startOffset: 11,
+      endOffset: 28,
+    },
+    {
+      quoteExact: 'clean backdrop',
+      startOffset: 40,
+      endOffset: 54,
+      normFallback: { x: 0.125, y: 0.25, w: 0.25, h: 0.05 },
+    },
+    {
+      quoteExact: 'removed section',
+    },
+  ];
+  const saved = store.save('C:/notes/arch.md', { pinnedSpans: spans });
+
+  // No spans -> no glint noise.
+  assert.equal(buildReopenGlintPaintOp(saved.key, [], 2560, 1600), null);
+
+  // Simulate reopening an edited document: paragraph inserted before span 1,
+  // span 2 heavily rewritten, span 3 deleted.
+  const reopenedText =
+    'New preamble paragraph inserted here.\n' +
+    'Principle: low latency first on CPU only!\n' +
+    'Totally rewritten unrelated ending.\n';
+  const reloaded = new FileAnchorStore({ filePath: path.join(tmpDir, 'anchors.json') }).load('C:/notes/arch.md');
+  const results = reanchorPinnedSpans(reloaded?.state.pinnedSpans ?? [], reopenedText);
+  assert.equal(results[0]?.reanchorStatus, 'exact');
+  assert.ok((results[0]?.startOffset ?? 0) > 11, 'shifted cleanly after preamble insertion');
+  assert.equal(results[1]?.reanchorStatus, 'approximate');
+  assert.equal(results[2]?.reanchorStatus, 'unresolved');
+
+  const glint = buildReopenGlintPaintOp(saved.key, results, 2560, 1600);
+  assert.ok(glint !== null);
+  assert.equal(glint.kind, 'glint');
+  assert.equal(glint.id, `reopen-glint:${saved.key}`);
+  assert.deepEqual(glint.rect, { x: 320, y: 400, width: 640, height: 80 });
+  assert.match(glint.content ?? '', /1\/3/);
+  assert.match(glint.content ?? '', /1 approx/);
+  assert.match(glint.content ?? '', /1 missing/);
+
+  // Clean reopen with all exact hits produces shorter confirmation-free glint.
+  const cleanResults = reanchorPinnedSpans([spans[0]!], reopenedText);
+  const cleanGlint = buildReopenGlintPaintOp(saved.key, cleanResults, 2560, 1600);
+  assert.ok(cleanGlint !== null);
+  assert.equal(cleanGlint.ttlMs, 3000);
+  assert.equal(cleanGlint.content, 'Restored 1 pinned span(s)');
 });

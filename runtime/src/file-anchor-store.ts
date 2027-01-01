@@ -25,7 +25,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, posix as posixPath, win32 as winPath } from 'node:path';
-import { validatePinnedSpan, type NormRect, type PinnedSpan } from './living-node.js';
+import { normRectToPhysicalRect, validatePinnedSpan, type NormRect, type PinnedSpan } from './living-node.js';
+import type { PaintUpsertOp, Rect } from './types.js';
 
 export const FILE_ANCHOR_STORE_SCHEMA_VERSION = 2 as const;
 /** Legacy flat-file schema; read and migrated once on open. */
@@ -548,6 +549,39 @@ export function buildReopenGlintHintSummary(
     approximateCount,
     unresolvedCount,
     needsConfirmation: approximateCount > 0 || unresolvedCount > 0,
+  };
+}
+
+/**
+ * #374 P-6: Build a lightweight reopen-file glint hint overlay (`kind: 'glint'`)
+ * from re-anchor results. Returns `null` when there are no pinned spans so idle
+ * reopens remain zero-noise. Uses `normRectToPhysicalRect` for crisp 125% DPI
+ * physical pixel rounding when anchoring to an approximate `normFallback`.
+ */
+export function buildReopenGlintPaintOp(
+  anchorKey: string,
+  results: readonly PinnedSpanReanchorResult[],
+  clientWidth: number,
+  clientHeight: number,
+  fallbackRect: Rect = { x: 24, y: 24, width: 220, height: 28 },
+): PaintUpsertOp | null {
+  const summary = buildReopenGlintHintSummary(results);
+  if (summary.count === 0) return null;
+  const approx = results.find((r) => r.reanchorStatus === 'approximate' && r.normRect !== undefined);
+  const rect = approx?.normRect
+    ? normRectToPhysicalRect(approx.normRect, clientWidth, clientHeight)
+    : fallbackRect;
+  const content = summary.needsConfirmation
+    ? `Re-anchored ${summary.exactCount + summary.positionCount}/${summary.count} (${summary.approximateCount} approx, ${summary.unresolvedCount} missing)`
+    : `Restored ${summary.count} pinned span(s)`;
+  return {
+    op: 'upsert',
+    id: `reopen-glint:${anchorKey}`,
+    kind: 'glint',
+    rect,
+    content,
+    ttlMs: summary.needsConfirmation ? 8000 : 3000,
+    surfaceMode: 'margin',
   };
 }
 
