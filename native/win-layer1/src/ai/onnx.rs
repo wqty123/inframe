@@ -995,4 +995,96 @@ mod tests {
         )
         .is_none());
     }
+
+    #[test]
+    fn p25_anti_jitter_cache_invalidation_and_ort_thread_cap() {
+        assert_eq!(recommended_ort_intra_op_threads(1), 1);
+        assert_eq!(recommended_ort_intra_op_threads(2), 1);
+        assert_eq!(recommended_ort_intra_op_threads(16), 14);
+        assert_eq!(recommended_ort_intra_op_threads(20), 18);
+        assert!(!fastsam_s_enabled_default());
+        assert_eq!(MOBILESAM_DWELL_PREFETCH_MS, 250);
+
+        let prev: Vec<u64> = (0..20).collect();
+        // Blinking cursor: 2/20 = 10% <= 15% and small luma shift <= 8 -> keep cached embedding.
+        let mut cursor_blink = prev.clone();
+        cursor_blink[0] = 999;
+        cursor_blink[1] = 888;
+        assert!(!should_invalidate_roi_embedding(&prev, &cursor_blink, 200.0, 205.0));
+
+        // 3/20 = 15% exact boundary -> still valid (strict >15%).
+        let mut at_boundary = cursor_blink.clone();
+        at_boundary[2] = 777;
+        assert!(!should_invalidate_roi_embedding(&prev, &at_boundary, 200.0, 208.0));
+
+        // 4/20 = 20% > 15% -> invalidate!
+        let mut past_tile_threshold = at_boundary.clone();
+        past_tile_threshold[3] = 666;
+        assert!(should_invalidate_roi_embedding(&prev, &past_tile_threshold, 200.0, 200.0));
+
+        // Center 1/2 mean luma shift > 8/255 -> invalidate even with 0 tile hash change.
+        assert!(should_invalidate_roi_embedding(&prev, &prev, 200.0, 208.1));
+        assert!(should_invalidate_roi_embedding(&prev, &prev, 200.0, 191.5));
+
+        // Non-finite luma fails safe to invalidate.
+        assert!(should_invalidate_roi_embedding(&prev, &prev, f32::NAN, 200.0));
+        // Length mismatch always invalidates.
+        assert!(should_invalidate_roi_embedding(&prev, &prev[..10], 200.0, 200.0));
+    }
+}
+
+// ---- #374 P-2.5: MobileSAM anti-jitter embedding cache & ORT CPU policy ----
+
+/// Dwell duration before prefetching ROI MobileSAM encoder (avoids saccade misfires).
+pub const MOBILESAM_DWELL_PREFETCH_MS: u64 = 250;
+/// Percentage of ROI tiles whose hash must change before invalidating a 4 MB embedding.
+pub const ROI_EMBEDDING_INVALIDATE_TILE_PERCENT: usize = 15;
+/// Center 1/2 ROI mean luminance delta (on 0..=255 scale) that forces invalidation.
+pub const ROI_EMBEDDING_INVALIDATE_LUMA_DELTA: f32 = 8.0;
+/// Minimum free system RAM (MB) required before enabling optional FastSAM-s.
+pub const FASTSAM_MIN_AVAILABLE_RAM_MB: u64 = 1200;
+
+/// Cancellation limitation documented for callers (Refs #374):
+/// ONNX Runtime `RunOptions::terminate()` only takes effect **between operators**;
+/// it does NOT guarantee instantaneous interruption of a single large operator on CPU.
+pub const ORT_TERMINATE_SCOPE_NOTE: &str =
+    "RunOptions::terminate() only checks between operators and does not abort mid-operator";
+
+/// Recommended ORT intra-op thread count (`<= cores - 2`, minimum 1) so background
+/// segmentation never starves the foreground UI or push-to-talk ASR thread.
+pub fn recommended_ort_intra_op_threads(logical_cores: usize) -> usize {
+    logical_cores.saturating_sub(2).max(1)
+}
+
+/// T2d `FastSAM-s` remains disabled by default until `eval/seg-bench/` passes on
+/// this host (downsampled to 512, photo/texture tiles only).
+pub const fn fastsam_s_enabled_default() -> bool {
+    false
+}
+
+/// Anti-jitter cache invalidation rule for MobileSAM ROI embeddings:
+/// invalidates ONLY when `>15%` of ROI tile hashes changed OR the center `1/2`
+/// region mean luminance shifted by `> 8.0 / 255.0`. Small cursor blinks and
+/// hover highlights leave the cached embedding intact.
+pub fn should_invalidate_roi_embedding(
+    prev_tile_hashes: &[u64],
+    next_tile_hashes: &[u64],
+    prev_center_mean_luma: f32,
+    next_center_mean_luma: f32,
+) -> bool {
+    if prev_tile_hashes.is_empty() || prev_tile_hashes.len() != next_tile_hashes.len() {
+        return true;
+    }
+    if !prev_center_mean_luma.is_finite() || !next_center_mean_luma.is_finite() {
+        return true;
+    }
+    if (next_center_mean_luma - prev_center_mean_luma).abs() > ROI_EMBEDDING_INVALIDATE_LUMA_DELTA {
+        return true;
+    }
+    let changed = prev_tile_hashes
+        .iter()
+        .zip(next_tile_hashes.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    changed * 100 > prev_tile_hashes.len() * ROI_EMBEDDING_INVALIDATE_TILE_PERCENT
 }
