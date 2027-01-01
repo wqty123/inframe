@@ -133,3 +133,6 @@ export * from './working-state-kernel.js';
 export * from './living-node.js';
 /** #374 P-5: push-to-talk voice, gaze confidence gate, TSF/IME micro-input bar, async pixel->chart plan. */
 export * from './multimodal-gates.js';
+/** #374: source-neutral document vector-stream contract and PDF source vector adapter. */
+export * from './document-vector-stream.js';
+export * from './pdf-vector-adapter.js';
