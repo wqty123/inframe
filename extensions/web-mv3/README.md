@@ -1,0 +1,89 @@
+# Newtype Web MV3 adapter (Refs #374)
+
+A generic Chrome Manifest V3 extension skeleton for the first Newtype macro
+adapter: Web capture, DOM structure extraction, LivingNode bridging and
+generation-guarded text injection. It is not a scenario-specific feature; it
+feeds the existing four-primitive control plane (`observe` / `paint` / `act` /
+`recall`) with ordinary `substrate: 'dom'` nodes.
+
+## Files
+
+| file | purpose |
+| --- | --- |
+| `manifest.json` | MV3 manifest, http(s)-only matches, least-privilege permissions |
+| `content-loader.js` | classic content script; dynamically imports the ES module |
+| `content.js` | DOM walk / structure capture, MutationObserver + IntersectionObserver, delta stream, applyText |
+| `service-worker.js` | MV3 module service worker: hello, per-tab epoch validation, optional loopback WebSocket bridge, command routing |
+| `package.json` | `type: module` marker so Node tests can import the extensions modules |
+
+TypeScript runtime-side contract: `runtime/src/web-mv3/` (exported as
+`@newtype/runtime/web-mv3`).
+
+## Load unpacked (manual smoke)
+
+1. `chrome://extensions` -> enable Developer mode -> "Load unpacked" ->
+   select this directory.
+2. Open any http(s) page. The content script extracts visible text blocks and
+   sends a `snapshot` to the service worker; mutation, scroll and resize
+   produce `delta` epochs.
+3. Optional: set `newtypeWebMv3BridgeUrl` in `chrome.storage.local` to a
+   loopback WebSocket endpoint (the worker refuses non-loopback URLs). Frames
+   carry the same `WebPageSnapshot` / `WebSnapshotDelta` payloads the runtime
+   `WebMv3Bridge.ingest()` validates.
+
+The runtime-side loopback listener is a seam, not part of this adapter PR: feed
+its JSON frames into `WebMv3Bridge`. The worker never needs a real Win32 HWND;
+the host supplies `WebNodeProjectionLayout` (hwnd + Client Area geometry).
+
+## Wire contract (runtime/src/web-mv3/protocol.ts)
+
+- `WebPageSnapshot`: `kind:'snapshot'`, protocol `newtype.web-mv3`, version 1,
+  `tabId`, `documentKey`, `url`, `title`, `epoch`, `viewport`, `scrollX`,
+  `scrollY`, optional `focusedRef`, `blocks[]`.
+- `WebBlock`: `ref`, CSS `selector`, `tagName`, `role?`, `text`, viewport-CSS
+  `rect`, `visible`, `editable?`, `password?`, `code?`, `heading?`, `href?`,
+  `lang?`, `fontPx?`.
+- `WebSnapshotDelta`: strictly newer `epoch`, same `tabId`/`documentKey`;
+  `added` / `updated` / `removed` / `replaceAll`, plus optional scroll,
+  viewport, title, focusedRef (null clears). A URL change without replaceAll is
+  rejected (`WEB_MV3_DOCUMENT_CHANGED`); stale epochs throw
+  `WEB_MV3_STALE_EPOCH` and never mutate the previous snapshot.
+- `applyText` command: target `nodeId` + `epoch` (same optimistic guard as
+  `NodeTargetRef`), `ref`, `selector`, `expectedText`, `text`; the content
+  script re-validates documentKey, epoch, ref, editability and expected text
+  before writing `textContent` / `.value`, then emits a fresh delta.
+- `applyTextResult`: requestId + ok + optional structured error code.
+
+## LivingNode projection
+
+`webSnapshotToLivingNodeWires(snapshot, layout)` emits validated
+`LivingNodeWire` records with all seven fields:
+
+- `nodeId` = `dom:<documentKey>:<ref>` (stable across epochs within a document);
+- `epoch` = snapshot content generation;
+- `substrate` = `'dom'`;
+- `normRect` = clipped capsule projected into the browser Client Area [0,1];
+- `anchor` = { hwnd, client viewport rect, coordinateSpace:'clientPixels', documentKey };
+- `writable` = `native` only for editable, non-password blocks; otherwise
+  `overlay`; passwords are `readonly`;
+- `pinnedSpans` = W3C TextQuoteSelector + TextPositionSelector (+ normFallback),
+  compatible with existing `reanchorPinnedSpans()`;
+- `tier` = focused 0, visible 1, retained off-screen 2.
+
+Units: DOMRect and the layout fields are CSS pixels in the same space; normRect
+is a ratio so it is DPR-independent. The runtime's `paint` layer converts to
+physical pixels with the existing `normRectToPhysicalRect` round-at-edges rule.
+`SceneCandidate.box` is the clipped viewport CSS box (a host can offset it by
+`viewportOffsetX/Y`).
+
+## Security / boundary
+
+- Content script runs in the isolated world; page text is untrusted and is
+  only written via `textContent` / form `.value` (never innerHTML/eval).
+- Password block text is cleared at capture time; password targets are refused
+  by both the projection (`writable:'readonly'`) and content script.
+- Manifest validator rejects MV2 fields, remote paths, `<all_urls>`, file://
+  or chrome:// matches, and non-allowlisted permissions.
+- No new MCP primitives: the top-level tool surface remains exactly four.
+- `all_frames: false` for the skeleton; a future cross-frame variant must put
+  frameId into documentKey to keep nodeIds unique.
