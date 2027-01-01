@@ -46,6 +46,12 @@ ipc.rs parse/validate
 - `OverlayWindowState.awakening_region` 只保存当前波的中心/半径/到期时刻；`refresh_overlay_region` 在波生效时把该方框（+2 px 安全边）并入 `SetWindowRgn`，否则硬裁剪会把波纹裁成不可见。到期/溶散后 region 回到 patches+spatial ink 的正常几何。
 - 未修改 overlay 的窗口样式或创建路径；仍然是 `CLICK_THROUGH_EX_STYLE`：`WS_EX_NOACTIVATE` (0x08000000) + `WS_EX_TOOLWINDOW` (0x00000080) + `WS_EX_TRANSPARENT` (0x00000020)，不调用 `SetForegroundWindow`，不显示任务栏/Alt+Tab 入口。`smoke_awakening_wave.py` 在 trigger 后通过 `layer1.state.exStyle` 复查这 3 个 bit。
 
+### 1.4 DirectComposition 设备创建与 Win11 `E_NOINTERFACE`
+
+- 根因（真机探针）：`DCompositionCreateDevice3` 的 `iid` 只能是 `IDCompositionDevice` 或 `IDCompositionDesktopDevice`。传入 `IDCompositionDevice3` 时 Win11 返回 `E_NOINTERFACE (0x80004002)`，随后旧 fallback `DCompositionCreateDevice` 得到的对象不实现 `IDCompositionDevice2`（`create1(Device) -> Device2 false`），于是 `DcompAwakeningWave::new` 的 `device.cast::<IDCompositionDevice2>()` 失败。
+- 修复：改请求文档允许的 `IDCompositionDevice`（同一对象再 QI 到 `IDCompositionDevice3` 取 blur tier，并 QI 到 `IDCompositionDevice2` 给 virtual surface 与 shared sheet 用）；`DCompositionCreateDevice3` 不可用时先试 `DCompositionCreateDevice2::<IDCompositionDevice>`（同样暴露 Device2），最后才用 legacy `DCompositionCreateDevice`。真机探针确认 `create3(Device)->Device2 true / Device3 true`、`create2(Device)->Device2 true / Device3 false`、`create3(Device3) ERR`。
+- 回归单测 `dcomp_device_creation_uses_documented_iid_and_exposes_device2` 同时做源码契约断言（不得再出现 `Device3` IID）和本机 D3D11/DComp 探针（无桌面时 graceful skip）。
+
 ## 2. 显存瘦身（75.7 MiB -> 1 MiB）
 
 旧实现：4–6 个 `IDCompositionVirtualSurface`，每个按自己外径分配正方形（1500 px / 4–6 圈时为 64.5–86.9 MiB；5 圈约 75.7 MiB）。

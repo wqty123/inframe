@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
+    DCompositionCreateDevice, DCompositionCreateDevice2, DCompositionCreateDevice3, IDCompositionAnimation, IDCompositionDevice,
     IDCompositionDevice2, IDCompositionDevice3, IDCompositionEffectGroup,
     IDCompositionGaussianBlurEffect, IDCompositionScaleTransform, IDCompositionSurface,
     IDCompositionTarget, IDCompositionTransform, IDCompositionVirtualSurface, IDCompositionVisual,
@@ -1783,19 +1783,38 @@ unsafe fn create_composition_swapchain(
 }
 
 /// Create the newest DirectComposition device available (issue #129): Device3
-/// exposes `CreateGaussianBlurEffect`; when `DCompositionCreateDevice3` is
-/// missing or the ADD/Device3 cast fails, gracefully fall back to the legacy
-/// `DCompositionCreateDevice` (QI'd to Device2) so the overlay still comes up.
+/// exposes `CreateGaussianBlurEffect`.
+///
+/// `DCompositionCreateDevice3` / `DCompositionCreateDevice2` only accept the
+/// documented IIDs `IDCompositionDevice` or `IDCompositionDesktopDevice`.
+/// Asking `DCompositionCreateDevice3` for `IDCompositionDevice3` fails with
+/// E_NOINTERFACE on the Win11 test machine. Asking either modern creator for
+/// `IDCompositionDevice` returns the same device object, which still QIs to
+/// Device3 (for blur) and IDCompositionDevice2 (needed by virtual surfaces and
+/// the shared awakening sheet). The legacy `DCompositionCreateDevice` object
+/// does NOT expose IDCompositionDevice2 on that build, so it is only the
+/// last-resort fallback after the Device2-capable creators.
 unsafe fn create_composition_device(
     dxgi_device: &IDXGIDevice,
     d3d_unknown: &windows::core::IUnknown,
 ) -> Option<(IDCompositionDevice, Option<IDCompositionDevice3>)> {
-    match DCompositionCreateDevice3::<_, IDCompositionDevice3>(d3d_unknown) {
-        Ok(device3) => match device3.cast::<IDCompositionDevice>() {
-            Ok(device) => return Some((device, Some(device3))),
-            Err(e) => tracing::warn!("dcomp init: Device3→Device cast failed: {e}"),
-        },
-        Err(e) => tracing::debug!("dcomp init: DCompositionCreateDevice3 unavailable ({e}); falling back to Device2"),
+    match DCompositionCreateDevice3::<_, IDCompositionDevice>(d3d_unknown) {
+        Ok(device) => {
+            let device3 = device.cast::<IDCompositionDevice3>().ok();
+            return Some((device, device3));
+        }
+        Err(e) => tracing::debug!(
+            "dcomp init: DCompositionCreateDevice3(IDCompositionDevice) unavailable ({e}); trying Device2"
+        ),
+    }
+    match DCompositionCreateDevice2::<_, IDCompositionDevice>(d3d_unknown) {
+        Ok(device) => {
+            let device3 = device.cast::<IDCompositionDevice3>().ok();
+            return Some((device, device3));
+        }
+        Err(e) => tracing::debug!(
+            "dcomp init: DCompositionCreateDevice2(IDCompositionDevice) unavailable ({e}); falling back to legacy"
+        ),
     }
     let legacy: IDCompositionDevice = DCompositionCreateDevice(dxgi_device).ok()?;
     Some((legacy, None))
@@ -4564,6 +4583,72 @@ mod tests {
         }
         assert!(build_awakening_ring_placements(&oversized, center.0, center.1).is_err(),
             "oversized scale requests fail before allocation");
+    }
+
+    /// Regression contract for the Win11 E_NOINTERFACE bug: DCompositionCreateDevice3's
+    /// iid must be a documented interface (IDCompositionDevice), not
+    /// IDCompositionDevice3; and a Device2-capable creator must be tried before the
+    /// legacy DCompositionCreateDevice fallback (that object lacks Device2). When a
+    /// real D3D11 device is available, the chosen creator must also expose Device2.
+    #[test]
+    fn dcomp_device_creation_uses_documented_iid_and_exposes_device2() {
+        let src = include_str!("overlay_dcomp.rs");
+        let wrong_iid = ["DCompositionCreateDevice3::<_, ", "IDCompositionDevice3>"].concat();
+        assert!(
+            !src.contains(&wrong_iid),
+            "DCompositionCreateDevice3 must not be asked for the undocumented Device3 IID"
+        );
+        let p3 = src
+            .find("DCompositionCreateDevice3::<_, IDCompositionDevice>(d3d_unknown)")
+            .expect("Device3 creator must request the documented IDCompositionDevice IID");
+        let p2 = src
+            .find("DCompositionCreateDevice2::<_, IDCompositionDevice>(d3d_unknown)")
+            .expect("a Device2-capable creator must be in the fallback ladder");
+        let legacy = src
+            .find("let legacy: IDCompositionDevice = DCompositionCreateDevice(dxgi_device)")
+            .expect("legacy creator fallback must remain");
+        assert!(p3 < p2 && p2 < legacy, "Device3 -> Device2 -> legacy fallback order");
+
+        // Real-machine probe: gracefully skip if D3D11 desktop is unavailable (CI
+        // headless); on this Win11 laptop it must pass after the fix.
+        let mut d3d: Option<ID3D11Device> = None;
+        for driver in [
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        ] {
+            let mut candidate: Option<ID3D11Device> = None;
+            let created = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut candidate),
+                    None,
+                    None,
+                )
+            };
+            if created.is_ok() && candidate.is_some() {
+                d3d = candidate;
+                break;
+            }
+        }
+        let Some(d3d) = d3d else {
+            eprintln!("skipped: D3D11 device unavailable on this test host");
+            return;
+        };
+        let unknown: windows::core::IUnknown = d3d.cast().unwrap();
+        let dxgi: IDXGIDevice = d3d.cast().unwrap();
+        let Some((device, _device3)) = (unsafe { create_composition_device(&dxgi, &unknown) }) else {
+            eprintln!("skipped: DirectComposition device unavailable on this test host");
+            return;
+        };
+        assert!(
+            device.cast::<IDCompositionDevice2>().is_ok(),
+            "DirectComposition device creator must expose IDCompositionDevice2"
+        );
     }
 }
 
