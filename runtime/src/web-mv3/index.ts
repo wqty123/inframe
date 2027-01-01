@@ -1,0 +1,13 @@
+/**
+ * #374 macro adapter 1 - generic Web MV3 capture / injection / structure
+ * extraction kit. Pure TypeScript, DOM-free so the runtime can validate and
+ * project extension frames without a browser.
+ *
+ * The installable Chrome MV3 skeleton lives in extensions/web-mv3/.
+ */
+export * from './protocol.js';
+export * from './structure.js';
+export * from './living-nodes.js';
+export * from './bridge.js';
+export * from './manifest.js';
+export * from './host-ingest.js';

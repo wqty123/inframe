@@ -17,6 +17,7 @@ set(newtype_win_hook_driver_headers
     src/detour.hpp
     src/minhook_detours_backend.hpp
     src/dwrite_hook.hpp
+    src/dwrite_selective_adapter.hpp
     src/dxgi_present_hook.hpp
     src/hook_watchdog.hpp
     src/local_nmt_interface.hpp
@@ -120,6 +121,7 @@ if(BUILD_TESTING)
         tests/safety_inspector_tests.cpp
         tests/hook_watchdog_tests.cpp
         tests/os_layer_contract_tests.cpp
+        tests/dwrite_selective_adapter_tests.cpp
     )
     target_link_libraries(newtype_hook_tests PRIVATE newtype_win_hook_headers)
     if(MSVC)
