@@ -13,6 +13,7 @@ import { PAINT_DIAGRAM_LEGACY_FORMATS, PAINT_UI_CATALOG_TYPES } from './types.js
 import { HYBRID_RECALL_MAX_VECTOR_DIMENSION } from './hybrid-recall.js';
 import { DEFAULT_LANE_ID, ExecutorError, type LaneId } from './executor.js';
 import { LOCAL_OP_SLA_MS, withDeadline, type BackgroundJobProgress } from './sla-budget.js';
+import { LIVING_NODE_MAX_EPOCH, StaleNodeError } from './living-node.js';
 import {
   NewtypeRuntime,
   isStrictIPv4LoopbackHost,
@@ -836,6 +837,11 @@ const upsertPaintOpSchema = z.object({
   degraded: paintBackgroundStatusSchema.optional(),
   backgroundJob: paintBackgroundStatusSchema.optional(),
   background_job: paintBackgroundStatusSchema.optional(),
+  /** #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`. */
+  target: z.object({
+    nodeId: z.string().min(1).max(256),
+    expectedEpoch: z.number().int().min(0).max(LIVING_NODE_MAX_EPOCH),
+  }).strict().optional(),
 }).strict();
 
 const streamPaintMutationShape = {
@@ -1065,6 +1071,11 @@ const actionOpSchema = z.object({
   targetKind: z.string().max(128).optional(),
   irreversible: z.boolean().optional(),
   payload: z.record(z.string(), z.unknown()).optional(),
+  /** #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`. */
+  target: z.object({
+    nodeId: z.string().min(1).max(256),
+    expectedEpoch: z.number().int().min(0).max(LIVING_NODE_MAX_EPOCH),
+  }).strict().optional(),
 }).strict();
 
 export interface ActPolicy {
@@ -2257,6 +2268,17 @@ export function registerNewtypeMcpTools(
       runtime.traces.beginInteraction(interactionId);
       if (trace) runtime.traces.annotateLatestModelTiming(trace, undefined, interactionId);
       let paintOp = op as PaintOp;
+      // #374 P-1b: reject stale node epoch before mutating/dispatching overlay state.
+      if (paintOp.op === 'upsert' && paintOp.target !== undefined) {
+        try {
+          runtime.verifyNodeTarget(paintOp.target);
+        } catch (error) {
+          if (error instanceof StaleNodeError) {
+            throw new Error(JSON.stringify(error.toPayload()));
+          }
+          throw error;
+        }
+      }
       if (visualCitationRequest !== undefined) {
         try {
           paintOp = await resolveVisualCitationPaintOp(paintOp, visualCitationRequest, options.visualCitation);
@@ -2450,6 +2472,17 @@ export function registerNewtypeMcpTools(
       }
       if (!action) throw new ActError('INVALID_ACTION', 'newtype.act requires exactly one of action or pipeline');
       const op = action as ActionOp;
+      // #374 P-1b: reject stale node epoch before executing any action.
+      if (op.target !== undefined) {
+        try {
+          runtime.verifyNodeTarget(op.target);
+        } catch (error) {
+          if (error instanceof StaleNodeError) {
+            throw new Error(JSON.stringify(error.toPayload()));
+          }
+          throw error;
+        }
+      }
       validateWindowThousandthsAction(op);
       let details: unknown;
       const localFamily = localDataActionFamily(op.kind);

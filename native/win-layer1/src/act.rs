@@ -260,6 +260,7 @@ mod tests {
             target_kind: Some("password_field".into()),
             irreversible: true,
             payload: Default::default(),
+            target: None,
         };
         assert!(matches!(
             validate_action(&op),
@@ -276,6 +277,7 @@ mod tests {
             target_kind: None,
             irreversible: false,
             payload: json!({"x": 1}).as_object().unwrap().clone(),
+            target: None,
         };
         assert_eq!(
             validate_action(&op),
@@ -291,6 +293,7 @@ mod tests {
             target_kind: None,
             irreversible: false,
             payload: payload.as_object().cloned().unwrap_or_default(),
+            target: None,
         }
     }
 
@@ -1812,6 +1815,7 @@ mod platform {
                 target_kind: None,
                 irreversible: true,
                 payload: payload.as_object().cloned().unwrap_or_default(),
+                target: None,
             }
         }
 

@@ -17,6 +17,12 @@ import {
   SPOTLIGHT_DEFAULT_TOKEN_BUDGET,
 } from './attention.js';
 import { WorkingStateKernel } from './working-state-kernel.js';
+import {
+  LocalDeterministicRouter,
+  assertValidLivingNodeEpoch,
+  checkNodeTargetFreshness,
+  type NodeTargetRef,
+} from './living-node.js';
 import { collectBareObserveDesktopFallback } from './desktop-window-probe.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import {
@@ -1056,6 +1062,18 @@ export class NewtypeRuntime {
   /** Round55 profile-only stage timings consumed by mcp-transport after runtime.observe. */
   private lastObserveProfile: ObserveProfileTimings | null = null;
   private readonly overlayStateRevs = new Map<string, { hash: string; rev: number }>();
+  /** #374 P-1b: per-node epoch/tileHash registry and bounded removed-id journal for sinceRev. */
+  private readonly nodeEpochs = new Map<string, { epoch: number; tileHash?: string; rev: number }>();
+  private readonly removedNodeEvents: Array<{ nodeId: string; rev: number }> = [];
+  private lastSpatialObjectIds = new Set<string>();
+  private static readonly MAX_REMOVED_NODE_EVENTS = 512;
+  /** #374 P-1b: zero-inference local deterministic router. */
+  readonly localRouter = new LocalDeterministicRouter();
+  readonly deterministicRouter = {
+    routeCommandWord: (rawInput: string) => this.localRouter.routeCommandWord(rawInput),
+    lookupNode: (nodeId: string, expectedEpoch?: number, currentTileHash?: string) =>
+      this.localRouter.lookupNode(nodeId, expectedEpoch, this.stateRev, currentTileHash),
+  };
   /** Round65: identity-scoped hash memo, lazily allocated and reset at each observe. */
   private overlayStateHashCache: WeakMap<PaintUpsertOp, string> | undefined;
   private lastSceneHwnd: number | undefined;
@@ -2802,6 +2820,53 @@ export class NewtypeRuntime {
   }
 
   /** Primitive 1: `newtype.observe` */
+  private recordRemovedNodeId(nodeId: string): void {
+    this.removedNodeEvents.push({ nodeId, rev: this.stateRev });
+    if (this.removedNodeEvents.length > NewtypeRuntime.MAX_REMOVED_NODE_EVENTS) {
+      this.removedNodeEvents.splice(0, this.removedNodeEvents.length - NewtypeRuntime.MAX_REMOVED_NODE_EVENTS);
+    }
+  }
+
+  /** #374 P-1b: record/update a node's latest epoch and optional tile hash. */
+  registerNodeEpoch(nodeId: string, epoch: number, tileHash?: string): void {
+    if (typeof nodeId !== 'string' || nodeId.length === 0) {
+      throw new TypeError('nodeId must be a non-empty string');
+    }
+    const validEpoch = assertValidLivingNodeEpoch(epoch, 'epoch');
+    this.stateRev += 1;
+    this.nodeEpochs.set(nodeId, {
+      epoch: validEpoch,
+      ...(tileHash !== undefined ? { tileHash } : {}),
+      rev: this.stateRev,
+    });
+  }
+
+  /** #374 P-1b: mark a node removed and record it for incremental `sinceRev` `removedIds[]`. */
+  removeNodeEpoch(nodeId: string): boolean {
+    const removed = this.nodeEpochs.delete(nodeId);
+    this.localRouter.remove(nodeId);
+    if (removed) {
+      this.stateRev += 1;
+      this.recordRemovedNodeId(nodeId);
+    }
+    return removed;
+  }
+
+  /**
+   * #374 P-1b: verify `target: { nodeId, expectedEpoch }` against the registered
+   * epoch/tileHash before any paint/act write. Throws `StaleNodeError` (`E_STALE_NODE`)
+   * on stale epoch or tile hash drift so old coordinates are never silently reused.
+   */
+  verifyNodeTarget(target: NodeTargetRef, currentTileHash?: string): void {
+    const entry = this.nodeEpochs.get(target.nodeId);
+    if (entry === undefined) return;
+    const tileHashChanged =
+      entry.tileHash !== undefined &&
+      currentTileHash !== undefined &&
+      entry.tileHash !== currentTileHash;
+    checkNodeTargetFreshness(target, entry.epoch, tileHashChanged, this.stateRev);
+  }
+
   observe(req: ObserveRequest = {}, nowTs = Date.now()): ObserveResult {
     this.assertActive();
     // Hash memo is scoped to this synchronous observe: one op identity hashes at
@@ -3079,6 +3144,39 @@ export class NewtypeRuntime {
     // Opt-in compact placement hints: absent by default and therefore zero budget cost
     // for the lightweight spotlight. Existing spotlight.parafovea.window.freeMargins stay unchanged.
     if (req.includePlacementHints === true) result.placementHints = this.placementHints(nowTs);
+    // #374 P-1b: incremental node removals since `sinceRev` (omitted when empty so
+    // quiet `sinceRev` responses keep their minimal `{ts, rev, viewMode}` shape).
+    if (sinceRev !== undefined) {
+      const currentSpatialIds = new Set<string>();
+      for (const obj of spatialObjects) {
+        const oid = (obj as { objectId?: unknown } | null)?.objectId;
+        if (typeof oid === 'string') currentSpatialIds.add(oid);
+      }
+      if (this.lastSpatialObjectIds.size > 0) {
+        for (const prevId of this.lastSpatialObjectIds) {
+          if (!currentSpatialIds.has(prevId)) {
+            this.recordRemovedNodeId(prevId);
+          }
+        }
+      }
+      this.lastSpatialObjectIds = currentSpatialIds;
+      const removedIds: string[] = [];
+      const seenRemoved = new Set<string>();
+      for (const ev of this.removedNodeEvents) {
+        if (ev.rev > sinceRev && !seenRemoved.has(ev.nodeId)) {
+          seenRemoved.add(ev.nodeId);
+          removedIds.push(ev.nodeId);
+        }
+      }
+      if (removedIds.length > 0) result.removedIds = removedIds;
+    } else {
+      const currentSpatialIds = new Set<string>();
+      for (const obj of spatialObjects) {
+        const oid = (obj as { objectId?: unknown } | null)?.objectId;
+        if (typeof oid === 'string') currentSpatialIds.add(oid);
+      }
+      this.lastSpatialObjectIds = currentSpatialIds;
+    }
     // Always surface live background jobs regardless of sinceRev/viewMode: their
     // progress/completion is the only automatic notification path (no new MCP tool).
     if (backgroundJobs.length > 0) result.backgroundJobs = backgroundJobs;
