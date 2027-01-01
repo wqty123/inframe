@@ -612,6 +612,13 @@ mod platform {
             && now_ms.saturating_sub(last_observe_ms) <= MONITOR_OBSERVE_ACTIVE_LEASE_MS
     }
 
+    /// True when an observe request is asking for scene-level content (UIA/OCR).
+    /// Metadata-only event long-polls still get the latest capture metadata from the
+    /// idle 1Hz path and must not renew the WGC active-frame demand lease.
+    fn observe_demands_scene(request: &ObserveRequest) -> bool {
+        request.include_uia || request.include_ocr
+    }
+
     /// All-frame idle gate: time supplied for deterministic unit tests.
     fn monitor_idle_frame_due(now_ms: u64, last_any_ms: Option<u64>) -> bool {
         match last_any_ms {
@@ -1236,9 +1243,15 @@ mod platform {
         }
 
         pub fn observe(&self, request: &ObserveRequest) -> Result<ObserveResult, String> {
-            // Round86 demand lease: while callers observe, keep small dirty updates
-            // frame-synchronous; after the lease expires, coalesce all idle frames.
-            self.shared.last_observe_ms.store(now_ms(), Ordering::Relaxed);
+            // Round86 demand lease: only scene-level observe demand (UIA/OCR) arms
+            // the 300ms active lease. Metadata-only reflex long-polls (the runtime's
+            // default 40ms loop) must not pin the WGC 10Hz path forever while idle
+            // (Refs #374: ~0.30 CPU-s/s steady-state idle instead of ~1Hz coalescing).
+            // Visual-sample requests stay excluded: the 200ms pointer heartbeat can
+            // keep them non-empty even while the pointer is motionless.
+            if observe_demands_scene(request) {
+                self.shared.last_observe_ms.store(now_ms(), Ordering::Relaxed);
+            }
             let mut result = empty_observe(now_ms());
             // Drain only what the background monitor observed since the previous
             // observe; the target is re-armed against the current foreground below.
@@ -2402,6 +2415,29 @@ mod platform {
             }
             assert!(accepted <= 7, "idle all-frame copies must collapse to <=1Hz: {accepted}");
             assert!(accepted >= 2, "idle frame progress must not stall");
+        }
+
+        #[test]
+        fn metadata_only_observe_does_not_renew_wgc_demand_lease() {
+            let metadata_only = ObserveRequest {
+                include_uia: false,
+                include_ocr: false,
+                ..ObserveRequest::default()
+            };
+            assert!(!observe_demands_scene(&metadata_only));
+            let scene_scan = ObserveRequest {
+                include_uia: true,
+                include_ocr: false,
+                ..ObserveRequest::default()
+            };
+            assert!(observe_demands_scene(&scene_scan));
+            let ocr_only = ObserveRequest {
+                include_uia: false,
+                include_ocr: true,
+                ..ObserveRequest::default()
+            };
+            assert!(observe_demands_scene(&ocr_only));
+            assert!(observe_demands_scene(&ObserveRequest::default()));
         }
 
         #[test]

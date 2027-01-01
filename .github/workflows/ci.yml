@@ -84,6 +84,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
         run: npm test
 
+      - name: Validate eval Python harnesses (stdlib only)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.runtime == 'true'
+        run: python3 -m unittest discover -s eval/seg-bench -p 'test_*.py' -v
+
   native-win-layer1:
     name: Native win-layer1 (Rust)
     needs: changes
