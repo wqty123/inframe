@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   ActError,
   estimateTokens,
@@ -160,16 +163,18 @@ test('#373: layer1-mcp skips EyeTrax Python probe when sidecar script does not e
     probeCalls += 1;
     return true;
   });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'newtype-audit-373-'));
   const prevScript = process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
-  process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = 'D:/nonexistent-dir-373/missing_eyetrax_sidecar.py';
+  process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = path.join(tmpDir, 'missing_eyetrax_sidecar.py');
   t.after(() => {
     setEyetraxPythonProbeForTests(null);
     if (prevScript === undefined) delete process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT;
     else process.env.NEWTYPE_GAZE_SIDECAR_SCRIPT = prevScript;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   const store = new NewtypeSettingsStore({
-    filePath: 'D:/newtype-sessions/v1-handoff/tmp-373-settings.json',
+    filePath: path.join(tmpDir, 'tmp-373-settings.json'),
     env: { NEWTYPE_GAZE_ENABLED: '1', NEWTYPE_GAZE_SIDECAR_ENABLED: '1' },
   });
   const handle = await startLayer1McpRuntime({

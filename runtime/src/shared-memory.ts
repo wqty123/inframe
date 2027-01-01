@@ -249,6 +249,9 @@ function registerSharedMemoryExitHook(): void {
  */
 export function readSharedMemorySeqlock(memory: ArrayBuffer): number {
   if (memory.byteLength < SHARED_MEMORY_SEQLOCK_OFFSET + 4) return 0;
+  // Note: ECMAScript Atomics.load only guarantees cross-thread hardware acquire ordering on
+  // SharedArrayBuffer; on a non-shared ArrayBuffer it is not guaranteed to emit an acquire
+  // instruction on ARM64.
   return Atomics.load(new Uint32Array(memory, SHARED_MEMORY_SEQLOCK_OFFSET, 1), 0);
 }
 

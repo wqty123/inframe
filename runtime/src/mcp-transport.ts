@@ -301,8 +301,10 @@ function applyLocalDataAction(runtime: NewtypeRuntime, op: ActionOp, nowTs: numb
     const kernel = runtime.workingStateKernel;
     if (mode === 'get' || mode === 'snapshot') return { workingState: kernel.snapshot() };
     if (mode === 'setGoal') {
-      const goal = payload.goal === null ? null : typeof payload.goal === 'string' ? payload.goal : null;
-      return { workingState: kernel.setGoal(goal, nowTs) };
+      if (payload.goal !== null && typeof payload.goal !== 'string') {
+        throw new Error('workingState.setGoal requires string or null payload.goal');
+      }
+      return { workingState: kernel.setGoal(payload.goal, nowTs) };
     }
     if (mode === 'pin') {
       if (typeof payload.id !== 'string' || typeof payload.label !== 'string') {

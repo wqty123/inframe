@@ -34,7 +34,9 @@ export interface WindowThousandthsDragPayload {
 }
 
 const thousandthCoordSchema = z.number().int().min(0).max(999);
-const positiveHwndSchema = z.number().int().positive();
+const positiveHwndSchema = z.number().int().positive().refine(Number.isSafeInteger, {
+  message: 'targetHwnd must be a safe positive integer',
+});
 
 export const windowThousandthsPointPayloadSchema = z.object({
   x: thousandthCoordSchema,
@@ -150,6 +152,9 @@ export function physicalToWindowThousandths(
   physicalY: number,
   snapshot: ClientRectSnapshot,
 ): { readonly x: number; readonly y: number } {
+  if (!Number.isFinite(physicalX) || !Number.isFinite(physicalY)) {
+    throw new ActError('COORDINATE_OUT_OF_BOUNDS', `invalid physical coordinate: (${physicalX}, ${physicalY}) must be finite`);
+  }
   if (snapshot.width <= 0 || snapshot.height <= 0) {
     throw new ActError('WINDOW_CHANGED', `target window client rect is empty: ${snapshot.width}x${snapshot.height}`);
   }
