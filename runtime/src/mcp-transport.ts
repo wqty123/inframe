@@ -44,11 +44,13 @@ import {
 } from './settings-http.js';
 import type {
   ActionOp,
+  BackdropSynthesisResult,
   ChildSessionControlResult,
   ChildSessionLaunchOptIn,
   ChildSessionStatus,
   ObserveRequest,
   PaintImageSource,
+  PaintUpsertOp,
   Rect,
   ObserveResult,
   PaintOp,
@@ -582,6 +584,13 @@ const observeOutputSchema = z.object({
     queueDrops: z.number().int().nonnegative().optional(),
     unavailableReason: z.string().optional(),
     keySinkDegradedReason: z.string().optional(),
+  }).strict().optional(),
+  // #374 P-5: route chosen from the same TSF host diagnostics.
+  microInputGate: z.object({
+    route: z.enum(['tsf_host', 'micro_input_bar']),
+    reason: z.enum(['tsf_host_active', 'tsf_host_inactive', 'tsf_host_unavailable', 'tsf_host_degraded', 'tsf_host_unobserved']),
+    tsfHostAvailable: z.boolean(),
+    openMicroInputBar: z.boolean(),
   }).strict().optional(),
   // Round61: read-only child-session state; absent by default and absent at idle.
   childSession: childSessionStatusSchema.optional(),
@@ -1338,6 +1347,12 @@ export interface NewtypeMcpServerOptions {
   readonly visualCitation?: VisualCitationResolveOptions;
   /** Optional zero-copy ROI capture hook used to materialize semantic portals as image patches. */
   readonly captureRoi?: (roi: Rect) => Promise<PaintImageSource> | PaintImageSource;
+  /** #374 P-4: synthesize a clean backdrop patch over an already captured ROI. */
+  readonly synthesizeBackdrop?: (
+    image: PaintImageSource,
+    bbox: Rect,
+    textureTile: boolean,
+  ) => Promise<BackdropSynthesisResult> | BackdropSynthesisResult;
   readonly maxToolInputElements?: number;
   /** Issue #114 Phase 2: dynamic act schema policy (defaults allow both). */
   readonly actPolicy?: ActPolicy;
@@ -2159,6 +2174,96 @@ export function registerNewtypeMcpTools(
     return run;
   };
 
+  /**
+   * #374 P-4: real runtime peel entry. `node.peel` is a local UI action and must
+   * never be sent to the native reversible action executor. Resolve the target
+   * LivingNode's screen bbox, capture a padded ROI, synthesize its clean backdrop
+   * through native `bg_sampler::synthesize_clean_backdrop`, then paint the opaque
+   * replacement patch through the normal ordered paint sink.
+   */
+  const executeNodePeel = async (op: ActionOp, nowTs: number): Promise<Record<string, unknown>> => {
+    assertSpatialActionPermitted(runtime, op);
+    const payload = (op.payload ?? {}) as Record<string, unknown>;
+    const payloadNodeId = typeof payload.nodeId === 'string' && payload.nodeId.length > 0 ? payload.nodeId : undefined;
+    const targetNodeId = op.target?.nodeId ?? payloadNodeId;
+    if (targetNodeId === undefined) throw new Error('node.peel requires nodeId (target.nodeId or payload.nodeId)');
+    if (payloadNodeId !== undefined && op.target !== undefined && payloadNodeId !== op.target.nodeId) {
+      throw new Error('node.peel payload.nodeId must match target.nodeId');
+    }
+    const node = runtime.spatialObjects.get(targetNodeId, nowTs);
+    if (node === undefined) throw new Error(`node.peel target node not found: ${targetNodeId}`);
+    if (options.captureRoi === undefined || options.synthesizeBackdrop === undefined) {
+      throw new Error('node.peel requires captureRoi and synthesizeBackdrop wiring');
+    }
+    const textureTile = payload.textureTile === true || payload.isTextureTile === true;
+    // The periodic-texture path needs its 128px context margin; the solid/plane
+    // ring path needs only the 8px sampling ring. Round outward to integer pixels.
+    const margin = textureTile ? 128 : 8;
+    const left = Math.floor(node.box.x - margin);
+    const top = Math.floor(node.box.y - margin);
+    const right = Math.ceil(node.box.x + node.box.width + margin);
+    const bottom = Math.ceil(node.box.y + node.box.height + margin);
+    const roi: Rect = { x: left, y: top, width: right - left, height: bottom - top };
+    if (!(roi.width > 0 && roi.height > 0)) throw new Error('node.peel target has an empty bbox');
+    const image = await options.captureRoi(roi);
+    if (image.format !== 'bgra8') throw new Error(`node.peel capture must be bgra8, got ${image.format}`);
+    const bbox: Rect = {
+      x: Math.round(node.box.x - image.originX),
+      y: Math.round(node.box.y - image.originY),
+      width: Math.round(node.box.width),
+      height: Math.round(node.box.height),
+    };
+    if (bbox.x < 0 || bbox.y < 0 || bbox.width <= 0 || bbox.height <= 0
+      || bbox.x + bbox.width > image.width || bbox.y + bbox.height > image.height) {
+      throw new Error('node.peel target bbox lies outside the captured ROI');
+    }
+    const result = await options.synthesizeBackdrop(image, bbox, textureTile);
+    if (result.width !== bbox.width || result.height !== bbox.height) {
+      throw new Error('node.peel synthesis patch does not match the target bbox');
+    }
+    const summary = { method: result.method, width: result.width, height: result.height };
+    if (result.shared === undefined) {
+      // GhostSlotFallback has no synthesized pixels. Do not paint a fake image patch.
+      return { peeled: false, nodeId: targetNodeId, ...summary, reason: 'ghost_slot_fallback' };
+    }
+    const paintId = typeof payload.paintId === 'string' && payload.paintId.length > 0
+      ? payload.paintId
+      : `peel:${targetNodeId}`;
+    const parameters: Record<string, number | string | boolean> = {
+      peelOf: targetNodeId,
+      backdropMethod: result.method,
+      backdropRmse255: result.rmse255,
+      backdropInlierRate: result.inlierRate,
+      backdropAutocorrPeak: result.autocorrPeak,
+      backdropElapsedUs: result.elapsedUs,
+      ...(result.periodPx === undefined ? {} : {
+        backdropPeriodX: result.periodPx[0],
+        backdropPeriodY: result.periodPx[1],
+      }),
+    };
+    const peelPaint = {
+      op: 'upsert',
+      id: paintId,
+      rect: { ...node.box },
+      kind: 'image_patch',
+      content: `clean backdrop (${result.method})`,
+      image: result.shared,
+      semantics: { role: 'annotation', sourceObjectId: targetNodeId, parameters },
+      ...(typeof payload.zIndex === 'number' && Number.isFinite(payload.zIndex) ? { zIndex: payload.zIndex } : {}),
+      ...(typeof payload.ttlMs === 'number' && Number.isFinite(payload.ttlMs) && payload.ttlMs > 0 ? { ttlMs: payload.ttlMs } : {}),
+    } as PaintUpsertOp;
+    const sunk = await dispatchPaintToSink(peelPaint as PaintOp);
+    runtime.paint((sunk ?? peelPaint) as PaintOp, nowTs);
+    runtime.ledger.append({ ts: nowTs, kind: 'node_peel', text: `${op.kind}: ${op.summary}`, metadata: payload });
+    return {
+      peeled: true,
+      nodeId: targetNodeId,
+      paintId,
+      ...summary,
+      ...(result.periodPx === undefined ? {} : { periodPx: [...result.periodPx] }),
+    };
+  };
+
   server.registerTool(
     'newtype.observe',
     {
@@ -2515,6 +2620,9 @@ export function registerNewtypeMcpTools(
           text: `${op.kind}: ${op.summary}`,
           metadata: op.payload,
         });
+      } else if (op.kind === 'node.peel') {
+        // #374 P-4: local UI peel, never sent to the native ActionExecutor.
+        details = await executeNodePeel(op, nowTs ?? Date.now());
       } else if (op.kind.startsWith('spatial.')) {
         // Issue #117: spatial.* bypasses the reverse executor, so the runtime state and
         // permission policy must be enforced here before captureRoi or any mutation.

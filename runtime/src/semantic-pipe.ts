@@ -1,4 +1,11 @@
 import type { PaintUpsertOp, Rect } from './types.js';
+import { planNodeToChartTransform, type AsyncChartExtractionPlan } from './multimodal-gates.js';
+import {
+  SUBSTRATES,
+  assertValidLivingNodeEpoch,
+  type NodeTargetRef,
+  type Substrate,
+} from './living-node.js';
 
 /**
  * Universal cross-window visual semantic pipe primitive (issue #156 capability 5).
@@ -31,6 +38,10 @@ export interface SemanticPipePayload {
   readonly provenance: unknown;
   /** Source-window QueryPerformanceCounter tick for causal ordering. */
   readonly qpcTick: number;
+  /** Optional stable LivingNode address (`nodeId` = objectId across epochs), P-5. */
+  readonly nodeId?: string;
+  /** Optional source substrate; non-vector chart data must stay an async extraction skeleton. */
+  readonly sourceSubstrate?: Substrate;
 }
 
 /** A fresh binding that lets `targetHwnd` read `pipeId` as its drop payload. */
@@ -84,11 +95,25 @@ export interface SemanticPipeOverlayOptions {
   readonly targetHwnd?: number;
   /** Clock for buffer-level toOverlayPatch lookups. */
   readonly nowMs?: number;
+  /** Optional stable LivingNode address. Takes precedence over `payload.nodeId`. */
+  readonly nodeId?: string;
+  /** Optional source substrate. Takes precedence over `payload.sourceSubstrate`. */
+  readonly sourceSubstrate?: Substrate;
+  /** Enables `PaintUpsertOp.target` optimistic-concurrency addressing when supplied with nodeId. */
+  readonly expectedEpoch?: number;
+  /** Stable job id for an async chart extraction plan; defaults to semantic-pipe:<pipeId>. */
+  readonly chartJobId?: string;
 }
 
 export interface SemanticPipeOverlayPatch extends PaintUpsertOp {
   readonly rect: Rect;
   readonly semantics: NonNullable<PaintUpsertOp['semantics']>;
+}
+
+/** P-5 node-addressed chart flow plan projected from a semantic-pipe series payload. */
+export interface SemanticPipeChartTransformPlan extends AsyncChartExtractionPlan {
+  readonly pipeId: string;
+  readonly schemaKind: SemanticPipeSchemaKind;
 }
 
 interface StoredPipeEntry {
@@ -135,7 +160,10 @@ function validateBounds(value: unknown, label: string): Rect {
   return { x, y, width, height };
 }
 
-const PAYLOAD_KEYS = new Set(['pipeId', 'sourceHwnd', 'sourceBounds', 'schemaKind', 'data', 'provenance', 'qpcTick']);
+const PAYLOAD_KEYS = new Set([
+  'pipeId', 'sourceHwnd', 'sourceBounds', 'schemaKind', 'data', 'provenance', 'qpcTick',
+  'nodeId', 'sourceSubstrate',
+]);
 
 /** Deterministic, cumulative instrumentation for tests and diagnostics. */
 export interface SemanticPipeDiagnostics {
@@ -213,6 +241,15 @@ function assertSemanticPipePayload(payload: unknown): asserts payload is Semanti
   }
   const qpcTick = validateFiniteNumber(payload.qpcTick, 'semantic pipe qpcTick');
   if (qpcTick < 0) throw new RangeError('semantic pipe qpcTick must be non-negative');
+  if (payload.nodeId !== undefined
+      && (typeof payload.nodeId !== 'string' || payload.nodeId.length === 0)) {
+    throw new TypeError('semantic pipe nodeId must be a non-empty string');
+  }
+  if (payload.sourceSubstrate !== undefined
+      && (typeof payload.sourceSubstrate !== 'string'
+          || !(SUBSTRATES as readonly string[]).includes(payload.sourceSubstrate))) {
+    throw new TypeError('unsupported semantic pipe sourceSubstrate: ' + String(payload.sourceSubstrate));
+  }
 }
 
 /**
@@ -260,6 +297,8 @@ function cloneSemanticPipePayload(payload: unknown): SemanticPipePayload {
   const sourceBounds = cloneFrozenJson(validateBounds(payload.sourceBounds, 'semantic pipe sourceBounds'), 'semantic pipe sourceBounds');
   const data = cloneFrozenJson(payload.data, 'semantic pipe data');
   const provenance = cloneFrozenJson(payload.provenance, 'semantic pipe provenance');
+  const nodeId = payload.nodeId;
+  const sourceSubstrate = payload.sourceSubstrate;
   return freezeTrustedImmutable({
     pipeId: payload.pipeId,
     sourceHwnd: payload.sourceHwnd,
@@ -268,6 +307,8 @@ function cloneSemanticPipePayload(payload: unknown): SemanticPipePayload {
     data,
     provenance,
     qpcTick: payload.qpcTick,
+    ...(nodeId === undefined ? {} : { nodeId }),
+    ...(sourceSubstrate === undefined ? {} : { sourceSubstrate }),
   });
 }
 
@@ -636,9 +677,39 @@ export function toOverlayPatch(payload: SemanticPipePayload, options: SemanticPi
   assertSemanticPipePayload(payload);
   if (options.rect !== undefined) validateBounds(options.rect, 'semantic pipe overlay rect');
   if (options.targetHwnd !== undefined) validateHwnd(options.targetHwnd, 'semantic pipe overlay targetHwnd');
+  if (options.nodeId !== undefined && (typeof options.nodeId !== 'string' || options.nodeId.length === 0)) {
+    throw new TypeError('semantic pipe overlay nodeId must be a non-empty string');
+  }
+  if (options.sourceSubstrate !== undefined
+      && !(SUBSTRATES as readonly string[]).includes(options.sourceSubstrate)) {
+    throw new TypeError('unsupported semantic pipe overlay sourceSubstrate: ' + String(options.sourceSubstrate));
+  }
+  if (options.chartJobId !== undefined
+      && (typeof options.chartJobId !== 'string' || options.chartJobId.length === 0)) {
+    throw new TypeError('semantic pipe chartJobId must be a non-empty string');
+  }
+  if (options.expectedEpoch !== undefined) {
+    assertValidLivingNodeEpoch(options.expectedEpoch, 'semantic pipe expectedEpoch');
+  }
+  const nodeId = options.nodeId ?? payload.nodeId;
+  const sourceSubstrate = options.sourceSubstrate ?? payload.sourceSubstrate;
+  if (sourceSubstrate !== undefined && nodeId === undefined) {
+    throw new TypeError('semantic pipe sourceSubstrate requires nodeId for node-addressed chart projection');
+  }
   const rect = options.rect === undefined ? { ...payload.sourceBounds } : { ...options.rect };
   const table = payload.schemaKind === 'table' ? overlayTable(payload.data) : undefined;
-  const chart = payload.schemaKind === 'series' ? overlayChart(payload.data) : undefined;
+  let chart = payload.schemaKind === 'series' ? overlayChart(payload.data) : undefined;
+  const chartPlan: AsyncChartExtractionPlan | undefined = payload.schemaKind === 'series' && sourceSubstrate !== undefined && nodeId !== undefined
+    ? planNodeToChartTransform(
+        nodeId,
+        sourceSubstrate,
+        options.chartJobId ?? 'semantic-pipe:' + payload.pipeId,
+      )
+    : undefined;
+  // P-5: a pixel/OCR/UIA/DWrite series may not become an interactive chart
+  // immediately. Keep the projection as the placeholder text skeleton and mark
+  // the async plan in semantics.parameters until an extraction job is ready.
+  if (chartPlan !== undefined && !chartPlan.instantConversionAllowed) chart = undefined;
   const parameters: Record<string, number | string | boolean> = {
     pipeId: payload.pipeId,
     schemaKind: payload.schemaKind,
@@ -650,8 +721,19 @@ export function toOverlayPatch(payload: SemanticPipePayload, options: SemanticPi
     sourceHeight: payload.sourceBounds.height,
     structuredJson: toStructuredJson(payload),
   };
+  if (nodeId !== undefined) parameters.nodeId = nodeId;
+  if (sourceSubstrate !== undefined) parameters.sourceSubstrate = sourceSubstrate;
+  if (chartPlan !== undefined) {
+    parameters.chartTransformJobId = chartPlan.jobId;
+    parameters.chartTransformMode = chartPlan.mode;
+    parameters.chartTransformPhase = chartPlan.phase;
+    parameters.instantChartConversionAllowed = chartPlan.instantConversionAllowed;
+  }
   if (options.targetHwnd !== undefined) parameters.targetHwnd = options.targetHwnd;
   if (options.createdAt !== undefined) parameters.createdAt = options.createdAt;
+  const target: NodeTargetRef | undefined = nodeId !== undefined && options.expectedEpoch !== undefined
+    ? { nodeId, expectedEpoch: options.expectedEpoch }
+    : undefined;
   const patch: SemanticPipeOverlayPatch = {
     op: 'upsert',
     id: options.id ?? 'semantic-pipe:' + payload.pipeId,
@@ -664,9 +746,40 @@ export function toOverlayPatch(payload: SemanticPipePayload, options: SemanticPi
     ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
     ...(options.opacity === undefined ? {} : { opacity: options.opacity }),
     ...(options.createdAt === undefined ? {} : { createdAt: options.createdAt }),
+    ...(target === undefined ? {} : { target }),
     semantics: { role: 'annotation', parameters },
   };
   return patch;
+}
+
+/**
+ * P-5 node-addressed chart extraction plan for a semantic-pipe series payload.
+ * `nodeId` and `sourceSubstrate` come from the payload (or an explicit override);
+ * only vector `dom`/`pdf` sources permit instant conversion, everything else
+ * returns `placeholder_skeleton` with `instantConversionAllowed: false`.
+ */
+export function planSemanticPipeChartTransform(
+  payload: SemanticPipePayload,
+  jobId: string,
+  options: { readonly nodeId?: string; readonly sourceSubstrate?: Substrate } = {},
+): SemanticPipeChartTransformPlan {
+  assertSemanticPipePayload(payload);
+  if (payload.schemaKind !== 'series') {
+    throw new TypeError('semantic pipe chart transform requires a series payload, got ' + payload.schemaKind);
+  }
+  if (typeof jobId !== 'string' || jobId.length === 0) {
+    throw new TypeError('semantic pipe chart transform jobId must be a non-empty string');
+  }
+  const nodeId = options.nodeId ?? payload.nodeId;
+  const sourceSubstrate = options.sourceSubstrate ?? payload.sourceSubstrate;
+  if (nodeId === undefined) {
+    throw new TypeError('semantic pipe chart transform requires nodeId');
+  }
+  if (sourceSubstrate === undefined) {
+    throw new TypeError('semantic pipe chart transform requires sourceSubstrate');
+  }
+  const plan = planNodeToChartTransform(nodeId, sourceSubstrate, jobId);
+  return { ...plan, pipeId: payload.pipeId, schemaKind: payload.schemaKind };
 }
 
 // ---------------------------------------------------------------------------

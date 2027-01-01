@@ -2,8 +2,8 @@ import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { computePosition, offset, shift, type Placement, type Platform } from './vendor/floating-ui.core.mjs';
 import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, SpotlightFreeMargin, UiEvent } from './types.js';
-import type { PaintBackgroundState, PaintBackgroundStatus } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintImageSource, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, SpotlightFreeMargin, UiEvent } from './types.js';
+import type { BackdropSynthesisResult, PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
 import {
   isValidSrgbRgb,
@@ -762,6 +762,20 @@ export class WindowsLayer1IpcClient implements Layer1Rpc {
     };
     if (!result.shared) throw new Layer1RpcError(-32000, 'layer1.capture.roi returned no shared-memory descriptor');
     return result.shared;
+  }
+
+  /** #374 P-4: run the native clean-backdrop synthesis on an already captured ROI. */
+  async synthesizeBackdrop(
+    image: PaintImageSource,
+    bbox: Rect,
+    textureTile: boolean,
+  ): Promise<BackdropSynthesisResult> {
+    const raw = (await this.call('layer1.backdrop.synthesize', { image, bbox, textureTile })) as Omit<BackdropSynthesisResult, 'shared'> & { shared?: NativeSharedMemoryDescriptor };
+    const { shared: rawShared, ...meta } = raw;
+    if (rawShared === undefined) return { ...meta };
+    if (rawShared.format !== 'bgra8') throw new Error(`unsupported backdrop synthesis patch format: ${rawShared.format}`);
+    const shared: PaintImageSource = { ...rawShared, format: 'bgra8' };
+    return { ...meta, shared };
   }
 
   /** Metadata-only capture stream drain (mirrors `layer1.captureStream.poll`; never pixels). */
@@ -2415,6 +2429,7 @@ export class Layer1RuntimeConnector {
     // #342/#156: foreground WindowInfo drives the runtime HwndLifecycleBus's
     // focus/move/tab-switch edges; close/focus-lost activity still arrives below.
     this.runtime.ingestForegroundWindow(native.foregroundWindow, native.tsMs);
+    this.runtime.ingestTsfHostStatus(native.tsfHost);
     this.ingestForegroundScrollSignals(native.foregroundWindow, native.tsMs);
     if (native.capture) {
       if (

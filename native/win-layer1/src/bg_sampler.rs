@@ -718,6 +718,14 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn p4_backdrop_method_wire_names_are_stable() {
+        assert_eq!(BackdropMethod::SolidMedian.as_str(), "solid_median");
+        assert_eq!(BackdropMethod::LinearPlane.as_str(), "linear_plane");
+        assert_eq!(BackdropMethod::PeriodicTexture.as_str(), "periodic_texture");
+        assert_eq!(BackdropMethod::GhostSlotFallback.as_str(), "ghost_slot_fallback");
+    }
 }
 
 // ---- #374 P-4: v1 Clean Backdrop Synthesis (no LaMa) ----
@@ -761,6 +769,18 @@ pub enum BackdropMethod {
     PeriodicTexture,
     /// Explicit v1 fallback (frosted/dimmed + dashed outline placeholder; no LaMa).
     GhostSlotFallback,
+}
+
+impl BackdropMethod {
+    /// Stable camel-to-snake wire name for `layer1.backdrop.synthesize` responses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SolidMedian => "solid_median",
+            Self::LinearPlane => "linear_plane",
+            Self::PeriodicTexture => "periodic_texture",
+            Self::GhostSlotFallback => "ghost_slot_fallback",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

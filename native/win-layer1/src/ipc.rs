@@ -53,6 +53,7 @@ const OBSERVE_EVENT_FALLBACK_WAIT: Duration = Duration::from_millis(10);
 const SHM_KIND_WINDOW_CAPTURE: u32 = 1 << 0;
 const SHM_KIND_SAM_MASK: u32 = 1 << 1;
 const SHM_KIND_CAPTURE_ROI: u32 = 1 << 2;
+const SHM_KIND_BACKDROP_PATCH: u32 = 1 << 3;
 
 /// Production shared-memory publish for IPC capture payloads: a live QPC tick
 /// sampled at publication, the source window handle when known (0 otherwise),
@@ -88,6 +89,89 @@ fn publish_shared_frame(
         payload,
         metadata,
     )
+}
+
+/// #374 P-4 clean-backdrop runtime entry. Consumes a captured ROI descriptor,
+/// runs the real `bg_sampler::synthesize_clean_backdrop` on its BGRA pixels, and
+/// publishes the synthesized patch (when one exists) for the runtime peel paint.
+fn synthesize_backdrop_response(
+    id: u64,
+    params: &Value,
+    shared_memory: &crate::shared_memory::SharedMemoryBroker,
+) -> RpcResponse {
+    let Some(image_value) = params.get("image").cloned() else {
+        return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize requires an image shared-memory descriptor");
+    };
+    let descriptor: crate::shared_memory::SharedMemoryDescriptor = match serde_json::from_value(image_value) {
+        Ok(descriptor) => descriptor,
+        Err(err) => return RpcResponse::err(id, -32602, format!("invalid backdrop source image descriptor: {err}")),
+    };
+    let payload = match decode_paint_image_payload(params, shared_memory) {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize requires image pixels"),
+        Err(err) => return RpcResponse::err(id, -32602, err),
+    };
+    let bbox: crate::protocol::Rect = match params.get("bbox").cloned().map(serde_json::from_value).transpose() {
+        Ok(Some(bbox)) => bbox,
+        _ => return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize requires bbox {x,y,width,height}"),
+    };
+    if bbox.width <= 0 || bbox.height <= 0 {
+        return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize bbox must be non-empty");
+    }
+    let (bx, by) = (bbox.x, bbox.y);
+    let (bw, bh) = (bbox.width as u32, bbox.height as u32);
+    if bx < 0 || by < 0
+        || (bx as u64).saturating_add(u64::from(bw)) > u64::from(payload.width)
+        || (by as u64).saturating_add(u64::from(bh)) > u64::from(payload.height)
+    {
+        return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize bbox lies outside the captured ROI");
+    }
+    let texture_tile = params.get("textureTile").and_then(Value::as_bool).unwrap_or(false);
+    let result = match crate::bg_sampler::synthesize_clean_backdrop(
+        &payload.bgra,
+        payload.width,
+        payload.height,
+        payload.width as usize * 4,
+        (bx as u32, by as u32, bw, bh),
+        texture_tile,
+    ) {
+        Some(result) => result,
+        None => return RpcResponse::err(id, -32602, "layer1.backdrop.synthesize rejected the bbox/frame geometry"),
+    };
+    let mut body = serde_json::json!({
+        "method": result.method.as_str(),
+        "width": result.width,
+        "height": result.height,
+        "rmse255": result.rmse_255,
+        "inlierRate": result.inlier_rate,
+        "autocorrPeak": result.autocorr_peak,
+        "elapsedUs": result.elapsed_us,
+    });
+    if let Some((px, py)) = result.period_px {
+        body["periodPx"] = serde_json::json!([px, py]);
+    }
+    if !result.patch_bgra.is_empty() {
+        let origin_x = descriptor.origin_x.saturating_add(bx);
+        let origin_y = descriptor.origin_y.saturating_add(by);
+        let published = publish_shared_frame(
+            shared_memory,
+            "roi",
+            "bgra8",
+            result.width,
+            result.height,
+            origin_x,
+            origin_y,
+            descriptor.frame_seq,
+            &result.patch_bgra,
+            0,
+            SHM_KIND_BACKDROP_PATCH,
+        );
+        match published {
+            Ok(shared) => { body["shared"] = serde_json::to_value(shared).unwrap_or(Value::Null); }
+            Err(err) => return RpcResponse::err(id, -32030, err),
+        }
+    }
+    RpcResponse::ok(id, body)
 }
 
 /// Fill the optional QPC observation fields after the five-stage sampler has
@@ -1995,6 +2079,10 @@ impl Layer1Daemon {
                         format!("invalid layer1.capture.roi params: {err}"),
                     ),
                 }
+            }
+            // #374 P-4 clean-backdrop synthesis over a captured ROI.
+            "layer1.backdrop.synthesize" => {
+                synthesize_backdrop_response(id, &request.params, &self.shared_memory)
             }
             // Read-only metadata poll for the ROI capture stream (#156). Drains at
             // most `maxEvents` pending Frame/Diff/Padding envelopes; no pixels move.
@@ -4191,6 +4279,91 @@ mod tests {
         }
         assert_eq!(kinds.len(), 3);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn backdrop_synth_rpc_runs_real_bg_sampler_and_publishes_a_patch() {
+        use crate::shared_memory::{decode_shared_memory_frame_metadata, SharedMemoryBroker};
+
+        let broker = SharedMemoryBroker::new();
+        let (w, h) = (64u32, 64u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 40;
+            px[1] = 80;
+            px[2] = 120;
+            px[3] = 255;
+        }
+        let source = publish_shared_frame(&broker, "roi", "bgra8", w, h, 100, 200, 9, &bgra, 0, SHM_KIND_CAPTURE_ROI)
+            .expect("source ROI publish");
+        let params = serde_json::json!({
+            "image": source,
+            "bbox": { "x": 16, "y": 16, "width": 24, "height": 24 },
+            "textureTile": false,
+        });
+        let response = synthesize_backdrop_response(901, &params, &broker);
+        assert!(response.error.is_none(), "backdrop synth result should be ok: {response:?}");
+        let value = response_result_json(&response);
+        assert_eq!(value["method"], "solid_median");
+        assert_eq!(value["width"], 24);
+        assert_eq!(value["height"], 24);
+        let name = value["shared"]["name"].as_str().expect("backdrop shared name");
+        let shared = serde_json::from_value::<crate::shared_memory::SharedMemoryDescriptor>(value["shared"].clone())
+            .expect("backdrop shared descriptor");
+        assert_eq!((shared.origin_x, shared.origin_y), (116, 216));
+        let bytes = broker.read(name).unwrap().expect("backdrop patch mapping retained");
+        assert_eq!(bytes.len(), crate::shared_memory::SHARED_MEMORY_HEADER_BYTES + 24 * 24 * 4);
+        let payload = &bytes[crate::shared_memory::SHARED_MEMORY_HEADER_BYTES..];
+        assert_eq!(&payload[0..4], &[40, 80, 120, 255], "solid median BGRA pixel");
+        assert_eq!(
+            u32::from_le_bytes(bytes[crate::shared_memory::SHARED_MEMORY_KIND_AND_FLAGS_OFFSET..crate::shared_memory::SHARED_MEMORY_KIND_AND_FLAGS_OFFSET + 4]
+                .try_into()
+                .unwrap()),
+            SHM_KIND_BACKDROP_PATCH,
+        );
+        assert_eq!(decode_shared_memory_frame_metadata(&bytes).unwrap().kind_and_flags, SHM_KIND_BACKDROP_PATCH);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backdrop_synth_rpc_ghost_omits_shared_and_rejects_out_of_roi_bbox() {
+        use crate::shared_memory::SharedMemoryBroker;
+
+        let broker = SharedMemoryBroker::new();
+        let (w, h) = (16u32, 16u32);
+        let mut checker = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 { 0 } else { 255 };
+                checker[off] = v;
+                checker[off + 1] = v;
+                checker[off + 2] = v;
+                checker[off + 3] = 255;
+            }
+        }
+        let source = publish_shared_frame(&broker, "roi", "bgra8", w, h, 0, 0, 3, &checker, 0, SHM_KIND_CAPTURE_ROI)
+            .expect("checker ROI publish");
+        let params = serde_json::json!({
+            "image": source,
+            "bbox": { "x": 4, "y": 4, "width": 8, "height": 8 },
+            "textureTile": false,
+        });
+        let response = synthesize_backdrop_response(902, &params, &broker);
+        assert!(response.error.is_none());
+        let value = response_result_json(&response);
+        assert_eq!(value["method"], "ghost_slot_fallback");
+        assert!(value.get("shared").is_none(), "ghost fallback must not fake patch pixels");
+
+        let bad = serde_json::json!({
+            "image": source,
+            "bbox": { "x": 12, "y": 12, "width": 8, "height": 8 },
+            "textureTile": false,
+        });
+        let response = synthesize_backdrop_response(903, &bad, &broker);
+        assert!(response.error.is_some(), "out-of-ROI bbox must be rejected");
+    }
+
 
     #[cfg(windows)]
     #[test]

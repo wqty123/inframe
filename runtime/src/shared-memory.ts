@@ -22,11 +22,12 @@ export const SHARED_MEMORY_STALE_FRAME_CODE = 'STALE_FRAME' as const;
 
 /// Production producer kinds encoded in the low bits of `kindAndFlags` (native
 /// `ipc.rs` SHM_KIND_* constants). Higher bits remain available for flags.
-export type SharedMemoryKind = 'mask8' | 'capture-roi' | 'window-capture';
+export type SharedMemoryKind = 'mask8' | 'capture-roi' | 'window-capture' | 'backdrop-patch';
 export const SHARED_MEMORY_KIND_BITS: Readonly<Record<SharedMemoryKind, number>> = {
   'window-capture': 1 << 0,
   mask8: 1 << 1,
   'capture-roi': 1 << 2,
+  'backdrop-patch': 1 << 3,
 };
 
 /**
