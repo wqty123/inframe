@@ -671,6 +671,8 @@ export interface NativeObserveResult {
     readonly unavailableReason?: string;
     readonly keySinkDegradedReason?: string;
   };
+  /** #374 follow-up: optional T0 TileField classification snapshot (metadata only, no pixels). */
+  readonly tileFieldStats?: import('./tile-field-stats.js').T0TileFieldSnapshot;
 }
 
 export interface NativeWindowInfo {

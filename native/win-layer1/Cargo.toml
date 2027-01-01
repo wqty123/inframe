@@ -26,6 +26,9 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
+# PR #392's PDF source vector producer needs a real SHA-256 raw document hash
+# on every target (the text/document identity helpers are Windows-only).
+sha2 = "0.10"
 fast_image_resize = "5"
 resvg = "0.44"
 # SVG cubic Bézier contour paths (issue #136 proposal 11); already a resvg transitive dep.
@@ -43,7 +46,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
-sha2 = "0.10"
 windows = { version = "0.101.0", features = [
   "Foundation",
   "Foundation_Collections",

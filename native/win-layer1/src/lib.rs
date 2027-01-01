@@ -16,6 +16,7 @@ pub mod child_session_runtime;
 pub mod claims;
 pub mod document;
 pub mod document_text;
+pub mod document_vectors;
 pub mod marching_squares;
 pub mod monitors;
 pub mod bg_sampler;

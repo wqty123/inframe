@@ -39,6 +39,9 @@ use std::time::Duration;
 /// connection is dropped with the partial buffer freed.
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Internal PDF source vector stream RPC (PR #392 follow-up, Refs #374).
+const DOCUMENT_VECTORS_METHOD: &str = "layer1.documentVectors";
+
 /// Pending-event capacity for the metadata-only ROI capture stream (#156).
 const CAPTURE_STREAM_PENDING_LIMIT: usize = 256;
 /// Upper bound on events returned by one `layer1.captureStream.poll` call.
@@ -1681,6 +1684,21 @@ impl Layer1Daemon {
                     ),
                 }
             }
+            DOCUMENT_VECTORS_METHOD => {
+                // PR #392 follow-up: expose pdfium page objects as the structured
+                // PdfVectorPageSource consumed by the runtime PDF vector adapter.
+                match parse_document_vectors_params(&request.params) {
+                    Ok(params) => match crate::document_vectors::pdf_vector_page_source(
+                        &params.path,
+                        params.page_index,
+                        params.limits,
+                    ) {
+                        Ok(result) => RpcResponse::ok_serialized(id, &result),
+                        Err(err) => RpcResponse::err(id, -32050, err),
+                    },
+                    Err(err) => RpcResponse::err(id, -32602, err),
+                }
+            }
             METHOD_PAINT => {
                 match serde_json::from_value::<PaintOperation>(request.params.clone()) {
                     Ok(op) => {
@@ -2395,8 +2413,9 @@ impl Layer1Daemon {
     }
 
     /// Async RPC entry point used by the pipe loop for handlers that can await
-    /// without holding an IPC worker: `layer1.documentText` offloads lopdf parsing to
-    /// Tokio's blocking pool (issues #94/#104/#119) so a large PDF never stalls the
+    /// without holding an IPC worker: `layer1.documentText` and
+    /// `layer1.documentVectors` offload PDF parsing/extraction to Tokio's blocking
+    /// pool (issues #94/#104/#119, Refs #374) so a large PDF never stalls the
     /// control loop. Every other method falls back to the synchronous dispatcher.
     pub async fn handle_rpc_async_for_client(
         &self,
@@ -2409,6 +2428,9 @@ impl Layer1Daemon {
         }
         if request.method == "layer1.documentText" {
             return handle_document_text_async(request).await;
+        }
+        if request.method == DOCUMENT_VECTORS_METHOD {
+            return handle_document_vectors_async(request).await;
         }
         self.handle_rpc_for_client(request, shutdown, client_id)
     }
@@ -2890,6 +2912,90 @@ async fn handle_document_text_async(request: &RpcRequest) -> RpcResponse {
     }
 }
 
+#[derive(Debug)]
+struct DocumentVectorsParams {
+    path: String,
+    page_index: u32,
+    limits: crate::document_vectors::PdfVectorExtractionLimits,
+}
+
+fn parse_document_vectors_params(params: &Value) -> Result<DocumentVectorsParams, String> {
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            params
+                .get("uri")
+                .and_then(Value::as_str)
+                .and_then(crate::document_text::local_pdf_path)
+        })
+        .ok_or_else(|| {
+            "layer1.documentVectors requires a local PDF path or resolvable document uri".to_string()
+        })?;
+    let page_index = params
+        .get("pageIndex")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            "layer1.documentVectors requires a non-negative integer pageIndex".to_string()
+        })?;
+    let limits = crate::document_vectors::PdfVectorExtractionLimits {
+        max_objects: parse_document_vector_budget(
+            params,
+            "maxObjects",
+            crate::document_vectors::PDF_VECTOR_DEFAULT_MAX_OBJECTS,
+        )?,
+        max_segments: parse_document_vector_budget(
+            params,
+            "maxSegments",
+            crate::document_vectors::PDF_VECTOR_DEFAULT_MAX_SEGMENTS,
+        )?,
+        max_text_chars: parse_document_vector_budget(
+            params,
+            "maxTextChars",
+            crate::document_vectors::PDF_VECTOR_DEFAULT_MAX_TEXT_CHARS,
+        )?,
+    };
+    Ok(DocumentVectorsParams { path, page_index, limits })
+}
+
+fn parse_document_vector_budget(params: &Value, field: &str, default: usize) -> Result<usize, String> {
+    let Some(raw) = params.get(field) else {
+        return Ok(default);
+    };
+    let value = raw.as_u64().ok_or_else(|| {
+        format!("layer1.documentVectors {field} must be a non-negative integer")
+    })?;
+    if value > default as u64 {
+        return Err(format!(
+            "layer1.documentVectors {field} must not exceed the default budget ({default})"
+        ));
+    }
+    Ok(value as usize)
+}
+
+/// Shared async implementation of `layer1.documentVectors`.  PDFium loads the
+/// document, hashes its raw bytes and enumerates page objects on the blocking
+/// pool; normalization and rendering remain in the runtime adapter.
+async fn handle_document_vectors_async(request: &RpcRequest) -> RpcResponse {
+    let id = request.id.unwrap_or(0);
+    let params = match parse_document_vectors_params(&request.params) {
+        Ok(params) => params,
+        Err(err) => return RpcResponse::err(id, -32602, err),
+    };
+    match crate::document_vectors::pdf_vector_page_source_async(
+        params.path,
+        params.page_index,
+        params.limits,
+    )
+    .await
+    {
+        Ok(result) => RpcResponse::ok_serialized(id, &result),
+        Err(err) => RpcResponse::err(id, -32050, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2962,7 +3068,7 @@ mod tests {
         // The same envelope rejection applies before every early special branch:
         // a missing id / wrong version cannot reach trackProcess, act.commit,
         // documentText or the shutdown RPC side effects.
-        for method in ["layer1.trackProcess", "layer1.act.commit", "layer1.documentText", METHOD_SHUTDOWN] {
+        for method in ["layer1.trackProcess", "layer1.act.commit", "layer1.documentText", DOCUMENT_VECTORS_METHOD, METHOD_SHUTDOWN] {
             let raw = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\"}}");
             let request = parse_request(&raw).unwrap();
             assert!(request.id.is_none());
@@ -3301,6 +3407,97 @@ mod tests {
             serde_json::to_string(&response).unwrap(),
             r#"{"jsonrpc":"2.0","id":62,"error":{"code":-32602,"message":"layer1.documentText requires a local PDF path or resolvable document uri"}}"#
         );
+    }
+
+    #[test]
+    fn document_vectors_params_require_page_index_and_bound_budgets() {
+        let parsed = parse_document_vectors_params(&serde_json::json!({
+            "path": "C:/docs/paper.pdf",
+            "pageIndex": 0,
+            "maxObjects": 12,
+            "maxSegments": 34,
+            "maxTextChars": 56,
+        }))
+        .expect("valid vector params");
+        assert_eq!(parsed.path, "C:/docs/paper.pdf");
+        assert_eq!(parsed.page_index, 0);
+        assert_eq!(parsed.limits.max_objects, 12);
+        assert_eq!(parsed.limits.max_segments, 34);
+        assert_eq!(parsed.limits.max_text_chars, 56);
+
+        let parsed = parse_document_vectors_params(&serde_json::json!({
+            "uri": "file:///C:/docs/a%20b.pdf#page=2",
+            "pageIndex": 2
+        }))
+        .expect("file URI resolves; pageIndex is zero-based");
+        assert_eq!(parsed.path, "C:/docs/a b.pdf");
+        assert_eq!(parsed.page_index, 2);
+        assert_eq!(parsed.limits.max_objects, crate::document_vectors::PDF_VECTOR_DEFAULT_MAX_OBJECTS);
+
+        let missing_path = parse_document_vectors_params(&serde_json::json!({"pageIndex": 0}))
+            .unwrap_err();
+        assert!(missing_path.contains("local PDF path"), "{missing_path}");
+        let missing_page = parse_document_vectors_params(&serde_json::json!({"path": "C:/docs/paper.pdf"}))
+            .unwrap_err();
+        assert!(missing_page.contains("pageIndex"), "{missing_page}");
+        let negative_page = parse_document_vectors_params(&serde_json::json!({
+            "path": "C:/docs/paper.pdf",
+            "pageIndex": -1
+        }))
+        .unwrap_err();
+        assert!(negative_page.contains("pageIndex"), "{negative_page}");
+        let too_large = parse_document_vectors_params(&serde_json::json!({
+            "path": "C:/docs/paper.pdf",
+            "pageIndex": 0,
+            "maxObjects": crate::document_vectors::PDF_VECTOR_DEFAULT_MAX_OBJECTS + 1
+        }))
+        .unwrap_err();
+        assert!(too_large.contains("maxObjects"), "{too_large}");
+        let non_integer = parse_document_vectors_params(&serde_json::json!({
+            "path": "C:/docs/paper.pdf",
+            "pageIndex": 0,
+            "maxSegments": 1.5
+        }))
+        .unwrap_err();
+        assert!(non_integer.contains("maxSegments"), "{non_integer}");
+    }
+
+    #[tokio::test]
+    async fn document_vectors_async_errors_are_structured() {
+        let missing_params = RpcRequest::new(71, DOCUMENT_VECTORS_METHOD, serde_json::json!({}));
+        let response = handle_document_vectors_async(&missing_params).await;
+        assert_eq!(response.id, 71);
+        assert!(response.result.is_none());
+        let err = response.error.expect("missing params error");
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("local PDF path"), "message={}", err.message);
+
+        let missing_page = RpcRequest::new(
+            72,
+            DOCUMENT_VECTORS_METHOD,
+            serde_json::json!({"path": "C:/docs/paper.pdf"}),
+        );
+        let response = handle_document_vectors_async(&missing_page).await;
+        let err = response.error.expect("pageIndex error");
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("pageIndex"), "message={}", err.message);
+
+        let missing = std::env::temp_dir().join(format!(
+            "newtype-document-vectors-does-not-exist-{}.pdf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let request = RpcRequest::new(
+            73,
+            DOCUMENT_VECTORS_METHOD,
+            serde_json::json!({"path": missing.to_string_lossy(), "pageIndex": 0}),
+        );
+        let response = handle_document_vectors_async(&request).await;
+        assert_eq!(response.id, 73);
+        let err = response.error.expect("missing PDF error");
+        assert_eq!(err.code, -32050);
+        #[cfg(feature = "pdfium")]
+        assert!(err.message.starts_with("pdf read failed:"), "message={}", err.message);
     }
 
     fn mask(width: u32, height: u32, counts: Vec<u32>) -> crate::ai_service::SegmentationMaskRle {
@@ -4909,9 +5106,12 @@ mod platform {
                             }
                         });
                         continue;
-                    } else if request.method == "layer1.documentText" {
-                        // Async handler (issues #94/#104/#119): lopdf parsing runs on
-                        // Tokio's blocking pool instead of occupying the IPC worker.
+                    } else if request.method == "layer1.documentText"
+                        || request.method == DOCUMENT_VECTORS_METHOD
+                    {
+                        // Async handlers (issues #94/#104/#119, Refs #374): PDF parsing
+                        // and vector extraction run on Tokio's blocking pool instead of
+                        // occupying the IPC worker.
                         daemon
                             .handle_rpc_async_for_client(&request, &shutdown_tx, client_id)
                             .await
