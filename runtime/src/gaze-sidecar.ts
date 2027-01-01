@@ -9,6 +9,13 @@
  */
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Writable, Readable } from 'node:stream';
+import {
+  GazeConsumerGate,
+  GAZE_DROPOUT_CANCEL_PREFETCH_MS,
+  GAZE_MIN_CONFIDENCE,
+  type GazeGateOutput,
+} from './multimodal-gates.js';
+import type { Point } from './types.js';
 
 /** Hard cap for one NDJSON stdout line (issue #106/#115): a runaway helper that
  * never emits a newline must not grow the runtime heap without bound. */
@@ -124,6 +131,10 @@ export interface GazeSidecarOptions {
   onBlink?: (tsMs: number) => void;
   onStatus?: (state: string, detail?: Record<string, unknown>) => void;
   onError?: (message: string) => void;
+  /** #374 P-5: optional gated gaze stream (confidence < 0.65 pointer fallback, OneEuro, >200ms dropout cancel). */
+  onGatedSample?: (gated: GazeGateOutput, raw: GazeSidecarSample) => void;
+  minConfidence?: number;
+  dropoutCancelMs?: number;
 }
 
 export class GazeSidecar {
@@ -136,8 +147,19 @@ export class GazeSidecar {
   private killTimerChild: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private screenWidth = 0;
   private screenHeight = 0;
+  private readonly gazeGate: GazeConsumerGate;
 
-  constructor(private readonly options: GazeSidecarOptions) {}
+  constructor(private readonly options: GazeSidecarOptions) {
+    this.gazeGate = new GazeConsumerGate(
+      options.minConfidence ?? GAZE_MIN_CONFIDENCE,
+      options.dropoutCancelMs ?? GAZE_DROPOUT_CANCEL_PREFETCH_MS,
+    );
+  }
+
+  /** Update the pointer fallback coordinates consumed when gaze confidence < 0.65. */
+  updatePointerFallback(point: Point): void {
+    this.gazeGate.updatePointerFallback(point);
+  }
 
   /** PID of the spawned python sidecar, for lifecycle registration with the daemon's
    * connection-scoped Job Object (issue #68: kernel-level reaping, zero zombies). */
@@ -284,14 +306,21 @@ export class GazeSidecar {
       // Off-screen (clamped) predictions are calibration drift: decay confidence
       // below the attention quality gate so they never trigger focus (#138).
       const confidence = decayOffScreenConfidence(rawConfidence, offScreen === true);
-      this.options.onSample({
+      const sample: GazeSidecarSample = {
         tsMs,
         xNorm,
         yNorm,
         confidence,
         sourceSigmaPx: sigmaPx,
         ...(offScreen !== undefined ? { offScreen } : {}),
-      });
+      };
+      this.options.onSample(sample);
+      if (this.options.onGatedSample) {
+        const pxX = this.screenWidth > 0 ? xNorm * this.screenWidth : xNorm;
+        const pxY = this.screenHeight > 0 ? yNorm * this.screenHeight : yNorm;
+        const gated = this.gazeGate.ingest({ x: pxX, y: pxY, confidence, tsMs });
+        this.options.onGatedSample(gated, sample);
+      }
       return;
     }
     if (type === 'blink') {
