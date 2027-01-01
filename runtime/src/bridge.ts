@@ -3181,8 +3181,14 @@ export class NewtypeRuntime {
         if (typeof oid === 'string') currentSpatialIds.add(oid);
       }
       if (this.lastSpatialObjectIds.size > 0) {
+        let bumpedForRemoval = false;
         for (const prevId of this.lastSpatialObjectIds) {
           if (!currentSpatialIds.has(prevId)) {
+            if (!bumpedForRemoval) {
+              this.stateRev += 1;
+              result.rev = this.stateRev;
+              bumpedForRemoval = true;
+            }
             this.recordRemovedNodeId(prevId);
           }
         }

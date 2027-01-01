@@ -4424,6 +4424,30 @@ mod tests {
         assert!(ctrl.dissolve_on_input_nack());
         assert!(!ctrl.is_active());
         assert_eq!(ctrl.root_opacity(), 0.0);
+        // Ring 0..n animation beginOffset values must be strictly increasing (no duplicate 0.0 on ring 0).
+        let plan = build_awakening_wave_plan(AWAKENING_DEFAULT_RINGS, 1500.0, 0.045, 0.36).unwrap();
+        for (i, ring) in plan.iter().enumerate() {
+            let (segs, end_offset) = awakening_ring_segments(
+                f64::from(ring.delay_s),
+                ring.fade_in_s,
+                ring.hold_s,
+                ring.fade_out_s,
+                ring.peak_opacity,
+            );
+            assert_eq!(segs.len(), if i == 0 { 3 } else { 4 }, "ring {i} segment count");
+            for pair in segs.windows(2) {
+                assert!(
+                    pair[1].begin_offset > pair[0].begin_offset,
+                    "ring {i} offsets must be strictly increasing: {} -> {}",
+                    pair[0].begin_offset,
+                    pair[1].begin_offset
+                );
+            }
+            assert!(
+                end_offset > segs.last().unwrap().begin_offset,
+                "ring {i} end_offset must exceed last segment begin_offset"
+            );
+        }
         // Second nack is a safe idempotent no-op.
         assert!(!ctrl.dissolve_on_input_nack());
     }
@@ -4573,9 +4597,67 @@ impl AwakeningWaveController {
 /// `IDCompositionAnimation` opacity curve executed on the iGPU compositor
 /// (zero per-frame CPU repaint; `input.nack` sets `root_effect.SetOpacity(0.0)`
 /// for 1-frame dissolve).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AwakeningCubicSegment {
+    begin_offset: f64,
+    constant: f32,
+    linear: f32,
+    quadratic: f32,
+    cubic: f32,
+}
+
+/// Build strictly-increasing `IDCompositionAnimation::AddCubic` segments for one ring.
+/// Skips the leading zero-hold segment when `t0 <= 0.0` so ring `0` never emits a
+/// duplicate `beginOffset == 0.0` (which fails with `E_INVALIDARG`).
+fn awakening_ring_segments(
+    t0: f64,
+    fade_in_s: f32,
+    hold_s: f32,
+    fade_out_s: f32,
+    peak: f32,
+) -> (Vec<AwakeningCubicSegment>, f64) {
+    let t1 = t0 + f64::from(fade_in_s);
+    let t2 = t1 + f64::from(hold_s);
+    let t3 = t2 + f64::from(fade_out_s);
+    let fade_in_slope = peak / fade_in_s.max(1e-4);
+    let fade_out_slope = -peak / fade_out_s.max(1e-4);
+    let mut segs = Vec::with_capacity(4);
+    if t0 > 0.0 {
+        segs.push(AwakeningCubicSegment {
+            begin_offset: 0.0,
+            constant: 0.0,
+            linear: 0.0,
+            quadratic: 0.0,
+            cubic: 0.0,
+        });
+    }
+    segs.push(AwakeningCubicSegment {
+        begin_offset: t0,
+        constant: 0.0,
+        linear: fade_in_slope,
+        quadratic: 0.0,
+        cubic: 0.0,
+    });
+    segs.push(AwakeningCubicSegment {
+        begin_offset: t1,
+        constant: peak,
+        linear: 0.0,
+        quadratic: 0.0,
+        cubic: 0.0,
+    });
+    segs.push(AwakeningCubicSegment {
+        begin_offset: t2,
+        constant: peak,
+        linear: fade_out_slope,
+        quadratic: 0.0,
+        cubic: 0.0,
+    });
+    (segs, t3)
+}
 pub struct DcompAwakeningWave {
     pub root_visual: IDCompositionVisual,
     pub root_effect: IDCompositionEffectGroup,
+    /// NOTE: `SetContent(...)` ring bitmap/surface binding is pending live visual wiring.
     pub ring_visuals: Vec<IDCompositionVisual>,
     pub ring_animations: Vec<IDCompositionAnimation>,
     pub controller: AwakeningWaveController,
@@ -4649,19 +4731,26 @@ impl DcompAwakeningWave {
             for (i, ring) in self.controller.rings().iter().enumerate() {
                 let anim = &self.ring_animations[i];
                 let rv = &self.ring_visuals[i];
-                let t0 = f64::from(ring.delay_s);
-                let t1 = t0 + f64::from(ring.fade_in_s);
-                let t2 = t1 + f64::from(ring.hold_s);
-                let t3 = t2 + f64::from(ring.fade_out_s);
-                let peak = ring.peak_opacity;
-                let fade_in_slope = peak / ring.fade_in_s.max(1e-4);
-                let fade_out_slope = -peak / ring.fade_out_s.max(1e-4);
-                anim.Reset()
-                    .and_then(|()| anim.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0))
-                    .and_then(|()| anim.AddCubic(t0, 0.0, fade_in_slope, 0.0, 0.0))
-                    .and_then(|()| anim.AddCubic(t1, peak, 0.0, 0.0, 0.0))
-                    .and_then(|()| anim.AddCubic(t2, peak, fade_out_slope, 0.0, 0.0))
-                    .and_then(|()| anim.End(t3, 0.0))
+                let (segments, end_offset) = awakening_ring_segments(
+                    f64::from(ring.delay_s),
+                    ring.fade_in_s,
+                    ring.hold_s,
+                    ring.fade_out_s,
+                    ring.peak_opacity,
+                );
+                let mut res = anim.Reset();
+                for seg in segments {
+                    res = res.and_then(|()| {
+                        anim.AddCubic(
+                            seg.begin_offset,
+                            seg.constant,
+                            seg.linear,
+                            seg.quadratic,
+                            seg.cubic,
+                        )
+                    });
+                }
+                res.and_then(|()| anim.End(end_offset, 0.0))
                     .map_err(|e| format!("ring {i} animation curve failed: {e}"))?;
                 let eff = device
                     .CreateEffectGroup()
