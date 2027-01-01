@@ -108,35 +108,93 @@ pub fn note_commit() {
     TSF_COMMIT_SEEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Optional observe diagnostic consumed by validate-spatial-ink-ime.py. Attached
-/// only while TSF routing exists or an IME observation is meaningful.
-pub fn host_status_snapshot() -> Option<crate::protocol::SpatialInkImeStatus> {
-    let active = host_routing_active();
-    let candidate_seen = TSF_CANDIDATE_SEEN.load(Ordering::Relaxed);
-    let commit_seen = TSF_COMMIT_SEEN.load(Ordering::Relaxed);
-    let queue_drops = host_key_queue_dropped();
-    let reason = TSF_LAST_UNAVAILABLE
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
-    let degraded_reason = TSF_KEY_SINK_DEGRADED
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
-    if !active && candidate_seen == 0 && commit_seen == 0 && queue_drops == 0
-        && reason.is_none() && degraded_reason.is_none()
-    {
-        return None;
+const HOST_STATUS_DISABLED_REASON: &str =
+    "disabled by NEWTYPE_TSF_HOST=0 (emergency rollback)";
+const HOST_STATUS_INACTIVE_REASON: &str =
+    "inactive: TSF host is not activated (no active spatial ink route)";
+
+fn non_empty_reason(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|reason| !reason.is_empty())
+}
+
+/// Inputs for the pure, testable composition of the TS/observe `tsfHost`
+/// diagnostic contract. Kept separate from the process-wide atomics so the
+/// honest unavailable/inactive and degraded states can be asserted in unit
+/// tests without mutating global TSF state.
+#[derive(Debug, Clone, Default)]
+struct HostStatusFacts {
+    enabled: bool,
+    routing_active: bool,
+    candidate_visible: bool,
+    candidate_seen: u64,
+    commit_seen: u64,
+    queue_drops: u64,
+    unavailable_reason: Option<String>,
+    key_sink_degraded_reason: Option<String>,
+}
+
+impl HostStatusFacts {
+    fn into_status(self) -> crate::protocol::SpatialInkImeStatus {
+        // A stale `HOST_ROUTING_ACTIVE` can never make a disabled host look
+        // healthy. Conversely an actual active route never advertises a stale
+        // failure reason.
+        let routing_active = self.enabled && self.routing_active;
+        let unavailable_reason = if !self.enabled {
+            Some(HOST_STATUS_DISABLED_REASON.to_string())
+        } else if routing_active {
+            None
+        } else {
+            Some(
+                non_empty_reason(self.unavailable_reason.as_deref())
+                    .unwrap_or(HOST_STATUS_INACTIVE_REASON)
+                    .to_string(),
+            )
+        };
+        let key_sink_degraded_reason = if self.enabled {
+            non_empty_reason(self.key_sink_degraded_reason.as_deref()).map(str::to_string)
+        } else {
+            // A rollback-disabled host is unavailable, not a healthy degraded
+            // host: do not let an old degradation reason outrank the real cause.
+            None
+        };
+        crate::protocol::SpatialInkImeStatus {
+            routing_active,
+            candidate_visible: self.enabled && self.candidate_visible,
+            candidate_seen: self.candidate_seen,
+            commit_seen: self.commit_seen,
+            queue_drops: self.queue_drops,
+            unavailable_reason,
+            key_sink_degraded_reason,
+        }
     }
-    Some(crate::protocol::SpatialInkImeStatus {
-        routing_active: active,
+}
+
+/// Always-present observe / ai.status diagnostic consumed by the TS P-5 gate
+/// and `validate-spatial-ink-ime.py`. `routingActive` is true only while the
+/// overlay-thread TSF host really owns routing; an idle, disabled or failed
+/// host instead reports `routingActive=false` plus an honest `unavailableReason`
+/// (never a fabricated healthy state). This is a pure state read: it never
+/// initializes COM, activates a window, or calls a Win32 focus/input API. The
+/// `Option` return is retained for source compatibility but is now always
+/// `Some`: observe/AI status must not omit the native diagnostics again.
+pub fn host_status_snapshot() -> Option<crate::protocol::SpatialInkImeStatus> {
+    let facts = HostStatusFacts {
+        enabled: tsf_host_enabled(),
+        routing_active: HOST_ROUTING_ACTIVE.load(Ordering::Acquire),
         candidate_visible: crate::spatial_ink::candidate_snapshot_visible(),
-        candidate_seen,
-        commit_seen,
-        queue_drops,
-        unavailable_reason: reason,
-        key_sink_degraded_reason: degraded_reason,
-    })
+        candidate_seen: TSF_CANDIDATE_SEEN.load(Ordering::Relaxed),
+        commit_seen: TSF_COMMIT_SEEN.load(Ordering::Relaxed),
+        queue_drops: host_key_queue_dropped(),
+        unavailable_reason: TSF_LAST_UNAVAILABLE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone()),
+        key_sink_degraded_reason: TSF_KEY_SINK_DEGRADED
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone()),
+    };
+    Some(facts.into_status())
 }
 
 static HOST_DEACTIVATE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1716,6 +1774,142 @@ mod tests {
         assert!(source.contains("thread_mgr.Deactivate()"));
         assert!(HOST_ZERO_FOCUS_CONTRACT.contains("no Win32 foreground activation"));
     }
+
+    fn contract_key_set(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        value
+            .as_object()
+            .expect("tsfHost diagnostics must be a JSON object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn host_status_always_reports_honest_availability_and_degradation() {
+        let disabled = HostStatusFacts::default().into_status();
+        assert!(!disabled.routing_active);
+        assert!(!disabled.candidate_visible);
+        assert_eq!(
+            disabled.unavailable_reason.as_deref(),
+            Some(HOST_STATUS_DISABLED_REASON),
+            "NEWTYPE_TSF_HOST=0 must surface an honest unavailable reason"
+        );
+
+        let disabled_stale = HostStatusFacts {
+            enabled: false,
+            routing_active: true,
+            candidate_visible: true,
+            key_sink_degraded_reason: Some("advise KeyEventSink: E_INVALIDARG".into()),
+            ..HostStatusFacts::default()
+        }
+        .into_status();
+        assert!(!disabled_stale.routing_active, "a disabled host must never look active");
+        assert!(!disabled_stale.candidate_visible, "a disabled host cannot advertise a candidate");
+        assert!(
+            disabled_stale.key_sink_degraded_reason.is_none(),
+            "the rollback reason must outrank a stale degradation reason"
+        );
+
+        let idle = HostStatusFacts { enabled: true, ..HostStatusFacts::default() }.into_status();
+        assert!(!idle.routing_active);
+        assert_eq!(idle.unavailable_reason.as_deref(), Some(HOST_STATUS_INACTIVE_REASON));
+        assert!(HOST_STATUS_INACTIVE_REASON.contains("inactive"));
+
+        let failed = HostStatusFacts {
+            enabled: true,
+            unavailable_reason: Some("thread_manager: denied".into()),
+            ..HostStatusFacts::default()
+        }
+        .into_status();
+        assert_eq!(failed.unavailable_reason.as_deref(), Some("thread_manager: denied"));
+
+        let active = HostStatusFacts {
+            enabled: true,
+            routing_active: true,
+            candidate_visible: true,
+            candidate_seen: 2,
+            commit_seen: 1,
+            queue_drops: 3,
+            unavailable_reason: Some("stale init failure".into()),
+            ..HostStatusFacts::default()
+        }
+        .into_status();
+        assert!(active.routing_active);
+        assert!(active.unavailable_reason.is_none(), "an active route must not advertise stale failure");
+        assert_eq!(active.candidate_seen, 2);
+        assert_eq!(active.commit_seen, 1);
+        assert_eq!(active.queue_drops, 3);
+
+        let degraded = HostStatusFacts {
+            enabled: true,
+            routing_active: true,
+            key_sink_degraded_reason: Some("advise KeyEventSink: E_INVALIDARG".into()),
+            ..HostStatusFacts::default()
+        }
+        .into_status();
+        assert!(degraded.routing_active);
+        assert!(degraded.unavailable_reason.is_none());
+        assert_eq!(
+            degraded.key_sink_degraded_reason.as_deref(),
+            Some("advise KeyEventSink: E_INVALIDARG")
+        );
+    }
+
+    #[test]
+    fn host_status_serializes_the_exact_ts_strict_contract_fields() {
+        let full = crate::protocol::SpatialInkImeStatus {
+            routing_active: true,
+            candidate_visible: true,
+            candidate_seen: 2,
+            commit_seen: 1,
+            queue_drops: 3,
+            unavailable_reason: Some("thread_manager: denied".into()),
+            key_sink_degraded_reason: Some("advise KeyEventSink: E_INVALIDARG".into()),
+        };
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            contract_key_set(&wire),
+            std::collections::BTreeSet::from([
+                "routingActive".to_string(),
+                "candidateVisible".to_string(),
+                "candidateSeen".to_string(),
+                "commitSeen".to_string(),
+                "queueDrops".to_string(),
+                "unavailableReason".to_string(),
+                "keySinkDegradedReason".to_string(),
+            ]),
+            "tsfHost must exactly match the TS strict schema field contract",
+        );
+        assert_eq!(wire["routingActive"], true);
+        assert_eq!(wire["candidateVisible"], true);
+        assert_eq!(wire["candidateSeen"], 2);
+        assert_eq!(wire["commitSeen"], 1);
+        assert_eq!(wire["queueDrops"], 3);
+        assert_eq!(wire["unavailableReason"], "thread_manager: denied");
+        assert_eq!(wire["keySinkDegradedReason"], "advise KeyEventSink: E_INVALIDARG");
+        let decoded: crate::protocol::SpatialInkImeStatus = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, full);
+
+        let idle = HostStatusFacts { enabled: true, ..HostStatusFacts::default() }.into_status();
+        let idle_wire = serde_json::to_value(&idle).unwrap();
+        assert_eq!(
+            contract_key_set(&idle_wire),
+            std::collections::BTreeSet::from([
+                "routingActive".to_string(),
+                "candidateVisible".to_string(),
+                "unavailableReason".to_string(),
+            ]),
+            "zero counters and absent degradation reasons stay omitted on the wire",
+        );
+        assert_eq!(idle_wire["routingActive"], false);
+        assert_eq!(idle_wire["candidateVisible"], false);
+        assert!(idle_wire["unavailableReason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        assert!(idle_wire.get("candidateSeen").is_none());
+        assert!(idle_wire.get("commitSeen").is_none());
+        assert!(idle_wire.get("queueDrops").is_none());
+        assert!(idle_wire.get("keySinkDegradedReason").is_none());
+    }
+
 
     #[cfg(windows)]
     #[test]

@@ -581,7 +581,9 @@ export interface ObserveResult {
   readonly removedIds?: readonly string[];
 }
 
-/** Serialized TSF host/candidate diagnostics from native observe; absent when idle. */
+/** Serialized zero-focus TSF host/candidate diagnostics from native observe / ai.status;
+ * optional only for compatibility with older daemons. Inactive hosts report routingActive=false
+ * with an honest unavailableReason instead of claiming healthy routing. */
 export interface TsfHostStatus {
   readonly routingActive: boolean;
   readonly candidateVisible: boolean;
