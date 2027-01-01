@@ -887,6 +887,19 @@ pub fn set_physical_input_cancel_callback(callback: PhysicalInputCancelCallback)
     }
 }
 
+/// #374 P-3: physical-input hook for the DComp awakening wave. Unlike the Esc-only
+/// ink cancel callback above, any real input family (mouse/key/esc/target_invalid)
+/// is an `input.nack` and must dissolve the wave on the next composed frame. The
+/// callee is non-blocking and should cheaply self-gate on `awakening_wave_active()`.
+type PhysicalInputNackCallback = Arc<dyn Fn() + Send + Sync>;
+static PHYSICAL_INPUT_NACK_CALLBACK: Mutex<Option<PhysicalInputNackCallback>> = Mutex::new(None);
+
+pub fn set_physical_input_nack_callback(callback: PhysicalInputNackCallback) {
+    if let Ok(mut slot) = PHYSICAL_INPUT_NACK_CALLBACK.lock() {
+        *slot = Some(callback);
+    }
+}
+
 /// Monotonic count of physical input events observed by the hooks (own injections
 /// filtered). Humanized injection loops sample this before starting and abort
 /// mid-flight the moment it advances — physical input instantly wins (issue: user
@@ -971,6 +984,16 @@ fn note_physical_input(kind: &str, reason: &str) {
     let seq = INPUT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     if matches!(kind, "mouse" | "key" | "esc") {
         LAST_PHYSICAL_INPUT_MS.store(now, Ordering::Relaxed);
+    }
+    // #374 P-3: any physical input.nack dissolves an active DComp awakening wave.
+    // try_lock keeps the global hook path non-blocking; the callback itself only
+    // wakes the overlay thread when a wave is active.
+    let nack_callback = PHYSICAL_INPUT_NACK_CALLBACK
+        .try_lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(callback) = nack_callback {
+        callback();
     }
     // Low-level hook callbacks must never block on a contended mutex: a stalled hook
     // freezes input system-wide. try_lock keeps the hook path non-blocking; in the

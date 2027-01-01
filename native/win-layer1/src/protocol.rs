@@ -218,6 +218,9 @@ pub const METHOD_AMBIENT_TYPING_SET_FOCUS: &str = "layer1.ambientTyping.setFocus
 /// Live capture-visible overlay toggle (WDA_NONE vs WDA_EXCLUDEFROMCAPTURE).
 pub const METHOD_OVERLAY_CAPTURE_VISIBLE_STATUS: &str = "layer1.overlayCaptureVisible.status";
 pub const METHOD_OVERLAY_CAPTURE_VISIBLE_SET_ENABLED: &str = "layer1.overlayCaptureVisible.setEnabled";
+/// #374 P-3: controlled DComp awakening-wave trigger / input.nack dissolve / status.
+/// Action-based (`trigger` | `dissolve` | `status`); no new MCP primitive.
+pub const METHOD_OVERLAY_AWAKENING: &str = "layer1.overlay.awakening";
 /// Scenario B: native L3/L4 hook-driver preflight + local quantized NMT fast path.
 pub const METHOD_SCENARIO_B_STATUS: &str = "layer1.scenarioB.status";
 pub const METHOD_SCENARIO_B_HOOK_DRIVER_PREFLIGHT: &str = "layer1.scenarioB.hookDriver.preflight";

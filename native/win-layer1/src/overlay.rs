@@ -2664,6 +2664,9 @@ mod platform {
     /// Low-frequency recheck while document-scoped anchors exist: asynchronous UIA
     /// document identity refreshes are throttled and do not post a WinEvent on arrival.
     const ANCHOR_RECHECK_TIMER_ID: usize = 0x4E41;
+    /// #374 P-3: one-shot timer after the awakening wave's longest opacity curve
+    /// (plus a frame of settle) to drop its temporary window region.
+    const AWAKENING_WAVE_TIMER_ID: usize = 0x4E42;
     static OVERLAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     /// Round86: our own overlay window must never feed its WinEvent stream back
     /// into WM_NEWTYPE_REGION. SetWindowRgn emits EVENT_OBJECT_LOCATIONCHANGE for
@@ -2673,6 +2676,11 @@ mod platform {
     /// Fail-closed capture visibility. WDA_EXCLUDEFROMCAPTURE unless explicitly toggled.
     static OVERLAY_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(false);
     pub fn overlay_capture_visible() -> bool { OVERLAY_CAPTURE_VISIBLE.load(Ordering::SeqCst) }
+    /// #374 P-3: true between a successful awakening trigger and its dissolve /
+    /// compositor-duration expiry. The low-level input hook reads this hint so
+    /// it only sends a nack dissolve while a wave may actually be on screen.
+    static AWAKENING_WAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    pub fn awakening_wave_active() -> bool { AWAKENING_WAVE_ACTIVE.load(Ordering::SeqCst) }
 
     // Round86 opt-in overlay-repaint diagnostics (NEWTYPE_OVERLAY_DIAG=1).
     static DIAG_EVENT_FOREGROUND: AtomicU64 = AtomicU64::new(0);
@@ -2686,6 +2694,17 @@ mod platform {
 
     fn overlay_diag_enabled() -> bool {
         std::env::var_os("NEWTYPE_OVERLAY_DIAG").is_some()
+    }
+
+    /// #374 P-3: the awakening wave paints outside patch/ink geometry, so the
+    /// overlay's hard SetWindowRgn clip must include this square while the wave
+    /// is composited. Cleared on input.nack dissolve and at duration expiry.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct AwakeningRegion {
+        center_x: f32,
+        center_y: f32,
+        radius_px: f32,
+        expires_at_ms: u64,
     }
 
     struct OverlayWindowState {
@@ -2706,6 +2725,8 @@ mod platform {
         /// Round53 (#129) Shadow-only aggregation of the Round51 route plan.
         /// Never drives the backend or changes flip-swapchain drawing.
         virtual_tile_route_totals: Mutex<VirtualTileRoutePlanTotals>,
+        /// #374 P-3: temporary DComp awakening-wave window-region bounds.
+        awakening_region: Mutex<Option<AwakeningRegion>>,
     }
 
     struct OverlayBackbuffer {
@@ -4266,7 +4287,41 @@ mod platform {
         SetCaptureVisible { visible: bool, reply: mpsc::Sender<Result<(), String>> },
         /// Read-only snapshot for automated calibration/verification (no state mutation).
         ReadState { reply: mpsc::Sender<Result<OverlayStateSnapshot, String>> },
+        /// #374 P-3: trigger/dissolve/status for the DComp awakening wave. Only the
+        /// overlay thread touches DCOMP_PIPELINE; IPC never calls COM directly.
+        Awakening { request: AwakeningRequest, reply: mpsc::Sender<Result<AwakeningOutcome, String>> },
+        /// #374 P-3: fire-and-forget 1-frame dissolve from the physical-input hook.
+        AwakeningInputNack,
         Shutdown,
+    }
+
+    /// #374 P-3: validated DComp awakening-wave verb routed to the overlay thread.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum AwakeningRequest {
+        Trigger { max_radius_px: f32, stagger_s: f32, ring_duration_s: f32 },
+        Dissolve { reason: String },
+        Status,
+    }
+
+    /// #374 P-3: structural answer of the controlled awakening RPC. `texture_*`
+    /// exposes the shared 512x512 (1 MiB) surface byte budget; `placements`
+    /// exposes the scale/offset math actually handed to DComp.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AwakeningOutcome {
+        pub action: String,
+        pub changed: bool,
+        pub available: bool,
+        pub active: bool,
+        pub generation: u64,
+        pub ring_count: usize,
+        pub center_x: f32,
+        pub center_y: f32,
+        pub max_radius_px: f32,
+        pub duration_ms: u64,
+        pub texture_dim_px: u32,
+        pub texture_bytes: u64,
+        pub texture_budget_bytes: u64,
+        pub placements: Vec<crate::overlay_dcomp::AwakeningRingPlacement>,
     }
 
     /// How a paint operation affects the per-patch content version table (issue #108).
@@ -4321,6 +4376,22 @@ mod platform {
                 Ok(result) => result,
                 Err(_) => Err("overlay state snapshot timed out".to_string()),
             }
+        }
+
+        /// #374 P-3: synchronous control-plane call for the DComp awakening wave
+        /// (trigger / input.nack dissolve / structural status).
+        pub fn awakening(&self, request: AwakeningRequest) -> Result<AwakeningOutcome, String> {
+            let (reply, rx) = mpsc::channel();
+            self.send(OverlayCommand::Awakening { request, reply })?;
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(_) => Err("overlay awakening request timed out".to_string()),
+            }
+        }
+
+        /// #374 P-3: fire-and-forget physical input.nack dissolve (hook thread).
+        pub fn dissolve_awakening_async(&self) {
+            let _ = self.send(OverlayCommand::AwakeningInputNack);
         }
 
         fn poke(&self) {
@@ -4395,6 +4466,11 @@ mod platform {
             self.sender.state_snapshot()
         }
 
+        /// #374 P-3: controlled awakening-wave entry used by the layer1 RPC.
+        pub fn awakening(&self, request: AwakeningRequest) -> Result<AwakeningOutcome, String> {
+            self.sender.awakening(request)
+        }
+
         pub fn command_sender(&self) -> OverlayCommandSender {
             self.sender.clone()
         }
@@ -4425,6 +4501,181 @@ mod platform {
                 }
             }
         }
+    }
+
+    /// Build the IPC-visible outcome from an optional DComp snapshot. Even when
+    /// the DComp pipeline is unavailable, the static texture budget is reported so
+    /// structural verification always sees the slimmed allocation envelope.
+    fn awakening_outcome_from_snapshot(
+        action: &str,
+        changed: bool,
+        snapshot: Option<crate::overlay_dcomp::AwakeningWaveSnapshot>,
+    ) -> AwakeningOutcome {
+        match snapshot {
+            Some(s) => AwakeningOutcome {
+                action: action.to_string(),
+                changed,
+                available: true,
+                active: s.active,
+                generation: s.generation,
+                ring_count: s.ring_count,
+                center_x: s.center_x,
+                center_y: s.center_y,
+                max_radius_px: s.max_radius_px,
+                duration_ms: s.duration_ms,
+                texture_dim_px: s.texture_dim_px,
+                texture_bytes: s.texture_bytes,
+                texture_budget_bytes: s.texture_budget_bytes,
+                placements: s.placements,
+            },
+            None => AwakeningOutcome {
+                action: action.to_string(),
+                changed,
+                available: false,
+                active: false,
+                generation: 0,
+                ring_count: 0,
+                center_x: 0.0,
+                center_y: 0.0,
+                max_radius_px: 0.0,
+                duration_ms: 0,
+                texture_dim_px: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_DIM_PX,
+                texture_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BYTES,
+                texture_budget_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+                placements: Vec::new(),
+            },
+        }
+    }
+
+    /// #374 P-3: drop the temporary awakening window region + expiry timer. Also
+    /// clears the low-level-hook hint so idle mouse moves never poke the overlay.
+    fn clear_awakening_region(hwnd: HWND, state_ptr: *const OverlayWindowState) {
+        if let Some(state) = unsafe { state_ptr.as_ref() } {
+            if let Ok(mut slot) = state.awakening_region.lock() {
+                *slot = None;
+            }
+        }
+        AWAKENING_WAVE_ACTIVE.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), AWAKENING_WAVE_TIMER_ID);
+        }
+    }
+
+    /// #374 P-3: the natural end of the opacity curves. Set the root dissolve too
+    /// so the controller/status and the temporary region drop after one frame.
+    fn expire_awakening_wave(hwnd: HWND, state_ptr: *const OverlayWindowState) {
+        let _ = DCOMP_PIPELINE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            if let Some(pipeline) = borrow.as_mut() {
+                let _ = pipeline.dissolve_awakening_on_input_nack();
+            }
+        });
+        clear_awakening_region(hwnd, state_ptr);
+    }
+
+    /// #374 P-3: execute one controlled awakening RPC on the overlay thread.
+    /// Trigger failures fail closed: no region is exposed and the caller gets a
+    /// clear Err; DComp unavailability is reported instead of silently succeeding.
+    fn apply_awakening_request(
+        hwnd: HWND,
+        state_ptr: *const OverlayWindowState,
+        request: AwakeningRequest,
+    ) -> Result<AwakeningOutcome, String> {
+        match request {
+            AwakeningRequest::Status => {
+                let snapshot = DCOMP_PIPELINE.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|pipeline| pipeline.awakening_snapshot())
+                });
+                Ok(awakening_outcome_from_snapshot("status", false, snapshot))
+            }
+            AwakeningRequest::Trigger { max_radius_px, stagger_s, ring_duration_s } => {
+                let triggered = DCOMP_PIPELINE.with(
+                    |slot| -> Result<Option<crate::overlay_dcomp::AwakeningWaveSnapshot>, String> {
+                        let mut borrow = slot.borrow_mut();
+                        let Some(pipeline) = borrow.as_mut() else {
+                            return Err("DComp overlay pipeline is unavailable; awakening wave failed closed".to_string());
+                        };
+                        pipeline
+                            .trigger_awakening_wave(max_radius_px, stagger_s, ring_duration_s)
+                            .map_err(|err| format!("awakening wave trigger failed: {err}"))?;
+                        Ok(pipeline.awakening_snapshot())
+                    },
+                );
+                let snapshot = match triggered {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        clear_awakening_region(hwnd, state_ptr);
+                        return Err(err);
+                    }
+                };
+                let outcome = awakening_outcome_from_snapshot("trigger", true, snapshot);
+                if let Some(state) = unsafe { state_ptr.as_ref() } {
+                    if let Ok(mut slot) = state.awakening_region.lock() {
+                        *slot = Some(AwakeningRegion {
+                            center_x: outcome.center_x,
+                            center_y: outcome.center_y,
+                            radius_px: outcome.max_radius_px,
+                            expires_at_ms: now_ms().saturating_add(outcome.duration_ms),
+                        });
+                    }
+                }
+                AWAKENING_WAVE_ACTIVE.store(true, Ordering::SeqCst);
+                let timer_ms = outcome
+                    .duration_ms
+                    .saturating_add(16)
+                    .min(u64::from(u32::MAX)) as u32;
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), AWAKENING_WAVE_TIMER_ID, timer_ms, None);
+                }
+                Ok(outcome)
+            }
+            AwakeningRequest::Dissolve { reason } => {
+                let _ = reason; // caller-supplied observability tag (e.g. input.nack)
+                let result = DCOMP_PIPELINE.with(
+                    |slot| -> Result<(bool, Option<crate::overlay_dcomp::AwakeningWaveSnapshot>), String> {
+                        let mut borrow = slot.borrow_mut();
+                        let Some(pipeline) = borrow.as_mut() else {
+                            return Ok((false, None));
+                        };
+                        let changed = pipeline.dissolve_awakening_on_input_nack()?;
+                        Ok((changed, pipeline.awakening_snapshot()))
+                    },
+                );
+                clear_awakening_region(hwnd, state_ptr);
+                let (changed, snapshot) = result?;
+                Ok(awakening_outcome_from_snapshot("dissolve", changed, snapshot))
+            }
+        }
+    }
+
+    /// #374 P-3: translate the overlay-client awakening square into the screen-space
+    /// rect consumed by `combine_rect_into_region`. Adds a 2 px safety margin.
+    fn awakening_region_rect(
+        region: &AwakeningRegion,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Option<Rect> {
+        let margin = 2.0f32;
+        let left = (region.center_x - region.radius_px - margin).floor();
+        let top = (region.center_y - region.radius_px - margin).floor();
+        let right = (region.center_x + region.radius_px + margin).ceil();
+        let bottom = (region.center_y + region.radius_px + margin).ceil();
+        if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+            return None;
+        }
+        let width = right - left;
+        let height = bottom - top;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some(Rect {
+            x: origin_x.saturating_add(left as i32),
+            y: origin_y.saturating_add(top as i32),
+            width: width as i32,
+            height: height as i32,
+        })
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -4458,6 +4709,7 @@ mod platform {
             content_versions: Mutex::new(std::collections::HashMap::new()),
             next_content_version: AtomicU64::new(0),
             virtual_tile_route_totals: Mutex::new(VirtualTileRoutePlanTotals::default()),
+            awakening_region: Mutex::new(None),
         });
         let state_ptr = Box::into_raw(state);
         let hwnd = match create_overlay_window(state_ptr) {
@@ -4537,9 +4789,14 @@ mod platform {
             if result <= 0 {
                 break;
             }
-            if message.message == WM_NEWTYPE_REGION
-                || (message.message == WM_TIMER && message.wParam.0 == ANCHOR_RECHECK_TIMER_ID)
-            {
+            let timer_id = if message.message == WM_TIMER { message.wParam.0 } else { 0 };
+            if message.message == WM_NEWTYPE_REGION || timer_id == ANCHOR_RECHECK_TIMER_ID {
+                region_dirty = true;
+            }
+            if timer_id == AWAKENING_WAVE_TIMER_ID {
+                // #374 P-3: opacity curves finished — dissolve the root and drop
+                // the temporary awakening window region on this refresh.
+                expire_awakening_wave(hwnd, state_ptr);
                 region_dirty = true;
             }
             unsafe {
@@ -4642,6 +4899,31 @@ mod platform {
                         }
                         region_dirty = true;
                     }
+                    OverlayCommand::Awakening { request, reply } => {
+                        let is_status = matches!(&request, AwakeningRequest::Status);
+                        let result = apply_awakening_request(hwnd, state_ptr, request);
+                        if !is_status {
+                            // Even a failed trigger clears the awakening region and
+                            // commits a fail-closed root opacity; force the redraw.
+                            region_dirty = true;
+                        }
+                        let _ = reply.send(result);
+                    }
+                    OverlayCommand::AwakeningInputNack => {
+                        // #374 P-3: physical input.nack path — snap the root opacity
+                        // to 0.0 and drop the temporary wave region in one frame.
+                        let changed = DCOMP_PIPELINE.with(|slot| {
+                            let mut borrow = slot.borrow_mut();
+                            borrow
+                                .as_mut()
+                                .and_then(|pipeline| pipeline.dissolve_awakening_on_input_nack().ok())
+                                .unwrap_or(false)
+                        });
+                        if changed {
+                            clear_awakening_region(hwnd, state_ptr);
+                            region_dirty = true;
+                        }
+                    }
                     OverlayCommand::Shutdown => {
                         should_quit = true;
                         break;
@@ -4706,6 +4988,7 @@ mod platform {
         thread_id.store(0, Ordering::SeqCst);
         OVERLAY_HWND.store(0, Ordering::SeqCst);
         OVERLAY_CAPTURE_VISIBLE.store(false, Ordering::SeqCst);
+        AWAKENING_WAVE_ACTIVE.store(false, Ordering::SeqCst);
         OVERLAY_THREAD_ID.store(0, Ordering::SeqCst);
         Ok(())
     }
@@ -5752,6 +6035,19 @@ mod platform {
         for (ix, iy, iw, ih) in crate::spatial_ink::ink_region_rects() {
             combine_rect_into_region(&mut region, Rect { x: ix, y: iy, width: iw, height: ih }, origin_x, origin_y);
         }
+        // #374 P-3: the DComp awakening wave paints outside patch/ink geometry.
+        // Include its temporary square while the compositor wave is running;
+        // otherwise the hard SetWindowRgn clip turns a trigger into a visual no-op.
+        if let Some(state) = unsafe { state_ptr.as_ref() } {
+            let awakening = state.awakening_region.lock().ok().and_then(|slot| *slot);
+            if let Some(awakening) = awakening {
+                if now_ms() < awakening.expires_at_ms {
+                    if let Some(rect) = awakening_region_rect(&awakening, origin_x, origin_y) {
+                        combine_rect_into_region(&mut region, rect, origin_x, origin_y);
+                    }
+                }
+            }
+        }
         push_l1_layout_sync(&l1_layout);
         let region = region.unwrap_or_else(|| unsafe { CreateRectRgn(0, 0, 0, 0) });
         let result = unsafe { SetWindowRgn(hwnd, Some(region), true) };
@@ -6079,10 +6375,75 @@ mod platform {
         }
     }
 
+    #[cfg(test)]
+    mod awakening_wave_rpc_tests {
+        use super::*;
+
+        #[test]
+        fn awakening_region_rect_covers_wave_and_survives_origin_translation() {
+            let region = AwakeningRegion {
+                center_x: 640.0,
+                center_y: 360.0,
+                radius_px: 1500.0,
+                expires_at_ms: u64::MAX,
+            };
+            let rect = awakening_region_rect(&region, -320, -100).unwrap();
+            assert_eq!(rect.x, -320 + (640.0 - 1500.0 - 2.0f32).floor() as i32);
+            assert_eq!(rect.y, -100 + (360.0 - 1500.0 - 2.0f32).floor() as i32);
+            assert!(rect.width >= 3000 && rect.height >= 3000);
+            assert!(rect.x <= -320 + 640 - 1500);
+            assert!(rect.x + rect.width >= -320 + 640 + 1500);
+            assert!(rect.y <= -100 + 360 - 1500);
+            assert!(rect.y + rect.height >= -100 + 360 + 1500);
+            assert!(awakening_region_rect(
+                &AwakeningRegion { center_x: f32::NAN, ..region }, 0, 0
+            ).is_none());
+        }
+
+        #[test]
+        fn awakening_outcome_reports_shared_texture_budget_and_placement_math() {
+            let plan = crate::overlay_dcomp::build_awakening_wave_plan(5, 1500.0, 0.045, 0.36).unwrap();
+            let placements = crate::overlay_dcomp::build_awakening_ring_placements(&plan, 640.0, 360.0).unwrap();
+            let snapshot = crate::overlay_dcomp::AwakeningWaveSnapshot {
+                active: true,
+                generation: 7,
+                ring_count: placements.len(),
+                center_x: 640.0,
+                center_y: 360.0,
+                max_radius_px: 1500.0,
+                texture_dim_px: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_DIM_PX,
+                texture_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BYTES,
+                texture_budget_bytes: crate::overlay_dcomp::AWAKENING_RING_TEXTURE_BUDGET_BYTES,
+                duration_ms: 540,
+                placements: placements.clone(),
+            };
+            let outcome = awakening_outcome_from_snapshot("trigger", true, Some(snapshot));
+            assert_eq!(outcome.action, "trigger");
+            assert!(outcome.changed && outcome.available && outcome.active);
+            assert_eq!(outcome.generation, 7);
+            assert_eq!(outcome.ring_count, 5);
+            assert_eq!(outcome.texture_dim_px, 512);
+            assert_eq!(outcome.texture_bytes, 1_048_576);
+            assert!(outcome.texture_bytes <= outcome.texture_budget_bytes);
+            assert!(outcome.texture_budget_bytes <= 4 * 1024 * 1024);
+            assert_eq!(outcome.placements.len(), 5);
+            assert!(outcome.placements.iter().all(|p| p.scale > 0.0 && p.offset_x.is_finite()));
+
+            let unavailable = awakening_outcome_from_snapshot("status", false, None);
+            assert!(!unavailable.available);
+            assert!(!unavailable.changed);
+            assert_eq!(unavailable.texture_bytes, 1_048_576,
+                "the structural budget is reported even before DComp is available");
+        }
+    }
+
 }
 
 #[cfg(windows)]
-pub use platform::{overlay_capture_visible, platform_request_repaint, OverlayCommand, OverlayCommandSender, OverlayHandle};
+pub use platform::{
+    awakening_wave_active, overlay_capture_visible, platform_request_repaint, AwakeningOutcome,
+    AwakeningRequest, OverlayCommand, OverlayCommandSender, OverlayHandle,
+};
 
 /// Parse the explicit startup escape hatch. Only truey values enable capture visibility;
 /// absent/unknown values fail closed to WDA_EXCLUDEFROMCAPTURE.
