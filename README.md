@@ -243,5 +243,6 @@ cargo build --release --locked
 - [多模态正交融合 (`docs/architecture/multimodal-orthogonal-fusion.md`)](docs/architecture/multimodal-orthogonal-fusion.md)
 - [空间落墨与 IME (`docs/architecture/spatial-ink-ime.md`)](docs/architecture/spatial-ink-ime.md)
 - [Child Session 后端设计 (`docs/architecture/child-session-backend.md`)](docs/architecture/child-session-backend.md)
+- [PDF 源矢量流适配器 (`docs/architecture/pdf-vector-stream-adapter.md`)](docs/architecture/pdf-vector-stream-adapter.md)
 - [第三方依赖与来源 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)
 - **许可证**：[MIT License](LICENSE) — `Copyright (c) 2026 wqty123`
