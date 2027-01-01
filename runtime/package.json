@@ -19,7 +19,8 @@
     "test:only": "node --test dist/test/*.test.js",
     "start:layer1": "node dist/src/layer1-mcp-main.js",
     "test": "npm run build && npm run test:only",
-    "bench:observe-tail": "node scripts/bench-observe-tail.mjs"
+    "bench:observe-tail": "node scripts/bench-observe-tail.mjs",
+    "bench:mcp-observe": "node scripts/bench-mcp-observe.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "2.1.2",

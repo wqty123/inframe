@@ -6,7 +6,7 @@ import {
   buildAttentionSpotlight,
   buildBareObserveDesktopFallback,
 } from '../src/attention.js';
-import { NewtypeRuntime } from '../src/bridge.js';
+import { BARE_OBSERVE_DESKTOP_CACHE_TTL_MS, NewtypeRuntime } from '../src/bridge.js';
 import {
   collectBareObserveDesktopFallback,
   type DesktopWindowEnumerator,
@@ -249,4 +249,28 @@ test('desktop fallback fields respect small spotlight token budgets and remain o
   assert.equal(withFieldsDefault.parafovea.window.hwnd, 101);
   assert.ok((withFieldsDefault.desktopWindows?.length ?? 0) > 0);
   assert.ok(withFieldsDefault.desktopTextSummary !== undefined);
+});
+
+test('bare observe desktop probe reuses one enumeration for a short TTL then refreshes', async () => {
+  const firstFallback = buildBareObserveDesktopFallback(WINDOW_ROWS);
+  const secondFallback = buildBareObserveDesktopFallback([WINDOW_ROWS[1]!]);
+  let probeCalls = 0;
+  const runtime = new NewtypeRuntime({
+    permissionMode: 'full_access',
+    bareObserveDesktopProbe: () => { probeCalls += 1; return probeCalls === 1 ? firstFallback : secondFallback; },
+  });
+  await runtime.start();
+  try {
+    const first = runtime.observe({}, 10_000);
+    assert.equal(probeCalls, 1);
+    assert.deepEqual(first.spotlight?.desktopWindows, firstFallback.windows);
+    const cached = runtime.observe({}, 10_000 + BARE_OBSERVE_DESKTOP_CACHE_TTL_MS - 1);
+    assert.equal(probeCalls, 1, 'probe must not run again inside the TTL');
+    assert.deepEqual(cached.spotlight?.desktopWindows, firstFallback.windows);
+    const refreshed = runtime.observe({}, 10_000 + BARE_OBSERVE_DESKTOP_CACHE_TTL_MS);
+    assert.equal(probeCalls, 2, 'probe must refresh once the TTL expired');
+    assert.deepEqual(refreshed.spotlight?.desktopWindows, secondFallback.windows);
+  } finally {
+    await runtime.stop();
+  }
 });
