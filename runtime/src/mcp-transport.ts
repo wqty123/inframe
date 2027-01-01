@@ -1196,6 +1196,23 @@ const recallInputSchema = z.object({
   offset: z.number().int().nonnegative().optional(),
   /** Optional semantic query vector; requires a configured available HybridRecallVectorIndex. */
   queryVector: z.array(z.number().finite()).min(1).max(HYBRID_RECALL_MAX_VECTOR_DIMENSION).optional(),
+  /** #374 P-1c: optional W3C annotation selectors for durable document recall. */
+  pinnedSpans: z.array(z.object({
+    quoteExact: z.string().min(1).max(2048),
+    prefix: z.string().max(512).optional(),
+    suffix: z.string().max(512).optional(),
+    startOffset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    endOffset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    pageIndex: z.number().int().nonnegative().max(0xffff_ffff).optional(),
+    normFallback: z.object({
+      x: z.number().finite().min(0).max(1),
+      y: z.number().finite().min(0).max(1),
+      w: z.number().finite().min(0).max(1),
+      h: z.number().finite().min(0).max(1),
+      baseline: z.number().finite().nonnegative().optional(),
+      fontPx: z.number().finite().positive().optional(),
+    }).strict().optional(),
+  }).strict()).max(32).optional(),
 }).strict();
 
 const recallOutputSchema = z.object({
@@ -1206,6 +1223,7 @@ const recallOutputSchema = z.object({
     text: z.string(),
     region: rectSchema.optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    reanchorStatus: z.enum(['exact', 'position', 'approximate', 'unresolved']).optional(),
   }).strict()),
 }).strict();
 
