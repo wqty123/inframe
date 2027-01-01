@@ -21,6 +21,7 @@ pub mod monitors;
 pub mod bg_sampler;
 pub mod bitblt_capture;
 pub mod capture_stream;
+pub mod tile_field;
 pub mod spatial_ink;
 pub mod ime_candidate;
 #[cfg(windows)]
