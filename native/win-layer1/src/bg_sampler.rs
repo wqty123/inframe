@@ -676,6 +676,48 @@ mod tests {
         assert!(syn.period_px.is_some());
         assert_eq!(syn.patch_bgra.len(), 24 * 24 * 4);
     }
+
+    #[test]
+    fn periodic_texture_samples_near_bbox_and_respects_deadline() {
+        // Real-window-like frame: distinct bright red chrome near (0,0),
+        // neutral grayscale 16px checkerboard texture around bbox (104, 104, 24, 24).
+        let (w, h) = (160u32, 160u32);
+        let stride = (w as usize) * 4;
+        let mut frame = vec![0u8; stride * (h as usize)];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                if x < 32 && y < 32 {
+                    // Distinct window chrome at top-left (BGR = 0, 0, 255).
+                    frame[off] = 0;
+                    frame[off + 1] = 0;
+                    frame[off + 2] = 255;
+                    frame[off + 3] = 255;
+                } else {
+                    let v = if ((x / 8) + (y / 8)) % 2 == 0 { 220u8 } else { 120u8 };
+                    frame[off] = v;
+                    frame[off + 1] = v;
+                    frame[off + 2] = v;
+                    frame[off + 3] = 255;
+                }
+            }
+        }
+        let syn = synthesize_clean_backdrop(&frame, w, h, stride, (104, 104, 24, 24), true).unwrap();
+        assert_eq!(syn.method, BackdropMethod::PeriodicTexture);
+        // Must sample the surrounding grayscale checkerboard, NOT the red chrome at (0,0).
+        for px in syn.patch_bgra.chunks_exact(4) {
+            assert_eq!(px[0], px[1], "sampled red chrome instead of grayscale texture");
+            assert_eq!(px[1], px[2], "sampled red chrome instead of grayscale texture");
+        }
+
+        // Expired deadline must fail closed (return None) inside best_1d_period.
+        let gray = vec![128.0f32; 64 * 64];
+        let expired = Instant::now() - std::time::Duration::from_millis(BACKDROP_TEXTURE_BUDGET_MS + 5);
+        assert_eq!(
+            best_1d_period(&gray, 64, 64, true, expired, BACKDROP_TEXTURE_BUDGET_MS),
+            None
+        );
+    }
 }
 
 // ---- #374 P-4: v1 Clean Backdrop Synthesis (no LaMa) ----
@@ -707,6 +749,10 @@ pub const BACKDROP_TEXTURE_MAX_PERIOD_PX: u32 = 128;
 pub const BACKDROP_TEXTURE_FEATHER_PX: u32 = 4;
 /// Hard CPU budget (ms) for periodic texture synthesis before fallback.
 pub const BACKDROP_TEXTURE_BUDGET_MS: u64 = 80;
+/// Bounded surrounding margin (px) around `bbox` for periodic-texture autocorrelation.
+pub const BACKDROP_TEXTURE_ROI_MARGIN_PX: u32 = 128;
+/// Hard ceiling on ROI width/height (px) so large bboxes stay CPU-bounded.
+pub const BACKDROP_TEXTURE_MAX_ROI_DIM_PX: u32 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropMethod {
@@ -827,25 +873,101 @@ fn fit_channel_plane(samples: &[RingSample], ch: usize) -> Option<[f64; 3]> {
     solve_3x3(mat, [sxz, syz, sz])
 }
 
+/// Compute a bounded surrounding ROI `(rx, ry, rw, rh)` around `bbox` for texture autocorrelation.
+fn compute_texture_roi(
+    frame_w: u32,
+    frame_h: u32,
+    bbox: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (bx, by, bw, bh) = bbox;
+    let margin = BACKDROP_TEXTURE_ROI_MARGIN_PX;
+    let x0 = bx.saturating_sub(margin);
+    let y0 = by.saturating_sub(margin);
+    let x1 = bx.saturating_add(bw).saturating_add(margin).min(frame_w);
+    let y1 = by.saturating_add(bh).saturating_add(margin).min(frame_h);
+    let max_dim = BACKDROP_TEXTURE_MAX_ROI_DIM_PX;
+    let rw = x1.saturating_sub(x0).min(max_dim);
+    let rh = y1.saturating_sub(y0).min(max_dim);
+    let rx = if x1.saturating_sub(x0) > max_dim {
+        bx.saturating_add(bw / 2)
+            .saturating_sub(max_dim / 2)
+            .min(frame_w.saturating_sub(max_dim))
+    } else {
+        x0
+    };
+    let ry = if y1.saturating_sub(y0) > max_dim {
+        by.saturating_add(bh / 2)
+            .saturating_sub(max_dim / 2)
+            .min(frame_h.saturating_sub(max_dim))
+    } else {
+        y0
+    };
+    (rx, ry, rw, rh)
+}
+
+/// Select a valid `(tile_x, tile_y)` origin for a `(px, py)` sample tile inside `roi`,
+/// preferring regions immediately adjacent to (and outside) `bbox`.
+fn choose_texture_tile_origin(
+    roi: (u32, u32, u32, u32),
+    bbox: (u32, u32, u32, u32),
+    px: u32,
+    py: u32,
+) -> (u32, u32) {
+    let (rx, ry, rw, rh) = roi;
+    let roi_x1 = rx.saturating_add(rw);
+    let roi_y1 = ry.saturating_add(rh);
+    let (bx, by, bw, bh) = bbox;
+    let bx1 = bx.saturating_add(bw);
+    let by1 = by.saturating_add(bh);
+
+    if bx >= rx.saturating_add(px) && rh >= py {
+        return (bx - px, by.clamp(ry, roi_y1.saturating_sub(py)));
+    }
+    if bx1.saturating_add(px) <= roi_x1 && rh >= py {
+        return (bx1, by.clamp(ry, roi_y1.saturating_sub(py)));
+    }
+    if by >= ry.saturating_add(py) && rw >= px {
+        return (bx.clamp(rx, roi_x1.saturating_sub(px)), by - py);
+    }
+    if by1.saturating_add(py) <= roi_y1 && rw >= px {
+        return (bx.clamp(rx, roi_x1.saturating_sub(px)), by1);
+    }
+    (rx, ry)
+}
+
 /// Find dominant 1D autocorrelation period in `[min_p, max_p]` for a grayscale patch.
-fn best_1d_period(gray: &[f32], w: usize, h: usize, along_x: bool) -> (u32, f32) {
+/// Returns `None` if `start.elapsed()` exceeds `budget_ms`.
+fn best_1d_period(
+    gray: &[f32],
+    w: usize,
+    h: usize,
+    along_x: bool,
+    start: Instant,
+    budget_ms: u64,
+) -> Option<(u32, f32)> {
+    if (start.elapsed().as_millis() as u64) > budget_ms {
+        return None;
+    }
     if w == 0 || h == 0 {
-        return (0, 0.0);
+        return Some((0, 0.0));
     }
     let mean: f32 = gray.iter().sum::<f32>() / gray.len() as f32;
     let var: f32 = gray.iter().map(|&v| (v - mean) * (v - mean)).sum();
     if var < 1e-3 {
-        return (0, 0.0);
+        return Some((0, 0.0));
     }
     let max_dim = if along_x { w } else { h };
     let max_p = (BACKDROP_TEXTURE_MAX_PERIOD_PX as usize).min(max_dim / 2);
     let min_p = BACKDROP_TEXTURE_MIN_PERIOD_PX as usize;
     if max_p < min_p {
-        return (0, 0.0);
+        return Some((0, 0.0));
     }
     let mut best_p = 0u32;
     let mut best_score = 0.0f32;
     for p in min_p..=max_p {
+        if (start.elapsed().as_millis() as u64) > budget_ms {
+            return None;
+        }
         let mut acc = 0.0f32;
         let mut norm_a = 0.0f32;
         let mut norm_b = 0.0f32;
@@ -882,7 +1004,7 @@ fn best_1d_period(gray: &[f32], w: usize, h: usize, along_x: bool) -> (u32, f32)
             }
         }
     }
-    (best_p, best_score)
+    Some((best_p, best_score))
 }
 
 /// Synthesize a v1 clean backdrop patch for `bbox = (x, y, bw, bh)` without `LaMa`.
@@ -1037,39 +1159,40 @@ pub fn synthesize_clean_backdrop(
 
     // 4. Periodic texture synthesis (ONLY when T0 classified tile as `texture`).
     if is_texture_tile && start.elapsed().as_millis() as u64 <= BACKDROP_TEXTURE_BUDGET_MS {
-        let tw = frame_w as usize;
-        let th = frame_h as usize;
+        let roi @ (rx, ry, rw, rh) = compute_texture_roi(frame_w, frame_h, bbox);
+        let tw = rw as usize;
+        let th = rh as usize;
         let mut gray = vec![0.0f32; tw * th];
         for y in 0..th {
-            let row = y * stride_bytes;
+            let row = (ry as usize + y) * stride_bytes;
             for x in 0..tw {
-                let off = row + x * 4;
+                let off = row + (rx as usize + x) * 4;
                 gray[y * tw + x] = 0.114 * f32::from(bgra[off])
                     + 0.587 * f32::from(bgra[off + 1])
                     + 0.299 * f32::from(bgra[off + 2]);
             }
         }
-        let (px, sx) = best_1d_period(&gray, tw, th, true);
-        let (py, sy) = best_1d_period(&gray, tw, th, false);
-        let peak = sx.max(sy);
-        if peak >= BACKDROP_TEXTURE_AUTOCORR_MIN
-            && px > 0
-            && py > 0
-            && (start.elapsed().as_millis() as u64) <= BACKDROP_TEXTURE_BUDGET_MS
-        {
-            let mut patch = vec![0u8; (bw as usize) * (bh as usize) * 4];
-            let feather = BACKDROP_TEXTURE_FEATHER_PX;
-            for y in 0..bh {
-                for x in 0..bw {
-                    // Phase-aligned tile lookup from outside target bbox.
-                    let mut src_x = (bx + x) % px;
-                    let mut src_y = (by + y) % py;
-                    if src_x >= frame_w {
-                        src_x = 0;
-                    }
-                    if src_y >= frame_h {
-                        src_y = 0;
-                    }
+        let maybe_x = best_1d_period(&gray, tw, th, true, start, BACKDROP_TEXTURE_BUDGET_MS);
+        let maybe_y = maybe_x.and_then(|_| {
+            best_1d_period(&gray, tw, th, false, start, BACKDROP_TEXTURE_BUDGET_MS)
+        });
+        if let (Some((px, sx)), Some((py, sy))) = (maybe_x, maybe_y) {
+            let peak = sx.max(sy);
+            if peak >= BACKDROP_TEXTURE_AUTOCORR_MIN
+                && px > 0
+                && py > 0
+                && (start.elapsed().as_millis() as u64) <= BACKDROP_TEXTURE_BUDGET_MS
+            {
+                let (tile_x, tile_y) = choose_texture_tile_origin(roi, bbox, px, py);
+                let mut patch = vec![0u8; (bw as usize) * (bh as usize) * 4];
+                let feather = BACKDROP_TEXTURE_FEATHER_PX;
+                for y in 0..bh {
+                    for x in 0..bw {
+                        // Phase-aligned tile lookup from the valid surrounding region near bbox.
+                        let dx = (bx as i64 + x as i64 - tile_x as i64).rem_euclid(px as i64) as u32;
+                        let dy = (by as i64 + y as i64 - tile_y as i64).rem_euclid(py as i64) as u32;
+                        let src_x = tile_x.saturating_add(dx).min(frame_w - 1);
+                        let src_y = tile_y.saturating_add(dy).min(frame_h - 1);
                     let src_off = (src_y as usize) * stride_bytes + (src_x as usize) * 4;
                     let dst_off = ((y as usize) * (bw as usize) + (x as usize)) * 4;
                     // Linear 4px edge alpha feathering.
@@ -1094,8 +1217,9 @@ pub fn synthesize_clean_backdrop(
                 inlier_rate: 1.0,
                 period_px: Some((px, py)),
                 autocorr_peak: peak,
-                elapsed_us: start.elapsed().as_micros() as u64,
-            });
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                });
+            }
         }
     }
 

@@ -314,3 +314,40 @@ test('#374 P-1b: NewtypeRuntime enforces E_STALE_NODE and emits incremental remo
     await runtime.stop();
   }
 });
+
+test('#374 P-1b: observe({ sinceRev }) returns untracked spatial-object removal in the same response', async () => {
+  const runtime = new NewtypeRuntime({ bareObserveDesktopProbe: null });
+  await runtime.start();
+  try {
+    runtime.spatialObjects.updateFromCandidates(
+      [{
+        id: 'spatial-1',
+        kind: 'uia.button',
+        label: 'Run',
+        box: { x: 10, y: 10, width: 80, height: 30 },
+      } as never],
+      2000,
+      1,
+    );
+    const active = runtime.spatialObjects.listActive(2000);
+    assert.equal(active.length, 1);
+    const objectId = active[0]!.objectId;
+
+    // Seed lastSpatialObjectIds with the active spatial object.
+    const initial = runtime.observe({ viewMode: 'delta' }, 2000);
+    const revBefore = runtime.stateRevision;
+    assert.equal(initial.rev, revBefore);
+
+    // Object vanishes from spatialObjects without calling removeNodeEpoch.
+    runtime.spatialObjects.clear();
+    const delta = runtime.observe({ viewMode: 'spotlight', sinceRev: revBefore }, 2001);
+    assert.deepEqual(delta.removedIds, [objectId]);
+    assert.ok(delta.rev > revBefore);
+
+    // Subsequent poll at the new rev does not re-emit the removal.
+    const quiet = runtime.observe({ viewMode: 'spotlight', sinceRev: delta.rev }, 2002);
+    assert.equal(quiet.removedIds, undefined);
+  } finally {
+    await runtime.stop();
+  }
+});
