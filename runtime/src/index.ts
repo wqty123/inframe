@@ -125,3 +125,7 @@ export * from './ambient-desktop-launcher.js';
  * #268/#237: pure ambient typing control-plane NDJSON wire contract (requests + parsers).
  */
 export * from './ambient-typing-wire.js';
+/** #114 / Refs #373: strong-typed windowThousandths coordinate schemas and normalization helpers. */
+export * from './window-thousandths.js';
+/** #114 / Refs #373: <300-token structured Working State Kernel. */
+export * from './working-state-kernel.js';

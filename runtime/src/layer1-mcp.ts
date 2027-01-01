@@ -493,10 +493,10 @@ export async function startLayer1McpRuntime(
       // tracking with zero diagnostics. Resolve against import.meta.url like
       // every other module asset instead.
       const moduleDir = fileURLToPath(new URL('.', import.meta.url));
-      const pythonExe = process.env.NEWTYPE_GAZE_PYTHON
-        ?? await probeEyetraxPythonAsync(moduleDir);
       // The compiled file lives at dist/src/layer1-mcp.js in the repo layout but
       // flattening/packaging can shift the relative depth — probe upward.
+      // Refs #373: check scriptExists BEFORE probeEyetraxPythonAsync so an installation
+      // without eyetrax_sidecar.py skips interpreter discovery & subprocess probes entirely.
       const scriptCandidates = [
         join(moduleDir, '..', '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
         join(moduleDir, '..', '..', 'native', 'win-layer1', 'scripts', 'eyetrax_sidecar.py'),
@@ -510,6 +510,9 @@ export async function startLayer1McpRuntime(
       if (!scriptExists) {
         console.error(`[layer1-mcp] gaze sidecar script not found at ${scriptPath} — eye tracking disabled`);
       }
+      const pythonExe = scriptExists
+        ? (process.env.NEWTYPE_GAZE_PYTHON ?? await probeEyetraxPythonAsync(moduleDir))
+        : '';
       // Probe availability once and reuse the (cached) result for both diagnostics
       // and sidecar gating instead of probing/existsSync() twice per startup.
       const eyetraxAvailable = scriptExists ? await eyetraxPythonAvailableAsync(pythonExe) : false;

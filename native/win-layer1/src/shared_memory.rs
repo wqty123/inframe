@@ -39,6 +39,48 @@ pub const SHARED_MEMORY_METADATA_RESERVED_OFFSET: usize = 60;
 /// Total bytes of the metadata tail (`[40..64)`), including the reserved zero word.
 pub const SHARED_MEMORY_METADATA_BYTES: usize =
     SHARED_MEMORY_HEADER_BYTES - SHARED_MEMORY_METADATA_OFFSET;
+/// Default seqlock snapshot retry bound before reporting a wedged/racing writer (Refs #373).
+pub const DEFAULT_SEQLOCK_READ_ATTEMPTS: u32 = 65_536;
+
+/// Explicit failure returned when `OwnedSharedMemory::read` cannot observe a clean
+/// even seqlock generation within its bounded retry budget (Refs #373). Returning an
+/// explicit error prevents callers from silently consuming an empty `Vec` or a torn frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedMemoryReadError {
+    WriterWedged {
+        attempts: u32,
+        last_seqlock: u32,
+    },
+    RetriesExhausted {
+        attempts: u32,
+        before_seqlock: u32,
+        after_seqlock: u32,
+    },
+}
+
+impl std::fmt::Display for SharedMemoryReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WriterWedged {
+                attempts,
+                last_seqlock,
+            } => write!(
+                f,
+                "shared memory writer wedged in odd seqlock {last_seqlock} across {attempts} attempts"
+            ),
+            Self::RetriesExhausted {
+                attempts,
+                before_seqlock,
+                after_seqlock,
+            } => write!(
+                f,
+                "shared memory seqlock retries exhausted after {attempts} attempts (last race {before_seqlock} -> {after_seqlock})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SharedMemoryReadError {}
 
 // ---- Round104: descriptor/name/layout validation ----
 
@@ -432,20 +474,38 @@ mod platform {
             }
         }
 
-        pub fn read(&self) -> Vec<u8> {
-            // Seqlock snapshot (issue #103): a publish may be racing this copy.
-            // Retry until the sequence is unchanged and even; the bound only guards
-            // against a wedged writer so the caller never spins forever.
-            let mut fallback = Vec::new();
-            for attempt in 0..65_536 {
+        pub fn read(&self) -> Result<Vec<u8>, super::SharedMemoryReadError> {
+            self.read_with_attempts(super::DEFAULT_SEQLOCK_READ_ATTEMPTS)
+        }
+
+        pub fn read_with_attempts(
+            &self,
+            max_attempts: u32,
+        ) -> Result<Vec<u8>, super::SharedMemoryReadError> {
+            self.read_with_attempts_and_hook(max_attempts, || {})
+        }
+
+        pub(crate) fn read_with_attempts_and_hook<F: FnMut()>(
+            &self,
+            max_attempts: u32,
+            mut mid_copy_hook: F,
+        ) -> Result<Vec<u8>, super::SharedMemoryReadError> {
+            // Seqlock snapshot (issue #103 / Refs #373): retry until the sequence is
+            // unchanged and even. If retries exhaust or a writer stays wedged in an
+            // odd generation, fail closed with an explicit error instead of returning
+            // an empty Vec or potentially torn frame bytes.
+            let attempts = max_attempts.max(1);
+            let mut saw_even = false;
+            let mut last_before = 0u32;
+            let mut last_after = 0u32;
+            for _ in 0..attempts {
                 let before = self.seqlock_load(Ordering::Acquire);
+                last_before = before;
                 if before & 1 == 1 {
-                    // A writer is copying a multi-megabyte payload: yield instead of
-                    // burning a full core, and keep retrying long enough for that copy
-                    // to finish rather than giving up early with an empty snapshot.
                     std::thread::yield_now();
                     continue;
                 }
+                saw_even = true;
                 let mut bytes = vec![0u8; self.size];
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -454,17 +514,27 @@ mod platform {
                         self.size,
                     );
                 }
+                mid_copy_hook();
                 std::sync::atomic::fence(Ordering::Acquire);
                 let after = self.seqlock_load(Ordering::Acquire);
+                last_after = after;
                 if before == after {
-                    return bytes;
-                }
-                if attempt == 65_535 {
-                    fallback = bytes;
+                    return Ok(bytes);
                 }
                 std::thread::yield_now();
             }
-            fallback
+            if !saw_even {
+                Err(super::SharedMemoryReadError::WriterWedged {
+                    attempts,
+                    last_seqlock: last_before,
+                })
+            } else {
+                Err(super::SharedMemoryReadError::RetriesExhausted {
+                    attempts,
+                    before_seqlock: last_before,
+                    after_seqlock: last_after,
+                })
+            }
         }
 
         pub(crate) fn seqlock_load(&self, order: Ordering) -> u32 {
@@ -959,7 +1029,13 @@ impl SharedMemoryBroker {
                     .find(|slot| slot.name == name)
                     .map(|slot| std::sync::Arc::clone(&slot.memory))
             };
-            Ok(memory.map(|memory| memory.read()))
+            match memory {
+                Some(memory) => memory
+                    .read()
+                    .map(Some)
+                    .map_err(|err| format!("shared memory {name} seqlock read failed: {err}")),
+                None => Ok(None),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -1955,5 +2031,46 @@ mod tests {
         // After Drop unmaps/closes exactly once, the same valid name can be created again.
         let again = OwnedSharedMemory::create(&name, SHARED_MEMORY_HEADER_BYTES).unwrap();
         drop(again);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seqlock_wedged_or_exhausted_read_returns_explicit_error_never_empty_or_torn() {
+        let name = format!("Local\\newtype-shm373-{}-s0-g0", std::process::id());
+        let memory = OwnedSharedMemory::create(&name, SHARED_MEMORY_HEADER_BYTES + 16).unwrap();
+        memory.write_at(SHARED_MEMORY_HEADER_BYTES, &[0xAA; 16]).unwrap();
+        memory.seqlock_store(2, Ordering::Release);
+        let good = memory.read_with_attempts(4).expect("stable even seqlock must read");
+        assert_eq!(&good[SHARED_MEMORY_HEADER_BYTES..], &[0xAA; 16]);
+
+        memory.seqlock_store(3, Ordering::Release);
+        let err = memory
+            .read_with_attempts(4)
+            .expect_err("wedged odd seqlock must error");
+        assert_eq!(
+            err,
+            SharedMemoryReadError::WriterWedged {
+                attempts: 4,
+                last_seqlock: 3,
+            }
+        );
+
+        memory.seqlock_store(4, Ordering::Release);
+        let seq = std::cell::Cell::new(4u32);
+        let race_err = memory
+            .read_with_attempts_and_hook(3, || {
+                let next = seq.get() + 2;
+                seq.set(next);
+                memory.seqlock_store(next, Ordering::Release);
+            })
+            .expect_err("perpetual writer race must error instead of returning torn frame");
+        assert_eq!(
+            race_err,
+            SharedMemoryReadError::RetriesExhausted {
+                attempts: 3,
+                before_seqlock: 8,
+                after_seqlock: 10,
+            }
+        );
     }
 }

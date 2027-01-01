@@ -241,7 +241,7 @@ pub fn assign_pid_to_job(job: &JobGuard, pid: u32) -> Result<(), String> {
 /// kill-on-close job from a dead owner and the daemon became an orphan overlay.
 #[cfg(windows)]
 pub fn spawn_parent_watchdog(parent_pid: u32) -> Result<(), String> {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
     };
@@ -250,6 +250,17 @@ pub fn spawn_parent_watchdog(parent_pid: u32) -> Result<(), String> {
     }
     let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) }
         .map_err(|e| format!("OpenProcess(parent {parent_pid}, SYNCHRONIZE): {e}"))?;
+    let initial_wait = unsafe { WaitForSingleObject(parent, 0) };
+    if initial_wait == WAIT_OBJECT_0 {
+        let _ = unsafe { CloseHandle(parent) };
+        return Err(format!("parent process {parent_pid} has already exited"));
+    }
+    if initial_wait != WAIT_TIMEOUT {
+        let _ = unsafe { CloseHandle(parent) };
+        return Err(format!(
+            "WaitForSingleObject(parent {parent_pid}, 0) failed: {initial_wait:?}"
+        ));
+    }
     // HANDLE wraps a raw pointer and is not Send; the watchdog is the sole owner once
     // moved into its thread, so a newtype makes that ownership transfer explicit.
     struct SendHandle(windows::Win32::Foundation::HANDLE);
@@ -315,5 +326,12 @@ mod tests {
             0,
             "WebView2 Job Object must be armed with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"
         );
+    }
+
+    #[test]
+    fn spawn_parent_watchdog_rejects_zero_self_and_nonexistent_pid() {
+        assert!(spawn_parent_watchdog(0).is_err());
+        assert!(spawn_parent_watchdog(std::process::id()).is_err());
+        assert!(spawn_parent_watchdog(u32::MAX - 1).is_err());
     }
 }

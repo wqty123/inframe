@@ -60,12 +60,35 @@ export const HARD_PROTECTED_TARGETS: ReadonlySet<string> = new Set<ProtectedTarg
   'secure_input',
 ]);
 
+/**
+ * Scroll activity channel (#132 / Refs #373): emitted for wheel/touch/keyboard/UIA
+ * scrolling. `deltaX`/`deltaY` are optional; explicit zero deltas are a no-op.
+ */
+export interface ScrollAttentionSignal {
+  readonly kind: 'scroll';
+  readonly ts: TimestampMs;
+  readonly deltaX?: number;
+  readonly deltaY?: number;
+}
+
+/**
+ * Scroll-hesitation channel (#132 / Refs #373): reports how long the viewport
+ * has stayed at the same scroll offset after scrolling.
+ */
+export interface ScrollHesitationAttentionSignal {
+  readonly kind: 'scroll_hesitation';
+  readonly ts: TimestampMs;
+  readonly dwellMs?: number;
+}
+
 export type AttentionSignal =
   | { readonly kind: 'pointer'; readonly x: number; readonly y: number; readonly ts: TimestampMs }
   | { readonly kind: 'gaze'; readonly x: number; readonly y: number; readonly confidence: number; readonly sigmaPx: number; readonly dwellMs: number; readonly ts: TimestampMs }
   | { readonly kind: 'hotkey'; readonly key: string; readonly pressed: boolean; readonly ts: TimestampMs }
   | { readonly kind: 'selection'; readonly x: number; readonly y: number; readonly ts: TimestampMs }
-  | { readonly kind: 'utterance'; readonly phrase: string; readonly spokenTs: TimestampMs };
+  | { readonly kind: 'utterance'; readonly phrase: string; readonly spokenTs: TimestampMs }
+  | ScrollAttentionSignal
+  | ScrollHesitationAttentionSignal;
 
 export interface ExternalGazeSample {
   readonly tsMs: TimestampMs;
@@ -158,6 +181,8 @@ export interface ObserveRequest {
   readonly includeDeveloperAnnotation?: boolean;
   /** Opt-in compact safe/free-region hints for paint placement="auto"; absent from default spotlight budget. */
   readonly includePlacementHints?: boolean;
+  /** #114 / Refs #373: opt-in structured Working State Kernel (<300 tokens) readout. */
+  readonly includeWorkingState?: boolean;
 }
 
 export type ObserveViewMode = 'spotlight' | 'delta' | 'full';

@@ -14,7 +14,9 @@ import {
   computePlacementHints,
   diffUiaSnapshots,
   estimateTokens,
+  SPOTLIGHT_DEFAULT_TOKEN_BUDGET,
 } from './attention.js';
+import { WorkingStateKernel } from './working-state-kernel.js';
 import { collectBareObserveDesktopFallback } from './desktop-window-probe.js';
 import { OverlaySurfaceManager, parseComponentMovedData } from './overlay.js';
 import {
@@ -358,7 +360,7 @@ export function clampObserveEnvelopeToBudget<T extends Record<string, unknown>>(
     }
     return undefined;
   };
-  const priority = ['intent', 'childSession', 'backgroundJobs', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
+  const priority = ['intent', 'workingState', 'fileAnchor', 'developerAnnotation', 'placementHints', 'childSession', 'backgroundJobs', 'spotlight', 'focus', 'recentSignalsCount', 'cognitiveBlockage', 'activeOverlays', 'uiEvents', 'voiceEvents', 'latestUtterance', 'inputNacks', 'gazePronouns', 'spatialWorkspaces', 'spatialObjects', 'speculativeContext', 'visualSamples', 'latencyTraces', 'untrustedScreenContent', 'externalWindowActivity', 'uiaDiff', 'diffSupported', 'diffFallback', 'diffOccupation', 'diff'];
   for (const field of priority) {
     if (!(field in raw) || raw[field] === undefined) continue;
     const value = raw[field];
@@ -967,6 +969,8 @@ export class NewtypeRuntime {
   readonly spatialObjects = new SpatialObjectGraph();
   readonly spatialLayerFS: InMemorySpatialLayerFS;
   readonly traces = new InteractionTraceRecorder();
+  /** #114 / Refs #373: <300-token structured Working State Kernel. */
+  readonly workingStateKernel = new WorkingStateKernel();
   /** #237: production-owned transform session registry, cleared on hwnd close/reset. */
   readonly transformSessions = new TransformSessionRegistry();
   /** #323: stateful OneEuro Spatial Ink consumer boundary; resets on stroke end/pointer switch. */
@@ -1758,6 +1762,7 @@ export class NewtypeRuntime {
     // #237: transform sessions and the default-on consistency lens are per-session
     // state; dispose/clear them with the rest of the runtime state.
     this.transformSessions.disposeAll();
+    this.workingStateKernel.clear();
     this.consistencyLens?.clear();
     // #237: reset an opt-in ambient typing capture so a stale half-typed buffer
     // never survives a runtime stop/reset. Null default is not evaluated.
@@ -1794,11 +1799,24 @@ export class NewtypeRuntime {
    * edge-triggered/deduplicated; first geometry/documentKey only establishes
    * the baseline, so an idle observe emits nothing.
    */
+  /** Production attention signal entry point supporting pointer/gaze/hotkey/selection/utterance/scroll/scroll_hesitation (Refs #373). */
+  ingestAttentionSignal(signal: import('./types.js').AttentionSignal): void {
+    this.attention.ingest(signal);
+  }
+
   ingestForegroundWindow(snapshot: WindowLifecycleSnapshot | undefined, tsMs = Date.now()): void {
     if (snapshot === undefined) return;
     const hwnd = snapshot.hwnd;
     if (!Number.isSafeInteger(hwnd) || hwnd <= 0) return;
     this.noteForegroundWindow(hwnd, tsMs);
+    this.workingStateKernel.noteSurface(
+      {
+        hwnd,
+        ...(snapshot.title ? { title: snapshot.title } : {}),
+        ...(snapshot.documentKey ? { documentKey: snapshot.documentKey } : {}),
+      },
+      tsMs,
+    );
     const previous = this.windowLifecycleSnapshots.get(hwnd);
     let bounds: Rect | undefined;
     if (typeof snapshot.clientX === 'number' && Number.isFinite(snapshot.clientX)
@@ -3093,13 +3111,48 @@ export class NewtypeRuntime {
     if (req.includeDeveloperAnnotation === true) {
       result.developerAnnotation = this.latestDeveloperAnnotationBundle;
     }
+    if (req.includeWorkingState === true) {
+      result.workingState = this.workingStateKernel.snapshot();
+    }
     // WindowInputMonitor activity is a one-shot reminder: included above, then cleared.
     this.externalWindowActivity = [];
     const assembleMs = profileEnabled ? performance.now() - profileMark : 0;
     if (profileEnabled) profileMark = performance.now();
-    const finalResult = req.tokenBudget === undefined
-      ? result
-      : clampObserveEnvelopeToBudget(result, req.tokenBudget);
+    // Refs #373: when `tokenBudget` is explicitly supplied, clamp the entire envelope strictly.
+    // When `tokenBudget` is omitted in default `spotlight` mode, clamp the passive screen
+    // envelope (spotlight rings + untrustedScreenContent + overlays + workspaces + diffs) to
+    // SPOTLIGHT_DEFAULT_TOKEN_BUDGET (400) so untrustedScreenContent can never blow a default
+    // observe past 400 tokens, while preserving explicit caller opt-ins (fileAnchor,
+    // developerAnnotation, placementHints, workingState), active policy/consistency lens
+    // annotations, and live user interaction uiEvents.
+    let finalResult: Record<string, unknown>;
+    if (req.tokenBudget !== undefined) {
+      finalResult = clampObserveEnvelopeToBudget(result, req.tokenBudget);
+    } else if (viewMode === 'spotlight') {
+      const preservedOptIns: Record<string, unknown> = {};
+      for (const optKey of ['fileAnchor', 'developerAnnotation', 'placementHints', 'workingState', 'uiEvents'] as const) {
+        if (optKey in result && result[optKey] !== undefined) {
+          preservedOptIns[optKey] = result[optKey];
+        }
+      }
+      const passiveEnvelope: Record<string, unknown> = { ...result };
+      for (const optKey of Object.keys(preservedOptIns)) delete passiveEnvelope[optKey];
+      if ('spotlight' in passiveEnvelope && (languagePolicyContext !== undefined || consistencyContext !== undefined)) {
+        passiveEnvelope.spotlight = spotlight;
+      }
+      const clampedPassive = clampObserveEnvelopeToBudget(passiveEnvelope, SPOTLIGHT_DEFAULT_TOKEN_BUDGET);
+      finalResult = { ...clampedPassive, ...preservedOptIns };
+      if ((languagePolicyContext !== undefined || consistencyContext !== undefined)
+        && finalResult.spotlight !== null && typeof finalResult.spotlight === 'object') {
+        finalResult.spotlight = {
+          ...(finalResult.spotlight as Record<string, unknown>),
+          ...(languagePolicyContext !== undefined ? { languagePolicy: languagePolicyContext } : {}),
+          ...(consistencyContext !== undefined ? { consistency: consistencyContext } : {}),
+        };
+      }
+    } else {
+      finalResult = result;
+    }
     const clampMs = profileEnabled ? performance.now() - profileMark : 0;
     if (profileEnabled) this.lastObserveProfile = { spotlightMs, revisionsMs, assembleMs, clampMs };
     // Acknowledge only terminal entries that actually survived shaping/clamping. A job
@@ -3593,6 +3646,12 @@ export class NewtypeRuntime {
       return;
     }
     await this.executor.execute(action, withPreview);
+    this.workingStateKernel.recordOutcome({
+      ts: nowTs,
+      kind: action.op.kind,
+      ok: true,
+      summary: action.op.summary,
+    });
     this.ledger.append({
       ts: nowTs,
       kind: 'act',

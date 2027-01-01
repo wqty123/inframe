@@ -780,6 +780,11 @@
     return srgb <= 0.04045 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
   }
 
+  // Audited invariant (Refs #373): `0.52` linear-light relative luminance (~sRGB 190/191)
+  // is the shared 3-layer host polarity boundary (`overlay.rs` + `optical-blend-policy.ts`
+  // + `host.js`). Paper whites (`[246,241,231]` Y=0.88, `[220,212,196]` Y=0.68) classify
+  // as `'light'`, while mid-gray ink legibility (`[128..190]`) is governed independently
+  // by APCA `suggestInkAndScrim` (`--l1-apca-ink-rgb` + minimal translucent scrim).
   function polarityForRgb(rgb) {
     const [r, g, b] = rgb;
     const luminance =
@@ -7943,8 +7948,12 @@
       tsMs: tsMs(),
       hostHwnd,
     };
+    const wasActive = inkState.blocks.length > 0;
     inkState.blocks.push(block);
     inkAttachWindowListeners();
+    if (!wasActive) {
+      post({ kind: 'ink_state', active: true });
+    }
     // Issue #96: announce block creation on the generic interaction channel so
     // the runtime can prewarm this anchor's 512x512 ROI before submit. Payload
     // fields are top-level (never nested under data), like component_moved.
