@@ -569,12 +569,38 @@ export interface ObserveResult {
   readonly backgroundJobs?: readonly BackgroundJobSnapshot[];
   /** Round61: optional read-only child-session status; omitted when idle or not wired. */
   readonly childSession?: ChildSessionStatus;
+  /** Round50/#374 P-5: optional TSF host diagnostics (mirrors Rust SpatialInkImeStatus). */
+  readonly tsfHost?: TsfHostStatus;
+  /** #374 P-5: route selected from tsfHost diagnostics: native TSF host or the hotkey micro-input bar. */
+  readonly microInputGate?: TsfHostGateDecision;
   /** #237: optional document-anchored state record when requested with fileAnchor. */
   readonly fileAnchor?: import('./file-anchor-store.js').FileAnchorRecord | null;
   /** #156/#237: optional latest committed developer annotation bundle. */
   readonly developerAnnotation?: import('./developer-annotation-bundle.js').DeveloperAnnotationBundlePayload | null;
   /** #374 P-1b: node/object ids removed since `sinceRev` (omitted when empty). */
   readonly removedIds?: readonly string[];
+}
+
+/** Serialized TSF host/candidate diagnostics from native observe; absent when idle. */
+export interface TsfHostStatus {
+  readonly routingActive: boolean;
+  readonly candidateVisible: boolean;
+  readonly candidateSeen?: number;
+  readonly commitSeen?: number;
+  readonly queueDrops?: number;
+  readonly unavailableReason?: string;
+  readonly keySinkDegradedReason?: string;
+}
+
+/** #374 P-5: logical micro-input route (no Win32 foreground/focus call is implied). */
+export type MicroInputRoute = 'tsf_host' | 'micro_input_bar';
+
+export interface TsfHostGateDecision {
+  readonly route: MicroInputRoute;
+  readonly reason: 'tsf_host_active' | 'tsf_host_inactive' | 'tsf_host_unavailable' | 'tsf_host_degraded' | 'tsf_host_unobserved';
+  readonly tsfHostAvailable: boolean;
+  /** When true the caller may use MicroInputBarController's logical state machine. */
+  readonly openMicroInputBar: boolean;
 }
 
 /**
@@ -696,6 +722,20 @@ export interface PaintImageSource {
   readonly originY: number;
   readonly format: 'bgra8';
   readonly frameSeq: number;
+}
+
+/** #374 P-4: native `bg_sampler::synthesize_clean_backdrop` result over IPC. */
+export interface BackdropSynthesisResult {
+  readonly method: 'solid_median' | 'linear_plane' | 'periodic_texture' | 'ghost_slot_fallback';
+  readonly width: number;
+  readonly height: number;
+  readonly rmse255: number;
+  readonly inlierRate: number;
+  readonly periodPx?: readonly [number, number];
+  readonly autocorrPeak: number;
+  readonly elapsedUs: number;
+  /** Present only when `patch_bgra` is non-empty; the ghost fallback never fakes pixels. */
+  readonly shared?: PaintImageSource;
 }
 
 export interface OverlayStyle {

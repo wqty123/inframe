@@ -229,9 +229,10 @@ import {
   type NativeObserveRequest,
   type WindowsLayer1IpcClientOptions,
 } from './native-layer1.js';
-import type { PaintImageSource, Rect } from './types.js';
+import type { BackdropSynthesisResult, PaintImageSource, Rect } from './types.js';
 
 type Layer1RoiCaptureClient = Pick<WindowsLayer1IpcClient, 'captureRoi'>;
+type Layer1BackdropSynthesisClient = Pick<WindowsLayer1IpcClient, 'synthesizeBackdrop'>;
 
 /**
  * Issue #153: ROI captures can move large bgra8 shared-memory descriptors. Route them
@@ -250,6 +251,19 @@ export function createLayer1CaptureRoi(
     const image = await captureClient.captureRoi(roi);
     if (image.format !== 'bgra8') throw new Error(`unsupported portal capture format: ${image.format}`);
     return { ...image, format: 'bgra8' };
+  };
+}
+
+/** #374 P-4: route clean-backdrop synthesis over the background pipe when present. */
+export function createLayer1BackdropSynthesis(
+  controlClient: Layer1BackdropSynthesisClient,
+  backgroundClient?: Layer1BackdropSynthesisClient,
+): (image: PaintImageSource, bbox: Rect, textureTile: boolean) => Promise<BackdropSynthesisResult> {
+  return async (image: PaintImageSource, bbox: Rect, textureTile: boolean): Promise<BackdropSynthesisResult> => {
+    const client = backgroundClient && typeof backgroundClient.synthesizeBackdrop === 'function'
+      ? backgroundClient
+      : controlClient;
+    return client.synthesizeBackdrop(image, bbox, textureTile);
   };
 }
 
@@ -568,6 +582,8 @@ export async function startLayer1McpRuntime(
       },
       // Issue #153: large ROI captures go over the background pipe, never the control pipe.
       captureRoi: createLayer1CaptureRoi(client, backgroundClient),
+      // #374 P-4: clean-backdrop synthesis reads the just-captured ROI on the same bg pipe.
+      synthesizeBackdrop: createLayer1BackdropSynthesis(client, backgroundClient),
       // Round39 ADR-8: every production local-SLA sample lands in the bounded ring;
       // a caller-provided observer is still forwarded after it is recorded.
       onLocalSlaObservation: (observation) => {

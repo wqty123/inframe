@@ -106,6 +106,7 @@ import { ConsistencyLens, type ConsistencyLensOptions } from './consistency-lens
 import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
 import { searchHybridRecall, type HybridRecallVectorIndex } from './hybrid-recall.js';
 import { SpatialInkStrokeConsumer } from './one-euro-filter.js';
+import { gateTsfHostMicroInput } from './multimodal-gates.js';
 import {
   LocalNmtTransformAdapter,
   LocalNmtWorkerClient,
@@ -170,6 +171,8 @@ import type {
   ExternalWindowActivity,
   UiaStructuralDiff,
   WindowLifecycleSnapshot,
+  TsfHostStatus,
+  TsfHostGateDecision,
 } from './types.js';
 
 /** #342 Scenario C: universal viewport-first block transform priority. */
@@ -437,13 +440,16 @@ type ObserveFieldName =
   | 'untrustedScreenContent'
   | 'externalWindowActivity'
   | 'backgroundJobs'
-  | 'childSession';
+  | 'childSession'
+  | 'tsfHost'
+  | 'microInputGate';
 
 const OBSERVE_FIELD_NAMES: readonly ObserveFieldName[] = [
   'focus', 'intent', 'activeOverlays', 'recentSignalsCount', 'inputNacks', 'voiceEvents',
   'latestUtterance', 'uiEvents', 'latencyTraces', 'spatialObjects', 'visualSamples',
   'spatialWorkspaces', 'gazePronouns', 'cognitiveBlockage', 'speculativeContext', 'spotlight',
   'untrustedScreenContent', 'externalWindowActivity', 'backgroundJobs', 'childSession',
+  'tsfHost', 'microInputGate',
 ];
 
 /**
@@ -1082,6 +1088,8 @@ export class NewtypeRuntime {
   /** Round65: identity-scoped hash memo, lazily allocated and reset at each observe. */
   private overlayStateHashCache: WeakMap<PaintUpsertOp, string> | undefined;
   private lastSceneHwnd: number | undefined;
+  /** Round50/#374 P-5: latest native TSF host diagnostics ingested from layer1 observe. */
+  private lastTsfHostStatus: TsfHostStatus | undefined;
   /** #342/#156: one owned HwndLifecycleBus per active session, reused by all window edges. */
   private hwndLifecycleBusValue: HwndLifecycleBus;
   private lastForegroundHwnd: number | undefined;
@@ -1753,6 +1761,7 @@ export class NewtypeRuntime {
     this.speculativeContext = undefined;
     this.lastSceneHwnd = undefined;
     this.lastForegroundHwnd = undefined;
+    this.lastTsfHostStatus = undefined;
     this.windowLifecycleSnapshots.clear();
     this.uiEvents.length = 0;
     this.voiceEvents.length = 0;
@@ -1825,6 +1834,11 @@ export class NewtypeRuntime {
   /** Production attention signal entry point supporting pointer/gaze/hotkey/selection/utterance/scroll/scroll_hesitation (Refs #373). */
   ingestAttentionSignal(signal: import('./types.js').AttentionSignal): void {
     this.attention.ingest(signal);
+  }
+
+  /** Round50/#374 P-5: ingest native TSF host diagnostics; no OS/focus API is touched. */
+  ingestTsfHostStatus(status: TsfHostStatus | undefined): void {
+    this.lastTsfHostStatus = status;
   }
 
   ingestForegroundWindow(snapshot: WindowLifecycleSnapshot | undefined, tsMs = Date.now()): void {
@@ -3036,6 +3050,10 @@ export class NewtypeRuntime {
     // that the first sinceRev call can reconcile lazily before filtering. Subscriber
     // mode retains the original every-observe revision semantics exactly.
     const childSessionStatus = this.childSessionStatusProvider?.();
+    const tsfHost = this.lastTsfHostStatus;
+    const microInputGate: TsfHostGateDecision | undefined = tsfHost === undefined
+      ? undefined
+      : gateTsfHostMicroInput(tsfHost);
     const observeFields: Record<string, unknown> = {
       focus,
       ...(req.intent ? { intent: req.intent } : {}),
@@ -3057,6 +3075,8 @@ export class NewtypeRuntime {
       ...(externalWindowActivity.length > 0 ? { externalWindowActivity } : {}),
       ...(backgroundJobs.length > 0 ? { backgroundJobs } : {}),
       ...(childSessionStatus !== undefined ? { childSession: childSessionStatus } : {}),
+      ...(tsfHost !== undefined ? { tsfHost } : {}),
+      ...(microInputGate !== undefined ? { microInputGate } : {}),
     };
     if (this.hasObserveRevisionSubscriber) {
       const pending = this.pendingObserveFields;
@@ -3149,6 +3169,8 @@ export class NewtypeRuntime {
       put('untrustedScreenContent', untrustedScreenContent);
       put('externalWindowActivity', externalWindowActivity);
       put('childSession', childSessionStatus);
+      put('tsfHost', tsfHost);
+      put('microInputGate', microInputGate);
     } else {
       // Default spotlight: curated fields only. Heavy raw frames (focus, latency
       // traces, spatial objects, visual samples, speculative context) can be pulled
@@ -3168,6 +3190,8 @@ export class NewtypeRuntime {
       putFresh('cognitiveBlockage', cognitiveBlockage, cognitiveBlockage.detected);
       putFresh('externalWindowActivity', externalWindowActivity, externalWindowActivity.length > 0);
       putFresh('childSession', childSessionStatus, childSessionStatus !== undefined);
+      put('tsfHost', tsfHost);
+      put('microInputGate', microInputGate);
     }
     // Opt-in compact placement hints: absent by default and therefore zero budget cost
     // for the lightweight spotlight. Existing spotlight.parafovea.window.freeMargins stay unchanged.

@@ -17,7 +17,7 @@ import {
   type LocalDeterministicCommandRoute,
   type Substrate,
 } from './living-node.js';
-import type { Point } from './types.js';
+import type { Point, TsfHostGateDecision, TsfHostStatus } from './types.js';
 
 export const DEFAULT_ALWAYS_ON_VAD = false as const;
 export const GAZE_MIN_CONFIDENCE = 0.65;
@@ -318,4 +318,30 @@ export function planNodeToChartTransform(
     phase: 'placeholder_skeleton',
     instantConversionAllowed: false,
   };
+}
+
+/**
+ * #374 P-5: choose the owner of hotkey Chinese/IME composition from the native
+ * TSF host's observed diagnostics. A healthy active TSF host keeps ownership;
+ * an unavailable, key-sink-degraded, or not-yet-observed host falls back to the
+ * hotkey micro-input bar's logical state machine. The micro-input controller is
+ * bookkeeping only: this gate never calls Win32 foreground/focus APIs, so the
+ * HOST_ZERO_FOCUS_CONTRACT remains intact and only one IME owner is selected.
+ */
+export function gateTsfHostMicroInput(status: TsfHostStatus | null | undefined): TsfHostGateDecision {
+  if (status === null || status === undefined) {
+    return { route: 'micro_input_bar', reason: 'tsf_host_unobserved', tsfHostAvailable: false, openMicroInputBar: true };
+  }
+  const degraded = typeof status.keySinkDegradedReason === 'string' && status.keySinkDegradedReason.length > 0;
+  const unavailable = typeof status.unavailableReason === 'string' && status.unavailableReason.length > 0;
+  if (degraded) {
+    return { route: 'micro_input_bar', reason: 'tsf_host_degraded', tsfHostAvailable: false, openMicroInputBar: true };
+  }
+  if (unavailable) {
+    return { route: 'micro_input_bar', reason: 'tsf_host_unavailable', tsfHostAvailable: false, openMicroInputBar: true };
+  }
+  if (status.routingActive) {
+    return { route: 'tsf_host', reason: 'tsf_host_active', tsfHostAvailable: true, openMicroInputBar: false };
+  }
+  return { route: 'micro_input_bar', reason: 'tsf_host_inactive', tsfHostAvailable: false, openMicroInputBar: true };
 }
