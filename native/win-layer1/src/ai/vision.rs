@@ -363,6 +363,71 @@ pub struct SamImageEmbedding {
     pub(crate) resized_height: u32,
 }
 
+/// #374 P-2.5 production cache for MobileSAM ROI embeddings (anti-jitter):
+/// reuses the cached ~4 MB embedding unless `>15%` of ROI tile hashes changed
+/// or the center `1/2` region luminance shifted by `> 8.0 / 255.0`.
+#[derive(Default)]
+pub struct RoiEmbeddingCache {
+    cached: Option<(Vec<u64>, f32, SamImageEmbedding)>,
+}
+
+impl RoiEmbeddingCache {
+    pub fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn get_if_valid(&self, tile_hashes: &[u64], center_mean_luma: f32) -> Option<&SamImageEmbedding> {
+        let (prev_hashes, prev_luma, emb) = self.cached.as_ref()?;
+        if should_invalidate_roi_embedding(prev_hashes, tile_hashes, *prev_luma, center_mean_luma) {
+            return None;
+        }
+        Some(emb)
+    }
+
+    pub fn store(&mut self, tile_hashes: Vec<u64>, center_mean_luma: f32, embedding: SamImageEmbedding) {
+        self.cached = Some((tile_hashes, center_mean_luma, embedding));
+    }
+
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
+}
+
+#[cfg(test)]
+mod roi_cache_tests {
+    use super::*;
+
+    #[test]
+    fn roi_embedding_cache_reuses_on_minor_jitter_and_invalidates_on_real_change() {
+        let mut cache = RoiEmbeddingCache::new();
+        let hashes: Vec<u64> = (0..20).collect();
+        let emb = SamImageEmbedding {
+            shape: vec![1, 256, 64, 64],
+            data: vec![0.0; 16],
+            original_width: 512,
+            original_height: 512,
+            resized_width: 1024,
+            resized_height: 1024,
+        };
+        cache.store(hashes.clone(), 128.0, emb);
+
+        // 1/20 = 5% tile change & +3.0 luma -> cache HIT!
+        let mut jitter = hashes.clone();
+        jitter[0] = 9999;
+        assert!(cache.get_if_valid(&jitter, 131.0).is_some());
+
+        // +9.0 luma shift -> cache MISS!
+        assert!(cache.get_if_valid(&jitter, 137.0).is_none());
+
+        // 4/20 = 20% tile change -> cache MISS!
+        let mut big = hashes;
+        for slot in &mut big[0..4] {
+            *slot = 7777;
+        }
+        assert!(cache.get_if_valid(&big, 128.0).is_none());
+    }
+}
+
 /// MobileSAM image encoder + prompt decoder hosted on the shared DirectML runtime.
 pub struct MobileSam {
     pub(crate) encoder: Session,
