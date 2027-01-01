@@ -13,6 +13,7 @@
 // another detour backend only supplies the function hooks, never policy.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -21,6 +22,20 @@ namespace newtype::hook {
 enum class PreRasterTextBoundary : std::uint8_t {
     DirectWriteCreateTextLayout = 1,
     DirectWriteDrawTextLayout = 2,
+};
+
+/// Optional Client Area [0,1] geometry for a pre-rasterized text observation.
+/// Mirrors the shared `NormRect` fields (x/y/w/h plus optional baseline/fontPx)
+/// and marks a box intersected with the Client Area edge. `font_px` is in
+/// physical pixels when the adapter received a valid dpi_scale.
+struct PreRasterTextGeometry {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    std::optional<float> baseline;
+    std::optional<float> font_px;
+    bool clipped = false;
 };
 
 /// One pre-rasterization DirectWrite text observation. The text is the source
@@ -34,6 +49,11 @@ struct PreRasterTextObservation {
     std::u16string text;
     std::string locale;                 // optional BCP-47 hint supplied by the OS
     bool shadow = false;                // host-owned replacement; never re-capture
+
+    /// Optional Client Area [0,1] geometry supplied by the DirectWrite
+    /// selective adapter. Absent means text-only degradation; consumers must
+    /// not infer a zero rect or synthesize geometry.
+    std::optional<PreRasterTextGeometry> geometry;
 };
 
 class IPreRasterTextSink {

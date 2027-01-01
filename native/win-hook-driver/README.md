@@ -69,6 +69,31 @@ available for the host (see [MinHook-Detours backend](docs/minhook-detours-backe
   native/win-layer1/src/scenario_b.rs; legacy host integration details are in
   [docs/scenario-b-host-integration.md](docs/scenario-b-host-integration.md).
 
+### 5. Selective DirectWrite pre-raster adapter (macro adapter 3 subset)
+
+- `src/dwrite_selective_adapter.hpp` composes `DWriteHook` with the existing
+  `SafetyInspector` gate and `IHookSubsystem` lifecycle. The host still supplies
+  resolved DirectWrite targets/detours and measurements; this is not an injector
+  or a global interceptor. See
+  [docs/dwrite-selective-adapter.md](docs/dwrite-selective-adapter.md).
+- Safe by default: `enabled == false` performs zero installs; `Authorize(ctx)`
+  must return `AllowWhitelisted` (an unevaluated/denied gate never installs),
+  and `Attach` rejects null sinks or missing targets. Win32 hosts should use
+  `AuthorizeCurrentProcess`/`AttachCurrentProcess` for the real
+  `InspectProcess(GetCurrentProcessId(), ...)` path. Only the two supported
+  DirectWrite boundaries can be registered, and only before attach.
+- A successful CreateTextLayout `OnLayoutCreated(record)` enters a bounded
+  text/locale/metrics registry. `OnDrawTextLayout(event)` emits the existing
+  `PreRasterTextObservation` plus optional `PreRasterTextGeometry` to the
+  supplied `IPreRasterTextSink`; `OriginalFor(boundary)` exposes the trampoline.
+- Geometry is Client-Area normalized `[0,1]`. Partial visibility is clipped and
+  marked; bad/missing measurements fall back to text-only with no geometry (never
+  a fabricated rect). Shadow layouts are skipped, record/pointer reuse and sink
+  exceptions are contained, and watchdog teardown uses RollbackAll then
+  DetachCleanly. A failed Remove stays `CleanupPending` for retry; callbacks are
+  `noexcept` with same-instance reentry suppression. Live Windows attach,
+  detour wiring and runtime producer/IPC remain host work.
+
 ## Files
 
 - src/os_layer_capture.hpp — pre-raster text sink, FrameClock, frame sink.
@@ -78,13 +103,15 @@ available for the host (see [MinHook-Detours backend](docs/minhook-detours-backe
 - src/minhook_detours_backend.hpp — opt-in MinHook-Detours IDetourBackend +
   IHookSubsystem adapter (Windows x64/ARM64; requires the CMake option).
 - src/dwrite_hook.hpp — DirectWrite shadow-layout hook subsystem.
+- src/dwrite_selective_adapter.hpp — host-gated selective DirectWrite pre-raster text/geometry adapter (macro adapter 3).
 - src/dxgi_present_hook.hpp — DXGI Present hook subsystem.
 - src/hook_watchdog.hpp — heartbeat-driven rollback/detach coordinator.
 - shaders/dirty_tile_ncc.hlsl — salvaged GPU dirty-tile/NCC compute helper.
 - tests/ — header-only unit tests (safety, watchdog, DirectWrite/DXGI,
-  frame-clock/capture/NMT interfaces).
+  selective DirectWrite adapter, frame-clock/capture/NMT interfaces).
 - CMakeLists.txt — C++20 interface library, optional pinned MinHook-Detours backend target, test executable and CTest.
 - docs/minhook-detours-backend.md — x64/ARM64 build, pinned FetchContent/external source, lifecycle and ordering notes.
+- docs/dwrite-selective-adapter.md — selective DirectWrite pre-raster adapter contract, safe degradation and validation boundaries.
 
 ## Salvage provenance (issue 130)
 

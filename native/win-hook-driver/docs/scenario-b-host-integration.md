@@ -7,6 +7,7 @@ This directory is the native L3/L4 hook-driver boundary for **Scenario B** (Japa
 - `src/safety_inspector.hpp` — portable `HookDecision` policy plus Win32 process inspection: PS protection level decoding (PPL and Protected), Toolhelp32 loaded-module enumeration, anti-cheat/system-critical checks. Any inspection failure returns `DenyInspectionFailed` (fail-closed).
 - `src/detour.hpp` — `IDetourBackend` injected by the host. `src/minhook_detours_backend.hpp` is the opt-in adapter over m417z/minhook-detours (pinned v1.0.7; CMake option default OFF, not vendored).
 - `src/dwrite_hook.hpp` — L4 DirectWrite text boundary: `CreateTextLayout` / `DrawTextLayout` shadow-layout mapping, `DWriteHook` subsystem and `IHookSubsystem` implementation.
+- `src/dwrite_selective_adapter.hpp` — macro adapter 3: host-gated selective DirectWrite pre-raster text/geometry extraction with bounded layout records, text-only degradation and explicit integration boundaries (see [dwrite-selective-adapter.md](dwrite-selective-adapter.md)).
 - `src/dxgi_present_hook.hpp` — L4 DXGI `Present` boundary for same-frame overlay drawing and clean detach.
 - `src/hook_watchdog.hpp` — 1-second host-heartbeat watchdog: on stale heartbeat it runs `RollbackAll()` for every registered subsystem and then `DetachCleanly()` exactly once (idempotent).
 - `tests/` — header-only C++ tests for safety policy, watchdog, DirectWrite and DXGI hook lifecycles.
