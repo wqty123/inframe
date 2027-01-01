@@ -94,8 +94,12 @@ public:
     }
 
     bool Attach(std::string* error) override {
-        if (attached_) {
+        if (attached_ && AllTargetsInstalled()) {
             return true;
+        }
+        if (attached_ || HasInstalledTargets()) {
+            if (error != nullptr) *error = "DWriteHook: previous cleanup is incomplete; retry DetachCleanly()";
+            return false;
         }
         if (backend_ == nullptr) {
             if (error != nullptr) *error = "DWriteHook: detour backend is null";
@@ -108,16 +112,20 @@ public:
         size_t installed_count = 0;
         for (auto& entry : targets_) {
             if (entry.target == nullptr || entry.detour == nullptr) {
-                RollbackInstalled(installed_count);
-                if (error != nullptr) *error = "DWriteHook: target/detour is null for " + entry.name;
+                const bool rolled_back = RollbackInstalled(installed_count);
+                if (error != nullptr) {
+                    *error = "DWriteHook: target/detour is null for " + entry.name;
+                    if (!rolled_back) *error += "; rollback incomplete: " + last_detach_error_;
+                }
                 return false;
             }
             std::string install_error;
             void* original = nullptr;
             if (!backend_->Install(entry.target, entry.detour, &original, &install_error)) {
-                RollbackInstalled(installed_count);
+                const bool rolled_back = RollbackInstalled(installed_count);
                 if (error != nullptr) {
                     *error = "DWriteHook: failed to install detour " + entry.name + ": " + install_error;
+                    if (!rolled_back) *error += "; rollback incomplete: " + last_detach_error_;
                 }
                 return false;
             }
@@ -157,28 +165,72 @@ public:
         ++metrics_.rollbacks;
     }
 
-    /// Removes all installed detours (reverse order) and clears visual state.
-    /// Does not count as a second rollback: the watchdog Tick already called
-    /// RollbackAll() and this is the idempotent cleanup half of that teardown.
-    void DetachCleanly() override {
+    /// Removes installed detours in reverse order and clears visual state.
+    /// Returns false and records the first backend failure when any target may
+    /// remain installed; the failed target stays marked installed for retry.
+    /// Does not count as a second rollback: the watchdog calls RollbackAll
+    /// first and this is the idempotent cleanup half of that teardown.
+    bool DetachCleanlyReported(std::string* error = nullptr) {
         ClearVisualState();
-        std::string ignored;
+        std::string first_error;
+        bool failed = false;
         for (auto it = targets_.rbegin(); it != targets_.rend(); ++it) {
-            if (it->installed && backend_ != nullptr) {
-                backend_->Remove(it->target, &ignored);
+            if (!it->installed) continue;
+            if (backend_ == nullptr) {
+                failed = true;
+                if (first_error.empty()) first_error = "DWriteHook: detour backend is null during detach";
+                continue;
+            }
+            std::string remove_error;
+            if (!backend_->Remove(it->target, &remove_error)) {
+                failed = true;
+                if (first_error.empty()) {
+                    first_error = "DWriteHook: failed to remove detour " + it->name;
+                    if (!remove_error.empty()) first_error += ": " + remove_error;
+                }
+                continue;
             }
             it->installed = false;
             it->original = nullptr;
         }
-        attached_ = false;
-        metrics_.attached = false;
+        attached_ = HasInstalledTargets();
+        metrics_.attached = attached_;
         ++metrics_.detach_count;
+        last_detach_error_ = failed ? first_error : "";
+        if (error != nullptr) *error = last_detach_error_;
+        return !failed;
+    }
+
+    void DetachCleanly() override {
+        std::string ignored;
+        (void)DetachCleanlyReported(&ignored);
     }
 
     bool IsAttached() const override { return attached_; }
     bool IsPolicyActive() const { return policy_active_; }
     const DWriteHookMetrics& Metrics() const { return metrics_; }
     const DirectWriteShadowCache& Cache() const { return *cache_; }
+
+    /// The callable trampoline recorded by the backend for `target`, or null
+    /// before Attach() succeeds. Host detours use this to forward to the
+    /// original DirectWrite function.
+    void* OriginalForTarget(void* target) const {
+        for (const auto& entry : targets_) {
+            if (entry.target == target) return entry.original;
+        }
+        return nullptr;
+    }
+
+    /// True if any target is still marked installed. This also covers a
+    /// cleanup failure after a partial attach or detach; retry DetachCleanly().
+    bool HasInstalledTargets() const {
+        for (const auto& entry : targets_) {
+            if (entry.installed) return true;
+        }
+        return false;
+    }
+
+    const std::string& LastDetachError() const { return last_detach_error_; }
 
 private:
     void ClearVisualState() {
@@ -187,18 +239,43 @@ private:
         metrics_.policy_active = false;
     }
 
-    void RollbackInstalled(size_t installed_count) {
-        std::string ignored;
+    bool RollbackInstalled(size_t installed_count) {
+        std::string first_error;
+        bool failed = false;
         size_t index = installed_count;
         while (index > 0) {
             --index;
             auto& entry = targets_[index];
-            if (entry.installed && backend_ != nullptr) {
-                backend_->Remove(entry.target, &ignored);
+            if (!entry.installed) continue;
+            if (backend_ == nullptr) {
+                failed = true;
+                if (first_error.empty()) first_error = "DWriteHook: detour backend is null during rollback";
+                continue;
+            }
+            std::string remove_error;
+            if (!backend_->Remove(entry.target, &remove_error)) {
+                failed = true;
+                if (first_error.empty()) {
+                    first_error = "DWriteHook: failed to roll back " + entry.name;
+                    if (!remove_error.empty()) first_error += ": " + remove_error;
+                }
+                continue;
             }
             entry.installed = false;
             entry.original = nullptr;
         }
+        attached_ = HasInstalledTargets();
+        metrics_.attached = attached_;
+        last_detach_error_ = failed ? first_error : "";
+        return !failed;
+    }
+
+    bool AllTargetsInstalled() const {
+        if (targets_.empty()) return false;
+        for (const auto& entry : targets_) {
+            if (!entry.installed) return false;
+        }
+        return true;
     }
 
     IDetourBackend* backend_ = nullptr;
@@ -208,6 +285,7 @@ private:
     bool attached_ = false;
     bool policy_active_ = false;
     DWriteHookMetrics metrics_;
+    std::string last_detach_error_;
 };
 
 } // namespace newtype::hook
