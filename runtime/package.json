@@ -8,6 +8,10 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
+    },
+    "./web-mv3": {
+      "types": "./dist/src/web-mv3/index.d.ts",
+      "import": "./dist/src/web-mv3/index.js"
     }
   },
   "scripts": {
