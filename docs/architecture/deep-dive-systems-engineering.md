@@ -1,5 +1,9 @@
 # newtype 深度系统工程规范（Deep-Dive Systems Engineering）
 
+> **ARCHIVED — 历史 DAG / 过渡规划文档（Archived banner，不再维护）**
+> 本文为 v0.2 / 早期 DAG 与包级规划期的历史资料，仅作追溯保留，**原文不删、不再更新**；文中的旧 `@inframe/*` / `packages/*` 拓扑、旧 IPC 草案与“规划中 / 待接线”状态**不代表当前实现或验收**。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）的架构与状态，请以 [`docs/architecture.md`](../architecture.md)、[`README.md`](../../README.md) 与 Issue [#374](https://github.com/wqty123/newtype/issues/374) 为准。
+
 本文档结合 **Agent Client Protocol (ACP) v1**、**Windows DWM / WGC 合成器机制**、**DirectWrite 不可变排版管线** 与 **Horvitz 注意力效用决策理论**，把 `newtype` 最容易在底层踩坑的四个工程关键路径一次写透。
 
 > **主线对齐说明（Alignment Banner）**：主线已收敛为统一的双层布局：`runtime/`（`@inframe/runtime`）+ `native/win-layer1/`。历史文档中的 `@inframe/attention-bus` 已收敛至 `runtime/src/attention.ts` 与 `runtime/src/gaze-sidecar.ts`，`@inframe/live-copilot` 已收敛至 `inframe.paint`（`runtime/src/overlay.ts`）与 `inframe.act`；`native/win-hook-driver/` 当前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**）。

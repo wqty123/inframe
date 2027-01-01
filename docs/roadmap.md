@@ -1,5 +1,9 @@
 # Newtype v2 Roadmap
 
+> **ARCHIVED — 历史路线图 / 审计快照（Archived banner，不再维护）**
+> 本文是旧基线时点的路线图与审计快照，仅作追溯保留，**原文不删、不再更新**；其中的 `[x]` 只按当时口径的离线契约证据理解，不代表当前主线状态或真机验收。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）；当前结构与状态请以 [`docs/architecture.md`](architecture.md) 与 [`README.md`](../README.md) 为准。
+
 > **Audit note — 2027-01-01, `main @ 2c6b609`, Issue #323 §二/§三:** `[x]` below means the code path exists and is covered by offline/unit/source contract tests **only**. It is not evidence of physical Windows-desktop acceptance, real webcam/microphone/model accuracy, or shipped model weights. Open `[ ]` items and the remaining list in Issue #323 are the authoritative acceptance gates. Three model claims that previously carried `[x]` were downgraded because their dependency/model or live path was never verified. This baseline includes all merged PRs #343–#369 (#354 was closed without merging).
 
 ## Universal five-pillar anti-specialization framing (`main @ 2c6b609`)

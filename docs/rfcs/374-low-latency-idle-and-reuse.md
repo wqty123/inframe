@@ -1,5 +1,9 @@
 # #374 低延迟收口：空闲 CPU 根因与可选依赖复用评估
 
+> **ARCHIVED — 历史测量记录（Archived banner，不再维护）**
+> 本文的数值、根因与 `fdaf6696` 基线是当时快照，仅作追溯保留，**原文不删、不再更新**；不代表当前主线状态或真机验收。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）；当前结构与状态请以 [`docs/architecture.md`](../architecture.md) 与 [`README.md`](../../README.md) 为准。
+
 日期：2027-01-02（Asia/Shanghai）
 基线：`main @ fdaf669608affdc17180c8851c81797f5210c04e`
 Refs #374, Refs #373, Refs #323

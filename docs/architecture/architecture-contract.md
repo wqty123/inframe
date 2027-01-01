@@ -1,5 +1,9 @@
 # newtype 总体架构契约与接口规范（Architecture Contract v1）
 
+> **ARCHIVED — 历史 DAG / 过渡规划文档（Archived banner，不再维护）**
+> 本文为 v0.2 / 早期 DAG 与包级规划期的历史资料，仅作追溯保留，**原文不删、不再更新**；文中的旧 `@inframe/*` / `packages/*` 拓扑、旧 IPC 草案与“规划中 / 待接线”状态**不代表当前实现或验收**。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）的架构与状态，请以 [`docs/architecture.md`](../architecture.md)、[`README.md`](../../README.md) 与 Issue [#374](https://github.com/wqty123/newtype/issues/374) 为准。
+
 > **v1 / v0.2 主线对齐说明（Alignment Banner）**：当前主线已采用统一的双层布局（`runtime/` + `native/win-layer1/`），并由 `runtime/src/native-layer1.ts` 使用 Named Pipe **`\\.\pipe\newtype-layer1-v2`** 取代本文历史草稿中的 `\\.\pipe\inframe-v1-<pid>`。仓库中 `native/protocol/ipc-v1.schema.json` 仍保留作为历史协议参考。此外，`native/win-hook-driver/` 目前仅为头文件 / CMake 骨架（**`规划中 / 待接线`**），尚未实现真实进程注入或 IPC 接线。
 
 本规范冻结 `newtype` 的全局分层边界、依赖方向（DAG）、错误码体系、能力协商与跨进程 IPC 契约。后续 P1–P5 所有 TypeScript 包与 Rust/C++ 原生驱动必须严格遵守本契约，**不允许跨层反向依赖或绕过接口的静默降级**。

@@ -1,5 +1,9 @@
 # newtype Implementation Backlog (M1–M4)
 
+> **ARCHIVED — 历史 DAG 规划 / 过渡 backlog（Archived banner，不再维护）**
+> 本文为早期包级 DAG（`@inframe/*` 多包）规划期的过渡 backlog，仅作追溯保留，**原文不删、不再更新**；“规划中 / 待接线”不代表当前实现或验收。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）；当前结构与状态请以 [`docs/architecture.md`](../architecture.md) 与 [`README.md`](../../README.md) 为准。
+
 > **主线对齐说明（Mainline Alignment Banner）**：当前主线已收敛为统一的 `runtime/`（`@inframe/runtime`）+ `native/win-layer1/` 双层架构；下文中早期规划的 `@inframe/*` 多包路径仅作历史追踪参考，不再作为拆分目标。以下未实现项保持为 **`规划中 / 待接线`**（设计保留，尚未接通生产链路）：
 > - 本地 NMT 快通道 worker（M1-3，`规划中 / 待接线`）
 > - GPU 脏矩形 compute shader `dirty_tile_ncc.hlsl`（M2-2，`规划中 / 待接线`）

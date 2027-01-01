@@ -1,5 +1,9 @@
 # #323 P1 live readiness: Release idle-spin + inframe.act zero-steal evidence
 
+> **ARCHIVED — 历史验收凭证（Archived banner，不再维护）**
+> 本文是旧版本 / 旧基线的验收凭证，仅作追溯保留，**原文不删、不再更新**；不替代当前基线的真机可用性验收。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）；当前结构与状态请以 [`docs/architecture.md`](../architecture.md) 与 [`README.md`](../../README.md) 为准。
+
 Date: 2026-12-31. Host baseline: Windows 11 Home Chinese, version 10.0.26300, 64-bit. User idle gate passed before the live zero-focus run.
 
 ## Fresh Release artifact

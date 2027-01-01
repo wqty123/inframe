@@ -1,6 +1,8 @@
 # PDF Source Vector Stream Adapter (Refs #374)
 
-This document defines the pure TypeScript boundary for the PDF macro adapter
+> **Current baseline:** `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d` (2027-01-02). This is a contract-level document (offline/unit tests only). PR `#395` adds the native `layer1.documentVectors` pdfium producer and PR `#399` adds the `DocumentVectorsClient` TS RPC bridge. Live extraction requires `pdfium.dll` (`NEWTYPE_PDFIUM_LIBRARY`); see [README.md](../../README.md) for the contract-vs-real-machine split and external prerequisites.
+
+This document defines the pure TypeScript boundary for the PDF **分介质适配器** (substrate adapter)
 called for by #374: **PDF source vector stream + self-drawn canvas**.  The
 module adds a source-neutral vector-stream contract and a PDF adapter.  It does
 not add a fifth MCP tool, change the four universal primitives
@@ -167,8 +169,12 @@ cross-substrate contract:
 
 ## Integration edges deliberately left out of this pure-TS change
 
-1. A native pdfium producer (`PdfPage` objects → `PdfVectorPageSource`) and its
-   optional internal RPC are not part of this patch; no Rust/Cargo was touched.
+1. On the `cc1874d` baseline the native producer and TS RPC client now exist:
+   `native/win-layer1/src/document_vectors.rs` / `layer1.documentVectors` (#395)
+   and `runtime/src/document-vectors-client.ts` (#399). This pure-TS adapter
+   still performs no drawing: a live `pdfium.dll` path has not been executed on
+   a physical host (#395 noted no PDFium DLL locally), and the render plan still
+   has no self-drawn canvas sink.
 2. `diagram.rs`'s resvg/tiny-skia path is an SVG rasterizer, not a PDF canvas
    entrypoint.  The `PdfVectorRenderPlan` is ready for a future self-drawn
    canvas sink, but this module performs no drawing.

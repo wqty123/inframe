@@ -1,5 +1,9 @@
 # Spatial Ink 中文 IME 候选窗跟随规划（issue #96/#98/#111）
 
+> **ARCHIVED — 历史 DAG / 过渡规划文档（Archived banner，不再维护）**
+> 本文为 v0.2 / 早期 DAG 与包级规划期的历史资料，仅作追溯保留，**原文不删、不再更新**；文中的旧 `@inframe/*` / `packages/*` 拓扑、旧 IPC 草案与“规划中 / 待接线”状态**不代表当前实现或验收**。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）的架构与状态，请以 [`docs/architecture.md`](../architecture.md)、[`README.md`](../../README.md) 与 Issue [#374](https://github.com/wqty123/newtype/issues/374) 为准。
+
 状态：规划（v1 仅支持 ASCII 直接键入与 Unicode 文本注入；本文件固定后续实现边界，避免重新设计）。
 
 ADR-2a 现状（Round 50）：`native/win-layer1/src/tsf_host.rs` 已接到 overlay 线程（present_frame service）：ITfContextOwner / ThreadMgrEventSink / UIElementSink / TextEditSink / KeyEventSink、非阻塞 hook 队列与 TestKeyDown/KeyDown 路由、`ink_text`→`spatialInkPrompt` 缓冲路径均已接线，`NEWTYPE_TSF_HOST=0` 可紧急回退旧 ASCII/Unicode 路径。真机微软拼音 1 分钟验收仍须运行 `validate-spatial-ink-ime.py`，未通过前不宣称 #96/#132 已完成。

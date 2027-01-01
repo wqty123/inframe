@@ -1,5 +1,9 @@
 # newtype 眼动追踪与多指代时空融合设计（Eye-Tracking & Fovea-Style Deictic Fusion）
 
+> **ARCHIVED — 历史 DAG / 过渡规划文档（Archived banner，不再维护）**
+> 本文为 v0.2 / 早期 DAG 与包级规划期的历史资料，仅作追溯保留，**原文不删、不再更新**；文中的旧 `@inframe/*` / `packages/*` 拓扑、旧 IPC 草案与“规划中 / 待接线”状态**不代表当前实现或验收**。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）的架构与状态，请以 [`docs/architecture.md`](../architecture.md)、[`README.md`](../../README.md) 与 Issue [#374](https://github.com/wqty123/newtype/issues/374) 为准。
+
 > **核心理念**（与 Fovea 共鸣）：**Gaze isn't your cursor. It's your attention. 眼睛从不点击，它只负责定义“这个”指的是什么。**
 
 相比 Fovea（macOS 独占、刘海聊天栏呈现、无持久 Policy 与 L3/L4 改写），`newtype` 吸收其**“连续眼动/圈选 + 边说边指代 + 语音整理”**的自然交互范式，并将其升级为**开源、Windows 优先、本地零留存、就地透明渲染、适配所有 BYOK Agent** 的第一等系统管线。
