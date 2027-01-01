@@ -1,7 +1,7 @@
 import { connect as connectNet } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
-import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate } from './types.js';
+import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintOp, Rect, ReversibleAction, SceneCandidate, TsfHostStatus } from './types.js';
 import { ExternalGazeStreamAdapter } from './attention.js';
 import { mask8BoundsFromSharedPayload, mask8RleFromSharedPayload, openValidatedWindowsSharedMemory } from './shared-memory.js';
 import { FIRST_VISUAL_FEEDBACK_SLA_MS } from './sla-budget.js';
@@ -491,6 +491,8 @@ export interface NativeAiStatus {
   readonly lastOnnxError?: string;
   readonly lastAsrError?: string;
   readonly lastVisionError?: string;
+  /** #374: same zero-focus `tsfHost` diagnostics emitted by `layer1.observe`. */
+  readonly tsfHost?: TsfHostStatus;
 }
 
 export interface NativeGazeCalibration {
@@ -661,16 +663,8 @@ export interface NativeObserveResult {
     readonly loaded: boolean;
     readonly reason?: string;
   };
-  /** Round50 ADR-2a optional host TSF candidate/commit diagnostics. */
-  readonly tsfHost?: {
-    readonly routingActive: boolean;
-    readonly candidateVisible: boolean;
-    readonly candidateSeen?: number;
-    readonly commitSeen?: number;
-    readonly queueDrops?: number;
-    readonly unavailableReason?: string;
-    readonly keySinkDegradedReason?: string;
-  };
+  /** Round50 ADR-2a / #374 P-5 zero-focus host TSF candidate/commit diagnostics. */
+  readonly tsfHost?: TsfHostStatus;
   /** #374 follow-up: optional T0 TileField classification snapshot (metadata only, no pixels). */
   readonly tileFieldStats?: import('./tile-field-stats.js').T0TileFieldSnapshot;
 }

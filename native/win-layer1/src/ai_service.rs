@@ -165,6 +165,11 @@ pub struct AiStatus {
     pub last_onnx_error: Option<String>,
     pub last_asr_error: Option<String>,
     pub last_vision_error: Option<String>,
+    /// #374: same zero-focus `tsfHost` diagnostic contract as `observe.tsfHost`;
+    /// `AiService::status` attaches a fresh snapshot to every `layer1.ai.status`
+    /// reply. Optional only so older callers can still construct a bare status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tsf_host: Option<crate::protocol::SpatialInkImeStatus>,
 }
 
 #[derive(Debug)]
@@ -508,10 +513,20 @@ impl AiService {
     }
 
     pub fn status(&self) -> AiStatus {
-        self.shared
+        let mut status = self
+            .shared
             .lock()
             .map(|state| state.status.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(windows)]
+        {
+            status.tsf_host = crate::tsf_host::host_status_snapshot();
+        }
+        #[cfg(not(windows))]
+        {
+            status.tsf_host = Some(crate::protocol::SpatialInkImeStatus::unsupported_platform());
+        }
+        status
     }
 
     pub fn drain_asr_events(&self) -> Vec<AsrWordEvent> {

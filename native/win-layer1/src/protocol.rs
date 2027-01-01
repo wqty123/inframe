@@ -1687,8 +1687,9 @@ pub struct ObserveResult {
     /// remains byte-identical and MCP's normal response surface is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_backend: Option<PdfBackendStatus>,
-    /// Round50 ADR-2a host TSF diagnostics: attached only while an IME/TSF
-    /// observation is meaningful (host routing active or counters non-zero).
+    /// Round50 ADR-2a / #374 P-5 host TSF diagnostics: always attached to
+    /// `layer1.observe`. Inactive/disabled/unavailable hosts report
+    /// `routing_active=false` plus an honest `unavailable_reason`; never fabricated healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tsf_host: Option<SpatialInkImeStatus>,
 }
@@ -1709,6 +1710,23 @@ pub struct SpatialInkImeStatus {
     /// Optional non-fatal key-sink advice degradation (healthy omits it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_sink_degraded_reason: Option<String>,
+}
+
+impl SpatialInkImeStatus {
+    /// Honest non-Windows fallback for the same diagnostic contract: the TSF
+    /// host is unsupported there, so routing stays false with a real reason.
+    #[cfg(not(windows))]
+    pub fn unsupported_platform() -> Self {
+        Self {
+            routing_active: false,
+            candidate_visible: false,
+            candidate_seen: 0,
+            commit_seen: 0,
+            queue_drops: 0,
+            unavailable_reason: Some("unsupported: native TSF host is Windows-only".into()),
+            key_sink_degraded_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

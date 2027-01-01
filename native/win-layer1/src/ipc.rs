@@ -228,13 +228,17 @@ fn attach_observe_pdf_backend(result: &mut ObserveResult) {
     }
 }
 
-/// Round50 ADR-2a: optional TSF candidate/commit diagnostics for the hardware
-/// IME validator. Absent on a healthy idle observe (zero token cost).
+/// Round50 ADR-2a / #374 P-5: always attach the zero-focus TSF host diagnostic
+/// contract to observe so TS's micro-input gate sees real native state. The
+/// snapshot itself is honest about disabled/inactive/failed hosts.
 #[cfg(windows)]
 fn attach_observe_tsf_host(result: &mut ObserveResult) {
-    if let Some(status) = crate::tsf_host::host_status_snapshot() {
-        result.tsf_host = Some(status);
-    }
+    result.tsf_host = crate::tsf_host::host_status_snapshot();
+}
+
+#[cfg(not(windows))]
+fn attach_observe_tsf_host(result: &mut ObserveResult) {
+    result.tsf_host = Some(crate::protocol::SpatialInkImeStatus::unsupported_platform());
 }
 
 /// Event-driven wakeup for long-polling `layer1.observe` calls (issues #98/#112).
@@ -1504,7 +1508,6 @@ impl Layer1Daemon {
                                 attach_observe_qpc_metadata(&mut result, capture_qpc_ticks);
                 attach_observe_input_health(&mut result);
                 attach_observe_pdf_backend(&mut result);
-                #[cfg(windows)]
                 attach_observe_tsf_host(&mut result);
                                 // Window-close cleanup: the WindowInputMonitor's
                                 // `window_closed` activity is the daemon's window
@@ -3156,6 +3159,7 @@ mod tests {
             last_onnx_error: Some("onnx error".into()),
             last_asr_error: None,
             last_vision_error: Some("vision error".into()),
+            tsf_host: None,
         };
         assert_ok_serialized_matches_legacy(41, &ai_status);
 
@@ -5582,6 +5586,62 @@ mod ambient_typing_ipc_tests {
         assert!(!tracker.release_and_should_reset(1));
         assert!(tracker.release_and_should_reset(2));
         assert!(!tracker.release_and_should_reset(2));
+    }
+    #[test]
+    fn observe_and_ai_status_always_expose_the_same_tsf_host_contract() {
+        let mut observed = crate::sense::empty_observe(123);
+        attach_observe_tsf_host(&mut observed);
+        let snapshot = observed
+            .tsf_host
+            .as_ref()
+            .expect("native observe always attaches tsfHost");
+        let wire = serde_json::to_value(&observed).unwrap();
+        let tsf = wire
+            .get("tsfHost")
+            .and_then(Value::as_object)
+            .expect("camelCase tsfHost at the observe top level");
+        let allowed = [
+            "routingActive",
+            "candidateVisible",
+            "candidateSeen",
+            "commitSeen",
+            "queueDrops",
+            "unavailableReason",
+            "keySinkDegradedReason",
+        ];
+        assert!(
+            tsf.keys().all(|key| allowed.contains(&key.as_str())),
+            "tsfHost must not add fields outside the TS strict contract: {tsf:?}"
+        );
+        assert_eq!(tsf["routingActive"].as_bool(), Some(snapshot.routing_active));
+        assert_eq!(tsf["candidateVisible"].as_bool(), Some(snapshot.candidate_visible));
+        if snapshot.routing_active {
+            assert!(snapshot.unavailable_reason.is_none());
+            assert!(tsf.get("unavailableReason").is_none());
+        } else {
+            assert!(
+                tsf
+                    .get("unavailableReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| !reason.is_empty()),
+                "a non-routing host must report an honest unavailable reason"
+            );
+        }
+
+        let mut ai = crate::ai_service::AiStatus {
+            tsf_host: Some(snapshot.clone()),
+            ..Default::default()
+        };
+        let ai_wire = serde_json::to_value(&ai).unwrap();
+        let ai_tsf = ai_wire
+            .get("tsfHost")
+            .and_then(Value::as_object)
+            .expect("layer1.ai.status exposes tsfHost at its top level");
+        assert_eq!(ai_tsf, tsf, "ai.status and observe share the tsfHost contract");
+
+        ai.tsf_host = None;
+        let bare = serde_json::to_value(&ai).unwrap();
+        assert!(bare.get("tsfHost").is_none(), "older callers remain source/wire compatible");
     }
 }
 
