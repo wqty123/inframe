@@ -190,6 +190,10 @@ int FailText(const char* stage, const std::string& message) {
 }  // namespace
 
 int main() {
+    // The Python validator compares these tokens with JSON-style booleans; the
+    // default ostream spelling (1/0) otherwise makes all observation booleans
+    // look false even when the mount succeeded.
+    std::cout << std::boolalpha;
     HRESULT hr = S_OK;
 
     ComPtr<IDWriteFactory> dwfactory;
@@ -309,7 +313,9 @@ int main() {
         const std::u16string expected(reinterpret_cast<const char16_t*>(kSampleText),
                                       std::wcslen(kSampleText));
         const bool text_ok = observation.text == expected;
-        const bool locale_ok = observation.locale == "en-US";
+        // IDWriteTextLayout::GetLocaleName on this host returns BCP-47 in
+        // lowercase ("en-us"); locale matching is ASCII case-insensitive.
+        const bool locale_ok = _stricmp(observation.locale.c_str(), "en-US") == 0;
         const bool geometry_ok = observation.geometry.has_value() &&
             observation.geometry->x >= 0.0f && observation.geometry->y >= 0.0f &&
             observation.geometry->x + observation.geometry->w <= 1.0001f &&

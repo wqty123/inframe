@@ -105,7 +105,7 @@ def validate_mount_result(result: dict[str, Any], observation: dict[str, Any]) -
     checks['observation.boundary'] = observation.get('boundary') == 'DrawTextLayout'
     checks['observation.text_ok'] = observation.get('text_ok') is True
     checks['observation.handle_ok'] = observation.get('handle_ok') is True
-    checks['observation.locale'] = observation.get('locale') == 'en-US'
+    checks['observation.locale'] = str(observation.get('locale', '')).lower() == 'en-us'
     checks['observation.geometry'] = observation.get('geometry') is True
     checks['observation.sequence'] = isinstance(observation.get('sequence'), int) and observation['sequence'] >= 1
     return checks
@@ -240,7 +240,11 @@ def build_or_reuse(args: argparse.Namespace, report: dict[str, Any]) -> Path:
                  '-G', args.generator]
     if 'Visual Studio' in args.generator:
         configure += ['-A', args.architecture]
-    configure += [f'-DNEWTYPE_MINHOOK_DETOURS_SOURCE_DIR={minhook}']
+    # CMake 3.31 VS generator parses add_executable's source strings and treats
+    # unescaped Windows backslashes as escape sequences (e.g. \m in a path).
+    # The resolved Path object stringifies with backslashes on Windows, so pass
+    # its forward-slash spelling through the CMake define explicitly.
+    configure += [f'-DNEWTYPE_MINHOOK_DETOURS_SOURCE_DIR={minhook.as_posix()}']
     steps: list[dict[str, Any]] = []
     first = _run(configure, timeout=args.build_timeout_seconds, cwd=REPO_ROOT)
     steps.append({'name': 'configure', 'cmd': configure,
