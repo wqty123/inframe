@@ -16,7 +16,15 @@
  */
 import type { Rect } from '../types.js';
 import type { WebPageSnapshot } from './protocol.js';
-import type { WebMv3CircleToAskResult } from './circle-to-ask.js';
+import {
+  deriveWebMv3HostAnnotationStyle,
+  planWebMv3HostAnnotationConnector,
+  type WebMv3CircleToAskResult,
+  type WebMv3HostAnnotationStyle,
+  type WebMv3HostConnectorOptions,
+} from './circle-to-ask.js';
+import type { HostBorderStyleSample } from '../host-border-style-sampler.js';
+import { connectorSvgMarkup, type ConnectorPlan } from './connector-primitive.js';
 import {
   ZERO_OCCLUSION_CHROME,
   planWebMv3OcclusionPlacement,
@@ -53,6 +61,10 @@ export interface WebMv3CircleToAskOverlayOptions {
   readonly staleMarker?: string;
   readonly domId?: string;
   readonly zIndex?: number;
+  /** Real sampleHostBorderStyle() result from the selected host element. */
+  readonly hostStyleSample?: HostBorderStyleSample;
+  /** Optional frameless connector to the selected target; requires hostStyleSample. */
+  readonly connector?: boolean | WebMv3HostConnectorOptions;
 }
 
 export interface WebMv3CircleToAskOverlayPlan {
@@ -68,6 +80,9 @@ export interface WebMv3CircleToAskOverlayPlan {
   readonly staleMarker: string;
   readonly attributes: Readonly<Record<string, string>>;
   readonly styleText: string;
+  readonly hostStyle: WebMv3HostAnnotationStyle | null;
+  readonly connector: ConnectorPlan | null;
+  readonly connectorSvg: string | null;
 }
 
 function finitePositive(value: unknown): value is number {
@@ -92,8 +107,13 @@ function safeDomSuffix(stepId: string): string {
   return (hash >>> 0).toString(36);
 }
 
-function overlayStyleText(rect: Rect, chrome: typeof ZERO_OCCLUSION_CHROME, options: WebMv3CircleToAskOverlayOptions): string {
-  const color = token(options.textColor) ?? 'currentColor';
+function overlayStyleText(
+  rect: Rect, chrome: typeof ZERO_OCCLUSION_CHROME, options: WebMv3CircleToAskOverlayOptions,
+  hostStyle: WebMv3HostAnnotationStyle | null,
+): string {
+  const color = token(options.textColor) ?? (hostStyle ? token(hostStyle.textColor) ?? 'currentColor' : 'currentColor');
+  const underlineColor = hostStyle ? token(hostStyle.strokeColor) ?? 'currentColor' : 'currentColor';
+  const background = hostStyle ? token(hostStyle.fillColor) ?? chrome.background : chrome.background;
   const zIndex = Number.isFinite(options.zIndex) ? Math.trunc(options.zIndex as number) : CIRCLE_TO_ASK_OVERLAY_DEFAULT_Z_INDEX;
   return [
     'position:fixed',
@@ -105,10 +125,10 @@ function overlayStyleText(rect: Rect, chrome: typeof ZERO_OCCLUSION_CHROME, opti
     'margin:0',
     'padding:0',
     'border:' + chrome.border + 'px',
-    'border-bottom:' + chrome.underline.widthPx + 'px ' + chrome.underline.style + ' currentColor',
+    'border-bottom:' + chrome.underline.widthPx + 'px ' + chrome.underline.style + ' ' + underlineColor,
     'border-radius:' + chrome.borderRadius + 'px',
     'box-shadow:' + chrome.boxShadow,
-    'background:' + chrome.background,
+    'background:' + background,
     'outline:0',
     'outline-width:0',
     'color:' + color,
@@ -139,6 +159,8 @@ export function planWebMv3CircleToAskOverlay(
       ? result.selected.reference.id
       : null;
   if (!targetObjectId) return null;
+  const hostStyle = options.hostStyleSample ? deriveWebMv3HostAnnotationStyle(options.hostStyleSample) : null;
+  if (options.hostStyleSample && !hostStyle) return null;
   const width = finitePositive(options.width) ? options.width : CIRCLE_TO_ASK_OVERLAY_DEFAULT_WIDTH;
   const height = finitePositive(options.height) ? options.height : CIRCLE_TO_ASK_OVERLAY_DEFAULT_HEIGHT;
   const placement = planWebMv3OcclusionPlacement(snapshot, targetObjectId, { width, height }, {
@@ -150,6 +172,18 @@ export function planWebMv3CircleToAskOverlay(
   if (!placement) return null;
   const text = typeof options.text === 'string' && options.text.trim().length > 0 ? options.text : step.text;
   if (typeof text !== 'string' || text.trim().length === 0) return null;
+  const connectorRequested = options.connector === true
+    || (typeof options.connector === 'object' && options.connector !== null && !Array.isArray(options.connector));
+  let connector: ConnectorPlan | null = null;
+  if (connectorRequested) {
+    if (!hostStyle || !options.hostStyleSample) return null;
+    connector = planWebMv3HostAnnotationConnector(
+      options.hostStyleSample, placement, hostStyle,
+      typeof options.connector === 'object' && options.connector !== null ? options.connector : {},
+    );
+    if (!connector) return null;
+  }
+  const connectorSvg = connector ? connectorSvgMarkup(connector) : null;
   const staleMarker = typeof options.staleMarker === 'string' && options.staleMarker.length > 0
     ? options.staleMarker
     : 'circle-ask:' + step.stepId;
@@ -163,6 +197,11 @@ export function planWebMv3CircleToAskOverlay(
     'data-circle-to-ask-target-object-id': targetObjectId,
     'aria-hidden': 'true',
   };
+  if (hostStyle) attributes['data-host-sampled-style'] = '1';
+  if (connector) {
+    attributes['data-circle-to-ask-connector'] = '1';
+    attributes['data-connector-primitive'] = connector.protocol;
+  }
   return {
     protocol: CIRCLE_TO_ASK_OVERLAY_PROTOCOL,
     stepId: step.stepId,
@@ -175,7 +214,10 @@ export function planWebMv3CircleToAskOverlay(
     domId,
     staleMarker,
     attributes,
-    styleText: overlayStyleText(placement.rect, ZERO_OCCLUSION_CHROME, options),
+    styleText: overlayStyleText(placement.rect, ZERO_OCCLUSION_CHROME, options, hostStyle),
+    hostStyle,
+    connector,
+    connectorSvg,
   };
 }
 
@@ -198,6 +240,8 @@ export interface WebMv3CircleToAskOverlayLifecycleOptions extends WebMv3CircleTo
 export interface WebMv3CircleToAskOverlayLifecycle {
   readonly plan: WebMv3CircleToAskOverlayPlan;
   readonly element: HTMLElement;
+  /** Optional second marked node carrying the connector SVG; removed by the same stale cleanup. */
+  readonly connectorElement: HTMLElement | null;
   readonly cleanup: StaleOverlayCleanup;
   readonly visible: boolean;
   readonly lastClear: StaleCleanupEvidence | null;
@@ -209,6 +253,20 @@ export interface WebMv3CircleToAskOverlayLifecycle {
 function cssAttributeValue(value: string): string {
   // Marker is generated/trusted, but escape quotes/backslashes for safe selector use.
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function positionedConnectorSvg(svg: string): string {
+  // The serializer emits absolute viewport coordinates in its viewBox. A fixed
+  // SVG at (0,0) would map the viewBox origin to the top-left, so place the SVG
+  // element at the viewBox min-x/min-y (its real painted origin).
+  const box = /viewBox="([^"]+)"/.exec(svg);
+  let left = 0;
+  let top = 0;
+  if (box) {
+    const parts = box[1]!.trim().split(/\s+/).map(Number);
+    if (parts.length === 4 && parts.every(Number.isFinite)) { left = parts[0]!; top = parts[1]!; }
+  }
+  return svg.replace('<svg ', '<svg style="position:fixed;left:' + left + 'px;top:' + top + 'px;pointer-events:none;overflow:visible" ');
 }
 
 /**
@@ -232,6 +290,22 @@ export function createWebMv3CircleToAskOverlayLifecycle(
   element.style.cssText = plan.styleText;
   parent.appendChild(element);
 
+  let connectorElement: HTMLElement | null = null;
+  if (plan.connectorSvg) {
+    connectorElement = documentRef.createElement('div');
+    connectorElement.id = plan.domId + '-connector';
+    connectorElement.setAttribute(STALE_OVERLAY_ATTRIBUTE, plan.staleMarker);
+    connectorElement.setAttribute('data-newtype-zero-occlusion', '1');
+    connectorElement.setAttribute('data-circle-to-ask-connector', '1');
+    connectorElement.setAttribute('aria-hidden', 'true');
+    const connectorZ = Number.isFinite(options.zIndex)
+      ? Math.trunc(options.zIndex as number) : CIRCLE_TO_ASK_OVERLAY_DEFAULT_Z_INDEX;
+    connectorElement.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;border:0;'
+      + 'border-radius:0;box-shadow:none;background:transparent;outline:none;z-index:' + (connectorZ - 1);
+    connectorElement.innerHTML = positionedConnectorSvg(plan.connectorSvg);
+    parent.appendChild(connectorElement);
+  }
+
   let lifecycle: WebMv3CircleToAskOverlayLifecycle | null = null;
   const cleanup = createStaleOverlayCleanup({
     window: options.window,
@@ -240,14 +314,16 @@ export function createWebMv3CircleToAskOverlayLifecycle(
     ...(options.now !== undefined ? { now: options.now } : {}),
     onClear: (evidence) => {
       try { if (element.isConnected) element.remove(); } catch { /* transient cleanup is best effort */ }
+      try { if (connectorElement && connectorElement.isConnected) connectorElement.remove(); } catch { /* best effort */ }
       try { options.onClear?.(evidence); } catch { /* never break the event path */ }
     },
   });
   lifecycle = {
     plan,
     element,
+    connectorElement,
     cleanup,
-    get visible() { return element.isConnected; },
+    get visible() { return element.isConnected && (connectorElement === null || connectorElement.isConnected); },
     get lastClear() { return cleanup.lastClear; },
     get clearCount() { return cleanup.clearCount; },
     clear(reason = 'manual') { return cleanup.clear(reason); },
