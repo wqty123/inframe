@@ -594,11 +594,12 @@ const observeOutputSchema = z.object({
     queueDrops: z.number().int().nonnegative().optional(),
     unavailableReason: z.string().optional(),
     keySinkDegradedReason: z.string().optional(),
+    keyConsumed: z.boolean().optional(),
   }).strict().optional(),
   // #374 P-5: route chosen from the same TSF host diagnostics.
   microInputGate: z.object({
     route: z.enum(['tsf_host', 'micro_input_bar']),
-    reason: z.enum(['tsf_host_active', 'tsf_host_inactive', 'tsf_host_unavailable', 'tsf_host_degraded', 'tsf_host_unobserved']),
+    reason: z.enum(['tsf_host_active', 'tsf_host_inactive', 'tsf_host_unavailable', 'tsf_host_degraded', 'tsf_host_unverified', 'tsf_host_unobserved']),
     tsfHostAvailable: z.boolean(),
     openMicroInputBar: z.boolean(),
   }).strict().optional(),

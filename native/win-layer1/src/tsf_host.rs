@@ -57,6 +57,11 @@ pub fn tsf_host_enabled() -> bool {
 static HOST_KEY_QUEUE: OnceLock<TsfKeyQueue> = OnceLock::new();
 /// True only while an initialized overlay-thread TSF host is serving ink.
 static HOST_ROUTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True after the live TSF keystroke manager reports a real consumed key
+/// (`TestKeyDown`/`TestKeyUp` returned eaten=TRUE) in the currently active host.
+/// Cleared when host routing goes inactive; the TS gate requires this (or
+/// candidate/commit evidence) before letting TSF own IME input.
+static TSF_KEY_CONSUMED: AtomicBool = AtomicBool::new(false);
 
 fn host_key_queue() -> &'static TsfKeyQueue {
     HOST_KEY_QUEUE.get_or_init(|| TsfKeyQueue::new(TSF_HOST_KEY_QUEUE_CAPACITY))
@@ -68,6 +73,9 @@ pub fn host_routing_active() -> bool {
 
 pub fn set_host_routing_active(active: bool) {
     HOST_ROUTING_ACTIVE.store(active && tsf_host_enabled(), Ordering::Release);
+    if !active {
+        TSF_KEY_CONSUMED.store(false, Ordering::Release);
+    }
 }
 
 /// Called from the LL hook thread: queue raw input without any COM or blocking.
@@ -131,6 +139,7 @@ struct HostStatusFacts {
     queue_drops: u64,
     unavailable_reason: Option<String>,
     key_sink_degraded_reason: Option<String>,
+    key_consumed: bool,
 }
 
 impl HostStatusFacts {
@@ -165,6 +174,7 @@ impl HostStatusFacts {
             queue_drops: self.queue_drops,
             unavailable_reason,
             key_sink_degraded_reason,
+            key_consumed: self.enabled && self.key_consumed,
         }
     }
 }
@@ -193,6 +203,7 @@ pub fn host_status_snapshot() -> Option<crate::protocol::SpatialInkImeStatus> {
             .lock()
             .ok()
             .and_then(|guard| guard.clone()),
+        key_consumed: TSF_KEY_CONSUMED.load(Ordering::Acquire),
     };
     Some(facts.into_status())
 }
@@ -351,8 +362,9 @@ pub struct TsfHostHealth {
     pub phase: TsfHostPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Optional degraded detail when the app-level ITfKeyEventSink could not
-    /// be advised; omitted when healthy so the default wire shape is unchanged.
+    /// Legacy optional degraded detail for fake backends. The real Windows
+    /// backend never attempts app-level key-sink advice (invalid for an app
+    /// client_id), so this stays absent there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_sink_degraded_reason: Option<String>,
     pub init_attempts: u32,
@@ -464,8 +476,8 @@ pub trait TsfHostBackend {
     /// Give a real COM backend access to the host's candidate/composition
     /// tracker so its UIElement sink can drive the same state the renderer reads.
     fn attach_candidate_tracker(&mut self, _tracker: Arc<Mutex<CandidateWindowTracker>>) {}
-    /// Optional key-sink degradation detail (e.g. E_INVALIDARG on a no-focus
-    /// host). None on healthy backends so serialized health stays unchanged.
+    /// Legacy optional key-sink degradation detail for fake backends. The real
+    /// backend does not attempt the invalid app-level Advice path.
     fn key_sink_degraded_reason(&self) -> Option<String> { None }
     /// Deactivate/focus-loss hook: reset per-composition committed-text history.
     fn reset_text_edit_history(&mut self) {}
@@ -859,8 +871,6 @@ pub struct WindowsTsfBackend {
     thread_cookie: Option<u32>,
     text_sink: Option<windows::Win32::UI::TextServices::ITfTextEditSink>,
     text_cookie: Option<u32>,
-    key_sink: Option<windows::Win32::UI::TextServices::ITfKeyEventSink>,
-    key_sink_degraded_reason: Option<String>,
     last_committed: Arc<Mutex<String>>,
     candidate_tracker: Option<Arc<Mutex<CandidateWindowTracker>>>,
     client_id: Option<u32>,
@@ -884,8 +894,6 @@ impl WindowsTsfBackend {
             thread_cookie: None,
             text_sink: None,
             text_cookie: None,
-            key_sink: None,
-            key_sink_degraded_reason: None,
             last_committed: Arc::new(Mutex::new(String::new())),
             candidate_tracker: None,
             client_id: None,
@@ -896,10 +904,6 @@ impl WindowsTsfBackend {
 
     pub fn keystroke_manager_available(&self) -> bool {
         self.keystroke_mgr.is_some()
-    }
-
-    pub fn key_sink_advised(&self) -> bool {
-        self.key_sink.is_some()
     }
 
     pub fn candidate_tracker(&self) -> Option<Arc<Mutex<CandidateWindowTracker>>> {
@@ -940,6 +944,9 @@ impl WindowsTsfBackend {
             }
             .map_err(|error| error.to_string())?;
             if tested.as_bool() {
+                // Positive evidence from the TSF keystroke manager: a real TIP
+                // consumed this key. The TS gate may now trust tsf_host routing.
+                TSF_KEY_CONSUMED.store(true, Ordering::Release);
                 if down {
                     let _ = keystroke.KeyDown(WPARAM(vk as usize), LPARAM(lparam as isize));
                 } else {
@@ -964,10 +971,6 @@ impl Default for WindowsTsfBackend {
 impl TsfHostBackend for WindowsTsfBackend {
     fn attach_candidate_tracker(&mut self, tracker: Arc<Mutex<CandidateWindowTracker>>) {
         self.candidate_tracker = Some(tracker);
-    }
-
-    fn key_sink_degraded_reason(&self) -> Option<String> {
-        self.key_sink_degraded_reason.clone()
     }
 
     fn reset_text_edit_history(&mut self) {
@@ -1014,19 +1017,12 @@ impl TsfHostBackend for WindowsTsfBackend {
                     return Err(TsfHostError::new(TsfInitStage::KeystrokeManager, error.to_string()));
                 }
             };
-            let early_key_sink: windows::Win32::UI::TextServices::ITfKeyEventSink =
-                com_callbacks::HostKeyEventSink.into();
             self.keystroke_mgr = Some(early_keystroke.clone());
-            match early_keystroke.AdviseKeyEventSink(client_id, &early_key_sink, false) {
-                Ok(()) => self.key_sink = Some(early_key_sink),
-                Err(error) => {
-                    // Some Windows builds reject an app-level key sink for this
-                    // no-focus host with E_INVALIDARG. The thread manager and
-                    // TestKeyDown path remain usable; record the limitation
-                    // instead of throwing the whole IME host away.
-                    self.key_sink_degraded_reason = Some(error.to_string());
-                }
-            }
+            // Never call ITfKeystrokeMgr::AdviseKeyEventSink here. Its TfClientId
+            // must identify a registered TIP (CTip), while `client_id` from
+            // ITfThreadMgr::Activate identifies this application. The 6cde259
+            // real-device acceptance reproduced E_INVALIDARG for this misuse.
+            // Keep only the TSF-aware application probe path (TestKeyDown/KeyDown).
 
             let document_mgr = match thread_mgr.CreateDocumentMgr() {
                 Ok(document_mgr) => document_mgr,
@@ -1188,16 +1184,10 @@ impl TsfHostBackend for WindowsTsfBackend {
                     }
                 }
             }
-            if let Some(tid) = self.client_id {
-                if let Some(keystroke) = self.keystroke_mgr.as_ref() {
-                    let _ = keystroke.UnadviseKeyEventSink(tid);
-                }
-            }
             self.ui_sink = None;
             self.ui_manager = None;
             self.thread_sink = None;
             self.text_sink = None;
-            self.key_sink = None;
             if let Some(thread_mgr) = self.thread_mgr.as_ref() {
                 if self.activated {
                     let _ = thread_mgr.SetFocus(None::<&ITfDocumentMgr>);
@@ -1240,8 +1230,7 @@ mod com_callbacks {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::TextServices::{
         ITfCandidateListUIElement, ITfContext, ITfContextOwner, ITfContextOwner_Impl,
-        ITfDocumentMgr, ITfEditRecord,
-        ITfKeyEventSink, ITfKeyEventSink_Impl, ITfTextEditSink, ITfTextEditSink_Impl,
+        ITfDocumentMgr, ITfEditRecord, ITfTextEditSink, ITfTextEditSink_Impl,
         ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr, ITfUIElementSink,
         ITfUIElementSink_Impl, TF_HALTCOND, TS_STATUS,
     };
@@ -1400,22 +1389,6 @@ mod com_callbacks {
             publish_candidate_snapshot(&self.tracker);
             Ok(())
         }
-    }
-
-    /// ITfKeyEventSink placeholder for the TSF keystroke manager. OnTestKey*
-    /// always leaves the decision to the installed text service (FALSE), so the
-    /// host's explicit TestKeyDown/KeyDown calls still receive the TSF verdict;
-    /// any injected mock result is covered by TsfKeyRouter offline tests.
-    #[implement(ITfKeyEventSink)]
-    pub(super) struct HostKeyEventSink;
-
-    impl ITfKeyEventSink_Impl for HostKeyEventSink_Impl {
-        fn OnSetFocus(&self, _fforeground: BOOL) -> windows::core::Result<()> { Ok(()) }
-        fn OnTestKeyDown(&self, _pic: windows::core::Ref<ITfContext>, _wparam: windows::Win32::Foundation::WPARAM, _lparam: windows::Win32::Foundation::LPARAM) -> windows::core::Result<BOOL> { Ok(BOOL(0)) }
-        fn OnTestKeyUp(&self, _pic: windows::core::Ref<ITfContext>, _wparam: windows::Win32::Foundation::WPARAM, _lparam: windows::Win32::Foundation::LPARAM) -> windows::core::Result<BOOL> { Ok(BOOL(0)) }
-        fn OnKeyDown(&self, _pic: windows::core::Ref<ITfContext>, _wparam: windows::Win32::Foundation::WPARAM, _lparam: windows::Win32::Foundation::LPARAM) -> windows::core::Result<BOOL> { Ok(BOOL(0)) }
-        fn OnKeyUp(&self, _pic: windows::core::Ref<ITfContext>, _wparam: windows::Win32::Foundation::WPARAM, _lparam: windows::Win32::Foundation::LPARAM) -> windows::core::Result<BOOL> { Ok(BOOL(0)) }
-        fn OnPreservedKey(&self, _pic: windows::core::Ref<ITfContext>, _rguid: *const windows::core::GUID) -> windows::core::Result<BOOL> { Ok(BOOL(0)) }
     }
 
     fn read_context_text(context: &ITfContext, ec: u32) -> Option<String> {
@@ -1800,6 +1773,7 @@ mod tests {
             routing_active: true,
             candidate_visible: true,
             key_sink_degraded_reason: Some("advise KeyEventSink: E_INVALIDARG".into()),
+            key_consumed: true,
             ..HostStatusFacts::default()
         }
         .into_status();
@@ -1809,6 +1783,7 @@ mod tests {
             disabled_stale.key_sink_degraded_reason.is_none(),
             "the rollback reason must outrank a stale degradation reason"
         );
+        assert!(!disabled_stale.key_consumed, "a disabled host cannot claim observed TIP consumption");
 
         let idle = HostStatusFacts { enabled: true, ..HostStatusFacts::default() }.into_status();
         assert!(!idle.routing_active);
@@ -1830,6 +1805,7 @@ mod tests {
             candidate_seen: 2,
             commit_seen: 1,
             queue_drops: 3,
+            key_consumed: true,
             unavailable_reason: Some("stale init failure".into()),
             ..HostStatusFacts::default()
         }
@@ -1839,6 +1815,7 @@ mod tests {
         assert_eq!(active.candidate_seen, 2);
         assert_eq!(active.commit_seen, 1);
         assert_eq!(active.queue_drops, 3);
+        assert!(active.key_consumed);
 
         let degraded = HostStatusFacts {
             enabled: true,
@@ -1865,6 +1842,7 @@ mod tests {
             queue_drops: 3,
             unavailable_reason: Some("thread_manager: denied".into()),
             key_sink_degraded_reason: Some("advise KeyEventSink: E_INVALIDARG".into()),
+            key_consumed: true,
         };
         let wire = serde_json::to_value(&full).unwrap();
         assert_eq!(
@@ -1877,6 +1855,7 @@ mod tests {
                 "queueDrops".to_string(),
                 "unavailableReason".to_string(),
                 "keySinkDegradedReason".to_string(),
+                "keyConsumed".to_string(),
             ]),
             "tsfHost must exactly match the TS strict schema field contract",
         );
@@ -1887,6 +1866,7 @@ mod tests {
         assert_eq!(wire["queueDrops"], 3);
         assert_eq!(wire["unavailableReason"], "thread_manager: denied");
         assert_eq!(wire["keySinkDegradedReason"], "advise KeyEventSink: E_INVALIDARG");
+        assert_eq!(wire["keyConsumed"], true);
         let decoded: crate::protocol::SpatialInkImeStatus = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded, full);
 
@@ -1938,10 +1918,9 @@ mod tests {
                 assert!(host.health().reason.is_none());
                 assert!(host.client_id().is_some());
                 let backend = host.backend.as_ref().expect("active host has backend");
-                assert_eq!(
-                    host.health().key_sink_degraded_reason.is_some(),
-                    !backend.key_sink_advised(),
-                    "key sink degradation must be visible in health only when advice failed"
+                assert!(
+                    host.health().key_sink_degraded_reason.is_none(),
+                    "the invalid app-level key-sink advice must not be attempted or recorded"
                 );
                 assert!(backend.ui_manager.is_some(), "active host owns ITfUIElementMgr");
                 let mut backend = host.backend.take().expect("take active backend for shutdown assertions");

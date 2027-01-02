@@ -592,6 +592,8 @@ export interface TsfHostStatus {
   readonly queueDrops?: number;
   readonly unavailableReason?: string;
   readonly keySinkDegradedReason?: string;
+  /** Set only after the native host observed a TSF TIP consume a key via TestKeyDown/Up eaten=true. */
+  readonly keyConsumed?: boolean;
 }
 
 /** #374 P-5: logical micro-input route (no Win32 foreground/focus call is implied). */
@@ -599,7 +601,7 @@ export type MicroInputRoute = 'tsf_host' | 'micro_input_bar';
 
 export interface TsfHostGateDecision {
   readonly route: MicroInputRoute;
-  readonly reason: 'tsf_host_active' | 'tsf_host_inactive' | 'tsf_host_unavailable' | 'tsf_host_degraded' | 'tsf_host_unobserved';
+  readonly reason: 'tsf_host_active' | 'tsf_host_inactive' | 'tsf_host_unavailable' | 'tsf_host_degraded' | 'tsf_host_unverified' | 'tsf_host_unobserved';
   readonly tsfHostAvailable: boolean;
   /** When true the caller may use MicroInputBarController's logical state machine. */
   readonly openMicroInputBar: boolean;

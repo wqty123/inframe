@@ -3,6 +3,8 @@
 基线：`origin/main @ c8d79f59a67f9ba08e458e05a7d96b1df1e321b3`（2027-01-02）
 范围：按 v0.2 原始 A–F 六个必达场景 + 后来纳入的 Scenario G（壁纸局部重绘）逐项列出。**本文件是验收索引，不是新测报告；S1 本轮只改文档，没有运行 Cargo/rustc，也没有重跑下列命令。**
 
+> 6cde259 真机验收快照：见 [`docs/acceptance/374-6cde259-v1-live-acceptance.md`](acceptance/374-6cde259-v1-live-acceptance.md)。zero-app-presence 16/16、30s idle 7/7、Freehand 与 Awakening nack 通过；Spatial Ink IME **FAIL / KNOWN BLOCKER**（无候选；`micro_input_bar` 保持 fail-open）。
+
 ## 状态词表（全文只用这三个）
 
 - **已真机闭环**：已在物理 Windows 主机 / 真实浏览器或真实设备上跑过闭环，且有可复现命令与实测输出。

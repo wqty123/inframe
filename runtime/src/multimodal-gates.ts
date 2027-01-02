@@ -322,11 +322,13 @@ export function planNodeToChartTransform(
 
 /**
  * #374 P-5: choose the owner of hotkey Chinese/IME composition from the native
- * TSF host's observed diagnostics. A healthy active TSF host keeps ownership;
- * an unavailable, key-sink-degraded, or not-yet-observed host falls back to the
- * hotkey micro-input bar's logical state machine. The micro-input controller is
- * bookkeeping only: this gate never calls Win32 foreground/focus APIs, so the
- * HOST_ZERO_FOCUS_CONTRACT remains intact and only one IME owner is selected.
+ * TSF host's observed diagnostics. A routing-active host still needs positive
+ * TIP-consumption evidence before it may disable the micro-input fallback:
+ * `keyConsumed` (TestKeyDown/Up eaten=true) or actual composition evidence
+ * (candidate visible/seen or a commit). Until then the micro-input bar keeps
+ * ownership so keys cannot silently fall into a TSF path the TIP ignores.
+ * The micro-input controller is bookkeeping only: this gate never calls Win32
+ * foreground/focus APIs, so the HOST_ZERO_FOCUS_CONTRACT remains intact.
  */
 export function gateTsfHostMicroInput(status: TsfHostStatus | null | undefined): TsfHostGateDecision {
   if (status === null || status === undefined) {
@@ -341,6 +343,13 @@ export function gateTsfHostMicroInput(status: TsfHostStatus | null | undefined):
     return { route: 'micro_input_bar', reason: 'tsf_host_unavailable', tsfHostAvailable: false, openMicroInputBar: true };
   }
   if (status.routingActive) {
+    const tipConsumptionObserved = status.keyConsumed === true
+      || status.candidateVisible === true
+      || (status.candidateSeen ?? 0) > 0
+      || (status.commitSeen ?? 0) > 0;
+    if (!tipConsumptionObserved) {
+      return { route: 'micro_input_bar', reason: 'tsf_host_unverified', tsfHostAvailable: false, openMicroInputBar: true };
+    }
     return { route: 'tsf_host', reason: 'tsf_host_active', tsfHostAvailable: true, openMicroInputBar: false };
   }
   return { route: 'micro_input_bar', reason: 'tsf_host_inactive', tsfHostAvailable: false, openMicroInputBar: true };
