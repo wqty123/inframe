@@ -36,14 +36,17 @@ fn ensure_fontdb_loading() {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     {
-        std::thread::spawn(|| {
-            let mut db = resvg::usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            let _ = FONTDB.set(Arc::new(db));
-            // Text appears from the next repaint onward — wake the overlay now.
-            #[cfg(windows)]
-            crate::overlay::request_repaint();
-        });
+        let _ = std::thread::Builder::new()
+            .name("newtype-fontdb-loader".into())
+            .spawn(|| {
+                let mut db = resvg::usvg::fontdb::Database::new();
+                db.load_system_fonts();
+                let _ = FONTDB.set(Arc::new(db));
+                // Text appears from the next repaint onward — wake the overlay now.
+                #[cfg(windows)]
+                crate::overlay::request_repaint();
+            })
+            .expect("spawn newtype-fontdb-loader worker thread");
     }
 }
 

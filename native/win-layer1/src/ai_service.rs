@@ -500,9 +500,14 @@ impl AiService {
                 let config = self.config.clone();
                 let shared = self.shared.clone();
                 let stop = self.stop.clone();
-                workers.push(std::thread::spawn(move || {
-                    asr_worker_loop(config, api, shared, stop);
-                }));
+                workers.push(
+                    std::thread::Builder::new()
+                        .name("newtype-asr-worker".into())
+                        .spawn(move || {
+                            asr_worker_loop(config, api, shared, stop);
+                        })
+                        .expect("spawn newtype-asr-worker thread"),
+                );
             } else if let Ok(mut state) = self.shared.lock() {
                 state
                     .status

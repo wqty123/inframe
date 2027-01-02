@@ -723,10 +723,13 @@ fn scroll_probe_pool_dispatch(hwnd_value: isize) {
     // If the channel is disconnected (worker died — should never happen because panics
     // are caught), fall back to a one-shot thread so the probe is never silently lost.
     if pool[idx].send(hwnd_value).is_err() {
-        std::thread::spawn(move || {
-            let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value)).unwrap_or(None);
-            scroll_cache_writeback(hwnd_value, state);
-        });
+        let _ = std::thread::Builder::new()
+            .name("scroll-probe-fallback".into())
+            .spawn(move || {
+                let state = std::panic::catch_unwind(|| query_scroll_state(hwnd_value)).unwrap_or(None);
+                scroll_cache_writeback(hwnd_value, state);
+            })
+            .expect("spawn scroll-probe-fallback thread");
     }
 }
 
