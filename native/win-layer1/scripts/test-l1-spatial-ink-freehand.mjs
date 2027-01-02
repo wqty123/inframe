@@ -58,7 +58,8 @@ test('stroke outline generation returns a finite closed polygon and numeric SVG 
   assert.ok(path.startsWith('M'));
   assert.ok(path.endsWith('Z'));
   assert.equal(path.includes('NaN') || path.includes('Infinity'), false);
-  assert.equal(/^[ML0-9eE+., -]+Z$/.test(path), true);
+  assert.ok(path.includes('Q'), 'outline path uses smooth quadratic segments');
+  assert.equal(/^[MQ0-9eE+., -]+Z$/.test(path), true);
   assert.equal(getSpatialInkStrokePath(points, { size: 20, thinning: 0.8, simulatePressure: false, last: true }), path);
 });
 

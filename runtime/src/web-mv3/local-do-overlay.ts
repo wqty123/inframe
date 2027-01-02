@@ -4,9 +4,16 @@
  * The overlay is updated in place with bigskysoftware/idiomorph (0BSD, 0.9.0)
  * rather than replacing innerHTML: stable step ids let Idiomorph keep the existing
  * step elements, text nodes and focus while only changed text/attributes move.
+ * Curve steps are expanded with perfect-freehand (MIT, npm 1.2.3) into closed,
+ * filled, smooth quadratic SVG <path> contours; raw <polyline> markup is gone.
  */
 import { Idiomorph } from 'idiomorph';
 import type { LocalDoStep, LocalDoStyle } from '../local-do-steps.js';
+import {
+  SPATIAL_INK_CONTOUR_DEFAULTS,
+  getSpatialInkContour,
+  spatialInkContourToSvgPath,
+} from '../spatial-ink-contour.js';
 
 export const LOCAL_DO_OVERLAY_STEP_ATTR = 'data-local-do-step-id';
 export const LOCAL_DO_OVERLAY_TYPE_ATTR = 'data-local-do-type';
@@ -76,24 +83,38 @@ function styleString(step: LocalDoStep): string {
 }
 
 function curveMarkup(step: LocalDoStep & { type: 'curve' }): string {
+  const contour = getSpatialInkContour(step.points, {
+    closed: step.closed === true,
+    size: localDoCurveSize(step.style?.strokeWidth),
+  });
+  if (contour.length === 0) return '<span class="newtype-local-do-text"></span>';
+  const pathD = spatialInkContourToSvgPath(contour, { smooth: step.smooth !== false });
+  if (pathD.length === 0) return '<span class="newtype-local-do-text"></span>';
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const point of step.points) {
-    if (point.x < minX) minX = point.x; if (point.x > maxX) maxX = point.x;
-    if (point.y < minY) minY = point.y; if (point.y > maxY) maxY = point.y;
+  for (const point of contour) {
+    if (point[0] < minX) minX = point[0]; if (point[0] > maxX) maxX = point[0];
+    if (point[1] < minY) minY = point[1]; if (point[1] > maxY) maxY = point[1];
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) {
     return '<span class="newtype-local-do-text"></span>';
   }
-  const width = Math.max(1, maxX - minX); const height = Math.max(1, maxY - minY);
-  const points = step.points.map((point) => numberPx(point.x) + ',' + numberPx(point.y)).join(' ');
+  const left = Math.floor(minX) - 1;
+  const top = Math.floor(minY) - 1;
+  const width = Math.max(1, Math.ceil(maxX) + 1 - left);
+  const height = Math.max(1, Math.ceil(maxY) + 1 - top);
   const accent = safeStyleToken(step.style?.strokeColor) ?? '#2563eb';
-  const closed = step.closed === true && step.points.length > 0
-    ? ' ' + numberPx(step.points[0]!.x) + ',' + numberPx(step.points[0]!.y)
-    : '';
   return '<svg class="newtype-local-do-curve" width="' + numberPx(width) + '" height="' + numberPx(height)
-    + '" viewBox="' + numberPx(minX) + ' ' + numberPx(minY) + ' ' + numberPx(width) + ' ' + numberPx(height)
-    + '" style="position:absolute;left:' + numberPx(minX) + 'px;top:' + numberPx(minY) + 'px;pointer-events:none" aria-hidden="true">'
-    + '<polyline fill="none" stroke="' + accent + '" stroke-width="2" points="' + points + closed + '"></polyline></svg>';
+    + '" viewBox="' + numberPx(left) + ' ' + numberPx(top) + ' ' + numberPx(width) + ' ' + numberPx(height)
+    + '" style="position:absolute;left:' + numberPx(left) + 'px;top:' + numberPx(top) + 'px;pointer-events:none" aria-hidden="true">'
+    + '<path class="newtype-local-do-ink" d="' + pathD + '" fill="' + accent + '" fill-rule="nonzero" stroke="none" data-ink-renderer="perfect-freehand"></path></svg>';
+}
+
+/** Map the localDo strokeWidth onto perfect-freehand's base diameter. */
+function localDoCurveSize(strokeWidth: number | undefined): number {
+  if (strokeWidth === undefined || !Number.isFinite(strokeWidth) || strokeWidth <= 0) {
+    return SPATIAL_INK_CONTOUR_DEFAULTS.size;
+  }
+  return Math.min(64, Math.max(1, strokeWidth * 2));
 }
 
 function stepBody(step: LocalDoStep): string {

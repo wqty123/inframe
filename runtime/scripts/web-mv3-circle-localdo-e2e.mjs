@@ -6,6 +6,9 @@
  * unpacked web-mv3 extension DOM snapshot -> zero-LLM circle-hit-test over the
  * snapshot's clipped DOM boxes -> localDo annotation protocol -> Idiomorph
  * in-place overlay update while a focused input keeps its focus + selection.
+ * The captured circle also becomes a localDo curve rendered by perfect-freehand
+ * as a closed, filled, quadratic SVG <path> (never a raw <polyline>); the test
+ * then clears the overlay and verifies zero residual nodes plus intact focus.
  *
  * It launches Edge with --headless=new and a fresh temporary --user-data-dir; the
  * browser process tree, temp profile and local servers are torn down in finally.
@@ -95,7 +98,7 @@ function fixtureHtml() {
     '  <canvas id="newtype-circle-canvas"></canvas>',
     '  <div id="newtype-l1-local-do-root"></div>',
     '</div>',
-    '<script type="importmap">{"imports":{"idiomorph":"/__vendor__/idiomorph.esm.js"}}</script>',
+    '<script type="importmap">{"imports":{"idiomorph":"/__vendor__/idiomorph.esm.js","perfect-freehand":"/__vendor__/perfect-freehand.esm.js"}}</script>',
     '<script type="module">',
     "import { morphLocalDoOverlay } from '/__runtime__/web-mv3/local-do-overlay.js';",
     'window.__ntLocalDoMorph = morphLocalDoOverlay;',
@@ -403,6 +406,56 @@ function pageProbeAfter() {
   });
 }
 
+function pageProbeCurve() {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  const step = root ? root.querySelector('[data-local-do-step-id=circle-ink-1]') : null;
+  const svg = step ? step.querySelector('svg.newtype-local-do-curve') : null;
+  const path = svg ? svg.querySelector('path.newtype-local-do-ink') : null;
+  const d = path ? (path.getAttribute('d') || '') : '';
+  const focus = document.getElementById('e2e-focus');
+  const rect = svg ? svg.getBoundingClientRect() : null;
+  const bbox = path && typeof path.getBBox === 'function' ? path.getBBox() : null;
+  const style = svg ? getComputedStyle(svg) : null;
+  return JSON.stringify({
+    rootFound: !!root, stepFound: !!step, stepConnected: !!(step && step.isConnected),
+    svgFound: !!svg, pathFound: !!path,
+    pathCount: root ? root.querySelectorAll('path.newtype-local-do-ink').length : -1,
+    polylineCount: root ? root.querySelectorAll('polyline').length : -1,
+    dLength: d.length, dStartsM: d.startsWith('M'), dEndsZ: d.endsWith('Z'),
+    quadraticSegments: (d.match(/Q/g) || []).length,
+    lineSegments: (d.match(/L/g) || []).length,
+    fill: path ? path.getAttribute('fill') : null,
+    fillRule: path ? path.getAttribute('fill-rule') : null,
+    stroke: path ? path.getAttribute('stroke') : null,
+    renderer: path ? path.getAttribute('data-ink-renderer') : null,
+    viewBox: svg ? svg.getAttribute('viewBox') : null,
+    svgWidth: rect ? rect.width : null, svgHeight: rect ? rect.height : null,
+    bbox: bbox ? { x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height } : null,
+    pathLength: path && typeof path.getTotalLength === 'function' ? path.getTotalLength() : null,
+    pointerEvents: style ? style.pointerEvents : null,
+    activeId: document.activeElement && document.activeElement.id,
+    selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,
+    documentHasFocus: document.hasFocus(),
+    stepTargetObjectId: step ? step.getAttribute('data-local-do-target-object-id') : null,
+  });
+}
+
+function pageProbeCleared() {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  const focus = document.getElementById('e2e-focus');
+  return JSON.stringify({
+    rootFound: !!root,
+    childCount: root ? root.childElementCount : -1,
+    stepCount: root ? root.querySelectorAll('[data-local-do-step-id]').length : -1,
+    svgCount: root ? root.querySelectorAll('svg').length : -1,
+    pathCount: root ? root.querySelectorAll('path').length : -1,
+    polylineCount: root ? root.querySelectorAll('polyline').length : -1,
+    activeId: document.activeElement && document.activeElement.id,
+    selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,
+    documentHasFocus: document.hasFocus(),
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const extensionDir = resolve(args.extension || join(root, 'runtime', 'dist', 'web-mv3-extension'));
@@ -418,7 +471,7 @@ async function main() {
   const {
     WebMv3Bridge, validateWebMv3Manifest, listWebMv3ManifestFiles, webBlockNodeId,
     webMv3CircleHitCandidates, hitTestWebMv3Circle, circleHitToLocalDoAnnotationStep,
-    webMv3CircleLocalDoProtocol, WEB_MV3_CIRCLE_HIT_SOURCE,
+    webMv3CircleLocalDoProtocol, WEB_MV3_CIRCLE_HIT_SOURCE, circleStrokeToLocalDoCurveStep,
   } = runtime;
   const { validateLocalDoProtocol, applyLocalDoProtocol } = localDo;
   const validatedManifest = validateWebMv3Manifest(manifest);
@@ -437,6 +490,8 @@ async function main() {
     let file = null;
     if (pathName === '/__vendor__/idiomorph.esm.js') {
       file = join(root, 'node_modules', 'idiomorph', 'dist', 'idiomorph.esm.js');
+    } else if (pathName === '/__vendor__/perfect-freehand.esm.js') {
+      file = join(root, 'node_modules', 'perfect-freehand', 'dist', 'esm', 'index.mjs');
     } else if (pathName.startsWith('/__runtime__/')) {
       const rel = decodeURIComponent(pathName.slice('/__runtime__/'.length));
       if (rel.includes('..') || rel.startsWith('/')) { res.writeHead(404); res.end('bad path'); return; }
@@ -530,6 +585,11 @@ async function main() {
     const pageCdp = new CdpClient(pageAfter.webSocketDebuggerUrl);
     await pageCdp.connect();
     cdpClients.push(pageCdp);
+    let browserProduct = 'unknown';
+    try {
+      const versionInfo = await pageCdp.send('Browser.getVersion', {});
+      if (versionInfo && typeof versionInfo.product === 'string') browserProduct = versionInfo.product;
+    } catch { /* recorded as unknown if this browser does not expose Browser.getVersion */ }
 
     const evaluate = async (expression, awaitPromise = false) => {
       const result = await pageCdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true });
@@ -671,9 +731,66 @@ async function main() {
     assert.deepEqual(after.stepRect, probeBefore.stepRect, 'overlay position/size must not jump on the incremental update');
     assert.deepEqual(bridge.snapshot && bridge.snapshot.blocks.some((b) => b.selector === '#nt-circle-target'), true);
 
+    const curveStep = circleStrokeToLocalDoCurveStep(stroke, {
+      stepId: 'circle-ink-1', targetObjectId: targetId, style: { strokeColor: '#2563eb', strokeWidth: 3 },
+    });
+    const curveProtocol = validateLocalDoProtocol(webMv3CircleLocalDoProtocol(curveStep));
+    check(curveProtocol.ok, 'circle ink localDo protocol invalid: ' + JSON.stringify(curveProtocol.issues));
+    const curveIncoming = validateLocalDoProtocol({
+      protocol: 'newtype.local-do.v1', mode: 'append', playback: 'immediate', steps: [curveStep],
+    });
+    check(curveIncoming.ok, 'circle ink append protocol invalid: ' + JSON.stringify(curveIncoming.issues));
+    const state3 = applyLocalDoProtocol(state2, curveIncoming.value);
+    check(state3.steps.length === 2 && state3.steps.some((s) => s.type === 'curve'),
+      'circle ink append must add the curve step beside the annotation');
+
+    const morph3Started = performance.now();
+    const stats3 = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), ' + JSON.stringify(state3.steps) + ')');
+    const morph3Ms = performance.now() - morph3Started;
+    await sleep(80);
+
+    const curveProbeRaw = await evaluate('(' + pageProbeCurve.toString() + ')()');
+    const curveProbe = JSON.parse(curveProbeRaw);
+    check(curveProbe.stepFound && curveProbe.svgFound && curveProbe.pathFound, 'perfect-freehand path missing: ' + curveProbeRaw);
+    assert.equal(curveProbe.pathCount, 1, 'one SVG path is rendered for the circle curve');
+    assert.equal(curveProbe.polylineCount, 0, 'no raw <polyline> may remain in the overlay');
+    assert.equal(curveProbe.dStartsM, true);
+    assert.equal(curveProbe.dEndsZ, true);
+    assert.ok(curveProbe.dLength > 200, 'contour path should be a real outlined polygon: ' + curveProbe.dLength);
+    assert.ok(curveProbe.quadraticSegments >= 8, 'smooth quadratic segments missing: ' + curveProbe.quadraticSegments);
+    assert.equal(curveProbe.lineSegments, 0, 'smooth path must not fall back to raw L segments');
+    assert.equal(curveProbe.fill, '#2563eb');
+    assert.equal(curveProbe.fillRule, 'nonzero');
+    assert.equal(curveProbe.stroke, 'none');
+    assert.equal(curveProbe.renderer, 'perfect-freehand');
+    assert.equal(curveProbe.pointerEvents, 'none');
+    assert.ok(curveProbe.bbox && curveProbe.bbox.width > 0 && curveProbe.bbox.height > 0, 'path bbox missing: ' + JSON.stringify(curveProbe.bbox));
+    assert.ok(curveProbe.svgWidth > 0 && curveProbe.svgHeight > 0);
+    assert.ok(curveProbe.pathLength > 100, 'SVG pathTotalLength should reflect the outlined contour');
+    assert.equal(curveProbe.stepTargetObjectId, targetId);
+    assert.equal(curveProbe.activeId, 'e2e-focus', 'focus must survive adding the curve overlay');
+    assert.equal(curveProbe.selectionStart, 2);
+    assert.equal(curveProbe.selectionEnd, 5);
+    check(stats3 && stats3.added > 0, 'adding the curve step should inject SVG nodes: ' + JSON.stringify(stats3));
+
+    const clearStats = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), [])');
+    await sleep(80);
+    const clearedRaw = await evaluate('(' + pageProbeCleared.toString() + ')()');
+    const cleared = JSON.parse(clearedRaw);
+    check(cleared.rootFound && cleared.childCount === 0, 'cleared overlay must have no children: ' + clearedRaw);
+    assert.equal(cleared.stepCount, 0);
+    assert.equal(cleared.svgCount, 0);
+    assert.equal(cleared.pathCount, 0);
+    assert.equal(cleared.polylineCount, 0);
+    assert.equal(cleared.activeId, 'e2e-focus', 'focus must survive clearing the ink overlay');
+    assert.equal(cleared.selectionStart, 2);
+    assert.equal(cleared.selectionEnd, 5);
+    check(clearStats && clearStats.removed > 0, 'clear should remove the overlay nodes: ' + JSON.stringify(clearStats));
+
     summary = {
       ok: true,
       browser: browserPath,
+      browserVersion: browserProduct,
       extensionDir,
       extensionId,
       serviceWorkerUrl: swTarget.url,
@@ -683,9 +800,15 @@ async function main() {
       circle: { points: stroke.length, pointerEventCount: pointerInfo.eventCount, pointerIsTrusted: pointerInfo.isTrusted, strokeSource: 'CDP Input.dispatchMouseEvent freehand ellipse' },
       hit: { zeroLlm: true, selectedId: theHit.reference.id, selectedLabel: theHit.contextSlice.label, score: theHit.score, overlapArea: theHit.overlapArea, overlapRatio: theHit.overlapRatio, hitCount: hitResult.hits.length, evaluated: hitResult.evaluated, hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs },
       localDo: { initialStepId: annotationStep.stepId, targetObjectId: annotationStep.targetObjectId, annotationText, updatedText, appendedSteps: state2.steps.length, state1Steps: state1.steps.length, morph1Stats: stats1, morph2Stats: stats2, probeBefore, after, focusPreserved: after.activeId === 'e2e-focus' && after.selectionStart === 2 && after.selectionEnd === 5, sameStep: after.sameStep, sameTextNode: after.sameTextNode, mutationTypes: [...new Set(after.mutations.map((m) => m.type))] },
-      timings: { hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs, morph1Ms: Number(morph1Ms.toFixed(2)), morph2Ms: Number(morph2Ms.toFixed(2)), snapshotRequestToSnapshotMs: snapshotRecord.at - pageRequestTimes[pageRequestTimes.length - 1] },
+      timings: { hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs, morph1Ms: Number(morph1Ms.toFixed(2)), morph2Ms: Number(morph2Ms.toFixed(2)), morph3Ms: Number(morph3Ms.toFixed(2)), snapshotRequestToSnapshotMs: snapshotRecord.at - pageRequestTimes[pageRequestTimes.length - 1] },
+      curve: { stepId: curveStep.stepId, targetObjectId: curveStep.targetObjectId, stepsAfterAppend: state3.steps.length, morphStats: stats3, probe: curveProbe, focusPreserved: curveProbe.activeId === 'e2e-focus' && curveProbe.selectionStart === 2 && curveProbe.selectionEnd === 5 },
+      clear: { stats: clearStats, probe: cleared, focusPreserved: cleared.activeId === 'e2e-focus' && cleared.selectionStart === 2 && cleared.selectionEnd === 5 },
     };
     console.log('browser path: ' + browserPath);
+    console.log('browser product: ' + browserProduct);
+    console.log('localDo curve: ' + JSON.stringify(curveProbe));
+    console.log('localDo curve morph: ' + JSON.stringify(stats3));
+    console.log('localDo clear: ' + JSON.stringify({ stats: clearStats, probe: cleared }));
     console.log('extension id: ' + extensionId);
     console.log('bridge hello: ' + JSON.stringify(hello.json));
     console.log('snapshot: ' + JSON.stringify(summary.snapshot));
