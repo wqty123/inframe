@@ -23,6 +23,7 @@
     "start:layer1": "node dist/src/layer1-mcp-main.js",
     "test": "npm run build && npm run test:only",
     "web-mv3:settings-ui-e2e": "node scripts/web-mv3-settings-ui-controls-e2e.mjs",
+    "settings:eyetrax-calibration-e2e": "node scripts/settings-eyetrax-calibration-e2e.mjs",
     "bench:observe-tail": "node scripts/bench-observe-tail.mjs",
     "bench:mcp-observe": "node scripts/bench-mcp-observe.mjs"
   },

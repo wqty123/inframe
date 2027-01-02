@@ -15,6 +15,7 @@ export * from './native-layer1.js';
 export * from './layer1-mcp.js';
 export * from './settings.js';
 export * from './settings-http.js';
+export * from './eyetrax-calibration.js';
 
 export * from './spatial.js';
 export * from './spatial-layerfs.js';

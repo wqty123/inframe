@@ -20,6 +20,7 @@ label.field{display:block;font-weight:600;margin:14px 0 5px}select,input[type=nu
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0 0;font:12px/1.55 ui-monospace,Consolas,monospace}
 .status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.status-cell{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px}.status-cell span{display:block;color:var(--muted);font-size:11px}.status-cell strong{display:block;font-size:15px;margin-top:2px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:middle}.dot.ok{background:var(--ok)}.dot.err{background:var(--err)}
+button:disabled{opacity:.55;cursor:not-allowed}
 #save-state{font-size:12px;padding:5px 11px;border-radius:999px;border:1px solid var(--line);background:var(--panel);align-self:center}.save-ok{color:var(--ok);border-color:var(--ok)}.save-saving{color:var(--warn);border-color:var(--warn)}.save-err{color:var(--err);border-color:var(--err)}
 footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--muted)}
 </style>
@@ -58,6 +59,22 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
   <input id="webMv3BridgeUrl" data-setting="webMv3BridgeUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="ws://127.0.0.1:39273/bridge">
   <p class="hint">留空禁用；仅接受 <code>ws://127.0.0.1:端口</code>、<code>ws://localhost:端口</code>、<code>ws://[::1]:端口</code>（可带路径）。非 loopback 或非法 URL 将被 fail-closed 拒绝。</p>
   <p class="hint" id="web-mv3-bridge-status" role="status">运行态：—</p>
+</section>
+
+<section class="card" aria-labelledby="eyetrax-calibration-heading" id="eyetrax-calibration">
+  <h2 id="eyetrax-calibration-heading">EyeTrax 9 点眼动校准</h2>
+  <p>日常使用保持零可见系统窗口；这段一次性眼动设置允许打开 EyeTrax 的原生 OpenCV 校准窗口。请正对摄像头完成 9 点采样，模型将保存到下方路径。</p>
+  <div class="status-grid">
+    <div class="status-cell"><span>校准模型</span><strong id="eyetrax-model-state">—</strong></div>
+    <div class="status-cell"><span>最后更新</span><strong id="eyetrax-model-updated">—</strong></div>
+    <div class="status-cell"><span>Python / EyeTrax 状态</span><strong id="eyetrax-run-state">—</strong></div>
+  </div>
+  <p class="hint" id="eyetrax-model-path">模型路径：—</p>
+  <p class="hint" id="eyetrax-model-hint" role="status">—</p>
+  <div class="row" style="margin-top:10px">
+    <button id="eyetrax-calibrate" type="button">EyeTrax 9 点眼动校准</button>
+  </div>
+  <p class="hint" id="eyetrax-calibration-status" role="status" aria-live="polite">—</p>
 </section>
 
 <section class="card" aria-labelledby="access-heading">
@@ -197,6 +214,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       renderLocks(d);
       renderNotes(d);
       renderWebMv3BridgeStatus(d);
+      renderEyeTraxCalibration(d);
       setSave('设置已读取' + (d.loadStatus === 'invalid_fallback' ? '（已从不完整文件回退默认值）' : ''), 'ok');
     } catch (e) {
       setSave('读取失败：' + e.message, 'err');
@@ -214,6 +232,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       renderLocks(d);
       renderNotes(d);
       renderWebMv3BridgeStatus(d);
+      renderEyeTraxCalibration(d);
       var live = Array.isArray(d.appliedLive) ? d.appliedLive : [];
       var restart = Array.isArray(d.restartRequiredFields) ? d.restartRequiredFields : [];
       setSave('已保存' + (live.length ? ' · 已热生效：' + live.join(', ') : '') + (restart.length ? ' · 需重启：' + restart.join(', ') : ''), 'ok');
@@ -286,6 +305,48 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       + ' · deltaCount=' + b.deltaCount
       + ' · lastError=' + (b.lastError || '无');
   }
+  function renderEyeTraxCalibration(d) {
+    var c = d && d.eyetraxCalibration;
+    var model = c && c.model;
+    var run = c && c.run;
+    var btn = $('eyetrax-calibrate');
+    if (!model || !run) {
+      $('eyetrax-model-state').textContent = '不可用';
+      $('eyetrax-model-updated').textContent = '—';
+      $('eyetrax-model-path').textContent = '模型路径：—';
+      $('eyetrax-model-hint').textContent = '当前设置服务未提供 EyeTrax 校准控制。';
+      $('eyetrax-run-state').textContent = '—';
+      $('eyetrax-calibration-status').textContent = 'EyeTrax 校准服务不可用。';
+      if (btn) btn.disabled = true;
+      return;
+    }
+    $('eyetrax-model-state').textContent = model.exists ? '已找到' : '缺失（未校准）';
+    $('eyetrax-model-updated').textContent = model.exists && typeof model.updatedAtMs === 'number' ? new Date(model.updatedAtMs).toLocaleString() : '—';
+    $('eyetrax-model-path').textContent = '模型路径：' + model.path + (model.source === 'env' ? '（来自 NEWTYPE_EYETRAX_MODEL）' : '');
+    $('eyetrax-model-hint').textContent = model.exists ? (model.hint || '') : ((model.message || '') + (model.hint ? ' ' + model.hint : ''));
+    $('eyetrax-run-state').textContent = run.running ? '运行中…' : (run.state === 'succeeded' ? '完成' : (run.state === 'failed' ? '失败' : '空闲'));
+    var detail = run.message || '';
+    if (run.state === 'failed' && run.error) detail += (detail ? ' · ' : '') + String(run.error).split('\n')[0].slice(0, 220);
+    $('eyetrax-calibration-status').textContent = detail || '—';
+    if (btn) btn.disabled = run.state === 'running' || run.running === true;
+  }
+  async function startEyeTraxCalibration() {
+    var btn = $('eyetrax-calibrate');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    setSave('正在启动 EyeTrax 9 点眼动校准…', 'saving');
+    try {
+      var r = await fetch('/api/settings/eyetrax-calibration', { method: 'POST', headers: { accept: 'application/json' } });
+      var d = await r.json();
+      if (d && d.eyetraxCalibration) renderEyeTraxCalibration(d);
+      if (!r.ok) throw new Error((d && (d.message || d.error)) || ('HTTP ' + r.status));
+      setSave('EyeTrax 9 点眼动校准已启动（原生 OpenCV 窗口）', 'ok');
+      await refreshStatus();
+    } catch (e) {
+      setSave('EyeTrax 校准启动失败：' + e.message, 'err');
+      await refreshStatus();
+    }
+  }
   function renderStatus(d) {
     var status = d.status || {};
     var daemon = status.daemon || {};
@@ -306,6 +367,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     renderNotes(d);
     renderLocks(d);
     renderWebMv3BridgeStatus(d);
+    renderEyeTraxCalibration(d);
   }
   async function refreshStatus() {
     if (document.hidden) return;
@@ -319,6 +381,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       $('status-updated').textContent = '状态刷新失败';
     }
   }
+  $('eyetrax-calibrate').addEventListener('click', startEyeTraxCalibration);
   $('refresh-status').addEventListener('click', refreshStatus);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshStatus(); });
   loadSettings().then(refreshStatus);
