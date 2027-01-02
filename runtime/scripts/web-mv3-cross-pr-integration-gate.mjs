@@ -1,0 +1,358 @@
+#!/usr/bin/env node
+/**
+ * #374 cross-PR Web MV3 end-to-end integration and performance smoke gate.
+ *
+ * Runs the real built artifacts (npm run build && npm run web-mv3:build)
+ * through two independent real-Edge journeys, then combines them with the
+ * compiled 4-top-level-MCP-primitive contract:
+ *   - Circle-to-ask: real MV3 snapshot -> local hit -> observe + localDo question
+ *     -> Idiomorph question replacement -> in-place adaptive answer.
+ *   - Zero-occlusion placement: real rendered node vs the live target box.
+ *   - Stale cleanup: real scroll/blur/visibility/resize/popstate clears.
+ *   - Local-first latency: 30 samples per action against the 60Hz 16.7ms budget.
+ *   - Four top-level MCP primitives: actual compiled McpServer registry.
+ *
+ * Nothing in the checks is a mocked or synthetic pass: both child journeys
+ * launch headless Edge 159 against loopback-only local modules and the
+ * built unpacked extension. The wrapper rejects missing or malformed evidence.
+ *
+ * Usage (repo root, after npm run build && npm run web-mv3:build):
+ *   node runtime/scripts/web-mv3-cross-pr-integration-gate.mjs --json-out report.json
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..', '..');
+const GATE_PROTOCOL = 'newtype.web-mv3.cross-pr-integration-gate.v1';
+const EXPECTED_MCP = ['newtype.act', 'newtype.observe', 'newtype.paint', 'newtype.recall'];
+const EXPECTED_FRAME_BUDGET_MS = { strokeStart: 16.7, circleHitHighlight: 50, idiomorphInPlace: 16.7, scrollClear: 50 };
+const EXPECTED_MAX_BUDGET_MS = 50;
+
+function usage() {
+  console.log('Usage: node runtime/scripts/web-mv3-cross-pr-integration-gate.mjs [options]');
+  console.log('  --samples N            local-first latency samples per action (default 30, min 8)');
+  console.log('  --warmup N             warmup samples per action (default 3)');
+  console.log('  --timeout-ms N         child process timeout (default 900000)');
+  console.log('  --browser PATH         Edge executable forwarded to both child journeys');
+  console.log('  --json-out PATH        write the structured gate report');
+  console.log('  --verbose              print child stdout/stderr tails');
+  console.log('  --help');
+}
+function parseArgs(argv) {
+  const args = { samples: 30, warmup: 3, timeoutMs: 900000, browser: '', jsonOut: '', verbose: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--help' || a === '-h') { usage(); process.exit(0); }
+    if (a === '--samples') args.samples = Number(argv[++i]);
+    else if (a.startsWith('--samples=')) args.samples = Number(a.slice(10));
+    else if (a === '--warmup') args.warmup = Number(argv[++i]);
+    else if (a.startsWith('--warmup=')) args.warmup = Number(a.slice(9));
+    else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
+    else if (a.startsWith('--timeout-ms=')) args.timeoutMs = Number(a.slice(13));
+    else if (a === '--browser') args.browser = argv[++i] || '';
+    else if (a.startsWith('--browser=')) args.browser = a.slice(10);
+    else if (a === '--json-out') args.jsonOut = argv[++i] || '';
+    else if (a.startsWith('--json-out=')) args.jsonOut = a.slice(11);
+    else if (a === '--verbose') args.verbose = true;
+    else throw new Error('unknown argument: ' + a);
+  }
+  if (!Number.isInteger(args.samples) || args.samples < 8) throw new Error('--samples must be an integer >= 8');
+  if (!Number.isInteger(args.warmup) || args.warmup < 0) throw new Error('--warmup must be a non-negative integer');
+  if (!Number.isFinite(args.timeoutMs) || args.timeoutMs < 1000) throw new Error('invalid --timeout-ms');
+  return args;
+}
+
+function round3(value) { return Math.round(value * 1000) / 1000; }
+function sha256(buf) { return createHash('sha256').update(buf).digest('hex'); }
+function lastLineWithPrefix(text, prefix) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) if (lines[i].startsWith(prefix)) return lines[i].slice(prefix.length);
+  return null;
+}
+function excerpt(text, max = 1800) { const s = String(text || ''); return s.length <= max ? s : s.slice(-max); }
+function percentile(sorted, fraction) {
+  if (sorted.length === 0) throw new Error('empty percentile input');
+  const position = (sorted.length - 1) * fraction;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  if (lower === upper) return sorted[lower];
+  return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
+}
+function sumAfterCounts(staleCleanup) {
+  const s = staleCleanup || {};
+  return (Number(s.scroll && s.scroll.afterCount) || 0) + (Number(s.blur && s.blur.after) || 0)
+    + (Number(s.visibility && s.visibility.after) || 0) + (Number(s.resize && s.resize.after) || 0)
+    + (Number(s.contextSwitch && s.contextSwitch.after) || 0) + (Number(s.residualNodes) || 0);
+}
+function gitText(argv) {
+  const probe = spawnSync('git', argv, { cwd: root, encoding: 'utf8', windowsHide: true });
+  return probe.status === 0 ? probe.stdout.trim() : '';
+}
+function runNode(label, scriptRelative, childArgs, timeoutMs) {
+  const started = Date.now();
+  const proc = spawnSync(process.execPath, [join(root, scriptRelative), ...childArgs], {
+    cwd: root, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+  });
+  const timedOut = !!(proc.error && proc.error.code === 'ETIMEDOUT');
+  return {
+    label, script: scriptRelative, args: childArgs, status: proc.status, signal: proc.signal || null, timedOut,
+    spawnError: proc.error ? String(proc.error.message || proc.error) : null,
+    durationMs: Date.now() - started, stdout: proc.stdout || '', stderr: proc.stderr || '',
+  };
+}
+function check(name, pass, evidence) { return { name, pass: pass === true, evidence }; }
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const checks = [];
+  let benchmark = null;
+  let e2e = null;
+  let benchmarkChild = null;
+  let e2eChild = null;
+  let buildArtifacts = null;
+  let mcp = null;
+  const cleanup = [];
+  const scratch = mkdtempSync(join(tmpdir(), 'newtype-web-mv3-cross-pr-gate-'));
+
+  try {
+    const compiledPath = join(root, 'runtime', 'dist', 'src', 'index.js');
+    const builtManifestPath = join(root, 'runtime', 'dist', 'web-mv3-extension', 'manifest.json');
+    const requiredCompiledModules = [
+      'circle-to-ask.js', 'occlusion-placement.js', 'stale-cleanup.js', 'local-first-feedback-gate.js',
+      'circle-local-do.js', 'local-do-overlay.js', 'adaptive-local-do.js',
+    ];
+    const compileMissing = requiredCompiledModules.filter((name) => !existsSync(join(root, 'runtime', 'dist', 'src', 'web-mv3', name)));
+    const compiled = await import(pathToFileURL(compiledPath).href);
+    const gateModule = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'web-mv3', 'local-first-feedback-gate.js')).href);
+    const base = gitText(['merge-base', 'HEAD', 'origin/main']) || gitText(['rev-parse', 'origin/main']);
+    const head = gitText(['rev-parse', 'HEAD']);
+    const branch = gitText(['rev-parse', '--abbrev-ref', 'HEAD']);
+
+    const manifestExists = existsSync(builtManifestPath);
+    const manifestRaw = manifestExists ? JSON.parse(readFileSync(builtManifestPath, 'utf8')) : null;
+    const manifest = manifestExists && manifestRaw ? compiled.validateWebMv3Manifest(manifestRaw) : null;
+    const manifestFiles = manifest ? compiled.listWebMv3ManifestFiles(manifest) : [];
+    const missingManifestFiles = manifestFiles.filter((name) => !existsSync(join(root, 'runtime', 'dist', 'web-mv3-extension', name)));
+    buildArtifacts = {
+      manifestExists, manifestSha256: manifestExists ? sha256(readFileSync(builtManifestPath)) : null,
+      manifestFiles, missingManifestFiles, compileMissing,
+      hasStaleCleanupChunk: manifestFiles.includes('stale-cleanup.js'),
+      hasContentChunk: manifestFiles.includes('content.js'),
+    };
+    checks.push(check('build-artifacts', manifestExists && manifest !== null
+      && missingManifestFiles.length === 0 && compileMissing.length === 0
+      && buildArtifacts.hasStaleCleanupChunk && buildArtifacts.hasContentChunk, buildArtifacts));
+
+    // Real compiled McpServer registry: the top-level MCP surface is exactly four primitives.
+    const universal = [...compiled.UNIVERSAL_MCP_TOOL_NAMES];
+    const mcpServer = compiled.createNewtypeMcpServer(new compiled.NewtypeRuntime(), {});
+    const registered = Object.keys(mcpServer._registeredTools || {}).sort();
+    mcp = { universal: [...universal].sort(), registered, expected: EXPECTED_MCP };
+    checks.push(check('mcp-four-top-level-primitives',
+      universal.length === 4 && registered.length === 4
+      && JSON.stringify([...universal].sort()) === JSON.stringify(EXPECTED_MCP)
+      && JSON.stringify(registered) === JSON.stringify(EXPECTED_MCP)
+      && new Set(registered).size === 4, mcp));
+
+    // 60Hz one-frame default budget exported by the compiled runtime.
+    const budgetContract = gateModule.LOCAL_FIRST_FEEDBACK_BUDGETS;
+    const frameBudgetContract = EXPECTED_FRAME_BUDGET_MS;
+    const contractOk = budgetContract
+      && budgetContract.strokeStart.p95Ms === frameBudgetContract.strokeStart
+      && budgetContract.circleHitHighlight.p95Ms === frameBudgetContract.circleHitHighlight
+      && budgetContract.idiomorphInPlace.p95Ms === frameBudgetContract.idiomorphInPlace
+      && budgetContract.scrollClear.p95Ms === frameBudgetContract.scrollClear
+      && ['strokeStart', 'circleHitHighlight', 'idiomorphInPlace', 'scrollClear']
+        .every((name) => budgetContract[name].maxMs === EXPECTED_MAX_BUDGET_MS);
+    checks.push(check('60hz-frame-budget-contract', contractOk, { budgetContract, expected: frameBudgetContract }));
+
+    // Journey 1: 30-sample real Edge local-first feedback benchmark with built runtime modules.
+    benchmarkChild = runNode('local-first-latency', 'runtime/scripts/web-mv3-local-first-feedback-benchmark.mjs',
+      ['--samples', String(args.samples), '--warmup', String(args.warmup),
+        ...(args.browser ? ['--browser', args.browser] : [])], args.timeoutMs);
+    writeFileSync(join(scratch, 'benchmark.stdout.txt'), benchmarkChild.stdout, 'utf8');
+    checks.push(check('local-first-benchmark-process', benchmarkChild.status === 0 && !benchmarkChild.timedOut && !benchmarkChild.spawnError,
+      { exit: benchmarkChild.status, signal: benchmarkChild.signal, timedOut: benchmarkChild.timedOut, spawnError: benchmarkChild.spawnError, durationMs: benchmarkChild.durationMs }));
+    const benchRaw = lastLineWithPrefix(benchmarkChild.stdout, 'WEB_MV3_LOCAL_FIRST_FEEDBACK_RESULT=');
+    if (benchRaw) { try { benchmark = JSON.parse(benchRaw); } catch { /* malformed evidence is a failure below */ } }
+
+    // Journey 2: merged real-extension E2E covering circle-to-ask, zero-occlusion and stale cleanup.
+    e2eChild = runNode('web-mv3-circle-localdo', 'runtime/scripts/web-mv3-circle-localdo-e2e.mjs',
+      [...(args.browser ? ['--browser', args.browser] : []), '--timeout-ms', '120000'], args.timeoutMs);
+    writeFileSync(join(scratch, 'e2e.stdout.txt'), e2eChild.stdout, 'utf8');
+    checks.push(check('circle-to-ask-e2e-process', e2eChild.status === 0 && !e2eChild.timedOut && !e2eChild.spawnError,
+      { exit: e2eChild.status, signal: e2eChild.signal, timedOut: e2eChild.timedOut, spawnError: e2eChild.spawnError, durationMs: e2eChild.durationMs }));
+    const e2eRaw = lastLineWithPrefix(e2eChild.stdout, 'WEB_MV3_CIRCLE_LOCALDO_RESULT=');
+    if (e2eRaw) { try { e2e = JSON.parse(e2eRaw); } catch { /* malformed evidence is a failure below */ } }
+
+    checks.push(check('local-first-evidence', !!benchmark && benchmark.overall && benchmark.overall.pass === true
+      && benchmark.gate && benchmark.gate.pass === true, benchmark ? { protocol: benchmark.protocol, base: benchmark.base, head: benchmark.head, failures: benchmark.gate && benchmark.gate.failures } : null));
+    checks.push(check('e2e-evidence', !!e2e && e2e.ok === true, e2e ? { ok: e2e.ok, browserVersion: e2e.browserVersion, extensionId: e2e.extensionId } : null));
+
+    if (e2e && e2e.ok === true) {
+      const c2a = {
+        protocol: e2e.protocol && e2e.protocol.circleToAsk, status: e2e.observe && e2e.observe.status,
+        zeroLlmHit: e2e.hit && e2e.hit.zeroLlm === true, focusResolved: e2e.hit && e2e.hit.focusResolved === true,
+        observeFocusResolved: e2e.observe && e2e.observe.response && e2e.observe.response.focusResolved === true,
+        sameStep: e2e.localDo && e2e.localDo.sameStep === true, sameTextNode: e2e.localDo && e2e.localDo.sameTextNode === true,
+        focusPreserved: e2e.localDo && e2e.localDo.focusPreserved === true,
+        adaptiveUpdatedMinDeltaE: e2e.localDo && e2e.localDo.adaptive && e2e.localDo.adaptive.updatedMinDeltaE,
+        adaptiveUpdatedMinDeltaL: e2e.localDo && e2e.localDo.adaptive && e2e.localDo.adaptive.updatedMinDeltaL,
+        timings: e2e.timings || null,
+      };
+      c2a.pass = c2a.protocol === 'newtype.circle-to-ask.v1' && c2a.status === 'needs_model'
+        && c2a.zeroLlmHit && c2a.focusResolved && c2a.observeFocusResolved
+        && c2a.sameStep && c2a.sameTextNode && c2a.focusPreserved
+        && c2a.adaptiveUpdatedMinDeltaE >= 0.5 - 1e-9 && c2a.adaptiveUpdatedMinDeltaL >= 0.25 - 1e-9;
+      checks.push(check('circle-to-ask-integration', c2a.pass, c2a));
+
+      const z = e2e.zeroOcclusion || {};
+      const rendered = z.rendered || {};
+      const zeroOcclusionPass = z.protocol === 'newtype.web-mv3.zero-occlusion-placement.v1' && z.ok === true
+        && z.fitsViewport === true && z.overlapArea === 0 && z.targetOverlapArea === 0
+        && Array.isArray(z.overlaps) && z.overlaps.length === 0
+        && rendered.found === true && rendered.hasBox === true
+        && rendered.borderTopWidth === '0px' && rendered.borderRightWidth === '0px'
+        && rendered.borderLeftWidth === '0px' && rendered.borderBottomWidth === '1px'
+        && rendered.borderBottomStyle === 'solid' && rendered.borderRadius === '0px'
+        && rendered.boxShadow === 'none' && rendered.backgroundColor === 'rgba(0, 0, 0, 0)'
+        && rendered.backgroundImage === 'none' && rendered.outlineStyle === 'none' && rendered.outlineWidth === '0px'
+        && rendered.pointerEvents === 'none' && rendered.activeId === 'e2e-focus'
+        && rendered.selectionStart === 2 && rendered.selectionEnd === 5;
+      checks.push(check('zero-occlusion-placement', zeroOcclusionPass, {
+        protocol: z.protocol, ok: z.ok, strategy: z.strategy, edge: z.edge,
+        overlapArea: z.overlapArea, targetOverlapArea: z.targetOverlapArea, overlapCount: Array.isArray(z.overlaps) ? z.overlaps.length : null,
+        fitsViewport: z.fitsViewport, rendered: rendered,
+      }));
+
+      const s = e2e.staleCleanup || {};
+      const zeroResidualCount = sumAfterCounts(s);
+      const scroll = s.scroll || {};
+      const eventRows = [['blur', s.blur], ['visibility', s.visibility], ['resize', s.resize], ['contextSwitch', s.contextSwitch]];
+      const stalePass = s.residualNodes === 0 && zeroResidualCount === 0
+        && scroll.beforeCount === 3 && scroll.afterCount === 0 && scroll.scrollEvents >= 1
+        && scroll.latencyMs >= 0 && scroll.latencyMs < 16.7
+        && eventRows.every(([, row]) => row && row.before === 1 && row.after === 0 && row.elapsedMs >= 0 && row.elapsedMs < 16.7)
+        && s.blur && s.blur.activeId === 'e2e-focus' && s.blur.selectionStart === 2 && s.blur.selectionEnd === 5
+        && s.contextSwitch && s.contextSwitch.activeId === 'e2e-focus' && s.contextSwitch.selectionStart === 2 && s.contextSwitch.selectionEnd === 5;
+      checks.push(check('stale-cleanup-zero-residual', stalePass, {
+        zeroResidualCount, residualNodes: s.residualNodes, scroll, blur: s.blur, visibility: s.visibility,
+        resize: s.resize, contextSwitch: s.contextSwitch,
+      }));
+    } else {
+      checks.push(check('circle-to-ask-integration', false, null));
+      checks.push(check('zero-occlusion-placement', false, null));
+      checks.push(check('stale-cleanup-zero-residual', false, null));
+    }
+
+    if (benchmark && benchmark.gate) {
+      const actions = benchmark.gate.actions || {};
+      const recomputed = {};
+      let samplesConsistent = true;
+      for (const name of ['strokeStart', 'circleHitHighlight', 'idiomorphInPlace', 'scrollClear']) {
+        const raw = benchmark.measurements && benchmark.measurements.samples && benchmark.measurements.samples[name];
+        if (!Array.isArray(raw) || raw.length !== args.samples || raw.some((v) => !Number.isFinite(v) || v < 0)) { samplesConsistent = false; recomputed[name] = null; continue; }
+        const sorted = [...raw].sort((a, b) => a - b);
+        const p50 = round3(percentile(sorted, 0.5));
+        const p95 = round3(percentile(sorted, 0.95));
+        const max = round3(sorted[sorted.length - 1]);
+        recomputed[name] = { count: raw.length, p50Ms: p50, p95Ms: p95, maxMs: max };
+        if (actions[name].count !== raw.length || Math.abs(actions[name].p50Ms - p50) > 0.001
+          || Math.abs(actions[name].p95Ms - p95) > 0.001 || Math.abs(actions[name].maxMs - max) > 0.001) samplesConsistent = false;
+      }
+      const actionPass = ['strokeStart', 'circleHitHighlight', 'idiomorphInPlace', 'scrollClear'].every((name) => actions[name]
+        && actions[name].pass === true && actions[name].p95Ms <= EXPECTED_FRAME_BUDGET_MS[name]
+        && actions[name].maxMs <= EXPECTED_MAX_BUDGET_MS
+        && actions[name].budgetP95Ms === EXPECTED_FRAME_BUDGET_MS[name]
+        && actions[name].budgetMaxMs === EXPECTED_MAX_BUDGET_MS);
+      const framePass = samplesConsistent && actionPass && benchmark.gate.pass === true
+        && benchmark.warmup && benchmark.warmup.samples === args.warmup
+        && benchmark.samples && benchmark.samples.perAction === args.samples
+        && benchmark.base === base && benchmark.head === head;
+      checks.push(check('frame-budget-measurements', framePass, {
+        base, head, samplesPerAction: args.samples, warmupExcluded: args.warmup,
+        actions, recomputedFromRaw: recomputed, samplesConsistent,
+        rawSampleCounts: benchmark.measurements ? Object.fromEntries(Object.entries(benchmark.measurements.samples || {}).map(([k, v]) => [k, Array.isArray(v) ? v.length : null])) : null,
+      }));
+      checks.push(check('local-first-zero-ghosts', benchmark.structural && benchmark.structural.pass === true
+        && benchmark.structural.checks.scrollAllCleared === true && benchmark.structural.checks.scrollRemoved === true
+        && benchmark.structural.checks.noRemoteResources === true && benchmark.structural.checks.idiomSameElement === true
+        && benchmark.structural.checks.idiomSameTextNode === true, benchmark.structural));
+    } else {
+      checks.push(check('frame-budget-measurements', false, null));
+      checks.push(check('local-first-zero-ghosts', false, null));
+    }
+
+    const browser = benchmark && benchmark.browser;
+    const browserPass = !!browser && /^Edg\/159\./.test(browser.product || '') && browser.headless === true
+      && e2e && e2e.browserVersion === browser.product;
+    checks.push(check('real-edge-159-headless', browserPass, { benchmark: browser || null, e2eBrowserVersion: e2e && e2e.browserVersion }));
+    const provenancePass = !!benchmark && benchmark.base === base && benchmark.head === head;
+    checks.push(check('built-head-provenance', provenancePass, { base, head, branch }));
+
+    const failed = checks.filter((c) => c.pass !== true).map((c) => c.name);
+    const passed = failed.length === 0;
+    const gateSummary = {
+      protocol: GATE_PROTOCOL,
+      pass: passed,
+      generatedAt: new Date().toISOString(),
+      repo: { branch, base, head },
+      browser: { requested: args.browser || null, product: browser && browser.product, headless: browser && browser.headless,
+        viewport: browser ? { width: browser.pageWidth, height: browser.pageHeight, dpr: browser.dpr } : null,
+        e2eBrowserVersion: e2e && e2e.browserVersion },
+      checks: Object.fromEntries(checks.map((c) => [c.name, c.pass === true])),
+      evidence: Object.fromEntries(checks.map((c) => [c.name, c.evidence])),
+      latency: benchmark && benchmark.gate ? benchmark.gate.actions : null,
+      zeroResidual: e2e ? {
+        ghostCount: sumAfterCounts(e2e.staleCleanup), residualNodes: e2e.staleCleanup.residualNodes,
+        scrollAfter: e2e.staleCleanup.scroll.afterCount, blurAfter: e2e.staleCleanup.blur.after,
+        visibilityAfter: e2e.staleCleanup.visibility.after, resizeAfter: e2e.staleCleanup.resize.after,
+        contextSwitchAfter: e2e.staleCleanup.contextSwitch.after,
+        zeroOcclusionOverlapArea: e2e.zeroOcclusion.overlapArea,
+        zeroOcclusionTargetOverlapArea: e2e.zeroOcclusion.targetOverlapArea,
+      } : null,
+      artifacts: buildArtifacts,
+      children: {
+        benchmark: benchmarkChild ? { exit: benchmarkChild.status, durationMs: benchmarkChild.durationMs, stdoutSha256: sha256(Buffer.from(benchmarkChild.stdout, 'utf8')) } : null,
+        e2e: e2eChild ? { exit: e2eChild.status, durationMs: e2eChild.durationMs, stdoutSha256: sha256(Buffer.from(e2eChild.stdout, 'utf8')) } : null,
+      },
+      failures: failed,
+    };
+    if (args.verbose) {
+      console.log('benchmark tail: ' + excerpt(benchmarkChild && benchmarkChild.stderr) + excerpt(benchmarkChild && benchmarkChild.stdout));
+      console.log('e2e tail: ' + excerpt(e2eChild && e2eChild.stderr) + excerpt(e2eChild && e2eChild.stdout));
+    }
+    console.log('cross-PR Web MV3 integration gate (' + GATE_PROTOCOL + ')');
+    console.log('base=' + base + ' head=' + head);
+    console.log('action                 n    p50 ms   p95 ms   max ms   p95/max budget   pass');
+    const latencyRows = benchmark && benchmark.gate ? benchmark.gate.actions : null;
+    for (const name of ['strokeStart', 'circleHitHighlight', 'idiomorphInPlace', 'scrollClear']) {
+      const row = latencyRows ? latencyRows[name] : null;
+      console.log((row ? name : name).padEnd(22) + ' ' + (row ? String(row.count).padStart(3) : '  -') + ' ' + (row ? String(row.p50Ms).padStart(8) : '       -') + ' ' + (row ? String(row.p95Ms).padStart(8) : '       -') + ' ' + (row ? String(row.maxMs).padStart(8) : '       -') + '   ' + (row ? row.budgetP95Ms + '/' + row.budgetMaxMs : '-') + '         ' + (row && row.pass ? 'PASS' : 'FAIL'));
+    }
+    console.log('zero-ghost-count=' + (e2e ? sumAfterCounts(e2e.staleCleanup) : 'n/a') + ' zero-occlusion-overlap-area=' + (e2e ? e2e.zeroOcclusion.overlapArea : 'n/a') +
+      ' zero-occlusion-target-overlap-area=' + (e2e ? e2e.zeroOcclusion.targetOverlapArea : 'n/a'));
+    for (const c of checks) console.log((c.pass ? 'PASS ' : 'FAIL ') + c.name);
+    console.log('LOCAL_FIRST_FEEDBACK_GATE=' + (benchmark ? (benchmark.gate.pass ? 'PASS' : 'FAIL') : 'n/a'));
+    console.log('MCP_PRIMITIVES=' + (mcp ? mcp.registered.join(',') : 'n/a'));
+    console.log('WEB_MV3_CROSS_PR_GATE_RESULT=' + JSON.stringify(gateSummary));
+    if (args.jsonOut) {
+      const outPath = resolve(args.jsonOut);
+      writeFileSync(outPath, JSON.stringify(gateSummary, null, 2) + '\n', 'utf8');
+      console.log('json-out=' + outPath);
+    }
+    process.exitCode = passed ? 0 : 1;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+main().catch((error) => {
+  console.error('WEB_MV3_CROSS_PR_GATE_FAILED: ' + (error && error.stack ? error.stack : String(error)));
+  process.exitCode = 1;
+});
