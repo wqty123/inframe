@@ -1,0 +1,735 @@
+#!/usr/bin/env node
+/**
+ * Real headless Edge E2E for the #374 canvas->MV3 DOM->circle hit->localDo loop.
+ *
+ * Flow: freehand pointer circle on an L1-style overlay canvas in a real page ->
+ * unpacked web-mv3 extension DOM snapshot -> zero-LLM circle-hit-test over the
+ * snapshot's clipped DOM boxes -> localDo annotation protocol -> Idiomorph
+ * in-place overlay update while a focused input keeps its focus + selection.
+ *
+ * It launches Edge with --headless=new and a fresh temporary --user-data-dir; the
+ * browser process tree, temp profile and local servers are torn down in finally.
+ *
+ * Usage (repo root): npm run build && npm run web-mv3:build && node runtime/scripts/web-mv3-circle-localdo-e2e.mjs
+ */
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..', '..');
+const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+function usage() {
+  console.log('Usage: node runtime/scripts/web-mv3-circle-localdo-e2e.mjs [--browser <path>] [--extension <dir>] [--timeout-ms <n>] [--keep-temp]');
+}
+
+function parseArgs(argv) {
+  const args = { timeoutMs: 45000, keepTemp: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--help' || a === '-h') { usage(); process.exit(0); }
+    if (a === '--browser') args.browser = argv[++i] || '';
+    else if (a.startsWith('--browser=')) args.browser = a.slice(10);
+    else if (a === '--extension') args.extension = argv[++i] || '';
+    else if (a.startsWith('--extension=')) args.extension = a.slice(12);
+    else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
+    else if (a.startsWith('--timeout-ms=')) args.timeoutMs = Number(a.slice(13));
+    else if (a === '--keep-temp') args.keepTemp = true;
+    else throw new Error('unknown argument: ' + a);
+  }
+  if (!Number.isFinite(args.timeoutMs) || args.timeoutMs < 1000) throw new Error('invalid --timeout-ms');
+  return args;
+}
+
+function firstExisting(candidates) {
+  for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
+  return '';
+}
+
+function resolveBrowser(explicit) {
+  if (explicit) {
+    if (!existsSync(explicit)) throw new Error('browser not found: ' + explicit);
+    return explicit;
+  }
+  const hit = firstExisting([
+    process.env.WEB_MV3_E2E_BROWSER,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  ]);
+  if (!hit) throw new Error('no Edge/Chrome browser found (use --browser <path>)');
+  return hit;
+}
+
+
+function fixtureHtml() {
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head><meta charset="utf-8"><title>Newtype MV3 Circle LocalDo E2E</title>',
+    '<style>',
+    '  html,body{margin:0;padding:0;font-family:Arial,sans-serif;color:#0f172a}',
+    '  #e2e-content{padding:24px 160px}',
+    '  #e2e-heading{display:inline-block;margin:0;font-size:22px;line-height:30px}',
+    '  #nt-circle-target{display:inline-block;width:320px;margin-top:240px;padding:8px 12px;font-size:18px;line-height:26px;border:1px solid #c7d2fe;background:#eef2ff}',
+    '  #e2e-focus{display:block;width:260px;margin-top:48px;font-size:16px}',
+    '  #newtype-l1-overlay{position:fixed;inset:0;pointer-events:none;z-index:2147483640}',
+    '  #newtype-circle-canvas{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:auto;cursor:crosshair;z-index:2147483641}',
+    '  #newtype-l1-local-do-root{position:fixed;inset:0;z-index:2147483642}',
+    '  .newtype-local-do-step{font:600 14px/1.4 Arial,sans-serif;color:#0f172a;background:#fff;border:2px solid #2563eb;border-radius:6px;padding:5px 8px;box-shadow:0 2px 8px rgba(15,23,42,.2)}',
+    '</style></head>',
+    '<body>',
+    '<div id="e2e-content">',
+    '  <h1 id="e2e-heading">Newtype Circle Hit E2E</h1>',
+    '  <p id="nt-circle-target">Circle target DOM text block for hit testing.</p>',
+    '  <input id="e2e-focus" value="focus probe value">',
+    '</div>',
+    '<div id="newtype-l1-overlay" aria-hidden="true">',
+    '  <canvas id="newtype-circle-canvas"></canvas>',
+    '  <div id="newtype-l1-local-do-root"></div>',
+    '</div>',
+    '<script type="importmap">{"imports":{"idiomorph":"/__vendor__/idiomorph.esm.js"}}</script>',
+    '<script type="module">',
+    "import { morphLocalDoOverlay } from '/__runtime__/web-mv3/local-do-overlay.js';",
+    'window.__ntLocalDoMorph = morphLocalDoOverlay;',
+    'window.__ntLocalDoReady = true;',
+    '</script>',
+    '<script>',
+    '(() => {',
+    "  const canvas = document.getElementById('newtype-circle-canvas');",
+    "  const ctx = canvas.getContext('2d');",
+    '  function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }',
+    '  resize(); window.addEventListener(\'resize\', resize);',
+    '  let drawing = false; let points = []; let eventCount = 0; let trusted = true;',
+    "  const mark = (event) => { if (event.isTrusted !== true) trusted = false; eventCount += 1; };",
+    "  const pointOf = (event) => ({ x: event.clientX, y: event.clientY });",
+    '  const draw = () => { ctx.clearRect(0,0,canvas.width,canvas.height); if (points.length < 2) return;',
+    "    ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y); for (const p of points) ctx.lineTo(p.x, p.y);",
+    "    ctx.strokeStyle = '#2563eb'; ctx.lineWidth = 2.5; ctx.stroke(); };",
+    "  canvas.addEventListener('pointerdown', (event) => { mark(event); if (event.button !== 0) return;",
+    "    drawing = true; points = [pointOf(event)]; canvas.setPointerCapture(event.pointerId); event.preventDefault(); draw(); });",
+    "  canvas.addEventListener('pointermove', (event) => { mark(event); if (!drawing) return; points.push(pointOf(event)); draw(); });",
+    "  const finish = (event) => { mark(event); if (!drawing) return; drawing = false;",
+    "    points.push(pointOf(event)); window.__ntCircleStroke = points.map((p) => ({ x: p.x, y: p.y }));",
+    "    window.__ntCirclePointerInfo = { isTrusted: trusted, eventCount, pointerType: event.pointerType || null }; draw(); };",
+    "  canvas.addEventListener('pointerup', finish); canvas.addEventListener('pointercancel', finish);",
+    '  window.__ntCircleReady = true;',
+    '})();',
+    '</script>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+function encodeWsFrame(opcode, payload) {
+  const length = payload.length;
+  let header;
+  if (length < 126) {
+    header = Buffer.from([0x80 | opcode, length]);
+  } else if (length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(length), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+/** Minimal loopback WebSocket server (text frames, ping/pong, close). */
+function createWsBridgeServer() {
+  const records = [];
+  const sockets = new Set();
+  const server = http.createServer((_req, res) => {
+    res.writeHead(426, { 'content-type': 'text/plain' });
+    res.end('WebSocket upgrade required');
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url !== '/bridge' || !req.headers['sec-websocket-key']) { socket.destroy(); return; }
+    const accept = createHash('sha1')
+      .update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    sockets.add(socket);
+    const state = { buffer: Buffer.alloc(0), fragments: [], fragOpcode: null };
+    const consume = () => {
+      for (;;) {
+        const buf = state.buffer;
+        if (buf.length < 2) return;
+        const b1 = buf[0];
+        const b2 = buf[1];
+        let length = b2 & 0x7f;
+        let pos = 2;
+        if (length === 126) {
+          if (buf.length < 4) return;
+          length = buf.readUInt16BE(2);
+          pos = 4;
+        } else if (length === 127) {
+          if (buf.length < 10) return;
+          const big = buf.readBigUInt64BE(2);
+          if (big > 16n * 1024n * 1024n) { socket.destroy(); return; }
+          length = Number(big);
+          pos = 10;
+        }
+        const masked = (b2 & 0x80) !== 0;
+        let mask = null;
+        if (masked) {
+          if (buf.length < pos + 4) return;
+          mask = buf.subarray(pos, pos + 4);
+          pos += 4;
+        }
+        if (buf.length < pos + length) return;
+        const payload = Buffer.from(buf.subarray(pos, pos + length));
+        state.buffer = buf.subarray(pos + length);
+        if (masked) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+        const opcode = b1 & 0x0f;
+        const fin = (b1 & 0x80) !== 0;
+        if (opcode === 0x8) { try { socket.end(); } catch { /* ignore */ } return; }
+        if (opcode === 0x9) { try { socket.write(encodeWsFrame(0xa, payload)); } catch { /* ignore */ } continue; }
+        if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
+          if (opcode !== 0x0) { state.fragments = []; state.fragOpcode = opcode; }
+          state.fragments.push(payload);
+          if (fin) {
+            const whole = Buffer.concat(state.fragments);
+            const kind = state.fragOpcode;
+            state.fragments = [];
+            state.fragOpcode = null;
+            if (kind === 0x1) {
+              const text = whole.toString('utf8');
+              let parsed = null;
+              try { parsed = JSON.parse(text); } catch { /* keep raw */ }
+              records.push({ at: Date.now(), text, json: parsed });
+            }
+          }
+        }
+      }
+    };
+    socket.on('data', (chunk) => {
+      state.buffer = Buffer.concat([state.buffer, chunk]);
+      try { consume(); } catch { try { socket.destroy(); } catch { /* ignore */ } }
+    });
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => sockets.delete(socket));
+    if (head && head.length) { state.buffer = Buffer.concat([state.buffer, head]); consume(); }
+  });
+
+  return {
+    records,
+    get socketCount() { return sockets.size; },
+    async listen() {
+      await new Promise((resolveListen, rejectListen) => {
+        server.once('error', rejectListen);
+        server.listen(0, '127.0.0.1', resolveListen);
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('WS server did not bind');
+      this.port = address.port;
+      return this.port;
+    },
+    url() { return 'ws://127.0.0.1:' + this.port + '/bridge'; },
+    sendJson(value) {
+      const frame = encodeWsFrame(0x1, Buffer.from(JSON.stringify(value), 'utf8'));
+      let sent = 0;
+      for (const socket of sockets) { try { socket.write(frame); sent += 1; } catch { /* ignore */ } }
+      return sent;
+    },
+    async close() {
+      for (const socket of sockets) { try { socket.destroy(); } catch { /* ignore */ } }
+      await new Promise((resolveClose) => {
+        const timer = setTimeout(resolveClose, 1500);
+        server.close(() => { clearTimeout(timer); resolveClose(); });
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      });
+    },
+  };
+}
+
+class CdpClient {
+  constructor(wsUrl) { this.wsUrl = wsUrl; this.ws = null; this.nextId = 0; this.pending = new Map(); }
+  async connect(timeoutMs = 5000) {
+    const ws = new WebSocket(this.wsUrl);
+    this.ws = ws;
+    await new Promise((resolveOpen, rejectOpen) => {
+      const timer = setTimeout(() => rejectOpen(new Error('CDP websocket open timeout')), timeoutMs);
+      ws.onopen = () => { clearTimeout(timer); resolveOpen(); };
+      ws.onerror = () => { clearTimeout(timer); rejectOpen(new Error('CDP websocket error')); };
+    });
+    ws.onmessage = (event) => {
+      let message;
+      try { message = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8')); }
+      catch { return; }
+      if (typeof message.id !== 'number') return;
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      if (message.error) pending.reject(new Error('CDP ' + pending.method + ' error: ' + JSON.stringify(message.error)));
+      else pending.resolve(message.result);
+    };
+    ws.onclose = () => {
+      for (const pending of this.pending.values()) pending.reject(new Error('CDP socket closed before ' + pending.method));
+      this.pending.clear();
+    };
+  }
+  send(method, params = {}, timeoutMs = 8000) {
+    const id = ++this.nextId;
+    return new Promise((resolveSend, rejectSend) => {
+      const timer = setTimeout(() => { this.pending.delete(id); rejectSend(new Error('CDP ' + method + ' timed out')); }, timeoutMs);
+      this.pending.set(id, {
+        method,
+        resolve: (value) => { clearTimeout(timer); resolveSend(value); },
+        reject: (error) => { clearTimeout(timer); rejectSend(error); },
+      });
+      try { this.ws.send(JSON.stringify({ id, method, params })); }
+      catch (error) { clearTimeout(timer); this.pending.delete(id); rejectSend(error); }
+    });
+  }
+  close() { try { this.ws && this.ws.close(); } catch { /* ignore */ } }
+}
+
+async function fetchTargets(debugPort) {
+  try {
+    const response = await fetch('http://127.0.0.1:' + debugPort + '/json/list');
+    if (!response.ok) return [];
+    return await response.json();
+  } catch { return []; }
+}
+
+async function waitFor(predicate, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  for (;;) {
+    try {
+      const value = await predicate();
+      if (value) return value;
+    } catch (error) { lastError = error; }
+    if (Date.now() >= deadline) throw new Error('timeout waiting for ' + label + (lastError ? ' (' + lastError.message + ')' : ''));
+    await sleep(100);
+  }
+}
+
+async function waitForTarget(debugPort, predicate, timeoutMs, label) {
+  let last = [];
+  try {
+    return await waitFor(async () => {
+      last = await fetchTargets(debugPort);
+      return last.find(predicate) || null;
+    }, timeoutMs, label);
+  } catch (error) {
+    error.message += '; targets=' + JSON.stringify(last.map((t) => ({ type: t.type, url: t.url })));
+    throw error;
+  }
+}
+
+async function waitForRecord(records, fromIndex, predicate, timeoutMs, label) {
+  try {
+    return await waitFor(() => records.slice(fromIndex).find(predicate) || null, timeoutMs, label);
+  } catch (error) {
+    const seen = records.slice(fromIndex).map((r) => r.json ? (r.json.type || 'no-type') + ':' + ((r.json.message && r.json.message.kind) || (r.json.result && r.json.result.kind) || '') : 'raw');
+    error.message += '; observed=' + JSON.stringify(seen);
+    throw error;
+  }
+}
+
+function check(condition, message) {
+  if (!condition) throw new Error('assertion failed: ' + message);
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error && error.code === 'EPERM'; }
+}
+
+
+function pageProbeBefore() {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  const step = root.querySelector('[data-local-do-step-id=circle-note-1]');
+  const textEl = step ? step.querySelector('.newtype-local-do-text') : null;
+  const focus = document.getElementById('e2e-focus');
+  focus.focus({ preventScroll: true });
+  focus.setSelectionRange(2, 5);
+  const rect = step ? step.getBoundingClientRect() : null;
+  window.__ntOverlayProbe = {
+    root, step, textNode: textEl ? textEl.firstChild : null,
+    rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+  };
+  window.__ntMutations = [];
+  if (window.__ntObserver) window.__ntObserver.disconnect();
+  window.__ntObserver = new MutationObserver((records) => {
+    for (const m of records) {
+      window.__ntMutations.push({
+        type: m.type, added: m.addedNodes.length, removed: m.removedNodes.length,
+        attribute: m.attributeName || null,
+      });
+    }
+  });
+  window.__ntObserver.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+  return JSON.stringify({
+    stepFound: !!step, textNodeFound: !!(textEl && textEl.firstChild),
+    text: textEl ? textEl.textContent : null,
+    activeId: document.activeElement && document.activeElement.id,
+    selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,
+    stepRect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+    targetObjectId: step ? step.getAttribute('data-local-do-target-object-id') : null,
+  });
+}
+
+function pageProbeAfter() {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  const step = root.querySelector('[data-local-do-step-id=circle-note-1]');
+  const textEl = step ? step.querySelector('.newtype-local-do-text') : null;
+  const focus = document.getElementById('e2e-focus');
+  const rect = step ? step.getBoundingClientRect() : null;
+  return JSON.stringify({
+    activeId: document.activeElement && document.activeElement.id,
+    selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,
+    sameRoot: root === window.__ntOverlayProbe.root,
+    sameStep: step === window.__ntOverlayProbe.step,
+    sameTextNode: !!(textEl && textEl.firstChild === window.__ntOverlayProbe.textNode),
+    text: textEl ? textEl.textContent : null,
+    stepConnected: !!(step && step.isConnected),
+    stepRect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+    mutations: window.__ntMutations,
+  });
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const extensionDir = resolve(args.extension || join(root, 'runtime', 'dist', 'web-mv3-extension'));
+  const browserPath = resolveBrowser(args.browser);
+  check(existsSync(join(extensionDir, 'manifest.json')), 'built extension manifest missing at ' + extensionDir);
+  const manifest = JSON.parse(readFileSync(join(extensionDir, 'manifest.json'), 'utf8'));
+  const swFile = manifest.background && manifest.background.service_worker;
+  check(typeof swFile === 'string' && swFile.length > 0, 'manifest background.service_worker missing');
+  check(manifest.manifest_version === 3, 'manifest must be MV3');
+
+  const runtime = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'web-mv3', 'index.js')).href);
+  const localDo = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'local-do-steps.js')).href);
+  const {
+    WebMv3Bridge, validateWebMv3Manifest, listWebMv3ManifestFiles, webBlockNodeId,
+    webMv3CircleHitCandidates, hitTestWebMv3Circle, circleHitToLocalDoAnnotationStep,
+    webMv3CircleLocalDoProtocol, WEB_MV3_CIRCLE_HIT_SOURCE,
+  } = runtime;
+  const { validateLocalDoProtocol, applyLocalDoProtocol } = localDo;
+  const validatedManifest = validateWebMv3Manifest(manifest);
+  for (const file of listWebMv3ManifestFiles(validatedManifest)) check(existsSync(join(extensionDir, file)), 'extension missing referenced file: ' + file);
+
+  const pageHtml = fixtureHtml();
+  const pageRequestTimes = [];
+  const httpServer = http.createServer((req, res) => {
+    const pathName = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (pathName === '/' || pathName === '/e2e') {
+      pageRequestTimes.push(Date.now());
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(pageHtml);
+      return;
+    }
+    let file = null;
+    if (pathName === '/__vendor__/idiomorph.esm.js') {
+      file = join(root, 'node_modules', 'idiomorph', 'dist', 'idiomorph.esm.js');
+    } else if (pathName.startsWith('/__runtime__/')) {
+      const rel = decodeURIComponent(pathName.slice('/__runtime__/'.length));
+      if (rel.includes('..') || rel.startsWith('/')) { res.writeHead(404); res.end('bad path'); return; }
+      file = join(root, 'runtime', 'dist', 'src', rel);
+    }
+    if (file !== null && existsSync(file)) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(readFileSync(file));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+  });
+  await new Promise((resolveListen, rejectListen) => {
+    httpServer.once('error', rejectListen);
+    httpServer.listen(0, '127.0.0.1', resolveListen);
+  });
+  const httpPort = httpServer.address().port;
+  const pageUrl = 'http://127.0.0.1:' + httpPort + '/e2e';
+  const wsBridge = createWsBridgeServer();
+  await wsBridge.listen();
+  const bridgeUrl = wsBridge.url();
+
+  const profileDir = mkdtempSync(join(tmpdir(), 'newtype-web-mv3-circle-e2e-'));
+  const browserArgs = [
+    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
+    '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
+    '--no-pings', '--remote-allow-origins=*', '--user-data-dir=' + profileDir, '--remote-debugging-port=0',
+    '--disable-extensions-except=' + extensionDir, '--load-extension=' + extensionDir,
+    '--window-size=1280,800', pageUrl,
+  ];
+  let browser = null;
+  let browserStderr = '';
+  let debugPort = 0;
+  const cdpClients = [];
+  let summary = null;
+  let failure = null;
+  let cleanup = null;
+
+  try {
+    browser = spawn(browserPath, browserArgs, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    browser.stderr.on('data', (chunk) => { browserStderr += chunk.toString(); if (browserStderr.length > 16000) browserStderr = browserStderr.slice(-16000); });
+    const portFile = join(profileDir, 'DevToolsActivePort');
+    await waitFor(() => {
+      if (browser.exitCode !== null) throw new Error('browser exited unexpectedly (code ' + browser.exitCode + '): ' + browserStderr.slice(-1000));
+      if (!existsSync(portFile)) return false;
+      const lines = readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+      if (lines.length < 2 || !/^[0-9]+$/.test(lines[0])) return false;
+      debugPort = Number(lines[0]);
+      return true;
+    }, args.timeoutMs, 'DevToolsActivePort');
+
+    await waitForTarget(debugPort, (t) => t.type === 'page' && typeof t.url === 'string'
+      && t.url.startsWith('http://127.0.0.1:' + httpPort), args.timeoutMs, 'created fixture page target');
+    const swTarget = await waitForTarget(debugPort, (t) => t.type === 'service_worker' && typeof t.url === 'string'
+      && t.url.endsWith('/' + swFile), 15000, 'MV3 service_worker target ' + swFile);
+    const extensionId = /^chrome-extension:\/\/([^/]+)\//.exec(swTarget.url)?.[1] || null;
+    check(extensionId, 'could not parse extension id from ' + swTarget.url);
+
+    const swCdp = new CdpClient(swTarget.webSocketDebuggerUrl);
+    await swCdp.connect();
+    cdpClients.push(swCdp);
+    await waitFor(async () => {
+      const ready = await swCdp.send('Runtime.evaluate', {
+        expression: 'typeof chrome === "object" && !!(chrome && chrome.runtime && chrome.runtime.id)',
+        returnByValue: true,
+      });
+      return !!(ready.result && ready.result.value === true);
+    }, 15000, 'chrome APIs in MV3 service-worker context');
+    const setStorage = await swCdp.send('Runtime.evaluate', {
+      expression: '(async () => { await new Promise((resolve, reject) => { chrome.storage.local.set({ newtypeWebMv3BridgeUrl: ' + JSON.stringify(bridgeUrl) + ' }, () => { if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve(); }); }); '
+        + 'const stored = await chrome.storage.local.get("newtypeWebMv3BridgeUrl"); '
+        + 'return { id: chrome.runtime.id, bridgeUrl: stored.newtypeWebMv3BridgeUrl }; })()',
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (setStorage.exceptionDetails) throw new Error('chrome.storage.local.set failed: ' + JSON.stringify(setStorage.exceptionDetails));
+    const stored = setStorage.result && setStorage.result.value;
+    check(stored && stored.bridgeUrl === bridgeUrl, 'storage write did not stick: ' + JSON.stringify(stored));
+    await sleep(120);
+    await swCdp.send('Runtime.evaluate', {
+      expression: 'setTimeout(() => chrome.runtime.reload(), 80); "reload-scheduled"', returnByValue: true,
+    });
+    swCdp.close();
+
+    const hello = await waitForRecord(wsBridge.records, 0,
+      (r) => r.json && r.json.type === 'newtype-web-mv3:hello', args.timeoutMs, 'bridge hello frame after extension reload');
+    check(hello.json.protocol === 'newtype.web-mv3' && hello.json.version === 1, 'unexpected bridge hello: ' + hello.text);
+
+    const pageAfter = await waitForTarget(debugPort, (t) => t.type === 'page' && t.url === pageUrl, 10000, 'fixture page after reload');
+    const pageCdp = new CdpClient(pageAfter.webSocketDebuggerUrl);
+    await pageCdp.connect();
+    cdpClients.push(pageCdp);
+
+    const evaluate = async (expression, awaitPromise = false) => {
+      const result = await pageCdp.send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true });
+      if (result.exceptionDetails) throw new Error('page evaluation failed: ' + JSON.stringify(result.exceptionDetails));
+      return result.result ? result.result.value : undefined;
+    };
+
+    await pageCdp.send('Page.reload', { ignoreCache: true });
+
+    const snapshotIndex = wsBridge.records.length;
+    const snapshotRecord = await waitForRecord(wsBridge.records, snapshotIndex,
+      (r) => r.json && r.json.type === 'newtype-web-mv3:data' && r.json.message && r.json.message.kind === 'snapshot',
+      args.timeoutMs, 'WebPageSnapshot frame after page reload');
+    const snapshot = snapshotRecord.json.message;
+    check(snapshot.protocol === 'newtype.web-mv3' && snapshot.version === 1, 'bad snapshot protocol');
+    check(snapshot.url === pageUrl, 'snapshot url mismatch: ' + snapshot.url);
+    check(snapshot.title === 'Newtype MV3 Circle LocalDo E2E', 'snapshot title mismatch: ' + snapshot.title);
+
+    await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && window.__ntCircleReady === true')) === true,
+      args.timeoutMs, 'page localDo overlay module and circle canvas ready');
+
+    const targetBlock = snapshot.blocks.find((b) => b.selector === '#nt-circle-target');
+    check(targetBlock && targetBlock.text === 'Circle target DOM text block for hit testing.', 'real DOM circle target block missing: '
+      + JSON.stringify(snapshot.blocks.map((b) => ({ selector: b.selector, text: b.text }))));
+    check(targetBlock.visible === true, 'circle target must be visible');
+    const targetId = webBlockNodeId(snapshot.documentKey, targetBlock.ref);
+    const candidates = webMv3CircleHitCandidates(snapshot);
+    const targetCandidate = candidates.find((c) => c.id === targetId);
+    check(targetCandidate, 'target block did not become a circle candidate');
+    assert.equal(targetCandidate.source, WEB_MV3_CIRCLE_HIT_SOURCE);
+    assert.equal(targetCandidate.label, 'Circle target DOM text block for hit testing.');
+
+    const layout = { hwnd: 4242, clientWidth: snapshot.viewport.width, clientHeight: snapshot.viewport.height };
+    const bridge = new WebMv3Bridge({ layout });
+    const ingestStarted = performance.now();
+    const update = bridge.ingest(snapshot);
+    const bridgeIngestMs = performance.now() - ingestStarted;
+    check(update.nodes.length >= snapshot.blocks.length, 'LivingNode projection dropped blocks');
+
+    const box = targetCandidate.box;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const rx = box.width / 2 + 24;
+    const ry = box.height / 2 + 22;
+    const strokePoints = [];
+    for (let i = 0; i < 28; i += 1) {
+      const angle = -Math.PI / 2 + (i * 2 * Math.PI) / 28;
+      const wobble = 1 + 0.035 * Math.sin(i * 2.7);
+      strokePoints.push({ x: cx + Math.cos(angle) * rx * wobble, y: cy + Math.sin(angle) * ry * wobble });
+    }
+    strokePoints.push({ ...strokePoints[0] });
+
+    const first = strokePoints[0];
+    await pageCdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: first.x, y: first.y, button: 'none', buttons: 0 });
+    await pageCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: first.x, y: first.y, button: 'left', buttons: 1, clickCount: 1 });
+    for (const point of strokePoints.slice(1, -1)) {
+      await pageCdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y, button: 'left', buttons: 1 });
+    }
+    const last = strokePoints[strokePoints.length - 1];
+    await pageCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: last.x, y: last.y, button: 'left', buttons: 0, clickCount: 1 });
+    const pointerUpAt = Date.now();
+
+    const rawStroke = await evaluate('JSON.stringify({ stroke: window.__ntCircleStroke || null, info: window.__ntCirclePointerInfo || null })');
+    const parsedStroke = JSON.parse(rawStroke);
+    const stroke = parsedStroke.stroke;
+    const pointerInfo = parsedStroke.info;
+    check(Array.isArray(stroke) && stroke.length >= 8, 'freehand pointer stroke was not recorded: ' + JSON.stringify(parsedStroke));
+    check(pointerInfo && pointerInfo.isTrusted === true, 'circle stroke must come from trusted pointer events: ' + JSON.stringify(pointerInfo));
+    check(pointerInfo.eventCount >= 10, 'pointer event count too small: ' + JSON.stringify(pointerInfo));
+
+    const hitStarted = performance.now();
+    const hitResult = hitTestWebMv3Circle(snapshot, stroke, { hwnd: 4242 });
+    const hitTestMs = performance.now() - hitStarted;
+    const pointerUpToHitMs = Date.now() - pointerUpAt;
+    const theHit = hitResult.selected;
+    check(theHit, 'circle hit-test found no structured DOM hit: ' + JSON.stringify(hitResult));
+    assert.equal(theHit.reference.id, targetId, 'hit selected the wrong DOM node: ' + JSON.stringify(theHit.reference));
+    assert.equal(theHit.reference.source, WEB_MV3_CIRCLE_HIT_SOURCE);
+    check(theHit.contextSlice.label.includes('Circle target DOM text block'), 'hit label must be the real DOM text block');
+    assert.equal(hitResult.fallback, null);
+    check(hitResult.hits.length >= 1);
+    check(hitTestMs < 25, 'zero-LLM hit test should stay sub-frame: ' + hitTestMs.toFixed(2) + 'ms');
+    check(theHit.score > 0.75, 'circle must fully contain the DOM box: score=' + theHit.score);
+
+    const annotationText = 'Circle hit: ' + theHit.contextSlice.label;
+    const annotationStep = circleHitToLocalDoAnnotationStep(theHit, {
+      stepId: 'circle-note-1', text: annotationText, interactive: false,
+    });
+    assert.equal(annotationStep.targetObjectId, targetId);
+    const protocol1 = validateLocalDoProtocol(webMv3CircleLocalDoProtocol(annotationStep));
+    assert.equal(protocol1.ok, true);
+    if (!protocol1.ok) throw new Error('localDo protocol invalid: ' + JSON.stringify(protocol1.issues));
+    const state1 = applyLocalDoProtocol(undefined, protocol1.value);
+
+    const morph1Started = performance.now();
+    const stats1 = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), ' + JSON.stringify(state1.steps) + ')');
+    const morph1Ms = performance.now() - morph1Started;
+    check(stats1 && stats1.added > 0, 'first localDo overlay update should add nodes: ' + JSON.stringify(stats1));
+
+    const probeBeforeRaw = await evaluate('(' + pageProbeBefore.toString() + ')()');
+    const probeBefore = JSON.parse(probeBeforeRaw);
+    check(probeBefore.stepFound && probeBefore.textNodeFound, 'first localDo overlay step missing: ' + probeBeforeRaw);
+    assert.equal(probeBefore.text, annotationText);
+    assert.equal(probeBefore.activeId, 'e2e-focus');
+    assert.equal(probeBefore.selectionStart, 2);
+    assert.equal(probeBefore.selectionEnd, 5);
+    assert.equal(probeBefore.targetObjectId, targetId);
+
+    const updatedText = 'Circle hit: ' + theHit.contextSlice.label + ' — localDo append updated in place';
+    const updatedStep = { ...annotationStep, text: updatedText };
+    const incomingProtocol = validateLocalDoProtocol({
+      protocol: 'newtype.local-do.v1', mode: 'append', playback: 'immediate', steps: [updatedStep],
+    });
+    assert.equal(incomingProtocol.ok, true);
+    if (!incomingProtocol.ok) throw new Error('append localDo protocol invalid');
+    const state2 = applyLocalDoProtocol(state1, incomingProtocol.value);
+    check(state2.steps.length === 1 && state2.steps[0].text === updatedText, 'append localDo must replace the same stepId in place');
+
+    const morph2Started = performance.now();
+    const stats2 = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), ' + JSON.stringify(state2.steps) + ')');
+    const morph2Ms = performance.now() - morph2Started;
+    await sleep(80);
+
+    const afterRaw = await evaluate('(' + pageProbeAfter.toString() + ')()');
+    const after = JSON.parse(afterRaw);
+    assert.equal(after.activeId, 'e2e-focus', 'page input focus must survive the localDo overlay update');
+    assert.equal(after.selectionStart, 2, 'selection start must survive the localDo overlay update');
+    assert.equal(after.selectionEnd, 5, 'selection end must survive the localDo overlay update');
+    assert.equal(after.sameRoot, true);
+    assert.equal(after.sameStep, true, 'Idiomorph must reuse the existing overlay step element');
+    assert.equal(after.sameTextNode, true, 'Idiomorph must mutate the existing text node instead of replacing it');
+    assert.equal(after.stepConnected, true);
+    assert.equal(after.text, updatedText);
+    assert.equal(stats2.removed, 0, 'in-place text update must remove no overlay nodes: ' + JSON.stringify(stats2));
+    assert.equal(stats2.added, 0, 'in-place text update must add no overlay nodes: ' + JSON.stringify(stats2));
+    assert.equal(stats2.morphed > 0, true);
+    assert.ok(after.mutations.some((m) => m.type === 'characterData'), 'expected a characterData mutation: ' + JSON.stringify(after.mutations));
+    assert.ok(after.mutations.every((m) => m.removed === 0), 'no overlay nodes should be removed: ' + JSON.stringify(after.mutations));
+    assert.deepEqual(after.stepRect, probeBefore.stepRect, 'overlay position/size must not jump on the incremental update');
+    assert.deepEqual(bridge.snapshot && bridge.snapshot.blocks.some((b) => b.selector === '#nt-circle-target'), true);
+
+    summary = {
+      ok: true,
+      browser: browserPath,
+      extensionDir,
+      extensionId,
+      serviceWorkerUrl: swTarget.url,
+      protocol: { name: 'newtype.web-mv3', version: 1, circleHit: hitResult.protocol, localDo: protocol1.value.protocol },
+      snapshot: { tabId: snapshot.tabId, documentKey: snapshot.documentKey, epoch: snapshot.epoch, blocks: snapshot.blocks.length, url: snapshot.url, title: snapshot.title, viewport: snapshot.viewport, bridgeNodes: update.nodes.length, bridgeCandidates: update.candidates.length, bridgeIngestMs: Number(bridgeIngestMs.toFixed(3)) },
+      target: { ref: targetBlock.ref, nodeId: targetId, label: theHit.contextSlice.label, box },
+      circle: { points: stroke.length, pointerEventCount: pointerInfo.eventCount, pointerIsTrusted: pointerInfo.isTrusted, strokeSource: 'CDP Input.dispatchMouseEvent freehand ellipse' },
+      hit: { zeroLlm: true, selectedId: theHit.reference.id, selectedLabel: theHit.contextSlice.label, score: theHit.score, overlapArea: theHit.overlapArea, overlapRatio: theHit.overlapRatio, hitCount: hitResult.hits.length, evaluated: hitResult.evaluated, hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs },
+      localDo: { initialStepId: annotationStep.stepId, targetObjectId: annotationStep.targetObjectId, annotationText, updatedText, appendedSteps: state2.steps.length, state1Steps: state1.steps.length, morph1Stats: stats1, morph2Stats: stats2, probeBefore, after, focusPreserved: after.activeId === 'e2e-focus' && after.selectionStart === 2 && after.selectionEnd === 5, sameStep: after.sameStep, sameTextNode: after.sameTextNode, mutationTypes: [...new Set(after.mutations.map((m) => m.type))] },
+      timings: { hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs, morph1Ms: Number(morph1Ms.toFixed(2)), morph2Ms: Number(morph2Ms.toFixed(2)), snapshotRequestToSnapshotMs: snapshotRecord.at - pageRequestTimes[pageRequestTimes.length - 1] },
+    };
+    console.log('browser path: ' + browserPath);
+    console.log('extension id: ' + extensionId);
+    console.log('bridge hello: ' + JSON.stringify(hello.json));
+    console.log('snapshot: ' + JSON.stringify(summary.snapshot));
+    console.log('circle: ' + JSON.stringify(summary.circle));
+    console.log('hit: ' + JSON.stringify(summary.hit));
+    console.log('localDo initial step: ' + JSON.stringify(annotationStep));
+    console.log('localDo morph1: ' + JSON.stringify(stats1));
+    console.log('localDo probe before: ' + JSON.stringify(probeBefore));
+    console.log('localDo append: ' + JSON.stringify({ state2Steps: state2.steps, morph2: stats2 }));
+    console.log('localDo after: ' + JSON.stringify(after));
+    console.log('timings: ' + JSON.stringify(summary.timings));
+  } catch (error) {
+    failure = error;
+  } finally {
+    for (const client of cdpClients) client.close();
+    try { await wsBridge.close(); } catch { /* ignore */ }
+    await new Promise((resolveClose) => {
+      const timer = setTimeout(resolveClose, 1500);
+      httpServer.close(() => { clearTimeout(timer); resolveClose(); });
+      if (typeof httpServer.closeAllConnections === 'function') httpServer.closeAllConnections();
+    });
+    let browserExited = !browser || !pidAlive(browser.pid);
+    if (browser && !browserExited) {
+      spawnSync('taskkill', ['/PID', String(browser.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const exitDeadline = Date.now() + 6000;
+      while (Date.now() < exitDeadline && pidAlive(browser.pid)) await sleep(100);
+      browserExited = !pidAlive(browser.pid);
+    }
+    await sleep(250);
+    let profileRemoved = false;
+    if (!args.keepTemp) {
+      try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* recorded below */ }
+      profileRemoved = !existsSync(profileDir);
+    }
+    cleanup = { browserExited, profileDir, profileRemoved, tempKept: args.keepTemp, bridgeSockets: wsBridge.socketCount };
+    if (summary) summary.cleanup = cleanup;
+  }
+
+  console.log('cleanup: ' + JSON.stringify(cleanup));
+  if (summary) console.log('WEB_MV3_CIRCLE_LOCALDO_RESULT=' + JSON.stringify(summary));
+  if (failure) throw failure;
+}
+
+main().catch((error) => {
+  console.error('WEB_MV3_CIRCLE_LOCALDO_FAILED: ' + (error && error.stack ? error.stack : String(error)));
+  process.exitCode = 1;
+});
