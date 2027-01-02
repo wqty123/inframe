@@ -11,7 +11,7 @@
 - **代码就绪待 S3 复测**：代码、单测 / 契约 / fixture 已落盘；真机或 live 证据还缺，需 S3 拿到 Cargo 槽位后按命令复测并归档报告。
 - **受限于硬件或权重**：主要缺口是目标硬件、外部 DLL、ONNX 权重或宿主接线（不是纯 TS 可补齐的）。
 
-> 截至 `789ef1a` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR gate 17/17 / dynamic reflow / circle-ask lifecycle**（Win11 本机 headless Edge 159 E2E；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`/`#430`/`#431`/`#437`）、**opt-in EDIT focus-proxy 4 轮/TTL/原前台销毁回退**（`#428`/`#434`/`#435`）、**单底线零系统边框 l1-host**（`#417`/`#423`；proxy/可见窗口 0 violation，隐藏 `global_hotkey_app` 遗留窗口仍待 S3）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；仍待 EDIT focus-proxy 多轮加固/默认切换（S3）、隐藏 `global_hotkey_app` 边框修复、C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。
+> 截至 `789ef1a` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR gate 17/17 / dynamic reflow / circle-ask lifecycle**（Win11 本机 headless Edge 159 E2E；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`/`#430`/`#431`/`#437`）、**opt-in EDIT focus-proxy 4 轮/TTL/原前台销毁回退**（`#428`/`#434`/`#435`）、**单底线零系统边框 l1-host**（`#417`/`#423`；proxy/可见窗口 0 violation，隐藏 `global_hotkey_app` 遗留窗口仍待 S3）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；仍待默认 TSF 切换（S3）、隐藏 `global_hotkey_app` 边框修复、C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。
 
 ## 总览
 
@@ -130,7 +130,7 @@ py -3 scripts/dwrite_select_host_mount_validation.py
 
 ### D. 桌面空白处开口（对操作系统说话）
 
-**状态：代码就绪待 S3 复测**（`#428` opt-in EDIT focus-proxy 60s 微软拼音 PASS；默认 TSF 路径未切换，多轮加固/默认切换待 S3；语音 / 眼动分支受权重或硬件限制）
+**状态：代码就绪待 S3 复测**（`#434`/`#435` opt-in EDIT focus-proxy 4 轮连续微软拼音 / TTL / 前窗销毁回退 PASS；严格零边框审计仍被隐藏 `global_hotkey_app` 阻塞，默认 TSF 路径未切换；语音 / 眼动分支受权重或硬件限制）
 
 - 一键验收：
   ```powershell
@@ -139,7 +139,7 @@ py -3 scripts/dwrite_select_host_mount_validation.py
   ```
   第二条是人工 60 秒：在不可编辑前台窗口用微软拼音组合并提交；需要真实交互桌面。
 - 预期指标：`--self-test` pass；60 秒实机出现微软拼音候选 / Commit 路径且无姿态错误；`run-acceptance.py` 的 zero-app-presence / adaptive paint pass。
-- 缺口 / 外部条件：`#428` 的 opt-in `NEWTYPE_TSF_FOCUS_PROXY=1` + `NEWTYPE_TSF_FOCUS_PROXY_BARE=1` EDIT focus-proxy 已在真机 60s 微软拼音验收 PASS（`candidateSeen=true`、`commitSeen=true` 提交 `你好`、`foregroundContractOk=true` 恢复原前台、单 1px bottom hairline）。诚实口径：`foregroundUnchanged=false`（临时借用后恢复）、`ImmGetCandidateListW=0/0`（候选 UI system-owned，以非空 GCS_COMPSTR 作候选证据）。**默认 TSF 路径未切换**，多轮加固/默认切换待 S3。旧 `#412` fail-open 与 `#418` focus-proxy 负结果只作历史背景，`micro_input_bar` 仍是 fallback。真实语音需 ASR 模型/DLL 与麦克风，EyeTrax 需摄像头/`eyetrax`/校准，受限硬件/权重。
+- 缺口 / 外部条件：`#428` 的 opt-in `NEWTYPE_TSF_FOCUS_PROXY=1` + `NEWTYPE_TSF_FOCUS_PROXY_BARE=1` EDIT focus-proxy 已在真机 60s 微软拼音验收 PASS（`candidateSeen=true`、`commitSeen=true` 提交 `你好`、`foregroundContractOk=true` 恢复原前台、单 1px bottom hairline）。诚实口径：`foregroundUnchanged=false`（临时借用后恢复）、`ImmGetCandidateListW=0/0`（候选 UI system-owned，以非空 GCS_COMPSTR 作候选证据）。**默认 TSF 路径未切换**；`#434`/`#435` 已通过 4 轮连续微软拼音、TTL 与前窗销毁回退，但严格零边框审计仍被隐藏 `global_hotkey_app` 1 条违规阻塞。旧 `#412` fail-open 与 `#418` focus-proxy 负结果只作历史背景，`micro_input_bar` 仍是 fallback。真实语音需 ASR 模型/DLL 与麦克风，EyeTrax 需摄像头/`eyetrax`/校准，受限硬件/权重。
 
 ### E. 连续性与跨页面 + 隐形历史召回
 
@@ -212,9 +212,9 @@ py -3 scripts/dwrite_select_host_mount_validation.py
 
 已落地：`dwrite_select_host_mount_validation.py`、C++20 `dwrite_select_host/dwrite_selective_host_harness.cpp`、可复用 `hwnd_zero_system_border_audit.py`；11 个 unittest 通过、`--dry-run` PASS、语法检查 exit 0，zero-border fixture `checked=1 violations=0`。**真实 C++ DWrite host mount live run 尚未执行**（CMake 不在 PATH；未做 VS/CMake 构建、真实 DirectWrite attach、sink/geometry 与 teardown）；blocker 仍在。
 
-### Spatial Ink IME / TSF（#412/#418 → #428 opt-in EDIT focus-proxy）— **opt-in 已真机闭环；默认路径未切换**
+### Spatial Ink IME / TSF（#412/#418 → #428/#434/#435 opt-in EDIT focus-proxy）— **opt-in 4 轮与 TTL/销毁回退已真机通过；严格零边框审计未全绿，默认路径未切换**
 
-`#412` 移除非法 `ITfKeystrokeMgr::AdviseKeyEventSink` 应用 client_id 调用，并只在 `TestKeyDown/TestKeyUp` 返回 eaten 或 composition 证据时确认 `keyConsumed`；`micro_input_bar` 保持 fail-open。`#418` 归档早前 Control A 与可运行 Treatment B3/B5/B6/B7 的负结果（`eaten=false`、无 candidate/commit）。**`#428` 加入 opt-in 零边框透明 Win32 EDIT focus-proxy 路径并真机 60s 微软拼音 PASS**：`NEWTYPE_TSF_FOCUS_PROXY=1` + `NEWTYPE_TSF_FOCUS_PROXY_BARE=1`；`candidateSeen=true`、`commitSeen=true` 提交 `你好`、`foregroundContractOk=true` 恢复原前台、`cursorUnchanged=true`、`escNoResidual/ttlNoResidual=true`、单 1px bottom hairline。诚实口径：`foregroundUnchanged=false`（临时借用后恢复）、`ImmGetCandidateListW=0/0`（候选 UI system-owned；以非空 GCS_COMPSTR composition 为 candidate 证据）。**默认 TSF 路径未切换**，多轮加固/默认切换待 S3。
+`#412` 移除非法 `ITfKeystrokeMgr::AdviseKeyEventSink` 应用 client_id 调用，并只在 `TestKeyDown/TestKeyUp` 返回 eaten 或 composition 证据时确认 `keyConsumed`；`micro_input_bar` 保持 fail-open。`#418` 归档早前 Control A 与可运行 Treatment B3/B5/B6/B7 的负结果（`eaten=false`、无 candidate/commit）。**`#428` 加入 opt-in 零边框透明 Win32 EDIT focus-proxy 路径并真机 60s 微软拼音 PASS**：`NEWTYPE_TSF_FOCUS_PROXY=1` + `NEWTYPE_TSF_FOCUS_PROXY_BARE=1`；`candidateSeen=true`、`commitSeen=true` 提交 `你好`、`foregroundContractOk=true` 恢复原前台、`cursorUnchanged=true`、`escNoResidual/ttlNoResidual=true`、单 1px bottom hairline。诚实口径：`foregroundUnchanged=false`（临时借用后恢复）、`ImmGetCandidateListW=0/0`（候选 UI system-owned；以非空 GCS_COMPSTR composition 为 candidate 证据）。**默认 TSF 路径未切换**；`#434`/`#435` 已通过 4 轮连续微软拼音、TTL 与前窗销毁回退，但严格零边框审计仍被隐藏 `global_hotkey_app` 1 条违规阻塞。
 
 ### 最新增量子链与门禁（959393e：PR #414 / #417–#425）
 
@@ -259,6 +259,6 @@ node native/win-layer1/scripts/idle-spin-diagnostic.mjs --duration-seconds 45 --
 
 - **可宣称已真机闭环（仅限定子链）**：Win11 headless Edge 159 的 web-mv3 / circle-to-ask-observe / localDo / perfect-freehand / adaptive typesetting + OKLCH（`#404`/`#409`/`#413`/`#414`/`#415`）、circle-ask lifecycle + stale cleanup（`#430`）、cross-PR gate 17/17（`#427`/`#431`/`#437`）、dynamic reflow（`#429`，1.1ms / 10.8–12.8ms）、单底线零边框 l1-host（`#417`/`#423`，注意 #435 hidden global_hotkey_app 除外）、zero-occlusion（`#422`/`#424`）、local-first 60Hz gate（`#421`/`#425`）、PDFium live closure **79/79**（`#407`）、DComp awakening wave smoke（`#400`）、**opt-in EDIT focus-proxy 60s 微软拼音 + 4 轮/TTL/销毁回退 PASS**（`#428`/`#434`/`#435`），以及 6cde259 已归档的 zero-app-presence 16/16、30s idle 7/7、Interception Freehand 与 Awakening nack 报告。**它们都不是整场景 A–G 闭环。**
 - **不得宣称整场景已闭环**：截至 `789ef1a`，**没有任何 Scenario A–G 整场景已真机闭环**；`#428`/`#434`/`#435` 只证明 opt-in EDIT focus-proxy 的 60s/4轮子链，默认 TSF 路径未切换。A / C / D / E / F 的剩余真机验收（含 run-acceptance / 交互桌面）仍待 S3，B / G 受硬件或权重限制。
-- **仍未解除的真机阻塞**：EDIT focus-proxy 多轮加固/默认 TSF 路径切换待 S3（`#434/#435` 已归档 4 轮/TTL/销毁回退 PASS，但 `foregroundUnchanged=false` / `ImmGetCandidateListW=0/0` / 默认路径未切换口径保留）；**严格 `--scope newtype` 零系统边框审计仍因既有隐藏 `global_hotkey_app` 违规 FAIL（S3 处理中）**；C++ DWrite host mount live run（缺 VS 2022 Build Tools/MSVC/CMake）；EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。
+- **仍未解除的真机阻塞**：默认 TSF 路径未切（`#434/#435` 已归档 4 轮/TTL/销毁回退 PASS，`foregroundUnchanged=false` / `ImmGetCandidateListW=0/0` 口径保留）；**严格 `--scope newtype` 零系统边框审计仍因既有隐藏 `global_hotkey_app` 1 条违规 FAIL（S3 处理中）**；C++ DWrite host mount live run（缺 VS 2022 Build Tools/MSVC/CMake）；EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。
 - **硬 UX 门禁**：零系统边框，输入 / Spatial Ink 态只允许一条细水平下划线（不得出现第二条线或 system chrome）。
 - 四原语不变：`newtype.observe` / `newtype.paint` / `newtype.act` / `newtype.recall`；本清单不引入新 MCP 原语。
