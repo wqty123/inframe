@@ -34,6 +34,12 @@ const GATE_PROTOCOL = 'newtype.web-mv3.cross-pr-integration-gate.v1';
 const EXPECTED_MCP = ['newtype.act', 'newtype.observe', 'newtype.paint', 'newtype.recall'];
 const EXPECTED_FRAME_BUDGET_MS = { strokeStart: 16.7, circleHitHighlight: 50, idiomorphInPlace: 16.7, scrollClear: 50 };
 const EXPECTED_MAX_BUDGET_MS = 50;
+const EXPECTED_DENSE_OBSTACLES = 59;
+const EXPECTED_DENSE_AFTER_MUTATION = 60;
+const EXPECTED_DENSE_EVENTS = 20;
+const EXPECTED_DENSE_REFLOWS = 1;
+const EXPECTED_DENSE_CANDIDATES_MAX = 498;
+const EXPECTED_DENSE_BUDGET_MS = 16.7;
 
 function usage() {
   console.log('Usage: node runtime/scripts/web-mv3-cross-pr-integration-gate.mjs [options]');
@@ -118,6 +124,12 @@ async function main() {
   let e2eChild = null;
   let buildArtifacts = null;
   let mcp = null;
+  let denseStress = null;
+  let denseStressChild = null;
+  let loopbackLifecycle = null;
+  let loopbackExportEvidence = null;
+  let loopbackSecurityEvidence = null;
+  let denseEvidence = null;
   const cleanup = [];
   const scratch = mkdtempSync(join(tmpdir(), 'newtype-web-mv3-cross-pr-gate-'));
 
@@ -126,7 +138,7 @@ async function main() {
     const builtManifestPath = join(root, 'runtime', 'dist', 'web-mv3-extension', 'manifest.json');
     const requiredCompiledModules = [
       'circle-to-ask.js', 'occlusion-placement.js', 'stale-cleanup.js', 'local-first-feedback-gate.js',
-      'circle-local-do.js', 'local-do-overlay.js', 'adaptive-local-do.js',
+      'circle-local-do.js', 'local-do-overlay.js', 'adaptive-local-do.js', 'dynamic-reflow.js', 'loopback-ws-bridge.js',
     ];
     const compileMissing = requiredCompiledModules.filter((name) => !existsSync(join(root, 'runtime', 'dist', 'src', 'web-mv3', name)));
     const compiled = await import(pathToFileURL(compiledPath).href);
@@ -173,6 +185,67 @@ async function main() {
         .every((name) => budgetContract[name].maxMs === EXPECTED_MAX_BUDGET_MS);
     checks.push(check('60hz-frame-budget-contract', contractOk, { budgetContract, expected: frameBudgetContract }));
 
+    // #441 production loopback bridge export completeness plus minimal protocol/security probes.
+    const webMv3IndexPath = join(root, 'runtime', 'dist', 'src', 'web-mv3', 'index.js');
+    const webMv3Index = await import(pathToFileURL(webMv3IndexPath).href);
+    const loopbackExportSpecs = [
+      ['createWebMv3LoopbackBridge', 'function'], ['createWebMv3LoopbackServer', 'function'],
+      ['normalizeStrictLoopbackBindHost', 'function'], ['isStrictLoopbackPeerAddress', 'function'],
+      ['isStrictLoopbackHostHeader', 'function'], ['isAllowedWebMv3BridgeOrigin', 'function'],
+      ['WebMv3LoopbackBridgeError', 'function'], ['WEB_MV3_LOOPBACK_BRIDGE_PROTOCOL', 'string'],
+      ['WEB_MV3_LOOPBACK_DEFAULT_HOST', 'string'], ['WEB_MV3_LOOPBACK_DEFAULT_PATH', 'string'],
+    ];
+    const missingLoopbackExports = [];
+    for (const [key, expectedType] of loopbackExportSpecs) {
+      if (typeof compiled[key] !== expectedType) missingLoopbackExports.push('runtime:' + key);
+      if (typeof webMv3Index[key] !== expectedType) missingLoopbackExports.push('web-mv3:' + key);
+    }
+    let invalidBind = null;
+    try {
+      compiled.createWebMv3LoopbackBridge({ layout: { hwnd: 4242, clientWidth: 1280, clientHeight: 800 }, host: '0.0.0.0' });
+      invalidBind = { rejected: false };
+    } catch (error) {
+      invalidBind = { rejected: !!(error && error.name === 'WebMv3LoopbackBridgeError' && error.code === 'WEB_MV3_LOOPBACK_INVALID_HOST'), name: error && error.name, code: error && error.code, message: String((error && error.message) || error) };
+    }
+    if (missingLoopbackExports.length === 0) {
+      let candidate = null;
+      try {
+        candidate = compiled.createWebMv3LoopbackBridge({ layout: { hwnd: 4242, clientWidth: 1280, clientHeight: 800 }, host: '127.0.0.1', port: 0 });
+        const addr = await candidate.start();
+        const listeningAtStart = candidate.stats().listening === true;
+        await candidate.stop();
+        const after = candidate.stats();
+        loopbackLifecycle = { ok: listeningAtStart && addr.host === '127.0.0.1' && Number.isInteger(addr.port) && addr.port > 0
+          && typeof addr.url === 'string' && addr.url.startsWith('ws://127.0.0.1:' + addr.port + '/bridge')
+          && after.listening === false && after.activeConnections === 0, host: addr.host, port: addr.port, url: addr.url,
+          listeningAtStart, listeningAfterStop: after.listening, activeConnectionsAfterStop: after.activeConnections };
+      } catch (error) { loopbackLifecycle = { ok: false, error: String((error && error.stack) || error) }; }
+    }
+    loopbackExportEvidence = {
+      missing: missingLoopbackExports, required: loopbackExportSpecs.map(([key, kind]) => key + ':' + kind),
+      protocol: compiled.WEB_MV3_LOOPBACK_BRIDGE_PROTOCOL, defaultHost: compiled.WEB_MV3_LOOPBACK_DEFAULT_HOST, defaultPath: compiled.WEB_MV3_LOOPBACK_DEFAULT_PATH,
+      lifecycle: loopbackLifecycle, webMv3Entrypoint: 'runtime/dist/src/web-mv3/index.js', runtimeEntrypoint: 'runtime/dist/src/index.js',
+    };
+    checks.push(check('loopback-bridge-export-contract', missingLoopbackExports.length === 0
+      && compiled.WEB_MV3_LOOPBACK_BRIDGE_PROTOCOL === 'newtype.web-mv3.loopback-bridge.v1'
+      && compiled.WEB_MV3_LOOPBACK_DEFAULT_HOST === '127.0.0.1' && compiled.WEB_MV3_LOOPBACK_DEFAULT_PATH === '/bridge'
+      && !!loopbackLifecycle && loopbackLifecycle.ok === true, loopbackExportEvidence));
+    const loopbackSecurityPass = !!(invalidBind && invalidBind.rejected === true)
+      && compiled.isStrictLoopbackPeerAddress('127.0.0.1') === true && compiled.isStrictLoopbackPeerAddress('::1') === true
+      && compiled.isStrictLoopbackPeerAddress('10.0.0.1') === false && compiled.isStrictLoopbackPeerAddress('127.0.0.1.evil.example') === false
+      && compiled.isStrictLoopbackHostHeader('127.0.0.1:1234') === true && compiled.isStrictLoopbackHostHeader('evil.example:1234') === false
+      && compiled.isAllowedWebMv3BridgeOrigin('http://127.0.0.1:3000') === true && compiled.isAllowedWebMv3BridgeOrigin('https://evil.example') === false;
+    loopbackSecurityEvidence = { bindHost: '0.0.0.0', invalidBind, peers: { ipv4Loopback: compiled.isStrictLoopbackPeerAddress('127.0.0.1'), ipv6Loopback: compiled.isStrictLoopbackPeerAddress('::1'), nonLoopback: compiled.isStrictLoopbackPeerAddress('10.0.0.1'), spoofedHostname: compiled.isStrictLoopbackPeerAddress('127.0.0.1.evil.example') }, hostHeader: { loopback: compiled.isStrictLoopbackHostHeader('127.0.0.1:1234'), bad: compiled.isStrictLoopbackHostHeader('evil.example:1234') }, origin: { loopback: compiled.isAllowedWebMv3BridgeOrigin('http://127.0.0.1:3000'), bad: compiled.isAllowedWebMv3BridgeOrigin('https://evil.example') } };
+    checks.push(check('loopback-bridge-non-loopback-reject', loopbackSecurityPass, loopbackSecurityEvidence));
+
+    // #443 dense 59->60 obstacle dynamic reflow stress benchmark using the compiled planner/controller.
+    denseStressChild = runNode('dense-dynamic-reflow-stress', 'runtime/scripts/bench-web-mv3-dynamic-reflow-stress.mjs', ['--samples', String(args.samples)], args.timeoutMs);
+    writeFileSync(join(scratch, 'dense-stress.stdout.txt'), denseStressChild.stdout, 'utf8');
+    checks.push(check('dense-reflow-stress-process', denseStressChild.status === 0 && !denseStressChild.timedOut && !denseStressChild.spawnError,
+      { exit: denseStressChild.status, signal: denseStressChild.signal, timedOut: denseStressChild.timedOut, spawnError: denseStressChild.spawnError, durationMs: denseStressChild.durationMs }));
+    const denseStressRaw = lastLineWithPrefix(denseStressChild.stdout, 'WEB_MV3_DYNAMIC_REFLOW_STRESS=');
+    if (denseStressRaw) { try { denseStress = JSON.parse(denseStressRaw); } catch { denseStress = null; } }
+    // Journey 1: 30-sample real Edge local-first feedback benchmark with built runtime modules.
     // Journey 1: 30-sample real Edge local-first feedback benchmark with built runtime modules.
     benchmarkChild = runNode('local-first-latency', 'runtime/scripts/web-mv3-local-first-feedback-benchmark.mjs',
       ['--samples', String(args.samples), '--warmup', String(args.warmup),
@@ -355,6 +428,34 @@ async function main() {
       checks.push(check('dynamic-reflow-focus-selection', false, null));
     }
 
+    const densePlanner = denseStress && denseStress.planner ? denseStress.planner : null;
+    const denseController = denseStress && denseStress.controller ? denseStress.controller : null;
+    const denseInitial = denseController && denseController.initial ? denseController.initial : null;
+    const denseBurstA = denseController && denseController.burstA ? denseController.burstA : null;
+    const denseBurstB = denseController && denseController.burstB ? denseController.burstB : null;
+    const denseLatencyOk = (row) => !!row && Number.isFinite(row.reflowMs) && row.reflowMs >= 0 && row.reflowMs <= EXPECTED_DENSE_BUDGET_MS
+      && Number.isFinite(row.eventToReflowMs) && row.eventToReflowMs >= 0 && row.eventToReflowMs <= EXPECTED_DENSE_BUDGET_MS && row.withinFrame === true;
+    const denseBurstOk = (row, reason, applied) => !!row && row.events === EXPECTED_DENSE_EVENTS && row.reflows === EXPECTED_DENSE_REFLOWS
+      && row.reason === reason && row.overlaps === 0 && row.applied === applied && denseLatencyOk(row);
+    const densePlannerLatencyOk = !!densePlanner && Number.isFinite(densePlanner.p50Ms) && Number.isFinite(densePlanner.p95Ms)
+      && Number.isFinite(densePlanner.maxMs) && densePlanner.p50Ms >= 0 && densePlanner.p95Ms >= 0 && densePlanner.maxMs >= 0
+      && densePlanner.p50Ms <= EXPECTED_DENSE_BUDGET_MS && densePlanner.p95Ms <= EXPECTED_DENSE_BUDGET_MS && densePlanner.maxMs <= EXPECTED_DENSE_BUDGET_MS;
+    const denseCandidatesOk = !!densePlanner && Number.isInteger(densePlanner.candidatesEvaluated) && densePlanner.candidatesEvaluated > 0
+      && densePlanner.candidatesEvaluated <= EXPECTED_DENSE_CANDIDATES_MAX && !!denseInitial && denseInitial.candidatesEvaluated === densePlanner.candidatesEvaluated;
+    const denseStressPass = !!denseStress && denseStress.protocol === 'newtype.web-mv3.dynamic-reflow-stress.v1' && denseStress.pass === true
+      && denseStress.budgetMs === EXPECTED_DENSE_BUDGET_MS && densePlannerLatencyOk && denseCandidatesOk
+      && !!denseStress.scene && denseStress.scene.obstacles === EXPECTED_DENSE_OBSTACLES
+      && denseStress.scene.afterMutation === EXPECTED_DENSE_AFTER_MUTATION && Array.isArray(denseStress.scene.kinds) && denseStress.scene.kinds.length === 4
+      && !!densePlanner && densePlanner.zeroOverlap === true && densePlanner.viewportOverflow === false
+      && !!denseInitial && denseInitial.ok === true && denseInitial.overlaps === 0 && Number.isFinite(denseInitial.reflowMs)
+      && denseInitial.reflowMs >= 0 && denseInitial.reflowMs <= EXPECTED_DENSE_BUDGET_MS
+      && denseBurstOk(denseBurstA, 'resize', 2) && denseBurstOk(denseBurstB, 'mutation', 3);
+    denseEvidence = { protocol: denseStress && denseStress.protocol, pass: denseStress && denseStress.pass, scene: denseStress && denseStress.scene,
+      budgetMs: denseStress && denseStress.budgetMs, planner: densePlanner, controller: denseController,
+      checks: { plannerLatencyOk: densePlannerLatencyOk, candidatesOk: denseCandidatesOk, candidatesMax: EXPECTED_DENSE_CANDIDATES_MAX,
+        burstA: denseBurstOk(denseBurstA, 'resize', 2), burstB: denseBurstOk(denseBurstB, 'mutation', 3), withinFrame: !!(denseBurstA && denseBurstA.withinFrame === true && denseBurstB && denseBurstB.withinFrame === true) },
+      note: 'stress benchmark uses compiled planZeroOcclusionPlacement + createDynamicReflowController; zero-overlap/overflow asserted by child' };
+    checks.push(check('dense-reflow-stress-evidence', denseStressPass, denseEvidence));
     if (benchmark && benchmark.gate) {
       const actions = benchmark.gate.actions || {};
       const recomputed = {};
@@ -413,6 +514,8 @@ async function main() {
       checks: Object.fromEntries(checks.map((c) => [c.name, c.pass === true])),
       evidence: Object.fromEntries(checks.map((c) => [c.name, c.evidence])),
       latency: benchmark && benchmark.gate ? benchmark.gate.actions : null,
+      denseReflow: denseEvidence,
+      loopbackBridge: { exportContract: loopbackExportEvidence, security: loopbackSecurityEvidence },
       dynamicReflow: e2e ? e2e.dynamicReflow : null,
       zeroResidual: e2e ? {
         ghostCount: sumAfterCounts(e2e.staleCleanup), residualNodes: e2e.staleCleanup.residualNodes,
@@ -426,6 +529,7 @@ async function main() {
       children: {
         benchmark: benchmarkChild ? { exit: benchmarkChild.status, durationMs: benchmarkChild.durationMs, stdoutSha256: sha256(Buffer.from(benchmarkChild.stdout, 'utf8')) } : null,
         e2e: e2eChild ? { exit: e2eChild.status, durationMs: e2eChild.durationMs, stdoutSha256: sha256(Buffer.from(e2eChild.stdout, 'utf8')) } : null,
+        denseStress: denseStressChild ? { exit: denseStressChild.status, durationMs: denseStressChild.durationMs, stdoutSha256: sha256(Buffer.from(denseStressChild.stdout, 'utf8')) } : null,
       },
       failures: failed,
     };
@@ -443,6 +547,8 @@ async function main() {
     }
     console.log('zero-ghost-count=' + (e2e ? sumAfterCounts(e2e.staleCleanup) : 'n/a') + ' zero-occlusion-overlap-area=' + (e2e ? e2e.zeroOcclusion.overlapArea : 'n/a') +
       ' zero-occlusion-target-overlap-area=' + (e2e ? e2e.zeroOcclusion.targetOverlapArea : 'n/a'));
+    if (denseStress && denseStress.planner) console.log('dense-reflow-stress: obstacles=' + denseStress.scene.obstacles + '->' + denseStress.scene.afterMutation + ' planner p50/p95/max=' + denseStress.planner.p50Ms + '/' + denseStress.planner.p95Ms + '/' + denseStress.planner.maxMs + 'ms candidatesEvaluated=' + denseStress.planner.candidatesEvaluated + ' burstA=' + JSON.stringify(denseStress.controller.burstA) + ' burstB=' + JSON.stringify(denseStress.controller.burstB));
+    if (loopbackLifecycle && loopbackLifecycle.ok) console.log('loopback bridge lifecycle: ' + JSON.stringify({ host: loopbackLifecycle.host, port: loopbackLifecycle.port, address: loopbackLifecycle.url, listeningAfterStop: loopbackLifecycle.listeningAfterStop, activeConnectionsAfterStop: loopbackLifecycle.activeConnectionsAfterStop }));
     for (const c of checks) console.log((c.pass ? 'PASS ' : 'FAIL ') + c.name);
     console.log('LOCAL_FIRST_FEEDBACK_GATE=' + (benchmark ? (benchmark.gate.pass ? 'PASS' : 'FAIL') : 'n/a'));
     console.log('MCP_PRIMITIVES=' + (mcp ? mcp.registered.join(',') : 'n/a'));
