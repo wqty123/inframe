@@ -33,6 +33,7 @@ This file is the repository's factual inventory of third-party code that is vend
 | sqlite-vec (`sqlite-vec` npm package + platform `vec0` extension) | 0.1.9 | MIT OR Apache-2.0 | https://github.com/asg017/sqlite-vec | Not vendored; resolved at runtime by the optional dependency `runtime/package.json` (`optionalDependencies`) and loaded through `node:sqlite` `loadExtension` in `runtime/src/hybrid-recall.ts` (graceful pure-FTS5 fallback when absent) |
 | CTranslate2 (`ctranslate2` Python package; optional local NMT runtime) | 4.9.4 | MIT | https://github.com/OpenNMT/CTranslate2 | Not vendored; lazily imported by `workers/nmt/ctranslate2_worker.py` (JSONL stdio worker; TypeScript side `runtime/src/nmt-worker-client.ts`). Version/license facts in `workers/nmt/README.md`. No network or BYOK path is used. |
 | SentencePiece (`sentencepiece` Python package; optional NMT tokenizer) | Not pinned in this checkout (installed separately with pip) | Apache-2.0 | https://github.com/google/sentencepiece | Not vendored; lazily imported by `workers/nmt/ctranslate2_worker.py` for tokenization only; no version is pinned in this checkout. |
+| ws | 8.23.4 | MIT | https://github.com/websockets/ws | npm-installed runtime dependency pinned in `runtime/package.json` / `package-lock.json`; used by `runtime/src/web-mv3/loopback-ws-bridge.ts`; not vendored, license file in installed package |
 
 ## Algorithm attributions (independent implementations; no third-party code vendored)
 

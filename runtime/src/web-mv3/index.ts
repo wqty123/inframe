@@ -22,3 +22,4 @@ export * from './occlusion-placement.js';
 export * from './dynamic-reflow.js';
 export * from './stale-cleanup.js';
 export * from './circle-to-ask-overlay.js';
+export * from './loopback-ws-bridge.js';
