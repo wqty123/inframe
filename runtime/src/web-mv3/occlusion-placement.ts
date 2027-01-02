@@ -186,13 +186,22 @@ interface Candidate {
 
 function overlapReport(rect: Rect, obstacles: readonly OcclusionObstacle[], area: number): { total: number; list: ZeroOcclusionOverlap[] } {
   const list: ZeroOcclusionOverlap[] = [];
+  const pieces: Rect[] = [];
   for (const obstacle of obstacles) {
-    const amount = occlusionOverlapArea(rect, obstacle.rect);
-    if (amount <= 0) continue;
+    const left = Math.max(rect.x, obstacle.rect.x);
+    const top = Math.max(rect.y, obstacle.rect.y);
+    const right = Math.min(rect.x + rect.width, obstacle.rect.x + obstacle.rect.width);
+    const bottom = Math.min(rect.y + rect.height, obstacle.rect.y + obstacle.rect.height);
+    if (!(right > left) || !(bottom > top)) continue;
+    const amount = (right - left) * (bottom - top);
     list.push({ id: obstacle.id ?? 'obstacle', area: amount, ratio: area > 0 ? amount / area : 0 });
+    pieces.push({ x: left, y: top, width: right - left, height: bottom - top });
   }
   list.sort((a, b) => b.area - a.area || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const total = occlusionUnionOverlapArea(rect, obstacles.map((obstacle) => obstacle.rect));
+  // Only the already-clipped intersections can contribute to the union. Passing
+  // all obstacles again made dense scenes re-scan every blocker for every grid
+  // candidate (and usually the candidate overlaps none or only a few).
+  const total = pieces.length === 0 ? 0 : occlusionUnionOverlapArea(rect, pieces);
   return { total, list };
 }
 
@@ -298,9 +307,47 @@ export function planZeroOcclusionPlacement(request: ZeroOcclusionPlacementReques
 
   let evaluated = 0;
   let bestFallback: Candidate | null = null;
+
+  // Dense-scene overlap lookup: bucket obstacles by candidate-sized cells and
+  // only test the few buckets a candidate can touch. This is exact (the full
+  // overlapReport still computes union/list) and avoids 15k x 59 scans in a
+  // 50+ obstacle layout. Paths with very few obstacles keep the direct scan.
+  let candidateObstacles: ((rect: Rect) => OcclusionObstacle[]) | null = null;
+  if (obstacles.length >= 16) {
+    const cellW = Math.max(32, width);
+    const cellH = Math.max(32, height);
+    const buckets = new Map<string, number[]>();
+    for (let i = 0; i < obstacles.length; i += 1) {
+      const r = obstacles[i]!.rect;
+      const x0 = Math.floor(r.x / cellW); const x1 = Math.floor((r.x + r.width) / cellW);
+      const y0 = Math.floor(r.y / cellH); const y1 = Math.floor((r.y + r.height) / cellH);
+      for (let cy = y0; cy <= y1; cy += 1) for (let cx = x0; cx <= x1; cx += 1) {
+        const key = cx + ':' + cy; const bucket = buckets.get(key);
+        if (bucket) bucket.push(i); else buckets.set(key, [i]);
+      }
+    }
+    const visited = new Uint32Array(obstacles.length);
+    let stamp = 0;
+    candidateObstacles = (rect) => {
+      stamp += 1; if (stamp === 0xFFFFFFFF) { visited.fill(0); stamp = 1; }
+      const out: OcclusionObstacle[] = [];
+      const x0 = Math.floor(rect.x / cellW); const x1 = Math.floor((rect.x + rect.width) / cellW);
+      const y0 = Math.floor(rect.y / cellH); const y1 = Math.floor((rect.y + rect.height) / cellH);
+      for (let cy = y0; cy <= y1; cy += 1) for (let cx = x0; cx <= x1; cx += 1) {
+        const bucket = buckets.get(cx + ':' + cy); if (!bucket) continue;
+        for (const index of bucket) {
+          if (visited[index] === stamp) continue; visited[index] = stamp;
+          out.push(obstacles[index]!);
+        }
+      }
+      return out;
+    };
+  }
+
   const evaluate = (rawX: number, rawY: number, strategy: Candidate['strategy'], edge: OcclusionEdge | null, preferredEdge: boolean): Candidate => {
     const clamped = clampRect(rawX, rawY, width, height, inner);
-    const overlap = overlapReport(clamped.rect, obstacles, annotationArea);
+    const nearby = candidateObstacles ? candidateObstacles(clamped.rect) : obstacles;
+    const overlap = nearby.length === 0 ? { total: 0, list: [] } : overlapReport(clamped.rect, nearby, annotationArea);
     const candidate: Candidate = {
       rect: clamped.rect,
       strategy,
@@ -358,7 +405,6 @@ export function planZeroOcclusionPlacement(request: ZeroOcclusionPlacementReques
   }
   const xs = forEachBoundary(xValues);
   const ys = forEachBoundary(yValues);
-  let bestWhitespace: Candidate | null = null;
   const centerX = request.anchor.x + request.anchor.width / 2;
   const centerY = request.anchor.y + request.anchor.height / 2;
   const scoreWhitespace = (rect: Rect, edge: OcclusionEdge | null): number => {
@@ -368,19 +414,64 @@ export function planZeroOcclusionPlacement(request: ZeroOcclusionPlacementReques
     const edgeDist = Math.min(rect.x - inner.x, inner.x + inner.width - (rect.x + rect.width), rect.y - inner.y, inner.y + inner.height - (rect.y + rect.height));
     return (edge !== null ? 0 : 1_000_000) + edgeDist * 0.01 + dist;
   };
-  for (const y of ys) {
-    for (const x of xs) {
-      if (x < inner.x - 1e-9 || y < inner.y - 1e-9) continue;
-      const candidate = evaluate(x, y, 'whitespace', null, false);
-      if (!zeroOk(candidate)) { rememberFallback(candidate); continue; }
-      const edge = boundaryEdge(candidate.rect, inner, edges);
-      candidate.edge = edge;
-      candidate.strategy = edge !== null ? 'viewport-edge' : 'whitespace';
-      candidate.score = scoreWhitespace(candidate.rect, edge);
-      if (bestWhitespace === null || candidate.score < bestWhitespace.score - 1e-9) bestWhitespace = candidate;
-    }
+  // High-density candidate search: edge-touching candidates always beat any
+  // interior whitespace candidate (scoreWhitespace adds a 1_000_000 penalty for
+  // edge === null). Build/sort only that tiny edge subset first; the old full
+  // x*y grid is only materialised when no edge zero exists. The first zero in
+  // this exact score order is the same bestWhitespace the old loop returned.
+  const acceptedXs = xs.filter((x) => x >= inner.x - 1e-9);
+  const acceptedYs = ys.filter((y) => y >= inner.y - 1e-9);
+  type GridGeometry = { x: number; y: number; edge: OcclusionEdge | null; score: number; order: number };
+  const xOrder = new Map(acceptedXs.map((value, index) => [value, index]));
+  const yOrder = new Map(acceptedYs.map((value, index) => [value, index]));
+  const gridOrder = (x: number, y: number): number => (yOrder.get(y) ?? 0) * acceptedXs.length + (xOrder.get(x) ?? 0);
+  const geometry = (x: number, y: number): GridGeometry => {
+    const clamped = clampRect(x, y, width, height, inner).rect;
+    const edge = boundaryEdge(clamped, inner, edges);
+    return { x, y, edge, score: scoreWhitespace(clamped, edge), order: gridOrder(x, y) };
+  };
+  const xBoundary = new Set(acceptedXs.filter((x) => {
+    const clamped = clampRect(x, inner.y, width, height, inner).rect;
+    return Math.abs(clamped.x - inner.x) <= 1e-9 || Math.abs(clamped.x + width - (inner.x + inner.width)) <= 1e-9;
+  }));
+  const yBoundary = new Set(acceptedYs.filter((y) => {
+    const clamped = clampRect(inner.x, y, width, height, inner).rect;
+    return Math.abs(clamped.y - inner.y) <= 1e-9 || Math.abs(clamped.y + height - (inner.y + inner.height)) <= 1e-9;
+  }));
+  const edgeSeen = new Set<string>();
+  const edgeCandidates: GridGeometry[] = [];
+  const addEdge = (x: number, y: number): void => {
+    const key = x + '|' + y; if (edgeSeen.has(key)) return; edgeSeen.add(key);
+    const g = geometry(x, y); if (g.edge !== null) edgeCandidates.push(g);
+  };
+  for (const y of acceptedYs) if (yBoundary.has(y)) for (const x of acceptedXs) addEdge(x, y);
+  for (const x of acceptedXs) if (xBoundary.has(x)) for (const y of acceptedYs) addEdge(x, y);
+  edgeCandidates.sort((a, b) => a.score - b.score || a.order - b.order);
+  for (const g of edgeCandidates) {
+    const candidate = evaluate(g.x, g.y, 'whitespace', null, false);
+    if (!zeroOk(candidate)) { rememberFallback(candidate); continue; }
+    candidate.edge = g.edge;
+    candidate.strategy = g.edge !== null ? 'viewport-edge' : 'whitespace';
+    candidate.score = g.score;
+    return finalize(candidate, evaluated);
   }
-  if (bestWhitespace !== null) return finalize(bestWhitespace, evaluated);
+
+  // No edge slot was free: interior whitespace candidates (always score
+  // 1_000_000 + center distance). Materialise and sort only now.
+  const interiorCandidates: GridGeometry[] = [];
+  for (const y of acceptedYs) for (const x of acceptedXs) {
+    if (xBoundary.has(x) || yBoundary.has(y)) continue;
+    interiorCandidates.push(geometry(x, y));
+  }
+  interiorCandidates.sort((a, b) => a.score - b.score || a.order - b.order);
+  for (const g of interiorCandidates) {
+    const candidate = evaluate(g.x, g.y, 'whitespace', null, false);
+    if (!zeroOk(candidate)) { rememberFallback(candidate); continue; }
+    candidate.edge = g.edge;
+    candidate.strategy = g.edge !== null ? 'viewport-edge' : 'whitespace';
+    candidate.score = g.score;
+    return finalize(candidate, evaluated);
+  }
 
   // Phase 3: clean, explicit fallback. Never call an overlapping placement ok.
   const chosen = bestFallback ?? (() => {
