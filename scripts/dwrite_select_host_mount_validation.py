@@ -307,6 +307,12 @@ def cleanup_and_leak_check(fixture, fixture_class: str, report: dict[str, Any]) 
 
 
 def run_validation(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    # Accept the explicit `--mode live|dry-run` spelling requested by the live
+    # acceptance contract. Keep --dry-run as the existing shorthand; a supplied
+    # mode is authoritative for this run.
+    mode = getattr(args, 'mode', None)
+    if mode is not None:
+        args.dry_run = (mode == 'dry-run')
     started = time.time()
     report: dict[str, Any] = {
         'tool': 'dwrite_select_host_mount_validation',
@@ -417,6 +423,8 @@ def run_validation(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--mode', choices=('live', 'dry-run'), default=None,
+                   help='explicit run mode (live = real fixture/build/hook; dry-run = static only)')
     p.add_argument('--dry-run', action='store_true',
                    help='static preflight + plan only; no build, no window, no hook')
     p.add_argument('--harness-exe', help='use an already built C++ harness instead of CMake build')

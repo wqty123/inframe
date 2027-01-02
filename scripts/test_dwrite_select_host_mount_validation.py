@@ -140,6 +140,16 @@ class HarnessOutputUnitTests(unittest.TestCase):
         checks = mount.validate_mount_result(parsed['result'], parsed['observation'])
         self.assertTrue(all(checks.values()), checks)
 
+    def test_mode_live_cli_flag_selects_live_and_mode_dry_run_is_static(self):
+        live = mount._parser().parse_args(['--mode', 'live'])
+        self.assertEqual(live.mode, 'live')
+        self.assertFalse(live.dry_run)
+        dry = mount._parser().parse_args(['--mode', 'dry-run'])
+        report, code = mount.run_validation(dry)
+        self.assertEqual(code, 0)
+        self.assertEqual(report['mode'], 'dry-run')
+        self.assertFalse(report['fullValidationExecuted'])
+
     def test_missing_or_malformed_result_fails_closed(self):
         parsed = mount.parse_harness_text('no structured output here\n')
         self.assertEqual(parsed['result'], {})
