@@ -5,12 +5,13 @@
  */
 import {
   hitTestCircle,
+  normalizeCircleStroke,
   type CircleHit,
   type CircleHitCandidate,
   type CircleHitTestOptions,
   type CircleHitTestResult,
 } from '../circle-hit-test.js';
-import type { LocalDoAnnotationStep, LocalDoProtocol, LocalDoStyle } from '../local-do-steps.js';
+import type { LocalDoAnnotationStep, LocalDoCurveStep, LocalDoProtocol, LocalDoStep, LocalDoStyle } from '../local-do-steps.js';
 import { webSnapshotToSceneCandidates } from './structure.js';
 import type { WebPageSnapshot } from './protocol.js';
 
@@ -114,11 +115,67 @@ export function circleHitToLocalDoAnnotationStep(
 }
 
 /** Wrap one annotation step in the versioned paint-local protocol. */
-export function webMv3CircleLocalDoProtocol(step: LocalDoAnnotationStep): LocalDoProtocol {
+export function webMv3CircleLocalDoProtocol(step: LocalDoStep): LocalDoProtocol {
   return {
     protocol: 'newtype.local-do.v1',
     mode: 'replace',
     playback: 'immediate',
     steps: [step],
+  };
+}
+
+export interface WebMv3CircleCurveOptions {
+  readonly stepId?: string;
+  readonly targetObjectId?: string;
+  readonly interactive?: boolean;
+  readonly zIndex?: number;
+  readonly style?: LocalDoStyle;
+  /** Default true: close the sampled centerline before perfect-freehand outlining. */
+  readonly closed?: boolean;
+  /** Default true: serialize the outline with quadratic curve segments. */
+  readonly smooth?: boolean;
+}
+
+function curveStepFallbackId(points: readonly { readonly x: number; readonly y: number }[]): string {
+  let hash = 0x811c9dc5;
+  for (const point of points) {
+    const token = Math.round(point.x * 10) + ',' + Math.round(point.y * 10) + ';';
+    for (let i = 0; i < token.length; i += 1) {
+      hash ^= token.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+  }
+  return 'web-circle-ink-' + (hash >>> 0).toString(36);
+}
+
+/**
+ * Turn the captured freehand circle stroke into a paint-local localDo curve.
+ * The overlay expands this centerline through perfect-freehand into a closed,
+ * filled SVG <path>; the raw pointer points never reach the DOM as a polyline.
+ */
+export function circleStrokeToLocalDoCurveStep(
+  strokeInput: unknown,
+  options: WebMv3CircleCurveOptions = {},
+): LocalDoCurveStep {
+  const normalized = normalizeCircleStroke(strokeInput);
+  if (!normalized) throw new Error('web-mv3 circle curve needs a finite, non-degenerate stroke');
+  const stepId = options.stepId ?? curveStepFallbackId(normalized.points);
+  if (typeof stepId !== 'string' || stepId.trim().length === 0 || stepId.length > 128) {
+    throw new Error('web-mv3 circle curve stepId must be a non-blank string of at most 128 chars');
+  }
+  if (options.targetObjectId !== undefined
+    && (typeof options.targetObjectId !== 'string' || options.targetObjectId.trim().length === 0)) {
+    throw new Error('web-mv3 circle curve targetObjectId must be a non-blank string');
+  }
+  return {
+    stepId,
+    type: 'curve',
+    points: normalized.points.map((point) => ({ x: point.x, y: point.y })),
+    closed: options.closed !== false,
+    ...(options.smooth !== undefined ? { smooth: options.smooth } : {}),
+    ...(options.targetObjectId !== undefined ? { targetObjectId: options.targetObjectId } : {}),
+    ...(options.interactive !== undefined ? { interactive: options.interactive } : {}),
+    zIndex: options.zIndex ?? 20,
+    style: options.style ?? { strokeColor: '#2563eb' },
   };
 }

@@ -155,9 +155,18 @@ export function spatialInkOutlineToSvgPath(outline) {
   const points = outline.filter((point) =>
     Array.isArray(point) && Number.isFinite(point[0]) && Number.isFinite(point[1]));
   if (points.length === 0) return '';
-  let path = 'M' + formatCoordinate(points[0][0]) + ' ' + formatCoordinate(points[0][1]);
-  for (let i = 1; i < points.length; i += 1) {
-    path += 'L' + formatCoordinate(points[i][0]) + ' ' + formatCoordinate(points[i][1]);
+  if (points.length === 1) {
+    return 'M' + formatCoordinate(points[0][0]) + ' ' + formatCoordinate(points[0][1]) + 'Z';
+  }
+  // Smooth the closed outline with the quadratic midpoint form recommended for
+  // perfect-freehand: M p0 Q p0 midpoint(p0,p1) Q p1 midpoint(p1,p2) ... Z.
+  let path = 'M' + formatCoordinate(points[0][0]) + ' ' + formatCoordinate(points[0][1]) + ' Q';
+  for (let i = 0; i < points.length; i += 1) {
+    const current = points[i];
+    const next = points[(i + 1) % points.length];
+    path += formatCoordinate(current[0]) + ' ' + formatCoordinate(current[1]) + ' '
+      + formatCoordinate((current[0] + next[0]) / 2) + ' ' + formatCoordinate((current[1] + next[1]) / 2);
+    if (i < points.length - 1) path += ' Q';
   }
   return path + 'Z';
 }
