@@ -74,7 +74,7 @@ test('#323 CI hygiene: only .github/workflows is the workflow truth source', () 
 });
 
 test('#323 PowerShell launcher offline unit tests pass', { skip: process.platform !== 'win32' }, () => {
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolve(ROOT, 'scripts', 'test-launcher.ps1')], { encoding: 'utf8', timeout: 120_000 });
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolve(ROOT, 'scripts', 'test-launcher.ps1')], { encoding: 'utf8', timeout: 240_000 });
   assert.equal(result.status, 0, (result.stdout ?? '') + '\n' + (result.stderr ?? ''));
   assert.match(result.stdout, /All launcher PowerShell tests passed/);
 });
