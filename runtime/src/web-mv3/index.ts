@@ -11,3 +11,4 @@ export * from './living-nodes.js';
 export * from './bridge.js';
 export * from './manifest.js';
 export * from './host-ingest.js';
+export * from './packaging.js';

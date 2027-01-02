@@ -95,6 +95,39 @@ test('web-mv3 extension: manifest is valid MV3, least privilege and all referenc
   assert.ok(loader.includes("chrome.runtime.getURL('content.js')"));
   assert.ok(loader.includes('import('));
   assert.ok(loader.includes("bootWebMv3ContentScript"));
+  // content-loader sets __newtypeWebMv3LoaderStarted before importing content.js and
+  // then boots once itself; content.js must not auto-start a second runtime there.
+  const content = readFileSync(join(extensionDir, 'content.js'), 'utf8');
+  assert.ok(content.includes('globalThis.__newtypeWebMv3LoaderStarted !== true'));
+});
+
+test('web-mv3 extension: manifest icons are validated and written back', () => {
+  const manifestPath = join(extensionDir, 'manifest.json');
+  const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+  const withIcons = {
+    ...raw,
+    icons: { '16': 'icons/icon16.png', '48': 'icons/icon48.png', '128': 'icons/icon128.png' },
+  };
+  const manifest = validateWebMv3Manifest(withIcons);
+  assert.deepEqual(manifest.icons, withIcons.icons);
+  const files = listWebMv3ManifestFiles(manifest);
+  for (const icon of Object.values(withIcons.icons)) {
+    assert.ok(files.includes(icon), 'validated manifest files must include icon ' + icon);
+  }
+
+  for (const badIcons of [
+    { '16': '../escape.png' },
+    { '16': 'icons\\icon16.png' },
+    { '16': 'https://example.test/icon16.png' },
+    { '16': 16 },
+    { banner: 'icons/icon16.png' },
+  ]) {
+    assert.throws(
+      () => validateWebMv3Manifest({ ...raw, icons: badIcons }),
+      (err: unknown) => err instanceof WebMv3ManifestError && err.code === 'WEB_MV3_MANIFEST_UNSAFE_PATH',
+      'invalid icons must be rejected: ' + JSON.stringify(badIcons),
+    );
+  }
 });
 
 test('web-mv3 extension: content.js loads in Node without auto-start and exposes pure structure helpers', async () => {

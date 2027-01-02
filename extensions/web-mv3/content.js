@@ -570,6 +570,14 @@ export async function bootWebMv3ContentScript(env) {
 }
 
 // Auto-start only in a real content-script context (Chrome runtime available).
-if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome && chrome.runtime && chrome.runtime.id) {
+// content-loader.js sets __newtypeWebMv3LoaderStarted before importing this
+// module and then calls bootWebMv3ContentScript() itself; auto-starting here too
+// would create two runtimes (two documentKeys) per page on the real browser.
+if (
+  globalThis.__newtypeWebMv3LoaderStarted !== true &&
+  typeof document !== 'undefined' &&
+  typeof chrome !== 'undefined' &&
+  chrome && chrome.runtime && chrome.runtime.id
+) {
   bootWebMv3ContentScript().catch(() => {});
 }
