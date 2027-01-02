@@ -1,5 +1,7 @@
 # DComp 唤醒波纹：真实入口接线与单纹理显存瘦身
 
+> 当前基线：`origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（2027-01-02）。PR `#398` / `#400` 已合入；PR `#400` 在 Win11 Release 真机通过 `smoke_awakening_wave.py`（exit 0 / `SMOKE OK`）。
+
 关联：#374 / #323。该改动不新增 MCP primitive，只增加本地 named-pipe 控制面 RPC。
 
 ## 1. 真实可调用入口
@@ -114,4 +116,4 @@ python native/win-layer1/scripts/smoke_awakening_wave.py --action dissolve --rea
 
 `--debug-nack` 在 trigger 后调用 `layer1.debugSimulateInput {"kind":"mousemove"}`，经真实 `note_physical_input` -> nack 回调路径，随后 status 应为 `active:false`。该 debug 输入 RPC 只在 debug build 可用（release 会被拒绝）；默认 cycle 不需要它。
 
-真实像素/视觉观感（4–6 圈错峰是否清晰）仍需人工在实机上看一次；以上脚本和单测只证明调用链、结构预算与数学关系。
+PR `#400` 已在 Win11 Release 真机通过 `smoke_awakening_wave.py`（exit 0 / `SMOKE OK`；trigger generation 1、5 rings、texture 1,048,576 B ≤ 4,194,304 B、dissolve `active=false`、无焦点抢占）。真实像素/视觉观感（4–6 圈错峰是否清晰）仍需人工在实机上看一次；以上脚本和单测证明的是调用链、结构预算与数学关系，不替代主观视觉验收。

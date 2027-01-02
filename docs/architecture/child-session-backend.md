@@ -1,5 +1,9 @@
 # Windows Child Session execution backend (issue #90)
 
+> **ARCHIVED — 历史 DAG / 过渡规划文档（Archived banner，不再维护）**
+> 本文为 v0.2 / 早期 DAG 与包级规划期的历史资料，仅作追溯保留，**原文不删、不再更新**；文中的旧 `@inframe/*` / `packages/*` 拓扑、旧 IPC 草案与“规划中 / 待接线”状态**不代表当前实现或验收**。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）的架构与状态，请以 [`docs/architecture.md`](../architecture.md)、[`README.md`](../../README.md) 与 Issue [#374](https://github.com/wqty123/newtype/issues/374) 为准。
+
 Status: modular PoC boundary landed. Real loopback RDP logon, DWM composition
 verification and in-session capture/input remain hardware-gated acceptance items.
 This document and `native/win-layer1/src/child_session_backend.rs` describe the

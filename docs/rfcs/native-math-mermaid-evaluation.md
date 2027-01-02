@@ -1,5 +1,9 @@
 # RFC: Native pure-Rust math and Mermaid rendering evaluation (RaTeX / mermaid-rs-renderer)
 
+> **ARCHIVED — 历史评估记录（Archived banner，不再维护）**
+> 本文的基线、候选与评估结论是当时快照，仅作追溯保留，**原文不删、不再更新**；不代表当前主线状态或已采用实现。
+> 当前基线 `origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`（PR `#389`–`#400` 已合入）；当前结构与状态请以 [`docs/architecture.md`](../architecture.md) 与 [`README.md`](../../README.md) 为准。
+
 - **Status:** Proposed evaluation — no implementation in this change
 - **Date:** 2026-12-31
 - **Baseline:** `main @ eb7ea5683be2ff5563263162011c780b0e5f9127`

@@ -32,11 +32,39 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-## 实现状态盘点（当前主线 `main @ 7121431`）
+## 实现状态盘点（当前基线：`origin/main @ cc1874d`）
 
-> 以下条目均已对照主线源码与测试文件核实；凡未在物理 Windows 桌面完成真机验收的能力，一律单独列入「未完成 / 待真机验收」。
+> **基线对齐（2027-01-02）**：`origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`，已含 PR `#389`–`#400`。PR `#400` 修复 Win11 下 `DCompositionCreateDevice3` 请求 `IDCompositionDevice3` IID 导致的 `E_NOINTERFACE`（`0x80004002`），保留 `IDCompositionDevice2` 能力的 fallback（请求文档允许的 `IDCompositionDevice` IID，再 QI 到 Device2/Device3），并已在真机通过 `native/win-layer1/scripts/smoke_awakening_wave.py`（exit 0 / `SMOKE OK`）。
 
-### A. 已实现（主线代码已落地，附核心模块与测试）
+> **状态标签必须分开读**：**「契约已通」**＝类型、协议、单测或离线契约已落地，但**不等于真机可用**；**「真机可用」**＝在物理 Windows 桌面、真实宿主或真实设备上完成验收（有可复现的 smoke / 实测记录）。没有真机证据的条目不标「真机可用」。
+
+### 分介质适配器与外部条件（Issue #374）
+
+Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `normRect` / `anchor` / `writable` / `pinnedSpans`）由**分介质适配器（substrate adapters）**接入，不新增 MCP 原语。下表的「契约已通」与「真机可用」互不替代。
+
+| 能力 / 适配器 | 契约已通（离线可验证） | 真机可用（物理验收） | 外部 DLL / ONNX 权重 / 宿主条件 |
+|---|---|---|---|
+| `web-mv3` | ✅ PR `#389`：MV3 manifest + protocol / structure extraction / LivingNode 桥接 + 单测 | ❌ 未验收（尚无 Chrome/Edge 实际 load-unpacked 与网页 E2E 记录） | 无 DLL / ONNX。需 Chrome/Edge MV3 宿主（`manifest.json` 最低 116）加载 `extensions/web-mv3`；`newtypeWebMv3BridgeUrl` 的 loopback WebSocket 与 runtime 侧监听仍是接入 seam |
+| `dwrite_selective_adapter` | ✅ PR `#390`：`native/win-hook-driver/src/dwrite_selective_adapter.hpp`（host-gated opt-in；C++ 离线契约测试） | ❌ 未验收（真实 DirectWrite vtable resolver / injector attach / runtime producer / IPC 接线仍缺） | 需 Windows 宿主接入 `win-hook-driver` 与 MinHook-Detours 后端（默认 OFF 的 CMake FetchContent）、显式 SafetyInspector 门禁与目标进程；需系统 DirectWrite；无 ONNX 权重 |
+| `documentVectors` | ✅ PR `#392` 纯 TS `PdfVectorStreamAdapter`；PR `#395` 原生 `layer1.documentVectors`（`-32602` / `-32050`）；PR `#399` TS RPC 客户端桥接（预算、CropBox/旋转、`unresolved` 透传） | ❌ 尚无真机 PDF 验收；PR `#395` 明确本机没有 `pdfium.dll`，live pdfium 路径只编译未执行 | **`pdfium.dll`**（默认 `pdfium` feature；可用 `NEWTYPE_PDFIUM_LIBRARY` 指定）缺失/不可加载时返回结构化 `-32050`，不回退伪造几何；图片/unsupported/shading 保留在 `unresolved[]`，需另走 raster/OCR 兜底 |
+| Scenario B / `win-hook-driver` | ✅ 契约：SafetyInspector、detour/watchdog、DirectWrite/DXGI 边界、选择性预栅格适配器 | ❌ 未完成真实 MinHook/Detours attach、目标日文游戏/Galgame 实机验收 | 需宿主注入/attach 与 MinHook-Detours（默认 OFF）；本地量化 NMT 需 Python + CTranslate2 + 本地 NMT 模型权重（`workers/nmt/`，权重未随仓库分发）；不得绕过反作弊/PPL 门禁 |
+| Scenario G / 壁纸局部重绘 | ✅ 契约：`wallpaper-inpaint-worker.ts`、掩码/备份/原子替换/恢复 | ❌ 未完成真实 `IDesktopWallpaper` 宿主、分割与重绘后端端到端验收 | 需宿主 `IDesktopWallpaper` 适配与真实 mask/分割/重绘 backend；MobileSAM / `inpainting_lama`(LaMa) ONNX 权重未随库分发（仅 manifest 契约 + 宿主 SHA-256 pin）；`FastSAM-s` 仅 `eval/seg-bench`、默认关闭且无权重；MI-GAN 未引入 |
+| DComp 唤醒波纹 `layer1.overlay.awakening` | ✅ PR `#398`：4–6 环、单张 512×512 共享纹理（1,048,576 B ≤ 4 MiB 预算）、1-frame `input.nack` 溶散 | ✅ **PR `#400` 真机通过**：Win11 Release `smoke_awakening_wave.py` exit 0 / `SMOKE OK`；5 rings、dissolve `active=false`、无焦点抢占 | Win11 + 系统 DirectComposition / D3D11，无额外 DLL / 权重；4–6 环视觉观感仍需另行人工确认，不能由 smoke 推出 |
+
+#### 模型 / 输入依赖（仓库均不内置；缺失必须显式降级或报错）
+
+- **EyeTrax（眼动）**：需要摄像头 + 一个能 `import eyetrax` 的 Python 解释器，并先运行 `native/win-layer1/scripts/eyetrax_calibrate.py` 校准（vendored `third_party/eyetracklib` 只提供算法代码）；无 EyeTrax 时 `gaze-sidecar` 自动禁用，不伪造 gaze。
+- **ASR（语音）**：`sherpa-onnx` 流式 ASR + Silero VAD，需要麦克风与独立下发的 ONNX 模型 / DLL 文件（未随仓库分发）；仅热键 push-to-talk 时启动，不常驻 VAD。
+- **MobileSAM / `inpainting_lama`（LaMa）**：`os-perception-model-manifest.ts` 只定义 ONNX / DirectML 契约与宿主 SHA-256 pin，权重需宿主提供。v1 洁净底板明确不上 CPU LaMa，仅纯色/渐变拟合 + 周期纹理；失败显式走 ghost / 毛玻璃 fallback，不伪造像素。
+- **FastSAM-s**：仅 `eval/seg-bench` 默认关闭的基准；需自备 ONNX / 权重、本机实测通过且可用内存 >1.2 GB 才解锁，尚未接入生产路径。
+- **MI-GAN**：仓库未引入任何 MI-GAN 权重、后端或代码路径，不能宣称已可用。
+- **本地量化 NMT**：`workers/nmt` 需 Python + CTranslate2（v4.9.4）与模型权重；缺失时仅返回带标签的 deterministic mock fallback，不伪装真实翻译。
+
+### A. 既有契约清单（主线代码 / 离线测试已落地；非真机验收）
+
+> 以下为旧基线延续的详细模块清单，只作为「契约已通」证据；未列入上表的条目默认仍属「契约已通 / 真机待验收」。真机可用的新增证据见上表 PR `#400`。
+
+#### A.1 既有模块与测试明细（历史延续）
 
 #### 1. 通用 MCP 桥接与传输层
 - **4 个通用原语 + `stdio` / Streamable HTTP 双传输**：`runtime/src/layer1-mcp-main.ts`、`runtime/src/layer1-mcp.ts`、`runtime/src/mcp-transport.ts`。
@@ -75,6 +103,23 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
+### 近期主线增量（PR `#389`–`#400`，基线 `fdaf669` → `cc1874d`）
+
+- **`#389` — `web-mv3` 分介质适配器骨架**：`extensions/web-mv3/`（manifest、content script、service worker）与 `runtime/src/web-mv3/`（protocol / structure extraction / LivingNode 与 SceneCandidate 桥接 / host ingest / manifest validator）；契约已通。
+- **`#390` — `dwrite_selective_adapter`**：`native/win-hook-driver/src/dwrite_selective_adapter.hpp`，host-gated opt-in 的选择性 DirectWrite pre-raster 文本/几何适配器；契约已通。
+- **`#391` — idle WGC 租约收紧 + seg-bench 加固**：停止空闲时 WGC lease pinning；分割基准 fail-closed。
+- **`#392` — PDF source vector stream 适配器**：纯 TS `document-vector-stream.ts` / `pdf-vector-adapter.ts`，新增 CropBox + 旋转归一化、LivingNode 投影、预算与 unresolved fallback。
+- **`#393` — DComp ring surfaces、`node.peel` 洁净底板与 P-5 门控**：绑定 `IDCompositionSurface`、真实 `node.peel` → `layer1.backdrop.synthesize` RPC；ghost fallback 不伪造像素。
+- **`#394` — `node.peel` 的 `textureTile` 自动推导**：显式 payload 覆盖 > T0 `TileField` 区域分类统计 > 安全 `false` 回退。
+- **`#395` — 原生 `layer1.documentVectors` PDF 矢量源生产者**：pdfium 对象枚举、预算、结构化 `-32602` / `-32050`；需要 live `pdfium.dll`。
+- **`#396` — 原生 `tsfHost` 零焦点诊断**：`multimodal-gates` 路线判定（TSF host / 微输入条），不调用 Win32 焦点 API。
+- **`#397` — observe 冷路径优化**：冷 observe 预热、bare probe 缓存、滚动日志降噪。
+- **`#398` — DComp awakening wave RPC 与共享纹理瘦身**：4–6 环、单张 512×512 共享纹理（约 1 MiB，预算 4 MiB）、1-frame `input.nack` 溶散。
+- **`#399` — `documentVectors` TS RPC 客户端桥接**：请求校验、预算双端透传、`-32602` / `-32050` 结构化错误透传、`PdfVectorStreamAdapter` 输入。
+- **`#400` — Win11 `IDCompositionDevice2` `E_NOINTERFACE` 修复**：`DCompositionCreateDevice3` 请求文档允许的 `IDCompositionDevice` IID，再 QI 到 Device2/Device3；真机 `smoke_awakening_wave.py` 通过（exit 0 / `SMOKE OK`；5 rings、dissolve `active=false`、无焦点抢占）。
+
+---
+
 ### B. 需显式开启（opt-in）的能力
 
 > #237/#156 生产接线：`ambient-desktop-launcher.ts`（`ambientTyping` 设置按需构造/热切换；启动和热生效经 `ambient-typing-wire.ts` 的校验控制面 RPC 同步原生 gate）、`file-anchor-store.ts`（`startLayer1McpRuntime` 默认在 settings 同目录创建 `file-anchors.json`；`newtype.act` 本地 `fileAnchor.*` 操作与 `observe.fileAnchor` 查询）、`developer-annotation-bundle.ts`（`NewtypeRuntime.developerAnnotationBuilder` + `newtype.act` 本地 `developerAnnotation.*` 操作；`commit`/`commitOnEnter` 校验后进入现有 uiEvents/ledger）。不新增 MCP 原语。
@@ -90,7 +135,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-### C. 未完成 / 待真机验收（已知缺口）
+### C. 真机可用缺口（未完成 / 待真机验收）
 
 > 以下为尚未完成的硬件/真实桌面门禁。尤其注意：EyeTrax 摄像头硬件校准与连续追踪、微软拼音 TSF IME 实机组合/候选框行为、Windows Pro/Enterprise Child Session Pro（WTS 子会话/回环 RDP）均尚未完成真机验收，不得把现有代码或离线测试当作已验收结论。
 
@@ -165,7 +210,7 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 ### 环境要求
 - Node.js `>= 22.5.0`（使用了内置 `node:sqlite`）
 - Windows 10/11 + Rust stable toolchain（构建与运行 `native/win-layer1`）
-- 可选：`python` + `eyetrax`（启用摄像头眼动 sidecar）、`pdfium.dll`（缺失时自动回退至 `lopdf`）
+- 可选：`python` + `eyetrax`（启用摄像头眼动 sidecar）、`pdfium.dll`（PDF 文本路径缺失时自动回退至 `lopdf`；**`documentVectors` 矢量路径必须 `pdfium.dll`，不回退到 lopdf**；可用 `NEWTYPE_PDFIUM_LIBRARY` 指定路径）
 
 ### 一键安装与启动（Windows）
 
@@ -238,11 +283,27 @@ cargo build --release --locked
 
 ## 文档索引与许可证
 
-- [架构总览 (`docs/architecture.md`)](docs/architecture.md)
-- [路线图 (`docs/roadmap.md`)](docs/roadmap.md)
-- [多模态正交融合 (`docs/architecture/multimodal-orthogonal-fusion.md`)](docs/architecture/multimodal-orthogonal-fusion.md)
-- [空间落墨与 IME (`docs/architecture/spatial-ink-ime.md`)](docs/architecture/spatial-ink-ime.md)
-- [Child Session 后端设计 (`docs/architecture/child-session-backend.md`)](docs/architecture/child-session-backend.md)
+- [架构总览 (`docs/architecture.md`)](docs/architecture.md) — 当前架构基线
+- [DComp 唤醒波纹 (`docs/awakening-wave.md`)](docs/awakening-wave.md)
 - [PDF 源矢量流适配器 (`docs/architecture/pdf-vector-stream-adapter.md`)](docs/architecture/pdf-vector-stream-adapter.md)
 - [第三方依赖与来源 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)
 - **许可证**：[MIT License](LICENSE) — `Copyright (c) 2026 wqty123`
+
+### 历史归档（ARCHIVED；原文保留，不再维护）
+
+以下为早期 DAG / v0.2 规划与过渡文档；顶部均已加 **ARCHIVED** 横幅。它们仅作历史追溯，不再代表当前实现、基线或验收状态：**契约已通 / 真机可用** 请以本 README 上方表格与 [`docs/architecture.md`](docs/architecture.md) 为准。
+
+- [架构契约 v1（历史 DAG）](docs/architecture/architecture-contract.md)
+- [插件详细设计 v0.2](docs/architecture/plugin-detailed-design.md)
+- [深度系统工程规范](docs/architecture/deep-dive-systems-engineering.md)
+- [眼动追踪与多指代时空融合设计](docs/architecture/eye-tracking-and-deictic-fusion.md)
+- [多模态正交融合](docs/architecture/multimodal-orthogonal-fusion.md)
+- [Child Session 后端设计](docs/architecture/child-session-backend.md)
+- [Spatial Ink IME 规划](docs/architecture/spatial-ink-ime.md)
+- [newtype 设计书 v0.2](docs/design/newtype-design-v0.2.md)
+- [路线图 / 审计快照 (`docs/roadmap.md`)](docs/roadmap.md)
+- [Implementation Backlog（历史 DAG 规划）](docs/roadmap/implementation-backlog.md)
+- [RFC：原生数学 / Mermaid 评估](docs/rfcs/native-math-mermaid-evaluation.md)
+- [RFC #374 低延迟收口（历史测量）](docs/rfcs/374-low-latency-idle-and-reuse.md)
+- [RFC #374 MCP observe 延迟（历史测量）](docs/rfcs/374-mcp-observe-latency-and-log-noise.md)
+- [验收记录 #323 live readiness（历史凭证）](docs/acceptance/323-live-readiness-idle-spin.md)
