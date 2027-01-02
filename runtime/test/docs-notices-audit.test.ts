@@ -39,7 +39,9 @@ test('#342 roadmap and architecture keep the five-pillar anti-specialization bas
   assert.match(roadmap, /five-pillar anti-specialization framing/);
   assert.match(architecture, /five application-agnostic pillars/);
   assert.match(roadmap, /main @ 2c6b609/);
-  assert.match(architecture, /main @ 2c6b609d41a268f117ab968a3c016941c4be4822/);
+  // The architecture baseline moved to cc1874d in the docs-only update before
+  // this branch; the roadmap retains its historical 2c6b609 audit sections.
+  assert.match(architecture, /main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d/);
   for (const pr of ['#355', '#364', '#365', '#366', '#367', '#368', '#369']) {
     assert.ok(roadmap.includes(pr), 'roadmap missing PR marker ' + pr);
   }
