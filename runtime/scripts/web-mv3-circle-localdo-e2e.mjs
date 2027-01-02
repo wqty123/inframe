@@ -111,7 +111,9 @@ function fixtureHtml() {
     '<script type="importmap">{"imports":{"idiomorph":"/__vendor__/idiomorph.esm.js","perfect-freehand":"/__vendor__/perfect-freehand.esm.js"}}</script>',
     '<script type="module">',
     "import { morphLocalDoOverlay } from '/__runtime__/web-mv3/local-do-overlay.js';",
+    "import { planWebMv3CircleToAskOverlay, createWebMv3CircleToAskOverlayLifecycle } from '/__runtime__/web-mv3/circle-to-ask-overlay.js';",
     'window.__ntLocalDoMorph = morphLocalDoOverlay;',
+    'window.__ntCircleAskOverlayApi = { planWebMv3CircleToAskOverlay, createWebMv3CircleToAskOverlayLifecycle };',
     'window.__ntLocalDoReady = true;',
     '</script>',
     '<script type="module">',
@@ -633,10 +635,13 @@ async function main() {
     webMv3CircleLocalDoProtocol, WEB_MV3_CIRCLE_HIT_SOURCE, circleStrokeToLocalDoCurveStep, planWebMv3LiveTextReplacement,
     runWebMv3CircleToAsk, adaptLocalDoAnnotationStep,
     planWebMv3OcclusionPlacement, occlusionOverlapArea, ZERO_OCCLUSION_CHROME,
+    planWebMv3CircleToAskOverlay,
   } = runtime;
   const { validateLocalDoProtocol, applyLocalDoProtocol } = localDo;
   const coreRuntime = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'index.js')).href);
   const { planInlineMaskTextProps, measurePerceptualPair } = coreRuntime;
+  const feedbackGate = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'web-mv3', 'local-first-feedback-gate.js')).href);
+  const { LOCAL_FIRST_FEEDBACK_ONE_FRAME_BUDGET_MS: frameBudgetMs } = feedbackGate;
   const validatedManifest = validateWebMv3Manifest(manifest);
   for (const file of listWebMv3ManifestFiles(validatedManifest)) check(existsSync(join(extensionDir, file)), 'extension missing referenced file: ' + file);
 
@@ -776,8 +781,8 @@ async function main() {
     check(snapshot.url === pageUrl, 'snapshot url mismatch: ' + snapshot.url);
     check(snapshot.title === 'Newtype MV3 Circle-to-Ask E2E', 'snapshot title mismatch: ' + snapshot.title);
 
-    await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && window.__ntCircleReady === true && window.__ntDynamicReflowReady === true')) === true,
-      args.timeoutMs, 'page localDo overlay module and circle canvas ready');
+    await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && typeof window.__ntCircleAskOverlayApi === "object" && window.__ntCircleReady === true && window.__ntDynamicReflowReady === true')) === true,
+      args.timeoutMs, 'page localDo / circle-to-ask overlay / dynamic reflow modules and circle canvas ready');
 
     const targetBlock = snapshot.blocks.find((b) => b.selector === '#nt-circle-target');
     check(targetBlock && targetBlock.text === 'Circle target DOM text block for hit testing.', 'real DOM circle target block missing: '
@@ -1141,14 +1146,21 @@ async function main() {
     assert.equal(cleared.selectionEnd, 5);
     check(clearStats && clearStats.removed > 0, 'clear should remove the overlay nodes: ' + JSON.stringify(clearStats));
 
-    // #374: zero-occlusion smart placement for floating commentary.
-    const placement = planWebMv3OcclusionPlacement(snapshot, targetId, { width: 260, height: 30 }, {
-      preferredEdges: ['right', 'left', 'bottom', 'top'],
-      gap: 8,
+    // #374: circle-to-ask floating commentary lifecycle -- #422 placement + #424 stale cleanup.
+    const placementText = 'Floating commentary: zero occluded content.';
+    const circleOverlayInput = {
+      protocol: ask.protocol, status: ask.status, question: ask.question,
+      questionStep: ask.questionStep, questionProtocol: ask.questionProtocol,
+      selected: ask.selected, selectionPoint: ask.selectionPoint,
+    };
+    const overlayPlan = planWebMv3CircleToAskOverlay(snapshot, circleOverlayInput, {
+      width: 260, height: 30, preferredEdges: ['right', 'left', 'bottom', 'top'], gap: 8, text: placementText,
     });
-    check(placement, 'zero-occlusion placement returned null');
-    if (!placement) throw new Error('zero-occlusion placement missing');
-    assert.equal(placement.ok, true, 'placement must be zero-overlap: ' + JSON.stringify(placement));
+    check(overlayPlan, 'circle-to-ask overlay plan returned null');
+    if (!overlayPlan) throw new Error('circle-to-ask overlay plan missing');
+    const placement = overlayPlan.placement;
+    assert.equal(overlayPlan.placementOk, true, 'circle-to-ask commentary must be zero-occlusion: ' + JSON.stringify(placement));
+    assert.equal(placement.ok, true);
     assert.equal(placement.overlapArea, 0);
     assert.deepEqual(placement.overlaps, []);
     assert.equal(occlusionOverlapArea(placement.rect, targetBlock.rect), 0, 'placement must not cover the target content rect');
@@ -1160,54 +1172,55 @@ async function main() {
       && placement.rect.y + placement.rect.height <= snapshot.viewport.height,
       'placement must stay inside the viewport');
     assert.notEqual(placement.strategy, 'fallback');
-    assert.equal(placement.chrome.border, 0);
-    assert.equal(placement.chrome.borderRadius, 0);
-    assert.equal(placement.chrome.boxShadow, 'none');
-    assert.equal(placement.chrome.background, 'transparent');
-    assert.equal(placement.chrome.underline.widthPx, 1);
+    assert.equal(overlayPlan.chrome, ZERO_OCCLUSION_CHROME);
+    assert.equal(overlayPlan.chrome.border, 0);
+    assert.equal(overlayPlan.chrome.borderRadius, 0);
+    assert.equal(overlayPlan.chrome.boxShadow, 'none');
+    assert.equal(overlayPlan.chrome.background, 'transparent');
+    assert.equal(overlayPlan.chrome.underline.widthPx, 1);
+    assert.equal(overlayPlan.stepId, 'circle-answer-1');
+    assert.equal(overlayPlan.targetObjectId, targetId);
+    assert.equal(overlayPlan.staleMarker, 'circle-ask:circle-answer-1');
+    assert.equal(overlayPlan.attributes['data-newtype-web-mv3-overlay'], 'circle-ask:circle-answer-1');
+    assert.equal(overlayPlan.attributes['data-newtype-zero-occlusion'], '1');
+    assert.equal(overlayPlan.attributes['data-circle-to-ask-step-id'], 'circle-answer-1');
+    assert.equal(overlayPlan.attributes['data-circle-to-ask-target-object-id'], targetId);
+    for (const token of ['position:fixed', 'border:0px', 'border-bottom:1px solid currentColor', 'border-radius:0px', 'box-shadow:none', 'background:transparent', 'outline:0', 'outline-width:0', 'pointer-events:none']) {
+      assert.ok(overlayPlan.styleText.includes(token), 'missing zero-chrome overlay token: ' + token);
+    }
 
-    const placementText = 'Floating commentary: zero occluded content.';
-    const placementStyle = [
-      'position:fixed',
-      'left:' + placement.rect.x + 'px',
-      'top:' + placement.rect.y + 'px',
-      'width:' + placement.rect.width + 'px',
-      'height:' + placement.rect.height + 'px',
-      'box-sizing:border-box',
-      'margin:0', 'padding:0', 'border:0',
-      'border-bottom:' + placement.chrome.underline.widthPx + 'px ' + placement.chrome.underline.style + ' currentColor',
-      'border-radius:' + placement.chrome.borderRadius + 'px',
-      'box-shadow:' + placement.chrome.boxShadow,
-      'background:' + placement.chrome.background,
-      'outline:0', 'outline-width:0px',
-      'font:13px/18px Arial,sans-serif',
-      'color:rgb(20,20,20)',
-      'white-space:nowrap', 'overflow:hidden',
-      'pointer-events:none', 'z-index:2147483645',
-    ].join(';');
-    const placementRenderRaw = await evaluate('(() => {' +
-      ' const el = document.createElement("div");' +
-      ' el.id = "newtype-zero-occlusion-commentary";' +
-      ' el.setAttribute("data-newtype-zero-occlusion", "1");' +
-      ' el.textContent = ' + JSON.stringify(placementText) + ';' +
-      ' el.style.cssText = ' + JSON.stringify(placementStyle) + ';' +
-      ' document.body.appendChild(el);' +
-      ' const r = el.getBoundingClientRect();' +
-      ' const cs = getComputedStyle(el);' +
-      ' const focus = document.getElementById("e2e-focus");' +
-      ' return JSON.stringify({ found: true, text: el.textContent, rect: { x: r.x, y: r.y, width: r.width, height: r.height },' +
-      '  borderTopWidth: cs.borderTopWidth, borderRightWidth: cs.borderRightWidth,' +
-      '  borderBottomWidth: cs.borderBottomWidth, borderLeftWidth: cs.borderLeftWidth,' +
-      '  borderBottomStyle: cs.borderBottomStyle, borderRadius: cs.borderRadius,' +
+    const mountExpression = '(() => {' +
+      ' const api = window.__ntCircleAskOverlayApi;' +
+      ' if (!api || typeof api.createWebMv3CircleToAskOverlayLifecycle !== "function") return JSON.stringify({ mounted: false, reason: "missing-api" });' +
+      ' const snapshot = ' + JSON.stringify(snapshot) + ';' +
+      ' const result = ' + JSON.stringify(circleOverlayInput) + ';' +
+      ' try {' +
+      ' const lifecycle = api.createWebMv3CircleToAskOverlayLifecycle({ window, document, snapshot, result, width: 260, height: 30, preferredEdges: ["right", "left", "bottom", "top"], gap: 8, text: ' + JSON.stringify(placementText) + ' });' +
+      ' if (!lifecycle) return JSON.stringify({ mounted: false, reason: "lifecycle-null" });' +
+      ' window.__ntCircleAskOverlayLifecycle = lifecycle;' +
+      ' window.__ntCircleAskOverlayInputs = { snapshot, result };' +
+      ' const el = lifecycle.element; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const focus = document.getElementById("e2e-focus");' +
+      ' return JSON.stringify({ mounted: true, id: el.id, text: el.textContent, rect: { x: r.x, y: r.y, width: r.width, height: r.height },' +
+      '  marker: el.getAttribute("data-newtype-web-mv3-overlay"), zeroOcclusion: el.getAttribute("data-newtype-zero-occlusion"),' +
+      '  stepAttr: el.getAttribute("data-circle-to-ask-step-id"), targetAttr: el.getAttribute("data-circle-to-ask-target-object-id"),' +
+      '  borderTopWidth: cs.borderTopWidth, borderRightWidth: cs.borderRightWidth, borderBottomWidth: cs.borderBottomWidth, borderLeftWidth: cs.borderLeftWidth,' +
+      '  borderBottomStyle: cs.borderBottomStyle, borderTopStyle: cs.borderTopStyle, borderRadius: cs.borderRadius,' +
       '  boxShadow: cs.boxShadow, backgroundColor: cs.backgroundColor, backgroundImage: cs.backgroundImage,' +
       '  outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth, pointerEvents: cs.pointerEvents,' +
-      '  activeId: document.activeElement && document.activeElement.id,' +
-      '  selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,' +
-      '  hasBox: el.tagName === "DIV" });' +
-      ' })()');
-    const placementProbe = JSON.parse(placementRenderRaw);
-    assert.equal(placementProbe.found, true);
+      '  activeId: document.activeElement && document.activeElement.id, selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,' +
+      '  lifecycleVisible: lifecycle.visible, clearCount: lifecycle.clearCount });' +
+      ' } catch (error) { return JSON.stringify({ mounted: false, reason: String(error && error.stack || error) }); }' +
+      '})()';
+    const placementProbe = JSON.parse(await evaluate(mountExpression));
+    assert.equal(placementProbe.mounted, true, 'circle-to-ask overlay lifecycle did not mount: ' + JSON.stringify(placementProbe));
+    assert.equal(placementProbe.id, overlayPlan.domId);
     assert.equal(placementProbe.text, placementText);
+    assert.equal(placementProbe.marker, overlayPlan.attributes['data-newtype-web-mv3-overlay']);
+    assert.equal(placementProbe.zeroOcclusion, '1');
+    assert.equal(placementProbe.stepAttr, 'circle-answer-1');
+    assert.equal(placementProbe.targetAttr, targetId);
+    assert.equal(placementProbe.lifecycleVisible, true);
+    assert.equal(placementProbe.clearCount, 0);
     for (const key of ['x', 'y', 'width', 'height']) {
       assert.ok(Math.abs(placementProbe.rect[key] - placement.rect[key]) < 0.01, 'rendered placement rect differs: ' + key + ' ' + JSON.stringify(placementProbe.rect));
     }
@@ -1220,6 +1233,7 @@ async function main() {
     assert.equal(placementProbe.borderLeftWidth, '0px');
     assert.equal(placementProbe.borderBottomWidth, '1px');
     assert.equal(placementProbe.borderBottomStyle, 'solid');
+    assert.equal(placementProbe.borderTopStyle, 'none');
     assert.equal(placementProbe.borderRadius, '0px');
     assert.equal(placementProbe.boxShadow, 'none');
     assert.equal(placementProbe.backgroundColor, 'rgba(0, 0, 0, 0)');
@@ -1231,7 +1245,6 @@ async function main() {
     assert.equal(placementProbe.selectionStart, 2);
     assert.equal(placementProbe.selectionEnd, 5);
     assert.equal(ZERO_OCCLUSION_CHROME.underline.widthPx, 1);
-
     // #374: instant stale-overlay cleanup on real events. Three marked overlays
     // must vanish in the same scroll event turn and leave zero residual nodes.
     const staleScrollSpace = JSON.parse(await evaluate('JSON.stringify((() => { const s = document.createElement("div"); s.id = "newtype-stale-cleanup-scroll-spacer"; s.style.height = "2400px"; s.style.pointerEvents = "none"; document.body.appendChild(s); return { scrollHeight: document.documentElement.scrollHeight, innerHeight }; })())'));
@@ -1239,7 +1252,7 @@ async function main() {
     const staleExtras = JSON.parse(await evaluate('(' + pageAddStaleOverlays.toString() + ')(' + JSON.stringify(['stale-scroll-1', 'stale-scroll-2', 'stale-scroll-3']) + ')'));
     assert.equal(staleExtras.present.length, 3, 'three stale scroll overlays must exist: ' + JSON.stringify(staleExtras));
     const staleArmed = JSON.parse(await evaluate('(' + pageArmScrollCleanupProbe.toString() + ')()'));
-    assert.equal(staleArmed.beforeCount, 3);
+    assert.equal(staleArmed.beforeCount, staleExtras.present.length + 1, 'three synthetic stale overlays plus the mounted circle-to-ask commentary');
     await evaluate('window.scrollTo(0, 520); "scroll-requested"');
     const staleScrollProbe = await waitFor(async () => {
       const probe = JSON.parse(await evaluate('JSON.stringify(window.__ntStaleCleanupProbe)'));
@@ -1249,30 +1262,73 @@ async function main() {
     const staleEarliestScrollAt = await evaluate('window.__ntEarliestScrollAt');
     check(staleEarliestScrollAt !== null && staleScrollProbe.removedAt !== null, 'scroll cleanup timestamps missing: ' + JSON.stringify({ staleEarliestScrollAt, staleScrollProbe }));
     const staleScrollClearMs = staleScrollProbe.removedAt - staleEarliestScrollAt;
-    check(staleScrollClearMs >= 0 && staleScrollClearMs < 16, 'scroll must clear stale overlays in <16ms, measured ' + staleScrollClearMs + 'ms');
+    check(staleScrollClearMs >= 0 && staleScrollClearMs <= frameBudgetMs, 'scroll must clear stale overlays within the 60Hz one-frame budget (' + frameBudgetMs + 'ms), measured ' + staleScrollClearMs + 'ms');
     assert.equal(await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'), 0, 'scroll must leave zero residual overlay nodes');
     assert.equal(await evaluate('document.getElementById("newtype-l1-local-do-root").childElementCount'), 0, 'scroll must leave the overlay root empty');
     check((await evaluate('window.scrollY')) > 0, 'real page scroll did not move');
+
+    // The mounted circle-to-ask commentary is itself stale-marked and must be
+    // cleared by the lifecycle controller on the same scroll event turn.
+    const overlayAfterScroll = JSON.parse(await evaluate('JSON.stringify({ exists: !!document.getElementById(' + JSON.stringify(overlayPlan.domId) + '), visible: window.__ntCircleAskOverlayLifecycle.visible, lastClear: window.__ntCircleAskOverlayLifecycle.lastClear, clearCount: window.__ntCircleAskOverlayLifecycle.clearCount })'));
+    assert.equal(overlayAfterScroll.exists, false, 'scroll must remove the circle-to-ask commentary node: ' + JSON.stringify(overlayAfterScroll));
+    assert.equal(overlayAfterScroll.visible, false);
+    assert.equal(overlayAfterScroll.lastClear && overlayAfterScroll.lastClear.reason, 'scroll');
+    assert.ok(overlayAfterScroll.lastClear && overlayAfterScroll.lastClear.elapsedMs <= frameBudgetMs, 'lifecycle cleanup exceeded the 60Hz frame budget: ' + JSON.stringify(overlayAfterScroll.lastClear));
+    assert.ok(overlayAfterScroll.clearCount >= 1);
 
     const dispatchStaleEvent = async (kind, id) => JSON.parse(
       await evaluate('(' + pageDispatchStaleEvent.toString() + ')(' + JSON.stringify(kind) + ', ' + JSON.stringify(id) + ')'),
     );
     const staleBlur = await dispatchStaleEvent('blur', 'stale-blur-1');
     assert.equal(staleBlur.before, 1); assert.equal(staleBlur.after, 0);
-    check(staleBlur.elapsedMs >= 0 && staleBlur.elapsedMs < 16, 'blur cleanup too slow: ' + staleBlur.elapsedMs);
+    check(staleBlur.elapsedMs >= 0 && staleBlur.elapsedMs <= frameBudgetMs, 'blur cleanup exceeds one-frame budget: ' + staleBlur.elapsedMs);
     assert.equal(staleBlur.activeId, 'e2e-focus');
     const staleVisibility = await dispatchStaleEvent('visibilitychange', 'stale-visibility-1');
     assert.equal(staleVisibility.before, 1); assert.equal(staleVisibility.after, 0);
-    check(staleVisibility.elapsedMs >= 0 && staleVisibility.elapsedMs < 16, 'visibility cleanup too slow: ' + staleVisibility.elapsedMs);
+    check(staleVisibility.elapsedMs >= 0 && staleVisibility.elapsedMs <= frameBudgetMs, 'visibility cleanup exceeds one-frame budget: ' + staleVisibility.elapsedMs);
     const staleResize = await dispatchStaleEvent('resize', 'stale-resize-1');
     assert.equal(staleResize.before, 1); assert.equal(staleResize.after, 0);
-    check(staleResize.elapsedMs >= 0 && staleResize.elapsedMs < 16, 'resize cleanup too slow: ' + staleResize.elapsedMs);
+    check(staleResize.elapsedMs >= 0 && staleResize.elapsedMs <= frameBudgetMs, 'resize cleanup exceeds one-frame budget: ' + staleResize.elapsedMs);
     const staleContext = await dispatchStaleEvent('popstate', 'stale-context-1');
     assert.equal(staleContext.before, 1); assert.equal(staleContext.after, 0);
-    check(staleContext.elapsedMs >= 0 && staleContext.elapsedMs < 16, 'context-switch cleanup too slow: ' + staleContext.elapsedMs);
+    check(staleContext.elapsedMs >= 0 && staleContext.elapsedMs <= frameBudgetMs, 'context-switch cleanup exceeds one-frame budget: ' + staleContext.elapsedMs);
     assert.equal(staleContext.activeId, 'e2e-focus');
     assert.equal(staleContext.selectionStart, 2); assert.equal(staleContext.selectionEnd, 5);
     assert.equal(await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'), 0, 'all cleanup paths must leave zero residual nodes');
+
+    // Re-mount the real circle-to-ask lifecycle for each sync event path and
+    // assert the node is gone in the same event turn with focus untouched.
+    const lifecycleEvents = [];
+    for (const kind of ['blur', 'visibilitychange', 'resize', 'popstate']) {
+      const dispatchCode = kind === 'visibilitychange'
+        ? ' document.dispatchEvent(new Event("visibilitychange"));'
+        : ' window.dispatchEvent(new Event(' + JSON.stringify(kind) + '));';
+      const raw = await evaluate('(() => {' +
+        ' const api = window.__ntCircleAskOverlayApi; const inputs = window.__ntCircleAskOverlayInputs;' +
+        ' const lifecycle = api.createWebMv3CircleToAskOverlayLifecycle({ window, document, snapshot: inputs.snapshot, result: inputs.result, width: 260, height: 30, preferredEdges: ["right", "left", "bottom", "top"], gap: 8, text: ' + JSON.stringify(placementText) + ' });' +
+        ' if (!lifecycle) return JSON.stringify({ mounted: false });' +
+        ' const before = document.querySelectorAll("[data-newtype-web-mv3-overlay]").length;' +
+        ' const startedAt = performance.now();' + dispatchCode +
+        ' const finishedAt = performance.now();' +
+        ' const focus = document.getElementById("e2e-focus");' +
+        ' const payload = JSON.stringify({ mounted: true, kind: ' + JSON.stringify(kind) + ', before, after: document.querySelectorAll("[data-newtype-web-mv3-overlay]").length, elapsedMs: finishedAt - startedAt, visible: lifecycle.visible, lastClear: lifecycle.lastClear, clearCount: lifecycle.clearCount, activeId: document.activeElement && document.activeElement.id, selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd });' +
+        ' lifecycle.stop();' +
+        ' return payload;' +
+        '})()');
+      const eventClear = JSON.parse(raw);
+      const expectedReason = kind === 'popstate' ? 'context-switch' : kind;
+      assert.equal(eventClear.mounted, true, 'lifecycle did not mount for ' + kind + ': ' + raw);
+      assert.equal(eventClear.before, 1, 'lifecycle overlay must be the only marker for ' + kind);
+      assert.equal(eventClear.after, 0, kind + ' must clear the circle-to-ask lifecycle overlay');
+      assert.equal(eventClear.visible, false);
+      assert.equal(eventClear.lastClear && eventClear.lastClear.reason, expectedReason, kind + ' cleanup reason');
+      assert.equal(eventClear.clearCount, 1);
+      check(eventClear.elapsedMs >= 0 && eventClear.elapsedMs <= frameBudgetMs, kind + ' lifecycle clear exceeded the 60Hz one-frame budget: ' + eventClear.elapsedMs);
+      assert.equal(eventClear.activeId, 'e2e-focus');
+      assert.equal(eventClear.selectionStart, 2);
+      assert.equal(eventClear.selectionEnd, 5);
+      lifecycleEvents.push(eventClear);
+    }
 
     const staleCleanup = {
       scroll: { ...staleScrollProbe, scrollStartAt: staleEarliestScrollAt, latencyMs: staleScrollClearMs, afterCount: 0, scrollY: await evaluate('window.scrollY') },
@@ -1381,6 +1437,23 @@ async function main() {
       dynamicReflow: dynamicReflowSummary,
     };
     summary.staleCleanup = staleCleanup;
+    summary.staleCleanup.lifecycleWired = true;
+    summary.staleCleanup.lifecycleAfterScroll = overlayAfterScroll;
+    summary.staleCleanup.lifecycleEvents = lifecycleEvents;
+    summary.staleCleanup.frameBudgetMs = frameBudgetMs;
+    summary.zeroOcclusion.lifecycle = {
+      protocol: overlayPlan.protocol,
+      stepId: overlayPlan.stepId,
+      targetObjectId: overlayPlan.targetObjectId,
+      staleMarker: overlayPlan.staleMarker,
+      attributes: overlayPlan.attributes,
+      rect: overlayPlan.rect,
+      placementOk: overlayPlan.placementOk,
+      styleText: overlayPlan.styleText,
+      probe: placementProbe,
+      afterScroll: overlayAfterScroll,
+      events: lifecycleEvents,
+    };
     summary.typeset = {
       plans: typesetPlans.map((entry) => ({
         stepId: entry.stepId, nodeId: entry.node, backgroundRgb: entry.block.backgroundRgb, rect: entry.block.rect,
@@ -1425,6 +1498,7 @@ async function main() {
     console.log('localDo clear: ' + JSON.stringify({ stats: clearStats, probe: cleared }));
     console.log('zero-occlusion placement: ' + JSON.stringify(summary.zeroOcclusion));
     console.log('dynamic reflow: ' + JSON.stringify(summary.dynamicReflow));
+    console.log('circle-to-ask overlay lifecycle: ' + JSON.stringify({ protocol: overlayPlan.protocol, stepId: overlayPlan.stepId, staleMarker: overlayPlan.staleMarker, placement: { ok: placement.ok, strategy: placement.strategy, edge: placement.edge, rect: placement.rect }, probe: placementProbe, afterScroll: overlayAfterScroll, events: lifecycleEvents, frameBudgetMs }));
     console.log('stale cleanup: ' + JSON.stringify(summary.staleCleanup));
     console.log('extension id: ' + extensionId);
     console.log('bridge hello: ' + JSON.stringify(hello.json));
