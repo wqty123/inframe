@@ -11,6 +11,11 @@ import {
   type NewtypeSettingsSnapshot,
   type NewtypeSettingsStore,
 } from './settings.js';
+import {
+  isEyetraxCalibrationApiPath,
+  type EyetraxCalibrationService,
+  type EyetraxCalibrationStatus,
+} from './eyetrax-calibration.js';
 
 export interface NewtypeSettingsSlaSample {
   readonly tool: string;
@@ -57,6 +62,8 @@ export interface NewtypeSettingsHttpContext {
   readonly ambientTypingClient?: NewtypeAmbientTypingControlClient;
   /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
   readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
+  /** #342/#374: optional EyeTrax 9-point calibration service for the settings API. */
+  readonly eyetraxCalibration?: EyetraxCalibrationService;
 }
 
 /** Read-only summary contract: the top-level MCP surface stays exactly four primitives. */
@@ -244,6 +251,8 @@ export interface NewtypeSettingsApiResponse {
   readonly status: NewtypeSettingsRuntimeStatus & { readonly sampledAt: number };
   /** #342: actual listener stats from runtime; null when no listener bridge exists. */
   readonly webMv3Bridge: WebMv3BridgeRuntimeStatus | null;
+  /** #342/#374: EyeTrax 9-point calibration model status and current run state. */
+  readonly eyetraxCalibration: EyetraxCalibrationStatus | null;
 }
 
 async function buildSettingsApiResponse(
@@ -317,6 +326,7 @@ async function buildSettingsApiResponse(
     },
     status: { ...status, sampledAt: Date.now() },
     webMv3Bridge: status.webMv3Bridge ?? null,
+    eyetraxCalibration: context.eyetraxCalibration?.status() ?? null,
   };
 }
 
@@ -412,8 +422,31 @@ export async function handleNewtypeSettingsRequest(
       },
       mcpEndpoint: response.mcp.endpoint,
       webMv3Bridge: response.webMv3Bridge,
+      eyetraxCalibration: response.eyetraxCalibration,
       sampledAt: response.status.sampledAt,
     });
+    return;
+  }
+  if (isEyetraxCalibrationApiPath(url.pathname)) {
+    if (method !== 'POST') { methodNotAllowed(res, 'POST'); return; }
+    const service = context.eyetraxCalibration;
+    if (!service) {
+      writeSettingsJson(res, 503, { ok: false, error: 'eyetrax_calibration_unavailable', message: 'EyeTrax 校准服务不可用。' });
+      return;
+    }
+    let result;
+    try {
+      result = await service.start();
+    } catch (error) {
+      writeSettingsJson(res, 500, { ok: false, error: 'eyetrax_calibration_start_failed', message: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    if (result.accepted) {
+      writeSettingsJson(res, 202, { ok: true, accepted: true, code: result.code, message: result.message, eyetraxCalibration: result.status });
+      return;
+    }
+    const status = result.code === 'already_running' ? 409 : 503;
+    writeSettingsJson(res, status, { ok: false, accepted: false, error: result.code === 'already_running' ? 'calibration_already_running' : result.code, code: result.code, message: result.message, eyetraxCalibration: result.status });
     return;
   }
   if (url.pathname !== '/api/settings') {

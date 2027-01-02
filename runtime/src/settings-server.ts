@@ -5,6 +5,7 @@ import {
   type NewtypeSettingsRuntimeStatus,
   type NewtypeSettingsStatusProvider,
 } from './settings-http.js';
+import { createEyetraxCalibrationService, type EyetraxCalibrationService } from './eyetrax-calibration.js';
 import { NewtypeSettingsStore } from './settings.js';
 import { isSameOriginSettingsRequest, isStrictIPv4LoopbackAuthority } from './mcp-transport.js';
 import type { SettingsStore } from './settings-store.js';
@@ -36,6 +37,7 @@ export interface SettingsServerOptions {
   readonly statusProvider?: SettingsStatusProvider;
   readonly getStatus?: SettingsStatusProvider;
   readonly htmlPath?: string;
+  readonly eyetraxCalibration?: EyetraxCalibrationService;
 }
 export interface SettingsServerHandle {
   readonly url: string;
@@ -81,6 +83,7 @@ function writeForbidden(res: ServerResponse): void {
 /** Standalone on-demand wrapper; route semantics live in the shared settings-http handler. */
 export async function startSettingsServer(options: SettingsServerOptions): Promise<SettingsServerHandle> {
   const store = legacyStoreOf(options.store);
+  const eyetraxCalibration = options.eyetraxCalibration ?? createEyetraxCalibrationService();
   const requestedPort = options.port ?? 39272;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
     throw new RangeError('settings server port must be an integer in 0..65535');
@@ -103,6 +106,7 @@ export async function startSettingsServer(options: SettingsServerOptions): Promi
           mcpToolNames: MCP_PRIMITIVES,
           getMcpEndpoint: () => `http://127.0.0.1:${store.snapshot().mcpPort}${MCP_HTTP_PATH}`,
           ...(legacyStatus !== undefined ? { getRuntimeStatus: legacyStatus } : {}),
+          eyetraxCalibration,
         });
       } catch (error) {
         if (!res.headersSent) {
@@ -126,6 +130,7 @@ export async function startSettingsServer(options: SettingsServerOptions): Promi
     port: address.port,
     server,
     close: () => new Promise<void>((resolveClose) => {
+      eyetraxCalibration.dispose();
       if (!server.listening) { resolveClose(); return; }
       server.close(() => resolveClose());
       server.closeAllConnections?.();

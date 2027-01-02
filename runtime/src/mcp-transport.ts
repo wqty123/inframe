@@ -42,6 +42,11 @@ import {
   type NewtypeAmbientTypingControlClient,
   type NewtypeSettingsStatusProvider,
 } from './settings-http.js';
+import {
+  createEyetraxCalibrationService,
+  isEyetraxCalibrationApiPath,
+  type EyetraxCalibrationService,
+} from './eyetrax-calibration.js';
 import type {
   ActionOp,
   BackdropSynthesisResult,
@@ -3156,6 +3161,8 @@ export interface NewtypeMcpHttpServerOptions extends NewtypeMcpServerOptions {
   readonly ambientTypingClient?: NewtypeAmbientTypingControlClient;
   /** #237: optional callback alternative to ambientTypingClient (takes precedence). */
   readonly onAmbientTypingChanged?: (enabled: boolean) => void | Promise<void>;
+  /** #342/#374: EyeTrax calibration service; defaults to the real probe-backed service. */
+  readonly eyetraxCalibration?: EyetraxCalibrationService;
 }
 
 export interface NewtypeMcpHttpServerHandle {
@@ -3206,6 +3213,7 @@ export async function startNewtypeMcpHttpServer(
     ...(options.maxRequestBodySize ? { maxRequestBodySize: options.maxRequestBodySize } : {}),
   });
   const settingsStore = options.settingsStore ?? new NewtypeSettingsStore({ env: process.env });
+  const eyetraxCalibration = options.eyetraxCalibration ?? createEyetraxCalibrationService();
   const getSettingsRuntimeStatus: NewtypeSettingsStatusProvider = options.getSettingsRuntimeStatus ?? (() => {
     const state = runtime.getState();
     return {
@@ -3230,6 +3238,7 @@ export async function startNewtypeMcpHttpServer(
         const isSettingsRoute = pathname === '/settings'
           || pathname === '/api/settings'
           || pathname === '/api/status'
+          || isEyetraxCalibrationApiPath(pathname)
           || (pathname === '/' && path !== '/');
         if (!isMcpRoute && !isSettingsRoute) {
           writeJsonError(res, 404, 'not_found');
@@ -3257,6 +3266,7 @@ export async function startNewtypeMcpHttpServer(
             getRuntimeStatus: getSettingsRuntimeStatus,
             ...(options.ambientTypingClient !== undefined ? { ambientTypingClient: options.ambientTypingClient } : {}),
             ...(options.onAmbientTypingChanged !== undefined ? { onAmbientTypingChanged: options.onAmbientTypingChanged } : {}),
+            eyetraxCalibration,
           });
           return;
         }
@@ -3300,6 +3310,7 @@ export async function startNewtypeMcpHttpServer(
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
     });
+    eyetraxCalibration.dispose();
     await mcpHandler.close();
     if (startedHere) await runtime.stop();
   };
