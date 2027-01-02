@@ -59,7 +59,7 @@ export interface WebMv3HostAnnotationStyle {
   readonly contrastBackground: PerceptualBackground;
   readonly contrast: PerceptualContrastResult;
   readonly textColor: string;
-  /** Transparent unless the OKLab/OKLCH solver needs a minimal contrast plate (#415). */
+  /** Strict zero-plate contract: always transparent; contrast uses pure ink polarity + the one-pixel hairline only. */
   readonly fillColor: string;
   readonly strokeColor: string;
   readonly strokeColorSource: 'sampled-border' | 'oklch-auto';
@@ -79,11 +79,6 @@ export interface WebMv3HostConnectorOptions {
 
 function hostCssRgb(rgb: PerceptualRgb): string {
   return 'rgb(' + Math.round(rgb[0]) + ', ' + Math.round(rgb[1]) + ', ' + Math.round(rgb[2]) + ')';
-}
-
-function hostCssRgba(rgb: PerceptualRgb, alpha: number): string {
-  const rounded = Math.max(0, Math.min(1, Math.round(alpha * 1000) / 1000));
-  return 'rgba(' + Math.round(rgb[0]) + ', ' + Math.round(rgb[1]) + ', ' + Math.round(rgb[2]) + ', ' + rounded + ')';
 }
 
 const HOST_EDGE_NORMALS: Readonly<Record<HostBorderSide, { readonly x: number; readonly y: number }>> = {
@@ -132,19 +127,28 @@ function hostConnectorAnchor(host: HostBorderStyleSample, edge: ConnectorEdge, o
 }
 
 /**
- * Turn a real sampled host into a declarative frameless style: text/plate from
- * OKLab/OKLCH contrast, accent stroke from a visible sampled border when that
- * colour meets contrast, and stroke width/style from the actual visible border.
- * Caller-supplied connector path/stroke/marker options stay independent.
+ * Turn a real sampled host into a declarative frameless style: text ink from
+ * OKLab/OKLCH contrast with plates disabled (pure black/white ink fallback for
+ * mid-tones), accent stroke from a visible sampled border when that colour is
+ * readable, and stroke width/style from the actual visible border. Background
+ * fill is always transparent. Caller-supplied connector options stay independent.
  */
 export function deriveWebMv3HostAnnotationStyle(host: HostBorderStyleSample | null | undefined): WebMv3HostAnnotationStyle | null {
   if (!host || host.protocol !== HOST_BORDER_STYLE_SAMPLER_PROTOCOL) return null;
-  const contrast = solvePerceptualContrast(host.contrastBackground);
-  if (!contrast || !contrast.ok) return null;
+  // #374 reflection: zero background plate/box. Solve ink against the sampled
+  // background with plates forbidden; mid-tones retry the pure black/white ink
+  // polarity (and a hairline stroke), so readability never adds a filled box.
+  let contrast = solvePerceptualContrast(host.contrastBackground, { allowPlate: false });
+  if (!contrast) return null;
+  if (!contrast.ok) {
+    const pureInk = solvePerceptualContrast(host.contrastBackground, {
+      allowPlate: false, foregroundCandidates: [[0, 0, 0], [255, 255, 255]],
+    });
+    if (pureInk?.ok) contrast = pureInk;
+  }
+  if (!contrast.ok) return null;
   const textColor = hostCssRgb(contrast.foreground);
-  const fillColor = contrast.plate
-    ? hostCssRgba(contrast.plate.rgb, contrast.plate.alpha)
-    : 'transparent';
+  const fillColor = 'transparent';
   let strokeColor = textColor;
   let strokeColorSource: WebMv3HostAnnotationStyle['strokeColorSource'] = 'oklch-auto';
   if (host.border.visible && host.border.visibleColor) {

@@ -113,7 +113,8 @@ function overlayStyleText(
 ): string {
   const color = token(options.textColor) ?? (hostStyle ? token(hostStyle.textColor) ?? 'currentColor' : 'currentColor');
   const underlineColor = hostStyle ? token(hostStyle.strokeColor) ?? 'currentColor' : 'currentColor';
-  const background = hostStyle ? token(hostStyle.fillColor) ?? chrome.background : chrome.background;
+  // Strict zero-plate contract: the commentary never renders a background fill.
+  const background = chrome.background;
   const zIndex = Number.isFinite(options.zIndex) ? Math.trunc(options.zIndex as number) : CIRCLE_TO_ASK_OVERLAY_DEFAULT_Z_INDEX;
   return [
     'position:fixed',

@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+import { inflateSync } from 'node:zlib';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -107,6 +108,89 @@ async function waitForTarget(debugPort, predicate, timeoutMs, label) {
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error && error.code === 'EPERM'; }
+}
+
+function svgRgb(p) { return p ? [p.r, p.g, p.b] : null; }
+function srgbByteToLinear(v) { const c = v / 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+function pixelLuminance(p) { return 0.2126 * srgbByteToLinear(p.r) + 0.7152 * srgbByteToLinear(p.g) + 0.0722 * srgbByteToLinear(p.b); }
+function pixelContrast(a, b) { const la = pixelLuminance(a); const lb = pixelLuminance(b); return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05); }
+function pixelClose(p, rgb, tolerance = 2) { return Math.abs(p.r - rgb[0]) <= tolerance && Math.abs(p.g - rgb[1]) <= tolerance && Math.abs(p.b - rgb[2]) <= tolerance; }
+
+/** Minimal PNG codec for actual Chrome/Edge screenshot pixels (8-bit RGB/RGBA, non-interlaced). */
+function decodeScreenshotPng(buffer) {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (!Buffer.isBuffer(buffer) || buffer.length < 8) throw new Error('screenshot is not a PNG buffer');
+  for (let i = 0; i < sig.length; i += 1) if (buffer[i] !== sig[i]) throw new Error('screenshot PNG signature mismatch');
+  let offset = 8; let width = 0; let height = 0; let bitDepth = 0; let colorType = 0; let interlace = 0; const idats = [];
+  while (offset + 12 <= buffer.length) {
+    const len = buffer.readUInt32BE(offset);
+    const type = buffer.toString('ascii', offset + 4, offset + 8);
+    const data = buffer.subarray(offset + 8, offset + 8 + len);
+    offset += 12 + len;
+    if (type === 'IHDR') { width = data.readUInt32BE(0); height = data.readUInt32BE(4); bitDepth = data[8]; colorType = data[9]; interlace = data[12]; }
+    else if (type === 'IDAT') idats.push(data);
+    else if (type === 'IEND') break;
+  }
+  if (!width || !height) throw new Error('PNG IHDR missing');
+  if (bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) throw new Error('unsupported PNG format: bitDepth=' + bitDepth + ' colorType=' + colorType + ' interlace=' + interlace);
+  const channels = colorType === 6 ? 4 : 3;
+  const rowBytes = width * channels; const raw = inflateSync(Buffer.concat(idats));
+  if (raw.length !== (rowBytes + 1) * height) throw new Error('PNG inflated size mismatch');
+  const out = Buffer.alloc(rowBytes * height);
+  const paeth = (a, b, c) => { const p = a + b - c; const pa = Math.abs(p - a); const pb = Math.abs(p - b); const pc = Math.abs(p - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; };
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (rowBytes + 1)]; const src = y * (rowBytes + 1) + 1; const dst = y * rowBytes;
+    for (let x = 0; x < rowBytes; x += 1) {
+      const a = x >= channels ? out[dst + x - channels] : 0; const b = y > 0 ? out[dst - rowBytes + x] : 0; const c = x >= channels && y > 0 ? out[dst - rowBytes + x - channels] : 0;
+      let value = 0;
+      if (filter === 0) value = raw[src + x];
+      else if (filter === 1) value = raw[src + x] + a;
+      else if (filter === 2) value = raw[src + x] + b;
+      else if (filter === 3) value = raw[src + x] + Math.floor((a + b) / 2);
+      else if (filter === 4) value = raw[src + x] + paeth(a, b, c);
+      else throw new Error('unsupported PNG filter ' + filter);
+      out[dst + x] = value & 255;
+    }
+  }
+  return { width, height, colorType, bitDepth, channels, getPixel(x, y) {
+    if (x < 0 || y < 0 || x >= width || y >= height) throw new Error('pixel outside screenshot: ' + x + ',' + y);
+    const i = (y * width + x) * channels; return { r: out[i], g: out[i + 1], b: out[i + 2], a: channels === 4 ? out[i + 3] : 255 };
+  } };
+}
+
+/** Inspect real screenshot pixels inside/around the commentary: no fill/box/border/shadow, ink hairline present. */
+function inspectZeroPlatePixels(png, state, theme) {
+  const rect = state.overlayRect; const x0 = Math.round(rect.x); const y0 = Math.round(rect.y); const w = Math.round(rect.width); const h = Math.round(rect.height);
+  const bg = png.getPixel(2, 2);
+  const bgRgb = svgRgb(bg);
+  if (!bgRgb || bgRgb.some((v, i) => Math.abs(v - theme.backgroundRgb[i]) > 1)) throw new Error(theme.name + ' screenshot background probe mismatch: ' + JSON.stringify(bgRgb));
+  let interiorN = 0; let interiorBg = 0; let darkHigh = 0; let lightHigh = 0; let maxContrast = 1;
+  for (let y = y0 + 2; y < y0 + h - 2; y += 1) {
+    for (let x = x0 + 2; x < x0 + w - 2; x += 1) {
+      const p = png.getPixel(x, y); interiorN += 1; if (pixelClose(p, theme.backgroundRgb)) interiorBg += 1;
+      const c = pixelContrast(p, bg); if (c > maxContrast) maxContrast = c;
+      if (c >= 4.5) { if (pixelLuminance(p) < pixelLuminance(bg)) darkHigh += 1; else lightHigh += 1; }
+    }
+  }
+  let topOutsideN = 0; let topOutsideNonBg = 0;
+  for (let y = y0 - 2; y < y0; y += 1) for (let x = x0 + 3; x < x0 + w - 3; x += 1) { topOutsideN += 1; if (!pixelClose(png.getPixel(x, y), theme.backgroundRgb)) topOutsideNonBg += 1; }
+  let rightOutsideN = 0; let rightOutsideNonBg = 0;
+  for (let y = y0 + 4; y < y0 + h - 5; y += 1) for (let x = x0 + w; x < x0 + w + 2; x += 1) { rightOutsideN += 1; if (!pixelClose(png.getPixel(x, y), theme.backgroundRgb)) rightOutsideNonBg += 1; }
+  let rightInnerN = 0; let rightInnerBg = 0;
+  for (let y = y0 + 2; y < y0 + h - 2; y += 1) for (let x = x0 + w - 2; x < x0 + w; x += 1) { rightInnerN += 1; if (pixelClose(png.getPixel(x, y), theme.backgroundRgb)) rightInnerBg += 1; }
+  let bottomOutsideN = 0; let bottomOutsideNonBg = 0;
+  for (let y = y0 + h; y < y0 + h + 2; y += 1) for (let x = x0 + 4; x < x0 + w - 4; x += 1) { bottomOutsideN += 1; if (!pixelClose(png.getPixel(x, y), theme.backgroundRgb)) bottomOutsideNonBg += 1; }
+  let topRowN = 0; let topRowBg = 0;
+  for (let x = x0 + 2; x < x0 + w - 2; x += 1) { topRowN += 1; if (pixelClose(png.getPixel(x, y0), theme.backgroundRgb)) topRowBg += 1; }
+  let hairMatches = 0; let hairN = 0; let hairHigh = 0; let hairContrastMin = Infinity;
+  for (let x = x0 + 4; x < x0 + w - 4; x += 1) {
+    const p = png.getPixel(x, y0 + h - 1); hairN += 1; const c = pixelContrast(p, bg);
+    if (c < hairContrastMin) hairContrastMin = c; if (c >= 4.5) hairHigh += 1; if (pixelClose(p, theme.strokeRgb, 16)) hairMatches += 1;
+  }
+  return { name: theme.name, image: { width: png.width, height: png.height, colorType: png.colorType }, overlayRect: { x: x0, y: y0, width: w, height: h },
+    background: bgRgb, interiorN, interiorBg, interiorBgRatio: interiorBg / interiorN, maxInteriorContrast: maxContrast, darkHigh, lightHigh,
+    topOutsideN, topOutsideNonBg, rightOutsideN, rightOutsideNonBg, rightInnerN, rightInnerBg, rightInnerBgRatio: rightInnerBg / rightInnerN, bottomOutsideN, bottomOutsideNonBg, topRowN, topRowBg, topRowBgRatio: topRowBg / topRowN,
+    hairN, hairMatches, hairMatchRatio: hairMatches / hairN, hairHigh, hairHighRatio: hairHigh / hairN, hairContrastMin };
 }
 
 function parseArgs(argv) {
@@ -275,6 +359,7 @@ async function main() {
   let pageCdp = null;
   let ntRuntime = null;
   let summary = null;
+  let pixelAudits = [];
   let failure = null;
   let cleanup = null;
 
@@ -521,7 +606,104 @@ async function main() {
     assert.equal(manualState.activeId, 'e2e-focus');
     assert.deepEqual(manualState.selection, { start: 2, end: 5 });
     assert.ok(manualState.evidence.elapsedMs >= 0 && manualState.evidence.elapsedMs <= 16.7, 'manual clear must be synchronous');
-    await evaluate(pageCdp, 'window.__ntHostLifecycle2 && window.__ntHostLifecycle2.stop(); "stopped"');
+    const themeCases = [
+      { name: 'light', backgroundRgb: [238, 242, 255], backgroundCss: 'rgb(238, 242, 255)', textCss: 'rgb(20, 20, 20)', strokeCss: 'rgb(30, 58, 138)', strokeRgb: [30, 58, 138], borderCss: 'rgb(30, 58, 138)', borderRgb: [30, 58, 138], polarity: 'dark' },
+      { name: 'dark', backgroundRgb: [16, 21, 31], backgroundCss: 'rgb(16, 21, 31)', textCss: 'rgb(245, 245, 245)', strokeCss: 'rgb(191, 219, 254)', strokeRgb: [191, 219, 254], borderCss: 'rgb(191, 219, 254)', borderRgb: [191, 219, 254], polarity: 'light' },
+      { name: 'mid-tone', backgroundRgb: [122, 122, 122], backgroundCss: 'rgb(122, 122, 122)', textCss: 'rgb(0, 0, 0)', strokeCss: 'rgb(0, 0, 0)', strokeRgb: [0, 0, 0], borderCss: 'rgb(0, 0, 0)', borderRgb: [0, 0, 0], polarity: 'dark' },
+    ];
+    for (const theme of themeCases) {
+      const themeSetup = '(async () => {'
+        + ' const bg = ' + JSON.stringify(theme.backgroundCss) + ';'
+        + ' document.documentElement.style.background = bg;'
+        + ' document.body.style.background = bg;'
+        + ' const t = document.getElementById("nt-circle-target");'
+        + ' t.style.backgroundColor = bg;'
+        + ' t.style.color = ' + JSON.stringify(theme.textCss) + ';'
+        + ' t.style.borderColor = ' + JSON.stringify(theme.borderCss) + ';'
+        + ' window.scrollTo(0, 0);'
+        + ' await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));'
+        + ' return true;'
+        + '})()';
+      await evaluate(pageCdp, themeSetup, true);
+      const themeFacts = await evaluate(pageCdp, pageFactsExpression());
+      const themeSnapshot = validateWebPageSnapshot({
+        kind: 'snapshot', protocol: 'newtype.web-mv3', version: 1, tabId: 73,
+        documentKey: 'web:73:host-connector-e2e', url: themeFacts.url, title: themeFacts.title, epoch: 2,
+        viewport: themeFacts.viewport, scrollX: themeFacts.scrollX, scrollY: themeFacts.scrollY, blocks: themeFacts.blocks,
+      });
+      const themeHost = JSON.parse(await evaluate(pageCdp, 'JSON.stringify(window.__ntHostSample(document.getElementById("nt-circle-target")))'));
+      assert.deepEqual(themeHost.background.opaqueRgb, theme.backgroundRgb, theme.name + ' host sample background');
+      assert.deepEqual(themeHost.border.visibleColor.rgb, theme.borderRgb, theme.name + ' host sample border');
+      const themeBlock = themeSnapshot.blocks.find((b) => b.selector === '#nt-circle-target');
+      assert.ok(themeBlock && webBlockNodeId(themeSnapshot.documentKey, themeBlock.ref) === targetId, theme.name + ' target block');
+      const themeAsk = runWebMv3CircleToAsk(ntRuntime, themeSnapshot, stroke, {
+        question, hwnd: 4242, stepId: 'circle-host-theme-' + theme.name, nowTs: 50000, interactive: false,
+      });
+      assert.equal(themeAsk.status, 'needs_model');
+      assert.equal(themeAsk.selected ? themeAsk.selected.reference.id : null, targetId);
+      const themeOverlayOptions = { width: 260, height: 30, gap: 28, preferredEdges: ['right', 'left', 'bottom', 'top'], hostStyleSample: themeHost, connector: connectorOptions };
+      const themePlan = planWebMv3CircleToAskOverlay(themeSnapshot, themeAsk, themeOverlayOptions);
+      assert.ok(themePlan, theme.name + ' overlay plan missing');
+      assert.equal(themePlan.placementOk, true);
+      assert.ok(themePlan.hostStyle, theme.name + ' host style missing');
+      assert.equal(themePlan.hostStyle.fillColor, 'transparent', theme.name + ' derived fillColor');
+      assert.equal(themePlan.hostStyle.contrast.plate, null, theme.name + ' must not propose a plate');
+      assert.equal(themePlan.hostStyle.contrast.strategy, 'foreground_only', theme.name + ' contrast strategy');
+      assert.equal(themePlan.hostStyle.contrast.ok, true, theme.name + ' contrast ok without a plate');
+      assert.equal(themePlan.hostStyle.textColor, theme.textCss, theme.name + ' ink polarity');
+      assert.equal(themePlan.hostStyle.strokeColor, theme.strokeCss, theme.name + ' hairline colour');
+      assert.ok(themePlan.hostStyle.contrast.minWcagContrastRatio >= 4.5, theme.name + ' contrast ratio');
+      assert.ok(themePlan.styleText.includes('background:transparent'), theme.name + ' style background');
+      assert.equal(themePlan.styleText.includes('rgba('), false, theme.name + ' style must not contain a plate rgba fill');
+      const themePageResult = {
+        status: themeAsk.status, selected: themeAsk.selected, questionStep: themeAsk.questionStep,
+        hitTest: themeAsk.hitTest, focusResolved: themeAsk.focusResolved, protocol: themeAsk.protocol,
+      };
+      const themeInputs = Object.assign({}, themeOverlayOptions, { snapshot: themeSnapshot, result: themePageResult });
+      const themeMounted = await evaluate(pageCdp, '(async () => {'
+        + ' const inputs = ' + JSON.stringify(themeInputs) + ';'
+        + ' window.__ntHostLifecycle = window.__ntHostOverlayApi.createWebMv3CircleToAskOverlayLifecycle(Object.assign({ window, document }, inputs));'
+        + ' await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));'
+        + ' return !!window.__ntHostLifecycle;'
+        + '})()', true);
+      assert.equal(themeMounted, true, theme.name + ' theme lifecycle must mount');
+      const themeState = await evaluate(pageCdp, overlayProbeExpression());
+      assert.equal(themeState.visible, true, theme.name + ' overlay visible');
+      assert.equal(themeState.text, question);
+      assert.equal(themeState.overlayStyle.backgroundColor, 'rgba(0, 0, 0, 0)', theme.name + ' computed backgroundColor');
+      assert.equal(themeState.overlayStyle.backgroundImage, 'none', theme.name + ' computed backgroundImage');
+      assert.equal(themeState.overlayStyle.borderTopWidth, '0px', theme.name + ' top border');
+      assert.equal(themeState.overlayStyle.borderRightWidth, '0px', theme.name + ' right border');
+      assert.equal(themeState.overlayStyle.borderBottomWidth, '1px', theme.name + ' bottom hairline');
+      assert.equal(themeState.overlayStyle.borderLeftWidth, '0px', theme.name + ' left border');
+      assert.equal(themeState.overlayStyle.borderBottomColor, theme.strokeCss, theme.name + ' hairline colour');
+      assert.equal(themeState.overlayStyle.borderRadius, '0px');
+      assert.equal(themeState.overlayStyle.boxShadow, 'none');
+      assert.equal(themeState.overlayStyle.outlineStyle, 'none');
+      assert.equal(themeState.connectorStyle.backgroundColor, 'rgba(0, 0, 0, 0)');
+      assert.equal(themeState.connectorStyle.boxShadow, 'none');
+      assert.equal(themeState.connectorStyle.backgroundImage, 'none');
+      const themeShot = await pageCdp.send('Page.captureScreenshot', { format: 'png' });
+      const themePng = decodeScreenshotPng(Buffer.from(themeShot.data, 'base64'));
+      assert.equal(themePng.width, 1280);
+      assert.equal(themePng.height, 1000);
+      const pixels = inspectZeroPlatePixels(themePng, themeState, theme);
+      console.log('circle host theme pixel audit: ' + JSON.stringify(pixels));
+      assert.ok(pixels.interiorBgRatio >= 0.5, theme.name + ' interior must show background, no filled plate: ' + pixels.interiorBgRatio);
+      assert.equal(pixels.topOutsideNonBg, 0, theme.name + ' top edge/shadow/outline pixels');
+      assert.equal(pixels.rightOutsideNonBg, 0, theme.name + ' right edge/shadow/outline pixels');
+      assert.ok(pixels.rightInnerBgRatio >= 0.8, theme.name + ' right inner edge has no border: ' + pixels.rightInnerBgRatio);
+      assert.equal(pixels.bottomOutsideNonBg, 0, theme.name + ' bottom edge/shadow pixels');
+      assert.ok(pixels.topRowBgRatio >= 0.5, theme.name + ' top row has no border: ' + pixels.topRowBgRatio);
+      assert.ok(pixels.hairMatchRatio >= 0.7, theme.name + ' bottom hairline pixels: ' + pixels.hairMatchRatio);
+      assert.ok(pixels.hairHighRatio >= 0.7, theme.name + ' bottom hairline contrast: ' + pixels.hairHighRatio + ' min=' + pixels.hairContrastMin);
+      assert.ok(pixels.maxInteriorContrast >= 4.5, theme.name + ' max ink contrast: ' + pixels.maxInteriorContrast);
+      if (theme.polarity === 'dark') assert.ok(pixels.darkHigh > pixels.lightHigh, theme.name + ' needs dark ink pixels: ' + pixels.darkHigh + '/' + pixels.lightHigh);
+      else assert.ok(pixels.lightHigh > pixels.darkHigh, theme.name + ' needs light ink pixels: ' + pixels.lightHigh + '/' + pixels.darkHigh);
+      pixelAudits.push(pixels);
+      const themeCleared = await evaluate(pageCdp, '(() => { const l = window.__ntHostLifecycle; const evidence = l.clear("manual"); l.stop(); return evidence; })()');
+      assert.equal(themeCleared.cleared, 2, theme.name + ' lifecycle clear');
+    }
 
     summary = {
       ok: true, mode: 'headless-edge', browser: browserPath, browserProduct,
@@ -543,6 +725,7 @@ async function main() {
       scroll: { clearMs: scrollClearMs, cleared: scrollState.lastClear.cleared, markedCount: scrollState.markedCount, scrollY: scrollState.scrollY,
         elapsedMs: scrollState.lastClear.elapsedMs },
       manualClear: { cleared: manualState.evidence.cleared, elapsedMs: manualState.evidence.elapsedMs, markedCount: manualState.markedCount },
+      pixelAudits,
     };
     if (args.screenshot) summary.screenshot = resolve(args.screenshot);
   } catch (error) {
