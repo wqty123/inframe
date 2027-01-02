@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   FileAnchorStore,
   GazeSidecar,
@@ -77,7 +78,16 @@ test('#374 W1: transform-interlayer exposes async pixel->chart boundary & host.j
   assert.equal(pixel.phase, 'placeholder_skeleton');
   assert.equal(pixel.instantConversionAllowed, false);
 
-  const hostJsPath = path.resolve(process.cwd(), '../native/win-layer1/assets/l1-host/host.js');
+  // Resolve from the test file's location, not process.cwd(): the full-suite sweep
+  // command runs from the repo root, while npm test historically runs from runtime/.
+  let repoRoot = path.dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    if (fs.existsSync(path.join(repoRoot, 'native', 'win-layer1', 'assets', 'l1-host', 'host.js'))) break;
+    const parent = path.dirname(repoRoot);
+    if (parent === repoRoot) throw new Error('repo root containing l1-host/host.js was not found');
+    repoRoot = parent;
+  }
+  const hostJsPath = path.join(repoRoot, 'native', 'win-layer1', 'assets', 'l1-host', 'host.js');
   const hostJs = fs.readFileSync(hostJsPath, 'utf8');
   assert.ok(hostJs.includes("post({ kind: 'ink_state', active: true })"), 'host.js must emit ink_state active:true');
   assert.ok(hostJs.includes("post({ kind: 'ink_state', active: false })"), 'host.js must emit ink_state active:false');
