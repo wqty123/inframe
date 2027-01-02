@@ -23,6 +23,8 @@ export const NEWTYPE_SETTINGS_ENV_KEYS = {
   overlayCaptureVisible: 'NEWTYPE_OVERLAY_CAPTURE_VISIBLE',
   permissionMode: 'NEWTYPE_PERMISSION_MODE',
   httpPort: 'NEWTYPE_MCP_PORT',
+  webMv3BridgeUrl: 'NEWTYPE_WEB_MV3_BRIDGE_URL',
+  spatialInkEditFocusProxy: 'NEWTYPE_TSF_FOCUS_PROXY',
 } as const;
 
 export const NEWTYPE_SETTINGS_KEYS = [
@@ -34,6 +36,8 @@ export const NEWTYPE_SETTINGS_KEYS = [
   'ambientClick',
   'overlayCaptureVisible',
   'permissionMode',
+  'webMv3BridgeUrl',
+  'spatialInkEditFocusProxy',
 ] as const;
 
 export type NewtypeSettingKey = typeof NEWTYPE_SETTINGS_KEYS[number];
@@ -75,6 +79,10 @@ export interface NewtypeWritableSettings {
   /** Opt-in capture visibility; fail-closed false hides overlay in screenshots. */
   readonly overlayCaptureVisible: boolean;
   readonly permissionMode: NewtypePermissionMode;
+  /** Empty disables; non-empty must be a strict loopback ws:// URL. */
+  readonly webMv3BridgeUrl: string;
+  /** Opt-in status for #428/#434 Spatial Ink EDIT focus-proxy; default false. */
+  readonly spatialInkEditFocusProxy: boolean;
 }
 
 export interface NewtypeSettings extends NewtypeWritableSettings {
@@ -92,6 +100,8 @@ export const DEFAULT_NEWTYPE_SETTINGS: NewtypeWritableSettings = Object.freeze({
   ambientClick: true,
   overlayCaptureVisible: false,
   permissionMode: 'confirm_writes' as const,
+  webMv3BridgeUrl: '',
+  spatialInkEditFocusProxy: false,
 });
 
 export interface NewtypeSettingsSnapshot {
@@ -142,7 +152,38 @@ export class SettingsValidationError extends Error {
   }
 }
 
+export const WEB_MV3_BRIDGE_URL_MAX_CHARS = 512;
+
+/**
+ * Strict local bridge endpoint: only ws:// to exactly 127.0.0.1 / localhost /
+ * [::1], with a valid port and no credentials. Empty means disabled and is
+ * handled by isValidWebMv3BridgeUrlSetting / the settings schemas.
+ */
+export function isLoopbackWebMv3BridgeUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > WEB_MV3_BRIDGE_URL_MAX_CHARS) return false;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.protocol !== 'ws:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.port === '') return false;
+  const port = Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+/** Settings value: trimmed empty string disables; anything else must be a loopback ws:// URL. */
+export function isValidWebMv3BridgeUrlSetting(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length === 0 || isLoopbackWebMv3BridgeUrl(trimmed);
+}
+
 const permissionModeSchema = z.enum(['read_only', 'confirm_writes', 'full_access']);
+const webMv3BridgeUrlSchema = z.string().trim().max(WEB_MV3_BRIDGE_URL_MAX_CHARS).refine(
+  (value) => value === '' || isLoopbackWebMv3BridgeUrl(value),
+  { message: 'must be empty (disabled) or a loopback ws:// URL: 127.0.0.1 / localhost / [::1] with an explicit port and no credentials' },
+);
 const persistedSettingsSchema = z.object({
   version: z.literal(NEWTYPE_SETTINGS_VERSION),
   gazeEnabled: z.boolean(),
@@ -154,6 +195,9 @@ const persistedSettingsSchema = z.object({
   // Optional for backward compatibility with existing settings files; default false.
   overlayCaptureVisible: z.boolean().default(false),
   permissionMode: permissionModeSchema,
+  // Optional for backward compatibility with existing settings files; default disabled / false.
+  webMv3BridgeUrl: webMv3BridgeUrlSchema.default(''),
+  spatialInkEditFocusProxy: z.boolean().default(false),
   // Optional to keep existing settings files readable; newly written files include it.
   mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();
@@ -167,6 +211,8 @@ const rawSettingsPatchSchema = z.object({
   ambientClick: z.boolean().optional(),
   overlayCaptureVisible: z.boolean().optional(),
   permissionMode: permissionModeSchema.optional(),
+  webMv3BridgeUrl: webMv3BridgeUrlSchema.optional(),
+  spatialInkEditFocusProxy: z.boolean().optional(),
   mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();
 const settingsPatchSchema = rawSettingsPatchSchema.refine(
@@ -449,6 +495,17 @@ export class NewtypeSettingsStore {
       if (key === 'permissionMode') {
         const raw = this.env[NEWTYPE_SETTINGS_ENV_KEYS.permissionMode]?.trim();
         if (raw && (raw === 'read_only' || raw === 'confirm_writes' || raw === 'full_access')) values.permissionMode = raw;
+      } else if (key === 'webMv3BridgeUrl') {
+        const raw = this.env[NEWTYPE_SETTINGS_ENV_KEYS[key]];
+        if (raw !== undefined) {
+          const trimmed = raw.trim();
+          // Fail closed: an invalid env endpoint disables the bridge instead of
+          // ever handing a non-loopback or malformed URL to the runtime.
+          values.webMv3BridgeUrl = trimmed === '' || isLoopbackWebMv3BridgeUrl(trimmed) ? trimmed : '';
+        }
+      } else if (key === 'spatialInkEditFocusProxy') {
+        const parsed = parseEnvBoolean(this.env[NEWTYPE_SETTINGS_ENV_KEYS[key]]);
+        if (parsed !== undefined) values.spatialInkEditFocusProxy = parsed;
       } else {
         const parsed = parseEnvBoolean(this.env[NEWTYPE_SETTINGS_ENV_KEYS[key]]);
         if (parsed !== undefined) values[key] = parsed;
@@ -490,7 +547,7 @@ export class NewtypeSettingsStore {
   }
 
   private effectiveWritableSettings(): NewtypeWritableSettings {
-    const values: Record<NewtypeSettingKey, boolean | NewtypePermissionMode> = { ...DEFAULT_NEWTYPE_SETTINGS };
+    const values: Record<NewtypeSettingKey, boolean | string> = { ...DEFAULT_NEWTYPE_SETTINGS };
     for (const key of NEWTYPE_SETTINGS_KEYS) {
       const envValue = this.envValues[key];
       if (key === 'permissionMode' && this.cliPermissionLock !== undefined) {
