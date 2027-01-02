@@ -116,6 +116,29 @@ function elementIsEditable(el, tag) {
   return false;
 }
 
+function readBackgroundRgb(el, win) {
+  if (!win || typeof win.getComputedStyle !== 'function') return undefined;
+  let node = el;
+  for (let depth = 0; node && depth < 32; depth += 1) {
+    let style = null;
+    try { style = win.getComputedStyle(node); } catch { style = null; }
+    const css = style && typeof style.backgroundColor === 'string' ? style.backgroundColor.trim() : '';
+    const match = /^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,\s/]+([0-9.]+%?))?\s*\)$/i.exec(css);
+    if (match) {
+      const alphaText = match[4];
+      const alpha = alphaText === undefined ? 1 : (alphaText.endsWith('%') ? Number.parseFloat(alphaText) / 100 : Number.parseFloat(alphaText));
+      if (Number.isFinite(alpha) && alpha >= 0.99) {
+        const channels = [match[1], match[2], match[3]].map((part) => Math.round(Number.parseFloat(part)));
+        if (channels.every((channel) => Number.isFinite(channel) && channel >= 0 && channel <= 255)) {
+          return channels;
+        }
+      }
+    }
+    node = node.parentElement || node.parentNode || null;
+  }
+  return undefined;
+}
+
 function readFontPx(el, win) {
   if (!win || typeof win.getComputedStyle !== 'function') return undefined;
   let style = null;
@@ -186,6 +209,7 @@ export function collectBlocks(doc, win, options = {}) {
     const href = tag === 'A' ? attr(el, 'href') : null;
     const lang = attr(el, 'lang') || docLang;
     const fontPx = readFontPx(el, win);
+    const backgroundRgb = readBackgroundRgb(el, win);
     const block = {
       ref: String(refFor(el)),
       selector: buildSelector(el),
@@ -201,6 +225,7 @@ export function collectBlocks(doc, win, options = {}) {
       ...(href ? { href } : {}),
       ...(lang ? { lang: lang.slice(0, 64) } : {}),
       ...(fontPx !== undefined ? { fontPx } : {}),
+      ...(backgroundRgb !== undefined ? { backgroundRgb } : {}),
     };
     blocks.push(block);
     if (blocks.length >= maxBlocks) break;
@@ -232,7 +257,7 @@ export function diffBlockLists(prevBlocks, nextBlocks) {
     if (blocksEqual(before, block)) continue;
     const patch = {};
     let mustReplace = false;
-    for (const key of ['selector', 'tagName', 'role', 'text', 'visible', 'editable', 'password', 'code', 'heading', 'href', 'lang', 'baseline', 'fontPx']) {
+    for (const key of ['selector', 'tagName', 'role', 'text', 'visible', 'editable', 'password', 'code', 'heading', 'href', 'lang', 'baseline', 'fontPx', 'backgroundRgb']) {
       if (JSON.stringify(before[key]) === JSON.stringify(block[key])) continue;
       // A vanished optional field cannot be expressed as a patch (patch fields
       // are never null); replace the whole block via added instead.

@@ -30,6 +30,12 @@ export interface LocalDoStyle {
   readonly fillColor?: string;
   readonly strokeWidth?: number;
   readonly fontSize?: number;
+  /** Computed text ink (OKLab/OKLCH contrast plan); falls back to host CSS when omitted. */
+  readonly textColor?: string;
+  /** Unitless line-height (adaptive typesetting plan); omitted keeps host CSS. */
+  readonly lineHeight?: number;
+  /** When true, rect is an exact box: renderers use height (not min-height) and clip overflow. */
+  readonly boxFit?: boolean;
   readonly opacity?: number;
 }
 
@@ -131,6 +137,9 @@ const localDoStyleSchema = z.object({
   fillColor: z.string().min(1).max(64).optional(),
   strokeWidth: z.number().finite().positive().max(256).optional(),
   fontSize: z.number().finite().min(1).max(512).optional(),
+  textColor: z.string().min(1).max(64).optional(),
+  lineHeight: z.number().finite().min(1).max(4).optional(),
+  boxFit: z.boolean().optional(),
   opacity: z.number().finite().min(0).max(1).optional(),
 }).strict();
 

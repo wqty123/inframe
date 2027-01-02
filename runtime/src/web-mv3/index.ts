@@ -15,3 +15,4 @@ export * from './packaging.js';
 export * from './circle-local-do.js';
 export * from './local-do-overlay.js';
 export * from '../spatial-ink-contour.js';
+export * from './live-typeset-overlay.js';

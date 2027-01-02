@@ -87,6 +87,8 @@ export interface WebBlock {
   readonly baseline?: number;
   /** Computed font size in CSS px. */
   readonly fontPx?: number;
+  /** Opaque sampled block background in sRGB 0..255 (perceptual contrast input). */
+  readonly backgroundRgb?: readonly [number, number, number];
 }
 
 /** Full DOM structure capture for one document generation. */
@@ -126,6 +128,7 @@ export interface WebBlockPatch {
   readonly lang?: string;
   readonly baseline?: number;
   readonly fontPx?: number;
+  readonly backgroundRgb?: readonly [number, number, number];
 }
 
 export interface WebSnapshotDelta {
@@ -270,6 +273,24 @@ function assertOptionalFinite(value: unknown, label: string): number | undefined
   return assertFiniteNumber(value, label, 'WEB_MV3_INVALID_SNAPSHOT');
 }
 
+function assertOptionalRgb(
+  value: unknown,
+  label: string,
+  code: WebMv3ProtocolErrorCode,
+): readonly [number, number, number] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length !== 3) fail(code, label + ' must be an sRGB [r,g,b] tuple');
+  const out: number[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    const channel = value[i];
+    if (typeof channel !== 'number' || !Number.isFinite(channel) || channel < 0 || channel > 255) {
+      fail(code, label + ' channels must be finite numbers in 0..255');
+    }
+    out.push(channel);
+  }
+  return out as [number, number, number];
+}
+
 function assertOptionalHeading(value: unknown): number | undefined {
   if (value === undefined) return undefined;
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 6) {
@@ -327,6 +348,7 @@ export function validateWebBlock(value: unknown, label = 'block'): WebBlock {
     lang?: string;
     baseline?: number;
     fontPx?: number;
+    backgroundRgb?: readonly [number, number, number];
   } = { ref, selector, tagName, text, rect, visible: value.visible };
   if (value.role !== undefined) out.role = assertBoundedString(value.role, label + '.role', 64, 'WEB_MV3_INVALID_SNAPSHOT');
   const editable = assertOptionalBoolean(value.editable, label + '.editable');
@@ -346,6 +368,8 @@ export function validateWebBlock(value: unknown, label = 'block'): WebBlock {
     if (fontPx <= 0) fail('WEB_MV3_INVALID_SNAPSHOT', label + '.fontPx must be positive');
     out.fontPx = fontPx;
   }
+  const backgroundRgb = assertOptionalRgb(value.backgroundRgb, label + '.backgroundRgb', 'WEB_MV3_INVALID_SNAPSHOT');
+  if (backgroundRgb !== undefined) out.backgroundRgb = backgroundRgb;
   return out;
 }
 
@@ -458,6 +482,8 @@ function validateBlockPatch(value: unknown, index: number): WebBlockPatch {
       out[key] = n;
     }
   }
+  const backgroundRgb = assertOptionalRgb(value.backgroundRgb, label + '.backgroundRgb', 'WEB_MV3_INVALID_DELTA');
+  if (backgroundRgb !== undefined) out.backgroundRgb = backgroundRgb;
   return out as WebBlockPatch;
 }
 
@@ -537,6 +563,7 @@ function applyPatch(existing: WebBlock, patch: WebBlockPatch): WebBlock {
     ...(patch.lang !== undefined ? { lang: patch.lang } : {}),
     ...(patch.baseline !== undefined ? { baseline: patch.baseline } : {}),
     ...(patch.fontPx !== undefined ? { fontPx: patch.fontPx } : {}),
+    ...(patch.backgroundRgb !== undefined ? { backgroundRgb: patch.backgroundRgb } : {}),
   };
   return merged;
 }

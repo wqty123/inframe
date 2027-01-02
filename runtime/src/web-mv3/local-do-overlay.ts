@@ -54,23 +54,36 @@ function safeStyleToken(value: unknown): string | undefined {
 }
 
 function styleString(step: LocalDoStep): string {
+  const style: LocalDoStyle | undefined = step.style;
   const parts = ['position:absolute', 'box-sizing:border-box', 'pointer-events:none'];
   if (step.rect) {
     parts.push('left:' + numberPx(step.rect.x) + 'px');
     parts.push('top:' + numberPx(step.rect.y) + 'px');
     parts.push('width:' + numberPx(step.rect.width) + 'px');
-    parts.push('min-height:' + numberPx(step.rect.height) + 'px');
+    if (style?.boxFit === true) {
+      // Adaptive typesetting plans an exact box; never grow beyond the target rect.
+      parts.push('padding:5px 8px');
+      parts.push('height:' + numberPx(step.rect.height) + 'px');
+      parts.push('overflow:hidden');
+      parts.push('overflow-wrap:anywhere');
+    } else {
+      parts.push('min-height:' + numberPx(step.rect.height) + 'px');
+    }
   } else if (step.point) {
     parts.push('left:' + numberPx(step.point.x) + 'px');
     parts.push('top:' + numberPx(step.point.y) + 'px');
   }
-  const style: LocalDoStyle | undefined = step.style;
   const accent = safeStyleToken(style?.strokeColor);
   if (accent !== undefined) parts.push('border-color:' + accent);
   const fill = safeStyleToken(style?.fillColor);
   if (fill !== undefined) parts.push('background-color:' + fill);
   if (finite(style?.fontSize) && style.fontSize >= 1 && style.fontSize <= 512) {
     parts.push('font-size:' + numberPx(style.fontSize) + 'px');
+  }
+  const ink = safeStyleToken(style?.textColor);
+  if (ink !== undefined) parts.push('color:' + ink);
+  if (finite(style?.lineHeight) && style.lineHeight >= 1 && style.lineHeight <= 4) {
+    parts.push('line-height:' + numberPx(style.lineHeight));
   }
   if (finite(style?.strokeWidth) && style.strokeWidth > 0 && style.strokeWidth <= 256) {
     parts.push('border-width:' + numberPx(Math.min(style.strokeWidth, 8)) + 'px');
