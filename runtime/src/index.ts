@@ -141,6 +141,10 @@ export * from './local-do-steps.js';
 export * from './adaptive-typesetting.js';
 /** #374: OKLab/OKLCH perceptual contrast matching for solid, gradient, and texture backgrounds. */
 export * from './perceptual-contrast.js';
+/** #374: connect adaptive typesetting + perceptual contrast to live overlay replacement. */
+export * from './live-overlay-typeset.js';
+/** #374: l1-host inline_mask_text autoFit paint-op adaptation (same solver). */
+export * from './inline-mask-text-typeset.js';
 /** #374 macro adapter 1: generic Web MV3 capture / injection / structure extraction protocol, bridge and manifest validation. */
 export * from './web-mv3/index.js';
 /** #374 P-5: push-to-talk voice, gaze confidence gate, TSF/IME micro-input bar, async pixel->chart plan. */

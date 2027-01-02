@@ -5,6 +5,7 @@ import type { NewtypeRuntime, RuntimeActionDriver } from './bridge.js';
 import type { ActionOp, ChildSessionControlResult, ChildSessionLaunchOptIn, ChildSessionStatus, InputNackEvent, MaskContour, PaintImageSource, PaintOp, Rect, ReversibleAction, SceneCandidate, SpatialPaintSemantics, SpotlightFreeMargin, UiEvent } from './types.js';
 import type { BackdropSynthesisResult, PaintBackgroundState, PaintBackgroundStatus } from './types.js';
 import { normalizeTransformLocaleTag } from './transform-interlayer.js';
+import { adaptInlineMaskTextPaintOp } from './inline-mask-text-typeset.js';
 import {
   isValidSrgbRgb,
   selectOpticalBlendPolicy,
@@ -2336,8 +2337,12 @@ export class Layer1RuntimeConnector {
   async preparePaintOp(op: PaintOp): Promise<PaintOp> {
     const stable = await this.withStableHostIdentity(this.adaptPaintOp(op));
     const localized = normalizePaintLocaleMetadata(stable);
-    const optical = normalizePaintOpticalMetadata(localized, this.opticalPaintContext(localized));
-    return normalizePaintBackgroundMetadata(optical, this.paintBackgroundContext(optical));
+    const opticalContext = this.opticalPaintContext(localized);
+    const optical = normalizePaintOpticalMetadata(localized, opticalContext);
+    // #374: autoFit inline_mask_text live replacements use the same adaptive
+    // typesetting + OKLab/OKLCH contrast plan as the web-mv3 localDo overlay.
+    const typeset = adaptInlineMaskTextPaintOp(optical, opticalContext?.backgroundRgb);
+    return normalizePaintBackgroundMetadata(typeset, this.paintBackgroundContext(typeset));
   }
 
   /** Observation-context background only when the payload itself did not supply one. */
