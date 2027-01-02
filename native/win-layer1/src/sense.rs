@@ -1794,6 +1794,81 @@ mod platform {
         Ok(())
     }
 
+    /// Strip only the hidden global-hotkey helper window's system-chrome
+    /// style bits. The window class and message loop are untouched; a
+    /// framechanged SetWindowPos makes the non-client frame cache agree with
+    /// the new styles. Returns (hwnd, style-after, exstyle-after).
+    unsafe fn strip_global_hotkey_helper_chrome() -> Option<(isize, u32, u32)> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW,
+            GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION,
+            WS_DLGFRAME, WS_EX_WINDOWEDGE,
+        };
+        static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+        unsafe extern "system" fn find_helper(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            let mut class = [0_u16; 64];
+            let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if n == 0 || String::from_utf16_lossy(&class[..n]) != "global_hotkey_app" {
+                return BOOL(1);
+            }
+            let mut pid = 0_u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != GetCurrentProcessId() { return BOOL(1); }
+            FOUND.store(hwnd.0 as isize, Ordering::SeqCst);
+            BOOL(0)
+        }
+
+        FOUND.store(0, Ordering::SeqCst);
+        let _ = EnumWindows(Some(find_helper), LPARAM(0));
+        let raw = FOUND.swap(0, Ordering::SeqCst);
+        if raw == 0 { return None; }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let chrome = WS_BORDER.0 | WS_DLGFRAME.0 | WS_CAPTION.0;
+        let style_after = style & !chrome;
+        let ex_style_after = ex_style & !WS_EX_WINDOWEDGE.0;
+        if style_after != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style_after as isize);
+        }
+        if ex_style_after != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style_after as isize);
+        }
+        let changed = SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let changed_ok = changed.is_ok();
+        if let Err(error) = changed {
+            tracing::warn!(error = %error, hwnd = raw, "global_hotkey_app framechanged SetWindowPos failed");
+        }
+        let style_now = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_now = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if std::env::var_os("NEWTYPE_TSF_DIAG").is_some() {
+            eprintln!(
+                "HOTKEYSTYLE hwnd={raw} style_before=0x{style:x} ex_before=0x{ex_style:x} style_after=0x{style_now:x} ex_after=0x{ex_now:x} framechanged={}",
+                changed_ok
+            );
+        }
+        if style_now & chrome != 0 || ex_now & WS_EX_WINDOWEDGE.0 != 0 {
+            tracing::warn!(class = "global_hotkey_app", hwnd = raw, style_after = style_now, exstyle_after = ex_now, "hotkey helper chrome bits remain");
+        }
+        Some((raw, style_now, ex_now))
+    }
+
+    #[cfg(test)]
+    fn strip_global_hotkey_style_bits(style: u32, ex_style: u32) -> (u32, u32) {
+        let chrome = windows::Win32::UI::WindowsAndMessaging::WS_BORDER.0
+            | windows::Win32::UI::WindowsAndMessaging::WS_DLGFRAME.0
+            | windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0;
+        (style & !chrome, ex_style & !windows::Win32::UI::WindowsAndMessaging::WS_EX_WINDOWEDGE.0)
+    }
+
     fn start_hotkeys(
         events: Arc<Mutex<Vec<HotkeyEvent>>>,
         stop: Arc<AtomicBool>,
@@ -1810,6 +1885,13 @@ mod platform {
                     return;
                 }
             };
+            match unsafe { strip_global_hotkey_helper_chrome() } {
+                Some((hwnd, style_after, ex_style_after)) => tracing::info!(
+                    hwnd, style_after, ex_style_after,
+                    "stripped hidden global_hotkey_app system chrome; message window kept"
+                ),
+                None => tracing::warn!("global_hotkey_app helper HWND not found after manager creation"),
+            }
             // No hard-coded global hotkey grabs: Alt+Space conflicts with the Windows
             // window menu and PowerToys Run. Reserved hotkeys are strictly opt-in via
             // NEWTYPE_RESERVED_HOTKEY (values: "ctrl+alt+space"; more chords can be added
@@ -1840,14 +1922,15 @@ mod platform {
                 }
             }
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                let key = labels.get(&event.id).copied().unwrap_or("unknown").to_string();
+                let pressed = event.state == HotKeyState::Pressed;
+                if std::env::var_os("NEWTYPE_TSF_DIAG").is_some() {
+                    eprintln!("HOTKEYDIAG id={} key={} pressed={}", event.id, key, pressed);
+                }
                 if let Ok(mut queue) = events.lock() {
                     queue.push(HotkeyEvent {
-                        key: labels
-                            .get(&event.id)
-                            .copied()
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        pressed: event.state == HotKeyState::Pressed,
+                        key,
+                        pressed,
                         ts_ms: now_ms(),
                     });
                 }
