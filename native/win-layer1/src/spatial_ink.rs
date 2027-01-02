@@ -720,6 +720,8 @@ pub fn ink_set_active(active: bool) {
     INK_DESYNC.store(false, Ordering::Release);
     if active {
         INK_ACTIVE.store(true, Ordering::Release);
+        #[cfg(windows)]
+        crate::tsf_focus_proxy::note_ink_session_start();
         INK_SINCE_MS.store(crate::input_preemption::now_ms(), Ordering::Relaxed);
         crate::claims::set_ink(true);
     } else {

@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextLengthW,
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextLengthW, IsWindow,
     GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
     SetLayeredWindowAttributes, ES_AUTOHSCROLL, ES_LEFT, LWA_ALPHA, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
@@ -48,6 +48,24 @@ pub fn enabled() -> bool {
 
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+fn window_exists(hwnd: HWND) -> bool {
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// A new Spatial Ink activation (after the previous session completed or lost
+/// focus) must not inherit the stale `completed` guard. Call on every
+/// ink_set_active(true); no-op while a live proxy still owns the state.
+pub fn note_ink_session_start() {
+    if !enabled() { return; }
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.hwnd.is_none() {
+            st.completed = false;
+            st.last_text.clear();
+        }
+    });
 }
 
 pub fn active_hwnd() -> isize {
@@ -112,8 +130,13 @@ fn restore_and_close(hwnd: HWND, previous: Option<HWND>, why: &str) -> bool {
     unsafe {
         // While our focus-proxy window is foreground, this process may hand
         // foreground back to the HWND the user had before composition.
+        // If that original HWND was closed during composition, skip every
+        // SetForegroundWindow call for the stale handle: destroy the proxy and
+        // let the system choose the next valid foreground window.
+        let previous_valid = previous.is_some_and(window_exists);
         let mut ok = false;
-        if let Some(prev) = previous {
+        if previous_valid {
+            let prev = previous.expect("checked previous_valid");
             ok = SetForegroundWindow(prev).as_bool();
             if !ok || GetForegroundWindow() != prev {
                 // Best effort: attach to the currently foreground thread.
@@ -127,15 +150,16 @@ fn restore_and_close(hwnd: HWND, previous: Option<HWND>, why: &str) -> bool {
                 ok = GetForegroundWindow() == prev;
             }
         }
-        let _ = DestroyWindow(hwnd);
-        if let Some(prev) = previous {
+        let destroyed = DestroyWindow(hwnd).is_ok();
+        if previous_valid {
+            let prev = previous.expect("checked previous_valid");
             if GetForegroundWindow() != prev {
                 let _ = SetForegroundWindow(prev);
                 ok = GetForegroundWindow() == prev;
             }
         }
         if diag() {
-            eprintln!("TSFPROXY close why={why} restored={ok} prev=0x{:X} now=0x{:X}",
+            eprintln!("TSFPROXY close why={why} previous_valid={previous_valid} destroyed={destroyed} restored={ok} prev=0x{:X} now=0x{:X}",
                 previous.map_or(0, |h| h.0 as usize), GetForegroundWindow().0 as usize);
         }
         ok
@@ -254,18 +278,38 @@ pub fn poll_commit() {
     if ESCAPE_PENDING.swap(false, Ordering::AcqRel) {
         if diag() { eprintln!("TSFPROXY escape_passed -> restore previous foreground"); }
         deactivate_after_ink();
+        // Bare EDIT mode has no TsfHost ThreadMgrEventSink to observe the
+        // foreground restoration. Without this the ink session would stay
+        // active after Esc, so the next Space would be swallowed as an
+        // in-session key instead of opening a fresh focus-proxy session.
+        crate::spatial_ink::tsf_focus_lost();
         return;
     }
     let action = STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(hwnd) = st.hwnd else { return None; };
         let edit = st.edit.unwrap_or(hwnd);
+        // The original foreground may be closed while composing. A stale HWND
+        // can make SetForegroundWindow silently fail or chase a destroyed
+        // top-level window; degrade by closing the proxy and dropping ACTIVE.
+        if st.previous.is_some_and(|prev| !window_exists(prev)) {
+            st.hwnd = None; st.edit = None; st.previous = None; st.completed = true; st.last_text.clear();
+            let destroyed = unsafe { DestroyWindow(hwnd).is_ok() };
+            ACTIVE.store(false, Ordering::Release);
+            ESCAPE_PENDING.store(false, Ordering::Release);
+            crate::spatial_ink::tsf_focus_lost();
+            if diag() {
+                eprintln!("TSFPROXY previous_destroyed hwnd=0x{:X} destroyed={destroyed} active=false now=0x{:X}",
+                    hwnd.0 as usize, unsafe { GetForegroundWindow() }.0 as usize);
+            }
+            return None;
+        }
         if unsafe { GetForegroundWindow() } != hwnd {
             st.hwnd = None; st.edit = None; st.previous = None; st.completed = true; st.last_text.clear();
-            unsafe { let _ = DestroyWindow(hwnd); }
+            let destroyed = unsafe { DestroyWindow(hwnd).is_ok() };
             ACTIVE.store(false, Ordering::Release);
             crate::spatial_ink::tsf_focus_lost();
-            if diag() { eprintln!("TSFPROXY focus_lost hwnd=0x{:X}", hwnd.0 as usize); }
+            if diag() { eprintln!("TSFPROXY focus_lost hwnd=0x{:X} destroyed={destroyed}", hwnd.0 as usize); }
             return None;
         }
         if !st.imm_candidate_counted {
@@ -292,6 +336,10 @@ pub fn poll_commit() {
         let emitted = crate::spatial_ink::emit_ink_text(&delta);
         if diag() { eprintln!("TSFPROXY commit text={delta:?} emitted={emitted}"); }
         let _ = restore_and_close(hwnd, previous, "commit");
+        // Same bare-mode requirement as Esc: finish the ink session so the
+        // next real Space starts round N+1 (and note_ink_session_start clears
+        // the completed guard). The committed ink_text was queued above first.
+        crate::spatial_ink::tsf_focus_lost();
     }
 }
 
