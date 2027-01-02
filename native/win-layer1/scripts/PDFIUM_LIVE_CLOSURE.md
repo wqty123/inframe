@@ -1,15 +1,19 @@
 # PDFium live closure for `layer1.documentVectors` (Refs #374, Refs #323)
 
-This directory records a no-Cargo live closure attempt for the native PDF
-vector source producer.  It exercises the existing release executable against a
-real PDFium DLL and a deterministic fixture, so the RPC path is no longer only
-covered by feature-gated mocks.
+This directory records the live closure for the native PDF vector source
+producer.  The first pass ran without Cargo against the pre-correction release
+executable and found the empty clip-handle defect.  After the correction landed
+and the exclusive Cargo slot was granted, the Release executable was rebuilt and
+the same deterministic fixture/validator passed all 79 checks.
 
 ## Guardrails
 
-- No `cargo` or `rustc` command was run while preparing or executing this closure.
-  The existing release executable was launched, queried, and shut down without
-  consuming a Cargo slot; the next rebuild remains gated on S5 releasing the slot.
+- The first pass used no `cargo` or `rustc` command.  The post-correction rebuild
+  used standard Cargo with `CARGO_BUILD_JOBS=1` and the shared
+  `CARGO_TARGET_DIR`; it was the only Cargo build in the slot.  A host-only GNU
+  linker `WaitOnAddress` wrapper shim outside the repository was supplied via
+  `RUSTFLAGS` because this Windows image needs it for freshly linked Rust
+  executables.
 - The DLL lives only in the external cache `D:\newtype-cache\pdfium`; it is not
   tracked by Git.  The fixture and reports below are small text artifacts.
 - The isolated run did not use port `39272`, did not touch the forbidden paths,
@@ -69,7 +73,7 @@ the same cache directory.
   It refuses to run if a daemon or pipe already exists and checks that its own
   process exited and left no `win-layer1.exe` behind.
 
-## Current release-exe observation (before the pending correction is rebuilt)
+## Pre-correction release-exe observation (historical)
 
 Run:
 
@@ -101,7 +105,7 @@ Observed with the then-current release binary:
   `pageIndex: 2` -> `-32050` (`out of range`); `maxObjects: 1` -> `-32050`
   (`maxObjects`).
 
-## Root cause, pending correction, and the rebuild gate
+## Root cause and corrected predicate
 
 `FPDFPageObj_GetClipPath` returns a non-null handle for every page object, even
 when the clip path is empty (`FPDFClipPath_CountPaths` returns -1/0).  The
@@ -117,14 +121,27 @@ letting the three unclipped paths and both page-1 paths be emitted.  The live
 assertions already encode that post-correction expectation (page 0: 9 objects =
 4 text, 3 path, 1 unsupported, 1 image; page 1: 2 text, 2 path).
 
-The existing release executable was built before this correction and therefore
-still shows the 7 failures above.  No Cargo command was run to rebuild it in
-this pass.  Once S5 releases the single Cargo slot:
+The pre-correction release executable produced the 7 failures above.  The
+corrected predicate was rebuilt into the Release executable described below and
+passed all 79 checks.  The failing pre-correction report remains as historical
+evidence; it is not a green closure report.
 
-1. Run the release build with `CARGO_BUILD_JOBS=1` from this branch.
-2. Re-run the validator in this directory and require `pass: true`.
-3. Save the passing result as `fixtures/pdfium-live-closure-report.json` and
-   confirm the rebuilt exe no longer has the pre-fix SHA-256 above.
+## Post-correction rebuild and green rerun (2027-01-02)
 
-The failing pre-fix report is committed as evidence and must not be mistaken for
-the final green closure.
+- Rebuilt from `origin/main@c8d79f5` with standard Cargo:
+  `CARGO_BUILD_JOBS=1`, `CARGO_TARGET_DIR=D:\newtype-cache\cargo-target`,
+  `cargo build --release --locked --bin win-layer1` (the host-only GNU
+  `WaitOnAddress` linker shim noted above is outside the repository).
+- Rebuilt `D:\newtype-cache\cargo-target\release\win-layer1.exe`: 9,251,840
+  bytes; SHA-256
+  `62723bfc56fb96aedfc4fe816903eff21a3bde38609d759d63d81533e44b3ad8`,
+  mtime 2027-01-02T01:18:00Z.
+- `py -3 native/win-layer1/scripts/validate-pdfium-live-closure.py` returned
+  `pass: true`: **79 checks passed, 0 failed**.  Startup to pipe 1,469.3 ms;
+  page-0 RPC 30.2 ms; page-1 RPC 5.7 ms; negative RPCs completed in 5.7-6.9 ms;
+  the daemon exited 0 and `afterPids` was empty.
+- Source now has the intended shape: page 0 has 9 objects (4 text, 3 path,
+  1 genuine-clip unsupported, 1 image) and page 1 has 4 objects (2 text, 2 path),
+  including the translated rectangle, grouped cubic Beziers, even-odd fills,
+  stroke-only geometry, and unchanged text/image records.
+- Green report: [fixtures/pdfium-live-closure-report.json](fixtures/pdfium-live-closure-report.json).
