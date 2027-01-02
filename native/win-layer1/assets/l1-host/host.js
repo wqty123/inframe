@@ -7642,8 +7642,9 @@
 
   // -----------------------------------------------------------------------
   // Spatial ink typing (issue #96): frameless anywhere-typing. Blocks are bare
-  // transparent spans — no card, no background, no border; text prints straight
-  // onto the host visual. Key input arrives as ink_key JSON (daemon LL hook);
+  // transparent text with ONLY a single 1px bottom hairline underline (hard UX
+  // rule #374) — no card, background, box border, shadow or caret column. Key
+  // input arrives as ink_key JSON (daemon LL hook);
   // v1 supports ASCII printable + editing keys. The submit chord follows
   // ink_activate.submitKey: Enter (default) or Ctrl+Enter (plain Enter then
   // inserts a newline). Submit sends every uncommitted block as one
@@ -7915,7 +7916,8 @@
 
   function inkRenderBlock(block) {
     // Zero-chrome ink: transparent text with a dual-tone shadow pair so it stays
-    // readable over light paper AND dark wallpaper without any backing box.
+    // readable over light paper AND dark wallpaper without any backing box. The
+    // sole decoration is the CSS bottom hairline on the active block.
     const textNode = block.node.firstChild;
     if (textNode) textNode.textContent = block.text;
   }
@@ -7930,8 +7932,6 @@
     inkState.hostHwnd = hostHwnd;
     const node = el('div', 'l1-ink-block');
     node.appendChild(document.createTextNode(''));
-    const caret = el('span', 'l1-ink-caret');
-    node.appendChild(caret);
     // Composition output is dpi-scaled: css position = physical / dpr.
     node.style.left = `${x / dpr}px`;
     node.style.top = `${y / dpr}px`;

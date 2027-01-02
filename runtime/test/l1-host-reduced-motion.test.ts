@@ -249,7 +249,6 @@ test('reduced-motion CSS disables decorative pulses, transitions and chart/quiz/
   for (const selector of [
     '#l1-root.l1-presence-active::after',
     '#l1-root[data-presence="processing"]::after',
-    '.l1-ink-caret',
     '.l1-progress > span',
     '.l1-quiz-option:hover',
     '.l1-live-canvas',
@@ -267,7 +266,7 @@ test('reduced-motion CSS disables decorative pulses, transitions and chart/quiz/
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-chart,'));
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-quiz,'));
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-live-surface,'));
-  assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-ink-caret'));
+  assert.equal(hostCss.includes('.l1-ink-caret'), false, 'single-underline ink has no animated caret column');
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion.l1-presence-active::after'));
   assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-quiz-option:hover'));
 });
