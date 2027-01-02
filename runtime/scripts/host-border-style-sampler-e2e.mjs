@@ -81,7 +81,13 @@ function fixtureHtml() {
   return [
     '<!doctype html><html><head><meta charset="utf-8"><title>Host Border Style Sampler E2E</title>',
     '<style>',
-    'html,body{margin:0;padding:0;background-color:transparent;color:rgb(10,20,30);font-family:Arial,sans-serif}',
+        'html{font-size:20px}',
+'html,body{margin:0;padding:0;background-color:transparent;color:rgb(10,20,30);font-family:Arial,sans-serif}',
+    '#image-bg{position:absolute;left:560px;top:350px;width:240px;height:48px;background-color:rgba(0,0,0,0);background-image:url("/sampler-pixel.png");border:0;padding:0}',
+    '#hsl-bg{position:absolute;left:560px;top:410px;width:240px;height:36px;background-color:hsl(120 100% 25%);border:0;padding:0}',
+    '#oklch-bg{position:absolute;left:560px;top:456px;width:240px;height:36px;background-color:oklch(0.7 0.1 200);border:0;padding:0}',
+    '#mix-bg{position:absolute;left:560px;top:502px;width:240px;height:36px;background-color:color-mix(in srgb, rgb(255, 0, 0) 25%, rgb(0, 0, 255) 75%);border:0;padding:0}',
+    '#length-field{position:absolute;left:560px;top:570px;width:280px;height:80px;box-sizing:border-box;font-size:24px;background-color:rgb(33,33,33);border-top-style:solid;border-top-width:0.5rem;border-top-color:rgb(0,0,0);border-left-style:solid;border-left-width:1em;border-left-color:rgb(0,0,0);border-right-width:0;border-bottom-width:0;padding-top:1rem;padding-right:2em;padding-bottom:1rem;padding-left:2em;border-top-left-radius:1rem;border-top-right-radius:0;border-bottom-right-radius:0.5em;border-bottom-left-radius:0}',
     '#stage{position:relative;width:1200px;height:820px;background-color:transparent}',
     '#bordered-input{position:absolute;left:40px;top:20px;width:260px;height:48px;box-sizing:border-box;border-style:solid;border-width:2px 4px 6px 12px;border-color:rgb(37,99,235) rgba(16,185,129,0.5) rgb(220,38,38) rgba(0,0,0,0);border-radius:12px 25px 5px 16px;background-color:rgb(248,250,252);font:16px/24px Arial;padding:4px 11px}',
     '#bordered-button{position:absolute;left:40px;top:86px;width:180px;height:44px;box-sizing:border-box;border-style:solid;border-width:2px 10px 2px 2px;border-color:rgb(15,23,42);border-radius:22px;background-color:rgb(225,235,255);font:16px/24px Arial;padding:8px 14px}',
@@ -103,8 +109,9 @@ function fixtureHtml() {
     '<div id="transparent-child"></div>',
     '<p id="plain">Plain text line one that is long enough to wrap into another physical line for the sampled line box.</p>',
     '<div id="fallback-empty"></div>',
+    '<div id="image-bg"></div>', '<div id="hsl-bg"></div>', '<div id="oklch-bg"></div>', '<div id="mix-bg"></div>', '<div id="length-field" style="font-size:24px;border-top-style:solid;border-top-width:0.5rem;border-top-color:rgb(0,0,0);border-left-style:solid;border-left-width:1em;border-left-color:rgb(0,0,0);padding-top:1rem;padding-right:2em;padding-bottom:1rem;padding-left:2em;border-top-left-radius:1rem;border-top-right-radius:0;border-bottom-right-radius:0.5em;border-bottom-left-radius:0;background-color:rgb(33,33,33)"></div>',
     '</div>',
-    '<script type="module">import { sampleHostBorderStyle } from "/sampler.js"; window.__ntSampleHostBorderStyle = sampleHostBorderStyle; window.__ntSamplerReady = true; <\/script>',
+    '<script type="module">import { sampleHostBorderStyle, sampleHostBorderStyleFromComputed } from "/sampler.js"; window.__ntSampleHostBorderStyle = sampleHostBorderStyle; window.__ntSampleHostBorderStyleFromComputed = sampleHostBorderStyleFromComputed; window.__ntSamplerReady = true; <\/script>',
     '</body></html>',
   ].join('\n');
 }
@@ -121,6 +128,8 @@ async function main() {
     const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
     if (pathname === '/' || pathname === '/index.html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end(html); return; }
     if (pathname === '/sampler.js') { res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(readFileSync(samplerPath)); return; }
+    if (pathname === '/perceptual-contrast.js' || pathname === '/optical-blend-policy.js') { res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(readFileSync(join(root, 'runtime', 'dist', 'src', pathname.slice(1)))); return; }
+    if (pathname === '/sampler-pixel.png') { res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')); return; }
     res.writeHead(404, { 'content-type': 'text/plain' }); res.end('not found');
   });
   await new Promise((resolveListen, rejectListen) => { server.once('error', rejectListen); server.listen(0, '127.0.0.1', resolveListen); });
@@ -150,7 +159,7 @@ async function main() {
       return r.result ? r.result.value : undefined;
     };
     await waitFor(async () => (await evaluate('window.__ntSamplerReady === true')) === true, args.timeoutMs, 'sampler module in page');
-    const samples = JSON.parse(await evaluate('JSON.stringify((() => { const ids = ["bordered-input", "bordered-button", "border-card", "alpha-target", "grad-child", "transparent-child", "plain", "fallback-empty"]; const out = {}; for (const id of ids) out[id] = window.__ntSampleHostBorderStyle(document.getElementById(id)); return out; })())'));
+    const samples = JSON.parse(await evaluate('JSON.stringify((() => { const ids = ["bordered-input", "bordered-button", "border-card", "alpha-target", "grad-child", "transparent-child", "plain", "fallback-empty", "image-bg", "hsl-bg", "oklch-bg", "mix-bg", "length-field"]; const out = {}; for (const id of ids) out[id] = window.__ntSampleHostBorderStyle(document.getElementById(id)); return out; })())'));
     const facts = JSON.parse(await evaluate('JSON.stringify((() => { const ids = ["bordered-input", "bordered-button", "border-card", "alpha-target", "grad-child", "transparent-child", "plain", "fallback-empty"]; const out = {}; for (const id of ids) { const el = document.getElementById(id); const r = el.getBoundingClientRect(); out[id] = { x: r.x, y: r.y, width: r.width, height: r.height }; } return out; })())'));
     assert.ok(samples['bordered-input'] && samples['bordered-button'] && samples['border-card']);
     const input = samples['bordered-input'];
@@ -207,12 +216,45 @@ async function main() {
     assert.equal(transparent.background.kind, 'transparent-fallback'); assert.equal(transparent.background.fallback, 'canvas-default');
     assert.ok(closeRgb(transparent.background.opaqueRgb, [255, 255, 255]));
     assert.deepEqual(transparent.background.contrastBackground, [255, 255, 255]);
+    const rawComputed = JSON.parse(await evaluate('JSON.stringify((() => { const ids = ["image-bg", "hsl-bg", "oklch-bg", "mix-bg", "length-field"]; const out = {}; for (const id of ids) { const el = document.getElementById(id); const cs = getComputedStyle(el); out[id] = { backgroundColor: cs.backgroundColor, backgroundImage: cs.backgroundImage, fontSize: cs.fontSize, rootFontSize: getComputedStyle(document.documentElement).fontSize, borderTopWidth: cs.borderTopWidth, borderLeftWidth: cs.borderLeftWidth, paddingTop: cs.paddingTop, paddingLeft: cs.paddingLeft, borderTopLeftRadius: cs.borderTopLeftRadius, borderBottomRightRadius: cs.borderBottomRightRadius }; } return out; })())'));
+    console.log('new computed CSS: ' + JSON.stringify(rawComputed));
+    console.log('new sampler backgrounds: ' + JSON.stringify({ image: samples['image-bg'].background, hsl: samples['hsl-bg'].background, oklch: samples['oklch-bg'].background, mix: samples['mix-bg'].background, length: { widths: samples['length-field'].border.widths, padding: samples['length-field'].border.padding, radius: samples['length-field'].border.radius } }));
+    const imageBg = samples['image-bg'];
+    assert.equal(imageBg.background.kind, 'image-fallback'); assert.equal(imageBg.background.fallback, 'image');
+    assert.equal(imageBg.background.opaque, false); assert.equal(imageBg.background.opaqueRgb, null);
+    assert.equal(imageBg.background.gradientStops, null); assert.equal(imageBg.background.layers[0].contribution, 'image');
+    assert.notDeepEqual(imageBg.background.contrastBackground, [255, 255, 255]);
+    assert.equal(imageBg.background.contrastBackground.kind, 'texture');
+    const imageUnknownSolve = contrastModule.solvePerceptualContrast(imageBg.background.contrastBackground, { allowPlate: false });
+    assert.ok(imageUnknownSolve); assert.equal(imageUnknownSolve.ok, false);
+    const hslBg = samples['hsl-bg'];
+    assert.equal(hslBg.background.kind, 'solid'); assert.ok(closeRgb(hslBg.background.opaqueRgb, [0, 128, 0]));
+    assert.equal(hslBg.background.fallback, 'none');
+    const oklchBg = samples['oklch-bg'];
+    assert.equal(oklchBg.background.kind, 'solid'); assert.ok(closeRgb(oklchBg.background.opaqueRgb, [64, 177, 183], 0.1));
+    assert.equal(oklchBg.background.fallback, 'none');
+    const mixBg = samples['mix-bg'];
+    assert.equal(mixBg.background.kind, 'solid'); assert.ok(closeRgb(mixBg.background.opaqueRgb, [63.75, 0, 191.25], 0.1));
+    assert.match(String(rawComputed['mix-bg'].backgroundColor), /^color\(srgb /);
+    const lengthField = samples['length-field'];
+    assert.equal(rawComputed['length-field'].rootFontSize, '20px');
+    assert.equal(rawComputed['length-field'].fontSize, '24px');
+    assert.equal(lengthField.border.widths.top, 10); assert.equal(lengthField.border.widths.left, 24);
+    assert.equal(lengthField.border.padding.top, 20); assert.equal(lengthField.border.padding.right, 48);
+    assert.deepEqual(lengthField.border.radius.topLeft, { x: 20, y: 20 });
+    assert.deepEqual(lengthField.border.radius.bottomRight, { x: 12, y: 12 });
+    const inlineLengthSample = JSON.parse(await evaluate('JSON.stringify(window.__ntSampleHostBorderStyleFromComputed({ style: document.getElementById("length-field").style, rect: (() => { const r = document.getElementById("length-field").getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })(), rootFontSizePx: parseFloat(getComputedStyle(document.documentElement).fontSize) }))'));
+    assert.equal(inlineLengthSample.border.widths.top, 10, 'rem uses actual html root 20px, not 16');
+    assert.equal(inlineLengthSample.border.widths.left, 24, 'em uses actual element 24px, not 16');
+    assert.equal(inlineLengthSample.border.padding.top, 20); assert.equal(inlineLengthSample.border.padding.right, 48);
+    assert.deepEqual(inlineLengthSample.border.radius.topLeft, { x: 20, y: 20 });
+    assert.deepEqual(inlineLengthSample.border.radius.bottomRight, { x: 12, y: 12 });
     const gradientSolve = contrastModule.solvePerceptualContrast(gradient.background.contrastBackground, { foregroundCandidates: [[20, 20, 20], [245, 245, 245]] });
     assert.ok(gradientSolve); assert.ok(gradientSolve.sampleCount >= 2);
     const solidSolve = contrastModule.solvePerceptualContrast(input.background.contrastBackground, { foregroundCandidates: [[20, 20, 20], [245, 245, 245]] });
     assert.ok(solidSolve);
     for (const key of Object.keys(samples)) { assert.ok(samples[key].anchor, 'anchor descriptor missing for ' + key); assert.equal(samples[key].anchor.protocol, 'newtype.host-border-style-sampler.v1'); assert.ok(samples[key].anchor.center && samples[key].anchor.edgeMidpoints && samples[key].anchor.fallbackRect); assert.doesNotThrow(() => JSON.parse(JSON.stringify(samples[key]))); }
-    summary = { ok: true, browser: browserPath, browserProduct, pageUrl, cases: { borderedInput: input, borderedButton: button, borderCard: card, plainText: plain, alphaTarget: alpha, gradientChild: gradient, transparentChild: transparent, fallbackEmpty: fallback }, solver: { gradientSampleCount: gradientSolve.sampleCount, solidOk: solidSolve.ok }, facts };
+    summary = { ok: true, browser: browserPath, browserProduct, pageUrl, cases: { borderedInput: input, borderedButton: button, borderCard: card, plainText: plain, alphaTarget: alpha, gradientChild: gradient, transparentChild: transparent, fallbackEmpty: fallback, imageBg, hslBg, oklchBg, mixBg, lengthField, inlineLengthSample }, computedCss: rawComputed, solver: { gradientSampleCount: gradientSolve.sampleCount, solidOk: solidSolve.ok, imageUnknownOk: imageUnknownSolve.ok }, facts };
     console.log('host-border sampler E2E: all cases PASS');
     console.log('bordered input: ' + JSON.stringify({ box: input.borderBox, widths: input.border.widths, visibleSides: input.border.visibleSides, radius: input.border.radius, anchor: input.anchor.kind }));
     console.log('plain text: ' + JSON.stringify({ textLine: plain.textLine, anchor: plain.anchor.kind, baselineY: plain.anchor.baselineY, fallbackRect: plain.anchor.fallbackRect }));

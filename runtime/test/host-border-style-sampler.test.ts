@@ -159,3 +159,85 @@ test('host sampler: CSS color parser and compositing basic cases', () => {
   const c = compositeHostColors({ css: 'rgba(0, 0, 0, 0.5)', rgb: [0, 0, 0], alpha: 0.5 }, { css: 'rgb(255, 255, 255)', rgb: [255, 255, 255], alpha: 1 });
   assert.deepEqual(c.rgb, [127.5, 127.5, 127.5]); assert.equal(c.alpha, 1);
 });
+
+test('host sampler: hsl/hsla and oklch parse to sRGB; color-mix stays explicitly unresolved', () => {
+  assert.deepEqual(parseHostCssColor('hsl(120 100% 25%)')?.rgb, [0, 128, 0]);
+  const hsl = parseHostCssColor('hsl(210deg 50% 50% / 25%)');
+  assert.deepEqual(hsl?.rgb, [64, 128, 191]);
+  assert.equal(hsl?.alpha, 0.25);
+  assert.deepEqual(parseHostCssColor('hsla(240, 100%, 50%, 50%)')?.rgb, [0, 0, 255]);
+  assert.equal(parseHostCssColor('hsla(240, 100%, 50%, 50%)')?.alpha, 0.5);
+  assert.deepEqual(parseHostCssColor('hsl(0.5turn 100% 50%)')?.rgb, [0, 255, 255]);
+  const oklch = parseHostCssColor('oklch(0.7 0.1 200)');
+  assert.deepEqual(oklch?.rgb, [64, 177, 183]);
+  const oklchAlpha = parseHostCssColor('oklch(70% 25% 200deg / 50%)');
+  assert.deepEqual(oklchAlpha?.rgb, [64, 177, 183]);
+  assert.equal(oklchAlpha?.alpha, 0.5);
+  assert.deepEqual(parseHostCssColor('color(srgb 0.25 0 0.75)')?.rgb, [63.75, 0, 191.25]);
+  assert.equal(parseHostCssColor('color-mix(in srgb, red 25%, blue 75%)'), null);
+  assert.equal(parseHostCssColor('color-mix(in oklch, red, blue)'), null);
+  const stops = parseHostCssGradient('linear-gradient(90deg, hsl(0 100% 50%), oklch(0.7 0.1 200))');
+  assert.ok(stops && stops.length === 2);
+  assert.deepEqual(stops[0]!.rgb, [255, 0, 0]); assert.deepEqual(stops[1]!.rgb, [64, 177, 183]);
+});
+
+test('host sampler: background-image url/image-set is an explicit image fallback, never a white gradient', () => {
+  for (const image of ['url("https://example.invalid/hero.png")', 'image-set(url("hero.png") 1x, url("hero-2x.png") 2x)']) {
+    const sample = sampleHostBorderStyleFromComputed({
+      style: computed({ 'background-color': 'rgba(0, 0, 0, 0)', 'background-image': image }), rect: RECT,
+    });
+    assert.ok(sample);
+    assert.equal(sample.background.kind, 'image-fallback');
+    assert.equal(sample.background.fallback, 'image');
+    assert.equal(sample.background.opaque, false);
+    assert.equal(sample.background.opaqueRgb, null);
+    assert.equal(sample.background.rgba, null);
+    assert.equal(sample.background.gradientStops, null);
+    assert.equal(sample.background.layers[0]?.contribution, 'image');
+    assert.ok(sample.background.layers[0]?.backgroundImage.includes('url('));
+    const contrast = sample.background.contrastBackground as { kind?: string };
+    assert.equal(contrast.kind, 'texture', 'unknown image contrast uses fail-closed polarity anchors, not white');
+    assert.notDeepEqual(sample.background.contrastBackground, [255, 255, 255]);
+    assert.ok(samplePerceptualBackground(sample.background.contrastBackground));
+    assert.equal(solvePerceptualContrast(sample.background.contrastBackground, { allowPlate: false })?.ok, false);
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(sample)));
+  }
+});
+
+test('host sampler: color-mix background is an explicit unresolved fallback, not silent white', () => {
+  const sample = sampleHostBorderStyleFromComputed({
+    style: computed({ 'background-color': 'color-mix(in srgb, red 25%, blue 75%)', 'background-image': 'none' }), rect: RECT,
+  });
+  assert.ok(sample);
+  assert.equal(sample.background.kind, 'unresolved-fallback');
+  assert.equal(sample.background.fallback, 'unresolved');
+  assert.equal(sample.background.opaque, false);
+  assert.equal(sample.background.opaqueRgb, null);
+  assert.equal(sample.background.rgba, null);
+  assert.equal(sample.background.gradientStops, null);
+  assert.equal(sample.background.layers[0]?.contribution, 'unresolved');
+  assert.notDeepEqual(sample.background.contrastBackground, [255, 255, 255]);
+});
+
+test('host sampler: rem/em lengths use actual element and root font sizes instead of hardcoded 16px', () => {
+  const style = computed({
+    'font-size': '20px', 'border-top-width': '0.5rem', 'border-right-width': '1em',
+    'border-top-style': 'solid', 'border-right-style': 'solid', 'border-top-color': 'rgb(0, 0, 0)', 'border-right-color': 'rgb(0, 0, 0)',
+    'padding-top': '1rem', 'padding-left': '2em', 'border-top-left-radius': '1rem', 'border-top-right-radius': '2em',
+  });
+  const sample = sampleHostBorderStyleFromComputed({ style, rect: RECT, rootFontSizePx: 24 });
+  assert.ok(sample);
+  assert.equal(sample.border.widths.top, 12);
+  assert.equal(sample.border.widths.right, 20);
+  assert.equal(sample.border.padding.top, 24);
+  assert.equal(sample.border.padding.left, 40);
+  assert.deepEqual(sample.border.radius.topLeft, { x: 24, y: 24 });
+  assert.deepEqual(sample.border.radius.topRight, { x: 40, y: 40 });
+  const withoutRoot = sampleHostBorderStyleFromComputed({ style, rect: RECT });
+  assert.ok(withoutRoot);
+  assert.equal(withoutRoot.border.widths.top, 8, 'rem defaults only when the root size is unavailable');
+  assert.equal(withoutRoot.border.widths.right, 20, 'em still uses the actual element computed font-size');
+  assert.equal(withoutRoot.border.padding.top, 16);
+  assert.equal(withoutRoot.border.padding.left, 40);
+  assert.deepEqual(withoutRoot.border.radius.topLeft, { x: 16, y: 16 });
+});
