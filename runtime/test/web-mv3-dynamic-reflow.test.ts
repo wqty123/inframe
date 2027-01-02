@@ -210,3 +210,69 @@ test('dynamic reflow: invalid layout callback result stays null and stop is idem
   controller.stop(); controller.stop();
   assert.equal(win.listenerCount('resize'), 0);
 });
+
+
+test('dynamic reflow: throwing apply leaves state/counters unchanged and next valid reflow commits the consecutive revision', () => {
+  let layout: DynamicReflowLayout = {
+    viewport: { width: 1000, height: 600 },
+    anchor: { x: 300, y: 200, width: 200, height: 100 },
+    obstacles: [],
+  };
+  const win = new FakeWindow();
+  let clock = 0;
+  let attempts = 0;
+  let throwOnApply = false;
+  const controller = createDynamicReflowController({
+    window: win,
+    document: { documentElement: {} },
+    config: { size: { width: 160, height: 64 }, preferredEdges: ['right', 'left', 'bottom', 'top'], gap: 8 },
+    readLayout: () => layout,
+    apply: () => { attempts += 1; if (throwOnApply) throw new Error('host apply rejected'); },
+    now: () => { clock += 1; return clock; },
+  });
+  try {
+    const initial = controller.start();
+    assert.ok(initial);
+    assert.equal(initial.revision, 1);
+    const before = controller.stats();
+    assert.equal(before.revision, 1);
+    assert.equal(before.updateCount, 1);
+    assert.equal(before.eventCount, 0);
+    assert.equal(attempts, 1);
+
+    layout = { ...layout, anchor: { ...layout.anchor, y: 260 } };
+    throwOnApply = true;
+    const rejected = controller.flush('manual');
+    assert.equal(rejected, null, 'throwing apply returns no accepted update');
+    assert.equal(attempts, 2, 'apply was attempted once for the rejected frame');
+    const afterThrow = controller.stats();
+    assert.deepEqual(afterThrow, before, 'throwing apply must not update any state or counter');
+    assert.strictEqual(afterThrow.lastUpdate, before.lastUpdate);
+    assert.strictEqual(afterThrow.lastPlacement, before.lastPlacement);
+    assert.equal(afterThrow.lastReason, 'initial');
+
+    // The failed placement was not committed as the dedupe signature: the same
+    // still-changed layout retries cleanly with exactly the next revision/count.
+    throwOnApply = false;
+    const recovered = controller.flush('manual');
+    assert.ok(recovered, 'next valid reflow must apply after a rejected apply');
+    assert.equal(attempts, 3);
+    assert.equal(recovered.revision, before.revision + 1);
+    const afterRecover = controller.stats();
+    assert.equal(afterRecover.revision, before.revision + 1);
+    assert.equal(afterRecover.updateCount, before.updateCount + 1);
+    assert.equal(afterRecover.lastReason, 'manual');
+    assert.strictEqual(afterRecover.lastUpdate, recovered);
+    assert.equal(afterRecover.lastUpdate.reason, 'manual');
+    assert.equal(afterRecover.skippedCount, before.skippedCount);
+    assert.equal(afterRecover.eventCount, before.eventCount);
+
+    // Successful apply did establish the new signature: an immediate repeat is skipped.
+    assert.equal(controller.flush('manual'), null);
+    assert.equal(controller.stats().skippedCount, before.skippedCount + 1);
+    assert.equal(controller.stats().updateCount, before.updateCount + 1);
+    assert.equal(controller.stats().revision, before.revision + 1);
+  } finally {
+    controller.stop();
+  }
+});
