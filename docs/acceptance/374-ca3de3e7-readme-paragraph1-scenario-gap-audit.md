@@ -1,9 +1,12 @@
-# README Paragraph-1 与 Scenario A–G 差距审计（ca3de3e7）
+# README Paragraph-1 与 Scenario A–G 差距审计（ca3de3e7 → 8d50843 现状更新）
 
-- 审计日期：2027-01-02（Asia/Shanghai）
-- 审计基线：`origin/main @ ca3de3e7b3a61bb02f77fdf73a994c0a8cc25853`
+- 审计日期：初稿 2027-01-02；8d50843 增量更新 2027-01-03（Asia/Shanghai）
+- 审计基线（第 1–7 节原稿）：`origin/main @ ca3de3e7b3a61bb02f77fdf73a994c0a8cc25853`
+- **增量更新基线：`origin/main @ 8d508433ae321a8b1751d8f154c51da00ec89391`**（现行状态/阻塞/下一步见 §8）
 - 审计对象：[README.md](../../README.md) 第 1 段（L3–L9）、四原语表（L15–L22）、六条工程硬门禁（L24–L31）、实现状态盘点（L35–L56）、Scenario A–G 与新增证据（`docs/v1-acceptance-tonight.md`）
 > **Rebase 后记（origin/main @ ef69297）**：本审计原稿生成于 `ca3de3e7`；之后 #413（perfect-freehand `<path>`）与 #415（live-overlay-typeset / boxFit / lineHeight 1..4 / inline_mask_text）并入 main，本分支已 rebase 到 `ef69297`。智能 fixture 的 circle snapshot 从 3 blocks 扩为 5 blocks（原 3 个 + light/dark 2 个 live typeset 目标）；本审计的总体证据分级与 Scenario A–G 结论不变，新增的只是 #415 typeset/contrast 的 live-overlay 子链验证。
+
+> **8d50843 现状提示（优先于旧稿）**：第 0–7 节是 `ca3de3e7` 时点的原稿；其中“当前 main / README 仍写… / TSF IME FAIL / 零边框阻塞”等均为当时陈述，不代表 `8d50843` 现状。`8d50843` 的当前状态、自 ca3de3e7 以来的关键里程碑与下一步清单，见 §8。
 
 - 约束：本审计未运行 `cargo` / `rustc`；未修改 `native/win-layer1/`、`docs/architecture.md` 或 `README.md`。所有结论只以本仓库可查的文件、测试与入档报告为依据。
 
@@ -128,6 +131,53 @@
 - 「PDFium 仍 72/79 待复测」：#407 已是 79/79；反过来用旧报告当 green closure 也不行。
 - 「circle-to-ask 已覆盖任意网站/物理桌面」：本轮只是 headless Edge 159 的 3-block 合成 fixture。
 - 「CI 绿=真机通过」：docs-only CI 会跳过 runtime 重步骤；必须引用实际 runtime 测试/报告。
+
+
+---
+
+## 8. `8d50843` 现状更新（自 `ca3de3e7` 以来）
+
+**更新基线：`origin/main @ 8d508433ae321a8b1751d8f154c51da00ec89391`。** 第 1–7 节保留为 `ca3de3e7` 历史审计原稿；其中的“README 仍写旧基线 / TSF IME FAIL / 零边框阻塞”等不是当前状态。当前以本节的已合入证据、诚实阻塞与下一步为准。
+
+**当前结论：仍没有任何 Scenario A–G 整场景端到端真机闭环。** 零系统边框阻塞已清零；TSF EDIT focus-proxy 已由 `#456` 默认开启（显式 persisted `false` 是 opt-out）。限定子链真机通过不等于 Scenario 整场景通过。
+
+### 8.1 自 `ca3de3e7` 以来已合入的关键里程碑
+
+- **`#443`（`8100d1a`）— dense reflow 约 54x 提速**：59→60 密集障碍物场景中，候选 `15,606→498`；planner p50 `189.180→3.488ms`（约 54x）、p95 `217.226→5.949ms`、max `270.270→7.571ms`；两次 20-event 突发都合并为 1 次重排、withinFrame=true、零 overlap。[高密度压力报告](./374-789ef1a-dynamic-reflow-high-density-stress.md)
+- **`#446`（`7262cdb`）— 零系统边框/单细横线严格验收 PASS**：清除 hidden `global_hotkey_app` 的 `WS_BORDER|WS_DLGFRAME|WS_CAPTION` 与 `WS_EX_WINDOWEDGE` 后 `SetWindowPos(...SWP_FRAMECHANGED...)`；含 hidden 的 `hwnd_zero_system_border_audit.py --scope newtype` 为 **启动态 checked=7 / focus-proxy active 态 checked=13，均 violations=0 PASS**。Ctrl+Alt+Space、60s 微软拼音、3 轮连续与 TTL 均 PASS；**此前唯一零边框阻塞清零**。[验收记录](./374-789ef1a-hotkey-zero-border.md)
+- **`#456`（`a206582`）— 默认 TSF EDIT focus-proxy 晋升**：`DEFAULT_NEWTYPE_SETTINGS.spatialInkEditFocusProxy = true`；显式 persisted `false` 为 opt-out（#452 persisted-only 权威保留，祖先 env 不能绕过 false）。默认开启下 60s 微软拼音、3 轮 commit/Esc/commit、严格零边框、TTL、原前窗销毁回退、opt-out 回退与晋升后默认栈 60s validator 均 PASS。**诚实口径**：首次前台切换 warm-up 的 caveated 失败输出留档（UIA focus watcher 尚未刷新）；`foregroundUnchanged=false` 与 `ImmGetCandidateListW=0/0` 保留。[晋升验收记录](./374-d0f6668-tsf-default-promotion.md)
+- **`#452`（`d0f6668`）+ `#451`（`8d50843`）— launcher persisted-only 权威与真实 probe dry-run 矩阵**：`readSpatialInkEditFocusProxySetting()` 只读 `snapshot.persisted.spatialInkEditFocusProxy === true`；`#452` 抽出 `Set/Restore-NewtypeLayer1FocusProxyLaunchEnv`，真实 hidden fixture CLI 退出码测试使 Python 审计 **12/12 OK**。`#451` 用真实 probe + `start-newtype.ps1 -Action start -DryRun` 覆盖缺省/false/true/继承 env/损坏 JSON 等 7 组矩阵，临时根与 settings 路径含**中文与空格**，结果为 **40 ok / 0 not ok**；缺失或损坏 settings.json 走 `#456` 默认启用（probe `1`），persisted `false` 即使继承 env=1 仍为 `disabled`。[启动器契约](./323-fbe02be-launcher-preflight.md) / [dry-run 矩阵](./323-d453a05-release-preflight.md)
+- **`#449`（`fbe02be`）— `web-mv3:settings-live-e2e` 真实 Edge 159 全链路**：`startLayer1McpRuntime` + `/api/settings` 启用/清空 → 真实 MV3 扩展连接 → 运行态统计 → `applyText` DOM 更新与 `delta` → 端口释放 PASS。
+- **`#450`（`460ef29`）— `web-mv3:settings-ui-e2e` 真实 Edge 159 `/settings` UI**：非法 URL 内联报错/回退/fail-closed；合法 loopback URL 热生效与 MV3 实时 `activeConnections=1/snapshotCount=1`；`spatialInkEditFocusProxy` checkbox 切换持久化并在 reload 回显；零 dialog/iframe。[验收记录](./342-settings-ui-controls-e2e.md)
+- **`#455`（`3a64d46`）— MV3 跨页连续性 soak E2E**：修复 `extensions/web-mv3/content.js` 的 bfcache `pageshow`（`event.persisted===true`）漏发全量快照 bug；Edge 159 真实 10 轮 / 50 次跨页/后退/前进/重载 soak + `applyText` + stale target 拒绝全 PASS。[验收记录](./374-d0f6668-web-mv3-continuity-soak.md)
+- **`#454`（`7373417`）— 全量 runtime 并发稳定性修复**：`audit147-ledger.test.ts` finally 关闭 SQLite、Windows EBUSY retry/backoff、`threadCpuUsage` 0.05ms 中位阈值；`uia-diff-context.test.ts` `threadCpuUsage` 5ms 中位阈值；连续两次 `npm --prefix runtime test` 均为 **1257 pass / 0 fail**。
+- **辅助 gate 进展**：`#447`（`80c4a3e`）把 cross-PR Edge gate 扩到 **21 checks / 0 failures**，纳入 #443 dense reflow 性能门禁与 #441 loopback bridge 导出/安全断言；`#441`（`3537105`）的 unpacked MV3 ↔ 生产 bridge live E2E 与 `#449/#450` 一道构成当前 settings/bridge 子链证据。[gate 记录](./374-d453a05-cross-pr-gate.md)
+
+### 8.2 仍未闭环的诚实阻塞
+
+- **Scenario A–G 整场景**：截至 `8d50843` **没有任何 Scenario 是整场景端到端真机闭环**。A 的 PDFium live closure 79/79 仍是子链（缺当前基线整场景 `run-acceptance.py` 报告）；C/E/F 仍为模块/契约/子链证据；B/G 受目标游戏、hook 与本地权重阻塞；D 的默认 TSF、IME、零边框子链已通过，但 ASR/EyeTrax 与完整整场景仍缺；E 的 `#455` 只覆盖 web-mv3 跨页 soak，不是含隐形历史召回的 Scenario E 整场景。
+- **C++ DWrite host mount live run**：仍缺 VS 2022 Build Tools/MSVC 与 CMake；`dwrite_select_host_mount_validation.py` / C++ harness 仍只有 dry-run/单测，真实 attach/producer/IPC 未验收。
+- **EyeTrax / ASR / LaMa 权重**：EyeTrax 摄像头 + Python `eyetrax` 校准、ASR 模型/DLL + 麦克风、MobileSAM/LaMa ONNX 权重未随仓库分发，均不能声称已可用。
+- **DComp awakening wave 人工视觉签收**：仅有 smoke；4–6 环的主观视觉观感仍需人工验收。
+- **已解除的旧阻塞**：零系统边框（#446 起 violations=0；#456 默认开启后仍 PASS）与默认 TSF 路径未切换（#456 已晋升默认开启，显式 false opt-out）不再列入当前剩余阻塞；不得把已解除项继续写成 blocker。
+
+### 8.3 下一步可执行清单（按优先级；本轮文档同步不执行）
+
+1. **P0 · Scenario D 默认栈终验**：以全新 `NEWTYPE_DATA_DIR`（无 settings 文件，走 #456 默认 true）和显式 persisted `false` 两种设置，先让前台 UIA focus 状态稳定，再跑 `validate-spatial-ink-ime.py --duration 60 --ime 微软拼音`、3 轮 commit/Esc/commit、TTL、原前窗销毁回退和 `hwnd_zero_system_border_audit.py --scope newtype`（期望 checked=7/13 violations=0）；把首次暖机失败单独留档。完成判据：默认与 opt-out 两条路都可复算，且不再依赖未刷新 warm-up。
+2. **P0 · Scenario A 整场景报告**：在当前基线用 pinned PDFium 运行 `py -3 native/win-layer1/scripts/run-acceptance.py --report <report>`，把 anchor/adaptive paint/semantic portal/scroll follow 等整场景链一次跑完并存档。完成判据：不再只有 PDFium 79/79 子链报告。
+3. **P1 · Scenario C/E/F 复测**：拿到 Cargo 槽位后对当前基线重跑 `run-acceptance.py`、`validate-auto-reopen-restore-mcp.py`、`validate-spatial-restore-mcp.py` 与交互桌面回归，并记录新 report。完成判据：C/E/F 各自有当前基线的完整验收结果。
+4. **P1 · DWrite host mount live**：在 x64 VS 2022 Developer Prompt 环境补齐 Build Tools/MSVC 与 CMake，运行 `py -3 scripts/dwrite_select_host_mount_validation.py` 和 C++ host harness，验证真实 DirectWrite attach、producer/IPC 与 teardown。完成判据：出现 live mount 通过报告，不再只有 dry-run/11 unittest。
+5. **P1 · DComp awakening wave 肉眼验收**：对当前基线逐轮评审 4–6 环视觉效果并记录人工签收。完成判据：design owner 明确 sign-off，而不是只引用 smoke。
+6. **P2 · 权重与硬件阻塞**：准备 EyeTrax 摄像头 + `eyetrax` 环境、sherpa-onnx/Silero VAD 模型 + 麦克风、MobileSAM/LaMa ONNX 权重，再分别跑 D 的 gaze/ASR 分支与 B/G。完成判据：缺件显式报错消失，并有对应真实设备报告。
+
+### 8.4 当前仍禁止的宣称
+
+- 仍禁止：任何 Scenario A–G 整场景“已真机闭环”；10s E2E SLA / 首帧<300ms 已达标；任意应用/任意模态已覆盖。
+- 仍禁止把 `#449/#450/#455` 的限定子链说成 Scenario E 整场景，把 `#446/#456` 的 TSF 子链说成 Scenario D 整场景；仍不得把 dry-run（#451）写成真实 daemon/IME 启动验收。
+- `#456` 后的 TSF 表述必须保留：默认 true、显式 false opt-out、首次暖机 caveat、`foregroundUnchanged=false`、`ImmGetCandidateListW=0/0`；不得删除这些限制或改写为“任意前台无异常”。
+- 零边框与默认 TSF 的旧 FAIL / blocker 仅属于 `ca3de3e7` 历史稿，不再引用为当前状态。
+
+**8d50843 证据入口**：[#456 默认晋升记录](./374-d0f6668-tsf-default-promotion.md)、[#455 continuity soak](./374-d0f6668-web-mv3-continuity-soak.md)、[#451 dry-run 矩阵](./323-d453a05-release-preflight.md)、[#452 launcher 契约](./323-fbe02be-launcher-preflight.md)、[#450 settings UI](./342-settings-ui-controls-e2e.md)、[#447 21-check gate](./374-d453a05-cross-pr-gate.md)、[#446 零边框记录](./374-789ef1a-hotkey-zero-border.md)、[#443 dense reflow](./374-789ef1a-dynamic-reflow-high-density-stress.md)。
 
 ---
 
