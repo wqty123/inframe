@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { PaintOp, TimestampMs } from './types.js';
+import { mergeLocalDoProtocol } from './local-do-steps.js';
 
 export interface SpatialHostRef {
   /** Stable semantic host identity, for example `pdf:sha256:<hash>`, `url:<canonical-url>`, or `hwnd:<n>`. */
@@ -200,6 +201,7 @@ type StreamExtras = {
   readonly fontWeight?: PaintUpsertFieldsView['fontWeight'];
   readonly fontItalic?: PaintUpsertFieldsView['fontItalic'];
   readonly fontFamily?: PaintUpsertFieldsView['fontFamily'];
+  readonly localDo?: PaintUpsertFieldsView['localDo'];
   readonly ttlMs?: number;
 };
 
@@ -439,6 +441,11 @@ export class InMemorySpatialLayerFS {
       if (existing && existing.op.op === 'upsert') {
         const prev = existing.op;
         const extras = op as unknown as StreamExtras;
+        const mergedLocalDo = extras.localDo === undefined
+          ? prev.localDo
+          : prev.localDo === undefined
+            ? extras.localDo
+            : mergeLocalDoProtocol(prev.localDo, extras.localDo);
         let content = prev.content;
         if (op.content !== undefined) content = op.content;
         if (op.contentDelta !== undefined) content = `${content}${op.contentDelta}`;
@@ -479,6 +486,7 @@ export class InMemorySpatialLayerFS {
             ...(extras.fontItalic !== undefined ? { fontItalic: extras.fontItalic } : {}),
             ...(extras.fontFamily !== undefined ? { fontFamily: extras.fontFamily } : {}),
             ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
+            ...(mergedLocalDo !== undefined ? { localDo: mergedLocalDo } : {}),
           },
           updatedTs: nowTs,
         });

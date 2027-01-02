@@ -66,6 +66,11 @@ import {
   resolveNodePeelTextureTile,
   type T0TileFieldRegionStats,
 } from './tile-field-stats.js';
+import {
+  formatLocalDoIssues,
+  localDoProtocolSchema,
+  validateLocalDoProtocol,
+} from './local-do-steps.js';
 
 export const UNIVERSAL_MCP_TOOL_NAMES = [
   'newtype.observe',
@@ -856,6 +861,8 @@ const upsertPaintOpSchema = z.object({
     nodeId: z.string().min(1).max(256),
     expectedEpoch: z.number().int().min(0).max(LIVING_NODE_MAX_EPOCH),
   }).strict().optional(),
+  /** #374: optional local structured do steps for the paint-stream client replay. */
+  localDo: localDoProtocolSchema.optional(),
 }).strict();
 
 const streamPaintMutationShape = {
@@ -881,6 +888,8 @@ const streamPaintMutationShape = {
   quizDeck: paintQuizDeckSchema.optional(),
   liveSurface: paintLiveSurfaceSchema.optional(),
   surfaceMode: paintSurfaceModeSchema.optional(),
+  /** #374: optional local structured do steps; append merges by stepId. */
+  localDo: localDoProtocolSchema.optional(),
 };
 
 const paintOpSchema = z.discriminatedUnion('op', [
@@ -912,6 +921,8 @@ const paintOpSchema = z.discriminatedUnion('op', [
     quizDeck: paintQuizDeckSchema.optional(),
     liveSurface: paintLiveSurfaceSchema.optional(),
     surfaceMode: paintSurfaceModeSchema.optional(),
+    /** #374: optional local structured do steps for the paint-stream client replay. */
+    localDo: localDoProtocolSchema.optional(),
   }).strict(),
   z.object({
     op: z.literal('delta'),
@@ -993,6 +1004,12 @@ function validateUiCatalogPaintInput(op: Record<string, unknown>): void {
 function validatePaintInputShape(op: unknown): void {
   if (op === null || typeof op !== 'object') return;
   const record = op as Record<string, unknown>;
+  if (record.localDo !== undefined) {
+    const checked = validateLocalDoProtocol(record.localDo);
+    if (!checked.ok) {
+      throw new Error('newtype.paint: invalid localDo: ' + formatLocalDoIssues(checked.issues));
+    }
+  }
   if (record.op !== 'upsert' && record.op !== 'begin') return;
   if (record.rect === undefined && record.placement !== 'auto') {
     throw new Error('newtype.paint: rect is required unless placement is "auto"');
