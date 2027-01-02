@@ -1,4 +1,5 @@
 import type { PaintAnchor, PaintOp, PaintUpsertOp, Rect, TimestampMs } from './types.js';
+import { mergeLocalDoProtocol } from './local-do-steps.js';
 
 type UpsertPaintOp = PaintUpsertOp;
 
@@ -17,6 +18,7 @@ type StreamExtras = {
   readonly fontWeight?: UpsertPaintOp['fontWeight'];
   readonly fontItalic?: UpsertPaintOp['fontItalic'];
   readonly fontFamily?: UpsertPaintOp['fontFamily'];
+  readonly localDo?: UpsertPaintOp['localDo'];
   readonly ttlMs?: number;
 };
 
@@ -262,6 +264,11 @@ export class OverlaySurfaceManager {
         const existing = this.layers.get(op.streamId);
         if (!existing) break;
         const extras = op as unknown as StreamExtras;
+        const mergedLocalDo = extras.localDo === undefined
+          ? existing.localDo
+          : existing.localDo === undefined
+            ? extras.localDo
+            : mergeLocalDoProtocol(existing.localDo, extras.localDo);
         const contentOverwrite = op.content !== undefined;
         const pendingContentChars = contentOverwrite ? 0 : (this.streamChunkChars.get(op.streamId) ?? 0);
         const contentBaseChars = contentOverwrite ? op.content!.length : existing.content.length;
@@ -355,6 +362,7 @@ export class OverlaySurfaceManager {
           ...(extras.fontItalic !== undefined ? { fontItalic: extras.fontItalic } : {}),
           ...(extras.fontFamily !== undefined ? { fontFamily: extras.fontFamily } : {}),
           ...(extras.ttlMs !== undefined ? { ttlMs: extras.ttlMs } : {}),
+          ...(mergedLocalDo !== undefined ? { localDo: mergedLocalDo } : {}),
         };
         if (op.op === 'ready') {
           this.streams.set(op.streamId, 'ready');

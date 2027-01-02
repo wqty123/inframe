@@ -133,6 +133,10 @@ export * from './working-state-kernel.js';
 export * from './living-node.js';
 /** #374 follow-up: T0 TileField background classification -> node.peel textureTile derivation. */
 export * from './tile-field-stats.js';
+/** #374: pure-TS local circle-to-object hit-test over observe boxes with pixel-region fallback. */
+export * from './circle-hit-test.js';
+/** #374: paint-local structured do-step protocol, validator, and deterministic replay. */
+export * from './local-do-steps.js';
 /** #374 macro adapter 1: generic Web MV3 capture / injection / structure extraction protocol, bridge and manifest validation. */
 export * from './web-mv3/index.js';
 /** #374 P-5: push-to-talk voice, gaze confidence gate, TSF/IME micro-input bar, async pixel->chart plan. */

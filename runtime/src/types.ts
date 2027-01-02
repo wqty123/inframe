@@ -990,6 +990,8 @@ interface PaintUpsertFields extends Partial<ApcaInkTokens> {
   readonly background_job?: PaintBackgroundStatusInput;
   /** #374 P-1b: optimistic concurrency guard rejecting stale node epochs with `E_STALE_NODE`. */
   readonly target?: import('./living-node.js').NodeTargetRef;
+  /** #374: optional local structured do-step protocol for zero-latency client replay. */
+  readonly localDo?: import('./local-do-steps.js').LocalDoProtocol;
 }
 
 export type PaintUpsertOp = {
@@ -1040,6 +1042,8 @@ export type PaintOp =
       readonly visualCitation?: PaintUpsertFields['visualCitation'];
       readonly liveSurface?: PaintUpsertFields['liveSurface'];
       readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
+      /** #374: optional streamed local do steps; merged by stepId before local replay. */
+      readonly localDo?: PaintUpsertFields['localDo'];
     }
   /** Mark a stream complete. TTL freshness starts at ready time when ttlMs is present. */
   | {
@@ -1070,6 +1074,8 @@ export type PaintOp =
       readonly visualCitation?: PaintUpsertFields['visualCitation'];
       readonly liveSurface?: PaintUpsertFields['liveSurface'];
       readonly surfaceMode?: PaintUpsertFields['surfaceMode'];
+      /** #374: optional streamed local do steps; merged by stepId before local replay. */
+      readonly localDo?: PaintUpsertFields['localDo'];
     }
   /** Cancel and remove an in-progress stream without committing it to spatial memory. */
   | {
