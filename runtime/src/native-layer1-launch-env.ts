@@ -1,10 +1,10 @@
 /**
- * Launch-environment plumbing for the opt-in Spatial Ink EDIT focus-proxy (#428/#434).
+ * Launch-environment plumbing for the default-enabled Spatial Ink EDIT focus-proxy (#428/#434).
  *
- * The persisted `spatialInkEditFocusProxy` setting is the launch authority: a
- * missing/false value must clear inherited NEWTYPE_TSF_FOCUS_PROXY* flags (fail
- * closed) and cannot be turned on by inheritance. An explicit persisted true injects both
- * flags as exactly '1' for the child environment.
+ * The persisted `spatialInkEditFocusProxy` setting is the launch authority
+ * (#452). Its default is enabled after the d0f6668 promotion; an explicit false
+ * clears inherited NEWTYPE_TSF_FOCUS_PROXY* flags and cannot be turned on by
+ * inheritance. Persisted true injects both flags as exactly '1' for the child.
  */
 import { NewtypeSettingsStore } from './settings.js';
 
@@ -28,7 +28,7 @@ export function buildNativeLayer1SpawnEnv(
   return env;
 }
 
-/** Resolve only the persisted opt-in flag; inherited focus-proxy env must not opt in. */
+/** Resolve only the persisted setting (default true); inherited focus-proxy env must not override it. */
 export function readSpatialInkEditFocusProxySetting(env: NodeJS.ProcessEnv = process.env): boolean {
   try {
     const snapshot = new NewtypeSettingsStore({ env: { ...env } }).snapshot();

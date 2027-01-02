@@ -357,7 +357,7 @@ async function main() {
     };
     initialApi = await getJson('/api/settings');
     assert.equal(initialApi.settings.webMv3BridgeUrl, '');
-    assert.equal(initialApi.settings.spatialInkEditFocusProxy, false);
+    assert.equal(initialApi.settings.spatialInkEditFocusProxy, true);
     assert.equal(initialApi.webMv3Bridge.listening, false);
     assert.equal(initialApi.webMv3Bridge.activeConnections, 0);
     assert.equal(initialApi.webMv3Bridge.snapshotCount, 0);
@@ -427,7 +427,7 @@ async function main() {
     assert.equal(initialUi.focus.tag, 'INPUT');
     assert.equal(initialUi.focus.type, 'checkbox');
     assert.equal(initialUi.focus.dataSetting, 'spatialInkEditFocusProxy');
-    assert.equal(initialUi.focus.checked, false);
+    assert.equal(initialUi.focus.checked, true);
     assert.equal(initialUi.focus.disabled, false);
     assert.match(initialUi.focus.label, /Spatial Ink/);
     assert(initialUi.statusText && (initialUi.statusText.includes('未启用') || initialUi.statusText.includes('未监听')), 'initial bridge status must be honestly non-listening: ' + initialUi.statusText);
@@ -553,15 +553,15 @@ async function main() {
     assert.equal(dialogEvents.length, 0, 'settings page must not open system JS dialogs during live status');
     console.log('settings UI live status: ' + afterSnapshotUi.statusText);
 
-    // Toggle spatial response opt-in, reload the actual page, confirm persisted echo.
-    assert.equal(afterSnapshotUi.focus.checked, false);
-    await evaluate('(() => { const el = document.getElementById("spatialInkEditFocusProxy"); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); return el.checked; })()');
+    // Explicitly opt out of the now-default focus proxy, reload, and confirm the persistent echo.
+    assert.equal(afterSnapshotUi.focus.checked, true);
+    await evaluate('(() => { const el = document.getElementById("spatialInkEditFocusProxy"); el.checked = false; el.dispatchEvent(new Event("change", { bubbles: true })); return el.checked; })()');
     await waitFor(async () => {
       const current = await getJson('/api/settings');
-      return current.settings.spatialInkEditFocusProxy === true;
-    }, args.timeoutMs, 'spatialInkEditFocusProxy toggle saved');
+      return current.settings.spatialInkEditFocusProxy === false;
+    }, args.timeoutMs, 'spatialInkEditFocusProxy opt-out saved');
     const persistedAfterToggle = JSON.parse(readFileSync(settingsFilePath, 'utf8'));
-    assert.equal(persistedAfterToggle.spatialInkEditFocusProxy, true, 'focus proxy opt-in must be persisted');
+    assert.equal(persistedAfterToggle.spatialInkEditFocusProxy, false, 'focus proxy opt-out must be persisted');
     assert.equal(persistedAfterToggle.webMv3BridgeUrl, bridgeUrl);
     await pageCdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => {
@@ -569,11 +569,11 @@ async function main() {
         const chk = await evaluate('document.getElementById("spatialInkEditFocusProxy") ? document.getElementById("spatialInkEditFocusProxy").checked : null');
         const urlValue = await evaluate('document.getElementById("webMv3BridgeUrl") ? document.getElementById("webMv3BridgeUrl").value : null');
         const saveText = await evaluate('document.getElementById("save-state") ? document.getElementById("save-state").textContent : ""');
-        return chk === true && urlValue === bridgeUrl && typeof saveText === 'string' && saveText.includes('设置已读取');
+        return chk === false && urlValue === bridgeUrl && typeof saveText === 'string' && saveText.includes('设置已读取');
       } catch { return false; }
     }, args.timeoutMs, 'focus-proxy persisted UI echo after reload');
     afterFocusUi = await readUi();
-    assert.equal(afterFocusUi.focus.checked, true, 'spatialInkEditFocusProxy must reload checked');
+    assert.equal(afterFocusUi.focus.checked, false, 'spatialInkEditFocusProxy must reload unchecked after opt-out');
     assert.equal(afterFocusUi.url.value, bridgeUrl);
     assert(afterFocusUi.saveText.includes('设置已读取'));
     assert.equal(afterFocusUi.dialogCount, 0);
@@ -595,7 +595,7 @@ async function main() {
       save: { appliedLive: savedApi.appliedLive, restartRequiredFields: savedApi.restartRequiredFields, webMv3BridgeUrl: savedApi.settings.webMv3BridgeUrl },
       live: { listening: afterSnapshotApi.webMv3Bridge.listening, activeConnections: afterSnapshotApi.webMv3Bridge.activeConnections, snapshotCount: afterSnapshotApi.webMv3Bridge.snapshotCount, statusText: afterSnapshotUi.statusText, helloCount: helloStats.helloCount },
       snapshot: { protocol: snapshot.protocol, version: snapshot.version, url: snapshot.url, blocks: snapshot.blocks.length, documentKey: snapshot.documentKey, epoch: snapshot.epoch },
-      focusProxy: { before: false, saved: true, reloadedChecked: afterFocusUi.focus.checked, persisted: persistedAfterToggle.spatialInkEditFocusProxy },
+      focusProxy: { before: true, saved: false, reloadedChecked: afterFocusUi.focus.checked, persisted: persistedAfterToggle.spatialInkEditFocusProxy },
     };
   } catch (error) {
     failure = error;
