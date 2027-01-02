@@ -2,10 +2,19 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { openSqliteRecallLedger, type RecallLedger } from '../src/ledger.js';
 import type { RecallEntry, RecallQuery } from '../src/types.js';
+
+function closeQuietly(resource: { close(): void } | null | undefined): void {
+  try { resource?.close(); } catch { /* keep the original assertion error visible */ }
+}
+
+function removeTempDir(dir: string): void {
+  // Windows can hold a just-closed SQLite/WAL file briefly under full-suite load.
+  // maxRetries/retryDelay is the explicit retry/backoff for EBUSY/EPERM/ENOTEMPTY.
+  rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+}
 
 const ZH_TERMS = ['微信', '公式', '定理', '误差', '桌面', '截图', '注意力', '内存'];
 const EN_TERMS = ['recall', 'ledger', 'formula', 'theorem', 'error', 'wechat', 'spatial', 'window'];
@@ -42,8 +51,10 @@ const assertQuery = (ledger: RecallLedger, entries: readonly RecallEntry[], q: R
 test('#147: 5,000 mixed entries, 1-2 char Chinese gram queries and hot ring memory hits', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-big-'));
   const dbPath = path.join(dir, 'recall.sqlite');
+  let ledgerForCleanup: RecallLedger | null = null;
   try {
     const ledger = await openSqliteRecallLedger(dbPath);
+    ledgerForCleanup = ledger;
     const entries: RecallEntry[] = [];
     for (let i = 0; i < 5_000; i += 1) {
       entries.push(ledger.append({ ts: i * 10, kind: KINDS[i % 4]!, text: mixedText(i) }));
@@ -93,10 +104,15 @@ test('#147: 5,000 mixed entries, 1-2 char Chinese gram queries and hot ring memo
     const medianMs = (q: RecallQuery): number => {
       for (let i = 0; i < 20; i += 1) ledger.query(q);
       const samples: number[] = [];
+      // Full-suite concurrency preempts wall time while the real query cost stays
+      // tiny. Measure this thread's CPU time in 1000-query batches so Windows'
+      // ~15.6ms CPU clock granularity averages out; the 0.05ms production SLA is
+      // deliberately unchanged.
       for (let round = 0; round < 9; round += 1) {
-        const started = performance.now();
-        for (let i = 0; i < 100; i += 1) ledger.query(q);
-        samples.push((performance.now() - started) / 100);
+        const cpuStart = process.threadCpuUsage();
+        for (let i = 0; i < 1000; i += 1) ledger.query(q);
+        const cpu = process.threadCpuUsage(cpuStart);
+        samples.push((cpu.user + cpu.system) / 1000 / 1000);
       }
       samples.sort((a, b) => a - b);
       return samples[samples.length >> 1]!;
@@ -106,17 +122,23 @@ test('#147: 5,000 mixed entries, 1-2 char Chinese gram queries and hot ring memo
       assert.ok(median < 0.05, `hot ring ${JSON.stringify(q)} median ${median.toFixed(4)}ms must stay under 0.05ms`);
     }
     ledger.close();
+    ledgerForCleanup = null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    closeQuietly(ledgerForCleanup);
+    removeTempDir(dir);
   }
 });
 
 test('#147: auto-migrates an old database and backfills the Chinese gram index', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-migrate-'));
   const dbPath = path.join(dir, 'recall.sqlite');
+  let ledgerForCleanup: RecallLedger | null = null;
+  let rawForCleanup: { close(): void } | null = null;
+  let verifyForCleanup: { close(): void } | null = null;
   try {
     const { DatabaseSync } = await import('node:sqlite');
     const old = new DatabaseSync(dbPath);
+    rawForCleanup = old;
     old.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE recall_entries (
@@ -147,8 +169,10 @@ test('#147: auto-migrates an old database and backfills the Chinese gram index',
       undefined,
     );
     old.close();
+    rawForCleanup = null;
 
     const ledger = await openSqliteRecallLedger(dbPath);
+    ledgerForCleanup = ledger;
     // The only matching row is 500 rows old, outside the 384-entry hot ring:
     // the answer must come from the backfilled gram index.
     assert.deepEqual(ledger.query({ text: '公式', limit: 50 }).map((entry) => entry.ts), [0]);
@@ -156,20 +180,28 @@ test('#147: auto-migrates an old database and backfills the Chinese gram index',
     ledger.append({ ts: 10_000, kind: 'observe', text: '新 数据 公式' });
     assert.equal(ledger.query({ text: '公式', limit: 50, sinceTs: 0 }).length, 2);
     ledger.close();
+    ledgerForCleanup = null;
 
     const check = new DatabaseSync(dbPath);
+    verifyForCleanup = check;
     assert.ok(check.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_entries_grams'").get());
     const gram = check.prepare("SELECT COUNT(*) AS n FROM recall_entries_grams WHERE gram = '公式'").get() as { n: number };
     assert.equal(gram.n, 2);
     check.close();
+    verifyForCleanup = null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    closeQuietly(verifyForCleanup);
+    closeQuietly(ledgerForCleanup);
+    closeQuietly(rawForCleanup);
+    removeTempDir(dir);
   }
 });
 
 test('#147: sliding ring preserves SQL order across timestamp ties and reopens', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'newtype-ledger147-ring-'));
   const dbPath = path.join(dir, 'recall.sqlite');
+  let ledgerForCleanup: RecallLedger | null = null;
+  let reopenedForCleanup: RecallLedger | null = null;
   const queries: RecallQuery[] = [
     { limit: 50 }, { limit: 50, offset: 10 }, { limit: 50, offset: 334 }, { limit: 50, offset: 350 },
     { limit: 30, offset: 400 }, { limit: 384 }, { limit: 400 },
@@ -180,6 +212,7 @@ test('#147: sliding ring preserves SQL order across timestamp ties and reopens',
   ];
   try {
     const ledger = await openSqliteRecallLedger(dbPath);
+    ledgerForCleanup = ledger;
     const entries: RecallEntry[] = [];
     for (let i = 0; i < 450; i += 1) {
       const ts = 1000 + ((i * 37) % 23) - (i % 5 === 0 ? 100 : 0);
@@ -191,7 +224,9 @@ test('#147: sliding ring preserves SQL order across timestamp ties and reopens',
     for (const q of queries) assertQuery(ledger, entries, q);
 
     ledger.close();
+    ledgerForCleanup = null;
     const reopened = await openSqliteRecallLedger(dbPath);
+    reopenedForCleanup = reopened;
     for (const q of queries) assertQuery(reopened, entries, q);
     // Appending an old-ts row must not enter the newest-N ring, but must still
     // be visible through the SQLite fallback.
@@ -201,7 +236,10 @@ test('#147: sliding ring preserves SQL order across timestamp ties and reopens',
     assertQuery(reopened, entries, { limit: 50 });
     assertQuery(reopened, entries, { sinceTs: 1000, limit: 100 });
     reopened.close();
+    reopenedForCleanup = null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    closeQuietly(reopenedForCleanup);
+    closeQuietly(ledgerForCleanup);
+    removeTempDir(dir);
   }
 });

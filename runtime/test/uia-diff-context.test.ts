@@ -221,27 +221,36 @@ test('incremental UIA diff over 512 nodes has median compute time under 5 ms', (
   // 512 is the native observe default maxUiaNodes cap, i.e. a realistic full tree.
   const before = nodeList(512);
   const after = nodeList(512).map((candidate, i) => (i === 256 ? { ...candidate, label: 'Renamed' } : candidate));
-  for (let i = 0; i < 3; i += 1) diffUiaSnapshots(before, after);
+  for (let i = 0; i < 16; i += 1) diffUiaSnapshots(before, after);
+  // Full-suite node --test runs many files concurrently. Wall-clock samples for
+  // a ~1.3ms function include scheduler preemption (a 7.22ms median was observed
+  // under contention) even though its CPU cost is small. Measure this thread's
+  // CPU time instead; the same 5ms production median SLA is asserted below.
+  // 16-call batches average out the OS CPU clock granularity (~15.6ms Windows).
+  const BATCH = 16;
   const sample = (): number[] => {
     const times: number[] = [];
-    for (let i = 0; i < 21; i += 1) {
-      const start = performance.now();
-      const diff = diffUiaSnapshots(before, after);
-      times.push(performance.now() - start);
-      assert.equal(diff.changeCount, 1);
+    for (let i = 0; i < 7; i += 1) {
+      const cpuStart = process.threadCpuUsage();
+      for (let j = 0; j < BATCH; j += 1) {
+        const diff = diffUiaSnapshots(before, after);
+        assert.equal(diff.changeCount, 1);
+      }
+      const cpu = process.threadCpuUsage(cpuStart);
+      times.push((cpu.user + cpu.system) / 1000 / BATCH);
     }
-    return times.sort((a, b) => a - b);
+    return times.sort((x, y) => x - y);
   };
   const medians: number[] = [];
   let times = sample();
-  medians.push(times[10]!);
+  medians.push(times[3]!);
   for (let attempt = 0; attempt < 2 && Math.min(...medians) >= 5; attempt += 1) {
     times = sample();
-    medians.push(times[10]!);
+    medians.push(times[3]!);
   }
   const median = Math.min(...medians);
-  console.log(`[uia-diff] 512 UIA nodes, 1 changed: median ${median.toFixed(2)} ms (best of ${medians.length} runs), min ${times[0]!.toFixed(2)} ms, p90 ${times[18]!.toFixed(2)} ms`);
-  assert.ok(median < 5, `incremental diff median ${median.toFixed(2)} ms exceeded 5 ms`);
+  console.log('[uia-diff] 512 UIA nodes, 1 changed: CPU median ' + median.toFixed(2) + ' ms (best of ' + medians.length + ' runs, ' + BATCH + '-call CPU batches), min ' + times[0]!.toFixed(2) + ' ms, p90 ' + times[5]!.toFixed(2) + ' ms');
+  assert.ok(median < 5, 'incremental diff CPU median ' + median.toFixed(2) + ' ms exceeded 5 ms');
 });
 
 test('MCP observe validates and returns showDiff fields', async () => {
