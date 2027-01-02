@@ -242,6 +242,52 @@ function pageFeedbackProbe() {
   });
 }
 
+function pageChromeStateProbe() {
+  const root = document.getElementById('l1-root');
+  const after = getComputedStyle(root, '::after');
+  const pick = (selector) => {
+    const el = document.querySelector(selector);
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    return { display: cs.display, rects: el.getClientRects().length, opacity: cs.opacity };
+  };
+  const active = document.activeElement;
+  return JSON.stringify({
+    inkActive: root.dataset.inkActive ?? null,
+    presence: root.dataset.presence ?? null,
+    after: { display: after.display, opacity: after.opacity },
+    areas: {
+      layer: pick('.l1-spatial-layer'),
+      selection: pick('.l1-spatial-selection'),
+      toolbar: pick('.l1-spatial-toolbar'),
+      frame: pick('.l1-spatial-frame'),
+      handle: pick('.l1-spatial-handle'),
+      dragHandle: pick('.l1-drag-handle'),
+    },
+    activeElementId: active && active.id ? active.id : null,
+    selectionStart: active && active.selectionStart !== undefined ? active.selectionStart : null,
+    selectionEnd: active && active.selectionEnd !== undefined ? active.selectionEnd : null,
+  });
+}
+
+function pageTableChromeProbe() {
+  const cell = document.querySelector('.l1-table [contenteditable="true"]');
+  const search = document.querySelector('.l1-table-search');
+  const pick = (el) => {
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    return {
+      borderTopWidth: cs.borderTopWidth, borderRightWidth: cs.borderRightWidth, borderLeftWidth: cs.borderLeftWidth,
+      borderBottomWidth: cs.borderBottomWidth, borderBottomStyle: cs.borderBottomStyle,
+      borderTopStyle: cs.borderTopStyle, borderBottomColor: cs.borderBottomColor,
+      boxShadow: cs.boxShadow, backgroundColor: cs.backgroundColor, backgroundImage: cs.backgroundImage,
+      borderRadius: cs.borderRadius, outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth,
+      editState: el.dataset.editState ?? null,
+    };
+  };
+  return JSON.stringify({ cell: pick(cell), search: pick(search) });
+}
+
 function assertZeroChromeBlock(block) {
   for (const side of ['Top', 'Right', 'Left']) {
     assert.equal(block['border' + side + 'Width'], '0px', side + ' border width must be zero: ' + JSON.stringify(block));
@@ -315,6 +361,22 @@ async function main() {
     const focusInit = await evaluate('(() => { const probe = document.getElementById("focus-probe"); probe.focus(); probe.setSelectionRange(2, 5); return JSON.stringify({ activeId: document.activeElement && document.activeElement.id, start: probe.selectionStart, end: probe.selectionEnd }); })()');
     assert.equal(JSON.parse(focusInit).activeId, 'focus-probe');
 
+    // Put persistent host chrome into its visible states before starting ink typing:
+    // a presence micro-dot, a selected component (layer/frame/handles/toolbar) and
+    // the hover drag-handle. Typing must suppress all of it.
+    await evaluate('window.__l1Send({ kind: "render", component: { op: "upsert", id: "chrome-probe", x: 60, y: 420, w: 240, h: 48, kind: "text", content: "chrome probe component" } }); "rendered"');
+    await waitFor(async () => (await evaluate('!!document.querySelector(".l1-component[data-component-id=\\"chrome-probe\\"]")')) === true,
+      5000, 'chrome probe component rendered');
+    await evaluate('window.__newtypeL1Host.spatial.activate(); window.__newtypeL1Host.spatial.select(["chrome-probe"], "replace"); window.__newtypeL1Host.presence.set("active"); "chrome-setup"');
+    await sleep(400);
+    const chromeBefore = JSON.parse(await evaluate('(' + pageChromeStateProbe.toString() + ')()'));
+    assert.equal(chromeBefore.inkActive, null);
+    assert.ok(chromeBefore.areas.layer && chromeBefore.areas.layer.rects > 0, 'precondition: spatial layer visible');
+    assert.ok(chromeBefore.areas.selection && chromeBefore.areas.selection.rects > 0, 'precondition: selection visible');
+    assert.ok(chromeBefore.areas.toolbar && chromeBefore.areas.toolbar.rects > 0, 'precondition: selection toolbar visible');
+    assert.notEqual(chromeBefore.after.display, 'none', 'precondition: presence micro-dot is displayable');
+    assert.ok(Number(chromeBefore.after.opacity) > 0.05, 'precondition: presence micro-dot visible');
+
     await evaluate('window.__l1Send({ kind: "ink_activate", x: 300, y: 200, submitKey: "enter", hostHwnd: 131082 }); "activated"');
     await evaluate('window.__l1Send({ kind: "ink_text", text: "zero-chrome underline probe" }); "typed"');
     await sleep(80);
@@ -329,6 +391,16 @@ async function main() {
     assert.equal(first.selectionStart, 2);
     assert.equal(first.selectionEnd, 5);
     assert.equal(first.hostErrors.length, 0, 'host errors: ' + JSON.stringify(first.hostErrors));
+
+    // While an ink block is active, all persistent transient host chrome is suppressed.
+    const chromeDuring = JSON.parse(await evaluate('(' + pageChromeStateProbe.toString() + ')()'));
+    assert.equal(chromeDuring.inkActive, '1');
+    assert.equal(chromeDuring.areas.layer && chromeDuring.areas.layer.display, 'none', 'typing must hide the spatial layer: ' + JSON.stringify(chromeDuring));
+    assert.equal(chromeDuring.areas.selection && chromeDuring.areas.selection.rects, 0);
+    assert.equal(chromeDuring.areas.toolbar && chromeDuring.areas.toolbar.rects, 0);
+    assert.equal(chromeDuring.areas.dragHandle && chromeDuring.areas.dragHandle.display, 'none', 'typing must hide drag-handle chrome');
+    assert.equal(chromeDuring.after.display, 'none', 'typing must hide the presence micro-dot');
+    assert.equal(chromeDuring.activeElementId, 'focus-probe');
 
     // Composition state uses the same underline-only block; no chrome may appear.
     await evaluate('window.dispatchEvent(new CompositionEvent("compositionstart")); "composing"');
@@ -377,10 +449,49 @@ async function main() {
     assert.equal(feedback.borderRadius, '0px');
 
     await evaluate('window.__l1Send({ kind: "ink_deactivate" }); "deactivated"');
-    await sleep(50);
+    await sleep(80);
     const residue = JSON.parse(await evaluate('(' + pageInkProbe.toString() + ')()'));
     assert.equal(residue.count, 0, 'ink_deactivate must remove all underline blocks');
     assert.equal(residue.caretExists, false);
+    const chromeRestored = JSON.parse(await evaluate('(' + pageChromeStateProbe.toString() + ')()'));
+    assert.equal(chromeRestored.inkActive, null);
+    assert.notEqual(chromeRestored.areas.layer && chromeRestored.areas.layer.display, 'none', 'spatial chrome returns after ink ends');
+    assert.ok(chromeRestored.areas.selection && chromeRestored.areas.selection.rects > 0, 'selection chrome returns after ink ends');
+    assert.notEqual(chromeRestored.after.display, 'none', 'presence micro-dot returns after ink ends');
+
+    // Inline table editing and its filter/search typing fields must also comply:
+    // transparent, no box-shadow, no border box, no radius and no focus outline.
+    await evaluate('window.__l1Send({ kind: "render", component: { op: "upsert", id: "chrome-table", x: 680, y: 420, w: 320, h: 160, table: { columns: ["Text"], rows: [["editable cell"]], editable: true } } }); "table-rendered"');
+    await waitFor(async () => (await evaluate('!!document.querySelector(".l1-table [contenteditable=\\"true\\"]")')) === true,
+      5000, 'editable table cell rendered');
+    await evaluate('window.__newtypeL1Host.spatial.deactivate(); window.__newtypeL1Host.presence.set("idle"); (() => { const cell = document.querySelector(".l1-table [contenteditable=\\"true\\"]"); cell.focus(); cell.dataset.editState = "editing"; return "cell-focused"; })()');
+    await sleep(80);
+    const tableEditing = JSON.parse(await evaluate('(' + pageTableChromeProbe.toString() + ')()'));
+    assert.ok(tableEditing.cell, 'editable table cell probe missing');
+    assert.equal(tableEditing.cell.borderTopWidth, '0px');
+    assert.equal(tableEditing.cell.borderRightWidth, '0px');
+    assert.equal(tableEditing.cell.borderLeftWidth, '0px');
+    assert.equal(tableEditing.cell.borderBottomWidth, '1px');
+    assert.equal(tableEditing.cell.borderBottomStyle, 'solid');
+    assert.equal(tableEditing.cell.borderTopStyle, 'none');
+    assert.equal(tableEditing.cell.boxShadow, 'none', 'table editing must not show a box-shadow border');
+    assert.equal(tableEditing.cell.backgroundColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(tableEditing.cell.backgroundImage, 'none');
+    assert.equal(tableEditing.cell.borderRadius, '0px');
+    assert.equal(tableEditing.cell.outlineStyle, 'none');
+    assert.equal(tableEditing.cell.outlineWidth, '0px');
+    assert.equal(tableEditing.cell.editState, 'editing');
+    await evaluate('document.querySelector(".l1-table-search").focus(); "search-focused"');
+    await sleep(50);
+    const tableSearch = JSON.parse(await evaluate('(' + pageTableChromeProbe.toString() + ')()'));
+    assert.ok(tableSearch.search, 'table search probe missing');
+    assert.equal(tableSearch.search.borderTopWidth, '0px');
+    assert.equal(tableSearch.search.borderBottomWidth, '1px');
+    assert.equal(tableSearch.search.borderBottomStyle, 'solid');
+    assert.equal(tableSearch.search.boxShadow, 'none');
+    assert.equal(tableSearch.search.backgroundColor, 'rgba(0, 0, 0, 0)');
+    assert.equal(tableSearch.search.outlineStyle, 'none');
+    assert.equal(tableSearch.search.outlineWidth, '0px');
 
     console.log(JSON.stringify({
       ok: true, browser: browserPath, url: pageUrl, pageTarget: target.url,
@@ -388,6 +499,7 @@ async function main() {
       twoBlocks: two.blocks.map((block) => ({ pending: block.classes.includes('is-pending'), text: block.text, visibleUnderline: block.visibleUnderline, borderBottomColor: block.borderBottomColor, borderBottomAlpha: block.borderBottomAlpha, borderTopWidth: block.borderTopWidth, borderRightWidth: block.borderRightWidth, borderLeftWidth: block.borderLeftWidth, borderBottomWidth: block.borderBottomWidth, boxShadow: block.boxShadow, backgroundColor: block.backgroundColor, outlineStyle: block.outlineStyle })),
       focus: { activeElementId: two.activeElementId, selectionStart: two.selectionStart, selectionEnd: two.selectionEnd },
       feedbackInput: feedback, residueCount: residue.count,
+      chromeLeakCheck: { chromeBefore, chromeDuring, chromeRestored, tableEditing, tableSearch },
     }, null, 2));
   } catch (error) {
     failure = error;
@@ -407,7 +519,12 @@ async function main() {
     }
     let profileRemoved = false;
     if (!args.keepTemp) {
-      try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+      // Edge helper processes can release the profile a tick after the root process.
+      for (let attempt = 0; attempt < 20 && existsSync(profileDir); attempt += 1) {
+        try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+        if (!existsSync(profileDir)) break;
+        await sleep(250);
+      }
       profileRemoved = !existsSync(profileDir);
     }
     cleanup = { browserExited, profileRemoved, tempKept: args.keepTemp };

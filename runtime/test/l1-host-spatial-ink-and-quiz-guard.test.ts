@@ -871,3 +871,33 @@ test('hard UX rule: typing/composing renders only one thin bottom hairline with 
   }
   assert.equal(hostCss.includes('box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);'), false);
 });
+
+test('typing mode suppresses persistent overlay chrome and table editing is a single hairline', () => {
+  const suppression = hostCss.match(/#l1-root\[data-ink-active\][\s\S]*?display: none !important;\n\}/);
+  assert.ok(suppression, 'missing data-ink-active chrome suppression');
+  for (const token of [
+    '#l1-root[data-ink-active]::after',
+    '#l1-root[data-ink-active] .l1-drag-handle',
+    '#l1-root[data-ink-active] .l1-spatial-layer',
+    '#l1-root[data-ink-active] .l1-background-status',
+    '#l1-root[data-ink-active] .l1-live-toggle',
+    'display: none !important;',
+  ]) {
+    assert.ok(suppression![0].includes(token), 'missing typing-mode chrome suppression: ' + token);
+  }
+
+  const cell = cssBlock('.l1-table [contenteditable="true"]');
+  for (const token of [
+    'border: 0;', 'border-bottom: 1px solid transparent;', 'border-radius: 0;',
+    'background: transparent;', 'box-shadow: none;', 'outline: none;', 'outline-width: 0;',
+    'transition: border-color .12s ease;',
+  ]) {
+    assert.ok(cell.includes(token), 'table editing must be a single hairline only: ' + token);
+  }
+  assert.equal(hostCss.includes('box-shadow: inset 0 0 0 1px rgba(var(--l1-accent-rgb), .48)'), false);
+  assert.equal(hostCss.includes('box-shadow: inset 0 -2px 0 rgba(var(--l1-accent-rgb), .88)'), false);
+  assert.ok(hostCss.includes('border-bottom-color: rgba(var(--l1-accent-rgb), .88);'));
+  assert.ok(hostCss.includes('border-bottom-color: rgba(var(--l1-bad-rgb), .92);'));
+  assert.ok(hostCss.includes('.l1-table-wrap .l1-table-search:focus-visible { outline: none; outline-width: 0; }'));
+  assert.ok(hostCss.includes('.l1-spatial-style .l1-spatial-style-input:focus-visible { outline: none; outline-width: 0; }'));
+});
