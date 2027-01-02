@@ -137,6 +137,10 @@ export * from './tile-field-stats.js';
 export * from './circle-hit-test.js';
 /** #374: paint-local structured do-step protocol, validator, and deterministic replay. */
 export * from './local-do-steps.js';
+/** #374: pure-TS adaptive typesetting solver with binary font search and protected anchors. */
+export * from './adaptive-typesetting.js';
+/** #374: OKLab/OKLCH perceptual contrast matching for solid, gradient, and texture backgrounds. */
+export * from './perceptual-contrast.js';
 /** #374 macro adapter 1: generic Web MV3 capture / injection / structure extraction protocol, bridge and manifest validation. */
 export * from './web-mv3/index.js';
 /** #374 P-5: push-to-talk voice, gaze confidence gate, TSF/IME micro-input bar, async pixel->chart plan. */
