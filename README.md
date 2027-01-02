@@ -32,9 +32,11 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-## 实现状态盘点（当前基线：`origin/main @ cc1874d`）
+## 实现状态盘点（当前基线：`origin/main @ c8d79f5`）
 
-> **基线对齐（2027-01-02）**：`origin/main @ cc1874d67c635b7ed65251ac053da45ea2b0a90d`，已含 PR `#389`–`#400`。PR `#400` 修复 Win11 下 `DCompositionCreateDevice3` 请求 `IDCompositionDevice3` IID 导致的 `E_NOINTERFACE`（`0x80004002`），保留 `IDCompositionDevice2` 能力的 fallback（请求文档允许的 `IDCompositionDevice` IID，再 QI 到 Device2/Device3），并已在真机通过 `native/win-layer1/scripts/smoke_awakening_wave.py`（exit 0 / `SMOKE OK`）。
+> **基线对齐（2027-01-02 晚）**：`origin/main @ c8d79f59a67f9ba08e458e05a7d96b1df1e321b3`，已含 PR `#389`–`#405`。`#400` 的 DComp 唤醒波纹已真机通过 `native/win-layer1/scripts/smoke_awakening_wave.py`（Win11 下以文档允许的 `IDCompositionDevice` IID 再 QI 到 `IDCompositionDevice2` / `IDCompositionDevice3`，修复 `E_NOINTERFACE`；exit 0 / `SMOKE OK`）。`#404` 的 unpacked MV3 扩展在 Win11 本机 headless Edge 159 E2E 通过（exit 0）；`#403` 的本地 `circle-hit-test` + `paint localDo` 已落盘；`#402` 的 live PDFium closure 预修复为 72 pass / 7 fail，源码已修、**代码就绪待 S3 复测**；`#405` 实测确认 167 MB WS 是**未 trim 的 working set，而非泄漏**（`EmptyWorkingSet` 后 ~29 MB，PrivateBytes 不变；无生产代码改动）。
+
+> **#405 实测补充**：cc1874d idle WS 156–168 MB，20 s 仅 +0.3 MB；`EmptyWorkingSet` 160.07→29.32 MB 而 PrivateBytes 144.96→145.02 MB 不变；top 模块 `igc64.dll` 86.7 MB 等共享 image pages 占主要 resident。Idle CPU 0.095–0.247 CPU-s/s 会随桌面状态波动，WGC handler 仅约 5.8%（`WGC_DIAG` 开关在噪声内），top 未符号化线程需 WPR 栈进一步归属。
 
 > **状态标签必须分开读**：**「契约已通」**＝类型、协议、单测或离线契约已落地，但**不等于真机可用**；**「真机可用」**＝在物理 Windows 桌面、真实宿主或真实设备上完成验收（有可复现的 smoke / 实测记录）。没有真机证据的条目不标「真机可用」。
 
@@ -44,12 +46,15 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 | 能力 / 适配器 | 契约已通（离线可验证） | 真机可用（物理验收） | 外部 DLL / ONNX 权重 / 宿主条件 |
 |---|---|---|---|
-| `web-mv3` | ✅ PR `#389`：MV3 manifest + protocol / structure extraction / LivingNode 桥接 + 单测 | ❌ 未验收（尚无 Chrome/Edge 实际 load-unpacked 与网页 E2E 记录） | 无 DLL / ONNX。需 Chrome/Edge MV3 宿主（`manifest.json` 最低 116）加载 `extensions/web-mv3`；`newtypeWebMv3BridgeUrl` 的 loopback WebSocket 与 runtime 侧监听仍是接入 seam |
+| `web-mv3` | ✅ PR `#389` 适配器骨架 + PR `#404` unpacked 打包（icons 校验）与 headless E2E；`node --test dist/test/web-mv3-*.test.js` 21 pass | ✅ **PR `#404` 本机真机 E2E（Win11、headless Edge 159）**：`npm run web-mv3:e2e` exit 0；9 DOM blocks → `WebMv3Bridge` → `applyText` → delta → 页面 DOM value 实测改变；password 文本为空（hello→snapshot 381–2753 ms，applyText 91–670 ms，ingest 7.36–13.09 ms，非 microbench） | 无 DLL / ONNX。需 Edge 159 或 Chrome for Testing 加载 `runtime/dist/web-mv3-extension`（branded Chrome 159 同 CLI 未暴露 service worker target）；由宿主写 `newtypeWebMv3BridgeUrl` 指向 loopback WebSocket（runtime 侧生产监听仍是接入 seam） |
 | `dwrite_selective_adapter` | ✅ PR `#390`：`native/win-hook-driver/src/dwrite_selective_adapter.hpp`（host-gated opt-in；C++ 离线契约测试） | ❌ 未验收（真实 DirectWrite vtable resolver / injector attach / runtime producer / IPC 接线仍缺） | 需 Windows 宿主接入 `win-hook-driver` 与 MinHook-Detours 后端（默认 OFF 的 CMake FetchContent）、显式 SafetyInspector 门禁与目标进程；需系统 DirectWrite；无 ONNX 权重 |
-| `documentVectors` | ✅ PR `#392` 纯 TS `PdfVectorStreamAdapter`；PR `#395` 原生 `layer1.documentVectors`（`-32602` / `-32050`）；PR `#399` TS RPC 客户端桥接（预算、CropBox/旋转、`unresolved` 透传） | ❌ 尚无真机 PDF 验收；PR `#395` 明确本机没有 `pdfium.dll`，live pdfium 路径只编译未执行 | **`pdfium.dll`**（默认 `pdfium` feature；可用 `NEWTYPE_PDFIUM_LIBRARY` 指定）缺失/不可加载时返回结构化 `-32050`，不回退伪造几何；图片/unsupported/shading 保留在 `unresolved[]`，需另走 raster/OCR 兜底 |
+| `documentVectors` | ✅ PR `#392` 纯 TS `PdfVectorStreamAdapter`；PR `#395` 原生 `layer1.documentVectors`（`-32602` / `-32050`）；PR `#399` TS RPC 客户端桥接（预算、CropBox/旋转、`unresolved` 透传）；PR `#402` live closure harness + pinned fixture | ⏳ **代码就绪待 S3 复测**：PR `#402` 用真实 PDFium 162.0.8244.0 跑旧 release exe → 72 pass / 7 fail（空 clip-handle 误判全部路径）；源码已修（`is_some_and(|clip| !clip.is_empty())`），需 S3 重建 release exe 后 `validate-pdfium-live-closure.py` 要求 `pass: true`（page0 9 objects：4 text/3 path/1 unsupported/1 image；page1 4 objects） | **`pdfium.dll`**（默认 `pdfium` feature；`NEWTYPE_PDFIUM_LIBRARY` 指定；pinned DLL 仅在外部 cache `D:\newtype-cache\pdfium`、不入库）缺失时结构化 `-32050`，不回退伪造几何；图片/unsupported/shading 留在 `unresolved[]`，需 raster/OCR 兜底 |
 | Scenario B / `win-hook-driver` | ✅ 契约：SafetyInspector、detour/watchdog、DirectWrite/DXGI 边界、选择性预栅格适配器 | ❌ 未完成真实 MinHook/Detours attach、目标日文游戏/Galgame 实机验收 | 需宿主注入/attach 与 MinHook-Detours（默认 OFF）；本地量化 NMT 需 Python + CTranslate2 + 本地 NMT 模型权重（`workers/nmt/`，权重未随仓库分发）；不得绕过反作弊/PPL 门禁 |
 | Scenario G / 壁纸局部重绘 | ✅ 契约：`wallpaper-inpaint-worker.ts`、掩码/备份/原子替换/恢复 | ❌ 未完成真实 `IDesktopWallpaper` 宿主、分割与重绘后端端到端验收 | 需宿主 `IDesktopWallpaper` 适配与真实 mask/分割/重绘 backend；MobileSAM / `inpainting_lama`(LaMa) ONNX 权重未随库分发（仅 manifest 契约 + 宿主 SHA-256 pin）；`FastSAM-s` 仅 `eval/seg-bench`、默认关闭且无权重；MI-GAN 未引入 |
 | DComp 唤醒波纹 `layer1.overlay.awakening` | ✅ PR `#398`：4–6 环、单张 512×512 共享纹理（1,048,576 B ≤ 4 MiB 预算）、1-frame `input.nack` 溶散 | ✅ **PR `#400` 真机通过**：Win11 Release `smoke_awakening_wave.py` exit 0 / `SMOKE OK`；5 rings、dissolve `active=false`、无焦点抢占 | Win11 + 系统 DirectComposition / D3D11，无额外 DLL / 权重；4–6 环视觉观感仍需另行人工确认，不能由 smoke 推出 |
+| 本地圈选 `circle-hit-test` + `paint localDo` | ✅ PR `#403`：纯 TS 圈选命中（polygon/rect overlap + centre distance、像素兜底）；`newtype.local-do.v1` 五类 step、strict 校验、replace/append 重放；14 新单测（另 45 项 paint schema 回归 pass） | ⏳ **代码就绪待 S3 复测**（本轮没有实机 E2E 记录） | 无 DLL / ONNX；消费现有 `observe` candidates，经 `newtype.paint` 的可选 `localDo` 字段（不新增 MCP 原语）；需要带 `localDo` 的 paint payload/host 端渲染接线 |
+
+> 逐场景的今晚 v1 验收清单（一键命令 / 预期指标 / 三类状态）见 [docs/v1-acceptance-tonight.md](docs/v1-acceptance-tonight.md)。
 
 #### 模型 / 输入依赖（仓库均不内置；缺失必须显式降级或报错）
 
@@ -62,7 +67,7 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 ### A. 既有契约清单（主线代码 / 离线测试已落地；非真机验收）
 
-> 以下为旧基线延续的详细模块清单，只作为「契约已通」证据；未列入上表的条目默认仍属「契约已通 / 真机待验收」。真机可用的新增证据见上表 PR `#400`。
+> 以下为旧基线延续的详细模块清单，只作为「契约已通」证据；未列入上表的条目默认仍属「契约已通 / 真机待验收」。真机可用的新增证据见上表（PR `#400` / `#404`）。
 
 #### A.1 既有模块与测试明细（历史延续）
 
@@ -103,7 +108,7 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 ---
 
-### 近期主线增量（PR `#389`–`#400`，基线 `fdaf669` → `cc1874d`）
+### 近期主线增量（PR `#389`–`#405`，基线 `fdaf669` → `c8d79f5`）
 
 - **`#389` — `web-mv3` 分介质适配器骨架**：`extensions/web-mv3/`（manifest、content script、service worker）与 `runtime/src/web-mv3/`（protocol / structure extraction / LivingNode 与 SceneCandidate 桥接 / host ingest / manifest validator）；契约已通。
 - **`#390` — `dwrite_selective_adapter`**：`native/win-hook-driver/src/dwrite_selective_adapter.hpp`，host-gated opt-in 的选择性 DirectWrite pre-raster 文本/几何适配器；契约已通。
@@ -117,6 +122,11 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 - **`#398` — DComp awakening wave RPC 与共享纹理瘦身**：4–6 环、单张 512×512 共享纹理（约 1 MiB，预算 4 MiB）、1-frame `input.nack` 溶散。
 - **`#399` — `documentVectors` TS RPC 客户端桥接**：请求校验、预算双端透传、`-32602` / `-32050` 结构化错误透传、`PdfVectorStreamAdapter` 输入。
 - **`#400` — Win11 `IDCompositionDevice2` `E_NOINTERFACE` 修复**：`DCompositionCreateDevice3` 请求文档允许的 `IDCompositionDevice` IID，再 QI 到 Device2/Device3；真机 `smoke_awakening_wave.py` 通过（exit 0 / `SMOKE OK`；5 rings、dissolve `active=false`、无焦点抢占）。
+- **`#401` — 文档基线对齐 `cc1874d`**：README / `docs/architecture.md` 的两类标签与外部条件表、分介质适配器措辞、14 份旧文档 ARCHIVED 横幅（纯文档）。
+- **`#402` — PDFium live closure harness**：新增 pinned PDFium + 两页 fixture 的 no-Cargo live validator。旧 release exe 72 pass / 7 fail（空 clip-handle 误判）；源码修正已提交，**代码就绪待 S3 重建复测**。
+- **`#403` — `circle-hit-test` + `localDo`**：本地圈选命中与 `newtype.local-do.v1` 结构化 paint 步骤已落盘（14 新单测 + 45 回归）；**代码就绪待 S3 复测**。
+- **`#404` — `web-mv3` unpacked 包 + Edge 159 E2E**：`npm run web-mv3:build` / `web-mv3:e2e`；Win11 本机 headless Edge 159 exit 0，9 DOM blocks → applyText → delta → DOM value。**已真机闭环**（branded Chrome 159 同 CLI 未暴露 service worker target，需 Edge 或 Chrome for Testing）。
+- **`#405` — Round 2 idle CPU / WS 剖析**：WS 167 MB 是未 trim working set（`EmptyWorkingSet` 160→29 MB，PrivateBytes 不变），不是泄漏；idle CPU 随桌面状态波动 0.095–0.247 CPU-s/s；仅记录，无生产代码改动。
 
 ---
 
@@ -284,8 +294,12 @@ cargo build --release --locked
 ## 文档索引与许可证
 
 - [架构总览 (`docs/architecture.md`)](docs/architecture.md) — 当前架构基线
+- [v1 验收今晚清单 (`docs/v1-acceptance-tonight.md`)](docs/v1-acceptance-tonight.md) — 场景/命令/指标/状态
 - [DComp 唤醒波纹 (`docs/awakening-wave.md`)](docs/awakening-wave.md)
 - [PDF 源矢量流适配器 (`docs/architecture/pdf-vector-stream-adapter.md`)](docs/architecture/pdf-vector-stream-adapter.md)
+- [PDFium live closure 说明 (`native/win-layer1/scripts/PDFIUM_LIVE_CLOSURE.md`)](native/win-layer1/scripts/PDFIUM_LIVE_CLOSURE.md)
+- [Web MV3 扩展说明 (`extensions/web-mv3/README.md`)](extensions/web-mv3/README.md)
+- [Round 2 idle CPU / WS 实测 (`docs/acceptance/374-round2-idle-cpu-ws-profile.md`)](docs/acceptance/374-round2-idle-cpu-ws-profile.md)
 - [第三方依赖与来源 (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)
 - **许可证**：[MIT License](LICENSE) — `Copyright (c) 2026 wqty123`
 
