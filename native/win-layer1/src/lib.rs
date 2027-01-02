@@ -27,6 +27,8 @@ pub mod spatial_ink;
 pub mod ime_candidate;
 #[cfg(windows)]
 pub mod tsf_host;
+#[cfg(windows)]
+mod tsf_focus_proxy;
 pub mod window_capture;
 pub mod debug_override;
 pub mod webview2_layer;

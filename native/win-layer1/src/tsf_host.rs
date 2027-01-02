@@ -245,14 +245,32 @@ fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
         let _ = take_host_keys();
         HOST_DEACTIVATE_PENDING.store(false, Ordering::Release);
         set_host_routing_active(false);
+        crate::tsf_focus_proxy::deactivate_after_ink();
         return;
     }
     let deactivate_pending = HOST_DEACTIVATE_PENDING.swap(false, Ordering::AcqRel);
     let ink_active = crate::spatial_ink::ink_active();
+    // Diagnostic/simple path: no ITfThreadMgr activation at all. This isolates
+    // whether an active TSF host on this thread blocks a stock EDIT's own IME
+    // input, and is useful before candidate-evidence support is wired.
+    if crate::tsf_focus_proxy::enabled()
+        && std::env::var_os("NEWTYPE_TSF_FOCUS_PROXY_BARE").is_some()
+    {
+        if !ink_active {
+            set_host_routing_active(false);
+            crate::tsf_focus_proxy::deactivate_after_ink();
+            return;
+        }
+        crate::tsf_focus_proxy::activate_if_needed();
+        crate::tsf_focus_proxy::poll_commit();
+        set_host_routing_active(true);
+        return;
+    }
     OVERLAY_HOST.with(|slot| {
         let mut borrowed = slot.borrow_mut();
         if !ink_active {
             set_host_routing_active(false);
+            crate::tsf_focus_proxy::deactivate_after_ink();
             let _ = take_host_keys();
             if let Some(host) = borrowed.as_mut() {
                 let cleared = host.deactivate_ink();
@@ -285,6 +303,7 @@ fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
             let _ = take_host_keys();
             crate::spatial_ink::set_candidate_snapshot(None);
             set_host_routing_active(false);
+            crate::tsf_focus_proxy::deactivate_after_ink();
             return;
         }
         if !host.is_active() {
@@ -316,7 +335,16 @@ fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
         if let Some((left, top, right, bottom)) = crate::spatial_ink::ink_composition_screen_rect() {
             host.set_active_composition(ImeRect::new(left, top, right, bottom));
         }
-        let events = take_host_keys();
+        // Invisible zero-chrome Win32 EDIT focus proxy: after activation the LL
+        // hook passes real keys straight to that EDIT (OS Microsoft Pinyin path),
+        // so no manual TSF TestKeyDown queue is drained in this mode.
+        crate::tsf_focus_proxy::activate_if_needed();
+        let events = if crate::tsf_focus_proxy::is_active() {
+            let _ = take_host_keys();
+            Vec::new()
+        } else {
+            take_host_keys()
+        };
         for event in events {
             let consumed = host
                 .backend
@@ -330,6 +358,7 @@ fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
         if let Some(backend) = host.backend.as_ref() {
             backend.sync_ui_candidate_list();
         }
+        crate::tsf_focus_proxy::poll_commit();
         let snapshot = host.candidate_snapshot();
         if snapshot.candidates.is_empty() && snapshot.ui_element_id.is_none() {
             if host.is_ink_active() {
@@ -1310,6 +1339,12 @@ mod com_callbacks {
             _pdimfocus: windows::core::Ref<ITfDocumentMgr>,
             _pdimprevfocus: windows::core::Ref<ITfDocumentMgr>,
         ) -> windows::core::Result<()> {
+            if crate::tsf_focus_proxy::is_active() {
+                // The invisible EDIT focus proxy legitimately moves TSF focus to
+                // the stock Win32 EDIT document while the user is composing.
+                crate::tsf_focus_proxy::note_focus_skipped();
+                return Ok(());
+            }
             let cleared = self
                 .tracker
                 .lock()
@@ -1357,7 +1392,13 @@ mod com_callbacks {
     impl ITfUIElementSink_Impl for HostUiElementSink_Impl {
         fn BeginUIElement(&self, id: u32, pbshow: *mut BOOL) -> windows::core::Result<()> {
             if !pbshow.is_null() {
-                unsafe { *pbshow = BOOL(0) };
+                // Normal path suppresses the OS candidate window and draws the
+                // read-only snapshot in the overlay. When the invisible EDIT
+                // focus proxy is active, let Microsoft Pinyin's real candidate
+                // window show for the focused EDIT while still tracking it.
+                unsafe {
+                    *pbshow = BOOL(if crate::tsf_focus_proxy::is_active() { 1 } else { 0 });
+                }
             }
             let mut state = self
                 .tracker
