@@ -562,6 +562,20 @@ def main():
         and "section.classList.add('l1-frameless')" in js
     )
     checks['frameless_ink_halo_only'] = 'text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .30)' in css
+    checks['ink_single_underline_zero_chrome'] = (
+        all(token in css for token in (
+            'background: transparent;', 'border: 0;',
+            'border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);',
+            'border-radius: 0;', 'box-shadow: none;', 'outline: none;', 'outline-width: 0;',
+            'border-bottom-color: transparent;',
+        ))
+        and 'l1-ink-caret' not in css
+        and 'l1-ink-caret' not in js
+    )
+    checks['spatial_feedback_input_underline_only'] = (
+        'border-bottom: 1px solid rgba(var(--l1-accent-rgb), .42);' in css
+        and 'box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);' not in css
+    )
 
     def js_function_body(name):
         match = re.search(r'function\s+' + re.escape(name) + r'\s*\([^)]*\)\s*\{', js)

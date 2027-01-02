@@ -311,7 +311,7 @@ test('spatial ink attaches temporary window listeners only while blocks are acti
   assert.equal(h.root.dataset.inkActive, '1');
   assert.equal(h.root.childNodes.length, 1);
   assert.ok(h.root.childNodes[0]!.classList.contains('l1-ink-block'));
-  assert.ok(h.root.childNodes[0]!.childNodes[1]!.className.includes('l1-ink-caret'));
+  assert.equal(h.root.childNodes[0]!.childNodes.length, 1, 'zero-chrome ink block has only its text node; no caret column');
   assert.equal(
     h.posts.filter((message) => message.kind === 'ink_state' && message.active === true).length,
     1,
@@ -831,10 +831,8 @@ test('rejected quiz/table notices are frameless, APCA-ink driven and covered by 
   assert.ok(hostCss.includes('.l1-ink-block,'));
   assert.ok(hostCss.includes('color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));'));
 
-  const reducedBlocks = atRuleBlocks('@media (prefers-reduced-motion: reduce)');
-  assert.ok(reducedBlocks.some((body) => body.includes('.l1-ink-caret') && body.includes('animation: none')),
-    'existing reduced-motion ink caret gate must remain');
-  assert.ok(hostCss.includes('#l1-root.l1-reduced-motion .l1-ink-caret { animation: none !important; opacity: 1 !important; }'));
+  assert.equal(hostCss.includes('.l1-ink-caret'), false, 'the caret column is removed by the single-underline UX rule');
+  assert.ok(hostCss.includes('.l1-ink-block { border-bottom-color: CanvasText !important; }'));
 
   const forcedBlocks = atRuleBlocks('@media (forced-colors: active)');
   const forced = forcedBlocks.find((body) => body.includes('.l1-error.l1-payload-rejected'));
@@ -845,4 +843,31 @@ test('rejected quiz/table notices are frameless, APCA-ink driven and covered by 
   assert.ok(functionSource('renderQuiz').includes('quiz payload was rejected: '));
   assert.ok(functionSource('renderTable').includes('table payload was rejected: '));
   assert.doesNotThrow(() => new vm.Script(hostJs, { filename: 'host.js' }));
+});
+
+test('hard UX rule: typing/composing renders only one thin bottom hairline with zero box chrome', () => {
+  const ink = cssBlock('.l1-ink-block');
+  for (const token of [
+    'background: transparent;',
+    'border: 0;',
+    'border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);',
+    'border-radius: 0;',
+    'box-shadow: none;',
+    'outline: none;',
+    'outline-width: 0;',
+  ]) {
+    assert.ok(ink.includes(token), 'missing underline-only ink CSS: ' + token);
+  }
+  assert.equal(hostCss.includes('.l1-ink-caret'), false, 'typing must not render the old 2px vertical caret column');
+  assert.equal(hostJs.includes('l1-ink-caret'), false, 'no caret span may be created by Spatial Ink');
+  assert.ok(cssBlock('.l1-ink-block.is-pending').includes('border-bottom-color: transparent;'),
+    'only the active block carries the single underline');
+  assert.equal(hostJs.includes('.focus('), false, 'typing/composing must not call focus');
+  assert.equal(hostJs.includes('window.focus'), false, 'typing/composing must not call window.focus');
+
+  const feedback = cssBlock('.l1-spatial-feedback input');
+  for (const token of ['background: transparent;', 'border: 0;', 'border-bottom: 1px solid', 'outline: none;', 'outline-width: 0;', 'box-shadow: none;']) {
+    assert.ok(feedback.includes(token), 'l1-host feedback input must be a transparent bottom hairline: ' + token);
+  }
+  assert.equal(hostCss.includes('box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);'), false);
 });

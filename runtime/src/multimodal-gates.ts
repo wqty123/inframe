@@ -206,8 +206,13 @@ export interface MicroInputCancelResult {
 
 /**
  * Hotkey micro-input bar state machine compatible with Chinese TSF/IME.
- * Resolves the `WS_EX_NOACTIVATE` conflict by borrowing foreground focus briefly
+ * Addresses the `WS_EX_NOACTIVATE` conflict by borrowing foreground focus briefly
  * during composition and immediately returning it on Enter/commit or cancel.
+ *
+ * HARD UX RULE (#374): any host-rendered micro_input_bar may show ONLY one thin
+ * bottom hairline underline directly on the screen canvas. It is transparent
+ * with no box/fill/border/shadow/dialog/focus chrome. This controller is logical
+ * state only; it owns no DOM or visual chrome.
  */
 export class MicroInputBarController {
   private openState = false;

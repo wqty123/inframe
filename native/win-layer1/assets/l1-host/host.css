@@ -1170,7 +1170,6 @@ input:focus-visible,
   #l1-root[data-presence="processing"]::after {
     animation: none !important;
   }
-  .l1-ink-caret { animation: none !important; opacity: 1 !important; }
   .l1-quiz-option:hover,
   .l1-nav:hover,
   .l1-submit:hover,
@@ -1198,7 +1197,6 @@ input:focus-visible,
 #l1-root.l1-reduced-motion[data-presence="active"]::after,
 #l1-root.l1-reduced-motion[data-presence="listening"]::after,
 #l1-root.l1-reduced-motion[data-presence="processing"]::after { animation: none !important; }
-#l1-root.l1-reduced-motion .l1-ink-caret { animation: none !important; opacity: 1 !important; }
 #l1-root.l1-reduced-motion .l1-chart,
 #l1-root.l1-reduced-motion .l1-chart *,
 #l1-root.l1-reduced-motion .l1-quiz,
@@ -1367,9 +1365,10 @@ input:focus-visible,
 }
 
 /* Spatial ink typing (issue #96): zero-chrome text printed directly onto the host.
-   The ink color follows the host polarity's --l1-ink-rgb and the soft halo uses the
-   sampled host background instead of the old hardcoded white + three black rings
-   (issue #111/#113). */
+   HARD UX RULE (#374): typing/composing may show ONE thin bottom hairline
+   underline directly on the canvas -- no box fill, border box, shadow, rounded
+   card, caret column or dialog chrome. The ink color follows host polarity and
+   the soft text halo uses the sampled background (issue #111/#113). */
 .l1-ink-block {
   position: absolute;
   pointer-events: none;
@@ -1379,6 +1378,13 @@ input:focus-visible,
   /* Issue #96 ctrl_enter mode: plain Enter inserts \n inside a block; pre-wrap
      keeps those newlines (and wraps long lines) without adding any chrome. */
   white-space: pre-wrap;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  outline-width: 0;
   text-shadow:
     0 1px 2px rgba(var(--host-bg-rgb), 0.55),
     0 0 10px rgba(var(--host-bg-rgb), 0.35);
@@ -1412,19 +1418,8 @@ input:focus-visible,
 
 .l1-ink-block.is-pending {
   opacity: 0.72;
-}
-.l1-ink-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1.1em;
-  vertical-align: text-bottom;
-  margin-left: 1px;
-  background: currentColor;
-  animation: l1-ink-blink 1.05s ease-in-out infinite;
-}
-@keyframes l1-ink-blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
+  /* Only the newest typing/composing block carries the single underline. */
+  border-bottom-color: transparent;
 }
 
 /* ---- #156 universal spatial editing chrome --------------------------------
@@ -1565,12 +1560,14 @@ input:focus-visible,
   padding: 3px 2px;
   background: transparent;
   border: 0;
+  border-bottom: 1px solid rgba(var(--l1-accent-rgb), .42);
   border-radius: 0;
   outline: none;
+  outline-width: 0;
   font: inherit;
   font-size: 12px;
   color: rgb(var(--l1-ink-rgb));
-  box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);
+  box-shadow: none;
   text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
 }
 .l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
@@ -1996,6 +1993,7 @@ input:focus-visible,
   .l1-math-fallback,
   .l1-mermaid-fallback { color: CanvasText !important; text-shadow: none !important; }
   .l1-ink-block { color: CanvasText !important; }
+  .l1-ink-block { border-bottom-color: CanvasText !important; }
   .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
   .l1-figure img.blend-invert,
   .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }
