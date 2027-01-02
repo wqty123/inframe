@@ -685,7 +685,12 @@ mod pdfium_backend {
         let bounds = object.bounds().ok().map(|quad| rect_from_quad(&quad));
         match object.object_type() {
             PdfPageObjectType::Path => {
-                if object.get_clip_path().is_some() {
+                // PDFium returns a non-null clip handle for every page object,
+                // including an empty clip path.  Only a non-empty clip path means
+                // this object has a clipping mask that PdfVectorPageSource cannot
+                // represent; treating an empty handle as clipped marks every path
+                // as unsupported.
+                if object.get_clip_path().is_some_and(|clip| !clip.is_empty()) {
                     return unsupported(
                         bounds,
                         "path",

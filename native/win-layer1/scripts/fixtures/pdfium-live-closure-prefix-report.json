@@ -1,0 +1,670 @@
+{
+  "tool": "validate-pdfium-live-closure.py",
+  "startedAt": "2027-01-02T00:05:18.123520+00:00",
+  "constraints": {
+    "cargoInvoked": false,
+    "forbiddenPortsTouched": [],
+    "pdfiumDllCommitted": false
+  },
+  "exe": {
+    "path": "D:\\newtype-cache\\cargo-target\\release\\win-layer1.exe",
+    "bytes": 9275392,
+    "sha256": "743af359eb31555b1fb4c159300441bce7c85e18b5b6049c7245a78eb847f901",
+    "mtimeUtc": "2027-01-01T23:57:45.699538+00:00"
+  },
+  "fixture": {
+    "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf",
+    "bytes": 2229,
+    "sha256": "f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0",
+    "mtimeUtc": "2027-01-01T23:55:11.186664+00:00",
+    "generator": "make_pdfium_vector_fixture.py",
+    "regeneratedSha256": "f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0"
+  },
+  "dll": {
+    "path": "D:\\newtype-cache\\pdfium\\pdfium.dll",
+    "bytes": 7876608,
+    "sha256": "f8cea576810eeec19bb58c26a9119759c50d9e418d6be39057e6b1437ef7f760",
+    "mtimeUtc": "2026-12-29T09:25:32+00:00",
+    "machine": "x64",
+    "verifiedExports": [
+      "FPDF_InitLibrary",
+      "FPDF_DestroyLibrary",
+      "FPDF_LoadDocument",
+      "FPDF_LoadMemDocument64",
+      "FPDFPage_CountObjects",
+      "FPDFPage_GetObject",
+      "FPDFPageObj_GetType",
+      "FPDFPageObj_GetBounds",
+      "FPDFPageObj_GetMatrix",
+      "FPDFPageObj_GetClipPath",
+      "FPDFClipPath_CountPaths",
+      "FPDFPath_CountSegments",
+      "FPDFPath_GetPathSegment",
+      "FPDFPathSegment_GetType",
+      "FPDFPathSegment_GetPoint",
+      "FPDFPathSegment_GetClose",
+      "FPDFPageObj_GetFillColor",
+      "FPDFPageObj_GetStrokeColor",
+      "FPDFPageObj_GetStrokeWidth",
+      "FPDFPath_GetDrawMode",
+      "FPDFPage_GetMediaBox",
+      "FPDFPage_GetCropBox",
+      "FPDFPage_GetRotation",
+      "FPDFTextObj_GetText"
+    ],
+    "license": "PDFium BSD-3-Clause; bblanchon wrapper MIT; third-party licenses in licenses/",
+    "versionFile": {
+      "MAJOR": "162",
+      "MINOR": "0",
+      "BUILD": "8244",
+      "PATCH": "0"
+    },
+    "version": "162.0.8244.0",
+    "build": "8244",
+    "pdfiumRevision": "2be387ab2df44893ceeafda0a692c20c48bad941"
+  },
+  "pdfiumCacheNote": "pdfium.dll stays in D:\\newtype-cache\\pdfium and is not in the repository",
+  "preflight": {
+    "winLayer1Pids": [],
+    "pipeExists": false,
+    "beforeExeSha256": "743af359eb31555b1fb4c159300441bce7c85e18b5b6049c7245a78eb847f901"
+  },
+  "session": {
+    "environment": {
+      "NO_COLOR": "1",
+      "NEWTYPE_PDFIUM_LIBRARY": "D:\\newtype-cache\\pdfium\\pdfium.dll",
+      "NEWTYPE_DATA_DIR": "C:\\Users\\FB\\AppData\\Local\\Temp\\newtype-pdfium-live-8cg_p0yy\\data",
+      "NEWTYPE_TRAY_DISABLED": "1",
+      "NEWTYPE_TSF_HOST": "0",
+      "NEWTYPE_AMBIENT_TYPING_ENABLED": "0",
+      "NEWTYPE_ASR_ENABLED": "0",
+      "NEWTYPE_VISION_ENABLED": "0",
+      "NEWTYPE_VAD_ENABLED": "0",
+      "NEWTYPE_DISABLE_LL_HOOK_SWALLOW": "1",
+      "RUST_LOG": "warn"
+    },
+    "pid": 13100,
+    "startupMs": 816.4,
+    "rpc": [
+      {
+        "label": "page0",
+        "request": {
+          "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf",
+          "pageIndex": 0
+        },
+        "elapsedMs": 24.0,
+        "response": {
+          "jsonrpc": "2.0",
+          "id": 1,
+          "result": {
+            "documentHash": "sha256:f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0",
+            "pageIndex": 0,
+            "pageCount": 2,
+            "mediaBox": {
+              "left": 0.0,
+              "bottom": 0.0,
+              "right": 300.0,
+              "top": 400.0
+            },
+            "cropBox": {
+              "left": 20.0,
+              "bottom": 30.0,
+              "right": 280.0,
+              "top": 380.0
+            },
+            "rotation": 90,
+            "objects": [
+              {
+                "kind": "text",
+                "objectIndex": 0,
+                "bounds": {
+                  "left": 42.06399917602539,
+                  "bottom": 339.8240051269531,
+                  "right": 172.04800415039062,
+                  "top": 351.45599365234375
+                },
+                "text": "Vector live closure",
+                "fillColor": {
+                  "r": 0.12156862745098039,
+                  "g": 0.12156862745098039,
+                  "b": 0.12156862745098039
+                }
+              },
+              {
+                "kind": "text",
+                "objectIndex": 1,
+                "bounds": {
+                  "left": 42.803001403808594,
+                  "bottom": 309.8219909667969,
+                  "right": 128.36099243164062,
+                  "top": 320.00799560546875
+                },
+                "text": "Left column alpha",
+                "fillColor": {
+                  "r": 1.0,
+                  "g": 0.0,
+                  "b": 0.0
+                }
+              },
+              {
+                "kind": "text",
+                "objectIndex": 2,
+                "bounds": {
+                  "left": 156.86900329589844,
+                  "bottom": 309.70098876953125,
+                  "right": 244.18699645996094,
+                  "top": 319.8760070800781
+                },
+                "text": "Right column beta",
+                "fillColor": {
+                  "r": 0.0,
+                  "g": 0.0,
+                  "b": 1.0
+                }
+              },
+              {
+                "kind": "text",
+                "objectIndex": 3,
+                "bounds": {
+                  "left": 42.108001708984375,
+                  "bottom": 283.49200439453125,
+                  "right": 137.35198974609375,
+                  "top": 294.7359924316406
+                },
+                "text": "formula: f(x) = x^2",
+                "fillColor": {
+                  "r": 0.10196078431372549,
+                  "g": 0.2,
+                  "b": 0.30196078431372547
+                }
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 4,
+                "bounds": {
+                  "left": 28.5,
+                  "bottom": 38.5,
+                  "right": 111.5,
+                  "top": 91.5
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 5,
+                "bounds": {
+                  "left": 120.0,
+                  "bottom": 20.0,
+                  "right": 230.0,
+                  "top": 80.0
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 6,
+                "bounds": {
+                  "left": 118.65836334228516,
+                  "bottom": 108.65836334228516,
+                  "right": 231.34164428710938,
+                  "top": 136.0298309326172
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 7,
+                "bounds": {
+                  "left": 40.0,
+                  "bottom": 220.0,
+                  "right": 120.0,
+                  "top": 280.0
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              },
+              {
+                "kind": "image",
+                "objectIndex": 8,
+                "bounds": {
+                  "left": 190.0,
+                  "bottom": 150.0,
+                  "right": 210.0,
+                  "top": 170.0
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "label": "page1",
+        "request": {
+          "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf",
+          "pageIndex": 1
+        },
+        "elapsedMs": 6.0,
+        "response": {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "result": {
+            "documentHash": "sha256:f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0",
+            "pageIndex": 1,
+            "pageCount": 2,
+            "mediaBox": {
+              "left": 0.0,
+              "bottom": 0.0,
+              "right": 240.0,
+              "top": 320.0
+            },
+            "rotation": 0,
+            "objects": [
+              {
+                "kind": "text",
+                "objectIndex": 0,
+                "bounds": {
+                  "left": 30.923999786376953,
+                  "bottom": 277.49200439453125,
+                  "right": 163.6079864501953,
+                  "top": 288.7359924316406
+                },
+                "text": "Page two: integral x^2 dx",
+                "fillColor": {
+                  "r": 0.2,
+                  "g": 0.2,
+                  "b": 0.5019607843137255
+                }
+              },
+              {
+                "kind": "text",
+                "objectIndex": 1,
+                "bounds": {
+                  "left": 30.309999465942383,
+                  "bottom": 257.9100036621094,
+                  "right": 86.85000610351562,
+                  "top": 267.1600036621094
+                },
+                "text": "second page",
+                "fillColor": {
+                  "r": 0.2,
+                  "g": 0.2,
+                  "b": 0.5019607843137255
+                }
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 2,
+                "bounds": {
+                  "left": 40.0,
+                  "bottom": 50.0,
+                  "right": 140.0,
+                  "top": 140.0
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              },
+              {
+                "kind": "unsupported",
+                "objectIndex": 3,
+                "bounds": {
+                  "left": 37.665679931640625,
+                  "bottom": 187.66567993164062,
+                  "right": 202.33432006835938,
+                  "top": 222.33432006835938
+                },
+                "sourceKind": "path",
+                "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "label": "missing_page_index",
+        "request": {
+          "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf"
+        },
+        "elapsedMs": 5.7,
+        "response": {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "error": {
+            "code": -32602,
+            "message": "layer1.documentVectors requires a non-negative integer pageIndex"
+          }
+        }
+      },
+      {
+        "label": "out_of_range_page",
+        "request": {
+          "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf",
+          "pageIndex": 2
+        },
+        "elapsedMs": 5.6,
+        "response": {
+          "jsonrpc": "2.0",
+          "id": 4,
+          "error": {
+            "code": -32050,
+            "message": "pageIndex 2 is out of range (document has 2 pages)"
+          }
+        }
+      },
+      {
+        "label": "object_budget",
+        "request": {
+          "path": "D:\\newtype-sessions\\s3\\worktree-374-pdfium-live\\native\\win-layer1\\scripts\\fixtures\\pdfium-live-closure.pdf",
+          "pageIndex": 0,
+          "maxObjects": 1
+        },
+        "elapsedMs": 5.8,
+        "response": {
+          "jsonrpc": "2.0",
+          "id": 5,
+          "error": {
+            "code": -32050,
+            "message": "page objects exceed maxObjects (1), got 9"
+          }
+        }
+      }
+    ],
+    "responses": {
+      "page0": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "documentHash": "sha256:f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0",
+          "pageIndex": 0,
+          "pageCount": 2,
+          "mediaBox": {
+            "left": 0.0,
+            "bottom": 0.0,
+            "right": 300.0,
+            "top": 400.0
+          },
+          "cropBox": {
+            "left": 20.0,
+            "bottom": 30.0,
+            "right": 280.0,
+            "top": 380.0
+          },
+          "rotation": 90,
+          "objects": [
+            {
+              "kind": "text",
+              "objectIndex": 0,
+              "bounds": {
+                "left": 42.06399917602539,
+                "bottom": 339.8240051269531,
+                "right": 172.04800415039062,
+                "top": 351.45599365234375
+              },
+              "text": "Vector live closure",
+              "fillColor": {
+                "r": 0.12156862745098039,
+                "g": 0.12156862745098039,
+                "b": 0.12156862745098039
+              }
+            },
+            {
+              "kind": "text",
+              "objectIndex": 1,
+              "bounds": {
+                "left": 42.803001403808594,
+                "bottom": 309.8219909667969,
+                "right": 128.36099243164062,
+                "top": 320.00799560546875
+              },
+              "text": "Left column alpha",
+              "fillColor": {
+                "r": 1.0,
+                "g": 0.0,
+                "b": 0.0
+              }
+            },
+            {
+              "kind": "text",
+              "objectIndex": 2,
+              "bounds": {
+                "left": 156.86900329589844,
+                "bottom": 309.70098876953125,
+                "right": 244.18699645996094,
+                "top": 319.8760070800781
+              },
+              "text": "Right column beta",
+              "fillColor": {
+                "r": 0.0,
+                "g": 0.0,
+                "b": 1.0
+              }
+            },
+            {
+              "kind": "text",
+              "objectIndex": 3,
+              "bounds": {
+                "left": 42.108001708984375,
+                "bottom": 283.49200439453125,
+                "right": 137.35198974609375,
+                "top": 294.7359924316406
+              },
+              "text": "formula: f(x) = x^2",
+              "fillColor": {
+                "r": 0.10196078431372549,
+                "g": 0.2,
+                "b": 0.30196078431372547
+              }
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 4,
+              "bounds": {
+                "left": 28.5,
+                "bottom": 38.5,
+                "right": 111.5,
+                "top": 91.5
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 5,
+              "bounds": {
+                "left": 120.0,
+                "bottom": 20.0,
+                "right": 230.0,
+                "top": 80.0
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 6,
+              "bounds": {
+                "left": 118.65836334228516,
+                "bottom": 108.65836334228516,
+                "right": 231.34164428710938,
+                "top": 136.0298309326172
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 7,
+              "bounds": {
+                "left": 40.0,
+                "bottom": 220.0,
+                "right": 120.0,
+                "top": 280.0
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            },
+            {
+              "kind": "image",
+              "objectIndex": 8,
+              "bounds": {
+                "left": 190.0,
+                "bottom": 150.0,
+                "right": 210.0,
+                "top": 170.0
+              }
+            }
+          ]
+        }
+      },
+      "page1": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "documentHash": "sha256:f6deffb9e1d13f8ba53eb3b6cfb83bf375848305f071e45b9ec4566dde2405b0",
+          "pageIndex": 1,
+          "pageCount": 2,
+          "mediaBox": {
+            "left": 0.0,
+            "bottom": 0.0,
+            "right": 240.0,
+            "top": 320.0
+          },
+          "rotation": 0,
+          "objects": [
+            {
+              "kind": "text",
+              "objectIndex": 0,
+              "bounds": {
+                "left": 30.923999786376953,
+                "bottom": 277.49200439453125,
+                "right": 163.6079864501953,
+                "top": 288.7359924316406
+              },
+              "text": "Page two: integral x^2 dx",
+              "fillColor": {
+                "r": 0.2,
+                "g": 0.2,
+                "b": 0.5019607843137255
+              }
+            },
+            {
+              "kind": "text",
+              "objectIndex": 1,
+              "bounds": {
+                "left": 30.309999465942383,
+                "bottom": 257.9100036621094,
+                "right": 86.85000610351562,
+                "top": 267.1600036621094
+              },
+              "text": "second page",
+              "fillColor": {
+                "r": 0.2,
+                "g": 0.2,
+                "b": 0.5019607843137255
+              }
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 2,
+              "bounds": {
+                "left": 40.0,
+                "bottom": 50.0,
+                "right": 140.0,
+                "top": 140.0
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            },
+            {
+              "kind": "unsupported",
+              "objectIndex": 3,
+              "bounds": {
+                "left": 37.665679931640625,
+                "bottom": 187.66567993164062,
+                "right": 202.33432006835938,
+                "top": 222.33432006835938
+              },
+              "sourceKind": "path",
+              "reason": "clipping path is not represented by PdfVectorPageSource; use a raster fallback"
+            }
+          ]
+        }
+      },
+      "missing_page_index": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "error": {
+          "code": -32602,
+          "message": "layer1.documentVectors requires a non-negative integer pageIndex"
+        }
+      },
+      "out_of_range_page": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "error": {
+          "code": -32050,
+          "message": "pageIndex 2 is out of range (document has 2 pages)"
+        }
+      },
+      "object_budget": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "error": {
+          "code": -32050,
+          "message": "page objects exceed maxObjects (1), got 9"
+        }
+      }
+    },
+    "shutdownEnvelope": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "result": {
+        "ok": true
+      }
+    },
+    "shutdownElapsedMs": 5.9,
+    "exitCode": 0,
+    "stdoutTail": "2027-01-02T00:05:22.205493Z  WARN fontdb: Failed to load a font face 0 from 'C:\\WINDOWS\\Fonts\\mstmc.ttf' cause malformed font.\n2027-01-02T00:05:23.103480Z  WARN win_layer1::webview2_layer::platform: webview2 composition controller creation failed: 已中止操作 (0x80004004)\n",
+    "stderrTail": "",
+    "afterPids": []
+  },
+  "elapsedMs": 5697.1,
+  "checks": {
+    "passed": 72,
+    "failed": 7,
+    "failures": [
+      {
+        "check": "page0: kinds preserve object order",
+        "detail": "['text', 'text', 'text', 'text', 'unsupported', 'unsupported', 'unsupported', 'unsupported', 'image']"
+      },
+      {
+        "check": "page0 object4: translated rectangle path geometry and styles",
+        "detail": "{\"kind\": \"unsupported\", \"objectIndex\": 4, \"bounds\": {\"left\": 28.5, \"bottom\": 38.5, \"right\": 111.5, \"top\": 91.5}, \"sourceKind\": \"path\", \"reason\": \"clipping path is not represented by PdfVectorPageSource; use a raster fallback\"}"
+      },
+      {
+        "check": "page0 object5: cubic runs grouped and even-odd fill",
+        "detail": "{\"kind\": \"unsupported\", \"objectIndex\": 5, \"bounds\": {\"left\": 120.0, \"bottom\": 20.0, \"right\": 230.0, \"top\": 80.0}, \"sourceKind\": \"path\", \"reason\": \"clipping path is not represented by PdfVectorPageSource; use a raster fallback\"}"
+      },
+      {
+        "check": "page0 object6: stroke-only polyline",
+        "detail": "{\"kind\": \"unsupported\", \"objectIndex\": 6, \"bounds\": {\"left\": 118.65836334228516, \"bottom\": 108.65836334228516, \"right\": 231.34164428710938, \"top\": 136.0298309326172}, \"sourceKind\": \"path\", \"reason\": \"clipping path is not represented by PdfVectorPageSource; use a raster fallback\"}"
+      },
+      {
+        "check": "page1: kinds preserve object order",
+        "detail": "['text', 'text', 'unsupported', 'unsupported']"
+      },
+      {
+        "check": "page1 object2: star path even-odd fill",
+        "detail": "{\"kind\": \"unsupported\", \"objectIndex\": 2, \"bounds\": {\"left\": 40.0, \"bottom\": 50.0, \"right\": 140.0, \"top\": 140.0}, \"sourceKind\": \"path\", \"reason\": \"clipping path is not represented by PdfVectorPageSource; use a raster fallback\"}"
+      },
+      {
+        "check": "page1 object3: stroke-only line",
+        "detail": "{\"kind\": \"unsupported\", \"objectIndex\": 3, \"bounds\": {\"left\": 37.665679931640625, \"bottom\": 187.66567993164062, \"right\": 202.33432006835938, \"top\": 222.33432006835938}, \"sourceKind\": \"path\", \"reason\": \"clipping path is not represented by PdfVectorPageSource; use a raster fallback\"}"
+      }
+    ]
+  },
+  "pass": false,
+  "finishedAt": "2027-01-02T00:05:23.820651+00:00"
+}
