@@ -1357,6 +1357,7 @@ async function main() {
     assert.equal(reflowFocus.activeId, 'rf-focus');
     assert.equal(reflowFocus.start, 2);
     assert.equal(reflowFocus.end, 5);
+    const reflowFocusInitial = { activeId: reflowFocus.activeId, selectionStart: reflowFocus.start, selectionEnd: reflowFocus.end };
 
     // Real viewport resize: the media query moves the lead paragraph to block the old top slot.
     await pageCdp.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
@@ -1381,6 +1382,7 @@ async function main() {
     assert.equal(reflowFocus.activeId, 'rf-focus');
     assert.equal(reflowFocus.start, 2);
     assert.equal(reflowFocus.end, 5);
+    const reflowFocusAfterResize = { activeId: reflowFocus.activeId, selectionStart: reflowFocus.start, selectionEnd: reflowFocus.end };
 
     // Real DOM mutation: a dynamically loaded paragraph fills the previous bottom slot.
     const loadedRaw = await evaluate('JSON.stringify((() => { const p = document.createElement("p"); p.id = "rf-loaded"; p.setAttribute("data-reflow-obstacle", "1"); p.className = "rf-block"; p.textContent = "Dynamically loaded paragraph fills the previous slot."; p.style.cssText = "position:absolute;left:180px;top:248px;width:300px;height:50px;box-sizing:border-box;margin:0;padding:4px;border:0;overflow:hidden;font:14px/20px Arial,sans-serif;color:#111;background:#fef3c7;"; document.getElementById("reflow-scene").appendChild(p); const r = p.getBoundingClientRect(); return { id: p.id, rect: { x: r.x, y: r.y, width: r.width, height: r.height } }; })())');
@@ -1405,11 +1407,13 @@ async function main() {
     assert.equal(reflowFocus.activeId, 'rf-focus');
     assert.equal(reflowFocus.start, 2);
     assert.equal(reflowFocus.end, 5);
+    const reflowFocusAfterMutation = { activeId: reflowFocus.activeId, selectionStart: reflowFocus.start, selectionEnd: reflowFocus.end };
     assert.equal(reflowAfterMutation.stats.lastUpdate.reason, 'mutation');
     await evaluate('window.__ntReflowController.stop(); "stopped"');
 
     const dynamicReflowSummary = {
       protocol: reflowInitial.protocol,
+      focus: { initial: reflowFocusInitial, afterResize: reflowFocusAfterResize, afterMutation: reflowFocusAfterMutation },
       initial: { reason: reflowInitial.reason, rect: reflowInitial.rect, placement: { ok: reflowInitial.placement.ok, strategy: reflowInitial.placement.strategy, edge: reflowInitial.placement.edge, overlapArea: reflowInitial.placement.overlapArea, candidatesEvaluated: reflowInitial.placement.candidatesEvaluated }, updateCount: reflowSceneSetup.stats.updateCount, obstacles: reflowSceneSetup.layout.obstacles.length, viewport: reflowSceneSetup.layout.viewport },
       resize: { viewport: reflowAfterResize.layout.viewport, reason: reflowAfterResize.stats.lastReason, updateCount: reflowAfterResize.stats.updateCount, rect: reflowAfterResize.stats.lastUpdate.rect, previousRect: reflowAfterResize.stats.lastUpdate.previousRect, moved: reflowAfterResize.stats.lastUpdate.moved, edge: reflowAfterResize.stats.lastUpdate.placement.edge, overlapArea: reflowAfterResize.stats.lastUpdate.placement.overlapArea, eventToReflowMs: reflowAfterResize.stats.lastUpdate.eventToReflowMs, reflowMs: reflowAfterResize.stats.lastUpdate.reflowMs, withinFrame: reflowAfterResize.stats.lastUpdate.withinFrame, obstacles: reflowAfterResize.layout.obstacles.length, noteRect: reflowAfterResize.note },
       mutation: { reason: reflowAfterMutation.stats.lastReason, updateCount: reflowAfterMutation.stats.updateCount, rect: reflowAfterMutation.stats.lastUpdate.rect, previousRect: reflowAfterMutation.stats.lastUpdate.previousRect, moved: reflowAfterMutation.stats.lastUpdate.moved, edge: reflowAfterMutation.stats.lastUpdate.placement.edge, strategy: reflowAfterMutation.stats.lastUpdate.placement.strategy, overlapArea: reflowAfterMutation.stats.lastUpdate.placement.overlapArea, eventToReflowMs: reflowAfterMutation.stats.lastUpdate.eventToReflowMs, reflowMs: reflowAfterMutation.stats.lastUpdate.reflowMs, withinFrame: reflowAfterMutation.stats.lastUpdate.withinFrame, obstacles: reflowAfterMutation.layout.obstacles.length, loaded, noteRect: reflowAfterMutation.note },

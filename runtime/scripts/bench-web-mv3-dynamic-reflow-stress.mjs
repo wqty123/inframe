@@ -15,6 +15,7 @@
  *   node runtime/scripts/bench-web-mv3-dynamic-reflow-stress.mjs [--json-out report.json]
  */
 import { performance } from 'node:perf_hooks';
+import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -22,6 +23,9 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
+const gitText = (argv) => { const probe = spawnSync('git', argv, { cwd: root, encoding: 'utf8', windowsHide: true }); return probe.status === 0 ? probe.stdout.trim() : ''; };
+const envBase = (process.env.NEWTYPE_DYNAMIC_REFLOW_BASE_SHA || '').trim();
+const measuredBase = envBase || gitText(['merge-base', 'HEAD', 'origin/main']) || gitText(['rev-parse', 'origin/main']) || gitText(['rev-parse', 'HEAD']) || 'unknown';
 const mod = await import(pathToFileURL(resolve(root, 'runtime', 'dist', 'src', 'web-mv3', 'index.js')).href);
 const { DYNAMIC_REFLOW_FRAME_BUDGET_MS, createDynamicReflowController, occlusionOverlapArea, planZeroOcclusionPlacement } = mod;
 
@@ -122,7 +126,7 @@ try {
 const result = {
   protocol: 'newtype.web-mv3.dynamic-reflow-stress.v1',
   pass: true,
-  base: '789ef1a94f2218849d78429eb700093c88a05227',
+  base: measuredBase,
   scene: { obstacles: initialLayout.obstacles.length, afterMutation: layout.obstacles.length, kinds: ['paragraph', 'image', 'sidebar', 'float'], viewport: initialLayout.viewport },
   budgetMs: DYNAMIC_REFLOW_FRAME_BUDGET_MS,
   planner: { ...plan, candidatesEvaluated, zeroOverlap: true, viewportOverflow: false },
