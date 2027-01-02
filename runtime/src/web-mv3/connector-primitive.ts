@@ -426,6 +426,7 @@ export function resolveConnectorTarget(target: unknown, anchor?: ConnectorAnchor
       rawPlacement = target;
     }
     if (!isPlacementResult(rawPlacement)) fail('CONNECTOR_INVALID_TARGET', 'placement target needs a valid ZeroOcclusionPlacementResult');
+    if (rawPlacement.ok === false) fail('CONNECTOR_INVALID_TARGET', 'placement target is not placeable (placement.ok === false)');
     kind = 'placement'; placement = rawPlacement;
     rect = copyRect(rawPlacement.rect, 'target.placement.rect', 'CONNECTOR_INVALID_TARGET');
   }
@@ -845,7 +846,7 @@ export function planConnector(input: ConnectorSpec): ConnectorPlan {
 }
 
 function escapeMarkup(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 export function connectorSvgMarkup(plan: ConnectorPlan): string {
@@ -866,18 +867,21 @@ export function connectorSvgMarkup(plan: ConnectorPlan): string {
   const w = Math.max(1, Math.ceil(maxX - minX + pad * 2));
   const h = Math.max(1, Math.ceil(maxY - minY + pad * 2));
   const c = escapeMarkup(plan.stroke.color);
+  const pathKind = escapeMarkup(plan.path.kind);
+  const centerlineD = escapeMarkup(plan.stroke.centerlineD);
+  const strokeD = escapeMarkup(plan.stroke.d);
   const opacity = plan.stroke.opacity !== 1 ? ' opacity="' + fmt(plan.stroke.opacity) + '"' : '';
   const dash = plan.stroke.dashArray ? ' stroke-dasharray="' + plan.stroke.dashArray.map(fmt).join(' ') + '"' : '';
-  const vectorPath = '<path data-connector-path="' + plan.path.kind + '" d="' + plan.stroke.centerlineD
+  const vectorPath = '<path data-connector-path="' + pathKind + '" d="' + centerlineD
     + '" fill="none" stroke="' + c + '" stroke-width="' + fmt(plan.stroke.width)
-    + '" stroke-linecap="' + plan.stroke.lineCap + '"' + dash + opacity + '></path>';
+    + '" stroke-linecap="' + escapeMarkup(plan.stroke.lineCap) + '"' + dash + opacity + '></path>';
   const outlinePath = plan.stroke.render === 'perfect-freehand'
-    ? '<path data-connector-path="' + plan.path.kind + '" data-ink-renderer="perfect-freehand" d="'
-      + plan.stroke.d + '" fill="' + c + '" stroke="none"' + opacity + '></path>'
+    ? '<path data-connector-path="' + pathKind + '" data-ink-renderer="perfect-freehand" d="'
+      + strokeD + '" fill="' + c + '" stroke="none"' + opacity + '></path>'
     : vectorPath;
-  const markers = plan.marker.items.map((m) => '<path data-connector-marker="' + m.role + ':' + m.kind
-    + '" d="' + m.d + '" fill="' + m.fill + '" stroke="' + m.stroke + '" stroke-width="' + fmt(m.strokeWidth)
-    + '" stroke-linecap="' + m.strokeLineCap + '"></path>').join('');
+  const markers = plan.marker.items.map((m) => '<path data-connector-marker="' + escapeMarkup(m.role + ':' + m.kind)
+    + '" d="' + escapeMarkup(m.d) + '" fill="' + escapeMarkup(m.fill) + '" stroke="' + escapeMarkup(m.stroke) + '" stroke-width="' + fmt(m.strokeWidth)
+    + '" stroke-linecap="' + escapeMarkup(m.strokeLineCap) + '"></path>').join('');
   return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h
     + '" viewBox="' + x + ' ' + y + ' ' + w + ' ' + h + '" aria-hidden="true">'
     + outlinePath + markers + '</svg>';

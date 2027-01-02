@@ -278,3 +278,48 @@ test('connector rejects malformed dimensions and unknown path kinds', () => {
   assert.throws(() => planConnector({ anchor: { kind: 'point', x: 0, y: 0 }, target: { kind: 'point', x: 1, y: 1 }, stroke: { width: -2 } }),
     (error: unknown) => error instanceof ConnectorPrimitiveError && error.code === 'CONNECTOR_INVALID_STROKE');
 });
+
+test('connector SVG escapes hostile marker colours and dynamic path/marker data attributes', () => {
+  const hostileColor = 'red" onmouseover="alert(1)"<script>alert(2)</script>';
+  const plan = planConnector({
+    anchor: { kind: 'point', x: 0, y: 0 }, target: { kind: 'point', x: 180, y: 40 }, path: 'straight',
+    stroke: { width: 2, color: '#111827' }, marker: { end: 'arrow', color: hostileColor },
+  });
+  assert.equal(plan.marker.color, hostileColor);
+  assert.equal(plan.marker.items[0]!.fill, hostileColor);
+  const markup = connectorSvgMarkup(plan);
+  assert.ok(markup.includes('fill="red&quot; onmouseover=&quot;alert(1)&quot;&lt;script&gt;alert(2)&lt;/script&gt;"'));
+  assert.ok(!markup.includes('<script>'), 'raw script tag must never survive escaping');
+  assert.ok(!markup.includes(' onmouseover="'), 'raw attribute break-out must never survive escaping');
+  assert.equal((markup.match(/<svg\b/g) || []).length, 1);
+  assert.equal((markup.match(/<script\b/gi) || []).length, 0);
+
+  const tamperedCenterline = JSON.parse(JSON.stringify(plan));
+  tamperedCenterline.stroke.centerlineD = 'M0 0" onload="alert(3)';
+  tamperedCenterline.marker.items[0].d = 'M0 0" onmouseover="alert(4)';
+  const tamperedMarkup = connectorSvgMarkup(tamperedCenterline);
+  assert.ok(tamperedMarkup.includes('d="M0 0&quot; onload=&quot;alert(3)"'));
+  assert.ok(tamperedMarkup.includes('d="M0 0&quot; onmouseover=&quot;alert(4)"'));
+  assert.ok(!tamperedMarkup.includes(' onload="alert(3)"'));
+  assert.ok(!tamperedMarkup.includes(' onmouseover="alert(4)"'));
+
+  const tamperedBrush = JSON.parse(JSON.stringify(plan));
+  tamperedBrush.stroke.render = 'perfect-freehand';
+  tamperedBrush.stroke.d = 'M0 0" onfocus="alert(5)';
+  const brushMarkup = connectorSvgMarkup(tamperedBrush);
+  assert.ok(brushMarkup.includes('d="M0 0&quot; onfocus=&quot;alert(5)"'));
+  assert.ok(!brushMarkup.includes(' onfocus="alert(5)"'));
+});
+
+test('connector target fails closed when placement.ok is false', () => {
+  const { placement, block } = placementFixture();
+  const refused = { ...placement, ok: false } as typeof placement;
+  const anchor = { kind: 'rect-edge' as const, rect: block.rect, edge: 'right' as const, align: 'center' as const };
+  assert.throws(() => planConnector({ anchor, target: refused }),
+    (error: unknown) => error instanceof ConnectorPrimitiveError && error.code === 'CONNECTOR_INVALID_TARGET' && /placement\.ok/.test(error.message));
+  assert.throws(() => planConnector({ anchor, target: { kind: 'placement', placement: refused } }),
+    (error: unknown) => error instanceof ConnectorPrimitiveError && error.code === 'CONNECTOR_INVALID_TARGET');
+  assert.throws(() => planConnector({ anchor, target: { placement: refused, edge: 'bottom' } }),
+    (error: unknown) => error instanceof ConnectorPrimitiveError && error.code === 'CONNECTOR_INVALID_TARGET');
+  assert.doesNotThrow(() => planConnector({ anchor, target: placement }));
+});
