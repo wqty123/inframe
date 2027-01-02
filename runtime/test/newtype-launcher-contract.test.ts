@@ -48,7 +48,8 @@ test('#323 one-click installer/launcher contracts: hidden process launch, prefli
   const start = read('scripts/start-newtype.ps1');
   for (const token of ['ValidateSet(\'start\',\'stop\',\'status\',\'open-settings\')','-WindowStyle Hidden','Start-Process -FilePath $paths.DaemonExe','Start-Process -FilePath $nodeCmd.Source','Test-NewtypeNamedPipe','Test-NewtypeSettingsHealth','INFRAME_SHUTDOWN_FILE','Send-Layer1Shutdown','layer1.shutdown','Wait-ProcessExit','no daemon/runtime process or pipe remains','already running']) assert.ok(start.includes(token), token);
   assert.ok(start.includes('http://127.0.0.1:$McpPort/settings'), 'settings URL follows the runtime MCP port');
-  for (const token of ['layer1FocusProxyEnabled', 'layer1FocusProxyProbe', 'native-layer1-launch-env.mjs', 'NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE', 'SetEnvironmentVariable']) assert.ok(start.includes(token), token);
+  for (const token of ['layer1FocusProxyEnabled', 'layer1FocusProxyProbe', 'native-layer1-launch-env.mjs', 'Set-NewtypeLayer1FocusProxyLaunchEnv', 'Restore-NewtypeLayer1FocusProxyLaunchEnv']) assert.ok(start.includes(token), token);
+  for (const token of ['function Set-NewtypeLayer1FocusProxyLaunchEnv', 'function Restore-NewtypeLayer1FocusProxyLaunchEnv', 'NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE', 'SetEnvironmentVariable']) assert.ok(common.includes(token), token);
   assert.equal(start.includes('39272'), false, 'launcher must not use the standalone --settings port');
   assert.equal(start.includes('cmd.exe /k'), false, 'launcher must not spawn persistent console');
   const install = read('scripts/install-newtype.ps1');

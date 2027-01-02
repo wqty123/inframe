@@ -18,6 +18,21 @@ try {
   $ok = Get-NewtypePreflight -RepoRoot $tmp -NodeVersion '22.20.0' -WebView2RuntimeAvailable $true
   Assert-True ($ok.Ok -eq $true) 'complete fixture passes all preflight checks'
   Assert-True ($ok.Checks.Node22Plus -and $ok.Checks.RuntimeBuild -and $ok.Checks.DaemonExe -and $ok.Checks.HostIndex -and $ok.Checks.WebView2Loader -and $ok.Checks.WebView2Runtime) 'preflight reports every check'
+  $fpNames = @('NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE')
+  $fpOriginal = @{}
+  foreach ($name in $fpNames) { $fpOriginal[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+  try {
+    foreach ($name in $fpNames) { [Environment]::SetEnvironmentVariable($name, ('keep-' + $name), 'Process') }
+    $fpSaved = Set-NewtypeLayer1FocusProxyLaunchEnv -Enabled $false
+    Assert-True ($null -eq [Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY', 'Process') -and $null -eq [Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY_BARE', 'Process')) 'disabled launch env clears both inherited focus-proxy flags'
+    Restore-NewtypeLayer1FocusProxyLaunchEnv -Saved $fpSaved
+    Assert-True ([Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY', 'Process') -eq ('keep-NEWTYPE_TSF_FOCUS_PROXY') -and [Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY_BARE', 'Process') -eq ('keep-NEWTYPE_TSF_FOCUS_PROXY_BARE')) 'restore brings inherited focus-proxy flags back'
+    $fpSaved = Set-NewtypeLayer1FocusProxyLaunchEnv -Enabled $true
+    Assert-True ([Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY', 'Process') -eq '1' -and [Environment]::GetEnvironmentVariable('NEWTYPE_TSF_FOCUS_PROXY_BARE', 'Process') -eq '1') 'enabled launch env injects both focus-proxy flags as 1'
+    Restore-NewtypeLayer1FocusProxyLaunchEnv -Saved $fpSaved
+  } finally {
+    foreach ($name in $fpNames) { [Environment]::SetEnvironmentVariable($name, $fpOriginal[$name], 'Process') }
+  }
   $old = Get-NewtypePreflight -RepoRoot $tmp -NodeVersion '20.19.0' -WebView2RuntimeAvailable $true
   Assert-True ($old.Ok -eq $false -and (($old.Messages -join ' ') -match 'Node.js 22+')) 'Node < 22 fails loudly with install URL'
   $nw = Get-NewtypePreflight -RepoRoot $tmp -NodeVersion '22.20.0' -WebView2RuntimeAvailable $false
