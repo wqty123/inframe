@@ -215,37 +215,97 @@ async function main() {
 
       const z = e2e.zeroOcclusion || {};
       const rendered = z.rendered || {};
+      const zLifecycle = z.lifecycle || {};
+      const zAfter = zLifecycle.afterScroll || {};
+      const zAfterLast = zAfter.lastClear || {};
       const zeroOcclusionPass = z.protocol === 'newtype.web-mv3.zero-occlusion-placement.v1' && z.ok === true
         && z.fitsViewport === true && z.overlapArea === 0 && z.targetOverlapArea === 0
         && Array.isArray(z.overlaps) && z.overlaps.length === 0
-        && rendered.found === true && rendered.hasBox === true
+        && rendered.mounted === true && rendered.zeroOcclusion === '1'
         && rendered.borderTopWidth === '0px' && rendered.borderRightWidth === '0px'
         && rendered.borderLeftWidth === '0px' && rendered.borderBottomWidth === '1px'
         && rendered.borderBottomStyle === 'solid' && rendered.borderRadius === '0px'
         && rendered.boxShadow === 'none' && rendered.backgroundColor === 'rgba(0, 0, 0, 0)'
         && rendered.backgroundImage === 'none' && rendered.outlineStyle === 'none' && rendered.outlineWidth === '0px'
         && rendered.pointerEvents === 'none' && rendered.activeId === 'e2e-focus'
-        && rendered.selectionStart === 2 && rendered.selectionEnd === 5;
+        && rendered.selectionStart === 2 && rendered.selectionEnd === 5
+        && rendered.lifecycleVisible === true && rendered.clearCount === 0
+        && zLifecycle.protocol === 'newtype.web-mv3.circle-to-ask-overlay.v1' && zLifecycle.placementOk === true
+        && zLifecycle.staleMarker === rendered.marker && zLifecycle.stepId === rendered.stepAttr
+        && zLifecycle.targetObjectId === rendered.targetAttr
+        && zLifecycle.attributes && zLifecycle.attributes['data-newtype-zero-occlusion'] === '1'
+        && zLifecycle.attributes['data-newtype-web-mv3-overlay'] === zLifecycle.staleMarker
+        && zLifecycle.rect && ['x', 'y', 'width', 'height'].every((key) => Math.abs(zLifecycle.rect[key] - z.rect[key]) < 0.01)
+        && zAfter.exists === false && zAfter.visible === false && zAfter.clearCount >= 1
+        && zAfterLast.reason === 'scroll' && Number.isFinite(zAfterLast.elapsedMs) && zAfterLast.elapsedMs <= 16.7;
       checks.push(check('zero-occlusion-placement', zeroOcclusionPass, {
         protocol: z.protocol, ok: z.ok, strategy: z.strategy, edge: z.edge,
         overlapArea: z.overlapArea, targetOverlapArea: z.targetOverlapArea, overlapCount: Array.isArray(z.overlaps) ? z.overlaps.length : null,
         fitsViewport: z.fitsViewport, rendered: rendered,
+        lifecycle: { protocol: zLifecycle.protocol, placementOk: zLifecycle.placementOk, staleMarker: zLifecycle.staleMarker,
+          afterScroll: zAfter, rect: zLifecycle.rect },
       }));
 
       const s = e2e.staleCleanup || {};
       const zeroResidualCount = sumAfterCounts(s);
       const scroll = s.scroll || {};
       const eventRows = [['blur', s.blur], ['visibility', s.visibility], ['resize', s.resize], ['contextSwitch', s.contextSwitch]];
-      const stalePass = s.residualNodes === 0 && zeroResidualCount === 0
-        && scroll.beforeCount === 3 && scroll.afterCount === 0 && scroll.scrollEvents >= 1
-        && scroll.latencyMs >= 0 && scroll.latencyMs < 16.7
-        && eventRows.every(([, row]) => row && row.before === 1 && row.after === 0 && row.elapsedMs >= 0 && row.elapsedMs < 16.7)
+      const lifecycleAfter = s.lifecycleAfterScroll || {};
+      const lifecycleLast = lifecycleAfter.lastClear || {};
+      const lifecycleEvents = Array.isArray(s.lifecycleEvents) ? s.lifecycleEvents : [];
+      const lifecycleOrder = [['blur', 'blur'], ['visibilitychange', 'visibilitychange'], ['resize', 'resize'], ['popstate', 'context-switch']];
+      const lifecycleByKind = new Map(lifecycleEvents.filter((row) => row && typeof row.kind === 'string').map((row) => [row.kind, row]));
+      const lifecycleWired = s.lifecycleWired === true && lifecycleAfter.exists === false && lifecycleAfter.visible === false
+        && lifecycleAfter.clearCount >= 1 && lifecycleLast.reason === 'scroll'
+        && Number.isFinite(lifecycleLast.elapsedMs) && lifecycleLast.elapsedMs <= 16.7
+        && lifecycleEvents.length === 4
+        && lifecycleOrder.every(([kind, reason]) => {
+          const row = lifecycleByKind.get(kind);
+          return !!row && row.mounted === true && row.before === 1 && row.after === 0 && row.visible === false
+            && row.clearCount >= 1 && row.lastClear && row.lastClear.reason === reason
+            && Number.isFinite(row.elapsedMs) && row.elapsedMs >= 0 && row.elapsedMs <= 16.7
+            && row.activeId === 'e2e-focus' && row.selectionStart === 2 && row.selectionEnd === 5;
+        });
+      const stalePass = s.residualNodes === 0 && zeroResidualCount === 0 && lifecycleWired
+        && scroll.beforeCount === 4 && scroll.afterCount === 0 && scroll.scrollEvents >= 1
+        && scroll.latencyMs >= 0 && scroll.latencyMs <= 16.7
+        && eventRows.every(([, row]) => row && row.before === 1 && row.after === 0 && row.elapsedMs >= 0 && row.elapsedMs <= 16.7)
         && s.blur && s.blur.activeId === 'e2e-focus' && s.blur.selectionStart === 2 && s.blur.selectionEnd === 5
         && s.contextSwitch && s.contextSwitch.activeId === 'e2e-focus' && s.contextSwitch.selectionStart === 2 && s.contextSwitch.selectionEnd === 5;
       checks.push(check('stale-cleanup-zero-residual', stalePass, {
         zeroResidualCount, residualNodes: s.residualNodes, scroll, blur: s.blur, visibility: s.visibility,
-        resize: s.resize, contextSwitch: s.contextSwitch,
+        resize: s.resize, contextSwitch: s.contextSwitch, frameBudgetMs: s.frameBudgetMs,
+        lifecycleWired: s.lifecycleWired, lifecycleAfterScroll: lifecycleAfter,
+        lifecycleEventKinds: lifecycleEvents.map((row) => row && row.kind),
       }));
+
+      const typesetRows = Array.isArray(e2e.typeset && e2e.typeset.plans) ? e2e.typeset.plans : [];
+      const typesetProbes = (e2e.typeset && e2e.typeset.probes) || {};
+      const inlineTargets = Array.isArray(e2e.inlineMaskText && e2e.inlineMaskText.targets) ? e2e.inlineMaskText.targets : [];
+      const inlineProbes = (e2e.inlineMaskText && e2e.inlineMaskText.probes) || {};
+      const typesetById = new Map(typesetRows.filter((row) => row && typeof row.stepId === 'string').map((row) => [row.stepId, row]));
+      const inlineById = new Map(inlineTargets.filter((row) => row && typeof row.stepId === 'string').map((row) => [row.stepId, row]));
+      const contrastOk = (c) => !!c && c.minDeltaE >= 0.5 - 1e-9 && c.minDeltaL >= 0.25 - 1e-9 && c.minWcagContrastRatio >= 4.5;
+      const contrastInkOk = (c) => !!c && c.minDeltaE >= 0.5 - 1e-9 && c.minDeltaL >= 0.25 - 1e-9;
+      const cleanProbe = (p) => !!p && p.found === true && p.overflowX === false && p.overflowY === false && p.textInside === true;
+      const multiBlockIds = ['typeset-light', 'typeset-dark'];
+      const multiBlockContrast = multiBlockIds.map((stepId) => {
+        const plan = typesetById.get(stepId) || null;
+        const imt = inlineById.get(stepId) || null;
+        return {
+          stepId, backgroundRgb: plan && plan.backgroundRgb || null,
+          plan: plan ? { fontSize: plan.fontSize, lineHeight: plan.lineHeight, lines: plan.lines, contrast: plan.contrast } : null,
+          probe: typesetProbes[stepId] || null,
+          inline: imt ? { afterMount: imt.afterMount, contrast: imt.contrast, typeset: imt.typeset } : null,
+          inlineProbe: inlineProbes[stepId] || null,
+          pass: !!plan && contrastOk(plan.contrast) && cleanProbe(typesetProbes[stepId]) && plan.fontSize >= 10
+            && !!imt && contrastInkOk(imt.contrast) && imt.afterMount >= 1 && imt.afterMount <= 18
+            && cleanProbe(inlineProbes[stepId]),
+        };
+      });
+      const distinctBackgrounds = new Set(multiBlockContrast.map((row) => JSON.stringify(row.backgroundRgb))).size;
+      const multiBlockContrastPass = distinctBackgrounds === 2 && multiBlockContrast.every((row) => row.pass);
+      checks.push(check('multi-block-overlay-contrast', multiBlockContrastPass, { blocks: multiBlockContrast }));
 
       const dr = e2e.dynamicReflow || {};
       const drInit = dr.initial || {};
