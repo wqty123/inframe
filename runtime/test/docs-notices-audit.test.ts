@@ -20,6 +20,9 @@ test('#342 notices inventory separates vendored, optional runtime, build-time fe
   const notices = read('THIRD_PARTY_NOTICES.md');
   assert.match(notices, /\| idiomorph \| 0\.9\.0 \| 0BSD \|/);
   assert.match(notices, /\| perfect-freehand \| 1\.2\.3 \| MIT \|/);
+  assert.match(notices, /\| Interception \(`interception\.dll`\) .*\| LGPL .*\|/);
+  assert.match(notices, /NEWTYPE_DRIVER_INJECTION=1/);
+  assert.match(notices, /not vendored; no local DLL or license file/i);
   assert.match(notices, /## Optional build-time fetched dependencies/);
   assert.match(notices, /\| minhook-detours \| v1\.0\.7 .*\| MIT \|/);
   assert.match(notices, /## Dynamically loaded dependencies/);
