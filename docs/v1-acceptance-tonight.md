@@ -1,9 +1,9 @@
 # Newtype v1 今晚验收清单（18:00 CST）
 
-基线：`origin/main @ b95ccf8e51f918764a7cb0f766f939fdbb1426ae`（2027-01-02；PR `#406`–`#429` 已合入）
+基线：`origin/main @ 789ef1a94f2218849d78429eb700093c88a05227`（2027-01-02；PR `#406`–`#438` 已合入）
 范围：按 v0.2 原始 A–F 六个必达场景 + 后来纳入的 Scenario G（壁纸局部重绘）逐项列出。**本文件是验收索引，不是新测报告；本轮文档同步没有运行 Cargo/rustc，也没有声称重跑下列命令。**
 
-> 6cde259 真机验收快照：见 [`docs/acceptance/374-6cde259-v1-live-acceptance.md`](acceptance/374-6cde259-v1-live-acceptance.md)。zero-app-presence 16/16、30s idle 7/7、Freehand 与 Awakening nack 通过；当时 Spatial Ink IME 是 **FAIL / KNOWN BLOCKER**（无候选；`micro_input_bar` 保持 fail-open）。`#412` 移除非法 TSF key-sink Advice；`#418` 归档 Control A 与可运行 B3/B5/B6/B7 的 focus-proxy 负结果；**`#428` 的 opt-in EDIT focus-proxy 真机 60s 微软拼音 PASS**（`candidateSeen=true`、`commitSeen=true` 提交 `你好`、`foregroundContractOk=true` 恢复原前台、单 1px bottom hairline；见 [EDIT focus-proxy 实测](acceptance/374-edit-focus-proxy-9a28bfe.md)）。诚实口径：`foregroundUnchanged=false`（临时借用后恢复）、`ImmGetCandidateListW=0/0`（候选 UI system-owned，以非空 GCS_COMPSTR 作候选证据）。默认 TSF 路径未切换；多轮加固/默认切换待 S3。
+> 6cde259 真机验收快照：见 [`docs/acceptance/374-6cde259-v1-live-acceptance.md`](acceptance/374-6cde259-v1-live-acceptance.md)。zero-app-presence 16/16、30s idle 7/7、Freehand 与 Awakening nack 通过；当时 Spatial Ink IME 是 **FAIL / KNOWN BLOCKER**。`#412` 移除非法 TSF key-sink Advice；`#418` 归档 focus-proxy 负结果；`#428` 的 opt-in EDIT focus-proxy 60s 微软拼音 PASS；`#434/#435` 进一步归档 4 轮 session/TTL/原前台销毁回退 PASS（[ce1250f 实测](acceptance/374-ce1250f-edit-focus-proxy-live.md)）——诚实保留 `foregroundUnchanged=false`、`ImmGetCandidateListW=0/0` 和默认 TSF 路径未切换；**严格 `--scope newtype` 边框审计唯一违规是既有隐藏 `global_hotkey_app` 窗口（S3 处理中）**。
 
 ## 状态词表（全文只用这三个）
 
@@ -11,18 +11,18 @@
 - **代码就绪待 S3 复测**：代码、单测 / 契约 / fixture 已落盘；真机或 live 证据还缺，需 S3 拿到 Cargo 槽位后按命令复测并归档报告。
 - **受限于硬件或权重**：主要缺口是目标硬件、外部 DLL、ONNX 权重或宿主接线（不是纯 TS 可补齐的）。
 
-> 截至 `b95ccf8` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR integration gate / dynamic reflow**（Win11 本机 headless Edge 159 E2E；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`）、**opt-in EDIT focus-proxy 60s 微软拼音**（`#428`）、**单底线零系统边框 l1-host**（`#417`/`#423`）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；仍待 EDIT focus-proxy 多轮加固/默认切换（S3）、C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。
+> 截至 `789ef1a` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR gate 17/17 / dynamic reflow / circle-ask lifecycle**（Win11 本机 headless Edge 159 E2E；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`/`#430`/`#431`/`#437`）、**opt-in EDIT focus-proxy 4 轮/TTL/原前台销毁回退**（`#428`/`#434`/`#435`）、**单底线零系统边框 l1-host**（`#417`/`#423`；proxy/可见窗口 0 violation，隐藏 `global_hotkey_app` 遗留窗口仍待 S3）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；仍待 EDIT focus-proxy 多轮加固/默认切换（S3）、隐藏 `global_hotkey_app` 边框修复、C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。
 
 ## 总览
 
-> **口径（b95ccf8）**：在 `b95ccf8` 上没有任何 Scenario A–G 整场景已真机闭环；下表场景状态以整场景为准，子链/门禁实测另列。详见 [gap audit](acceptance/374-ca3de3e7-readme-paragraph1-scenario-gap-audit.md)。
+> **口径（789ef1a）**：在 `789ef1a` 上没有任何 Scenario A–G 整场景已真机闭环；下表场景状态以整场景为准，子链/门禁实测另列。详见 [gap audit](acceptance/374-ca3de3e7-readme-paragraph1-scenario-gap-audit.md)。
 
 | 场景 | 今晚状态 |
 |---|---|
 | A 读 PDF 论文（空白处透明图示 + 跟随） | **代码就绪待 S3 复测** |
 | B 日文游戏（对白原地替换为中文） | **受限于硬件或权重** |
 | C 全局语言 Policy | **代码就绪待 S3 复测** |
-| D 桌面空白处开口（对操作系统说话） | **代码就绪待 S3 复测**（`#428` opt-in EDIT focus-proxy 60s 微软拼音 PASS；默认 TSF 路径未切换，多轮加固/默认切换待 S3；语音 / 眼动分支受权重或硬件限制） |
+| D 桌面空白处开口（对操作系统说话） | **代码就绪待 S3 复测**（`#428` opt-in EDIT focus-proxy 60s 微软拼音 PASS；`#434/#435` 4 轮 session/TTL/销毁回退 PASS；默认 TSF 路径未切换；严格 `--scope newtype` 隐藏 `global_hotkey_app` 边框仍待 S3；语音/眼动受限） |
 | E 连续性与跨页面 + 隐形历史召回 | **代码就绪待 S3 复测** |
 | F BYOK 启动与干净卸载 | **代码就绪待 S3 复测** |
 | G 壁纸局部重绘 | **受限于硬件或权重** |
@@ -38,8 +38,13 @@
 | 单底线零窗口边框 UX（PR #417 / #423） | **已真机闭环**（l1-host Edge 159 zero-chrome E2E） |
 | zero-occlusion placement / instant stale cleanup（PR #422 / #424） | **已真机闭环**（Edge 159 E2E：overlap 0 / scroll 0.30ms） |
 | local-first feedback 60Hz gate（PR #421 / #425） | **已真机闭环**（Edge 159 benchmark gate PASS，p95 ≤16.7ms） |
-| cross-PR Web MV3 integration gate（PR #427） | **已真机闭环**（Edge 159 14/14 checks PASS） |
-| dynamic zero-occlusion reflow（PR #429） | **已真机闭环**（Edge 159 resize 1.1ms / mutation 10.8ms，零重叠） |
+| cross-PR Web MV3 integration gate（PR #427/#431/#437） | **已真机闭环**（Edge 159 17/17 checks PASS，含 #430 lifecycle 与 multi-block contrast） |
+| circle-to-ask overlay lifecycle（PR #430） | **已真机闭环**（Edge 159：zero-occlusion + same-turn stale cleanup） |
+| strict loopback WebSocket production listener（PR #433） | **代码就绪待 S3 复测**（Node/WS contract；`ws` 8.23.4 MIT） |
+| EDIT focus-proxy hardening / ce1250f live acceptance（PR #434/#435） | **已真机闭环（opt-in only）**（4 轮/TTL/销毁回退 PASS；严格 border audit 有隐藏 `global_hotkey_app` 违规待 S3） |
+| non-Cargo release preflight + interception.dll notice（PR #436） | **代码就绪待 S3 复测**（非 Cargo 体检/声明已落地） |
+| /settings 持久化 bridgeUrl + focus-proxy opt-in（PR #438） | **代码就绪待 S3 复测**（settings 契约/校验测试；默认 TSF 不变） |
+| dynamic zero-occlusion reflow（PR #429；#431 gate） | **已真机闭环**（Edge 159 resize 1.1ms / mutation 10.8ms，零重叠；17/17 门禁覆盖） |
 | 四原语 / MV3 build contract gate（PR #419） | **代码就绪待 S3 复测**（Node contract gate，非真机） |
 
 ---
@@ -56,7 +61,7 @@ npm run web-mv3:e2e               # Win11 本机 headless Edge 159
 npm run web-mv3:circle-e2e        # Edge 159 real circle → localDo / perfect-freehand / adaptive typeset E2E
 node native/win-layer1/scripts/test-l1-host-zero-chrome-underline.mjs   # #417/#423 Edge 159 zero-chrome underline E2E
 node runtime/scripts/web-mv3-local-first-feedback-benchmark.mjs  # #421/#425 Edge 159 local-first latency gate
-node runtime/scripts/web-mv3-cross-pr-integration-gate.mjs  # #427 cross-PR Web MV3 smoke gate (14/14)
+node runtime/scripts/web-mv3-cross-pr-integration-gate.mjs  # #427/#431/#437 cross-PR Web MV3 smoke gate (17/17)
 ```
 
 PDFium live closure 已于 `#407` 用重建后的 release exe 通过（`79/79`）；其余项在 S3 拿到 Cargo 槽位并重建后（`CARGO_BUILD_JOBS=1`、`CARGO_TARGET_DIR=D:\newtype-cache\cargo-target`；本清单不把 Cargo 当 S1 命令）。`validate-act-zero-steal.py --manage-stack` 与 `idle-spin-diagnostic` 默认读 `native/win-layer1/target/release/win-layer1.exe`，`run-acceptance.py` 重启 `target/debug/win-layer1.exe`，两个可执行文件都要重建：
@@ -229,6 +234,17 @@ py -3 scripts/dwrite_select_host_mount_validation.py
 - **`#427` — 跨 PR Web MV3 集成与性能冒烟门禁**：独立 `runtime/scripts/web-mv3-cross-pr-integration-gate.mjs` 在 Edge 159 验证 circle-to-ask、zero-occlusion、stale-cleanup、60Hz 16.7ms frame budget 与四原语 MCP registry；**14/14 checks PASS**。
 - **`#429` — resize / MutationObserver 动态零遮挡重排**：`runtime/src/web-mv3/dynamic-reflow.ts` 把 resize 与 MutationObserver 事件合并到一个 microtask 重排零遮挡 placement；Edge 159 E2E：resize **1.1ms**、mutation **10.8ms**、零 overlap、焦点/选区保持。
 
+### 789ef1a 最新增量（PR `#430`–`#438`）
+
+- **`#430` — circle-to-ask overlay lifecycle**（`4d496b1`）：`circle-to-ask-overlay.ts` 接 zero-occlusion placement 与 stale marker；scroll/blur/visibilitychange/resize/popstate 后同帧 cleanup；Edge E2E 验证 lifecycle visible/clearCount、scroll 后 exists=false、`overlapArea=0` 与 3→0 / 4→0 的 stale 数。
+- **`#431` — cross-PR gate 纳入 dynamic reflow**（`9948044`）：`web-mv3-cross-pr-integration-gate.mjs` 新增 resize + MutationObserver 动态重排与 `rf-focus` selection 2–5 断言；与 #437 的 17/17 门禁合并。
+- **`#433` — 严格 loopback WebSocket 生产监听**（`1d1afaa`）：`runtime/src/web-mv3/loopback-ws-bridge.ts` 由 web-mv3 index 导出；OSS `ws` 8.23.4（MIT）、严格 `127.0.0.0/8` / `localhost` / `::1` bind、peer/Host/Origin 校验、hello → snapshot/delta ingest → applyText/commandResult 往返。
+- **`#434` — EDIT focus-proxy 多轮会话/原前台销毁加固**（`5d35284`）：`note_ink_session_start()` 清旧 `completed` guard；commit/Esc 后显式 `tsf_focus_lost()`；`IsWindow` 检查 previous HWND，销毁时不再 stale `SetForegroundWindow`，直接关闭代理并 `routingActive=false`。
+- **`#435` — ce1250f 真机验收归档**（`7ee7379`，[实测报告](acceptance/374-ce1250f-edit-focus-proxy-live.md)）：opt-in 60s 微软拼音 PASS；4 轮（commit→cancel via Esc→TTL→commit）落位，`TTL_EXPIRED=True`、proxy 销毁并恢复原前台、原前台窗口销毁回退 PASS。诚实口径：**严格 `py -3 scripts/hwnd_zero_system_border_audit.py --scope newtype` FAIL（checked=13, violations=1）**，唯一违规是既有隐藏 `global_hotkey_app`（visible=false，WS_BORDER/DLGFRAME/CAPTION/WINDOWEDGE）；proxy Static window 与其他可见窗口 0 violation；`--no-include-hidden` PASS（checked=3）。**S3 处理中；不得宣称全局零系统边框。** 默认 TSF 路径未切换。
+- **`#436` — 非 Cargo 发布前体检/声明审计**（`bd8c6f2`）：[preflight](acceptance/323-ce1250f-release-preflight.md) 记录 build、validate-l1-host、IME self-test、docs/README 6/6、DWrite 11 unittest 等非 Cargo 检查 PASS；并在 `THIRD_PARTY_NOTICES` 补 `interception.dll`（LGPL/商业双许可、非 vendored、显式 opt-in 动态加载）行及 docs-notices 断言。
+- **`#437` — cross-PR Edge 159 门禁 17/17**（`8bc0ae6`，[实测报告](acceptance/374-ce1250f-visual-fusion-e2e.md)）：对齐 #430 lifecycle 字段（mounted/marker/step/target/placementOk/afterScroll）、`beforeCount=4` 与四个 lifecycle event；新增 multi-block-overlay-contrast（light/dark localDo + l1-host inline_mask_text，ΔE≥0.5、ΔL≥0.25、WCAG≥4.5、无 overflow/textInside）；17/17 PASS，0.4ms scroll clear，1.1ms resize / 12.8ms mutation reflow。
+- **`#438` — /settings 持久化**（`789ef1a`）：`/settings` 持久化 `webMv3BridgeUrl`（严格 loopback `ws://` 校验，非法 400 fail-closed）与 `spatialInkEditFocusProxy` opt-in 状态；没显式开启时默认 TSF 行为不变，不自动切默认。
+
 ### 空闲 CPU / WS（PR #405）— 已真机实测的剖析结论（不是新闭环）
 
 ```powershell
@@ -241,8 +257,8 @@ node native/win-layer1/scripts/idle-spin-diagnostic.mjs --duration-seconds 45 --
 
 ## 3. 今晚结论口径
 
-- **可宣称已真机闭环（仅限定子链）**：Win11 headless Edge 159 的 web-mv3 / circle-to-ask-observe / localDo / perfect-freehand / adaptive typesetting + OKLCH（`#404`/`#409`/`#413`/`#414`/`#415`）、cross-PR gate 14/14（`#427`）、dynamic reflow（`#429`，resize 1.1ms / mutation 10.8ms）、单底线零边框 l1-host（`#417`/`#423`）、zero-occlusion（`#422`）、stale cleanup（`#424`）、local-first 60Hz gate（`#421`/`#425`）、PDFium live closure **79/79**（`#407`）、DComp awakening wave smoke（`#400`）、**opt-in EDIT focus-proxy 60s 微软拼音 PASS**（`#428`），以及 6cde259 已归档的 zero-app-presence 16/16、30s idle 7/7、Interception Freehand 与 Awakening nack 报告。**它们都不是整场景 A–G 闭环**。
-- **不得宣称整场景已闭环**：截至 `b95ccf8`，**没有任何 Scenario A–G 整场景已真机闭环**；`#428` 只证明 opt-in EDIT focus-proxy 的 60s 微软拼音子链，默认 TSF 路径未切换。A / C / D / E / F 的剩余真机验收（含 run-acceptance / 交互桌面）仍待 S3，B / G 受硬件或权重限制。
-- **仍未解除的真机阻塞**：EDIT focus-proxy 多轮加固/默认 TSF 路径切换待 S3（`#428` 的 opt-in EDIT path 已实机 60s PASS；`foregroundUnchanged=false` 与 `ImmGetCandidateListW=0/0` 口径保留）；C++ DWrite host mount live run（缺 VS 2022 Build Tools/MSVC/CMake）；EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。
+- **可宣称已真机闭环（仅限定子链）**：Win11 headless Edge 159 的 web-mv3 / circle-to-ask-observe / localDo / perfect-freehand / adaptive typesetting + OKLCH（`#404`/`#409`/`#413`/`#414`/`#415`）、circle-ask lifecycle + stale cleanup（`#430`）、cross-PR gate 17/17（`#427`/`#431`/`#437`）、dynamic reflow（`#429`，1.1ms / 10.8–12.8ms）、单底线零边框 l1-host（`#417`/`#423`，注意 #435 hidden global_hotkey_app 除外）、zero-occlusion（`#422`/`#424`）、local-first 60Hz gate（`#421`/`#425`）、PDFium live closure **79/79**（`#407`）、DComp awakening wave smoke（`#400`）、**opt-in EDIT focus-proxy 60s 微软拼音 + 4 轮/TTL/销毁回退 PASS**（`#428`/`#434`/`#435`），以及 6cde259 已归档的 zero-app-presence 16/16、30s idle 7/7、Interception Freehand 与 Awakening nack 报告。**它们都不是整场景 A–G 闭环。**
+- **不得宣称整场景已闭环**：截至 `789ef1a`，**没有任何 Scenario A–G 整场景已真机闭环**；`#428`/`#434`/`#435` 只证明 opt-in EDIT focus-proxy 的 60s/4轮子链，默认 TSF 路径未切换。A / C / D / E / F 的剩余真机验收（含 run-acceptance / 交互桌面）仍待 S3，B / G 受硬件或权重限制。
+- **仍未解除的真机阻塞**：EDIT focus-proxy 多轮加固/默认 TSF 路径切换待 S3（`#434/#435` 已归档 4 轮/TTL/销毁回退 PASS，但 `foregroundUnchanged=false` / `ImmGetCandidateListW=0/0` / 默认路径未切换口径保留）；**严格 `--scope newtype` 零系统边框审计仍因既有隐藏 `global_hotkey_app` 违规 FAIL（S3 处理中）**；C++ DWrite host mount live run（缺 VS 2022 Build Tools/MSVC/CMake）；EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。
 - **硬 UX 门禁**：零系统边框，输入 / Spatial Ink 态只允许一条细水平下划线（不得出现第二条线或 system chrome）。
 - 四原语不变：`newtype.observe` / `newtype.paint` / `newtype.act` / `newtype.recall`；本清单不引入新 MCP 原语。
