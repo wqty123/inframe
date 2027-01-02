@@ -12,7 +12,8 @@ feeds the existing four-primitive control plane (`observe` / `paint` / `act` /
 | --- | --- |
 | `manifest.json` | MV3 manifest, http(s)-only matches, least-privilege permissions |
 | `content-loader.js` | classic content script; dynamically imports the ES module |
-| `content.js` | DOM walk / structure capture, MutationObserver + IntersectionObserver, delta stream, applyText |
+| `content.js` | DOM walk / structure capture, MutationObserver + IntersectionObserver, delta stream, applyText, synchronous stale-overlay cleanup listeners |
+| `stale-cleanup.js` | compiled browser mirror of `runtime/src/web-mv3/stale-cleanup.ts`: instant scroll/blur/visibility/resize/context-switch overlay cleanup |
 | `service-worker.js` | MV3 module service worker: hello, per-tab epoch validation, optional loopback WebSocket bridge, command routing |
 | `package.json` | `type: module` marker so Node tests can import the extensions modules |
 
@@ -65,6 +66,14 @@ DOM block extraction -> snapshot -> `WebMv3Bridge.ingest()` projection ->
 generation-guarded `applyText` -> commandResult -> delta -> actual page DOM
 value. It also asserts the password block text is empty at capture. The browser
 process tree and temporary profile are torn down by the script.
+
+`npm run web-mv3:circle-e2e` also verifies instant stale-overlay cleanup on
+the built extension: three marked overlays are removed synchronously during
+a real window scroll (event-to-removal under 16 ms) and by `blur`,
+`visibilitychange`, `resize`, `popstate` and URL context switches, leaving
+zero residual overlay nodes. Marked overlays use `data-newtype-web-mv3-overlay`;
+`extensions/web-mv3/stale-cleanup.js` is a compiled mirror of
+`runtime/src/web-mv3/stale-cleanup.ts` and a unit test compares both copies.
 
 In this Windows environment Edge 159 loaded the extension via
 `--load-extension`; branded Chrome 159 did not expose our service worker target

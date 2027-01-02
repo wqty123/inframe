@@ -12,6 +12,8 @@
  * It does not auto-start when imported in Node (no document / chrome globals).
  */
 
+import { createStaleOverlayCleanup } from './stale-cleanup.js';
+
 export const WEB_MV3_EXTENSION_PROTOCOL = 'newtype.web-mv3';
 export const WEB_MV3_EXTENSION_VERSION = 1;
 export const WEB_MV3_MAX_BLOCKS = 4096;
@@ -309,6 +311,8 @@ export class WebMv3ContentRuntime {
     this.listener = null;
     this.onScroll = null;
     this.onResize = null;
+    this.overlayCleanup = null;
+    this.lastOverlayClear = null;
   }
 
   readUrl() {
@@ -390,6 +394,9 @@ export class WebMv3ContentRuntime {
   capture() {
     const url = this.readUrl();
     if (this.lastSnapshot !== null && this.lastSnapshot.url !== url) {
+      // SPA context switch: even when no history event reaches this isolated
+      // world, discard transient overlay state before the new document epoch.
+      if (this.overlayCleanup) this.overlayCleanup.clear('context-switch');
       this.resetDocument();
     }
     const next = this.buildSnapshot();
@@ -554,12 +561,29 @@ export class WebMv3ContentRuntime {
       this.window.addEventListener('scroll', this.onScroll, { passive: true });
       this.window.addEventListener('resize', this.onResize, { passive: true });
     }
+    // #374: transient overlays must disappear synchronously when their context
+    // disappears. Capture scroll (it does not bubble), blur, visibilitychange,
+    // resize and history/navigation transitions; no timer or rAF is involved.
+    if (typeof this.window.addEventListener === 'function'
+      && typeof this.document.addEventListener === 'function'
+      && typeof this.document.querySelectorAll === 'function') {
+      this.overlayCleanup = createStaleOverlayCleanup({
+        window: this.window,
+        document: this.document,
+        onClear: (evidence) => { this.lastOverlayClear = evidence; },
+      });
+      this.overlayCleanup.start();
+    }
     await this.flush();
   }
 
   stop() {
     this.started = false;
     if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
+    if (this.overlayCleanup) {
+      try { this.overlayCleanup.stop(); } catch { /* teardown is best effort */ }
+      this.overlayCleanup = null;
+    }
     if (this.observer && typeof this.observer.disconnect === 'function') this.observer.disconnect();
     if (this.intersectionObserver && typeof this.intersectionObserver.disconnect === 'function') this.intersectionObserver.disconnect();
     if (this.listener && this.chrome && this.chrome.runtime && this.chrome.runtime.onMessage) {

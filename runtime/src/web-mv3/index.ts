@@ -19,3 +19,4 @@ export * from './live-typeset-overlay.js';
 export * from './adaptive-local-do.js';
 export * from './circle-to-ask.js';
 export * from './occlusion-placement.js';
+export * from './stale-cleanup.js';

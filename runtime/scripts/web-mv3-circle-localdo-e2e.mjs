@@ -11,6 +11,9 @@
  * rendered by perfect-freehand as a closed, filled, quadratic SVG <path>
  * (never a raw <polyline>); the test then clears the overlay and verifies
  * zero residual nodes plus intact focus.
+ * Final phase: real DOM scroll clears marked stale overlays in <16 ms; blur,
+ * visibilitychange, resize and popstate clear their overlays too, leaving zero
+ * residual overlay DOM nodes.
  *
  * It launches Edge with --headless=new and a fresh temporary --user-data-dir; the
  * browser process tree, temp profile and local servers are torn down in finally.
@@ -135,6 +138,8 @@ function fixtureHtml() {
     "    points.push(pointOf(event)); window.__ntCircleStroke = points.map((p) => ({ x: p.x, y: p.y }));",
     "    window.__ntCirclePointerInfo = { isTrusted: trusted, eventCount, pointerType: event.pointerType || null }; draw(); };",
     "  canvas.addEventListener('pointerup', finish); canvas.addEventListener('pointercancel', finish);",
+    '  window.__ntEarliestScrollAt = null;',
+    "  window.addEventListener('scroll', () => { if (window.__ntEarliestScrollAt === null) window.__ntEarliestScrollAt = performance.now(); }, { capture: true, passive: true });",
     '  window.__ntCircleReady = true;',
     '})();',
     '</script>',
@@ -544,6 +549,63 @@ function pageInlineMaskProbe(wrapperId) {
     overflowX: el.scrollWidth > el.clientWidth + 0.5, overflowY: el.scrollHeight > el.clientHeight + 0.5,
     color: cs.color, backgroundColor: cs.backgroundColor, fontSize: cs.fontSize, lineHeight: cs.lineHeight,
     text: el.textContent, textRect, textInside, dataWidget: el.getAttribute('data-ui-widget'),
+  });
+}
+
+function pageAddStaleOverlays(ids) {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  for (const id of ids) {
+    const el = document.createElement('div');
+    el.id = id;
+    el.setAttribute('data-newtype-web-mv3-overlay', id);
+    el.setAttribute('aria-hidden', 'true');
+    el.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;pointer-events:none;';
+    root.appendChild(el);
+  }
+  return JSON.stringify({ present: Array.from(root.querySelectorAll('[data-newtype-web-mv3-overlay]')).map((el) => el.id) });
+}
+
+function pageArmScrollCleanupProbe() {
+  window.__ntStaleCleanupProbe = { scrollEvents: 0, scrollEventAt: null, removedAt: null, beforeCount: 0, afterCount: null };
+  const state = window.__ntStaleCleanupProbe;
+  state.beforeCount = document.querySelectorAll('[data-newtype-web-mv3-overlay]').length;
+  window.__ntStaleScrollListener = () => {
+    state.scrollEvents += 1;
+    if (state.scrollEventAt === null) state.scrollEventAt = performance.now();
+  };
+  window.addEventListener('scroll', window.__ntStaleScrollListener, { capture: true, passive: true });
+  if (window.__ntStaleObserver) window.__ntStaleObserver.disconnect();
+  window.__ntStaleObserver = new MutationObserver(() => {
+    if (state.removedAt !== null) return;
+    if (document.querySelectorAll('[data-newtype-web-mv3-overlay]').length === 0) {
+      state.removedAt = performance.now();
+      state.afterCount = 0;
+    }
+  });
+  window.__ntStaleObserver.observe(document.documentElement, { subtree: true, childList: true });
+  return JSON.stringify({ armed: true, beforeCount: state.beforeCount, scrollY: window.scrollY });
+}
+
+function pageDispatchStaleEvent(kind, id) {
+  const root = document.getElementById('newtype-l1-local-do-root');
+  const el = document.createElement('div');
+  el.id = id;
+  el.setAttribute('data-newtype-web-mv3-overlay', id);
+  el.setAttribute('aria-hidden', 'true');
+  el.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;pointer-events:none;';
+  root.appendChild(el);
+  const before = document.querySelectorAll('[data-newtype-web-mv3-overlay]').length;
+  const startedAt = performance.now();
+  if (kind === 'visibilitychange') document.dispatchEvent(new Event('visibilitychange'));
+  else window.dispatchEvent(new Event(kind));
+  const finishedAt = performance.now();
+  return JSON.stringify({
+    kind, before, after: document.querySelectorAll('[data-newtype-web-mv3-overlay]').length,
+    elapsedMs: finishedAt - startedAt,
+    activeId: document.activeElement && document.activeElement.id,
+    selectionStart: document.getElementById('e2e-focus').selectionStart,
+    selectionEnd: document.getElementById('e2e-focus').selectionEnd,
+    scrollY: window.scrollY,
   });
 }
 
@@ -1165,6 +1227,54 @@ async function main() {
     assert.equal(placementProbe.selectionEnd, 5);
     assert.equal(ZERO_OCCLUSION_CHROME.underline.widthPx, 1);
 
+    // #374: instant stale-overlay cleanup on real events. Three marked overlays
+    // must vanish in the same scroll event turn and leave zero residual nodes.
+    const staleScrollSpace = JSON.parse(await evaluate('JSON.stringify((() => { const s = document.createElement("div"); s.id = "newtype-stale-cleanup-scroll-spacer"; s.style.height = "2400px"; s.style.pointerEvents = "none"; document.body.appendChild(s); return { scrollHeight: document.documentElement.scrollHeight, innerHeight }; })())'));
+    check(staleScrollSpace.scrollHeight > staleScrollSpace.innerHeight, 'page must be scrollable for real scroll cleanup test: ' + JSON.stringify(staleScrollSpace));
+    const staleExtras = JSON.parse(await evaluate('(' + pageAddStaleOverlays.toString() + ')(' + JSON.stringify(['stale-scroll-1', 'stale-scroll-2', 'stale-scroll-3']) + ')'));
+    assert.equal(staleExtras.present.length, 3, 'three stale scroll overlays must exist: ' + JSON.stringify(staleExtras));
+    const staleArmed = JSON.parse(await evaluate('(' + pageArmScrollCleanupProbe.toString() + ')()'));
+    assert.equal(staleArmed.beforeCount, 3);
+    await evaluate('window.scrollTo(0, 520); "scroll-requested"');
+    const staleScrollProbe = await waitFor(async () => {
+      const probe = JSON.parse(await evaluate('JSON.stringify(window.__ntStaleCleanupProbe)'));
+      return probe.removedAt !== null ? probe : null;
+    }, 5000, 'scroll stale overlay clear');
+    check(staleScrollProbe.scrollEvents >= 1, 'real scroll event was not observed: ' + JSON.stringify(staleScrollProbe));
+    const staleEarliestScrollAt = await evaluate('window.__ntEarliestScrollAt');
+    check(staleEarliestScrollAt !== null && staleScrollProbe.removedAt !== null, 'scroll cleanup timestamps missing: ' + JSON.stringify({ staleEarliestScrollAt, staleScrollProbe }));
+    const staleScrollClearMs = staleScrollProbe.removedAt - staleEarliestScrollAt;
+    check(staleScrollClearMs >= 0 && staleScrollClearMs < 16, 'scroll must clear stale overlays in <16ms, measured ' + staleScrollClearMs + 'ms');
+    assert.equal(await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'), 0, 'scroll must leave zero residual overlay nodes');
+    assert.equal(await evaluate('document.getElementById("newtype-l1-local-do-root").childElementCount'), 0, 'scroll must leave the overlay root empty');
+    check((await evaluate('window.scrollY')) > 0, 'real page scroll did not move');
+
+    const dispatchStaleEvent = async (kind, id) => JSON.parse(
+      await evaluate('(' + pageDispatchStaleEvent.toString() + ')(' + JSON.stringify(kind) + ', ' + JSON.stringify(id) + ')'),
+    );
+    const staleBlur = await dispatchStaleEvent('blur', 'stale-blur-1');
+    assert.equal(staleBlur.before, 1); assert.equal(staleBlur.after, 0);
+    check(staleBlur.elapsedMs >= 0 && staleBlur.elapsedMs < 16, 'blur cleanup too slow: ' + staleBlur.elapsedMs);
+    assert.equal(staleBlur.activeId, 'e2e-focus');
+    const staleVisibility = await dispatchStaleEvent('visibilitychange', 'stale-visibility-1');
+    assert.equal(staleVisibility.before, 1); assert.equal(staleVisibility.after, 0);
+    check(staleVisibility.elapsedMs >= 0 && staleVisibility.elapsedMs < 16, 'visibility cleanup too slow: ' + staleVisibility.elapsedMs);
+    const staleResize = await dispatchStaleEvent('resize', 'stale-resize-1');
+    assert.equal(staleResize.before, 1); assert.equal(staleResize.after, 0);
+    check(staleResize.elapsedMs >= 0 && staleResize.elapsedMs < 16, 'resize cleanup too slow: ' + staleResize.elapsedMs);
+    const staleContext = await dispatchStaleEvent('popstate', 'stale-context-1');
+    assert.equal(staleContext.before, 1); assert.equal(staleContext.after, 0);
+    check(staleContext.elapsedMs >= 0 && staleContext.elapsedMs < 16, 'context-switch cleanup too slow: ' + staleContext.elapsedMs);
+    assert.equal(staleContext.activeId, 'e2e-focus');
+    assert.equal(staleContext.selectionStart, 2); assert.equal(staleContext.selectionEnd, 5);
+    assert.equal(await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'), 0, 'all cleanup paths must leave zero residual nodes');
+
+    const staleCleanup = {
+      scroll: { ...staleScrollProbe, scrollStartAt: staleEarliestScrollAt, latencyMs: staleScrollClearMs, afterCount: 0, scrollY: await evaluate('window.scrollY') },
+      blur: staleBlur, visibility: staleVisibility, resize: staleResize, contextSwitch: staleContext,
+      residualNodes: await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'),
+    };
+
     summary = {
       ok: true,
       browser: browserPath,
@@ -1185,6 +1295,7 @@ async function main() {
       clear: { stats: clearStats, probe: cleared, focusPreserved: cleared.activeId === 'e2e-focus' && cleared.selectionStart === 2 && cleared.selectionEnd === 5 },
       zeroOcclusion: { protocol: placement.protocol, ok: placement.ok, strategy: placement.strategy, edge: placement.edge, preferredEdge: placement.preferredEdge, clamped: placement.clamped, fitsViewport: placement.fitsViewport, rect: placement.rect, overlapArea: placement.overlapArea, overlaps: placement.overlaps, candidatesEvaluated: placement.candidatesEvaluated, fallbackReason: placement.fallbackReason, chrome: placement.chrome, rendered: placementProbe, targetOverlapArea: occlusionOverlapArea(placementProbe.rect, targetBlock.rect), obstacleCount: snapshot.blocks.filter((b) => b.visible).length },
     };
+    summary.staleCleanup = staleCleanup;
     summary.typeset = {
       plans: typesetPlans.map((entry) => ({
         stepId: entry.stepId, nodeId: entry.node, backgroundRgb: entry.block.backgroundRgb, rect: entry.block.rect,
@@ -1228,6 +1339,7 @@ async function main() {
     console.log('localDo curve morph: ' + JSON.stringify(curveStats));
     console.log('localDo clear: ' + JSON.stringify({ stats: clearStats, probe: cleared }));
     console.log('zero-occlusion placement: ' + JSON.stringify(summary.zeroOcclusion));
+    console.log('stale cleanup: ' + JSON.stringify(summary.staleCleanup));
     console.log('extension id: ' + extensionId);
     console.log('bridge hello: ' + JSON.stringify(hello.json));
     console.log('snapshot: ' + JSON.stringify(summary.snapshot));
