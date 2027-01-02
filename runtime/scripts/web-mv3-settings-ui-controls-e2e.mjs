@@ -6,7 +6,9 @@
  * page via HTTP, fills webMv3BridgeUrl through the UI, checks the inline false-URL
  * error and fail-closed state, saves a valid loopback ws:// URL, attaches the real
  * unpacked MV3 service worker to obtain live activeConnections/snapshotCount status,
- * toggles spatialInkEditFocusProxy, reloads the page, and verifies persistence.
+ * verifies the default-enabled focus proxy, opts out through /settings and checks the
+ * persisted false survives reload plus a fresh launch-env probe with inherited env=1,
+ * then re-enables through /settings, persists true and reloads again.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -63,6 +65,15 @@ function resolveBrowser(explicit) {
   ]);
   if (!hit) throw new Error('no Edge/Chrome browser found (use --browser <path>)');
   return hit;
+}
+
+function focusProxyLaunchProbe(settingsDir, focusEnv, bareEnv) {
+  const env = { ...process.env, NEWTYPE_DATA_DIR: settingsDir };
+  if (focusEnv === undefined) delete env.NEWTYPE_TSF_FOCUS_PROXY; else env.NEWTYPE_TSF_FOCUS_PROXY = focusEnv;
+  if (bareEnv === undefined) delete env.NEWTYPE_TSF_FOCUS_PROXY_BARE; else env.NEWTYPE_TSF_FOCUS_PROXY_BARE = bareEnv;
+  const probe = spawnSync(process.execPath, [join(root, 'runtime', 'scripts', 'native-layer1-launch-env.mjs')], { encoding: 'utf8', env, windowsHide: true });
+  if (probe.status !== 0) throw new Error('native-layer1-launch-env probe failed: ' + (probe.stderr || ''));
+  return probe.stdout.trim();
 }
 
 function fixtureHtml() {
@@ -331,6 +342,10 @@ async function main() {
   let savedUi = null;
   let afterSnapshotUi = null;
   let afterFocusUi = null;
+  let afterReenableUi = null;
+  let initialLaunchProbe = '';
+  let optOutLaunchProbe = '';
+  let reenableLaunchProbe = '';
   let dialogEvents = [];
   let invalidFailClosed = false;
   let snapshotAfterUi = null;
@@ -358,6 +373,8 @@ async function main() {
     initialApi = await getJson('/api/settings');
     assert.equal(initialApi.settings.webMv3BridgeUrl, '');
     assert.equal(initialApi.settings.spatialInkEditFocusProxy, true);
+    initialLaunchProbe = focusProxyLaunchProbe(settingsDir);
+    assert.equal(initialLaunchProbe, '1', 'missing settings.json must default-enable the focus-proxy launch probe');
     assert.equal(initialApi.webMv3Bridge.listening, false);
     assert.equal(initialApi.webMv3Bridge.activeConnections, 0);
     assert.equal(initialApi.webMv3Bridge.snapshotCount, 0);
@@ -563,6 +580,8 @@ async function main() {
     const persistedAfterToggle = JSON.parse(readFileSync(settingsFilePath, 'utf8'));
     assert.equal(persistedAfterToggle.spatialInkEditFocusProxy, false, 'focus proxy opt-out must be persisted');
     assert.equal(persistedAfterToggle.webMv3BridgeUrl, bridgeUrl);
+    optOutLaunchProbe = focusProxyLaunchProbe(settingsDir, '1', '1');
+    assert.equal(optOutLaunchProbe, '0', 'persisted false must win over inherited NEWTYPE_TSF_FOCUS_PROXY=1 at a fresh launch probe');
     await pageCdp.send('Page.reload', { ignoreCache: true });
     await waitFor(async () => {
       try {
@@ -578,7 +597,35 @@ async function main() {
     assert(afterFocusUi.saveText.includes('设置已读取'));
     assert.equal(afterFocusUi.dialogCount, 0);
     assert.equal(dialogEvents.length, 0, 'settings page must not open system JS dialogs through focus-proxy toggle');
-    console.log('settings UI focus-proxy after reload: ' + JSON.stringify({ checked: afterFocusUi.focus.checked, url: afterFocusUi.url.value, saveText: afterFocusUi.saveText }));
+    const persistedAfterReload = JSON.parse(readFileSync(settingsFilePath, 'utf8'));
+    assert.equal(persistedAfterReload.spatialInkEditFocusProxy, false, 'persisted false must remain on disk after reload');
+    console.log('settings UI focus-proxy after reload: ' + JSON.stringify({ checked: afterFocusUi.focus.checked, url: afterFocusUi.url.value, saveText: afterFocusUi.saveText, launchProbeWithInheritedEnv1: optOutLaunchProbe }));
+
+    // Re-enable from the reloaded /settings UI, persist true, then reload again.
+    await evaluate('(() => { const el = document.getElementById("spatialInkEditFocusProxy"); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); return el.checked; })()');
+    await waitFor(async () => {
+      const current = await getJson('/api/settings');
+      return current.settings.spatialInkEditFocusProxy === true;
+    }, args.timeoutMs, 'spatialInkEditFocusProxy re-enable saved');
+    const persistedAfterReenable = JSON.parse(readFileSync(settingsFilePath, 'utf8'));
+    assert.equal(persistedAfterReenable.spatialInkEditFocusProxy, true, 're-enabled focus proxy must be persisted');
+    assert.equal(persistedAfterReenable.webMv3BridgeUrl, bridgeUrl);
+    reenableLaunchProbe = focusProxyLaunchProbe(settingsDir, '0', '0');
+    assert.equal(reenableLaunchProbe, '1', 'persisted true must still inject the launch flag with inherited NEWTYPE_TSF_FOCUS_PROXY=0');
+    await pageCdp.send('Page.reload', { ignoreCache: true });
+    await waitFor(async () => {
+      try {
+        const chk = await evaluate('document.getElementById("spatialInkEditFocusProxy") ? document.getElementById("spatialInkEditFocusProxy").checked : null');
+        const urlValue = await evaluate('document.getElementById("webMv3BridgeUrl") ? document.getElementById("webMv3BridgeUrl").value : null');
+        const saveText = await evaluate('document.getElementById("save-state") ? document.getElementById("save-state").textContent : ""');
+        return chk === true && urlValue === bridgeUrl && typeof saveText === 'string' && saveText.includes('设置已读取');
+      } catch { return false; }
+    }, args.timeoutMs, 'focus-proxy re-enabled UI echo after reload');
+    afterReenableUi = await readUi();
+    assert.equal(afterReenableUi.focus.checked, true, 'spatialInkEditFocusProxy must reload checked after re-enable');
+    assert.equal(afterReenableUi.url.value, bridgeUrl);
+    assert.equal(afterReenableUi.dialogCount, 0);
+    console.log('settings UI focus-proxy re-enabled and reloaded: ' + JSON.stringify({ checked: afterReenableUi.focus.checked, persisted: persistedAfterReenable.spatialInkEditFocusProxy, launchProbeWithInheritedEnv0: reenableLaunchProbe }));
 
     summary = {
       ok: true,
@@ -595,7 +642,8 @@ async function main() {
       save: { appliedLive: savedApi.appliedLive, restartRequiredFields: savedApi.restartRequiredFields, webMv3BridgeUrl: savedApi.settings.webMv3BridgeUrl },
       live: { listening: afterSnapshotApi.webMv3Bridge.listening, activeConnections: afterSnapshotApi.webMv3Bridge.activeConnections, snapshotCount: afterSnapshotApi.webMv3Bridge.snapshotCount, statusText: afterSnapshotUi.statusText, helloCount: helloStats.helloCount },
       snapshot: { protocol: snapshot.protocol, version: snapshot.version, url: snapshot.url, blocks: snapshot.blocks.length, documentKey: snapshot.documentKey, epoch: snapshot.epoch },
-      focusProxy: { before: true, saved: false, reloadedChecked: afterFocusUi.focus.checked, persisted: persistedAfterToggle.spatialInkEditFocusProxy },
+      focusProxy: { before: true, initialLaunchProbe, saved: false, reloadedChecked: afterFocusUi.focus.checked, persisted: persistedAfterToggle.spatialInkEditFocusProxy, persistedAfterReload: persistedAfterReload.spatialInkEditFocusProxy, optOutLaunchProbe, reenabledChecked: afterReenableUi.focus.checked, reenabledPersisted: persistedAfterReenable.spatialInkEditFocusProxy, reenableLaunchProbe },
+      reenabledUi: afterReenableUi,
     };
   } catch (error) {
     failure = error;
