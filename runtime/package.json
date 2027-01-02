@@ -16,6 +16,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-vendor.mjs",
+    "web-mv3:build": "node scripts/build-web-mv3-extension.mjs",
+    "web-mv3:loopback-ws-e2e": "node scripts/web-mv3-loopback-ws-e2e.mjs",
     "test:only": "node --test dist/test/*.test.js",
     "start:layer1": "node dist/src/layer1-mcp-main.js",
     "test": "npm run build && npm run test:only",
