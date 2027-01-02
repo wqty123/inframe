@@ -311,6 +311,7 @@ export class WebMv3ContentRuntime {
     this.listener = null;
     this.onScroll = null;
     this.onResize = null;
+    this.onPageShow = null;
     this.overlayCleanup = null;
     this.lastOverlayClear = null;
   }
@@ -560,6 +561,17 @@ export class WebMv3ContentRuntime {
     if (typeof this.window.addEventListener === 'function') {
       this.window.addEventListener('scroll', this.onScroll, { passive: true });
       this.window.addEventListener('resize', this.onResize, { passive: true });
+      // #374 continuity: a page restored from back/forward cache keeps the
+      // content-script heap (and its lastSnapshot). Force a full snapshot on
+      // persisted pageshow; otherwise capture() would see no diff and the
+      // runtime bridge would keep showing the intervening page forever.
+      this.onPageShow = (event) => {
+        if (!this.started || !event || event.persisted !== true) return;
+        if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
+        this.lastSnapshot = null;
+        this.schedule();
+      };
+      this.window.addEventListener('pageshow', this.onPageShow);
     }
     // #374: transient overlays must disappear synchronously when their context
     // disappears. Capture scroll (it does not bubble), blur, visibilitychange,
@@ -592,6 +604,7 @@ export class WebMv3ContentRuntime {
     if (this.window && typeof this.window.removeEventListener === 'function') {
       if (this.onScroll) this.window.removeEventListener('scroll', this.onScroll);
       if (this.onResize) this.window.removeEventListener('resize', this.onResize);
+      if (this.onPageShow) this.window.removeEventListener('pageshow', this.onPageShow);
     }
   }
 }
