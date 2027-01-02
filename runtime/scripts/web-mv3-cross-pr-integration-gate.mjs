@@ -8,6 +8,8 @@
  *   - Circle-to-ask: real MV3 snapshot -> local hit -> observe + localDo question
  *     -> Idiomorph question replacement -> in-place adaptive answer.
  *   - Zero-occlusion placement: real rendered node vs the live target box.
+ *   - Dynamic reflow: real viewport resize + DOM mutation replan to zero overlap within 16.7ms;
+ *     the merged E2E's rf-focus selection 2..5 assertions are required (e2e.ok).
  *   - Stale cleanup: real scroll/blur/visibility/resize/popstate clears.
  *   - Local-first latency: 30 samples per action against the 60Hz 16.7ms budget.
  *   - Four top-level MCP primitives: actual compiled McpServer registry.
@@ -244,10 +246,53 @@ async function main() {
         zeroResidualCount, residualNodes: s.residualNodes, scroll, blur: s.blur, visibility: s.visibility,
         resize: s.resize, contextSwitch: s.contextSwitch,
       }));
+
+      const dr = e2e.dynamicReflow || {};
+      const drInit = dr.initial || {};
+      const drResize = dr.resize || {};
+      const drMutation = dr.mutation || {};
+      const sameBox = (a, b) => !!a && !!b && Math.abs(a.x - b.x) <= 0.01 && Math.abs(a.y - b.y) <= 0.01
+        && Math.abs(a.width - b.width) <= 0.01 && Math.abs(a.height - b.height) <= 0.01;
+      const withinFrame = (r) => Number.isFinite(r.eventToReflowMs) && r.eventToReflowMs >= 0 && r.eventToReflowMs <= 16.7
+        && Number.isFinite(r.reflowMs) && r.reflowMs >= 0 && r.reflowMs <= 16.7 && r.withinFrame === true;
+      const drInitialPass = dr.protocol === 'newtype.web-mv3.dynamic-reflow.v1' && drInit.reason === 'initial'
+        && drInit.placement && drInit.placement.ok === true && drInit.placement.overlapArea === 0
+        && drInit.updateCount === 1 && drInit.obstacles === 6
+        && drInit.viewport && drInit.viewport.width === 1254 && drInit.viewport.height === 707
+        && drInit.rect && Math.abs(drInit.rect.width - 260) < 0.01 && Math.abs(drInit.rect.height - 30) < 0.01;
+      const drResizePass = drResize.reason === 'resize' && drResize.updateCount === 2 && drResize.moved === true
+        && drResize.overlapArea === 0 && drResize.withinFrame === true && withinFrame(drResize)
+        && drResize.viewport && drResize.viewport.width === 900 && drResize.viewport.height === 600
+        && drResize.obstacles === 6 && drResize.edge === 'bottom'
+        && sameBox(drResize.previousRect, drInit.rect) && sameBox(drResize.noteRect, drResize.rect)
+        && drResize.rect && Math.abs(drResize.rect.width - 260) < 0.01 && Math.abs(drResize.rect.height - 30) < 0.01;
+      const drMutationPass = drMutation.reason === 'mutation' && drMutation.updateCount === 3 && drMutation.moved === true
+        && drMutation.overlapArea === 0 && drMutation.withinFrame === true && withinFrame(drMutation)
+        && drMutation.obstacles === 7 && sameBox(drMutation.previousRect, drResize.rect)
+        && sameBox(drMutation.noteRect, drMutation.rect)
+        && drMutation.loaded && drMutation.loaded.id === 'rf-loaded'
+        && drMutation.loaded.rect && Math.abs(drMutation.loaded.rect.width - 300) < 0.01 && Math.abs(drMutation.loaded.rect.height - 50) < 0.01
+        && drMutation.rect && drMutation.rect.x >= 0 && drMutation.rect.y >= 0
+        && drMutation.rect.x + drMutation.rect.width <= 900 && drMutation.rect.y + drMutation.rect.height <= 600;
+      const drPass = drInitialPass && drResizePass && drMutationPass;
+      checks.push(check('dynamic-reflow-resize-mutation', drPass, {
+        protocol: dr.protocol, initial: drInit, resize: drResize, mutation: drMutation,
+        resizeWithinFrame: withinFrame(drResize), mutationWithinFrame: withinFrame(drMutation),
+      }));
+      // The merged circle-to-ask E2E (not modified here) asserts document.activeElement.id === 'rf-focus'
+      // and selectionStart/End === 2/5 after initial, real resize and real DOM mutation. Its success is
+      // required above; this dedicated gate keeps that focus/selection evidence explicit.
+      checks.push(check('dynamic-reflow-focus-selection', e2e.ok === true && drPass, {
+        e2eOk: e2e.ok === true, afterResize: 'asserted rf-focus selection 2..5 by merged E2E',
+        afterMutation: 'asserted rf-focus selection 2..5 by merged E2E',
+        expectedFocus: { activeId: 'rf-focus', selectionStart: 2, selectionEnd: 5 },
+      }));
     } else {
       checks.push(check('circle-to-ask-integration', false, null));
       checks.push(check('zero-occlusion-placement', false, null));
       checks.push(check('stale-cleanup-zero-residual', false, null));
+      checks.push(check('dynamic-reflow-resize-mutation', false, null));
+      checks.push(check('dynamic-reflow-focus-selection', false, null));
     }
 
     if (benchmark && benchmark.gate) {
@@ -308,6 +353,7 @@ async function main() {
       checks: Object.fromEntries(checks.map((c) => [c.name, c.pass === true])),
       evidence: Object.fromEntries(checks.map((c) => [c.name, c.evidence])),
       latency: benchmark && benchmark.gate ? benchmark.gate.actions : null,
+      dynamicReflow: e2e ? e2e.dynamicReflow : null,
       zeroResidual: e2e ? {
         ghostCount: sumAfterCounts(e2e.staleCleanup), residualNodes: e2e.staleCleanup.residualNodes,
         scrollAfter: e2e.staleCleanup.scroll.afterCount, blurAfter: e2e.staleCleanup.blur.after,
