@@ -161,17 +161,11 @@ New-Item -ItemType Directory -Force -Path $paths.RunDir | Out-Null
 Remove-Item -Force -LiteralPath $paths.ShutdownFile -ErrorAction SilentlyContinue
 $daemon = $null; $runtime = $null
 try {
-  $focusProxyEnvNames = @('NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE')
-  $previousFocusProxyEnv = @{}
-  foreach ($name in $focusProxyEnvNames) { $previousFocusProxyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+  $previousFocusProxyEnv = Set-NewtypeLayer1FocusProxyLaunchEnv -Enabled $layer1FocusProxyEnabled
   try {
-    foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
-    if ($layer1FocusProxyEnabled) {
-      foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, '1', 'Process') }
-    }
     $daemon = Start-Process -FilePath $paths.DaemonExe -WorkingDirectory $RepoRoot -WindowStyle Hidden -RedirectStandardOutput $paths.DaemonOutLog -RedirectStandardError $paths.DaemonErrLog -PassThru
   } finally {
-    foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, $previousFocusProxyEnv[$name], 'Process') }
+    Restore-NewtypeLayer1FocusProxyLaunchEnv -Saved $previousFocusProxyEnv
   }
   Set-Content -LiteralPath $paths.DaemonPidFile -Value ([string]$daemon.Id) -Encoding ascii
   if (-not (Wait-Condition -Condition { Test-NewtypeNamedPipe } -TimeoutSec $HealthTimeoutSec)) {

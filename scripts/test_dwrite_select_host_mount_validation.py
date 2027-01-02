@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -97,6 +99,23 @@ class ZeroSystemBorderUnitTests(unittest.TestCase):
         after = hwnd.audit_hwnds(scope='fixture', class_prefixes=(f.class_name,),
                                  include_hidden=True, require_match=False)
         self.assertEqual(after['checkedCount'], 0)
+
+    @unittest.skipUnless(os.name == 'nt', 'real hidden fixture CLI needs Windows')
+    def test_cli_exit_code_is_zero_for_fixture_and_one_when_scope_is_empty(self):
+        f = hwnd.create_headless_fixture()
+        args = ['--scope', 'fixture', '--class-prefix', f.class_name]
+        try:
+            with redirect_stdout(io.StringIO()) as out:
+                code = hwnd.main(args)
+            self.assertEqual(code, 0)
+            self.assertIn('HWND zero-system-border audit: PASS', out.getvalue())
+        finally:
+            f.close()
+        with redirect_stdout(io.StringIO()) as out:
+            code = hwnd.main(args)
+        self.assertEqual(code, 1)
+        self.assertIn('HWND zero-system-border audit: FAIL', out.getvalue())
+
 
 
 class HarnessOutputUnitTests(unittest.TestCase):

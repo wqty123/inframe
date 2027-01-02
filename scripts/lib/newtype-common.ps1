@@ -120,6 +120,26 @@ function Get-NewtypeProcessState {
   [pscustomobject]@{ DaemonPids = @($daemons); RuntimePids = @($runtimes) }
 }
 
+function Set-NewtypeLayer1FocusProxyLaunchEnv {
+  param([bool]$Enabled)
+  $names = @('NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE')
+  $saved = @{}
+  foreach ($name in $names) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+  }
+  if ($Enabled) {
+    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, '1', 'Process') }
+  }
+  return $saved
+}
+function Restore-NewtypeLayer1FocusProxyLaunchEnv {
+  param([hashtable]$Saved)
+  foreach ($name in @('NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE')) {
+    [Environment]::SetEnvironmentVariable($name, $Saved[$name], 'Process')
+  }
+}
+
 function Test-NewtypeNamedPipe {
   param([string]$PipeName = 'newtype-layer1-v2', [int]$TimeoutMs = 250)
   $client = $null
