@@ -33,6 +33,7 @@ HOTKEYDIAG id=589886 key=Ctrl+Alt+Space pressed=false
 4. **3轮连续**：commit (`candidate/commit 9→10/4→5`) → Space→nihao→Esc cancel（candidate 11, commit 5）→ Space→nihao→1 commit（12/6）；60s validator `pass=true`，全部 gate true。
 5. **TTL 过期**：Space→nihao 后空闲 16.5s，`routingActive=false`；随后一次普通键唤醒 reaped（`TTL_REAPED_AFTER_WAKE true`），等待恢复后新 Space 又 activation 并 commit；最终 `candidateSeen=9, commitSeen=4, routingActive=false`。没有 stale session 或幽灵窗口。
 6. `validate-spatial-ink-ime.py --self-test` PASS。
+7. `cargo test --lib --locked`（`CARGO_BUILD_JOBS=1`）：**756 passed, 0 failed**；新增 `global_hotkey_helper_chrome_mask_strips_only_border_bits` 覆盖 mask。
 
 结论：本轮已解决唯一剩余 `--scope newtype` 零边框阻塞（hidden global_hotkey_app 的 chrome bits），零边框 & hotkey & focus-proxy 真机复测均 PASS。默认值本轮未改动（按任务要求）。
 

@@ -1869,6 +1869,16 @@ mod platform {
         (style & !chrome, ex_style & !windows::Win32::UI::WindowsAndMessaging::WS_EX_WINDOWEDGE.0)
     }
 
+    #[test]
+    fn global_hotkey_helper_chrome_mask_strips_only_border_bits() {
+        let (style, ex_style) = strip_global_hotkey_style_bits(
+            0x04C0_0000 | 0x1000_0000 | 0x0000_0004,
+            0x0808_01A0 | 0x0000_0004,
+        );
+        assert_eq!(style, 0x0400_0000 | 0x1000_0000 | 0x0000_0004);
+        assert_eq!(ex_style, 0x0808_00A0 | 0x0000_0004);
+    }
+
     fn start_hotkeys(
         events: Arc<Mutex<Vec<HotkeyEvent>>>,
         stop: Arc<AtomicBool>,
