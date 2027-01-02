@@ -1,6 +1,6 @@
 # Newtype v1 今晚验收清单（18:00 CST）
 
-基线：`origin/main @ a206582e3a2356c6691f81555cce62b654a15606`（2027-01-02；PR `#406`–`#456` 已合入）
+基线：`origin/main @ 68d9dccc19b29e9843c426e91092b68341186347`（2027-01-03；PR `#406`–`#462` 已合入）
 范围：按 v0.2 原始 A–F 六个必达场景 + 后来纳入的 Scenario G（壁纸局部重绘）逐项列出。**本文件是验收索引，不是新测报告；本轮文档同步没有运行 Cargo/rustc，也没有声称重跑下列命令。**
 
 > 6cde259 真机验收快照：见 [`docs/acceptance/374-6cde259-v1-live-acceptance.md`](acceptance/374-6cde259-v1-live-acceptance.md)。zero-app-presence 16/16、30s idle 7/7、Freehand 与 Awakening nack 通过；当时 Spatial Ink IME 是 **FAIL / KNOWN BLOCKER**。`#412` 移除非法 TSF key-sink Advice；`#418` 归档 focus-proxy 负结果；`#428` 的 opt-in EDIT focus-proxy 60s 微软拼音 PASS；`#434/#435` 归档 4 轮 session/TTL/原前台销毁回退 PASS（[ce1250f 实测](acceptance/374-ce1250f-edit-focus-proxy-live.md)）——保留 `foregroundUnchanged=false`、`ImmGetCandidateListW=0/0` 口径。`#446` 已剥离 hidden `global_hotkey_app` 系统边框，含 hidden 严格 `--scope newtype` audit PASS（启动态 checked=7、active 态 checked=13，violations=0）；此前唯一零系统边框阻塞清零。`#452` 把 launcher 判定改为只读持久化 `spatialInkEditFocusProxy`，祖先 env 不能绕过缺省/false。`#456` 已将该默认值晋升为 true（显式 `false` 为 opt-out，保留 #452 persisted-only 权威）；首次前台切换 warm-up 的 caveated 失败输出与 `foregroundUnchanged=false` / `ImmGetCandidateListW=0/0` 口径保留。
@@ -11,11 +11,11 @@
 - **代码就绪待 S3 复测**：代码、单测 / 契约 / fixture 已落盘；真机或 live 证据还缺，需 S3 拿到 Cargo 槽位后按命令复测并归档报告。
 - **受限于硬件或权重**：主要缺口是目标硬件、外部 DLL、ONNX 权重或宿主接线（不是纯 TS 可补齐的）。
 
-> 截至 `a206582` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR gate 21 checks / dynamic reflow / circle-ask lifecycle / real Edge loopback WS live E2E / settings-live 与 settings-ui E2E / MV3 continuity soak**（Win11 本机 headless Edge 159；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`/`#430`/`#431`/`#437`/`#441`/`#447`/`#449`/`#450`/`#455`）、**EDIT focus-proxy（#456 默认开启；显式 false opt-out）4 轮/TTL/原前台销毁回退 + hidden 零边框审计 PASS**（`#428`/`#434`/`#435`/`#446`/`#456`）、**单底线零系统边框 l1-host**（`#417`/`#423`）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；零系统边框阻塞已清零；剩余阻塞：C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。`#454` 两次全量并发测试 1257 pass / 0 fail。
+> 截至 `68d9dcc` 的已真机闭环仅是限定子链：**web-mv3 / circle-to-ask / observe / adaptive localDo / perfect-freehand / adaptive typesetting + OKLCH / cross-PR gate 21 checks / dynamic reflow / circle-ask lifecycle / real Edge loopback WS live E2E / settings-live 与 settings-ui E2E / MV3 continuity soak**（Win11 本机 headless Edge 159；`#404`/`#409`/`#413`/`#414`/`#415`/`#427`/`#429`/`#430`/`#431`/`#437`/`#441`/`#447`/`#449`/`#450`/`#455`）、**EDIT focus-proxy（#456 默认开启；显式 false opt-out）4 轮/TTL/原前台销毁回退 + hidden 零边框审计 PASS**（`#428`/`#434`/`#435`/`#446`/`#456`）、**单底线零系统边框 l1-host**（`#417`/`#423`）、**zero-occlusion placement / instant stale cleanup**（`#422`/`#424`）、**local-first 60Hz benchmark gate**（`#421`/`#425`）、**PDFium live closure 79/79**（`#407`）与 **DComp 唤醒波纹 smoke**（`#398`/`#400`；肉眼验收仍待）。**没有任何 Scenario A–G 整场景已真机闭环**；零系统边框阻塞已清零，DWrite host mount live run 已由 `#458` PASS（VS2022 Build Tools/CMake；15/15 checks；violations=0；13 unittest）；`#459` host border/style sampler 与 `#462` connector primitive 的 Edge 159 E2E 通过；`#461` 补齐默认开启→`/settings` 关闭→reload→重开 E2E。剩余阻塞：EyeTrax/ASR/LaMa 权重、DComp awakening wave 肉眼验收。`#454` 两次全量并发测试 1257 pass / 0 fail。
 
 ## 总览
 
-> **口径（a206582）**：在 `a206582` 上没有任何 Scenario A–G 整场景已真机闭环；下表场景状态以整场景为准，子链/门禁实测另列。详见 [gap audit](acceptance/374-ca3de3e7-readme-paragraph1-scenario-gap-audit.md)。
+> **口径（68d9dcc）**：在 `68d9dcc` 上没有任何 Scenario A–G 整场景已真机闭环；下表场景状态以整场景为准，子链/门禁实测另列。详见 [gap audit](acceptance/374-ca3de3e7-readme-paragraph1-scenario-gap-audit.md)。
 
 | 场景 | 今晚状态 |
 |---|---|
@@ -32,7 +32,7 @@
 | PDFium live closure（PR #402 / #407） | **已真机闭环**（79/79，0 failed） |
 | perfect-freehand 空间墨迹轮廓（PR #413） | **已真机闭环**（Edge 159 circle E2E） |
 | adaptive typesetting + OKLCH live overlay（PR #410/#415） | **已真机闭环**（Edge 159 light/dark E2E） |
-| DWrite host mount harness + zero-border audit（PR #416） | **代码就绪待 S3 复测**（真实 C++ host mount live run 未执行） |
+| DWrite host mount harness + zero-border audit（PR #416 → #458） | **已真机闭环**（VS2022 Build Tools/CMake 3.31：pass=true、durationMs=10095、15/15 harness checks；zero-border checked=1 violations=0；13 unittest PASS；修 CMake/MSVC/MinHook lifetime/boolalpha-locale） |
 | Spatial Ink IME / TSF（PR #412 → #428 → **#456 默认开启**） | **已真机闭环**（默认开启 60s 微软拼音 PASS；`foregroundContractOk=true`；hidden 零边框 checked=7/13 violations=0 PASS；显式 false opt-out；saved material 保留） |
 | circle-to-ask + observe / adaptive localDo（PR #414） | **已真机闭环**（Win11 headless Edge 159 子链 E2E） |
 | 单底线零窗口边框 UX（PR #417 / #423） | **已真机闭环**（l1-host Edge 159 zero-chrome E2E） |
@@ -54,6 +54,11 @@
 | 全量并发测试 flake 稳定（PR #454） | **代码就绪待 S3 复测**（SQLite finally + EBUSY retry/backoff + threadCpuUsage 阈值；两次全量 `1257 pass / 0 fail`） |
 | MV3 cross-page continuity soak（PR #455） | **已真机闭环**（修复 bfcache `pageshow` 漏发全量快照；Edge 159 10 轮 / 50 transitions + applyText + stale target 拒绝 PASS） |
 | 默认 TSF EDIT focus-proxy 晋升（PR #456） | **已真机闭环**（默认 true，显式 false opt-out；60s 微软拼音/3 轮/零边框/TTL/前窗销毁回退/默认栈 validator PASS；含 warm-up caveat） |
+| DWrite VS2022 host mount 构建/生命周期修复（PR #458） | **已真机闭环**（真实 C++/Win32 DirectWrite host mount PASS；15/15 checks、zero-border violations=0、13 unittest；CMake path/MSVC C23/MinHook ppOriginal/boolalpha-locale 修复） |
+| host border / background style sampler（PR #459） | **已真机闭环**（Edge 159 E2E：border geometry/radii/colors、alpha/gradient fallback、text baseline；7 unit tests） |
+| settings opt-out → reload → re-enable E2E（PR #461） | **已真机闭环**（Edge 159 /settings UI：default true→false persisted→reload false→env1 probe0→UI true reload；另复跑 continuity/settings live 与 Scenario F 25/25） |
+| 声明式连接线标注原语（PR #462） | **已真机闭环**（Edge 159 五 case：straight/elbow/bezier、markers、zero-chrome；11 unit、相关 31/31、test:only 1268；focus/selection 保持） |
+| Scenario A–G 诚实缺口审计更新（PR #460） | **代码就绪待 S3 复测**（仅 gap-audit 文档更新到 8d50843；仍无整场景闭环声明） |
 | dynamic zero-occlusion reflow（PR #429；#431/#447 gate） | **已真机闭环**（Edge 159 resize 1.1ms / mutation 10.8ms，零重叠；21-check gate 覆盖） |
 | 四原语 / MV3 build contract gate（PR #419） | **代码就绪待 S3 复测**（Node contract gate，非真机） |
 
@@ -87,13 +92,13 @@ node native/win-layer1/scripts/idle-spin-diagnostic.mjs --duration-seconds 45 --
 
 `run-acceptance.py` 需要用户闲置 5 分钟（否则 exit 3；无人值守才传 `--ignore-user-presence`）；它会重启 daemon/MCP 并要求当前无残留，故先停掉已有 daemon。它不含 PDFium closure、零焦点 `act` 与 `smoke_awakening_wave`，这三项要单独跑。`smoke_awakening_wave.py` 接在已由 `start-newtype.cmd` 启动的 daemon 上；`validate-pdfium-live-closure.py` 与 `validate-act-zero-steal.py --manage-stack` 则要求当前无 daemon/pipe，脚本会起隔离栈并自行关闭。`validate-spatial-ink-ime.py --duration 60` 需要交互桌面与微软拼音。
 
-C++ DWrite host mount 不在 Cargo 槽内，但需要 Windows x64 + CMake / VS 2022 Developer Prompt + pinned MinHook-Detours：
+C++ DWrite host mount 不在 Cargo 槽内，但需要 Windows x64 + CMake / VS 2022 Developer Prompt + pinned MinHook-Detours（#458 已在 VS2022 Build Tools/CMake 3.31 下执行 PASS）：
 
 ```powershell
 py -3 scripts/dwrite_select_host_mount_validation.py
 ```
 
-该 live sequence **尚未执行**（#416 只做了 dry-run / 11 unittest / 语法检查）；`--dry-run` 通过不代表真实 DirectWrite mount 通过。
+该 live sequence 已由 `#458` 执行并 **PASS**：`pass=true`、`durationMs=10095`、15/15 harness checks、zero-border `checked=1 violations=0`、关闭后 `remainingSameClass=0`；13 unittest PASS。此前 `#416` 的 dry-run/11 unittest/语法检查是历史阶段记录。
 
 ---
 
@@ -213,14 +218,14 @@ py -3 native/win-layer1/scripts/validate-pdfium-live-closure.py --report native/
 
 实测：`#407` 重建 release exe 后报告 `pass: true`、**79 checks passed, 0 failed**（PDFium 162.0.8244.0；page0 9 objects = 4 text / 3 path / 1 unsupported / 1 image，page1 4 objects = 2 text / 2 path；MediaBox/CropBox/rotation 90、fill/stroke、negative `-32602` / `-32050`、clean shutdown / no residual 全通过；startup-to-pipe 1,469.3 ms，page0 RPC 30.2 ms、page1 5.7 ms）。旧 release exe 的 72 pass / 7 fail 是修复前历史证据，不能当 green closure。仍需 pinned `pdfium.dll`（`D:\newtype-cache\pdfium\pdfium.dll`，SHA-256 `f8cea576…`，不入库）。
 
-### DWrite host mount harness + zero-border HWND audit（PR #416）— **代码就绪待 S3 复测**
+### DWrite host mount harness + zero-border HWND audit（PR #416 → #458）— **已真机闭环（VS2022 host mount PASS）**
 
 ```powershell
 # x64 VS 2022 Developer Prompt；CMake + minhook-detours v1.0.7 在外部目录；不调用 Cargo
 py -3 scripts/dwrite_select_host_mount_validation.py
 ```
 
-已落地：`dwrite_select_host_mount_validation.py`、C++20 `dwrite_select_host/dwrite_selective_host_harness.cpp`、可复用 `hwnd_zero_system_border_audit.py`；11 个 unittest 通过、`--dry-run` PASS、语法检查 exit 0，zero-border fixture `checked=1 violations=0`。**真实 C++ DWrite host mount live run 尚未执行**（CMake 不在 PATH；未做 VS/CMake 构建、真实 DirectWrite attach、sink/geometry 与 teardown）；blocker 仍在。
+已落地并由 `#458` 验证：`dwrite_select_host_mount_validation.py`、C++20 `dwrite_select_host/dwrite_selective_host_harness.cpp`、`hwnd_zero_system_border_audit.py`。VS2022 Build Tools + CMake 3.31 真实 host mount **PASS**：`pass=true`、`durationMs=10095`、15/15 checks、zero-border `checked=1 violations=0`、close 后无同类 HWND 残留；同时修复 CMake 反斜杠路径、MSVC C23 `/std:clatest`、MinHook `ppOriginal` stable `HookRecord` 生命周期、`boolalpha`/大小写不敏感 locale 契约；13 unittest PASS。
 
 ### Spatial Ink IME / TSF（#412/#418 → #428/#434/#435/#446 → #456）— **默认开启；4 轮/TTL/销毁回退与 hidden 零边框审计 PASS；显式 false opt-out**
 
@@ -276,6 +281,15 @@ py -3 scripts/dwrite_select_host_mount_validation.py
 - **`#455` — MV3 cross-page continuity soak**（`3a64d46`，[验收记录](acceptance/374-d0f6668-web-mv3-continuity-soak.md)）：修复 `extensions/web-mv3/content.js` bfcache `pageshow`（`event.persisted===true`）时未发全量快照的真实 bug；新增 `runtime/scripts/web-mv3-continuity-soak-e2e.mjs`：Edge 159 真实 10 轮 / 50 次跨页/后退/前进/重载 soak、`applyText` DOM 更新与 stale target 拒绝全 PASS。
 - **`#456` — 默认 TSF EDIT focus-proxy 晋升为默认开启**（`a206582`，[验收记录](acceptance/374-d0f6668-tsf-default-promotion.md)）：`DEFAULT_NEWTYPE_SETTINGS.spatialInkEditFocusProxy = true`，显式 persisted `false` 为 opt-out，保留 #452 persisted-only 权威；默认栈 60s 微软拼音、3 轮 commit/Esc/commit、hidden 零边框 checked=7/13 violations=0、TTL、原前窗销毁回退、opt-out 回退 PASS。诚实口径：首次前台切换 warm-up 失败输出留档；`foregroundUnchanged=false` 与 `ImmGetCandidateListW=0/0` 保留。
 
+### 68d9dcc 最新增量（PR `#458`–`#462`）
+
+- **`#458` — VS2022 DWrite host mount 构建/生命周期修复**（`91cea95`，[验收记录](acceptance/374-d0f6668-dwrite-vs2022-host-mount.md)）：CMake 3.31 用 `minhook.as_posix()`、MSVC C 源 `/std:clatest`、MinHook `ppOriginal` 放入稳定 `HookRecord`、输出 `boolalpha` 与 locale 大小写不敏感；真实 C++/Win32 DirectWrite host mount `pass=true`、`durationMs=10095`、15/15 checks、零边框 violations=0、13 unittest PASS。
+- **`#459` — host border / background style sampler**（`1521b7e`，[验收记录](acceptance/374-a206582-host-border-style-sampler.md)）：`runtime/src/host-border-style-sampler.ts` + `runtime/scripts/host-border-style-sampler-e2e.mjs`；采样 border geometry/radii/visible color、effective opaque background、anchor；alpha/gradient/transparent fallback；7 单测 + Edge 159 E2E PASS。
+- **`#460` — Scenario A–G 诚实缺口审计更新到 `8d50843`**（`b6c7f0a`）：更新 [gap audit](acceptance/374-ca3de3e7-readme-paragraph1-scenario-gap-audit.md) 当前状态段并取代 `ca3de3e7` 快照；仍不宣称任何整场景闭环。
+- **`#461` — 默认开启/关闭/重开 E2E**（`f1c480e`，[验收记录](acceptance/374-8d50843-real-e2e-regression.md)）：真实 Edge 159 `/settings` UI：缺省 default true→显式 false persisted→reload false→继承 env=1 probe `0`→UI 重开 persisted true/reload true（env=0 probe `1`）；continuity soak 10 轮/50 transitions、settings-live 与 settings-ui 复跑 PASS；Scenario F BYOK clean-stop/restart 重试 25/25 pass。
+- **`#462` — 声明式连接线标注原语**（`68d9dcc`，[验收记录](acceptance/374-a206582-connector-primitive.md)）：`runtime/src/web-mv3/connector-primitive.ts` 独立 anchor/target/path/stroke/marker/content 维度，straight/elbow/bezier、markers、零 chrome content、OKLab/OKLCH 与 perfect-freehand 复用；11 单测、相关 31/31、test:only 1268 pass；Edge 159 五 case E2E PASS（focus/selection 保留、offenders=0、dialog=0）。
+
+
 ### 空闲 CPU / WS（PR #405）— 已真机实测的剖析结论（不是新闭环）
 
 ```powershell
@@ -288,8 +302,8 @@ node native/win-layer1/scripts/idle-spin-diagnostic.mjs --duration-seconds 45 --
 
 ## 3. 今晚结论口径
 
-- **可宣称已真机闭环（仅限定子链）**：Win11 headless Edge 159 的 web-mv3 / circle-to-ask-observe / localDo / perfect-freehand / adaptive typesetting + OKLCH（`#404`/`#409`/`#413`/`#414`/`#415`）、circle-ask lifecycle + stale cleanup（`#430`）、cross-PR gate **21 checks**（`#427`/`#431`/`#437`/`#447`）、dynamic reflow（`#429`；`#443` 密集重排 Node benchmark）、**真实 Edge 159 loopback WS live E2E**（`#441`）、**settings-live E2E**（`#449`）、**`/settings` UI E2E**（`#450`）、**MV3 continuity soak**（`#455`）、单底线零边框 l1-host（`#417`/`#423`）、zero-occlusion（`#422`/`#424`）、local-first 60Hz gate（`#421`/`#425`）、PDFium live closure **79/79**（`#407`）、DComp awakening wave smoke（`#400`）、**EDIT focus-proxy（#456 默认开启；显式 false opt-out）60s 微软拼音 + 3 轮/TTL/销毁回退 PASS + hidden 零边框审计 checked=7/13 violations=0 PASS**（`#428`/`#434`/`#435`/`#446`/`#456`），以及 6cde259 已归档的 zero-app-presence 16/16、30s idle 7/7、Interception Freehand 与 Awakening nack 报告。**它们都不是整场景 A–G 闭环。**
-- **不得宣称整场景已闭环**：截至 `a206582`，**没有任何 Scenario A–G 整场景已真机闭环**；`#428`/`#434`/`#435`/`#446`/`#456` 只证明 EDIT focus-proxy 相关子链，默认值已在 #456 晋升但仍有首次暖机 caveat 保留。A / C / D / E / F 的剩余真机验收（含 run-acceptance / 交互桌面）仍待 S3，B / G 受硬件或权重限制。
-- **仍未解除的真机阻塞**：C++ DWrite host mount live run（缺 VS 2022 Build Tools/MSVC/CMake）；EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。零系统边框阻塞已由 `#446` 清零；默认 TSF 切换不再阻塞（#456 已晋升默认开启，显式 false 可 opt-out）。
+- **可宣称已真机闭环（仅限定子链）**：Win11 headless Edge 159 的 web-mv3 / circle-to-ask-observe / localDo / perfect-freehand / adaptive typesetting + OKLCH（`#404`/`#409`/`#413`/`#414`/`#415`）、circle-ask lifecycle + stale cleanup（`#430`）、cross-PR gate **21 checks**（`#427`/`#431`/`#437`/`#447`）、dynamic reflow（`#429`；`#443` 密集重排 Node benchmark）、**真实 Edge 159 loopback WS live E2E**（`#441`）、**settings-live E2E**（`#449`）、**`/settings` UI E2E**（`#450`）、**MV3 continuity soak**（`#455`）、**DWrite VS2022 host mount**（`#458`）、**host border/style sampler**（`#459`）、**settings opt-out/re-enable E2E**（`#461`）、**connector primitive**（`#462`）、单底线零边框 l1-host（`#417`/`#423`）、zero-occlusion（`#422`/`#424`）、local-first 60Hz gate（`#421`/`#425`）、PDFium live closure **79/79**（`#407`）、DComp awakening wave smoke（`#400`）、**EDIT focus-proxy（#456 默认开启；显式 false opt-out）60s 微软拼音 + 3 轮/TTL/销毁回退 PASS + hidden 零边框审计 checked=7/13 violations=0 PASS**（`#428`/`#434`/`#435`/`#446`/`#456`），以及 6cde259 已归档的 zero-app-presence 16/16、30s idle 7/7、Interception Freehand 与 Awakening nack 报告。**它们都不是整场景 A–G 闭环。**
+- **不得宣称整场景已闭环**：截至 `68d9dcc`，**没有任何 Scenario A–G 整场景已真机闭环**；`#428`/`#434`/`#435`/`#446`/`#456` 只证明 EDIT focus-proxy 相关子链，默认值已在 #456 晋升但仍有首次暖机 caveat 保留。A / C / D / E / F 的剩余真机验收（含 run-acceptance / 交互桌面）仍待 S3，B / G 受硬件或权重限制。
+- **仍未解除的真机阻塞**：EyeTrax 摄像头校准；ASR 模型/DLL 与麦克风；MobileSAM/LaMa ONNX 权重；DComp awakening wave 4–6 环肉眼验收。零系统边框阻塞已由 `#446` 清零；DWrite host mount 阻塞已由 `#458` 解除；默认 TSF 切换不再阻塞（#456 已晋升默认开启，显式 false 可 opt-out）。
 - **硬 UX 门禁**：零系统边框，输入 / Spatial Ink 态只允许一条细水平下划线（不得出现第二条线或 system chrome）。
 - 四原语不变：`newtype.observe` / `newtype.paint` / `newtype.act` / `newtype.recall`；本清单不引入新 MCP 原语。
