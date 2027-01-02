@@ -576,6 +576,24 @@ def main():
         'border-bottom: 1px solid rgba(var(--l1-accent-rgb), .42);' in css
         and 'box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);' not in css
     )
+    checks['ink_active_suppresses_transient_chrome'] = (
+        all(token in css for token in (
+            '#l1-root[data-ink-active]::after', '#l1-root[data-ink-active] .l1-drag-handle',
+            '#l1-root[data-ink-active] .l1-spatial-layer', '#l1-root[data-ink-active] .l1-background-status',
+            '#l1-root[data-ink-active] .l1-live-toggle', 'display: none !important;',
+        ))
+    )
+    checks['table_edit_contenteditable_single_hairline'] = (
+        'border-bottom: 1px solid transparent;' in css
+        and 'border-bottom-color: rgba(var(--l1-accent-rgb), .88);' in css
+        and 'border-bottom-color: rgba(var(--l1-bad-rgb), .92);' in css
+        and 'box-shadow: inset 0 0 0 1px rgba(var(--l1-accent-rgb), .48)' not in css
+        and 'box-shadow: inset 0 -2px 0 rgba(var(--l1-accent-rgb), .88)' not in css
+    )
+    checks['typing_inputs_have_no_focus_outline'] = (
+        '.l1-table-wrap .l1-table-search:focus-visible { outline: none; outline-width: 0; }' in css
+        and '.l1-spatial-style .l1-spatial-style-input:focus-visible { outline: none; outline-width: 0; }' in css
+    )
 
     def js_function_body(name):
         match = re.search(r'function\s+' + re.escape(name) + r'\s*\([^)]*\)\s*\{', js)

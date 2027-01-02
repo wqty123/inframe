@@ -83,10 +83,15 @@ if (!filesOk) { finish(); } else {
     ':lang(ja)',
     ':lang(zh-CN)',
     ':lang(zh-TW)',
-    'box-shadow: inset',
+    'border-bottom: 1px solid transparent',
+    'border-bottom-color: rgba(var(--l1-accent-rgb)',
+    'border-bottom-color: rgba(var(--l1-bad-rgb)',
+    'box-shadow: none',
+    'outline-width: 0',
     'background: transparent',
   ];
   check('table_edit_css_states_frameless_multilingual', cssTokens.every((token) => css.includes(token)));
+  check('table_edit_css_no_box_shadow_or_fill', !/\[data-edit-state="editing"\][\s\S]{0,500}?box-shadow:\s*inset/.test(css) && /\[data-edit-state="editing"\][\s\S]{0,400}?background:\s*transparent/.test(css));
   check('table_edit_invalid_state_no_hard_border', /\[data-edit-state="invalid"\][\s\S]{0,400}?\n}/.test(css) && !/\[data-edit-state="invalid"\][\s\S]{0,400}?border:\s*[1-9]/d.test(css));
 
   let behaviorOk = true;
