@@ -14,7 +14,7 @@ main{max-width:900px;margin:0 auto;padding:28px 16px 56px}header{display:flex;fl
 .card p{color:var(--muted);font-size:12px;margin:5px 0 14px}.switch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:10px}
 .switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--line);border-radius:10px;padding:12px 13px;cursor:pointer}.switch-row strong{display:block}.switch-row small{display:block;color:var(--muted);font-size:11px}
 .switch-row input{accent-color:var(--accent);width:18px;height:18px;flex:none;cursor:pointer}
-label.field{display:block;font-weight:600;margin:14px 0 5px}select,input[type=number]{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:250px;max-width:100%}input[type=number]{width:140px;min-width:0}
+label.field{display:block;font-weight:600;margin:14px 0 5px}select,input[type=number],input[type=text],input[type=url]{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:250px;max-width:100%}input[type=number]{width:140px;min-width:0}
 .grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}.code-box{border:1px solid var(--line);border-radius:9px;background:var(--soft);padding:11px 12px;margin:8px 0;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}button{font:inherit;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:#fff;cursor:pointer}button:hover{filter:brightness(1.06)}button.secondary{background:transparent;color:var(--accent)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0 0;font:12px/1.55 ui-monospace,Consolas,monospace}
@@ -46,6 +46,17 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     <label class="switch-row" for="ambientClick"><span><strong>环境点击流</strong><small>读取环境中的鼠标点击</small></span><input id="ambientClick" data-setting="ambientClick" type="checkbox"></label>
     <label class="switch-row" for="overlayCaptureVisible"><span><strong>覆盖层截图可见</strong><small>默认关闭；开启后截图/录屏可见覆盖层（热生效，关闭时保持 WDA_EXCLUDEFROMCAPTURE）</small></span><input id="overlayCaptureVisible" data-setting="overlayCaptureVisible" type="checkbox"></label>
   </div>
+</section>
+
+<section class="card" aria-labelledby="bridge-heading">
+  <h2 id="bridge-heading">Web MV3 桥接与 Spatial Ink opt-in</h2>
+  <p>本地持久化；Web MV3 地址只接受 loopback；Spatial Ink 开关仅透传 #428/#434 opt-in 状态，不切换默认 TSF 路径。</p>
+  <div class="switch-list">
+    <label class="switch-row" for="spatialInkEditFocusProxy"><span><strong>Spatial Ink EDIT focus-proxy</strong><small>默认关闭；持久化 opt-in 状态。实际启用仍取决于启动环境 NEWTYPE_TSF_FOCUS_PROXY / NEWTYPE_TSF_FOCUS_PROXY_BARE。</small></span><input id="spatialInkEditFocusProxy" data-setting="spatialInkEditFocusProxy" type="checkbox"></label>
+  </div>
+  <label class="field" for="webMv3BridgeUrl">Web MV3 loopback WebSocket URL</label>
+  <input id="webMv3BridgeUrl" data-setting="webMv3BridgeUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="ws://127.0.0.1:39273/bridge">
+  <p class="hint">留空禁用；仅接受 <code>ws://127.0.0.1:端口</code>、<code>ws://localhost:端口</code>、<code>ws://[::1]:端口</code>（可带路径）。非 loopback 或非法 URL 将被 fail-closed 拒绝。</p>
 </section>
 
 <section class="card" aria-labelledby="access-heading">
@@ -101,7 +112,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
 <script>
 (function () {
   'use strict';
-  var BOOLS = ['gazeEnabled', 'gazeSidecarEnabled', 'reflexInkEnabled', 'ambientTyping', 'ambientMouse', 'ambientClick', 'overlayCaptureVisible'];
+  var BOOLS = ['gazeEnabled', 'gazeSidecarEnabled', 'reflexInkEnabled', 'ambientTyping', 'ambientMouse', 'ambientClick', 'overlayCaptureVisible', 'spatialInkEditFocusProxy'];
   var state = { settings: null, mcp: null, mcpPort: null };
   var chain = Promise.resolve();
   function $(id) { return document.getElementById(id); }
@@ -128,6 +139,12 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     });
     var perm = $('permissionMode');
     perm.disabled = cli.includes('permissionMode') || env.includes('permissionMode');
+    var urlEl = $('webMv3BridgeUrl');
+    var urlLocked = cli.includes('webMv3BridgeUrl') || env.includes('webMv3BridgeUrl');
+    if (urlEl) {
+      urlEl.disabled = urlLocked;
+      urlEl.title = urlLocked ? '已由 ' + (cli.includes('webMv3BridgeUrl') ? 'CLI' : '环境变量') + ' 锁定' : 'source: ' + ((data.sources || {})['webMv3BridgeUrl'] || 'default');
+    }
     $('env-note').textContent = '锁定状态 / locked：CLI locked=' + (cli.length ? cli.join(', ') : '无')
       + ' · 环境变量 / env locked=' + (env.length ? env.join(', ') : '无');
   }
@@ -150,9 +167,23 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
   function renderSettings(s, mcpPort) {
     if (!s) return;
     BOOLS.forEach(function (k) { var el = $(k); if (el) el.checked = s[k] === true; });
+    $('webMv3BridgeUrl').value = typeof s.webMv3BridgeUrl === 'string' ? s.webMv3BridgeUrl : '';
     $('permissionMode').value = s.permissionMode;
     state.mcpPort = mcpPort;
     if (typeof mcpPort === 'number') $('mcpPort').value = String(mcpPort);
+  }
+  function isAllowedBridgeUrl(value) {
+    var text = String(value || '').trim();
+    if (!text) return true;
+    if (text.length > 512) return false;
+    try {
+      var u = new URL(text);
+      if (u.protocol !== 'ws:' || u.username || u.password) return false;
+      var port = Number(u.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+      var host = u.hostname.toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    } catch (_e) { return false; }
   }
   async function loadSettings() {
     try {
@@ -205,6 +236,16 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       return;
     }
     queueSave({ mcpPort: value });
+  });
+  $('webMv3BridgeUrl').addEventListener('change', function () {
+    var value = String(this.value || '').trim();
+    if (!isAllowedBridgeUrl(value)) {
+      setSave('Web MV3 bridge URL 必须是 loopback ws:// 地址（显式端口），或留空禁用', 'err');
+      this.value = state.settings && typeof state.settings.webMv3BridgeUrl === 'string' ? state.settings.webMv3BridgeUrl : '';
+      return;
+    }
+    this.value = value;
+    queueSave({ webMv3BridgeUrl: value });
   });
   async function copyText(text, okMessage) {
     try {
