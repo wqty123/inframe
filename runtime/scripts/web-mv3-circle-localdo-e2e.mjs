@@ -115,6 +115,11 @@ function fixtureHtml() {
     'window.__ntLocalDoReady = true;',
     '</script>',
     '<script type="module">',
+    "import { createDynamicReflowController } from '/__runtime__/web-mv3/dynamic-reflow.js';",
+    'window.__ntCreateDynamicReflowController = createDynamicReflowController;',
+    'window.__ntDynamicReflowReady = true;',
+    '</script>',
+    '<script type="module">',
     "import defaultCatalog from '/__l1-host__/components/index.mjs';",
     'window.__ntL1Catalog = defaultCatalog;',
     'window.__ntL1CatalogReady = true;',
@@ -771,7 +776,7 @@ async function main() {
     check(snapshot.url === pageUrl, 'snapshot url mismatch: ' + snapshot.url);
     check(snapshot.title === 'Newtype MV3 Circle-to-Ask E2E', 'snapshot title mismatch: ' + snapshot.title);
 
-    await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && window.__ntCircleReady === true')) === true,
+    await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && window.__ntCircleReady === true && window.__ntDynamicReflowReady === true')) === true,
       args.timeoutMs, 'page localDo overlay module and circle canvas ready');
 
     const targetBlock = snapshot.blocks.find((b) => b.selector === '#nt-circle-target');
@@ -1275,6 +1280,85 @@ async function main() {
       residualNodes: await evaluate('document.querySelectorAll("[data-newtype-web-mv3-overlay]").length'),
     };
 
+    // #374: Scenario E/F dynamic reflow with paragraphs, image, sidebar and real resize/mutation.
+    const reflowSceneSetup = JSON.parse(await evaluate("(() => {\n  document.body.innerHTML = \"<style id=\\\"reflow-scene-style\\\">\\n  #reflow-scene{position:absolute;left:0;top:0;width:100vw;height:100vh;margin:0;}\\n  #reflow-scene .rf-block{position:absolute;box-sizing:border-box;margin:0;padding:4px;border:0;overflow:hidden;font:14px/20px Arial,sans-serif;color:#111;background:#f1f5f9;}\\n  #rf-lead{left:40px;top:30px;width:300px;height:70px;}\\n  #rf-anchor{left:160px;top:160px;width:340px;height:80px;background:#e0f2fe;}\\n  #rf-p2{left:40px;top:260px;width:100px;height:50px;}\\n  #rf-p3{left:40px;top:330px;width:100px;height:40px;}\\n  #rf-image{position:absolute;left:560px;top:160px;width:240px;height:150px;display:block;margin:0;padding:0;border:0;background:#dbeafe;}\\n  #rf-sidebar{left:560px;top:330px;width:240px;height:180px;background:#f8fafc;}\\n  #rf-focus{position:absolute;left:40px;top:430px;width:250px;height:28px;box-sizing:border-box;margin:0;}\\n  #rf-commentary{position:absolute;left:0;top:0;width:260px;height:30px;box-sizing:border-box;margin:0;padding:0;border:0;border-bottom:1px solid currentColor;border-radius:0;box-shadow:none;background:transparent;outline:0;outline-width:0;font:13px/18px Arial,sans-serif;color:#111;white-space:nowrap;overflow:hidden;pointer-events:none;z-index:2147483645;}\\n  @media (max-width: 1000px) { #rf-lead {left:50px;top:112px;width:400px;height:36px;} }\\n</style>\\n<section id=\\\"reflow-scene\\\" aria-label=\\\"Dynamic reflow mixed layout\\\">\\n  <p id=\\\"rf-lead\\\" data-reflow-obstacle class=\\\"rf-block\\\">Lead paragraph in the mixed editorial layout.</p>\\n  <p id=\\\"rf-anchor\\\" class=\\\"rf-block\\\">Anchor paragraph selected for floating commentary. It must never be covered after resize or content mutation.</p>\\n  <p id=\\\"rf-p2\\\" data-reflow-obstacle class=\\\"rf-block\\\">Secondary paragraph text.</p>\\n  <p id=\\\"rf-p3\\\" data-reflow-obstacle class=\\\"rf-block\\\">Third paragraph text.</p>\\n  <img id=\\\"rf-image\\\" data-reflow-obstacle alt=\\\"Layout diagram\\\" width=\\\"240\\\" height=\\\"150\\\">\\n  <aside id=\\\"rf-sidebar\\\" data-reflow-obstacle class=\\\"rf-block\\\">Sidebar text and related links.</aside>\\n  <input id=\\\"rf-focus\\\" data-reflow-obstacle value=\\\"reflow focus probe\\\">\\n  <div id=\\\"rf-commentary\\\">Reflow commentary stays clear of content.</div>\\n</section>\";\n  window.scrollTo(0, 0);\n  const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };\n  window.__ntReflowReadLayout = () => ({\n    viewport: { width: window.innerWidth, height: window.innerHeight },\n    anchor: rectOf(document.getElementById('rf-anchor')),\n    obstacles: Array.from(document.querySelectorAll('#reflow-scene [data-reflow-obstacle]')).map((el, i) => ({ id: el.id || ('reflow-obstacle-' + i), kind: el.tagName.toLowerCase(), rect: rectOf(el) })),\n  });\n  const note = document.getElementById('rf-commentary'); if (note.parentElement && note.parentElement.id === 'reflow-scene') document.body.appendChild(note);\n  const focus = document.getElementById('rf-focus');\n  focus.focus({ preventScroll: true });\n  focus.setSelectionRange(2, 5);\n  const controller = window.__ntCreateDynamicReflowController({\n    config: { size: { width: 260, height: 30 }, preferredEdges: ['top', 'right', 'left', 'bottom'], gap: 8 },\n    readLayout: window.__ntReflowReadLayout,\n    apply: (update) => {\n      note.style.left = update.rect.x + 'px';\n      note.style.top = update.rect.y + 'px';\n      note.style.width = update.rect.width + 'px';\n      note.style.height = update.rect.height + 'px';\n    },\n    window, document,\n    mutationObserver: MutationObserver,\n    mutationRoot: document.getElementById('reflow-scene'),\n  });\n  window.__ntReflowController = controller;\n  window.__ntReflowNote = note;\n  const initial = controller.start();\n  return JSON.stringify({ initial, stats: controller.stats(), layout: window.__ntReflowReadLayout() });\n})()"));
+    check(reflowSceneSetup && reflowSceneSetup.initial, 'dynamic reflow scene did not initialise');
+    const reflowInitial = reflowSceneSetup.initial;
+    assert.equal(reflowInitial.protocol, 'newtype.web-mv3.dynamic-reflow.v1');
+    assert.equal(reflowInitial.reason, 'initial');
+    assert.equal(reflowInitial.eventToReflowMs, null);
+    assert.equal(reflowInitial.placement.ok, true);
+    assert.equal(reflowInitial.placement.overlapArea, 0);
+    assert.deepEqual(reflowInitial.rect, { x: 200, y: 122, width: 260, height: 30 });
+    assert.equal(reflowInitial.placement.edge, 'top');
+    assert.equal(reflowSceneSetup.stats.updateCount, 1);
+    assert.equal(reflowSceneSetup.layout.obstacles.length, 6);
+    assert.equal(reflowSceneSetup.layout.viewport.width, 1254);
+    assert.equal(reflowSceneSetup.layout.viewport.height, 707);
+    for (const obstacle of reflowSceneSetup.layout.obstacles) assert.equal(occlusionOverlapArea(reflowInitial.rect, obstacle.rect), 0, 'initial reflow overlaps ' + obstacle.id);
+    assert.equal(occlusionOverlapArea(reflowInitial.rect, reflowSceneSetup.layout.anchor), 0);
+    let reflowFocus = JSON.parse(await evaluate('JSON.stringify({ activeId: document.activeElement && document.activeElement.id, start: document.getElementById("rf-focus").selectionStart, end: document.getElementById("rf-focus").selectionEnd })'));
+    assert.equal(reflowFocus.activeId, 'rf-focus');
+    assert.equal(reflowFocus.start, 2);
+    assert.equal(reflowFocus.end, 5);
+
+    // Real viewport resize: the media query moves the lead paragraph to block the old top slot.
+    await pageCdp.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
+    await waitFor(async () => (await evaluate('window.__ntReflowController ? window.__ntReflowController.stats().updateCount : -1')) >= 2, 5000, 'resize dynamic reflow');
+    const reflowAfterResize = JSON.parse(await evaluate('JSON.stringify({ stats: window.__ntReflowController.stats(), layout: window.__ntReflowReadLayout(), note: (() => { const r = window.__ntReflowNote.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })() })'));
+    assert.equal(reflowAfterResize.layout.viewport.width, 900);
+    assert.equal(reflowAfterResize.layout.viewport.height, 600);
+    assert.equal(reflowAfterResize.stats.updateCount, 2);
+    assert.equal(reflowAfterResize.stats.lastReason, 'resize');
+    assert.equal(reflowAfterResize.stats.lastUpdate.placement.ok, true);
+    assert.equal(reflowAfterResize.stats.lastUpdate.placement.overlapArea, 0);
+    assert.equal(reflowAfterResize.stats.lastUpdate.moved, true);
+    assert.deepEqual(reflowAfterResize.stats.lastUpdate.rect, { x: 200, y: 248, width: 260, height: 30 });
+    assert.equal(reflowAfterResize.stats.lastUpdate.placement.edge, 'bottom');
+    assert.ok(reflowAfterResize.stats.lastUpdate.eventToReflowMs >= 0 && reflowAfterResize.stats.lastUpdate.eventToReflowMs <= 16.7, 'resize reflow latency: ' + JSON.stringify(reflowAfterResize.stats.lastUpdate));
+    assert.equal(reflowAfterResize.stats.lastUpdate.withinFrame, true);
+    for (const obstacle of reflowAfterResize.layout.obstacles) assert.equal(occlusionOverlapArea(reflowAfterResize.stats.lastUpdate.rect, obstacle.rect), 0, 'resize reflow overlaps ' + obstacle.id);
+    assert.equal(occlusionOverlapArea(reflowAfterResize.stats.lastUpdate.rect, reflowAfterResize.layout.anchor), 0);
+    assert.ok(Math.abs(reflowAfterResize.note.width - 260) < 0.01 && Math.abs(reflowAfterResize.note.height - 30) < 0.01);
+    assert.ok(Math.abs(reflowAfterResize.note.x - reflowAfterResize.stats.lastUpdate.rect.x) < 0.01 && Math.abs(reflowAfterResize.note.y - reflowAfterResize.stats.lastUpdate.rect.y) < 0.01);
+    reflowFocus = JSON.parse(await evaluate('JSON.stringify({ activeId: document.activeElement && document.activeElement.id, start: document.getElementById("rf-focus").selectionStart, end: document.getElementById("rf-focus").selectionEnd })'));
+    assert.equal(reflowFocus.activeId, 'rf-focus');
+    assert.equal(reflowFocus.start, 2);
+    assert.equal(reflowFocus.end, 5);
+
+    // Real DOM mutation: a dynamically loaded paragraph fills the previous bottom slot.
+    const loadedRaw = await evaluate('JSON.stringify((() => { const p = document.createElement("p"); p.id = "rf-loaded"; p.setAttribute("data-reflow-obstacle", "1"); p.className = "rf-block"; p.textContent = "Dynamically loaded paragraph fills the previous slot."; p.style.cssText = "position:absolute;left:180px;top:248px;width:300px;height:50px;box-sizing:border-box;margin:0;padding:4px;border:0;overflow:hidden;font:14px/20px Arial,sans-serif;color:#111;background:#fef3c7;"; document.getElementById("reflow-scene").appendChild(p); const r = p.getBoundingClientRect(); return { id: p.id, rect: { x: r.x, y: r.y, width: r.width, height: r.height } }; })())');
+    const loaded = JSON.parse(loadedRaw);
+    assert.equal(loaded.id, 'rf-loaded');
+    await waitFor(async () => (await evaluate('window.__ntReflowController ? window.__ntReflowController.stats().updateCount : -1')) >= 3, 5000, 'mutation dynamic reflow');
+    const reflowAfterMutation = JSON.parse(await evaluate('JSON.stringify({ stats: window.__ntReflowController.stats(), layout: window.__ntReflowReadLayout(), note: (() => { const r = window.__ntReflowNote.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })() })'));
+    assert.equal(reflowAfterMutation.layout.obstacles.length, 7);
+    assert.equal(reflowAfterMutation.stats.updateCount, 3);
+    assert.equal(reflowAfterMutation.stats.lastReason, 'mutation');
+    assert.equal(reflowAfterMutation.stats.lastUpdate.placement.ok, true);
+    assert.equal(reflowAfterMutation.stats.lastUpdate.placement.overlapArea, 0);
+    assert.equal(reflowAfterMutation.stats.lastUpdate.moved, true);
+    assert.ok(reflowAfterMutation.stats.lastUpdate.eventToReflowMs >= 0 && reflowAfterMutation.stats.lastUpdate.eventToReflowMs <= 16.7, 'mutation reflow latency: ' + JSON.stringify(reflowAfterMutation.stats.lastUpdate));
+    assert.equal(reflowAfterMutation.stats.lastUpdate.withinFrame, true);
+    assert.ok(reflowAfterMutation.stats.lastUpdate.rect.x >= 0 && reflowAfterMutation.stats.lastUpdate.rect.y >= 0 && reflowAfterMutation.stats.lastUpdate.rect.x + reflowAfterMutation.stats.lastUpdate.rect.width <= 900 && reflowAfterMutation.stats.lastUpdate.rect.y + reflowAfterMutation.stats.lastUpdate.rect.height <= 600, 'mutation reflow overflowed viewport');
+    for (const obstacle of reflowAfterMutation.layout.obstacles) assert.equal(occlusionOverlapArea(reflowAfterMutation.stats.lastUpdate.rect, obstacle.rect), 0, 'mutation reflow overlaps ' + obstacle.id);
+    assert.equal(occlusionOverlapArea(reflowAfterMutation.stats.lastUpdate.rect, reflowAfterMutation.layout.anchor), 0);
+    assert.ok(Math.abs(reflowAfterMutation.note.x - reflowAfterMutation.stats.lastUpdate.rect.x) < 0.01 && Math.abs(reflowAfterMutation.note.y - reflowAfterMutation.stats.lastUpdate.rect.y) < 0.01);
+    assert.notDeepEqual(reflowAfterMutation.stats.lastUpdate.rect, reflowAfterResize.stats.lastUpdate.rect);
+    reflowFocus = JSON.parse(await evaluate('JSON.stringify({ activeId: document.activeElement && document.activeElement.id, start: document.getElementById("rf-focus").selectionStart, end: document.getElementById("rf-focus").selectionEnd })'));
+    assert.equal(reflowFocus.activeId, 'rf-focus');
+    assert.equal(reflowFocus.start, 2);
+    assert.equal(reflowFocus.end, 5);
+    assert.equal(reflowAfterMutation.stats.lastUpdate.reason, 'mutation');
+    await evaluate('window.__ntReflowController.stop(); "stopped"');
+
+    const dynamicReflowSummary = {
+      protocol: reflowInitial.protocol,
+      initial: { reason: reflowInitial.reason, rect: reflowInitial.rect, placement: { ok: reflowInitial.placement.ok, strategy: reflowInitial.placement.strategy, edge: reflowInitial.placement.edge, overlapArea: reflowInitial.placement.overlapArea, candidatesEvaluated: reflowInitial.placement.candidatesEvaluated }, updateCount: reflowSceneSetup.stats.updateCount, obstacles: reflowSceneSetup.layout.obstacles.length, viewport: reflowSceneSetup.layout.viewport },
+      resize: { viewport: reflowAfterResize.layout.viewport, reason: reflowAfterResize.stats.lastReason, updateCount: reflowAfterResize.stats.updateCount, rect: reflowAfterResize.stats.lastUpdate.rect, previousRect: reflowAfterResize.stats.lastUpdate.previousRect, moved: reflowAfterResize.stats.lastUpdate.moved, edge: reflowAfterResize.stats.lastUpdate.placement.edge, overlapArea: reflowAfterResize.stats.lastUpdate.placement.overlapArea, eventToReflowMs: reflowAfterResize.stats.lastUpdate.eventToReflowMs, reflowMs: reflowAfterResize.stats.lastUpdate.reflowMs, withinFrame: reflowAfterResize.stats.lastUpdate.withinFrame, obstacles: reflowAfterResize.layout.obstacles.length, noteRect: reflowAfterResize.note },
+      mutation: { reason: reflowAfterMutation.stats.lastReason, updateCount: reflowAfterMutation.stats.updateCount, rect: reflowAfterMutation.stats.lastUpdate.rect, previousRect: reflowAfterMutation.stats.lastUpdate.previousRect, moved: reflowAfterMutation.stats.lastUpdate.moved, edge: reflowAfterMutation.stats.lastUpdate.placement.edge, strategy: reflowAfterMutation.stats.lastUpdate.placement.strategy, overlapArea: reflowAfterMutation.stats.lastUpdate.placement.overlapArea, eventToReflowMs: reflowAfterMutation.stats.lastUpdate.eventToReflowMs, reflowMs: reflowAfterMutation.stats.lastUpdate.reflowMs, withinFrame: reflowAfterMutation.stats.lastUpdate.withinFrame, obstacles: reflowAfterMutation.layout.obstacles.length, loaded, noteRect: reflowAfterMutation.note },
+    };
+
     summary = {
       ok: true,
       browser: browserPath,
@@ -1294,6 +1378,7 @@ async function main() {
       curve: { stepId: curveStep.stepId, targetObjectId: curveStep.targetObjectId, stepsAfterAppend: curveState.steps.length, morphStats: curveStats, probe: curveProbe, focusPreserved: curveProbe.activeId === 'e2e-focus' && curveProbe.selectionStart === 2 && curveProbe.selectionEnd === 5 },
       clear: { stats: clearStats, probe: cleared, focusPreserved: cleared.activeId === 'e2e-focus' && cleared.selectionStart === 2 && cleared.selectionEnd === 5 },
       zeroOcclusion: { protocol: placement.protocol, ok: placement.ok, strategy: placement.strategy, edge: placement.edge, preferredEdge: placement.preferredEdge, clamped: placement.clamped, fitsViewport: placement.fitsViewport, rect: placement.rect, overlapArea: placement.overlapArea, overlaps: placement.overlaps, candidatesEvaluated: placement.candidatesEvaluated, fallbackReason: placement.fallbackReason, chrome: placement.chrome, rendered: placementProbe, targetOverlapArea: occlusionOverlapArea(placementProbe.rect, targetBlock.rect), obstacleCount: snapshot.blocks.filter((b) => b.visible).length },
+      dynamicReflow: dynamicReflowSummary,
     };
     summary.staleCleanup = staleCleanup;
     summary.typeset = {
@@ -1339,6 +1424,7 @@ async function main() {
     console.log('localDo curve morph: ' + JSON.stringify(curveStats));
     console.log('localDo clear: ' + JSON.stringify({ stats: clearStats, probe: cleared }));
     console.log('zero-occlusion placement: ' + JSON.stringify(summary.zeroOcclusion));
+    console.log('dynamic reflow: ' + JSON.stringify(summary.dynamicReflow));
     console.log('stale cleanup: ' + JSON.stringify(summary.staleCleanup));
     console.log('extension id: ' + extensionId);
     console.log('bridge hello: ' + JSON.stringify(hello.json));
