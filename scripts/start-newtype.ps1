@@ -47,7 +47,7 @@ function Send-Layer1Shutdown {
   param([int]$TimeoutMs = 800)
   $client = $null; $writer = $null
   try {
-    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'inframe-layer1-v2', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+    $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'newtype-layer1-v2', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
     $client.Connect($TimeoutMs)
     $writer = New-Object System.IO.StreamWriter($client, [System.Text.UTF8Encoding]::new($false))
     $writer.AutoFlush = $true
@@ -153,7 +153,7 @@ if ($isDryRun) {
   Write-Output ("[dry-run] Start-Process hidden runtime: node `"$($paths.RuntimeEntry)`" --port $McpPort")
   Write-Output ("[dry-run] environment for runtime: INFRAME_SHUTDOWN_FILE=$($paths.ShutdownFile)")
   if ($layer1FocusProxyEnabled) { Write-Output '[dry-run] layer1 focus-proxy env: NEWTYPE_TSF_FOCUS_PROXY=1 NEWTYPE_TSF_FOCUS_PROXY_BARE=1' } else { Write-Output '[dry-run] layer1 focus-proxy env: disabled (remove both)' }
-  Write-Output ("[dry-run] Health wait <=${HealthTimeoutSec}s: named pipe inframe-layer1-v2 and GET $settingsUrl = 200")
+  Write-Output ("[dry-run] Health wait <=${HealthTimeoutSec}s: named pipe newtype-layer1-v2 and GET $settingsUrl = 200")
   Write-Output ('[dry-run] no process, PID file or log was created.')
   exit 0
 }

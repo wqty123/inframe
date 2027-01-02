@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import { Duplex } from 'node:stream';
+import { edgeVersionGateReason } from './browser-version-gate.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -418,7 +419,8 @@ async function main() {
       const versionInfo = await pageCdp.send('Browser.getVersion', {});
       if (versionInfo && typeof versionInfo.product === 'string') browserProduct = versionInfo.product;
     } catch { /* keep unknown */ }
-    assert(browserProduct.includes('Edg/159.'), 'real Edge 159 required, got browser product: ' + browserProduct);
+    const versionGateReason = edgeVersionGateReason(browserProduct);
+    assert.equal(versionGateReason, '', versionGateReason || 'supported Edge major gate passed');
     const evaluate = async (expression) => {
       const r = await pageCdp.send('Runtime.evaluate', { expression, returnByValue: true });
       if (r.exceptionDetails) throw new Error('page evaluation failed: ' + JSON.stringify(r.exceptionDetails));

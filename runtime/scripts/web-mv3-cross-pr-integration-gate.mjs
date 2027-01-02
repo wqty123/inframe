@@ -27,6 +27,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { edgeVersionGate } from './browser-version-gate.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -469,13 +470,13 @@ async function main() {
         protocol: dr.protocol, initial: drInit, resize: drResize, mutation: drMutation,
         resizeWithinFrame: withinFrame(drResize), mutationWithinFrame: withinFrame(drMutation),
       }));
-      // The merged circle-to-ask E2E (not modified here) asserts document.activeElement.id === 'rf-focus'
-      // and selectionStart/End === 2/5 after initial, real resize and real DOM mutation. Its success is
-      // required above; this dedicated gate keeps that focus/selection evidence explicit.
-      checks.push(check('dynamic-reflow-focus-selection', e2e.ok === true && drPass, {
-        e2eOk: e2e.ok === true, afterResize: 'asserted rf-focus selection 2..5 by merged E2E',
-        afterMutation: 'asserted rf-focus selection 2..5 by merged E2E',
-        expectedFocus: { activeId: 'rf-focus', selectionStart: 2, selectionEnd: 5 },
+      const focusMatches = (snapshot) => !!snapshot && snapshot.activeId === 'rf-focus'
+        && snapshot.selectionStart === 2 && snapshot.selectionEnd === 5;
+      const drFocus = dr.focus || {};
+      const drFocusPass = drPass && focusMatches(drFocus.initial) && focusMatches(drFocus.afterResize) && focusMatches(drFocus.afterMutation);
+      checks.push(check('dynamic-reflow-focus-selection', e2e.ok === true && drFocusPass, {
+        e2eOk: e2e.ok === true, initial: drFocus.initial || null, afterResize: drFocus.afterResize || null,
+        afterMutation: drFocus.afterMutation || null, expectedFocus: { activeId: 'rf-focus', selectionStart: 2, selectionEnd: 5 },
       }));
     } else {
       checks.push(check('circle-to-ask-integration', false, null));
@@ -613,7 +614,7 @@ async function main() {
     }
 
     const browser = benchmark && benchmark.browser;
-    const browserPass = !!browser && /^Edg\/159\./.test(browser.product || '') && browser.headless === true
+    const browserPass = !!browser && edgeVersionGate(browser.product || '') && browser.headless === true
       && e2e && e2e.browserVersion === browser.product;
     checks.push(check('real-edge-159-headless', browserPass, { benchmark: browser || null, e2eBrowserVersion: e2e && e2e.browserVersion }));
     const provenancePass = !!benchmark && benchmark.base === base && benchmark.head === head;
