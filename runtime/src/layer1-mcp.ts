@@ -468,6 +468,13 @@ export async function startLayer1McpRuntime(
         } catch (error) {
           console.warn(`[layer1-mcp] overlayCaptureVisible hot-apply failed (enabled=${enabled}); ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
         }
+      } else if (key === 'webMv3BridgeUrl') {
+        try {
+          await runtime.setWebMv3BridgeUrl(event.next.settings.webMv3BridgeUrl);
+          applied.push(key);
+        } catch (error) {
+          console.warn(`[layer1-mcp] webMv3BridgeUrl live-apply failed: ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
+        }
       } else if (key === 'permissionMode') {
         runtime.executor.setPermissionMode(event.next.settings.permissionMode);
         applied.push(key);
@@ -624,6 +631,7 @@ export async function startLayer1McpRuntime(
             },
             activeOverlays: runtime.overlay.activeCount(),
             activeOverlaysSampledAt: Date.now(),
+            webMv3Bridge: runtime.webMv3BridgeStatus(),
             recentSla: localSlaObservations.snapshot().slice(-8).map((observation) => ({
               tool: observation.tool,
               startedAt: observation.startedAt,
@@ -684,7 +692,7 @@ export async function startLayer1McpRuntime(
     get ambientDesktopLauncher() { return runtime.ambientDesktopLauncher; },
     developerAnnotationBuilder: runtime.developerAnnotationBuilder,
     localSlaObservations,
-    webMv3Bridge: runtime.webMv3Bridge,
+    get webMv3Bridge() { return runtime.webMv3Bridge; },
     get captureStreamSummary() {
       return connector.captureStreamSummary;
     },

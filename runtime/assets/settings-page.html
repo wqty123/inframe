@@ -57,6 +57,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
   <label class="field" for="webMv3BridgeUrl">Web MV3 loopback WebSocket URL</label>
   <input id="webMv3BridgeUrl" data-setting="webMv3BridgeUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="ws://127.0.0.1:39273/bridge">
   <p class="hint">留空禁用；仅接受 <code>ws://127.0.0.1:端口</code>、<code>ws://localhost:端口</code>、<code>ws://[::1]:端口</code>（可带路径）。非 loopback 或非法 URL 将被 fail-closed 拒绝。</p>
+  <p class="hint" id="web-mv3-bridge-status" role="status">运行态：—</p>
 </section>
 
 <section class="card" aria-labelledby="access-heading">
@@ -195,6 +196,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       renderMcp(d.mcp);
       renderLocks(d);
       renderNotes(d);
+      renderWebMv3BridgeStatus(d);
       setSave('设置已读取' + (d.loadStatus === 'invalid_fallback' ? '（已从不完整文件回退默认值）' : ''), 'ok');
     } catch (e) {
       setSave('读取失败：' + e.message, 'err');
@@ -211,6 +213,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
       renderMcp(d.mcp);
       renderLocks(d);
       renderNotes(d);
+      renderWebMv3BridgeStatus(d);
       var live = Array.isArray(d.appliedLive) ? d.appliedLive : [];
       var restart = Array.isArray(d.restartRequiredFields) ? d.restartRequiredFields : [];
       setSave('已保存' + (live.length ? ' · 已热生效：' + live.join(', ') : '') + (restart.length ? ' · 需重启：' + restart.join(', ') : ''), 'ok');
@@ -272,6 +275,17 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     if (!state.mcp) return;
     copyText(state.mcp.endpoint, '已复制 MCP endpoint 地址');
   });
+  function renderWebMv3BridgeStatus(d) {
+    var el = $('web-mv3-bridge-status'); if (!el) return;
+    var b = d && (d.webMv3Bridge || (d.status && d.status.webMv3Bridge));
+    if (!b) { el.textContent = '运行态：未启用（无监听）'; return; }
+    el.textContent = '运行态：' + (b.listening ? '监听中' : '未监听')
+      + ' · url=' + (b.url || '—')
+      + ' · activeConnections=' + b.activeConnections
+      + ' · snapshotCount=' + b.snapshotCount
+      + ' · deltaCount=' + b.deltaCount
+      + ' · lastError=' + (b.lastError || '无');
+  }
   function renderStatus(d) {
     var status = d.status || {};
     var daemon = status.daemon || {};
@@ -291,6 +305,7 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
     renderMcp(d.mcp);
     renderNotes(d);
     renderLocks(d);
+    renderWebMv3BridgeStatus(d);
   }
   async function refreshStatus() {
     if (document.hidden) return;

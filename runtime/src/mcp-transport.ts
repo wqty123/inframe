@@ -3216,6 +3216,7 @@ export async function startNewtypeMcpHttpServer(
       },
       activeOverlays: runtime.overlay.activeCount(),
       activeOverlaysSampledAt: Date.now(),
+      webMv3Bridge: runtime.webMv3BridgeStatus(),
       recentSla: [],
     };
   });

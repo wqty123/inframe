@@ -940,6 +940,19 @@ export interface NewtypeRuntimeOptions {
 /** #342: valid layout seed for the optional loopback listener when the host has not supplied window geometry yet. */
 export const DEFAULT_WEB_MV3_BRIDGE_LAYOUT: WebNodeProjectionLayout = Object.freeze({ hwnd: 0, clientWidth: 1280, clientHeight: 720 });
 
+/** #342: read-only live status passed to the settings page status API. */
+export interface WebMv3BridgeRuntimeStatus {
+  readonly configuredUrl: string;
+  readonly listening: boolean;
+  readonly host: string | null;
+  readonly port: number | null;
+  readonly url: string | null;
+  readonly activeConnections: number;
+  readonly snapshotCount: number;
+  readonly deltaCount: number;
+  readonly lastError: string | null;
+}
+
 export interface ObserveDigestProbe {
   readonly onDigest?: (field: ObserveFieldName) => void;
   readonly onCanonicalValue?: (field: ObserveFieldName) => void;
@@ -1034,8 +1047,9 @@ export class NewtypeRuntime {
   readonly wallpaperInpainting: WallpaperInpaintCoordinator | null;
   /** #342: settings-driven optional web-mv3 loopback listener; null while stopped/disabled. */
   private webMv3BridgeValue: WebMv3LoopbackBridge | null = null;
-  private readonly webMv3BridgeUrl: string;
+  private webMv3BridgeUrl: string;
   private readonly webMv3BridgeLayout: WebNodeProjectionLayout;
+  private webMv3BridgeLastError: string | null = null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -1684,6 +1698,22 @@ export class NewtypeRuntime {
     return this.webMv3BridgeValue;
   }
 
+  /** #342: live listener stats for the settings page; disabled means listening:false and null URL. */
+  webMv3BridgeStatus(): WebMv3BridgeRuntimeStatus {
+    const stats = this.webMv3BridgeValue?.stats() ?? null;
+    return {
+      configuredUrl: this.webMv3BridgeUrl,
+      listening: stats?.listening === true,
+      host: stats?.host ?? null,
+      port: stats?.port ?? null,
+      url: stats?.url ?? null,
+      activeConnections: stats?.activeConnections ?? 0,
+      snapshotCount: stats?.snapshotCount ?? 0,
+      deltaCount: stats?.deltaCount ?? 0,
+      lastError: stats?.lastError ?? this.webMv3BridgeLastError,
+    };
+  }
+
   private async startConfiguredWebMv3Bridge(): Promise<void> {
     if (this.webMv3BridgeValue !== null) return;
     const raw = this.webMv3BridgeUrl;
@@ -1700,8 +1730,10 @@ export class NewtypeRuntime {
     this.webMv3BridgeValue = bridge;
     try {
       await bridge.start();
+      this.webMv3BridgeLastError = null;
     } catch (error) {
       this.webMv3BridgeValue = null;
+      this.webMv3BridgeLastError = error instanceof Error ? error.message : String(error);
       try { await bridge.stop(); } catch { /* preserve the bind/start error */ }
       throw error;
     }
@@ -1712,6 +1744,29 @@ export class NewtypeRuntime {
     if (bridge === null) return;
     this.webMv3BridgeValue = null;
     await bridge.stop();
+  }
+
+  /**
+   * #342: apply a live settings change to the optional listener. Empty or invalid
+   * values stop the listener (fail closed); a different valid loopback URL stops
+   * the old listener and starts a fresh one on the new host/port/path. Bind errors
+   * propagate to the caller and are also retained as lastError for the status API.
+   */
+  async setWebMv3BridgeUrl(value: unknown): Promise<WebMv3BridgeRuntimeStatus> {
+    const next = typeof value === 'string' ? value.trim() : '';
+    if (next.length === 0 || !isLoopbackWebMv3BridgeUrl(next)) {
+      await this.stopConfiguredWebMv3Bridge();
+      this.webMv3BridgeUrl = '';
+      this.webMv3BridgeLastError = null;
+      return this.webMv3BridgeStatus();
+    }
+    if (next === this.webMv3BridgeUrl && this.webMv3BridgeValue !== null) {
+      return this.webMv3BridgeStatus();
+    }
+    await this.stopConfiguredWebMv3Bridge();
+    this.webMv3BridgeUrl = next;
+    await this.startConfiguredWebMv3Bridge();
+    return this.webMv3BridgeStatus();
   }
 
   async start(): Promise<void> {
