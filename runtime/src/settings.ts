@@ -81,7 +81,7 @@ export interface NewtypeWritableSettings {
   readonly permissionMode: NewtypePermissionMode;
   /** Empty disables; non-empty must be a strict loopback ws:// URL. */
   readonly webMv3BridgeUrl: string;
-  /** Opt-in status for #428/#434 Spatial Ink EDIT focus-proxy; default false. */
+  /** Default-enabled (2027-01-03 d0f6668 promotion) Spatial Ink EDIT focus-proxy; explicit false is the opt-out. */
   readonly spatialInkEditFocusProxy: boolean;
 }
 
@@ -101,7 +101,7 @@ export const DEFAULT_NEWTYPE_SETTINGS: NewtypeWritableSettings = Object.freeze({
   overlayCaptureVisible: false,
   permissionMode: 'confirm_writes' as const,
   webMv3BridgeUrl: '',
-  spatialInkEditFocusProxy: false,
+  spatialInkEditFocusProxy: true,
 });
 
 export interface NewtypeSettingsSnapshot {
@@ -195,9 +195,9 @@ const persistedSettingsSchema = z.object({
   // Optional for backward compatibility with existing settings files; default false.
   overlayCaptureVisible: z.boolean().default(false),
   permissionMode: permissionModeSchema,
-  // Optional for backward compatibility with existing settings files; default disabled / false.
+  // Optional for backward compatibility with existing settings files; default enabled after the d0f6668 promotion. Explicit false opts out.
   webMv3BridgeUrl: webMv3BridgeUrlSchema.default(''),
-  spatialInkEditFocusProxy: z.boolean().default(false),
+  spatialInkEditFocusProxy: z.boolean().default(true),
   // Optional to keep existing settings files readable; newly written files include it.
   mcpPort: z.number().int().min(1).max(65535).optional(),
 }).strict();

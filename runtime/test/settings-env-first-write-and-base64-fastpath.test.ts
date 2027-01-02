@@ -77,7 +77,7 @@ test('first write with envPriority=default preserves unrelated env defaults and 
       overlayCaptureVisible: false,
       permissionMode: 'read_only',
       webMv3BridgeUrl: '',
-      spatialInkEditFocusProxy: false,
+      spatialInkEditFocusProxy: true,
     });
     assert.deepEqual(updated.restartRequiredFields, ['ambientTyping'],
       'untouched env-derived defaults must not become restartRequired');

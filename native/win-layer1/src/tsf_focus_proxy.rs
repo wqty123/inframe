@@ -1,5 +1,7 @@
 //! Invisible transient focus-proxy Win32 EDIT for Spatial Ink Chinese IME.
-//! Opt-in only via NEWTYPE_TSF_FOCUS_PROXY; never enabled by default.
+//! After the d0f6668 default promotion the launcher projects persisted
+//! spatialInkEditFocusProxy=true to NEWTYPE_TSF_FOCUS_PROXY=1; explicit false
+//! clears the env and leaves the legacy path in charge.
 
 #![cfg(windows)]
 

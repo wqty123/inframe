@@ -52,17 +52,17 @@ function repoRoot(): string {
   }
 }
 
-test('#342 persisted setting is authoritative: false/default clears inherited focus-proxy env (fail closed)', () => {
+test('#342 persisted setting is authoritative: default true injects; explicit false clears inherited focus-proxy env', () => {
   const dir = mkdtempSync(join(tmpdir(), 'newtype-launch-env-'));
   const write = (spatialInkEditFocusProxy: boolean) => writeFileSync(join(dir, 'settings.json'), JSON.stringify({
     version: NEWTYPE_SETTINGS_VERSION, ...DEFAULT_NEWTYPE_SETTINGS, spatialInkEditFocusProxy,
   }));
   try {
     const inherited: NodeJS.ProcessEnv = { NEWTYPE_DATA_DIR: dir, NEWTYPE_TSF_FOCUS_PROXY: '1', NEWTYPE_TSF_FOCUS_PROXY_BARE: '1' };
-    assert.equal(readSpatialInkEditFocusProxySetting(inherited), false, 'missing file defaults false even with inherited flags');
-    const off0 = buildNativeLayer1SpawnEnvFromSettings(inherited);
-    assert.equal(Object.hasOwn(off0, 'NEWTYPE_TSF_FOCUS_PROXY'), false);
-    assert.equal(Object.hasOwn(off0, 'NEWTYPE_TSF_FOCUS_PROXY_BARE'), false);
+    assert.equal(readSpatialInkEditFocusProxySetting(inherited), true, 'missing file uses the default-enabled setting');
+    const defaultOn = buildNativeLayer1SpawnEnvFromSettings(inherited);
+    assert.equal(defaultOn.NEWTYPE_TSF_FOCUS_PROXY, '1');
+    assert.equal(defaultOn.NEWTYPE_TSF_FOCUS_PROXY_BARE, '1');
     write(false);
     assert.equal(readSpatialInkEditFocusProxySetting(inherited), false);
     const off = buildNativeLayer1SpawnEnvFromSettings(inherited);
@@ -89,7 +89,7 @@ test('#342 persisted setting true injects both flags =1 even when inherited valu
   }
 });
 
-test('#342 launcher probe CLI resolves the persisted setting and ignores inherited opt-in from another cwd', () => {
+test('#342 launcher probe CLI reads the persisted setting and ignores inherited opt-in from another cwd', () => {
   const dir = mkdtempSync(join(tmpdir(), 'newtype-launch-env-cli-'));
   const probe = join(repoRoot(), 'runtime', 'scripts', 'native-layer1-launch-env.mjs');
   const clean: NodeJS.ProcessEnv = { ...process.env, NEWTYPE_DATA_DIR: dir };
@@ -97,9 +97,15 @@ test('#342 launcher probe CLI resolves the persisted setting and ignores inherit
   delete clean.NEWTYPE_TSF_FOCUS_PROXY_BARE;
   try {
     const inherited = { ...clean, NEWTYPE_TSF_FOCUS_PROXY: '1', NEWTYPE_TSF_FOCUS_PROXY_BARE: '1' };
+    const defaultOn = spawnSync(process.execPath, [probe], { cwd: tmpdir(), env: inherited, encoding: 'utf8' });
+    assert.equal(defaultOn.status, 0, defaultOn.stderr);
+    assert.equal(defaultOn.stdout.trim(), '1', 'missing file uses the default-enabled setting');
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+      version: NEWTYPE_SETTINGS_VERSION, ...DEFAULT_NEWTYPE_SETTINGS, spatialInkEditFocusProxy: false,
+    }));
     const off = spawnSync(process.execPath, [probe], { cwd: tmpdir(), env: inherited, encoding: 'utf8' });
     assert.equal(off.status, 0, off.stderr);
-    assert.equal(off.stdout.trim(), '0', 'default/false must not be enabled by inherited env');
+    assert.equal(off.stdout.trim(), '0', 'explicit false must not be enabled by inherited env');
     writeFileSync(join(dir, 'settings.json'), JSON.stringify({
       version: NEWTYPE_SETTINGS_VERSION, ...DEFAULT_NEWTYPE_SETTINGS, spatialInkEditFocusProxy: true,
     }));

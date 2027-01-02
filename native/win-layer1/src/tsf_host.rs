@@ -250,9 +250,9 @@ fn service_overlay_thread_with_switch(overlay_hwnd: isize, enabled: bool) {
     }
     let deactivate_pending = HOST_DEACTIVATE_PENDING.swap(false, Ordering::AcqRel);
     let ink_active = crate::spatial_ink::ink_active();
-    // Diagnostic/simple path: no ITfThreadMgr activation at all. This isolates
-    // whether an active TSF host on this thread blocks a stock EDIT's own IME
-    // input, and is useful before candidate-evidence support is wired.
+    // Stock-EDIT serial path: no ITfThreadMgr activation at all (activating the
+    // TSF host on this thread blocks the stock EDIT's own IME input). Selected
+    // by the launcher alongside NEWTYPE_TSF_FOCUS_PROXY after default promotion.
     if crate::tsf_focus_proxy::enabled()
         && std::env::var_os("NEWTYPE_TSF_FOCUS_PROXY_BARE").is_some()
     {

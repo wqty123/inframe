@@ -41,9 +41,9 @@ function legacySettingsFileWithoutNewFields() {
   return { version: 1, ...legacy };
 }
 
-test('settings: bridge URL validator and focus-proxy default are strict and fail closed', () => {
+test('settings: bridge URL validator is strict and focus-proxy is default-enabled', () => {
   assert.equal(DEFAULT_NEWTYPE_SETTINGS.webMv3BridgeUrl, '');
-  assert.equal(DEFAULT_NEWTYPE_SETTINGS.spatialInkEditFocusProxy, false);
+  assert.equal(DEFAULT_NEWTYPE_SETTINGS.spatialInkEditFocusProxy, true);
   assert.equal(isValidWebMv3BridgeUrlSetting(''), true, 'empty disables the bridge');
   assert.equal(isValidWebMv3BridgeUrlSetting('   '), true);
   for (const url of VALID_BRIDGE_URLS) {
@@ -57,22 +57,22 @@ test('settings: bridge URL validator and focus-proxy default are strict and fail
   }
 });
 
-test('settings: old files without the new fields still load with disabled/null defaults', () => {
+test('settings: old files without the new fields load with default-enabled focus proxy and empty bridge URL', () => {
   const dir = tempDir(); const filePath = join(dir, 'settings.json');
   try {
     writeFileSync(filePath, JSON.stringify(legacySettingsFileWithoutNewFields()), 'utf8');
     const store = new NewtypeSettingsStore({ filePath, env: {} });
     assert.equal(store.snapshot().loadStatus, 'loaded');
     assert.equal(store.snapshot().settings.webMv3BridgeUrl, '');
-    assert.equal(store.snapshot().settings.spatialInkEditFocusProxy, false);
+    assert.equal(store.snapshot().settings.spatialInkEditFocusProxy, true);
     assert.equal(store.snapshot().persisted.webMv3BridgeUrl, '');
-    assert.equal(store.snapshot().persisted.spatialInkEditFocusProxy, false);
+    assert.equal(store.snapshot().persisted.spatialInkEditFocusProxy, true);
 
     writeFileSync(filePath, JSON.stringify({ ...legacySettingsFileWithoutNewFields(), webMv3BridgeUrl: 'ws://192.168.1.5:39273' }), 'utf8');
     const rejected = new NewtypeSettingsStore({ filePath, env: {} });
     assert.equal(rejected.snapshot().loadStatus, 'invalid_fallback', 'persisted non-loopback URL must fail closed');
     assert.equal(rejected.snapshot().settings.webMv3BridgeUrl, '');
-    assert.equal(rejected.snapshot().settings.spatialInkEditFocusProxy, false);
+    assert.equal(rejected.snapshot().settings.spatialInkEditFocusProxy, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -142,7 +142,7 @@ test('settings HTTP integration: visible controls + invalid URL 400 fail-closed 
     assert.ok(html.includes('spatialInkEditFocusProxy') && html.includes('webMv3BridgeUrl'));
     const initial = await (await fetch(server.url + '/api/settings')).json();
     assert.equal(initial.settings.webMv3BridgeUrl, '');
-    assert.equal(initial.settings.spatialInkEditFocusProxy, false);
+    assert.equal(initial.settings.spatialInkEditFocusProxy, true);
     const invalidRes = await fetch(server.url + '/api/settings', {
       method: 'POST', headers: { 'content-type': 'application/json', origin: server.url },
       body: JSON.stringify({ webMv3BridgeUrl: 'ws://evil.example:39273/bridge' }),

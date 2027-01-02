@@ -49,10 +49,10 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}.muted{color:var(--mute
 </section>
 
 <section class="card" aria-labelledby="bridge-heading">
-  <h2 id="bridge-heading">Web MV3 桥接与 Spatial Ink opt-in</h2>
-  <p>本地持久化；Web MV3 地址只接受 loopback；Spatial Ink 开关仅透传 #428/#434 opt-in 状态，不切换默认 TSF 路径。</p>
+  <h2 id="bridge-heading">Web MV3 桥接与 Spatial Ink EDIT focus-proxy</h2>
+  <p>本地持久化；Web MV3 地址只接受 loopback；Spatial Ink EDIT focus-proxy 默认开启，取消勾选即显式关闭。</p>
   <div class="switch-list">
-    <label class="switch-row" for="spatialInkEditFocusProxy"><span><strong>Spatial Ink EDIT focus-proxy</strong><small>默认关闭；持久化 opt-in 状态。实际启用仍取决于启动环境 NEWTYPE_TSF_FOCUS_PROXY / NEWTYPE_TSF_FOCUS_PROXY_BARE。</small></span><input id="spatialInkEditFocusProxy" data-setting="spatialInkEditFocusProxy" type="checkbox"></label>
+    <label class="switch-row" for="spatialInkEditFocusProxy"><span><strong>Spatial Ink EDIT focus-proxy</strong><small>默认开启；取消勾选即持久化显式关闭（启动器以该设置为唯一 authority）。</small></span><input id="spatialInkEditFocusProxy" data-setting="spatialInkEditFocusProxy" type="checkbox"></label>
   </div>
   <label class="field" for="webMv3BridgeUrl">Web MV3 loopback WebSocket URL</label>
   <input id="webMv3BridgeUrl" data-setting="webMv3BridgeUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="ws://127.0.0.1:39273/bridge">
