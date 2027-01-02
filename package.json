@@ -16,7 +16,8 @@
     "web-mv3:build": "node runtime/scripts/build-web-mv3-extension.mjs",
     "web-mv3:e2e": "node runtime/scripts/web-mv3-e2e-smoke.mjs",
     "web-mv3:circle-e2e": "node runtime/scripts/web-mv3-circle-localdo-e2e.mjs",
-    "web-mv3:circle-to-ask-e2e": "node runtime/scripts/web-mv3-circle-localdo-e2e.mjs"
+    "web-mv3:circle-to-ask-e2e": "node runtime/scripts/web-mv3-circle-localdo-e2e.mjs",
+    "web-mv3:loopback-live-e2e": "node runtime/scripts/web-mv3-loopback-live-e2e.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
