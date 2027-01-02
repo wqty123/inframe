@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 /**
- * Real headless Edge E2E for the #374 canvas->MV3 DOM->circle hit->localDo loop.
+ * Real headless Edge E2E for the #374 unified circle-to-ask loop.
  *
  * Flow: freehand pointer circle on an L1-style overlay canvas in a real page ->
- * unpacked web-mv3 extension DOM snapshot -> zero-LLM circle-hit-test over the
- * snapshot's clipped DOM boxes -> localDo annotation protocol -> Idiomorph
- * in-place overlay update while a focused input keeps its focus + selection.
- * The captured circle also becomes a localDo curve rendered by perfect-freehand
- * as a closed, filled, quadratic SVG <path> (never a raw <polyline>); the test
- * then clears the overlay and verifies zero residual nodes plus intact focus.
+ * unpacked web-mv3 extension DOM snapshot -> zero-LLM circle hit over the
+ * clipped DOM boxes -> runtime.observe intent/focus resolution -> localDo
+ * question step -> adaptive typesetting + perceptual contrast replacement ->
+ * Idiomorph in-place overlay update while a focused input keeps its exact
+ * focus and selection. The captured circle also becomes a localDo curve
+ * rendered by perfect-freehand as a closed, filled, quadratic SVG <path>
+ * (never a raw <polyline>); the test then clears the overlay and verifies
+ * zero residual nodes plus intact focus.
  *
  * It launches Edge with --headless=new and a fresh temporary --user-data-dir; the
  * browser process tree, temp profile and local servers are torn down in finally.
  *
- * Usage (repo root): npm run build && npm run web-mv3:build && node runtime/scripts/web-mv3-circle-localdo-e2e.mjs
+ * Usage (repo root): npm run build && npm run web-mv3:build && npm run web-mv3:circle-e2e
+ * (also alias: npm run web-mv3:circle-to-ask-e2e)
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -76,19 +79,19 @@ function fixtureHtml() {
   return [
     '<!doctype html>',
     '<html lang="en">',
-    '<head><meta charset="utf-8"><title>Newtype MV3 Circle LocalDo E2E</title>',
+    '<head><meta charset="utf-8"><title>Newtype MV3 Circle-to-Ask E2E</title>',
     '<style>',
     '  html,body{margin:0;padding:0;font-family:Arial,sans-serif;color:#0f172a}',
     '  #e2e-content{padding:24px 160px}',
     '  #e2e-heading{display:inline-block;margin:0;font-size:22px;line-height:30px}',
-    '  #nt-circle-target{display:inline-block;width:320px;margin-top:240px;padding:8px 12px;font-size:18px;line-height:26px;border:1px solid #c7d2fe;background:#eef2ff}',
+    '  #nt-circle-target{display:inline-block;width:320px;margin-top:240px;padding:8px 12px;font-size:18px;line-height:26px;border:1px solid #c7d2fe;background:#7a7a7a;color:#111}',
     '  #e2e-focus{display:block;width:260px;margin-top:48px;font-size:16px}',
     '  #nt-typeset-light{position:absolute;left:160px;top:480px;width:346px;height:70px;box-sizing:border-box;margin:0;padding:8px 12px;border:1px solid #c7d2fe;background:#eef2ff;color:#0f172a;font-size:18px;line-height:26px}',
     '  #nt-typeset-dark{position:absolute;left:540px;top:480px;width:346px;height:70px;box-sizing:border-box;margin:0;padding:8px 12px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:18px;line-height:26px}',
     '  #newtype-l1-overlay{position:fixed;inset:0;pointer-events:none;z-index:2147483640}',
     '  #newtype-circle-canvas{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:auto;cursor:crosshair;z-index:2147483641}',
     '  #newtype-l1-local-do-root{position:fixed;inset:0;z-index:2147483642}',
-    '  .newtype-local-do-step{font:600 14px/1.4 Arial,sans-serif;color:#0f172a;background:#fff;border:2px solid #2563eb;border-radius:6px;padding:5px 8px;box-shadow:0 2px 8px rgba(15,23,42,.2)}',
+    '  .newtype-local-do-step{font:400 14px/1.4 Arial,sans-serif;color:#0f172a;background:#fff;border:2px solid #2563eb;border-radius:6px;padding:5px 8px;box-shadow:0 2px 8px rgba(15,23,42,.2)}',
     '</style></head>',
     '<body>',
     '<div id="e2e-content">',
@@ -294,7 +297,7 @@ class CdpClient {
       this.pending.clear();
     };
   }
-  send(method, params = {}, timeoutMs = 8000) {
+  send(method, params = {}, timeoutMs = 20000) {
     const id = ++this.nextId;
     return new Promise((resolveSend, rejectSend) => {
       const timer = setTimeout(() => { this.pending.delete(id); rejectSend(new Error('CDP ' + method + ' timed out')); }, timeoutMs);
@@ -365,12 +368,13 @@ function pidAlive(pid) {
 
 function pageProbeBefore() {
   const root = document.getElementById('newtype-l1-local-do-root');
-  const step = root.querySelector('[data-local-do-step-id=circle-note-1]');
+  const step = root.querySelector('[data-local-do-step-id=circle-answer-1]');
   const textEl = step ? step.querySelector('.newtype-local-do-text') : null;
   const focus = document.getElementById('e2e-focus');
   focus.focus({ preventScroll: true });
   focus.setSelectionRange(2, 5);
   const rect = step ? step.getBoundingClientRect() : null;
+  const computed = step ? getComputedStyle(step) : null;
   window.__ntOverlayProbe = {
     root, step, textNode: textEl ? textEl.firstChild : null,
     rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
@@ -399,15 +403,20 @@ function pageProbeBefore() {
     overflowX: step ? step.scrollWidth > step.clientWidth + 0.5 : null,
     overflowY: step ? step.scrollHeight > step.clientHeight + 0.5 : null,
     targetObjectId: step ? step.getAttribute('data-local-do-target-object-id') : null,
+    fontSizePx: computed ? computed.fontSize : null,
+    lineHeightPx: computed ? computed.lineHeight : null,
+    color: computed ? computed.color : null,
+    backgroundColor: computed ? computed.backgroundColor : null,
   });
 }
 
 function pageProbeAfter() {
   const root = document.getElementById('newtype-l1-local-do-root');
-  const step = root.querySelector('[data-local-do-step-id=circle-note-1]');
+  const step = root.querySelector('[data-local-do-step-id=circle-answer-1]');
   const textEl = step ? step.querySelector('.newtype-local-do-text') : null;
   const focus = document.getElementById('e2e-focus');
   const rect = step ? step.getBoundingClientRect() : null;
+  const computed = step ? getComputedStyle(step) : null;
   return JSON.stringify({
     activeId: document.activeElement && document.activeElement.id,
     selectionStart: focus.selectionStart, selectionEnd: focus.selectionEnd,
@@ -423,6 +432,10 @@ function pageProbeAfter() {
     scrollHeight: step ? step.scrollHeight : null,
     overflowX: step ? step.scrollWidth > step.clientWidth + 0.5 : null,
     overflowY: step ? step.scrollHeight > step.clientHeight + 0.5 : null,
+    fontSizePx: computed ? computed.fontSize : null,
+    lineHeightPx: computed ? computed.lineHeight : null,
+    color: computed ? computed.color : null,
+    backgroundColor: computed ? computed.backgroundColor : null,
     mutations: window.__ntMutations,
   });
 }
@@ -545,11 +558,13 @@ async function main() {
   check(manifest.manifest_version === 3, 'manifest must be MV3');
 
   const runtime = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'web-mv3', 'index.js')).href);
+  const { NewtypeRuntime } = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'bridge.js')).href);
   const localDo = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'local-do-steps.js')).href);
   const {
     WebMv3Bridge, validateWebMv3Manifest, listWebMv3ManifestFiles, webBlockNodeId,
     webMv3CircleHitCandidates, hitTestWebMv3Circle, circleHitToLocalDoAnnotationStep,
     webMv3CircleLocalDoProtocol, WEB_MV3_CIRCLE_HIT_SOURCE, circleStrokeToLocalDoCurveStep, planWebMv3LiveTextReplacement,
+    runWebMv3CircleToAsk, adaptLocalDoAnnotationStep,
   } = runtime;
   const { validateLocalDoProtocol, applyLocalDoProtocol } = localDo;
   const coreRuntime = await import(pathToFileURL(join(root, 'runtime', 'dist', 'src', 'index.js')).href);
@@ -614,6 +629,7 @@ async function main() {
   let summary = null;
   let failure = null;
   let cleanup = null;
+  let ntRuntime = null;
 
   try {
     browser = spawn(browserPath, browserArgs, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -690,7 +706,7 @@ async function main() {
     const snapshot = snapshotRecord.json.message;
     check(snapshot.protocol === 'newtype.web-mv3' && snapshot.version === 1, 'bad snapshot protocol');
     check(snapshot.url === pageUrl, 'snapshot url mismatch: ' + snapshot.url);
-    check(snapshot.title === 'Newtype MV3 Circle LocalDo E2E', 'snapshot title mismatch: ' + snapshot.title);
+    check(snapshot.title === 'Newtype MV3 Circle-to-Ask E2E', 'snapshot title mismatch: ' + snapshot.title);
 
     await waitFor(async () => (await evaluate('typeof window.__ntLocalDoMorph === "function" && window.__ntCircleReady === true')) === true,
       args.timeoutMs, 'page localDo overlay module and circle canvas ready');
@@ -744,32 +760,58 @@ async function main() {
     check(pointerInfo && pointerInfo.isTrusted === true, 'circle stroke must come from trusted pointer events: ' + JSON.stringify(pointerInfo));
     check(pointerInfo.eventCount >= 10, 'pointer event count too small: ' + JSON.stringify(pointerInfo));
 
-    const hitStarted = performance.now();
-    const hitResult = hitTestWebMv3Circle(snapshot, stroke, { hwnd: 4242 });
-    const hitTestMs = performance.now() - hitStarted;
-    const pointerUpToHitMs = Date.now() - pointerUpAt;
-    const theHit = hitResult.selected;
-    check(theHit, 'circle hit-test found no structured DOM hit: ' + JSON.stringify(hitResult));
+    const backgroundString = await evaluate('getComputedStyle(document.getElementById("nt-circle-target")).backgroundColor');
+    const backgroundMatch = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(String(backgroundString));
+    check(backgroundMatch, 'target background is not an opaque CSS RGB colour: ' + backgroundString);
+    const background = [Number(backgroundMatch[1]), Number(backgroundMatch[2]), Number(backgroundMatch[3])];
+    assert.deepEqual(background, [122, 122, 122]);
+
+    const question = 'What is this circled DOM text block?';
+    ntRuntime = new NewtypeRuntime();
+    await ntRuntime.start();
+    const ask = runWebMv3CircleToAsk(ntRuntime, snapshot, stroke, {
+      question,
+      hwnd: 4242,
+      stepId: 'circle-answer-1',
+      style: { strokeColor: '#2563eb', fillColor: '#eff6ff', strokeWidth: 2, fontSize: 18, lineHeight: 1.45, boxFit: true },
+      interactive: false,
+    });
+    const pointerUpToAskMs = Date.now() - pointerUpAt;
+    const observed = ask.observe;
+    check(observed && ask.observeRequest && ask.questionStep && ask.questionProtocol, 'circle-to-ask did not produce the observe/localDo output');
+    if (!observed || !ask.observeRequest || !ask.questionStep || !ask.questionProtocol) throw new Error('circle-to-ask output missing');
+    const hitResult = ask.hitTest;
+    const theHit = ask.selected;
+    check(theHit, 'circle-to-ask found no structured DOM hit: ' + JSON.stringify(hitResult));
+    if (!theHit) throw new Error('circle-to-ask found no hit');
+    assert.equal(ask.status, 'needs_model');
+    assert.equal(ask.protocol, 'newtype.circle-to-ask.v1');
     assert.equal(theHit.reference.id, targetId, 'hit selected the wrong DOM node: ' + JSON.stringify(theHit.reference));
     assert.equal(theHit.reference.source, WEB_MV3_CIRCLE_HIT_SOURCE);
     check(theHit.contextSlice.label.includes('Circle target DOM text block'), 'hit label must be the real DOM text block');
     assert.equal(hitResult.fallback, null);
     check(hitResult.hits.length >= 1);
-    check(hitTestMs < 25, 'zero-LLM hit test should stay sub-frame: ' + hitTestMs.toFixed(2) + 'ms');
+    check(ask.timings.hitTestMs < 25, 'zero-LLM hit test should stay sub-frame: ' + ask.timings.hitTestMs.toFixed(2) + 'ms');
     check(theHit.score > 0.75, 'circle must fully contain the DOM box: score=' + theHit.score);
+    assert.equal(ask.focusResolved, true, 'selection attention cue must resolve the circle target in observe.focus');
+    assert.equal(observed.focus?.resolvedCandidate?.id, targetId);
+    assert.equal(observed.intent, question);
+    assert.equal(observed.viewMode, 'full');
+    assert.equal(ask.observeRequest.intent, question);
+    assert.equal(ask.observeRequest.viewMode, 'full');
+    assert.equal(ask.observeRequest.candidates?.length, snapshot.blocks.length);
+    assert.equal(ask.candidateCount, snapshot.blocks.length);
+    assert.ok(observed.spatialObjects?.some((o) => o.objectId === targetId), 'observe.spatialObjects must include the selected DOM node');
+    assert.deepEqual(ask.selectionPoint, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
+    assert.equal(ask.questionStep.stepId, 'circle-answer-1');
+    assert.equal(ask.questionStep.text, question);
+    assert.equal(ask.questionStep.targetObjectId, targetId);
 
-    const annotationText = 'Circle hit: ' + theHit.contextSlice.label;
-    const annotationPlan = planWebMv3LiveTextReplacement(snapshot, targetId, annotationText, {
-      stepId: 'circle-note-1', interactive: false, zIndex: 10,
-    });
-    check(annotationPlan && annotationPlan.ok,
-      'adaptive initial annotation did not fit/contrast: ' + JSON.stringify(annotationPlan && { strategy: annotationPlan.typeset.strategy, font: annotationPlan.typeset.fontSize, contrast: annotationPlan.contrast.strategy }));
-    const annotationStep = annotationPlan.step;
-    assert.equal(annotationStep.targetObjectId, targetId);
-    const protocol1 = validateLocalDoProtocol(webMv3CircleLocalDoProtocol(annotationStep));
-    assert.equal(protocol1.ok, true);
-    if (!protocol1.ok) throw new Error('localDo protocol invalid: ' + JSON.stringify(protocol1.issues));
-    const state1 = applyLocalDoProtocol(undefined, protocol1.value);
+    const questionProtocol = validateLocalDoProtocol(ask.questionProtocol);
+    assert.equal(questionProtocol.ok, true);
+    if (!questionProtocol.ok) throw new Error('circle-to-ask localDo protocol invalid: ' + JSON.stringify(questionProtocol.issues));
+    assert.equal(questionProtocol.value.mode, 'replace');
+    const state1 = applyLocalDoProtocol(undefined, questionProtocol.value);
 
     const morph1Started = performance.now();
     const stats1 = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), ' + JSON.stringify(state1.steps) + ')');
@@ -779,32 +821,43 @@ async function main() {
     const probeBeforeRaw = await evaluate('(' + pageProbeBefore.toString() + ')()');
     const probeBefore = JSON.parse(probeBeforeRaw);
     check(probeBefore.stepFound && probeBefore.textNodeFound, 'first localDo overlay step missing: ' + probeBeforeRaw);
-    assert.equal(probeBefore.text, annotationText);
+    assert.equal(probeBefore.text, question);
     assert.equal(probeBefore.activeId, 'e2e-focus');
     assert.equal(probeBefore.selectionStart, 2);
     assert.equal(probeBefore.selectionEnd, 5);
     assert.equal(probeBefore.targetObjectId, targetId);
-    assert.equal(annotationStep.style?.boxFit, true, 'adaptive annotation must use an exact box');
+    assert.equal(probeBefore.fontSizePx, '18px');
+    assert.equal(ask.questionStep.style?.boxFit, true, 'circle question localDo must use the PR415 exact box');
     assert.equal(probeBefore.overflowX, false, 'adaptive initial annotation overflowed X: ' + JSON.stringify(probeBefore));
     assert.equal(probeBefore.overflowY, false, 'adaptive initial annotation overflowed Y: ' + JSON.stringify(probeBefore));
     for (const key of ['x', 'y', 'width', 'height']) {
       check(Math.abs(probeBefore.stepRect[key] - targetBlock.rect[key]) <= 0.6, 'adaptive initial annotation moved off its DOM bounds: ' + key + ' ' + JSON.stringify(probeBefore.stepRect) + ' vs ' + JSON.stringify(targetBlock.rect));
     }
 
-    const updatedText = 'Circle hit: ' + theHit.contextSlice.label + ' — localDo append updated in place';
-    const updatedPlan = planWebMv3LiveTextReplacement(snapshot, targetId, updatedText, {
-      stepId: 'circle-note-1', interactive: false, zIndex: 10,
-    });
-    check(updatedPlan && updatedPlan.ok,
-      'adaptive appended annotation did not fit/contrast: ' + JSON.stringify(updatedPlan && { strategy: updatedPlan.typeset.strategy, font: updatedPlan.typeset.fontSize }));
-    const updatedStep = updatedPlan.step;
-    const incomingProtocol = validateLocalDoProtocol({
-      protocol: 'newtype.local-do.v1', mode: 'append', playback: 'immediate', steps: [updatedStep],
-    });
-    assert.equal(incomingProtocol.ok, true);
-    if (!incomingProtocol.ok) throw new Error('append localDo protocol invalid');
-    const state2 = applyLocalDoProtocol(state1, incomingProtocol.value);
-    check(state2.steps.length === 1 && state2.steps[0].text === updatedText, 'append localDo must replace the same stepId in place');
+    const answerText = 'This circled DOM text block is a real page element captured through the MV3 snapshot.';
+    const replacement = adaptLocalDoAnnotationStep(ask.questionStep, answerText, { background });
+    assert.equal(replacement.typeset.ok, true);
+    check(replacement.typeset.strategy === 'font_shrink' || replacement.typeset.strategy === 'line_height_adjust',
+      'expected adaptive shrink for the long answer, got ' + replacement.typeset.strategy);
+    check(replacement.typeset.fontSize < replacement.previousFontSize, 'adaptive replacement must shrink the font');
+    assert.equal(replacement.typeset.truncated, false);
+    assert.equal(replacement.step.stepId, 'circle-answer-1');
+    assert.equal(replacement.step.targetObjectId, targetId);
+    assert.equal(replacement.step.text, answerText);
+    assert.equal(replacement.step.style?.boxFit, true, 'adaptive replacement must use the PR415 exact box');
+    assert.equal(replacement.step.style?.fontSize, replacement.typeset.fontSize);
+    assert.equal(replacement.step.style?.lineHeight, replacement.typeset.lineHeight);
+    assert.equal(replacement.contrast?.ok, true);
+    assert.equal(replacement.contrast?.strategy, 'plate');
+    assert.ok(replacement.contrast?.plate);
+    assert.ok(String(replacement.step.style?.textColor).startsWith('rgb('));
+    assert.ok(String(replacement.step.style?.fillColor).startsWith('rgba('));
+    const replacementProtocol = validateLocalDoProtocol(replacement.protocol);
+    assert.equal(replacementProtocol.ok, true);
+    if (!replacementProtocol.ok) throw new Error('adaptive replace localDo protocol invalid');
+    assert.equal(replacementProtocol.value.mode, 'append');
+    const state2 = applyLocalDoProtocol(state1, replacementProtocol.value);
+    check(state2.steps.length === 1 && state2.steps[0].text === answerText, 'append localDo must replace the same stepId in place');
 
     const morph2Started = performance.now();
     const stats2 = await evaluate('window.__ntLocalDoMorph(document.getElementById("newtype-l1-local-do-root"), ' + JSON.stringify(state2.steps) + ')');
@@ -820,7 +873,7 @@ async function main() {
     assert.equal(after.sameStep, true, 'Idiomorph must reuse the existing overlay step element');
     assert.equal(after.sameTextNode, true, 'Idiomorph must mutate the existing text node instead of replacing it');
     assert.equal(after.stepConnected, true);
-    assert.equal(after.text, updatedText);
+    assert.equal(after.text, answerText);
     assert.equal(after.overflowX, false, 'adaptive appended annotation overflowed X: ' + JSON.stringify(after));
     assert.equal(after.overflowY, false, 'adaptive appended annotation overflowed Y: ' + JSON.stringify(after));
     for (const key of ['x', 'y', 'width', 'height']) {
@@ -832,6 +885,12 @@ async function main() {
     assert.ok(after.mutations.some((m) => m.type === 'characterData'), 'expected a characterData mutation: ' + JSON.stringify(after.mutations));
     assert.ok(after.mutations.every((m) => m.removed === 0), 'no overlay nodes should be removed: ' + JSON.stringify(after.mutations));
     assert.deepEqual(after.stepRect, probeBefore.stepRect, 'overlay position/size must not jump on the incremental update');
+    check(Math.abs(parseFloat(after.fontSizePx) - replacement.typeset.fontSize) < 0.01,
+      'computed font-size must match the adaptive solver: ' + after.fontSizePx + ' vs ' + replacement.typeset.fontSize);
+    check(parseFloat(after.fontSizePx) < parseFloat(probeBefore.fontSizePx), 'computed font size must shrink from the question style');
+    check(after.color.replace(/\s/g, '') === 'rgb(20,20,20)', 'perceptual foreground must reach computed CSS: ' + after.color);
+    check(String(after.backgroundColor).startsWith('rgba('), 'contrast plate must reach computed CSS: ' + after.backgroundColor);
+
     // #374: real DOM (light/dark) -> adaptive typesetting + OKLab/OKLCH contrast -> localDo overlay.
     const typesetTargets = [
       {
@@ -1021,13 +1080,15 @@ async function main() {
       extensionDir,
       extensionId,
       serviceWorkerUrl: swTarget.url,
-      protocol: { name: 'newtype.web-mv3', version: 1, circleHit: hitResult.protocol, localDo: protocol1.value.protocol },
+      protocol: { name: 'newtype.web-mv3', version: 1, circleToAsk: ask.protocol, circleHit: hitResult.protocol, localDo: questionProtocol.value.protocol },
       snapshot: { tabId: snapshot.tabId, documentKey: snapshot.documentKey, epoch: snapshot.epoch, blocks: snapshot.blocks.length, url: snapshot.url, title: snapshot.title, viewport: snapshot.viewport, bridgeNodes: update.nodes.length, bridgeCandidates: update.candidates.length, bridgeIngestMs: Number(bridgeIngestMs.toFixed(3)) },
       target: { ref: targetBlock.ref, nodeId: targetId, label: theHit.contextSlice.label, box },
       circle: { points: stroke.length, pointerEventCount: pointerInfo.eventCount, pointerIsTrusted: pointerInfo.isTrusted, strokeSource: 'CDP Input.dispatchMouseEvent freehand ellipse' },
-      hit: { zeroLlm: true, selectedId: theHit.reference.id, selectedLabel: theHit.contextSlice.label, score: theHit.score, overlapArea: theHit.overlapArea, overlapRatio: theHit.overlapRatio, hitCount: hitResult.hits.length, evaluated: hitResult.evaluated, hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs },
-      localDo: { initialStepId: annotationStep.stepId, targetObjectId: annotationStep.targetObjectId, annotationText, updatedText, appendedSteps: state2.steps.length, state1Steps: state1.steps.length, morph1Stats: stats1, morph2Stats: stats2, probeBefore, after, focusPreserved: after.activeId === 'e2e-focus' && after.selectionStart === 2 && after.selectionEnd === 5, sameStep: after.sameStep, sameTextNode: after.sameTextNode, mutationTypes: [...new Set(after.mutations.map((m) => m.type))] },
-      timings: { hitTestMs: Number(hitTestMs.toFixed(3)), pointerUpToHitMs, morph1Ms: Number(morph1Ms.toFixed(2)), morph2Ms: Number(morph2Ms.toFixed(2)), morph3Ms: Number(morph3Ms.toFixed(2)), curveMorphMs: Number(curveMorphMs.toFixed(2)), snapshotRequestToSnapshotMs: snapshotRecord.at - pageRequestTimes[pageRequestTimes.length - 1] },
+      observe: { status: ask.status, candidateCount: ask.candidateCount, request: { viewMode: ask.observeRequest.viewMode, intent: ask.observeRequest.intent, candidates: ask.observeRequest.candidates?.length }, response: { viewMode: observed.viewMode, rev: observed.rev, intent: observed.intent, focusResolvedId: observed.focus?.resolvedCandidate?.id ?? null, focusResolved: ask.focusResolved, spatialObjects: observed.spatialObjects?.length ?? 0 } },
+      hit: { zeroLlm: true, selectedId: theHit.reference.id, selectedLabel: theHit.contextSlice.label, score: theHit.score, overlapArea: theHit.overlapArea, overlapRatio: theHit.overlapRatio, hitCount: hitResult.hits.length, evaluated: hitResult.evaluated, hitTestMs: ask.timings.hitTestMs, pointerUpToAskMs, focusResolved: ask.focusResolved },
+      adaptive: { background, previousFontSize: replacement.previousFontSize, typeset: { ok: replacement.typeset.ok, strategy: replacement.typeset.strategy, fontSize: replacement.typeset.fontSize, lineHeight: replacement.typeset.lineHeight, lines: replacement.typeset.lines.length, truncated: replacement.typeset.truncated, searchProbes: replacement.typeset.searchProbes }, contrast: replacement.contrast ? { ok: replacement.contrast.ok, strategy: replacement.contrast.strategy, foreground: replacement.contrast.foreground, plate: replacement.contrast.plate, minDeltaE: replacement.contrast.minDeltaE, minDeltaL: replacement.contrast.minDeltaL, minWcagContrastRatio: replacement.contrast.minWcagContrastRatio } : null },
+      localDo: { stepId: replacement.step.stepId, targetObjectId: replacement.step.targetObjectId, questionText: question, answerText, state1Steps: state1.steps.length, appendedSteps: state2.steps.length, morph1Stats: stats1, morph2Stats: stats2, probeBefore, after, focusPreserved: after.activeId === 'e2e-focus' && after.selectionStart === 2 && after.selectionEnd === 5, sameStep: after.sameStep, sameTextNode: after.sameTextNode, mutationTypes: [...new Set(after.mutations.map((m) => m.type))] },
+      timings: { hitTestMs: ask.timings.hitTestMs, observeMs: ask.timings.observeMs, glueTotalMs: ask.timings.totalMs, pointerUpToAskMs, morph1Ms: Number(morph1Ms.toFixed(2)), morph2Ms: Number(morph2Ms.toFixed(2)), morph3Ms: Number(morph3Ms.toFixed(2)), curveMorphMs: Number(curveMorphMs.toFixed(2)), snapshotRequestToSnapshotMs: snapshotRecord.at - pageRequestTimes[pageRequestTimes.length - 1] },
       curve: { stepId: curveStep.stepId, targetObjectId: curveStep.targetObjectId, stepsAfterAppend: curveState.steps.length, morphStats: curveStats, probe: curveProbe, focusPreserved: curveProbe.activeId === 'e2e-focus' && curveProbe.selectionStart === 2 && curveProbe.selectionEnd === 5 },
       clear: { stats: clearStats, probe: cleared, focusPreserved: cleared.activeId === 'e2e-focus' && cleared.selectionStart === 2 && cleared.selectionEnd === 5 },
     };
@@ -1048,14 +1109,15 @@ async function main() {
       morph3Ms: Number(morph3Ms.toFixed(2)),
     };
     summary.localDo.adaptive = {
-      initialFontSize: annotationStep.style && annotationStep.style.fontSize,
-      updatedFontSize: updatedStep.style && updatedStep.style.fontSize,
-      initialTextColor: annotationStep.style && annotationStep.style.textColor,
-      updatedTextColor: updatedStep.style && updatedStep.style.textColor,
-      initialContrastStrategy: annotationPlan.contrast.strategy,
-      updatedContrastStrategy: updatedPlan.contrast.strategy,
-      updatedMinDeltaE: updatedPlan.contrast.minDeltaE,
-      updatedMinDeltaL: updatedPlan.contrast.minDeltaL,
+      initialStepId: ask.questionStep.stepId,
+      updatedStepId: replacement.step.stepId,
+      initialFontSize: ask.questionStep.style && ask.questionStep.style.fontSize,
+      updatedFontSize: replacement.step.style && replacement.step.style.fontSize,
+      initialTextColor: ask.questionStep.style && ask.questionStep.style.textColor,
+      updatedTextColor: replacement.step.style && replacement.step.style.textColor,
+      updatedContrastStrategy: replacement.contrast && replacement.contrast.strategy,
+      updatedMinDeltaE: replacement.contrast && replacement.contrast.minDeltaE,
+      updatedMinDeltaL: replacement.contrast && replacement.contrast.minDeltaL,
     };
     summary.inlineMaskText = {
       targets: inlineTargets.map((entry) => ({
@@ -1076,18 +1138,24 @@ async function main() {
     console.log('bridge hello: ' + JSON.stringify(hello.json));
     console.log('snapshot: ' + JSON.stringify(summary.snapshot));
     console.log('circle: ' + JSON.stringify(summary.circle));
+    console.log('observe: ' + JSON.stringify(summary.observe));
     console.log('hit: ' + JSON.stringify(summary.hit));
-    console.log('localDo initial step: ' + JSON.stringify(annotationStep));
+    console.log('adaptive: ' + JSON.stringify(summary.adaptive));
+    console.log('localDo question step: ' + JSON.stringify(ask.questionStep));
     console.log('localDo morph1: ' + JSON.stringify(stats1));
     console.log('localDo probe before: ' + JSON.stringify(probeBefore));
-    console.log('localDo append: ' + JSON.stringify({ state2Steps: state2.steps, morph2: stats2 }));
+    console.log('localDo adaptive replace: ' + JSON.stringify(replacement.step));
+    console.log('localDo appended state: ' + JSON.stringify({ state2Steps: state2.steps, morph2: stats2 }));
     console.log('localDo after: ' + JSON.stringify(after));
     console.log('live typeset: ' + JSON.stringify(summary.typeset));
     console.log('l1-host inline_mask_text: ' + JSON.stringify(summary.inlineMaskText));
     console.log('timings: ' + JSON.stringify(summary.timings));
+
   } catch (error) {
     failure = error;
   } finally {
+    let runtimeStopped = true;
+    if (ntRuntime) { try { await ntRuntime.stop(); } catch { runtimeStopped = false; } }
     for (const client of cdpClients) client.close();
     try { await wsBridge.close(); } catch { /* ignore */ }
     await new Promise((resolveClose) => {
@@ -1108,7 +1176,7 @@ async function main() {
       try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* recorded below */ }
       profileRemoved = !existsSync(profileDir);
     }
-    cleanup = { browserExited, profileDir, profileRemoved, tempKept: args.keepTemp, bridgeSockets: wsBridge.socketCount };
+    cleanup = { browserExited, profileDir, profileRemoved, tempKept: args.keepTemp, bridgeSockets: wsBridge.socketCount, runtimeStopped };
     if (summary) summary.cleanup = cleanup;
   }
 

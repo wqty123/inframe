@@ -55,7 +55,7 @@ function safeStyleToken(value: unknown): string | undefined {
 
 function styleString(step: LocalDoStep): string {
   const style: LocalDoStyle | undefined = step.style;
-  const parts = ['position:absolute', 'box-sizing:border-box', 'pointer-events:none'];
+  const parts = ['position:absolute', 'box-sizing:border-box', 'pointer-events:none', 'white-space:pre-line'];
   if (step.rect) {
     parts.push('left:' + numberPx(step.rect.x) + 'px');
     parts.push('top:' + numberPx(step.rect.y) + 'px');
