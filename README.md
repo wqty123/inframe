@@ -32,9 +32,9 @@ Newtype 位于操作系统与任意 Agent 之间：在 OS 层把跨应用的屏�
 
 ---
 
-## 实现状态盘点（当前基线：`origin/main @ ef69297`）
+## 实现状态盘点（当前基线：`origin/main @ 959393e`）
 
-> **基线对齐（2027-01-02）**：`origin/main @ ef69297005c47da63cc7c65aeb85105832c034cd`，已含 PR `#406`–`#416`。`#407` 的 PDFium live closure 在重建 release exe 后为 **79/79 pass, 0 failed**（原 72 pass / 7 fail 是修复前历史记录）；`#409` 的 circle-hit → localDo overlay 已在 Win11 本机 headless Edge 159 E2E 通过；`#413` 的 perfect-freehand 1.2.3（MIT）为 localDo/l1-host 输出闭合填充平滑轮廓；`#415` 的 adaptive typesetting + OKLab/OKLCH 对比度 solver 已接入 web-mv3 / l1-host `inline_mask_text` live overlay；`#412` 移除非法 TSF key-sink Advice 并保持 TIP 消费证据前的 fail-open `micro_input_bar`；`#416` 新增 standalone DWrite host mount validation harness 与可复用 zero-system-border HWND audit（只完成 dry-run/契约，真实 C++ mount live run 仍待执行）。仍未真机验收：微软拼音 TSF IME 候选窗（`candidateSeen=false`、`commitSeen=false`；focus-proxy 试验为负结果）、C++ DWrite host mount live run、EyeTrax/ASR/LaMa 权重与 DComp awakening wave 视觉签收。
+> **基线对齐（2027-01-02）**：`origin/main @ 959393eda0681f9032ccc7925860c157dbfab9c6`，已含 PR `#406`–`#425`。已记录 `#407` PDFium 79/79、`#409` circle-hit→localDo、`#412` TSF fail-open、`#413` perfect-freehand、`#415` live typesetting/OKLCH、`#416` DWrite harness；最新增量 `#414`（circle-to-ask↔observe、adaptive localDo、gap audit）、`#417`（单底线零系统边框 Spatial Ink UX）、`#418`（TSF focus-proxy 负结果与 DWrite 宿主页阻塞归档）、`#419`（四原语 + MV3 build 契约门禁）、`#421`（local-first 反馈延迟基准）、`#422`（zero-occlusion 智能避让）、`#423`（l1-host 零窗口边框残留封口）、`#424`（scroll/blur/visibility 陈旧 overlay 瞬时清除）、`#425`（local-first gate 对齐 60Hz 16.7ms）。**没有任何 Scenario A–G 整场景已真机闭环**；仍待 TSF IME 候选窗（S3 `Win32_UI_Input_Ime` EDIT proxy 实测；focus-proxy 负结果）、C++ DWrite host mount live run（缺 VS 2022/CMake）、EyeTrax/ASR/LaMa 权重与 DComp awakening wave 肉眼验收。
 
 > **#405 实测补充**：cc1874d idle WS 156–168 MB，20 s 仅 +0.3 MB；`EmptyWorkingSet` 160.07→29.32 MB 而 PrivateBytes 144.96→145.02 MB 不变；top 模块 `igc64.dll` 86.7 MB 等共享 image pages 占主要 resident。Idle CPU 0.095–0.247 CPU-s/s 会随桌面状态波动，WGC handler 仅约 5.8%（`WGC_DIAG` 开关在噪声内），top 未符号化线程需 WPR 栈进一步归属。
 
@@ -46,7 +46,7 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 | 能力 / 适配器 | 契约已通（离线可验证） | 真机可用（物理验收） | 外部 DLL / ONNX 权重 / 宿主条件 |
 |---|---|---|---|
-| `web-mv3` | ✅ PR `#389` 骨架 + `#404` unpacked 打包与 headless E2E + `#409` 真实 DOM circle-hit → localDo + `#413` perfect-freehand 闭合路径轮廓 + `#415` adaptive typesetting / OKLCH / `inline_mask_text` live wiring | ✅ **Win11 本机 headless Edge 159**：`npm run web-mv3:circle-e2e` exit 0；真实 DOM snapshot（5 blocks）→ 零 LLM circle hit → localDo；闭合填充二次路径、无 polyline；light/dark adaptive typeset 无溢出（16.21875 px / 1.15）与 OKLCH contrast；focus/selection 保持；clear + teardown 归零 | 无 DLL / ONNX；需 Edge 159 或 Chrome for Testing 加载 `runtime/dist/web-mv3-extension`；由宿主写 `newtypeWebMv3BridgeUrl` 指向 loopback WebSocket（runtime 侧生产监听仍是接入 seam） |
+| `web-mv3` | ✅ `#389` 骨架 + `#404` unpacked E2E + `#409` circle-hit → localDo + `#413` perfect-freehand + `#414` circle-to-ask / observe / adaptive localDo / gap audit + `#415` live typesetting / OKLCH + `#417` 单底线零边框 UX + `#419` 四原语/MV3 契约门禁 + `#421`/`#425` local-first 延迟基准/60Hz 16.7ms gate + `#422` zero-occlusion + `#424` stale cleanup | ✅ **Win11 本机 headless Edge 159**：`web-mv3:circle-e2e` exit 0（observe focus resolution、adaptive localDo、Idiomorph in-place、perfect-freehand path、#422 zero-occlusion 0 overlap、#424 scroll 0.30ms / popstate 0.10ms、final residual 0）；#425 local-first benchmark gate PASS（strokeStart / idiomorphInPlace p95 ≤16.7ms、circleHitHighlight / scrollClear p95 ≤50ms） | 无 DLL / ONNX；需 Edge 159 或 Chrome for Testing 加载 `runtime/dist/web-mv3-extension`；由宿主写 `newtypeWebMv3BridgeUrl` 指向 loopback WebSocket（runtime 侧生产监听仍是接入 seam） |
 | `dwrite_selective_adapter` | ✅ PR `#390` offline contract + PR `#416` standalone `scripts/dwrite_select_host_mount_validation.py` / C++20 harness / reusable zero-system-border HWND audit（11 unittests OK，dry-run PASS，语法检查 exit 0） | ❌ **真实 C++ DWrite host mount live run 未执行**（CMake 不在 PATH，未做 CMake/VS 构建与 mount；真实 attach / runtime producer / IPC 接线仍待验收） | 需 x64 VS 2022 Developer Prompt、CMake、真实 DirectWrite、MinHook-Detours v1.0.7 外部目录；运行 `py -3 scripts/dwrite_select_host_mount_validation.py`；无 ONNX 权重 |
 | `documentVectors` | ✅ PR `#392` 纯 TS `PdfVectorStreamAdapter`；PR `#395` 原生 `layer1.documentVectors`；PR `#399` TS RPC 客户端桥接；PR `#402` live closure harness + pinned fixture；PR `#407` 重建 release exe 后 **79/79 checks passed, 0 failed** | ✅ **已真机闭环（PDFium live closure 79/79）**：pinned PDFium 162.0.8244.0，page0 9 objects（4 text / 3 path / 1 unsupported / 1 image），page1 4 objects（2 text / 2 path）；MediaBox/CropBox/rotation、fill/stroke、negative `-32602`/`-32050`、clean shutdown / no residual 全通过 | **`pdfium.dll`**（默认 `pdfium` feature；`NEWTYPE_PDFIUM_LIBRARY` 指定；pinned DLL 仅在外部 cache `D:\newtype-cache\pdfium`、不入库）缺失时结构化 `-32050`，不回退伪造几何；图片/unsupported/shading 留在 `unresolved[]`，需 raster/OCR 兜底 |
 | Scenario B / `win-hook-driver` | ✅ 契约：SafetyInspector、detour/watchdog、DirectWrite/DXGI 边界、选择性预栅格适配器 | ❌ 未完成真实 MinHook/Detours attach、目标日文游戏/Galgame 实机验收 | 需宿主注入/attach 与 MinHook-Detours（默认 OFF）；本地量化 NMT 需 Python + CTranslate2 + 本地 NMT 模型权重（`workers/nmt/`，权重未随仓库分发）；不得绕过反作弊/PPL 门禁 |
@@ -55,6 +55,8 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 | 本地圈选 `circle-hit-test` + `paint localDo` | ✅ PR `#403` 纯 TS 圈选命中（polygon/rect overlap + centre distance、像素兜底）、`newtype.local-do.v1` 五类 step、strict 校验、replace/append 确定性重放；PR `#409` 真实 DOM 接线；PR `#413` closed path contour | ✅ **Win11 本机 headless Edge 159 E2E（#409/#413/#415）**：真实 pointer stroke → zero-LLM hit（score 0.9908，~4.1 ms）→ validated localDo → Idiomorph in-place；focus `e2e-focus` / selection 2–5 保持；6cde259 Interception Freehand 32-pt PASS（max err 0.66px，score 0.9998969） | 无 DLL / ONNX；消费 `observe` candidates，经 `newtype.paint` 的可选 `localDo` 字段（不新增 MCP 原语）；`npm run web-mv3:circle-e2e` |
 
 > 逐场景的今晚 v1 验收清单（一键命令 / 预期指标 / 三类状态）见 [docs/v1-acceptance-tonight.md](docs/v1-acceptance-tonight.md)。
+
+> 上表「真机可用」是限定子链的真实浏览器/真实 DLL/smoke 证据；**截至 `959393e` 没有任何 Scenario A–G 整场景已真机闭环**。逐场景状态与子链证据见上述清单。
 
 #### 模型 / 输入依赖（仓库均不内置；缺失必须显式降级或报错）
 
@@ -108,7 +110,7 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 ---
 
-### 前段主线增量（PR `#389`–`#405`，历史基线 `c8d79f5`；现基线 `ef69297`）
+### 前段主线增量（PR `#389`–`#405`，历史基线 `c8d79f5`；后继增量见下方 `#406`–`#425`）
 
 - **`#389` — `web-mv3` 分介质适配器骨架**：`extensions/web-mv3/`（manifest、content script、service worker）与 `runtime/src/web-mv3/`（protocol / structure extraction / LivingNode 与 SceneCandidate 桥接 / host ingest / manifest validator）；契约已通。
 - **`#390` — `dwrite_selective_adapter`**：`native/win-hook-driver/src/dwrite_selective_adapter.hpp`，host-gated opt-in 的选择性 DirectWrite pre-raster 文本/几何适配器；契约已通。
@@ -128,7 +130,7 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 - **`#404` — `web-mv3` unpacked 包 + Edge 159 E2E**：`npm run web-mv3:build` / `web-mv3:e2e`；Win11 本机 headless Edge 159 exit 0，9 DOM blocks → applyText → delta → DOM value。**已真机闭环**（branded Chrome 159 同 CLI 未暴露 service worker target，需 Edge 或 Chrome for Testing）。
 - **`#405` — Round 2 idle CPU / WS 剖析**：WS 167 MB 是未 trim working set（`EmptyWorkingSet` 160→29 MB，PrivateBytes 不变），不是泄漏；idle CPU 随桌面状态波动 0.095–0.247 CPU-s/s；仅记录，无生产代码改动。
 
-### 当前主线增量（PR `#406`–`#416`，基线 `ef69297`）
+### 当前主线增量（PR `#406`–`#425`，基线 `959393e`）
 
 - **`#406` — background worker thread 命名**：为剩余匿名后台 worker 线程命名，便于诊断归属。
 - **`#407` — PDFium live closure 绿色报告**：重建后的 release `win-layer1.exe` 对 pinned PDFium 162.0.8244.0 两页 fixture 报告 **79/79 checks passed, 0 failed**；page0 9 objects（4 text / 3 path / 1 unsupported / 1 image）、page1 4 objects（2 text / 2 path）；clean shutdown、无残留进程。旧 72 pass / 7 fail 记录保留为修复前历史。
@@ -139,6 +141,16 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 - **`#413` — perfect-freehand 1.2.3（MIT）空间墨迹**：runtime npm pin + `spatial-ink-contour.ts`；localDo curve 输出 closed/filled quadratic `<path>`（无 `<polyline>`），l1-host outline path 同样平滑化；真实 Edge E2E 验证 path contour / focus / clear。
 - **`#415` — live adaptive typesetting / OKLCH**：`live-overlay-typeset.ts` + `inline-mask-text-typeset.ts` 将 adaptive typesetting 与 OKLab/OKLCH contrast 接入 web-mv3 `localDo` 与 l1-host `inline_mask_text`（light/dark 两套 346×70 实测无溢出、对比度达标；focus 保持）。
 - **`#416` — DWrite host mount harness + zero-border audit**：新增 `scripts/dwrite_select_host_mount_validation.py`、C++20 `dwrite_selective_host_harness.cpp` 与可复用 `scripts/hwnd_zero_system_border_audit.py`；11 个 unittest 通过，dry-run PASS，语法检查 exit 0。**真实 C++ host mount live run 尚未执行**（CMake 不在 PATH），仍是 blocker。
+- **`#414` — circle-to-ask 与 observe / adaptive localDo / gap audit 统一**：`runWebMv3CircleToAsk` 串起真实 DOM snapshot → circle hit → selection cue → `runtime.observe`（intent / focus resolution）→ localDo question；`adaptive-local-do.ts` 复用自适应排版与 OKLab/OKLCH 对 replacement 求解（18→15.5625px、lineHeight 1.45、plate alpha 0.252）；Edge 159 E2E 验证 focus/选区/同 text node 原地更新，并归档 Scenario A–G 差距审计。
+- **`#417` — 单底线零系统边框 Spatial Ink UX**：以 canvas 上一条 1px bottom hairline 取代闪烁光标；active ink block 无 box fill / border box / shadow / radius / outline，pending block 隐藏 underline，feedback input 同用 border-bottom hairline。Edge 159 E2E 校验 zero-chrome 与 typing/composition 期间 zero focus hijack。
+- **`#418` — TSF focus-proxy 负结果 / DWrite 宿主挂载阻塞归档**：Control A 与可运行的 Treatment B3/B5/B6/B7 都 `eaten=false`、无 candidate/commit（B7 仍 focus_doc != own_doc；B1 panic、B2 fake commit、B4 compile fail 亦已归档）；DWrite 记录显示 `ef69297` preflight 缺 VS 2022 Build Tools / MSVC / CMake（GCC16+shim 也未能构建），live mount 未完成。
+- **`#419` — 4 个顶层 MCP 原语与 MV3 构建契约门禁**：`readme-p1-mcp-contract.test.ts` 守住 MCP server 恰为四原语、typeset/OKLCH 不变量、已构建 MV3 manifest/引用文件完整、zero-border HWND audit 可导入。
+- **`#421` — local-first 反馈延迟基准与门禁**：real Edge 159 headless 的 `web-mv3-local-first-feedback-benchmark.mjs` + `local-first-feedback-gate.ts`（p50/p95/max、每 action ≥8 样本、默认 30 samples/3 warmup），覆盖 strokeStart、circleHitHighlight、idiomorphInPlace、scrollClear；初版 gate PASS。
+- **`#422` — zero-occlusion 智能避让**：`occlusion-placement.ts` planner（anchor edge 偏好、viewport clamp、fallback、ZERO_OCCLUSION_CHROME）与 Edge 159 E2E：260×30 commentary 在 5 个 obstacle 下 overlapArea 0、仅 1px bottom underline、无系统边框。
+- **`#423` — l1-host 零窗口边框残留封口**：关闭 typing/composing 的 persistent transient chrome；table contenteditable / search / style inputs 改为单一 bottom hairline（无 box-shadow / focus outline）；zero-chrome underline test 与 validate-l1-host 同步扩展。
+- **`#424` — 滚动 / 失焦瞬时清除陈旧 overlay**：`stale-cleanup.ts` 同步处理 capture scroll / blur / visibilitychange / resize / popstate/hashchange/pagehide/navigation 与 URL context switch；Edge 159 E2E scroll 0.30ms、popstate 0.10ms、residual nodes 0。
+- **`#425` — 60Hz 单帧预算门禁对齐**：`LOCAL_FIRST_FEEDBACK_ONE_FRAME_BUDGET_MS = 16.7`（不是圆整的 16.0）；strokeStart/idiomorphInPlace p95 ≤16.7ms，circleHitHighlight/scrollClear p95 ≤50ms，max 50ms；本地 first 基准实测 gate PASS，并修正 JSON 报告 measured base/head provenance。
+
 
 ---
 
@@ -161,10 +173,10 @@ Issue `#374` 的共享 7 字段契约（`nodeId` / `epoch` / `substrate` / `norm
 
 > 以下为尚未完成的硬件/真实桌面门禁。尤其注意：EyeTrax 摄像头硬件校准与连续追踪、微软拼音 TSF IME 实机组合/候选框行为、Windows Pro/Enterprise Child Session Pro（WTS 子会话/回环 RDP）均尚未完成真机验收，不得把现有代码或离线测试当作已验收结论。
 
-- **TSF IME 候选窗 / focus-proxy 负结果（#412）**：`validate-spatial-ink-ime.py --duration 60 --ime 微软拼音` 在 6cde259 真机验收中是 **FAIL / KNOWN BLOCKER**；移除非法 `AdviseKeyEventSink` 后仍 `OPENCLOSE=1`、`INPUTMODE_CONVERSION=0x401`、`TestKeyDown = S_OK / eaten=false`、无 candidate window、无 composition。focus-proxy 试验也没有正结果，不能当作修复；`tsf_host` 在 TIP 消费证据前继续 fail-open 到 `micro_input_bar`。
-- **C++ DWrite host mount live run（#416）**：`scripts/dwrite_select_host_mount_validation.py`、真实 Win32/DirectWrite C++20 harness 和 zero-system-border HWND audit 已落地，11 unittest / dry-run PASS / 语法检查通过；**未在 x64 VS Developer Prompt 实际构建并跑完整挂载**（CMake 不在 PATH），真实 attach、producer/IPC 与观测几何仍未真机验收。
+- **TSF IME 候选窗 / focus-proxy 负结果（#412）**：`validate-spatial-ink-ime.py --duration 60 --ime 微软拼音` 在 6cde259 真机验收中是 **FAIL / KNOWN BLOCKER**；移除非法 `AdviseKeyEventSink` 后仍 `OPENCLOSE=1`、`INPUTMODE_CONVERSION=0x401`、`TestKeyDown = S_OK / eaten=false`、无 candidate window、无 composition。`#418` Control A 与可运行的 Treatment B3/B5/B6/B7 试验都 `eaten=false`、无 candidate/commit（B7 仍 focus_doc != own_doc；B1 panic、B2 fake commit、B4 compile fail 亦已归档），不能当作修复；下一步待 S3 以 `Win32_UI_Input_Ime` EDIT proxy 实测。`tsf_host` 在 TIP 消费证据前继续 fail-open 到 `micro_input_bar`。
+- **C++ DWrite host mount live run（#416）**：`scripts/dwrite_select_host_mount_validation.py`、真实 Win32/DirectWrite C++20 harness 和 zero-system-border HWND audit 已落地，11 unittest / dry-run PASS / 语法检查通过；**未在 x64 VS Developer Prompt 实际构建并跑完整挂载**；本机缺 VS 2022 Build Tools / MSVC 与 CMake（#418 的 GCC16 + 兼容 shim 尝试也失败），不能报 PASS；真实 attach、producer/IPC 与观测几何仍未真机验收。
 - **EyeTrax / ASR / LaMa 权重**：EyeTrax（摄像头 + `eyetrax` + 校准）、ASR（`sherpa-onnx` + Silero VAD 模型/DLL + 麦克风）、MobileSAM / `inpainting_lama`（LaMa）ONNX 权重未随仓库分发；缺权重必须显式降级/报错，不伪造 gaze、ASR 或补绘画素。
-- **DComp awakening wave visual sign-off**：`smoke_awakening_wave.py` 的 5 rings / 1,048,576 B texture / dissolve active=false 已真机 PASS，但 4–6 环的主观视觉观感仍未完成人工签收。
+- **DComp awakening wave visual sign-off**：`smoke_awakening_wave.py` 的 5 rings / 1,048,576 B texture / dissolve active=false 已真机 PASS，但 4–6 环的**肉眼验收**（主观视觉观感）仍未完成人工签收。
 - **Scenario B — `native/win-hook-driver/` 白名单 L3/L4 游戏 Hook（边界已实现，真机待验收）**：`#324` 已落地 SafetyInspector（PPL/Protected + Toolhelp32 门禁）、detour 抽象、1 秒 hook watchdog、DirectWrite/DXGI 子系统、Rust preflight/IPC 与本地量化 NMT adapter；真实 MinHook/Detours attach、目标游戏 attach、本地模型/运行时配置与日文游戏本轮真机测试仍待完成。
 - **Scenario G — 壁纸局部重绘（worker 已实现，真机待验收）**：`#325` 已落地 `wallpaper-inpaint-worker.ts`（快照/备份、mask、可配置 backend、staged PNG 原子替换、恢复）与 Windows 桌面壁纸 helper；真实宿主 `IDesktopWallpaper` 适配链、分割/局部重绘 runtime 后端与端到端真机验收仍需宿主配置与实测。
 - **PR `#316`–`#318` 物理 Windows 桌面复验**：主线已合入，待在真实 Windows 桌面验证 WebView2 进程树回收、`0x800700AA` 目录锁预防与覆盖层等待光标清理效果。
