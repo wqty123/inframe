@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { WebMv3BridgeRuntimeStatus } from './bridge.js';
 import {
   NEWTYPE_SETTINGS_ENV_KEYS,
   SettingsValidationError,
@@ -28,6 +29,8 @@ export interface NewtypeSettingsRuntimeStatus {
   readonly activeOverlays: number | null;
   readonly activeOverlaysSampledAt: number | null;
   readonly recentSla: readonly NewtypeSettingsSlaSample[];
+  /** #342: live optional web-mv3 loopback listener status (absent on runtime-less callers). */
+  readonly webMv3Bridge?: WebMv3BridgeRuntimeStatus | null;
 }
 
 export type NewtypeSettingsStatusProvider = () => NewtypeSettingsRuntimeStatus | Promise<NewtypeSettingsRuntimeStatus>;
@@ -176,6 +179,7 @@ function normalizeStatus(raw: NewtypeSettingsRuntimeStatus | undefined): Newtype
     activeOverlays: typeof raw.activeOverlays === 'number' ? raw.activeOverlays : null,
     activeOverlaysSampledAt: typeof raw.activeOverlaysSampledAt === 'number' ? raw.activeOverlaysSampledAt : null,
     recentSla: Array.isArray(raw.recentSla) ? raw.recentSla.slice(-8) : [],
+    ...(raw.webMv3Bridge !== undefined ? { webMv3Bridge: raw.webMv3Bridge } : {}),
   };
 }
 
@@ -238,6 +242,8 @@ export interface NewtypeSettingsApiResponse {
     readonly clientConfig: { readonly mcpServers: { readonly newtype: { readonly type: 'http'; readonly url: string } } };
   };
   readonly status: NewtypeSettingsRuntimeStatus & { readonly sampledAt: number };
+  /** #342: actual listener stats from runtime; null when no listener bridge exists. */
+  readonly webMv3Bridge: WebMv3BridgeRuntimeStatus | null;
 }
 
 async function buildSettingsApiResponse(
@@ -310,6 +316,7 @@ async function buildSettingsApiResponse(
       clientConfig: { mcpServers: { newtype: { type: 'http', url: endpoint } } },
     },
     status: { ...status, sampledAt: Date.now() },
+    webMv3Bridge: status.webMv3Bridge ?? null,
   };
 }
 
@@ -404,6 +411,7 @@ export async function handleNewtypeSettingsRequest(
         clientConfig: response.mcp.clientConfig,
       },
       mcpEndpoint: response.mcp.endpoint,
+      webMv3Bridge: response.webMv3Bridge,
       sampledAt: response.status.sampledAt,
     });
     return;

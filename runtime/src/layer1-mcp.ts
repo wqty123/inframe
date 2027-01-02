@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
 import { NewtypeSettingsStore, type NewtypeSettingKey, type NewtypeSettingsLiveApplier } from './settings.js';
 import { FileAnchorStore } from './file-anchor-store.js';
+import type { WebNodeProjectionLayout } from './web-mv3/structure.js';
 
 function isBareCommand(executable: string): boolean {
   return !/[\\/]/.test(executable);
@@ -334,6 +335,8 @@ export interface Layer1McpRuntimeOptions {
   readonly pollMs?: number;
   readonly observe?: NativeObserveRequest;
   readonly validateConnection?: boolean;
+  /** #342: optional CSS-pixel layout for the settings-driven web-mv3 loopback listener. */
+  readonly webMv3BridgeLayout?: WebNodeProjectionLayout;
 }
 
 export interface Layer1McpRuntimeHandle {
@@ -354,6 +357,8 @@ export interface Layer1McpRuntimeHandle {
   readonly developerAnnotationBuilder: NewtypeRuntime['developerAnnotationBuilder'];
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
+  /** #342: settings-driven optional web-mv3 loopback listener (null when disabled). */
+  readonly webMv3Bridge: NewtypeRuntime['webMv3Bridge'];
   /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
   readonly captureStreamSummary: Layer1RuntimeConnector['captureStreamSummary'];
   close(): Promise<void>;
@@ -398,6 +403,9 @@ export async function startLayer1McpRuntime(
     ambientDesktopLauncher: ambientLauncherOption,
     ...(envLanguagePolicy !== null ? { languagePolicy: envLanguagePolicy } : {}),
     permissionMode: options.runtime?.permissionMode ?? initialSettings.permissionMode,
+    // #342: optional settings-driven loopback listener; empty/invalid stays fail-closed.
+    webMv3BridgeUrl: initialSettings.webMv3BridgeUrl,
+    ...(options.webMv3BridgeLayout !== undefined ? { webMv3BridgeLayout: options.webMv3BridgeLayout } : {}),
   });
   await runtime.start();
   const client = new WindowsLayer1IpcClient(options.client);
@@ -459,6 +467,13 @@ export async function startLayer1McpRuntime(
           else console.warn(`[layer1-mcp] overlayCaptureVisible hot-apply failed (enabled=${enabled}); Layer 1 unavailable or rejected the change; restartRequired stays true`);
         } catch (error) {
           console.warn(`[layer1-mcp] overlayCaptureVisible hot-apply failed (enabled=${enabled}); ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
+        }
+      } else if (key === 'webMv3BridgeUrl') {
+        try {
+          await runtime.setWebMv3BridgeUrl(event.next.settings.webMv3BridgeUrl);
+          applied.push(key);
+        } catch (error) {
+          console.warn(`[layer1-mcp] webMv3BridgeUrl live-apply failed: ${error instanceof Error ? error.message : String(error)}; restartRequired stays true`);
         }
       } else if (key === 'permissionMode') {
         runtime.executor.setPermissionMode(event.next.settings.permissionMode);
@@ -616,6 +631,7 @@ export async function startLayer1McpRuntime(
             },
             activeOverlays: runtime.overlay.activeCount(),
             activeOverlaysSampledAt: Date.now(),
+            webMv3Bridge: runtime.webMv3BridgeStatus(),
             recentSla: localSlaObservations.snapshot().slice(-8).map((observation) => ({
               tool: observation.tool,
               startedAt: observation.startedAt,
@@ -676,6 +692,7 @@ export async function startLayer1McpRuntime(
     get ambientDesktopLauncher() { return runtime.ambientDesktopLauncher; },
     developerAnnotationBuilder: runtime.developerAnnotationBuilder,
     localSlaObservations,
+    get webMv3Bridge() { return runtime.webMv3Bridge; },
     get captureStreamSummary() {
       return connector.captureStreamSummary;
     },

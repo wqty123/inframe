@@ -112,6 +112,9 @@ import { HwndLifecycleBus } from './hwnd-lifecycle-bus.js';
 import { searchHybridRecall, type HybridRecallVectorIndex } from './hybrid-recall.js';
 import { SpatialInkStrokeConsumer } from './one-euro-filter.js';
 import { gateTsfHostMicroInput } from './multimodal-gates.js';
+import { isLoopbackWebMv3BridgeUrl } from './settings.js';
+import type { WebNodeProjectionLayout } from './web-mv3/structure.js';
+import type { WebMv3LoopbackBridge } from './web-mv3/loopback-ws-bridge.js';
 import {
   LocalNmtTransformAdapter,
   LocalNmtWorkerClient,
@@ -928,6 +931,26 @@ export interface NewtypeRuntimeOptions {
   readonly ownsTransformCache?: boolean;
   /** #323: optional bare-observe desktop fallback probe; defaults to bounded Win32 enumeration; null disables. */
   readonly bareObserveDesktopProbe?: BareObserveDesktopProbe | null;
+  /** #342: optional settings-driven loopback WebSocket listener. Empty or invalid disables it (fail closed). */
+  readonly webMv3BridgeUrl?: string;
+  /** #342: optional CSS-pixel projection layout for the loopback listener; a safe default is used when absent. */
+  readonly webMv3BridgeLayout?: WebNodeProjectionLayout;
+}
+
+/** #342: valid layout seed for the optional loopback listener when the host has not supplied window geometry yet. */
+export const DEFAULT_WEB_MV3_BRIDGE_LAYOUT: WebNodeProjectionLayout = Object.freeze({ hwnd: 0, clientWidth: 1280, clientHeight: 720 });
+
+/** #342: read-only live status passed to the settings page status API. */
+export interface WebMv3BridgeRuntimeStatus {
+  readonly configuredUrl: string;
+  readonly listening: boolean;
+  readonly host: string | null;
+  readonly port: number | null;
+  readonly url: string | null;
+  readonly activeConnections: number;
+  readonly snapshotCount: number;
+  readonly deltaCount: number;
+  readonly lastError: string | null;
 }
 
 export interface ObserveDigestProbe {
@@ -1022,6 +1045,11 @@ export class NewtypeRuntime {
   private latestDeveloperAnnotationBundle: DeveloperAnnotationBundlePayload | null = null;
   /** #323 Scenario G: wallpaper inpainting coordinator; null unless configured. */
   readonly wallpaperInpainting: WallpaperInpaintCoordinator | null;
+  /** #342: settings-driven optional web-mv3 loopback listener; null while stopped/disabled. */
+  private webMv3BridgeValue: WebMv3LoopbackBridge | null = null;
+  private webMv3BridgeUrl: string;
+  private readonly webMv3BridgeLayout: WebNodeProjectionLayout;
+  private webMv3BridgeLastError: string | null = null;
   /** Round17 interactive SLA guard (soft degrade at 8s by default). */
   readonly slaGuard: InteractiveBudgetGuard;
   /** Round17 background jobs surfaced through `observe.backgroundJobs`. */
@@ -1148,6 +1176,10 @@ export class NewtypeRuntime {
       ? normalizeGlobalLanguagePolicy(compileLanguagePolicyPrompt(configuredPolicy) ?? undefined)
       : normalizeGlobalLanguagePolicy(configuredPolicy);
     this.fileAnchorStore = options.fileAnchorStore ?? null;
+    this.webMv3BridgeUrl = typeof options.webMv3BridgeUrl === 'string' ? options.webMv3BridgeUrl.trim() : '';
+    this.webMv3BridgeLayout = options.webMv3BridgeLayout === undefined
+      ? DEFAULT_WEB_MV3_BRIDGE_LAYOUT
+      : { ...options.webMv3BridgeLayout };
     this.developerAnnotationBuilder = new DeveloperAnnotationBundleBuilder();
     this.ambientDesktopLauncher = options.ambientDesktopLauncher === true
       ? new AmbientDesktopTypingLauncher()
@@ -1661,6 +1693,82 @@ export class NewtypeRuntime {
     return this.localNmtTransformAdapterValue;
   }
 
+  /** #342: optional loopback listener driven by settings.webMv3BridgeUrl (null while disabled/stopped). */
+  get webMv3Bridge(): WebMv3LoopbackBridge | null {
+    return this.webMv3BridgeValue;
+  }
+
+  /** #342: live listener stats for the settings page; disabled means listening:false and null URL. */
+  webMv3BridgeStatus(): WebMv3BridgeRuntimeStatus {
+    const stats = this.webMv3BridgeValue?.stats() ?? null;
+    return {
+      configuredUrl: this.webMv3BridgeUrl,
+      listening: stats?.listening === true,
+      host: stats?.host ?? null,
+      port: stats?.port ?? null,
+      url: stats?.url ?? null,
+      activeConnections: stats?.activeConnections ?? 0,
+      snapshotCount: stats?.snapshotCount ?? 0,
+      deltaCount: stats?.deltaCount ?? 0,
+      lastError: stats?.lastError ?? this.webMv3BridgeLastError,
+    };
+  }
+
+  private async startConfiguredWebMv3Bridge(): Promise<void> {
+    if (this.webMv3BridgeValue !== null) return;
+    const raw = this.webMv3BridgeUrl;
+    // Empty, malformed or non-loopback configuration is fail-closed: no listener.
+    if (raw.length === 0 || !isLoopbackWebMv3BridgeUrl(raw)) return;
+    const parsed = new URL(raw);
+    const { createWebMv3LoopbackBridge } = await import('./web-mv3/loopback-ws-bridge.js');
+    const bridge = createWebMv3LoopbackBridge({
+      layout: this.webMv3BridgeLayout,
+      host: parsed.hostname,
+      port: Number(parsed.port),
+      path: parsed.pathname || '/',
+    });
+    this.webMv3BridgeValue = bridge;
+    try {
+      await bridge.start();
+      this.webMv3BridgeLastError = null;
+    } catch (error) {
+      this.webMv3BridgeValue = null;
+      this.webMv3BridgeLastError = error instanceof Error ? error.message : String(error);
+      try { await bridge.stop(); } catch { /* preserve the bind/start error */ }
+      throw error;
+    }
+  }
+
+  private async stopConfiguredWebMv3Bridge(): Promise<void> {
+    const bridge = this.webMv3BridgeValue;
+    if (bridge === null) return;
+    this.webMv3BridgeValue = null;
+    await bridge.stop();
+  }
+
+  /**
+   * #342: apply a live settings change to the optional listener. Empty or invalid
+   * values stop the listener (fail closed); a different valid loopback URL stops
+   * the old listener and starts a fresh one on the new host/port/path. Bind errors
+   * propagate to the caller and are also retained as lastError for the status API.
+   */
+  async setWebMv3BridgeUrl(value: unknown): Promise<WebMv3BridgeRuntimeStatus> {
+    const next = typeof value === 'string' ? value.trim() : '';
+    if (next.length === 0 || !isLoopbackWebMv3BridgeUrl(next)) {
+      await this.stopConfiguredWebMv3Bridge();
+      this.webMv3BridgeUrl = '';
+      this.webMv3BridgeLastError = null;
+      return this.webMv3BridgeStatus();
+    }
+    if (next === this.webMv3BridgeUrl && this.webMv3BridgeValue !== null) {
+      return this.webMv3BridgeStatus();
+    }
+    await this.stopConfiguredWebMv3Bridge();
+    this.webMv3BridgeUrl = next;
+    await this.startConfiguredWebMv3Bridge();
+    return this.webMv3BridgeStatus();
+  }
+
   async start(): Promise<void> {
     if (this.state !== 'STOPPED') {
       throw new Error(`Cannot start NewtypeRuntime from state ${this.state}`);
@@ -1675,6 +1783,18 @@ export class NewtypeRuntime {
         // Optional semantic channel must never block runtime startup; recall stays
         // on the pure-FTS5 path until a later successful start()/factory.
         this.hybridRecallIndexValue = null;
+      }
+    }
+    // Preserve the original synchronous start path when no listener is configured:
+    // only await when there is a valid loopback endpoint to bind.
+    if (this.webMv3BridgeUrl.length > 0 && isLoopbackWebMv3BridgeUrl(this.webMv3BridgeUrl)) {
+      try {
+        await this.startConfiguredWebMv3Bridge();
+      } catch (error) {
+        await this.stopConfiguredWebMv3Bridge().catch(() => { /* preserve the listener start error */ });
+        this.state = 'STOPPED';
+        this.sessionToken = null;
+        throw error;
       }
     }
     this.state = 'ACTIVE';
@@ -1700,6 +1820,7 @@ export class NewtypeRuntime {
     // (cancellation is idempotent). The heavier path below stays once-only
     // to preserve executor rollback / owned-ledger semantics.
     if (this.state === 'STOPPED') {
+      if (this.webMv3BridgeValue !== null) await this.stopConfiguredWebMv3Bridge();
       // #342 Scenario F: an un-started or stopped runtime may still hold an
       // un-disposed BYOK provider; dispose once without reopening STOPPING.
       if (!this.transformPipelineDisposed) {
@@ -1714,6 +1835,7 @@ export class NewtypeRuntime {
     }
     this.state = 'STOPPING';
     try {
+      if (this.webMv3BridgeValue !== null) await this.stopConfiguredWebMv3Bridge();
       // Round17: cancel/drop background jobs and clear their hard-SLA timers.
       this.teardownRuntimeOwners();
       // #342 Scenario F: BYOK clean stop. Abort in-flight provider calls and
