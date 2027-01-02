@@ -1582,6 +1582,24 @@ unsafe fn hook_thread_main(generation: u64) {
                         // page (submit / undo); the daemon forwards faithfully, including
                         // UP events via the pairing bitmap below (issue #98).
                         if crate::spatial_ink::ink_active() {
+                            if crate::tsf_focus_proxy::is_active() {
+                                // Real Win32 EDIT focus-proxy owns Microsoft Pinyin
+                                // input via the OS keyboard pipeline: pass this key
+                                // through instead of swallowing/queueing it for TSF
+                                // TestKeyDown. The hidden EDIT becomes foreground only
+                                // for the composing session and is restored on commit,
+                                // Esc, or focus loss.
+                                if vk == VK_ESCAPE_CODE {
+                                    crate::tsf_focus_proxy::note_escape_passed();
+                                }
+                                crate::tsf_focus_proxy::note_key_passthrough(vk, true);
+                                crate::overlay::request_repaint();
+                                let _ = std::thread::spawn(|| {
+                                    std::thread::sleep(std::time::Duration::from_millis(35));
+                                    crate::overlay::request_repaint();
+                                });
+                                return CallNextHookEx(None, code, wparam, lparam);
+                            }
                             // The keyboard already belongs to the editor: any key
                             // invalidates a half-armed double-space attempt.
                             DOUBLE_SPACE_LATCH.reset();
@@ -1659,7 +1677,9 @@ unsafe fn hook_thread_main(generation: u64) {
                             // Release of a key we swallowed on DOWN (issue #98/#111):
                             // swallow the UP as well, and keep the ink page's modifier
                             // state accurate while ink still owns the keyboard.
-                            if crate::spatial_ink::ink_active() {
+                            if crate::spatial_ink::ink_active()
+                                && !crate::tsf_focus_proxy::is_active()
+                            {
                                 crate::spatial_ink::ink_forward_key(vk, false);
                             }
                             return LRESULT(1);

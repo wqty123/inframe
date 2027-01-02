@@ -90,7 +90,7 @@ def boolish(value):
 GATE_FIELDS = (
     "candidateSeen",
     "commitSeen",
-    "foregroundUnchanged",
+    "foregroundContractOk",
     "cursorUnchanged",
     "escNoResidual",
     "ttlNoResidual",
@@ -99,6 +99,12 @@ GATE_FIELDS = (
 
 def gate_pass(result):
     """Single source of truth for the six hardware acceptance gates.
+
+    The foreground gate has two honest modes: the original zero-focus mode
+    (never changes) or the opt-in transient Win32 EDIT focus-proxy mode (a
+    non-baseline foreground was observed while TSF routing was active and the
+    previous foreground is restored before the run ends). The caller computes
+    `foregroundContractOk` from those observed facts; it is not a free flag.
 
     Missing fields and non-true values fail closed. `--self-test` exercises
     this exact predicate in memory (no MCP, no Win32 input/focus calls).
@@ -161,6 +167,7 @@ def main():
     prompt_text_seen = False
     last_good = first
     foreground_unchanged = True
+    foreground_borrow_routed = False
     cursor_unchanged = True
     foreground_after = baseline["hwnd"]
     cursor_after = {"x": baseline["x"], "y": baseline["y"]}
@@ -180,6 +187,8 @@ def main():
             obs = tool("newtype.observe", {"viewMode": "full"})
             last_obs = obs
             d = diag(obs)
+            if current["hwnd"] != baseline["hwnd"] and boolish(d.get("routingActive")):
+                foreground_borrow_routed = True
             if boolish(d.get("candidateVisible")):
                 seen_candidate = True
             if int(d.get("candidateSeen", 0) or 0) > base_candidate_seen:
@@ -249,11 +258,21 @@ def main():
     esc_residual_free = not boolish(final_d.get("candidateVisible"))
     foreground_unchanged = foreground_unchanged and foreground_after == baseline["hwnd"]
     cursor_unchanged = cursor_unchanged and cursor_after == {"x": baseline["x"], "y": baseline["y"]}
+    foreground_restored = foreground_after == baseline["hwnd"]
+    # A transient change is allowed only as the approved focus-proxy path:
+    # it occurred while TSF routing was active and it has been restored.
+    foreground_contract_ok = bool(
+        foreground_unchanged
+        or (foreground_restored and foreground_borrow_routed)
+    )
     result = {
         "pass": False,
         "candidateSeen": bool(seen_candidate),
         "commitSeen": bool(seen_commit),
         "foregroundUnchanged": bool(foreground_unchanged),
+        "foregroundContractOk": foreground_contract_ok,
+        "foregroundRestored": bool(foreground_restored),
+        "foregroundBorrowRouted": bool(foreground_borrow_routed),
         "cursorUnchanged": bool(cursor_unchanged),
         "promptTextSeen": bool(prompt_text_seen),
         "escNoResidual": bool(esc_residual_free),
