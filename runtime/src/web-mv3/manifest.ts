@@ -229,6 +229,7 @@ export function validateWebMv3Manifest(value: unknown): WebMv3Manifest {
       if (!/^[0-9]+$/.test(size) || !isSafeExtensionPath(path)) {
         fail('WEB_MV3_MANIFEST_UNSAFE_PATH', 'icons has an invalid size or unsafe path');
       }
+      icons[size] = path;
     }
   }
   let action: { default_title?: string } | undefined;

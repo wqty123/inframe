@@ -19,10 +19,25 @@ feeds the existing four-primitive control plane (`observe` / `paint` / `act` /
 TypeScript runtime-side contract: `runtime/src/web-mv3/` (exported as
 `@newtype/runtime/web-mv3`).
 
+## Build the unpacked package
+
+From the repo root (pure Node; no Cargo):
+
+```powershell
+npm run build
+npm run web-mv3:build
+```
+
+`runtime/scripts/build-web-mv3-extension.mjs` validates `manifest.json` with
+`runtime/src/web-mv3/manifest.ts`, copies the extension assets and writes the
+validated manifest to `runtime/dist/web-mv3-extension/`. Load that output
+directory (not the source directory) as the unpacked extension. The build
+fails if any manifest-referenced file is missing.
+
 ## Load unpacked (manual smoke)
 
-1. `chrome://extensions` -> enable Developer mode -> "Load unpacked" ->
-   select this directory.
+1. `chrome://extensions` (or `edge://extensions`) -> enable Developer mode ->
+   "Load unpacked" -> select `runtime/dist/web-mv3-extension`.
 2. Open any http(s) page. The content script extracts visible text blocks and
    sends a `snapshot` to the service worker; mutation, scroll and resize
    produce `delta` epochs.
@@ -34,6 +49,34 @@ TypeScript runtime-side contract: `runtime/src/web-mv3/` (exported as
 The runtime-side loopback listener is a seam, not part of this adapter PR: feed
 its JSON frames into `WebMv3Bridge`. The worker never needs a real Win32 HWND;
 the host supplies `WebNodeProjectionLayout` (hwnd + Client Area geometry).
+
+## Automated real-browser E2E
+
+```powershell
+# after npm run build && npm run web-mv3:build
+node runtime/scripts/web-mv3-e2e-smoke.mjs
+```
+
+This starts a local fixture HTTP page and a loopback WebSocket bridge, launches
+**headless Edge** (`--headless=new`) with a fresh temporary `--user-data-dir`,
+loads the built unpacked extension, configures `newtypeWebMv3BridgeUrl` via the
+service worker's `chrome.storage.local`, then verifies: content hello -> real
+DOM block extraction -> snapshot -> `WebMv3Bridge.ingest()` projection ->
+generation-guarded `applyText` -> commandResult -> delta -> actual page DOM
+value. It also asserts the password block text is empty at capture. The browser
+process tree and temporary profile are torn down by the script.
+
+In this Windows environment Edge 159 loaded the extension via
+`--load-extension`; branded Chrome 159 did not expose our service worker target
+with the same CLI flag in a probe (use Edge or Chrome for Testing). The script
+also supports `--browser <path>`, `--extension <dir>`, `--timeout-ms <n>` and
+`--keep-temp` for diagnosis.
+
+`content-loader.js` marks `__newtypeWebMv3LoaderStarted` before importing the
+content module; `content.js` must not auto-start a second runtime when that flag
+is set (the loader calls `bootWebMv3ContentScript()` itself). Without the guard
+two runtimes with different `documentKey`s capture the same page and delta
+messages are rejected as `WEB_MV3_DOCUMENT_MISMATCH`.
 
 ## Wire contract (runtime/src/web-mv3/protocol.ts)
 
