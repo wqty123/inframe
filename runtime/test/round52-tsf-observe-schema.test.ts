@@ -48,6 +48,7 @@ test('round52: complete valid tsfHost diagnostics parse and survive', () => {
     candidateSeen: 2,
     commitSeen: 1,
     queueDrops: 0,
+    keyConsumed: true,
     unavailableReason: 'callbacks: advise KeyEventSink E_INVALIDARG',
     keySinkDegradedReason: 'advise KeyEventSink: E_INVALIDARG',
   };

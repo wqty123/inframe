@@ -1713,6 +1713,11 @@ pub struct SpatialInkImeStatus {
     /// Optional non-fatal key-sink advice degradation (healthy omits it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_sink_degraded_reason: Option<String>,
+    /// True only after a real TSF TIP has reported a key consumed via
+    /// `ITfKeystrokeMgr::TestKeyDown`/`TestKeyUp` (`eaten=TRUE`). Until then the
+    /// TS gate keeps the fail-open `micro_input_bar` fallback active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_consumed: bool,
 }
 
 impl SpatialInkImeStatus {
@@ -1728,6 +1733,7 @@ impl SpatialInkImeStatus {
             queue_drops: 0,
             unavailable_reason: Some("unsupported: native TSF host is Windows-only".into()),
             key_sink_degraded_reason: None,
+            key_consumed: false,
         }
     }
 }
@@ -1747,6 +1753,10 @@ pub struct InputHealth {
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A single node-level change in a `showDiff` UIA delta. `path` is the

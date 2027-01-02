@@ -24,6 +24,19 @@ test('P-5 tsfHost gate prefers the native TSF host only while routing is healthy
   });
 });
 
+test('P-5 routing-active tsfHost without TIP-consumption evidence falls back to the micro-input bar', () => {
+  const unverified: TsfHostStatus = { routingActive: true, candidateVisible: false, candidateSeen: 0, commitSeen: 0, keyConsumed: false };
+  assert.deepEqual(gateTsfHostMicroInput(unverified), {
+    route: 'micro_input_bar', reason: 'tsf_host_unverified', tsfHostAvailable: false, openMicroInputBar: true,
+  });
+  assert.deepEqual(gateTsfHostMicroInput({ ...unverified, keyConsumed: true }), {
+    route: 'tsf_host', reason: 'tsf_host_active', tsfHostAvailable: true, openMicroInputBar: false,
+  });
+  assert.deepEqual(gateTsfHostMicroInput({ ...unverified, candidateVisible: true }), {
+    route: 'tsf_host', reason: 'tsf_host_active', tsfHostAvailable: true, openMicroInputBar: false,
+  });
+});
+
 test('P-5 tsfHost diagnostics flow through ObserveResult and the gate updates with status', async () => {
   const runtime = new NewtypeRuntime({ bareObserveDesktopProbe: null });
   await runtime.start();
