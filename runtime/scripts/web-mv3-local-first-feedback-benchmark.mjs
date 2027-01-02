@@ -213,6 +213,9 @@ async function main() {
       return result.result ? result.result.value : undefined;
     };
     await waitFor(async () => (await evaluate('!!(window.__ntLF && window.__ntLF.ready)')) === true, args.timeoutMs, 'benchmark page module ready');
+    const gitText = (argv) => { const gitProbe = spawnSync('git', argv, { cwd: root, encoding: 'utf8', windowsHide: true }); return gitProbe.status === 0 ? gitProbe.stdout.trim() : ''; };
+    const measuredHead = gitText(['rev-parse', 'HEAD']) || 'unknown';
+    const measuredBase = gitText(['merge-base', 'HEAD', 'origin/main']) || '9a28bfec25b248a70bca01d391b9866ea9a965ef';
     const pageMeta = await evaluate('({ href: location.href, ua: navigator.userAgent, innerWidth, innerHeight, dpr: devicePixelRatio })');
     browserUa = pageMeta.ua || browserUa;
     const snapshot = await evaluate('window.__ntLF.exportData().integrity.targets');
@@ -294,7 +297,7 @@ async function main() {
     const headless = browserArgs.includes('--headless=new');
     summary = {
       protocol: 'newtype.local-first-feedback-benchmark.v1', pass: gate.pass && structural_passed(structural) && browserGate && headless,
-      base: 'ef69297005c47da63cc7c65aeb85105832c034cd', browser: { path: browserPath, product: browserProduct, userAgent: browserUa, headless, edge159Gate: browserGate, pageWidth: pageMeta.innerWidth, pageHeight: pageMeta.innerHeight, dpr: pageMeta.dpr },
+      base: measuredBase, head: measuredHead, browser: { path: browserPath, product: browserProduct, userAgent: browserUa, headless, edge159Gate: browserGate, pageWidth: pageMeta.innerWidth, pageHeight: pageMeta.innerHeight, dpr: pageMeta.dpr },
       samples: { perAction: args.samples, warmupExcluded: args.warmup }, gate,
       structural: { pass: structural_passed(structural), checks: structural, page: { errors: integrity.errors, maxPointerPoints: integrity.maxPointerPoints, pointerTrusted: integrity.pointerTrusted, snapshotBlocks: integrity.snapshotBlocks } },
       overall: { pass: gate.pass && structural_passed(structural) && browserGate && headless, failures: [...gate.failures].concat(structural_failures(structural)).concat(browserGate ? [] : ['browser is not Edge 159']) },
