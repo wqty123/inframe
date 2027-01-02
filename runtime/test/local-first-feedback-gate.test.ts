@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   LOCAL_FIRST_FEEDBACK_ACTIONS,
+  LOCAL_FIRST_FEEDBACK_BUDGETS,
   evaluateLocalFirstFeedbackGate,
   localFirstFeedbackPercentile,
 } from '../src/web-mv3/local-first-feedback-gate.js';
@@ -15,6 +16,8 @@ test('local-first feedback gate uses linear p50/p95 and passes under budget', ()
     idiomorphInPlace: sample(8, 10),
     scrollClear: sample(8, 15),
   };
+  assert.equal(LOCAL_FIRST_FEEDBACK_BUDGETS.strokeStart.p95Ms, 16.7, 'one 60Hz frame budget is 16.7ms');
+  assert.equal(LOCAL_FIRST_FEEDBACK_BUDGETS.idiomorphInPlace.p95Ms, 16.7);
   const result = evaluateLocalFirstFeedbackGate(samples);
   assert.equal(result.pass, true, JSON.stringify(result.failures));
   assert.equal(result.actions.strokeStart.p50Ms, 10.5);

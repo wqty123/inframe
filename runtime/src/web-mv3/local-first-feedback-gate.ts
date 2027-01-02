@@ -21,17 +21,21 @@ export interface LocalFirstFeedbackBudget {
   readonly maxMs: number;
 }
 
+/** A 60 Hz display frame: 16.7 ms is the true scheduler floor, not 16.0. */
+export const LOCAL_FIRST_FEEDBACK_ONE_FRAME_BUDGET_MS = 16.7;
+
 /**
  * Hard perceptual budgets for local-only feedback. strokeStart and the
- * in-place idiomoph update target one display frame; circle-hit includes the
+ * in-place Idiomorph update target one 60 Hz display frame (16.7 ms, not a
+ * rounded-down 16.0); circle-hit includes the
  * local polygon hit-test + DOM highlight and scroll-clear includes the scroll
  * event + removal, so both get the 50 ms interactive ceiling. No path waits
  * for a model turn or network request.
  */
 export const LOCAL_FIRST_FEEDBACK_BUDGETS: Readonly<Record<LocalFirstFeedbackAction, LocalFirstFeedbackBudget>> = {
-  strokeStart: { p95Ms: 16, maxMs: 50 },
+  strokeStart: { p95Ms: LOCAL_FIRST_FEEDBACK_ONE_FRAME_BUDGET_MS, maxMs: 50 },
   circleHitHighlight: { p95Ms: 50, maxMs: 50 },
-  idiomorphInPlace: { p95Ms: 16, maxMs: 50 },
+  idiomorphInPlace: { p95Ms: LOCAL_FIRST_FEEDBACK_ONE_FRAME_BUDGET_MS, maxMs: 50 },
   scrollClear: { p95Ms: 50, maxMs: 50 },
 };
 
