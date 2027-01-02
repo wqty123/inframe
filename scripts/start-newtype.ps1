@@ -120,6 +120,15 @@ if (-not $pre.Ok) {
   Write-Error ('Newtype preflight failed.' + [Environment]::NewLine + (($pre.Messages | ForEach-Object { ' - ' + $_ }) -join [Environment]::NewLine))
   exit 1
 }
+try { $nodeCmd = Get-Command node -ErrorAction Stop } catch { $nodeCmd = $null }
+$layer1FocusProxyEnabled = $false
+$layer1FocusProxyProbe = Join-Path $RepoRoot 'runtime\scripts\native-layer1-launch-env.mjs'
+if ($nodeCmd -and (Test-Path -LiteralPath $layer1FocusProxyProbe -PathType Leaf)) {
+  try {
+    $probeOut = & $nodeCmd.Source $layer1FocusProxyProbe 2>$null
+    $layer1FocusProxyEnabled = ($LASTEXITCODE -eq 0 -and (($probeOut | Out-String).Trim() -eq '1'))
+  } catch { $layer1FocusProxyEnabled = $false }
+}
 $existing = Get-NewtypeProcessState -RepoRoot $RepoRoot
 $pipeNow = Test-NewtypeNamedPipe
 $settingsNow = Test-NewtypeSettingsHealth -SettingsPort $McpPort
@@ -143,6 +152,7 @@ if ($isDryRun) {
   Write-Output ("[dry-run] Start-Process hidden daemon: $($paths.DaemonExe) cwd=$RepoRoot")
   Write-Output ("[dry-run] Start-Process hidden runtime: node `"$($paths.RuntimeEntry)`" --port $McpPort")
   Write-Output ("[dry-run] environment for runtime: INFRAME_SHUTDOWN_FILE=$($paths.ShutdownFile)")
+  if ($layer1FocusProxyEnabled) { Write-Output '[dry-run] layer1 focus-proxy env: NEWTYPE_TSF_FOCUS_PROXY=1 NEWTYPE_TSF_FOCUS_PROXY_BARE=1' } else { Write-Output '[dry-run] layer1 focus-proxy env: disabled (remove both)' }
   Write-Output ("[dry-run] Health wait <=${HealthTimeoutSec}s: named pipe inframe-layer1-v2 and GET $settingsUrl = 200")
   Write-Output ('[dry-run] no process, PID file or log was created.')
   exit 0
@@ -151,12 +161,22 @@ New-Item -ItemType Directory -Force -Path $paths.RunDir | Out-Null
 Remove-Item -Force -LiteralPath $paths.ShutdownFile -ErrorAction SilentlyContinue
 $daemon = $null; $runtime = $null
 try {
-  $daemon = Start-Process -FilePath $paths.DaemonExe -WorkingDirectory $RepoRoot -WindowStyle Hidden -RedirectStandardOutput $paths.DaemonOutLog -RedirectStandardError $paths.DaemonErrLog -PassThru
+  $focusProxyEnvNames = @('NEWTYPE_TSF_FOCUS_PROXY', 'NEWTYPE_TSF_FOCUS_PROXY_BARE')
+  $previousFocusProxyEnv = @{}
+  foreach ($name in $focusProxyEnvNames) { $previousFocusProxyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+  try {
+    foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+    if ($layer1FocusProxyEnabled) {
+      foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, '1', 'Process') }
+    }
+    $daemon = Start-Process -FilePath $paths.DaemonExe -WorkingDirectory $RepoRoot -WindowStyle Hidden -RedirectStandardOutput $paths.DaemonOutLog -RedirectStandardError $paths.DaemonErrLog -PassThru
+  } finally {
+    foreach ($name in $focusProxyEnvNames) { [Environment]::SetEnvironmentVariable($name, $previousFocusProxyEnv[$name], 'Process') }
+  }
   Set-Content -LiteralPath $paths.DaemonPidFile -Value ([string]$daemon.Id) -Encoding ascii
   if (-not (Wait-Condition -Condition { Test-NewtypeNamedPipe } -TimeoutSec $HealthTimeoutSec)) {
     Write-Error "Newtype daemon did not expose the named pipe within ${HealthTimeoutSec}s."; Show-LogTail $paths.DaemonErrLog; throw 'daemon health failed'
   }
-  $nodeCmd = Get-Command node -ErrorAction Stop
   $oldShutdown = $env:INFRAME_SHUTDOWN_FILE
   $env:INFRAME_SHUTDOWN_FILE = $paths.ShutdownFile
   try {

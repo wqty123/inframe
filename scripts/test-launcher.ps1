@@ -40,6 +40,14 @@ try {
   $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action start -DryRun -RepoRoot $tmp -McpPort $ports 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String)
   Assert-True ($exit -eq 0 -and $text -match 'Start-Process hidden daemon' -and $text -match 'no process, PID file or log was created') 'launcher --dry-run plans hidden processes and does not start them'
+  Assert-True ($text -match 'layer1 focus-proxy env: disabled \(remove both\)') 'launcher dry-run defaults focus-proxy env to fail-closed disabled'
+  $probe = Join-Path $tmp 'runtime\scripts\native-layer1-launch-env.mjs'
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $probe) | Out-Null
+  Set-Content -LiteralPath $probe -Value "console.log('1');" -Encoding ascii
+  $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action start -DryRun -RepoRoot $tmp -McpPort $ports 2>&1
+  $exit = $LASTEXITCODE; $text = ($out | Out-String)
+  Assert-True ($exit -eq 0 -and $text -match 'layer1 focus-proxy env: NEWTYPE_TSF_FOCUS_PROXY=1 NEWTYPE_TSF_FOCUS_PROXY_BARE=1') 'launcher dry-run reads positive focus-proxy opt-in and injects both flags'
+  Remove-Item -LiteralPath $probe -ErrorAction SilentlyContinue
   $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -Action status -DryRun -RepoRoot $tmp -McpPort $ports 2>&1
   $exit = $LASTEXITCODE; $text = ($out | Out-String); $status = $text | ConvertFrom-Json
   Assert-True ($exit -eq 1 -and $status.running -eq $false -and $status.dryRun -eq $true) 'status JSON reports non-running state without mutating'
