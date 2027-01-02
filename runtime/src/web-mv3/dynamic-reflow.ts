@@ -186,14 +186,12 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
       obstacles: layout.obstacles,
     });
     if (placement === null) return null;
-    revision += 1;
-    updateCount += 1;
-    lastReason = reason;
     const previousRect = lastPlacement ? lastPlacement.rect : null;
+    const nextRevision = revision + 1;
     const placedAtBeforeApply = now();
     const draft: DynamicReflowUpdate = {
       protocol: DYNAMIC_REFLOW_PROTOCOL,
-      revision,
+      revision: nextRevision,
       reason,
       placement,
       rect: placement.rect,
@@ -204,7 +202,13 @@ export function createDynamicReflowController(options: CreateDynamicReflowContro
       reflowMs: placedAtBeforeApply - started,
       withinFrame: true,
     };
-    try { options.apply?.(draft); } catch { /* apply failures must not mark a placement */ }
+    try { options.apply?.(draft); } catch { /* failed apply must not commit the draft */ return null; }
+    // Commit only after the caller's apply succeeded: a thrown apply leaves the
+    // previous update/placement/signature and the counters untouched so the next
+    // valid reflow retries the same next revision.
+    revision = nextRevision;
+    updateCount += 1;
+    lastReason = reason;
     const finished = now();
     const eventToReflowMs = eventAt === null ? null : finished - eventAt;
     const update: DynamicReflowUpdate = {
