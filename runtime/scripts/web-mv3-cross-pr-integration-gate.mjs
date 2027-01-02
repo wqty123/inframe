@@ -130,6 +130,14 @@ async function main() {
   let loopbackExportEvidence = null;
   let loopbackSecurityEvidence = null;
   let denseEvidence = null;
+  let hostBorderSampler = null;
+  let hostBorderSamplerChild = null;
+  let connectorPrimitive = null;
+  let connectorPrimitiveChild = null;
+  let hostBorderExportEvidence = null;
+  let connectorExportEvidence = null;
+  let hostBorderEvidence = null;
+  let connectorEvidence = null;
   const cleanup = [];
   const scratch = mkdtempSync(join(tmpdir(), 'newtype-web-mv3-cross-pr-gate-'));
 
@@ -138,7 +146,7 @@ async function main() {
     const builtManifestPath = join(root, 'runtime', 'dist', 'web-mv3-extension', 'manifest.json');
     const requiredCompiledModules = [
       'circle-to-ask.js', 'occlusion-placement.js', 'stale-cleanup.js', 'local-first-feedback-gate.js',
-      'circle-local-do.js', 'local-do-overlay.js', 'adaptive-local-do.js', 'dynamic-reflow.js', 'loopback-ws-bridge.js',
+      'circle-local-do.js', 'local-do-overlay.js', 'adaptive-local-do.js', 'dynamic-reflow.js', 'loopback-ws-bridge.js', 'connector-primitive.js',
     ];
     const compileMissing = requiredCompiledModules.filter((name) => !existsSync(join(root, 'runtime', 'dist', 'src', 'web-mv3', name)));
     const compiled = await import(pathToFileURL(compiledPath).href);
@@ -238,6 +246,55 @@ async function main() {
     loopbackSecurityEvidence = { bindHost: '0.0.0.0', invalidBind, peers: { ipv4Loopback: compiled.isStrictLoopbackPeerAddress('127.0.0.1'), ipv6Loopback: compiled.isStrictLoopbackPeerAddress('::1'), nonLoopback: compiled.isStrictLoopbackPeerAddress('10.0.0.1'), spoofedHostname: compiled.isStrictLoopbackPeerAddress('127.0.0.1.evil.example') }, hostHeader: { loopback: compiled.isStrictLoopbackHostHeader('127.0.0.1:1234'), bad: compiled.isStrictLoopbackHostHeader('evil.example:1234') }, origin: { loopback: compiled.isAllowedWebMv3BridgeOrigin('http://127.0.0.1:3000'), bad: compiled.isAllowedWebMv3BridgeOrigin('https://evil.example') } };
     checks.push(check('loopback-bridge-non-loopback-reject', loopbackSecurityPass, loopbackSecurityEvidence));
 
+    // #459 host border/background sampler public export contract (module-level exports).
+    const hostBorderModulePath = join(root, 'runtime', 'dist', 'src', 'host-border-style-sampler.js');
+    const hostBorderModule = existsSync(hostBorderModulePath) ? await import(pathToFileURL(hostBorderModulePath).href) : {};
+    const hostBorderExportSpecs = [
+      ['sampleHostBorderStyle', 'function'], ['sampleHostBorderStyleFromComputed', 'function'], ['sampleHostElementBorderStyle', 'function'],
+      ['parseHostCssColor', 'function'], ['parseHostCssGradient', 'function'], ['compositeHostColors', 'function'],
+      ['HOST_BORDER_STYLE_SAMPLER_PROTOCOL', 'string'], ['HOST_BORDER_STYLE_DEFAULT_CANVAS_RGB', 'object'], ['HOST_BORDER_STYLE_DEFAULT_GRADIENT_SAMPLES', 'number'],
+    ];
+    const missingHostBorderExports = hostBorderExportSpecs.filter(([key, type]) => typeof hostBorderModule[key] !== type).map(([key]) => key);
+    let hostBorderProbe = null;
+    try {
+      if (missingHostBorderExports.length === 0) {
+        const probeColor = hostBorderModule.parseHostCssColor('rgba(255, 0, 0, 0.5)');
+        const probeGradient = hostBorderModule.parseHostCssGradient('linear-gradient(90deg, rgb(255,0,0) 0%, rgb(0,0,255) 100%)');
+        const probeComposite = hostBorderModule.compositeHostColors(probeColor, { css: 'rgb(255, 255, 255)', rgb: [255, 255, 255], alpha: 1 });
+        hostBorderProbe = { colorAlpha: probeColor && probeColor.alpha, gradientStops: probeGradient && probeGradient.length, compositeRgb: probeComposite && probeComposite.rgb, aliasMatches: hostBorderModule.sampleHostElementBorderStyle === hostBorderModule.sampleHostBorderStyle };
+      }
+    } catch (error) { hostBorderProbe = { error: String(error && error.stack || error) }; }
+    hostBorderExportEvidence = {
+      module: 'runtime/dist/src/host-border-style-sampler.js', missing: missingHostBorderExports, required: hostBorderExportSpecs.map(([key, type]) => key + ':' + type),
+      protocol: hostBorderModule.HOST_BORDER_STYLE_SAMPLER_PROTOCOL, canvasRgb: hostBorderModule.HOST_BORDER_STYLE_DEFAULT_CANVAS_RGB,
+      gradientSamples: hostBorderModule.HOST_BORDER_STYLE_DEFAULT_GRADIENT_SAMPLES, probe: hostBorderProbe,
+    };
+    const hostBorderExportPass = missingHostBorderExports.length === 0
+      && hostBorderModule.HOST_BORDER_STYLE_SAMPLER_PROTOCOL === 'newtype.host-border-style-sampler.v1'
+      && Array.isArray(hostBorderModule.HOST_BORDER_STYLE_DEFAULT_CANVAS_RGB) && hostBorderModule.HOST_BORDER_STYLE_DEFAULT_CANVAS_RGB.join(',') === '255,255,255'
+      && hostBorderModule.HOST_BORDER_STYLE_DEFAULT_GRADIENT_SAMPLES === 9
+      && !!hostBorderProbe && hostBorderProbe.colorAlpha === 0.5 && hostBorderProbe.gradientStops === 2
+      && !!hostBorderProbe.compositeRgb && JSON.stringify(hostBorderProbe.compositeRgb) === JSON.stringify([255, 127.5, 127.5]) && hostBorderProbe.aliasMatches === true;
+    checks.push(check('host-border-sampler-export-contract', hostBorderExportPass, hostBorderExportEvidence));
+
+    // #462 connector-primitive public export contract (web-mv3 index + compiled runtime index).
+    const connectorExportSpecs = [
+      ['planConnector', 'function'], ['connectorSvgMarkup', 'function'], ['buildConnectorPath', 'function'], ['resolveConnectorAnchor', 'function'],
+      ['resolveConnectorTarget', 'function'], ['connectorContentSlot', 'function'], ['ConnectorPrimitiveError', 'function'],
+      ['CONNECTOR_PRIMITIVE_PROTOCOL', 'string'], ['CONNECTOR_CHROME', 'object'], ['CONNECTOR_DEFAULT_STROKE_WIDTH', 'number'], ['CONNECTOR_DEFAULT_MARKER_SIZE', 'number'],
+    ];
+    const missingConnectorExports = [];
+    for (const [key, expectedType] of connectorExportSpecs) {
+      if (typeof webMv3Index[key] !== expectedType) missingConnectorExports.push('web-mv3:' + key);
+      if (typeof compiled[key] !== expectedType) missingConnectorExports.push('runtime:' + key);
+    }
+    connectorExportEvidence = { missing: missingConnectorExports, required: connectorExportSpecs.map(([key, type]) => key + ':' + type),
+      protocol: webMv3Index.CONNECTOR_PRIMITIVE_PROTOCOL, chrome: webMv3Index.CONNECTOR_CHROME, defaultStrokeWidth: webMv3Index.CONNECTOR_DEFAULT_STROKE_WIDTH, defaultMarkerSize: webMv3Index.CONNECTOR_DEFAULT_MARKER_SIZE,
+      entrypoints: ['runtime/dist/src/web-mv3/index.js', 'runtime/dist/src/index.js'] };
+    checks.push(check('connector-primitive-export-contract', missingConnectorExports.length === 0
+      && webMv3Index.CONNECTOR_PRIMITIVE_PROTOCOL === 'newtype.connector-primitive.v1'
+      && webMv3Index.CONNECTOR_CHROME && typeof webMv3Index.CONNECTOR_CHROME === 'object'
+      && webMv3Index.CONNECTOR_DEFAULT_STROKE_WIDTH === 2 && webMv3Index.CONNECTOR_DEFAULT_MARKER_SIZE === 8, connectorExportEvidence));
     // #443 dense 59->60 obstacle dynamic reflow stress benchmark using the compiled planner/controller.
     denseStressChild = runNode('dense-dynamic-reflow-stress', 'runtime/scripts/bench-web-mv3-dynamic-reflow-stress.mjs', ['--samples', String(args.samples)], args.timeoutMs);
     writeFileSync(join(scratch, 'dense-stress.stdout.txt'), denseStressChild.stdout, 'utf8');
@@ -456,6 +513,67 @@ async function main() {
         burstA: denseBurstOk(denseBurstA, 'resize', 2), burstB: denseBurstOk(denseBurstB, 'mutation', 3), withinFrame: !!(denseBurstA && denseBurstA.withinFrame === true && denseBurstB && denseBurstB.withinFrame === true) },
       note: 'stress benchmark uses compiled planZeroOcclusionPlacement + createDynamicReflowController; zero-overlap/overflow asserted by child' };
     checks.push(check('dense-reflow-stress-evidence', denseStressPass, denseEvidence));
+    // #459 / #462 standalone Edge 159 E2Es: export-contract execution evidence.
+    hostBorderSamplerChild = runNode('host-border-sampler', 'runtime/scripts/host-border-style-sampler-e2e.mjs', [...(args.browser ? ['--browser', args.browser] : []), '--timeout-ms', '120000'], args.timeoutMs);
+    writeFileSync(join(scratch, 'host-border-sampler.stdout.txt'), hostBorderSamplerChild.stdout, 'utf8');
+    checks.push(check('host-border-sampler-e2e-process', hostBorderSamplerChild.status === 0 && !hostBorderSamplerChild.timedOut && !hostBorderSamplerChild.spawnError,
+      { exit: hostBorderSamplerChild.status, signal: hostBorderSamplerChild.signal, timedOut: hostBorderSamplerChild.timedOut, spawnError: hostBorderSamplerChild.spawnError, durationMs: hostBorderSamplerChild.durationMs }));
+    const hostBorderRaw = lastLineWithPrefix(hostBorderSamplerChild.stdout, 'HOST_BORDER_STYLE_SAMPLER_E2E_RESULT=');
+    if (hostBorderRaw) { try { hostBorderSampler = JSON.parse(hostBorderRaw); } catch { hostBorderSampler = null; } }
+    connectorPrimitiveChild = runNode('connector-primitive-edge', 'runtime/scripts/connector-primitive-edge-e2e.mjs', [...(args.browser ? ['--browser', args.browser] : []), '--timeout-ms', '120000'], args.timeoutMs);
+    writeFileSync(join(scratch, 'connector-primitive.stdout.txt'), connectorPrimitiveChild.stdout, 'utf8');
+    checks.push(check('connector-primitive-e2e-process', connectorPrimitiveChild.status === 0 && !connectorPrimitiveChild.timedOut && !connectorPrimitiveChild.spawnError,
+      { exit: connectorPrimitiveChild.status, signal: connectorPrimitiveChild.signal, timedOut: connectorPrimitiveChild.timedOut, spawnError: connectorPrimitiveChild.spawnError, durationMs: connectorPrimitiveChild.durationMs }));
+    const connectorRaw = lastLineWithPrefix(connectorPrimitiveChild.stdout, 'CONNECTOR_PRIMITIVE_EDGE_E2E_RESULT=');
+    if (connectorRaw) { try { connectorPrimitive = JSON.parse(connectorRaw); } catch { connectorPrimitive = null; } }
+
+    const hb = hostBorderSampler || {};
+    const hbCases = hb.cases || {};
+    const hbInput = hbCases.borderedInput || {};
+    const hbButton = hbCases.borderedButton || {};
+    const hbCard = hbCases.borderCard || {};
+    const hbPlain = hbCases.plainText || {};
+    const hbAlpha = hbCases.alphaTarget || {};
+    const hbGradient = hbCases.gradientChild || {};
+    const hbTransparent = hbCases.transparentChild || {};
+    const hbFallback = hbCases.fallbackEmpty || {};
+    const sameRgb = (a, b) => Array.isArray(a) && a.length === 3 && a.every((v, i) => Number.isFinite(v) && Math.abs(v - b[i]) <= 0.1);
+    const hostBorderPass = hb.ok === true && /^Edg\/159\./.test(hb.browserProduct || '')
+      && !!hbInput.border && JSON.stringify(hbInput.border.widths) === JSON.stringify({ top: 2, right: 4, bottom: 6, left: 12 })
+      && JSON.stringify(hbInput.border.visibleSides) === JSON.stringify(['top', 'right', 'bottom']) && hbInput.border.visibleColors.length === 3
+      && hbInput.border.sides && hbInput.border.sides.find((side) => side.side === 'left').visible === false
+      && hbInput.border.radius && hbInput.border.radius.topLeft.x === 12 && hbInput.border.radius.topRight.x === 25 && hbInput.border.radius.bottomRight.x === 5 && hbInput.border.radius.bottomLeft.x === 16
+      && hbInput.anchor.kind === 'bordered-box' && hbInput.border.contour.length === 20
+      && hbButton.border.widths.right === 10 && hbButton.border.radius.topLeft.x === 22 && hbButton.anchor.kind === 'bordered-box'
+      && JSON.stringify(hbCard.border.visibleSides) === JSON.stringify(['top', 'bottom', 'left']) && hbCard.border.radius.bottomRight.x === 24
+      && hbPlain.border.visible === false && hbPlain.anchor.kind === 'text-line' && hbPlain.textLine && hbPlain.anchor.baselineY > hbPlain.anchor.rect.y
+      && hbAlpha.background.kind === 'composited' && sameRgb(hbAlpha.background.opaqueRgb, [95.625, 143.625, 191.25])
+      && hbGradient.background.kind === 'gradient-fallback' && hbGradient.background.opaqueRgb === null && hbGradient.background.gradientStops.length === 2
+      && hbGradient.background.contrastBackground && hbGradient.background.contrastBackground.kind === 'gradient'
+      && hbTransparent.background.kind === 'transparent-fallback' && sameRgb(hbTransparent.background.opaqueRgb, [255, 255, 255])
+      && hbFallback.anchor.kind === 'fallback-rect' && hbFallback.anchor.fallbackUsed === true
+      && hb.solver && hb.solver.solidOk === true && Number.isFinite(hb.solver.gradientSampleCount) && hb.solver.gradientSampleCount >= 2
+      && hb.cleanup && hb.cleanup.browserExited === true && hb.cleanup.profileRemoved === true && hb.cleanup.serverClosed === true;
+    hostBorderEvidence = { ok: hostBorderPass, browserProduct: hb.browserProduct, cases: { input: { widths: hbInput.border && hbInput.border.widths, visibleSides: hbInput.border && hbInput.border.visibleSides, anchor: hbInput.anchor && hbInput.anchor.kind }, plain: hbPlain.anchor && hbPlain.anchor.kind, gradient: hbGradient.background && hbGradient.background.kind, alpha: hbAlpha.background && hbAlpha.background.opaqueRgb }, solver: hb.solver, cleanup: hb.cleanup };
+    checks.push(check('host-border-sampler-e2e-evidence', hostBorderPass, hostBorderEvidence));
+
+    const cp = connectorPrimitive || {};
+    const cpCases = Array.isArray(cp.cases) ? cp.cases : [];
+    const cpNames = cpCases.map((item) => item.name).sort();
+    const cpPaths = [...new Set(cpCases.map((item) => item.pathKind))].sort();
+    const cpStyles = [...new Set(cpCases.map((item) => item.strokeStyle))].sort();
+    const connectorPass = cp.ok === true && cp.mode === 'headless-edge' && /^Edg\/159\./.test(cp.browserProduct || '')
+      && cp.caseCount >= 5 && cpCases.length === cp.caseCount && cpNames.includes('straight-edge') && cpNames.includes('dashed-bezier') && cpNames.includes('dotted-elbow') && cpNames.includes('bracket-elbow') && cpNames.includes('brush-bezier')
+      && cpPaths.includes('straight') && cpPaths.includes('elbow') && cpPaths.includes('bezier')
+      && cpStyles.includes('solid') && cpStyles.includes('dashed') && cpStyles.includes('dotted')
+      && cpCases.every((item) => item.contentZeroChrome === true) && cpCases.filter((item) => item.targetKind === 'placement').every((item) => item.targetPlacementOk === true)
+      && cp.focus && cp.focus.stillFocused === true && cp.focus.after && cp.focus.after.activeId === 'focus-probe' && cp.focus.after.start === 2 && cp.focus.after.end === 5
+      && cp.chrome && cp.chrome.chromeOffenders === 0 && cp.chrome.forbiddenEls === 0 && cp.chrome.dialogs === 0 && cp.chrome.interactiveInContent === 0
+      && cp.render && cp.render.cases === cp.caseCount && cp.render.contentSlots === cp.caseCount
+      && Array.isArray(cp.rendered) && cp.rendered.length === cp.caseCount && Array.isArray(cp.contents) && cp.contents.length === cp.caseCount
+      && cp.cleanup && cp.cleanup.browserExited === true && cp.cleanup.profileRemoved === true && cp.cleanup.fixtureServerClosed === true;
+    connectorEvidence = { ok: connectorPass, browserProduct: cp.browserProduct, caseCount: cp.caseCount, names: cpNames, pathKinds: cpPaths, strokeStyles: cpStyles, focus: cp.focus, chrome: cp.chrome, render: cp.render, cleanup: cp.cleanup };
+    checks.push(check('connector-primitive-e2e-evidence', connectorPass, connectorEvidence));
     if (benchmark && benchmark.gate) {
       const actions = benchmark.gate.actions || {};
       const recomputed = {};
@@ -516,6 +634,8 @@ async function main() {
       latency: benchmark && benchmark.gate ? benchmark.gate.actions : null,
       denseReflow: denseEvidence,
       loopbackBridge: { exportContract: loopbackExportEvidence, security: loopbackSecurityEvidence },
+      hostBorderSampler: { exportContract: hostBorderExportEvidence, e2e: hostBorderEvidence },
+      connectorPrimitive: { exportContract: connectorExportEvidence, e2e: connectorEvidence },
       dynamicReflow: e2e ? e2e.dynamicReflow : null,
       zeroResidual: e2e ? {
         ghostCount: sumAfterCounts(e2e.staleCleanup), residualNodes: e2e.staleCleanup.residualNodes,
@@ -530,6 +650,8 @@ async function main() {
         benchmark: benchmarkChild ? { exit: benchmarkChild.status, durationMs: benchmarkChild.durationMs, stdoutSha256: sha256(Buffer.from(benchmarkChild.stdout, 'utf8')) } : null,
         e2e: e2eChild ? { exit: e2eChild.status, durationMs: e2eChild.durationMs, stdoutSha256: sha256(Buffer.from(e2eChild.stdout, 'utf8')) } : null,
         denseStress: denseStressChild ? { exit: denseStressChild.status, durationMs: denseStressChild.durationMs, stdoutSha256: sha256(Buffer.from(denseStressChild.stdout, 'utf8')) } : null,
+        hostBorderSampler: hostBorderSamplerChild ? { exit: hostBorderSamplerChild.status, durationMs: hostBorderSamplerChild.durationMs, stdoutSha256: sha256(Buffer.from(hostBorderSamplerChild.stdout, 'utf8')) } : null,
+        connectorPrimitive: connectorPrimitiveChild ? { exit: connectorPrimitiveChild.status, durationMs: connectorPrimitiveChild.durationMs, stdoutSha256: sha256(Buffer.from(connectorPrimitiveChild.stdout, 'utf8')) } : null,
       },
       failures: failed,
     };
@@ -549,6 +671,8 @@ async function main() {
       ' zero-occlusion-target-overlap-area=' + (e2e ? e2e.zeroOcclusion.targetOverlapArea : 'n/a'));
     if (denseStress && denseStress.planner) console.log('dense-reflow-stress: obstacles=' + denseStress.scene.obstacles + '->' + denseStress.scene.afterMutation + ' planner p50/p95/max=' + denseStress.planner.p50Ms + '/' + denseStress.planner.p95Ms + '/' + denseStress.planner.maxMs + 'ms candidatesEvaluated=' + denseStress.planner.candidatesEvaluated + ' burstA=' + JSON.stringify(denseStress.controller.burstA) + ' burstB=' + JSON.stringify(denseStress.controller.burstB));
     if (loopbackLifecycle && loopbackLifecycle.ok) console.log('loopback bridge lifecycle: ' + JSON.stringify({ host: loopbackLifecycle.host, port: loopbackLifecycle.port, address: loopbackLifecycle.url, listeningAfterStop: loopbackLifecycle.listeningAfterStop, activeConnectionsAfterStop: loopbackLifecycle.activeConnectionsAfterStop }));
+    if (hostBorderEvidence) console.log('host-border-sampler: ' + JSON.stringify({ ok: hostBorderEvidence.ok, browserProduct: hostBorderEvidence.browserProduct, cases: hostBorderEvidence.cases, cleanup: hostBorderEvidence.cleanup }));
+    if (connectorEvidence) console.log('connector-primitive: ' + JSON.stringify({ ok: connectorEvidence.ok, browserProduct: connectorEvidence.browserProduct, caseCount: connectorEvidence.caseCount, pathKinds: connectorEvidence.pathKinds, strokeStyles: connectorEvidence.strokeStyles, cleanup: connectorEvidence.cleanup }));
     for (const c of checks) console.log((c.pass ? 'PASS ' : 'FAIL ') + c.name);
     console.log('LOCAL_FIRST_FEEDBACK_GATE=' + (benchmark ? (benchmark.gate.pass ? 'PASS' : 'FAIL') : 'n/a'));
     console.log('MCP_PRIMITIVES=' + (mcp ? mcp.registered.join(',') : 'n/a'));
