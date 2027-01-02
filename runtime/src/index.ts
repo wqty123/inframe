@@ -105,6 +105,8 @@ export type {
   OpticalBlendMode, HostPolarity, ScrimPlan, OpticalBlendInput, ScrimReason,
   OpticalBlendPolicy, ApcaInkTokens,
 } from './optical-blend-policy.js';
+/** #374: pure white/#0a0a0a spatial-ink contrast policy with clear luminance switch. */
+export * from './spatial-ink-style.js';
 /**
  * #237/#248: production-wired file/document-anchored persistence store + canonical keys
  * (startLayer1McpRuntime default, InframeRuntime.fileAnchorStore, local inframe.act fileAnchor.*, observe.fileAnchor).

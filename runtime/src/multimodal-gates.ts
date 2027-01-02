@@ -18,6 +18,11 @@ import {
   type Substrate,
 } from './living-node.js';
 import type { Point, TsfHostGateDecision, TsfHostStatus } from './types.js';
+import {
+  spatialInkPaletteForBackground,
+  SPATIAL_INK_PURE_LINE_CHROME,
+  type SpatialInkPureLinePalette,
+} from './spatial-ink-style.js';
 
 export const DEFAULT_ALWAYS_ON_VAD = false as const;
 export const GAZE_MIN_CONFIDENCE = 0.65;
@@ -280,6 +285,41 @@ export class MicroInputBarController {
       focusBorrowed: false,
     };
   }
+}
+
+
+export const MICRO_INPUT_BAR_PURE_LINE_PROTOCOL = 'newtype.micro_input_bar.pure-line.v1' as const;
+
+/**
+ * Pure presentation contract for the logical micro_input_bar fallback.
+ * Audit: this repository currently has no host DOM renderer for micro_input_bar
+ * (only MicroInputBarController state); browsers/companions that do render it
+ * use this single-underline text contract and the .l1-micro-input-bar CSS.
+ */
+export interface MicroInputBarPureLinePresentation {
+  readonly protocol: typeof MICRO_INPUT_BAR_PURE_LINE_PROTOCOL;
+  readonly className: 'l1-micro-input-bar';
+  readonly palette: SpatialInkPureLinePalette;
+  readonly chrome: typeof SPATIAL_INK_PURE_LINE_CHROME;
+  readonly attributes: Readonly<Record<string, string>>;
+  readonly styleText: string;
+}
+
+export function planMicroInputBarPureLinePresentation(
+  backgroundRgb: unknown,
+): MicroInputBarPureLinePresentation | null {
+  const palette = spatialInkPaletteForBackground(backgroundRgb);
+  if (!palette) return null;
+  return {
+    protocol: MICRO_INPUT_BAR_PURE_LINE_PROTOCOL,
+    className: 'l1-micro-input-bar',
+    palette,
+    chrome: SPATIAL_INK_PURE_LINE_CHROME,
+    attributes: Object.freeze({ 'data-l1-micro-input-bar': '1', 'data-spatial-ink-pure-line': '1' }),
+    styleText: 'background:transparent;border:0;border-bottom:1px solid ' + palette.underlineCss
+      + ';border-radius:0;box-shadow:none;outline:none;color:' + palette.inkCss
+      + ';text-shadow:none;pointer-events:auto;',
+  };
 }
 
 export interface AsyncChartExtractionPlan {

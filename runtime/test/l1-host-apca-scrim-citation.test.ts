@@ -665,3 +665,22 @@ test('forced-colors and reduced-motion guards take precedence over the APCA toke
   assert.doesNotMatch(hostJs, /\.focus\s*\(/);
   assert.doesNotMatch(hostJs, /citation_focus[\s\S]{0,200}(?:window\.open|showModal|alert\s*\()/);
 });
+
+
+test('applyTheme writes the pure Spatial Ink contrast token from sampled background luminance', () => {
+  const h = makeApplyThemeHarness();
+  h.applyTheme({ hostBgRgb: [11, 18, 32], hostPolarity: 'dark' }, { rerender: false });
+  assert.equal(h.style.values.get('--l1-spatial-ink-rgb'), '255, 255, 255');
+
+  h.applyTheme({ hostBgRgb: [246, 249, 253], hostPolarity: 'light' }, { rerender: false });
+  assert.equal(h.style.values.get('--l1-spatial-ink-rgb'), '10, 10, 10');
+
+  h.applyTheme({ hostBgRgb: [119, 119, 119] }, { rerender: false });
+  assert.equal(h.style.values.get('--l1-spatial-ink-rgb'), '255, 255, 255');
+  h.applyTheme({ hostBgRgb: [120, 120, 120] }, { rerender: false });
+  assert.equal(h.style.values.get('--l1-spatial-ink-rgb'), '10, 10, 10');
+
+  // Luminance chooses the pure ink polarity even if explicit panel polarity disagrees.
+  h.applyTheme({ hostBgRgb: [0, 0, 0], hostPolarity: 'light' }, { rerender: false });
+  assert.equal(h.style.values.get('--l1-spatial-ink-rgb'), '255, 255, 255');
+});
