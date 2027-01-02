@@ -28,6 +28,16 @@ const LIGHT_STYLE: Record<string, string> = {
   'padding-top': '8px', 'padding-right': '12px', 'padding-bottom': '8px', 'padding-left': '12px',
   'font-size': '18px', 'line-height': '26px', 'border-image-source': 'none',
 };
+const DARK_STYLE: Record<string, string> = {
+  ...LIGHT_STYLE, 'background-color': 'rgb(16, 21, 31)', 'color': 'rgb(230, 237, 243)',
+  'border-top-color': 'rgb(191, 219, 254)', 'border-right-color': 'rgb(191, 219, 254)',
+  'border-bottom-color': 'rgb(191, 219, 254)', 'border-left-color': 'rgb(191, 219, 254)',
+};
+const MID_TONE_STYLE: Record<string, string> = {
+  ...LIGHT_STYLE, 'background-color': 'rgb(122, 122, 122)', 'color': 'rgb(15, 23, 42)',
+  'border-top-color': 'rgb(0, 0, 0)', 'border-right-color': 'rgb(0, 0, 0)',
+  'border-bottom-color': 'rgb(0, 0, 0)', 'border-left-color': 'rgb(0, 0, 0)',
+};
 function computed(overrides: Record<string, string> = {}, base: Record<string, string> = LIGHT_STYLE) {
   const values = { ...base, ...overrides };
   return { getPropertyValue(name: string) { return values[name] ?? ''; } };
@@ -82,7 +92,7 @@ test('host sampler style: OKLCH text + sampled border accent + sampled border wi
   assert.ok(style);
   assert.equal(style.protocol, 'newtype.web-mv3.host-annotation-style.v1');
   assert.equal(style.hostProtocol, HOST_BORDER_STYLE_SAMPLER_PROTOCOL);
-  const expectedContrast = solvePerceptualContrast(host.contrastBackground);
+  const expectedContrast = solvePerceptualContrast(host.contrastBackground, { allowPlate: false });
   assert.deepEqual(style.contrast, expectedContrast);
   assert.equal(style.contrast.ok, true);
   assert.equal(style.contrast.strategy, 'foreground_only');
@@ -99,15 +109,29 @@ test('host sampler style: OKLCH text + sampled border accent + sampled border wi
   assert.equal(deriveWebMv3HostAnnotationStyle({ ...host, protocol: 'wrong' as never }), null);
 });
 
-test('host sampler style: mid-tone background uses the #415 OKLCH contrast plate, no hardcoded colour', () => {
-  const plain = { ...LIGHT_STYLE, 'background-color': 'rgb(122, 122, 122)', 'border-top-width': '0px', 'border-right-width': '0px', 'border-bottom-width': '0px', 'border-left-width': '0px', 'border-top-style': 'none', 'border-right-style': 'none', 'border-bottom-style': 'none', 'border-left-style': 'none' };
-  const host = hostSample({}, plain);
-  const style = deriveWebMv3HostAnnotationStyle(host);
-  assert.ok(style);
-  assert.equal(style.contrast.strategy, 'plate');
-  assert.match(style.fillColor, /^rgba\(255, 255, 255, /);
-  assert.equal(style.strokeColorSource, 'oklch-auto');
-  assert.notEqual(style.textColor, 'rgb(37, 99, 235)', 'must not hardcode the legacy blue ink');
+test('host sampler style: light, dark and mid-tone backgrounds all enforce zero plate with high-contrast ink polarity', () => {
+  const cases = [
+    { name: 'light', base: LIGHT_STYLE, textColor: 'rgb(20, 20, 20)' },
+    { name: 'dark', base: DARK_STYLE, textColor: 'rgb(245, 245, 245)' },
+    { name: 'mid-tone', base: MID_TONE_STYLE, textColor: 'rgb(0, 0, 0)' },
+  ];
+  for (const { name, base, textColor } of cases) {
+    const style = deriveWebMv3HostAnnotationStyle(hostSample({}, base));
+    assert.ok(style, name + ' host style must exist');
+    assert.equal(style.fillColor, 'transparent', name + ' must never draw a contrast plate fill');
+    assert.equal(style.chrome.background, 'transparent');
+    assert.equal(style.contrast.plate, null, name + ' must not even propose a plate');
+    assert.notEqual(style.contrast.strategy, 'plate', name + ' strategy must not be plate');
+    assert.equal(style.contrast.strategy, 'foreground_only', name + ' uses ink polarity only');
+    assert.equal(style.contrast.ok, true, name + ' ink must reach contrast target without a plate');
+    assert.equal(style.textColor, textColor, name + ' pure ink polarity');
+    assert.ok(style.contrast.minWcagContrastRatio >= 4.5, name + ' contrast ratio ' + style.contrast.minWcagContrastRatio);
+    assert.notEqual(style.textColor, 'rgb(37, 99, 235)', 'must not hardcode the legacy blue ink');
+  }
+  const mid = deriveWebMv3HostAnnotationStyle(hostSample({}, MID_TONE_STYLE));
+  assert.ok(mid);
+  assert.equal(mid.strokeColor, 'rgb(0, 0, 0)', 'mid-tone hairline falls back to the same high-contrast ink');
+  assert.equal(mid.strokeColorSource, 'sampled-border');
 });
 
 test('host-sampled circle overlay plan composes frameless text style and optional connector to placement', async () => {
