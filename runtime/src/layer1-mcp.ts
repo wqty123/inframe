@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { GazeSidecar } from './gaze-sidecar.js';
 import { NewtypeSettingsStore, type NewtypeSettingKey, type NewtypeSettingsLiveApplier } from './settings.js';
 import { FileAnchorStore } from './file-anchor-store.js';
+import type { WebNodeProjectionLayout } from './web-mv3/structure.js';
 
 function isBareCommand(executable: string): boolean {
   return !/[\\/]/.test(executable);
@@ -334,6 +335,8 @@ export interface Layer1McpRuntimeOptions {
   readonly pollMs?: number;
   readonly observe?: NativeObserveRequest;
   readonly validateConnection?: boolean;
+  /** #342: optional CSS-pixel layout for the settings-driven web-mv3 loopback listener. */
+  readonly webMv3BridgeLayout?: WebNodeProjectionLayout;
 }
 
 export interface Layer1McpRuntimeHandle {
@@ -354,6 +357,8 @@ export interface Layer1McpRuntimeHandle {
   readonly developerAnnotationBuilder: NewtypeRuntime['developerAnnotationBuilder'];
   /** Round39 ADR-8: bounded (32) oldest->newest diagnostics ring of local SLA samples. */
   readonly localSlaObservations: BoundedLocalSlaObservationRing<LocalSlaObservation>;
+  /** #342: settings-driven optional web-mv3 loopback listener (null when disabled). */
+  readonly webMv3Bridge: NewtypeRuntime['webMv3Bridge'];
   /** ADR-15d: cumulative capture-stream consumption summary for diagnostics. */
   readonly captureStreamSummary: Layer1RuntimeConnector['captureStreamSummary'];
   close(): Promise<void>;
@@ -398,6 +403,9 @@ export async function startLayer1McpRuntime(
     ambientDesktopLauncher: ambientLauncherOption,
     ...(envLanguagePolicy !== null ? { languagePolicy: envLanguagePolicy } : {}),
     permissionMode: options.runtime?.permissionMode ?? initialSettings.permissionMode,
+    // #342: optional settings-driven loopback listener; empty/invalid stays fail-closed.
+    webMv3BridgeUrl: initialSettings.webMv3BridgeUrl,
+    ...(options.webMv3BridgeLayout !== undefined ? { webMv3BridgeLayout: options.webMv3BridgeLayout } : {}),
   });
   await runtime.start();
   const client = new WindowsLayer1IpcClient(options.client);
@@ -676,6 +684,7 @@ export async function startLayer1McpRuntime(
     get ambientDesktopLauncher() { return runtime.ambientDesktopLauncher; },
     developerAnnotationBuilder: runtime.developerAnnotationBuilder,
     localSlaObservations,
+    webMv3Bridge: runtime.webMv3Bridge,
     get captureStreamSummary() {
       return connector.captureStreamSummary;
     },
