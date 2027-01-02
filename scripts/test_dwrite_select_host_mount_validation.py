@@ -134,6 +134,12 @@ class HarnessOutputUnitTests(unittest.TestCase):
         checks = mount.validate_mount_result(parsed['result'], parsed['observation'])
         self.assertTrue(all(checks.values()), checks)
 
+    def test_windows_lowercase_locale_is_accepted_case_insensitively(self):
+        parsed = mount.parse_harness_text(self.SAMPLE.replace('locale="en-US"', 'locale="en-us"'))
+        self.assertEqual(parsed['observation']['locale'], 'en-us')
+        checks = mount.validate_mount_result(parsed['result'], parsed['observation'])
+        self.assertTrue(all(checks.values()), checks)
+
     def test_missing_or_malformed_result_fails_closed(self):
         parsed = mount.parse_harness_text('no structured output here\n')
         self.assertEqual(parsed['result'], {})

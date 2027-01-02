@@ -146,9 +146,17 @@ public:
             return false;
         }
 
-        LPVOID original = nullptr;
-        const MH_STATUS created = MH_CreateHook(target, detour, &original);
+        // MinHook-Detours stores this ppOriginal pointer inside its global hook
+        // entry and dereferences it later (MH_DisableHook -> SlimDetoursDetachEx).
+        // It must therefore outlive Install(): a stack local would dangle and the
+        // detach would read a stale trampoline pointer (0xC0000005). Store it in
+        // the node-based map record (references stay stable across rehash).
+        auto inserted = hooks_.emplace(target, HookRecord{});
+        HookRecord& record = inserted.first->second;
+        record.detour = detour;
+        const MH_STATUS created = MH_CreateHook(target, detour, &record.original);
         if (created != MH_OK) {
+            hooks_.erase(inserted.first);
             SetError(error, "MinHookDetoursBackend: MH_CreateHook failed: " + StatusText(created));
             return false;
         }
@@ -157,18 +165,20 @@ public:
             const MH_STATUS cleanup = MH_RemoveHook(target);
             std::string message = "MinHookDetoursBackend: MH_EnableHook failed: " + StatusText(enabled);
             message += "; rollback MH_RemoveHook=" + StatusText(cleanup);
+            if (cleanup == MH_OK) {
+                hooks_.erase(inserted.first);
+            } else {
+                // Keep the record while MinHook still owns the ppOriginal pointer.
+                hook_order_.push_back(target);
+            }
             SetError(error, message);
             return false;
         }
 
-        HookRecord record;
-        record.detour = detour;
-        record.original = original;
         record.enabled = true;
-        hooks_.emplace(target, record);
         hook_order_.push_back(target);
         if (original_out != nullptr) {
-            *original_out = original;
+            *original_out = record.original;
         }
         return true;
     }
