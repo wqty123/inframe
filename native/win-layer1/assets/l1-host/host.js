@@ -794,6 +794,23 @@
     return luminance > 0.52 ? 'light' : 'dark';
   }
 
+  // #374 Spatial Ink pure-contrast switch: exact equal-WCAG-contrast point for
+  // #ffffff vs #0a0a0a (linear-light luminance ~0.186, neutral sRGB ~120). This
+  // is distinct from the 0.52 host panel polarity threshold. Dark backgrounds
+  // get pure white ink; light backgrounds get near-black #0a0a0a ink.
+  const SPATIAL_INK_LUMINANCE_SWITCH = 0.18598100204733176;
+  const SPATIAL_INK_ON_DARK_RGB = [255, 255, 255];
+  const SPATIAL_INK_ON_LIGHT_RGB = [10, 10, 10];
+  function spatialInkRgbForBackground(rgb) {
+    const safe = normalizeRgb(rgb, [18, 22, 30]);
+    const luminance = 0.2126 * srgbChannelToLinear(safe[0])
+      + 0.7152 * srgbChannelToLinear(safe[1])
+      + 0.0722 * srgbChannelToLinear(safe[2]);
+    return luminance > SPATIAL_INK_LUMINANCE_SWITCH
+      ? [...SPATIAL_INK_ON_LIGHT_RGB]
+      : [...SPATIAL_INK_ON_DARK_RGB];
+  }
+
   /** Only the two known polarity tokens are trusted; malformed metadata is null. */
   function validHostPolarity(value) {
     return value === 'light' || value === 'dark' ? value : null;
@@ -1291,6 +1308,7 @@
     rootEl.style.setProperty('--host-polarity', state.theme.polarity);
     rootEl.style.setProperty('--l1-accent-rgb', accentRgb.join(', '));
     rootEl.style.setProperty('--l1-font-scale', String(fontScale));
+    rootEl.style.setProperty('--l1-spatial-ink-rgb', spatialInkRgbForBackground(hostBgRgb).join(', '));
     // #257 zero-DOM change: no APCA/optical tokens before or after means never touch the style.
     if (previousApcaHadValues || hostApcaStateHasValues(state.theme.apca)) {
       applyHostApcaThemeVars(rootEl.style, state.theme.apca);

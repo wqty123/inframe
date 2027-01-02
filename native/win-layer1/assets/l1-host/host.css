@@ -9,6 +9,7 @@
   --l1-font-scale: 1;
   --l1-panel-rgb: 12, 19, 30;
   --l1-ink-rgb: 242, 247, 255;
+  --l1-spatial-ink-rgb: 255, 255, 255;
   --l1-muted-opacity: .72;
   --l1-hairline-opacity: .11;
   --l1-surface-opacity: .22;
@@ -49,6 +50,7 @@
 .l1-component[data-polarity="light"] {
   --l1-panel-rgb: 246, 249, 253;
   --l1-ink-rgb: 22, 28, 38;
+  --l1-spatial-ink-rgb: 10, 10, 10;
   --l1-muted-opacity: .68;
   --l1-hairline-opacity: .13;
   --l1-surface-opacity: .16;
@@ -98,6 +100,24 @@ input:focus-visible,
 [contenteditable="true"]:focus-visible {
   outline: 1.5px solid rgba(var(--l1-accent-rgb), .82);
   outline-offset: 2px;
+}
+
+/* #374 pure Spatial Ink / micro_input_bar: NEVER inherit the generic focus ring. */
+#l1-root .l1-ink-block:focus,
+#l1-root .l1-ink-block:focus-visible,
+#l1-root .l1-spatial-feedback input:focus,
+#l1-root .l1-spatial-feedback input:focus-visible,
+#l1-root .l1-micro-input-bar:focus,
+#l1-root .l1-micro-input-bar:focus-visible,
+#l1-root .l1-micro-input-bar input:focus,
+#l1-root .l1-micro-input-bar input:focus-visible,
+#l1-root .l1-micro-input-bar [contenteditable="true"]:focus,
+#l1-root .l1-micro-input-bar [contenteditable="true"]:focus-visible {
+  outline: none !important;
+  outline-width: 0 !important;
+  outline-offset: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
 }
 
 #l1-root {
@@ -1381,29 +1401,28 @@ input:focus-visible,
 }
 
 /* Spatial ink typing (issue #96): zero-chrome text printed directly onto the host.
-   HARD UX RULE (#374): typing/composing may show ONE thin bottom hairline
-   underline directly on the canvas -- no box fill, border box, shadow, rounded
-   card, caret column or dialog chrome. The ink color follows host polarity and
-   the soft text halo uses the sampled background (issue #111/#113). */
+   HARD UX RULE (#374): typing/composing may show ONLY pure text plus ONE thin
+   bottom hairline directly on the canvas -- NO box, border top/left/right, fill,
+   outline, shadow, rounded card, caret column, halo or dialog chrome.
+   Ink polarity: #ffffff on dark backgrounds, #0a0a0a on light backgrounds. */
 .l1-ink-block {
   position: absolute;
   pointer-events: none;
-  color: rgb(var(--l1-ink-rgb));
+  color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
   font-size: calc(17px * var(--l1-font-scale, 1));
   font-family: inherit;
-  /* Issue #96 ctrl_enter mode: plain Enter inserts \n inside a block; pre-wrap
-     keeps those newlines (and wraps long lines) without adding any chrome. */
+  /* Issue #96 ctrl_enter mode: plain Enter inserts a newline; pre-wrap keeps
+     text layout without adding any chrome. */
   white-space: pre-wrap;
   background: transparent;
   border: 0;
-  border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);
+  border-bottom: 1px solid rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
   border-radius: 0;
   box-shadow: none;
   outline: none;
   outline-width: 0;
-  text-shadow:
-    0 1px 2px rgba(var(--host-bg-rgb), 0.55),
-    0 0 10px rgba(var(--host-bg-rgb), 0.35);
+  outline-offset: 0;
+  text-shadow: none;
 }
 /* #323 Spatial Ink freehand: pointer-transparent vector overlay using the
    perfect-freehand outline. Fill mirrors the same frameless APCA-aware ink
@@ -1583,20 +1602,68 @@ input:focus-visible,
 }
 .l1-spatial-feedback input {
   min-width: 210px;
+  margin: 0;
   padding: 3px 2px;
+  -webkit-appearance: none;
+  appearance: none;
   background: transparent;
   border: 0;
-  border-bottom: 1px solid rgba(var(--l1-accent-rgb), .42);
+  border-bottom: 1px solid rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
   border-radius: 0;
   outline: none;
   outline-width: 0;
+  outline-offset: 0;
   font: inherit;
   font-size: 12px;
-  color: rgb(var(--l1-ink-rgb));
+  color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
   box-shadow: none;
-  text-shadow: 0 0 10px rgba(var(--host-bg-rgb), .55);
+  text-shadow: none;
+  caret-color: transparent;
 }
-.l1-spatial-feedback input::placeholder { color: rgba(var(--l1-ink-rgb), .62); }
+.l1-spatial-feedback input::placeholder { color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb)))); opacity: 1; }
+
+/* #374 micro_input_bar presentation contract: logical controller has no host DOM
+   renderer today; any companion that renders it uses ONLY text + one bottom hairline. */
+.l1-micro-input-bar {
+  position: absolute;
+  display: block;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  outline-width: 0;
+  color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
+  text-shadow: none;
+  font: inherit;
+  pointer-events: auto;
+}
+.l1-micro-input-bar input,
+.l1-micro-input-bar [contenteditable="true"] {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 3px 2px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
+  border-radius: 0;
+  outline: none;
+  outline-width: 0;
+  outline-offset: 0;
+  box-shadow: none;
+  color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
+  text-shadow: none;
+  caret-color: transparent;
+  font: inherit;
+}
+.l1-micro-input-bar input::placeholder { color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb)))); opacity: 1; }
 
 /* #156 F12 / PPT-style in-place property editor. Frameless optical chrome:
    no panel fill, border, shadow or backdrop-filter; text follows APCA ink when
@@ -1857,6 +1924,16 @@ input:focus-visible,
 .l1-spatial-feedback input {
   color: rgb(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)));
 }
+
+/* #374 pure contrast ink override (later in the sheet than the generic APCA ink). */
+.l1-ink-block,
+.l1-spatial-feedback input,
+.l1-micro-input-bar,
+.l1-micro-input-bar input,
+.l1-micro-input-bar [contenteditable="true"] {
+  color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
+  border-bottom-color: rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));
+}
 .l1-quiz-count,
 .l1-quiz-score,
 .l1-visual-citation,
@@ -1989,6 +2066,7 @@ input:focus-visible,
   :root,
   .l1-component {
     --l1-apca-ink-rgb: initial !important;
+    --l1-spatial-ink-rgb: initial !important;
     --l1-apca-scrim: transparent !important;
     --l1-apca-scrim-rgb: 0, 0, 0 !important;
     --l1-apca-scrim-alpha: 0 !important;
@@ -2023,6 +2101,27 @@ input:focus-visible,
   .l1-mermaid-fallback { color: CanvasText !important; text-shadow: none !important; }
   .l1-ink-block { color: CanvasText !important; }
   .l1-ink-block { border-bottom-color: CanvasText !important; }
+  .l1-spatial-feedback input,
+  .l1-micro-input-bar,
+  .l1-micro-input-bar input,
+  .l1-micro-input-bar [contenteditable="true"] { color: CanvasText !important; border-bottom-color: CanvasText !important; text-shadow: none !important; background: transparent !important; }
+  /* #374 audit correction: explicitly override the first forced-colors input
+     focus ring (outline:2px solid Highlight !important) for these ink surfaces. */
+  .l1-ink-block,
+  .l1-ink-block:focus-visible,
+  .l1-spatial-feedback input,
+  .l1-spatial-feedback input:focus-visible,
+  .l1-micro-input-bar,
+  .l1-micro-input-bar:focus-visible,
+  .l1-micro-input-bar input,
+  .l1-micro-input-bar input:focus-visible,
+  .l1-micro-input-bar [contenteditable="true"],
+  .l1-micro-input-bar [contenteditable="true"]:focus-visible {
+    outline: none !important;
+    outline-width: 0 !important;
+    outline-offset: 0 !important;
+    box-shadow: none !important;
+  }
   .l1-error.l1-payload-rejected { color: CanvasText !important; text-shadow: none !important; }
   .l1-figure img.blend-invert,
   .l1-figure img.blend-multiply { filter: none !important; mix-blend-mode: normal !important; }

@@ -850,8 +850,9 @@ test('hard UX rule: typing/composing renders only one thin bottom hairline with 
   for (const token of [
     'background: transparent;',
     'border: 0;',
-    'border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);',
+    'border-bottom: 1px solid rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))));',
     'border-radius: 0;',
+    'text-shadow: none;',
     'box-shadow: none;',
     'outline: none;',
     'outline-width: 0;',

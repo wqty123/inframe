@@ -562,18 +562,21 @@ def main():
         and "section.classList.add('l1-frameless')" in js
     )
     checks['frameless_ink_halo_only'] = 'text-shadow: 0 0 14px rgba(var(--host-bg-rgb), .30)' in css
+    pure_ink_token = 'rgb(var(--l1-spatial-ink-rgb, var(--l1-apca-ink-rgb, var(--l1-ink-rgb))))'
     checks['ink_single_underline_zero_chrome'] = (
         all(token in css for token in (
             'background: transparent;', 'border: 0;',
-            'border-bottom: 1px solid rgba(var(--l1-apca-ink-rgb, var(--l1-ink-rgb)), .78);',
+            'border-bottom: 1px solid ' + pure_ink_token + ';',
             'border-radius: 0;', 'box-shadow: none;', 'outline: none;', 'outline-width: 0;',
-            'border-bottom-color: transparent;',
+            'outline-offset: 0;', 'text-shadow: none;', 'border-bottom-color: transparent;',
         ))
         and 'l1-ink-caret' not in css
         and 'l1-ink-caret' not in js
     )
     checks['spatial_feedback_input_underline_only'] = (
-        'border-bottom: 1px solid rgba(var(--l1-accent-rgb), .42);' in css
+        'border-bottom: 1px solid ' + pure_ink_token + ';' in css
+        and '-webkit-appearance: none;' in css
+        and 'text-shadow: none;' in css
         and 'box-shadow: inset 0 -1px 0 rgba(var(--l1-accent-rgb), .42);' not in css
     )
     checks['ink_active_suppresses_transient_chrome'] = (
@@ -593,6 +596,10 @@ def main():
     checks['typing_inputs_have_no_focus_outline'] = (
         '.l1-table-wrap .l1-table-search:focus-visible { outline: none; outline-width: 0; }' in css
         and '.l1-spatial-style .l1-spatial-style-input:focus-visible { outline: none; outline-width: 0; }' in css
+        and '#l1-root .l1-ink-block:focus-visible,' in css
+        and '#l1-root .l1-spatial-feedback input:focus-visible,' in css
+        and '#l1-root .l1-micro-input-bar input:focus-visible,' in css
+        and '.l1-micro-input-bar,' in css
     )
 
     def js_function_body(name):
